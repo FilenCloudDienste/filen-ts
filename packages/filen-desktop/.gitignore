@@ -6,6 +6,7 @@ build/rclone/*/
 build/rclone/manifest.json
 build/deps/
 build/fileProvider/
+build/cloudFiles/
 build/linux/
 native/dragOut/win/target/
 build/assistant-bench/
