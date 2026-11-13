@@ -19,6 +19,7 @@ import { callMounts, runMountsAction } from "@/features/mounts/lib/mountsActions
 import { MOUNT_POINT_PROBLEM_KEY } from "@/features/mounts/lib/mountsErrors.logic"
 import { driveReadOnlyLocked } from "@/features/mounts/lib/mountsStatus.logic"
 import { MOUNTS_OFFER } from "@/features/mounts/lib/mountsOffer"
+import { fileProviderTextKey } from "@/features/mounts/lib/fileProviderStatus.logic"
 import { useDriveControls } from "@/features/mounts/hooks/useDriveControls"
 import { HeroSection, MountsNoticeBanner, MountsPage, RoleErrorCallout } from "@/features/mounts/components/mountsPage"
 import { DriveHero } from "@/features/mounts/components/driveHero"
@@ -272,7 +273,9 @@ export function DrivePage() {
 					controls={controls}
 					overview={false}
 				/>
-				{MOUNTS_OFFER.finder ? <DesktopCallout tone="info">{t("finderRecommended")}</DesktopCallout> : null}
+				{MOUNTS_OFFER.finder ? (
+					<DesktopCallout tone="info">{t(fileProviderTextKey("finderRecommended", desktopPlatform()))}</DesktopCallout>
+				) : null}
 				{available ? null : <DesktopCallout tone="error">{t("unavailable")}</DesktopCallout>}
 				<FuseCallout />
 				<MountsNoticeBanner scope="drive" />

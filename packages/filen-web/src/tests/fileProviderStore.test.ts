@@ -10,8 +10,9 @@ const fileProvider = vi.hoisted(() => ({
 	openSettings: vi.fn()
 }))
 const toastError = vi.hoisted(() => vi.fn())
+const platform = vi.hoisted((): { current: "darwin" | "win32" } => ({ current: "darwin" }))
 
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ fileProvider }) }))
+vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ fileProvider }), desktopPlatform: () => platform.current }))
 vi.mock("sonner", () => ({ toast: { error: toastError } }))
 
 const { refreshFileProvider, revealFileProvider, setFileProviderEnabled, useFileProviderStore } =
@@ -23,6 +24,7 @@ const ON: DesktopFileProviderState = { ...OFF, enabled: true, userEnabled: true 
 describe("file provider store", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
+		platform.current = "darwin"
 		useFileProviderStore.setState({ state: null, pending: null, failure: null })
 	})
 
@@ -97,5 +99,18 @@ describe("file provider store", () => {
 		fileProvider.reveal.mockResolvedValueOnce({ ok: false, error: { code: "notFound" } })
 		await revealFileProvider()
 		expect(toastError).toHaveBeenCalledTimes(1)
+	})
+
+	it("words a failure for File Explorer on Windows", async () => {
+		fileProvider.reveal.mockResolvedValueOnce({ ok: false, error: { code: "notFound" } })
+		await revealFileProvider()
+		platform.current = "win32"
+		fileProvider.reveal.mockResolvedValueOnce({ ok: false, error: { code: "notFound" } })
+		await revealFileProvider()
+
+		const [mac, windows] = toastError.mock.calls.map(([text]) => String(text))
+
+		expect(mac).toContain("Finder")
+		expect(windows).toContain("File Explorer")
 	})
 })

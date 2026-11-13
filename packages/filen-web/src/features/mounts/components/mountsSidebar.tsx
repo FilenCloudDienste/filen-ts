@@ -17,7 +17,7 @@ import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { steppedItem } from "@/features/settings/lib/stepped.logic"
 import { MOUNTS_OFFER } from "@/features/mounts/lib/mountsOffer"
 import { useFileProviderStatus } from "@/features/mounts/lib/fileProviderStore"
-import { FILE_PROVIDER_STATUS_KEY, FILE_PROVIDER_STATUS_TONE } from "@/features/mounts/lib/fileProviderStatus.logic"
+import { FILE_PROVIDER_STATUS_KEY, FILE_PROVIDER_STATUS_TONE, fileProviderTextKey } from "@/features/mounts/lib/fileProviderStatus.logic"
 import { mountsApi, useMountsHost, useMountsStore } from "@/features/mounts/lib/mountsStore"
 import { ROLE_STATE_TONE, roleStateKey, roleSummary } from "@/features/mounts/lib/mountsStatus.logic"
 import { ROLE_ICON } from "@/features/mounts/lib/mountsIcons"
@@ -114,7 +114,7 @@ function FinderRow() {
 		>
 			<Icon className="text-muted-foreground group-data-[status=active]:text-primary" />
 			<span className="min-w-0 flex-1 truncate">
-				{t("mountsFinder")}
+				{t(fileProviderTextKey("mountsFinder", desktopPlatform()))}
 				<span className="sr-only">, {t(FILE_PROVIDER_STATUS_KEY[status])}</span>
 			</span>
 			<RoleStatusDot tone={FILE_PROVIDER_STATUS_TONE[status]} />

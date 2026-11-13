@@ -1,4 +1,4 @@
-import type { DesktopFileProviderErrorCode, DesktopFileProviderState } from "@filen/shared/desktop"
+import type { DesktopFileProviderErrorCode, DesktopFileProviderState, DesktopPlatform } from "@filen/shared/desktop"
 import type { MountsKey } from "@/lib/i18n"
 import type { DesktopCalloutTone } from "@/features/desktop/components/desktopCallout"
 import type { RoleTone } from "@/features/mounts/lib/mountsStatus.logic"
@@ -9,8 +9,9 @@ export type FileProviderStatus = "off" | "starting" | "stopping" | "on" | "needs
 // A switch the page asked the shell for and is waiting on.
 export type FileProviderPending = "enable" | "disable" | null
 
-// Before the first read (null) it reads as off. A failure the page met wins over what the shell reports; on without a
-// domain macOS knows means registering it failed.
+// Before the first read (null) it reads as off. A failure the page met wins over what the shell reports, but on Windows
+// a refusal the elevated run explains, which its callout tells; on without a domain macOS knows means registering it
+// failed, and on Windows so does a failure the shell tells while on.
 export function fileProviderStatus(
 	state: DesktopFileProviderState | null,
 	pending: FileProviderPending,
@@ -20,7 +21,7 @@ export function fileProviderStatus(
 		return pending === "enable" ? "starting" : "stopping"
 	}
 
-	if (error !== null) {
+	if (error !== null && !(error === "elevated" && state?.elevated === true && !state.enabled)) {
 		return "error"
 	}
 
@@ -28,7 +29,7 @@ export function fileProviderStatus(
 		return "off"
 	}
 
-	if (state.userEnabled === null) {
+	if (state.userEnabled === null || state.failure !== undefined) {
 		return "error"
 	}
 
@@ -54,18 +55,21 @@ export const FILE_PROVIDER_STATUS_TONE: Record<FileProviderStatus, RoleTone> = {
 }
 
 // The switch waits for the first read and for a call in flight; turning it on waits for the app lock to go and for
-// the app to run from Applications. Turning it off is always possible.
+// the app to run from Applications (on Windows, without administrator rights and with the helper installed). Turning it
+// off is always possible.
 export function fileProviderSwitchLocked(state: DesktopFileProviderState | null, pending: FileProviderPending): boolean {
 	return (
 		state === null ||
 		pending !== null ||
 		!state.supported ||
-		(!state.enabled && (state.lockBlocked || state.translocated || state.elevated === true))
+		(!state.enabled && (state.lockBlocked || state.translocated || state.elevated === true || state.failure === "extensionMissing"))
 	)
 }
 
 // What the card explains under it, most fundamental first.
-export type FileProviderCallout = "translocated" | "elevated" | "lockBlocked" | "needsEnabling" | "notRegistered" | "unbranded" | "error"
+// `failed` tells the state's own failure (Windows), `error` the page's.
+export type FileProviderCallout =
+	"translocated" | "elevated" | "lockBlocked" | "held" | "needsEnabling" | "notRegistered" | "unbranded" | "failed" | "error"
 
 export function fileProviderCallouts(
 	state: DesktopFileProviderState | null,
@@ -90,6 +94,11 @@ export function fileProviderCallouts(
 		callouts.push("lockBlocked")
 	}
 
+	// Windows: off, but the root is still in File Explorer until a later try removes it.
+	if (state.held === true) {
+		callouts.push("held")
+	}
+
 	if (pending !== null) {
 		return callouts
 	}
@@ -104,6 +113,9 @@ export function fileProviderCallouts(
 		if (!explained) {
 			callouts.push("error")
 		}
+	} else if (state.failure !== undefined) {
+		// Windows: why it does not run (a missing helper even while off), in place of what follows.
+		callouts.push("failed")
 	} else if (state.enabled && state.userEnabled === false) {
 		callouts.push("needsEnabling")
 	} else if (state.enabled && state.userEnabled === null && state.elevated !== true) {
@@ -121,20 +133,43 @@ export const FILE_PROVIDER_CALLOUT_TONE: Record<FileProviderCallout, DesktopCall
 	translocated: "warning",
 	elevated: "warning",
 	lockBlocked: "info",
+	held: "warning",
 	needsEnabling: "warning",
 	notRegistered: "error",
 	unbranded: "info",
+	failed: "error",
 	error: "error"
 }
 
-// The text of every callout but `error`, which tells its error's own.
-export const FILE_PROVIDER_CALLOUT_KEY: Record<Exclude<FileProviderCallout, "error">, MountsKey> = {
+// The text of every callout but `error` and `failed`, which tell their error's own.
+export const FILE_PROVIDER_CALLOUT_KEY: Record<Exclude<FileProviderCallout, "error" | "failed">, MountsKey> = {
 	translocated: "finderTranslocated",
 	elevated: "explorerErrorElevated",
 	lockBlocked: "finderLockBlocked",
+	held: "explorerSwitchOffHeld",
 	needsEnabling: "finderNeedsEnabling",
 	notRegistered: "finderNotRegistered",
 	unbranded: "explorerUnbranded"
+}
+
+// Filen in File Explorer's wording of a Filen in Finder text, on Windows; every other key reads the same on both. The
+// translocation and System Settings texts never show there.
+const EXPLORER_KEY: Partial<Record<MountsKey, MountsKey>> = {
+	mountsFinder: "mountsExplorer",
+	finderEnable: "explorerEnable",
+	finderDescription: "explorerDescription",
+	finderOpen: "explorerOpen",
+	finderOpenDescription: "explorerOpenDescription",
+	finderLockBlocked: "explorerLockBlocked",
+	finderNotRegistered: "explorerNotRegistered",
+	finderErrorUnsupported: "explorerErrorUnsupported",
+	finderErrorNotFound: "explorerErrorNotFound",
+	finderRecommended: "explorerRecommended",
+	errorBinaryInvalid: "explorerErrorHelperMissing"
+}
+
+export function fileProviderTextKey(key: MountsKey, platform: DesktopPlatform | undefined): MountsKey {
+	return platform === "win32" ? (EXPLORER_KEY[key] ?? key) : key
 }
 
 export const FILE_PROVIDER_ERROR_KEY: Record<DesktopFileProviderErrorCode, MountsKey> = {

@@ -49,6 +49,30 @@ export const mounts = {
 	finderRecommended: "Filen in Finder is recommended on this Mac; the network drive stays available for apps that need a mounted drive.",
 
 	// ── Filen in File Explorer (Windows) ────────────────────────────────
+	/** Sidebar and page title — the Filen in File Explorer row (Windows Cloud Files: the drive in File Explorer's navigation pane) */
+	mountsExplorer: "Filen in File Explorer",
+	/** Filen in File Explorer — accessible name of the on/off switch */
+	explorerEnable: "Show Filen in File Explorer",
+	/** Filen in File Explorer — what it does, under its title */
+	explorerDescription: "Your Filen drive appears in File Explorer. Files download when you open them.",
+	/** Filen in File Explorer — open row */
+	explorerOpen: "Open in File Explorer",
+	/** Filen in File Explorer — open row, description */
+	explorerOpenDescription: "Browse your Filen drive in File Explorer.",
+	/** Callout — an app lock PIN keeps Filen in File Explorer off */
+	explorerLockBlocked: "Filen in File Explorer stays off while an app lock PIN is set.",
+	/** Callout — Filen in File Explorer was switched off (sign-out, app lock, switch), but Filen could not remove the Filen directory from File Explorer yet */
+	explorerSwitchOffHeld:
+		"Filen in File Explorer is off, but Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. Until it's gone, anyone using this Windows account can open the files in it.",
+	/** Callout — on, but Windows doesn't know the Filen directory (registering it failed) */
+	explorerNotRegistered: "Filen couldn't add itself to File Explorer. Turn Filen in File Explorer off and on again.",
+	/** Error — Filen in File Explorer needs Windows 10 version 2004 or later */
+	explorerErrorUnsupported: "Filen in File Explorer needs Windows 10 version 2004 or later.",
+	/** Error — the Filen directory isn't there yet */
+	explorerErrorNotFound: "Filen isn't showing in File Explorer yet. Try again in a moment.",
+	/** Network drive page — note on PCs that offer Filen in File Explorer */
+	explorerRecommended:
+		"Filen in File Explorer is recommended on this PC; the network drive stays available for apps that need a drive letter.",
 	/** Error — the Filen directory in the user's home directory is not on an NTFS drive */
 	explorerErrorNotNtfs: "Filen in File Explorer needs your user directory on an NTFS drive.",
 	/** Error — the Filen directory's path can't hold a synced drive */
@@ -74,6 +98,8 @@ export const mounts = {
 		"Filen in File Explorer works, but without its status icons and its commands to keep files on this device. Another account on this computer may have set it up first.",
 	/** Error — the File Explorer helper isn't running or keeps failing */
 	explorerErrorHelperUnavailable: "Filen in File Explorer stopped working. Turn it off and on again, or restart Filen.",
+	/** Error — the File Explorer helper is missing from the install (damaged, or removed by security software) */
+	explorerErrorHelperMissing: "Part of Filen in File Explorer is missing from this install. Reinstall Filen to use it.",
 
 	/** Rail — accessible name of the Mounts entry when a mount or server needs attention */
 	railAttention: "Mounts, needs attention",

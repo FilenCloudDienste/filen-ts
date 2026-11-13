@@ -9,11 +9,12 @@ import type {
 	DesktopFileProviderResult,
 	DesktopFileProviderState
 } from "@filen/shared/desktop"
-import { desktopBridge } from "@/lib/desktop"
+import { desktopBridge, desktopPlatform } from "@/lib/desktop"
 import { i18n } from "@/lib/i18n"
 import { log } from "@/lib/log"
 import {
 	FILE_PROVIDER_ERROR_KEY,
+	fileProviderTextKey,
 	type FileProviderPending,
 	type FileProviderStatus,
 	fileProviderStatus,
@@ -117,7 +118,7 @@ async function call<T>(run: () => Promise<DesktopFileProviderResult<T>>): Promis
 }
 
 export function fileProviderErrorLabel(code: DesktopFileProviderErrorCode): string {
-	return i18n.t(`mounts:${FILE_PROVIDER_ERROR_KEY[code]}`)
+	return i18n.t(`mounts:${fileProviderTextKey(FILE_PROVIDER_ERROR_KEY[code], desktopPlatform())}`)
 }
 
 // The one path every Filen in Finder switch takes. A failure stays on the card until the next switch succeeds; the

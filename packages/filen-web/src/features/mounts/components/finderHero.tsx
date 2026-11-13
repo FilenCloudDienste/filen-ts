@@ -19,17 +19,29 @@ import {
 	FILE_PROVIDER_CALLOUT_TONE,
 	FILE_PROVIDER_STATUS_KEY,
 	FILE_PROVIDER_STATUS_TONE,
-	fileProviderCallouts
+	fileProviderCallouts,
+	fileProviderTextKey
 } from "@/features/mounts/lib/fileProviderStatus.logic"
 import { FINDER_ROLE } from "@/features/mounts/lib/mountsRoles"
 import { RoleHero } from "@/features/mounts/components/roleHero"
 import { RoleStatusDot } from "@/features/mounts/components/roleStatus"
+import { desktopPlatform } from "@/lib/desktop"
+import type { MountsKey } from "@/lib/i18n"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
+
+// A Filen in Finder text in the platform's wording (Filen in File Explorer on Windows).
+function useFileProviderText(): (key: MountsKey) => string {
+	const { t } = useTranslation("mounts")
+	const platform = desktopPlatform()
+
+	return key => t(fileProviderTextKey(key, platform))
+}
 
 // Filen in Finder at a glance: its state and switch, and Open in Finder while it shows there. In the overview its title
 // links to its page; on the page the title is its state, over what it does.
 export function FinderHero({ overview }: { overview: boolean }) {
 	const { t } = useTranslation("mounts")
+	const text = useFileProviderText()
 	const { status, enabled, locked } = useFileProviderStatus()
 	const tone = FILE_PROVIDER_STATUS_TONE[status]
 	const statusLabel = t(FILE_PROVIDER_STATUS_KEY[status])
@@ -59,7 +71,7 @@ export function FinderHero({ overview }: { overview: boolean }) {
 						params={{ role: FINDER_ROLE }}
 						className="rounded-md focus-ring outline-none hover:underline hover:underline-offset-4"
 					>
-						{t("mountsFinder")}
+						{text("mountsFinder")}
 					</Link>
 				) : (
 					statusLabel
@@ -72,14 +84,14 @@ export function FinderHero({ overview }: { overview: boolean }) {
 						<span className="truncate">{statusLabel}</span>
 					</>
 				) : (
-					<span className="line-clamp-2">{t("finderDescription")}</span>
+					<span className="line-clamp-2">{text("finderDescription")}</span>
 				)
 			}
 			control={
 				<Switch
 					checked={enabled}
 					disabled={locked}
-					aria-label={t("finderEnable")}
+					aria-label={text("finderEnable")}
 					onCheckedChange={next => {
 						void setFileProviderEnabled(next)
 					}}
@@ -87,8 +99,8 @@ export function FinderHero({ overview }: { overview: boolean }) {
 			}
 		>
 			<ActionRow
-				label={t("finderOpen")}
-				description={t("finderOpenDescription")}
+				label={text("finderOpen")}
+				description={text("finderOpenDescription")}
 				action={t("finderOpenAction")}
 				disabled={status !== "on"}
 				icon={<ExternalLinkIcon data-icon="inline-start" />}
@@ -99,13 +111,15 @@ export function FinderHero({ overview }: { overview: boolean }) {
 }
 
 // Why Filen in Finder is off or not showing, and what to do: move the app, the app lock, the System Settings switch,
-// a failed registration, or the last failure.
+// a failed registration, the failure the shell tells (Windows), or the last failure.
 export function FinderCallouts() {
 	const { t } = useTranslation("mounts")
+	const text = useFileProviderText()
 	const callouts = useFileProviderStore(
 		useShallow(({ state, pending, failure }) => fileProviderCallouts(state, pending, failure?.code ?? null))
 	)
 	const error = useFileProviderStore(state => state.failure?.code ?? null)
+	const stateFailure = useFileProviderStore(state => state.state?.failure ?? null)
 
 	return callouts.map(callout => (
 		<DesktopCallout
@@ -123,7 +137,11 @@ export function FinderCallouts() {
 				) : undefined
 			}
 		>
-			{callout === "error" ? fileProviderErrorLabel(error ?? "unknown") : t(FILE_PROVIDER_CALLOUT_KEY[callout])}
+			{callout === "error"
+				? fileProviderErrorLabel(error ?? "unknown")
+				: callout === "failed"
+					? fileProviderErrorLabel(stateFailure ?? "unknown")
+					: text(FILE_PROVIDER_CALLOUT_KEY[callout])}
 		</DesktopCallout>
 	))
 }
