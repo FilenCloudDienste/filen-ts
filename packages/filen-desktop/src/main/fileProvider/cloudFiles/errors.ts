@@ -63,7 +63,9 @@ const LOCAL: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
 	["helperUnavailable", "helperUnavailable"],
 	["protocolMismatch", "extensionMissing"],
 	["extensionMissing", "extensionMissing"],
-	["rootOverlap", "rootOverlap"]
+	["rootOverlap", "rootOverlap"],
+	// Another user's root is held (its unregister failed), which the helper would refuse a register for.
+	["rootInUse", "rootInUse"]
 ])
 
 // What a Cloud Files failure means to the user. A code without a meaning of its own (the helper's io, os, internal,

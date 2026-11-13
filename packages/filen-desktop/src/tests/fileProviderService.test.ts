@@ -1,13 +1,22 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { stringifyEnvelope } from "@filen/shared/session"
 import { fileProviderChannel, type SessionRead } from "../shared/channels.ts"
 import type { FileProviderAddon, FileProviderDomain } from "../main/fileProvider/addon.ts"
-import { domainIdentifier, fileProviderAuth, THUMBNAIL_MEM_BUDGET_BYTES } from "../main/fileProvider/authFile.ts"
-import { CloudFilesError } from "../main/fileProvider/cloudFiles/errors.ts"
+import {
+	domainIdentifier,
+	fileProviderAuth,
+	THUMBNAIL_MEM_BUDGET_BYTES,
+	thumbnailMemBudgetBytes,
+	WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES
+} from "../main/fileProvider/authFile.ts"
+import { CloudFilesError, type CloudFilesErrorKind } from "../main/fileProvider/cloudFiles/errors.ts"
 import { registerFileProviderIpc } from "../main/fileProvider/ipc.ts"
 import {
 	createFileProviderService,
 	fileProviderDirectory,
+	HELD_SWITCH_OFF_RETRY_MAX_MS,
+	HELD_SWITCH_OFF_RETRY_MS,
+	heldRetryDelay,
 	fileProviderErrorCode,
 	type FileProviderDeps,
 	runsTranslocated
@@ -40,11 +49,15 @@ function fakeAddon(windows = false) {
 	const failure = { domain: "FilenFileProvider", code: 3 }
 	// What macOS reports for a newly added domain's switch.
 	const added = { userEnabled: true }
-	const cloud = { code: "unsyncedChanges" }
+	const cloud: { code: string; kind: CloudFilesErrorKind } = { code: "unsyncedChanges", kind: "reply" }
+	// A method named here waits for its promise before it answers.
+	const blocked = new Map<keyof FileProviderAddon, Promise<void>>()
 
-	function maybeFail(method: keyof FileProviderAddon): Promise<void> {
+	async function maybeFail(method: keyof FileProviderAddon): Promise<void> {
+		await blocked.get(method)
+
 		if (fail.has(method)) {
-			return Promise.reject(windows ? new CloudFilesError(cloud.code, "reply", "m") : Object.assign(new Error("failed"), failure))
+			return Promise.reject(windows ? new CloudFilesError(cloud.code, cloud.kind, "m") : Object.assign(new Error("failed"), failure))
 		}
 
 		return Promise.resolve()
@@ -78,7 +91,7 @@ function fakeAddon(windows = false) {
 		...(windows ? { teardownOrder: "removeDomainFirst" as const } : {})
 	}
 
-	return { addon, calls, domains, fail, failure, added, pushed, cloud }
+	return { addon, calls, domains, fail, failure, added, pushed, cloud, blocked }
 }
 
 function setup(options: { session?: SessionRead; supported?: boolean; pin?: boolean; translocated?: boolean; windows?: boolean } = {}) {
@@ -100,24 +113,34 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 		pin: options.pin ?? false,
 		loads: 0,
 		cloudStorage: ["Filen-user@example.com", "iCloud Drive"],
+		// Windows: the Filen directory, null while it is not there.
+		windowsRoot: "C:\\Users\\a\\Filen" as string | null,
 		openFailure: "",
 		opened: [] as string[],
 		settingsOpened: 0,
-		addonMissing: false
+		addonMissing: false,
+		// What loading the addon throws, when set.
+		loadError: null as Error | null
 	}
 	const clearOwed = memoryFile()
 	const removeOwed = memoryFile()
 	const warnings: string[] = []
 	const infos: string[] = []
+	// Windows: how often the helper was told to start over, and how often a held switch-off was told.
+	const told = { held: 0, startOver: 0, unbranded: false, unsettled: [] as string[], helperMissing: false }
 	const deps: FileProviderDeps = {
 		supported: () => state.supported,
 		addon: () => {
 			state.loads++
 
+			if (state.loadError !== null) {
+				throw state.loadError
+			}
+
 			return state.addonMissing ? null : fake.addon
 		},
 		vault: { get: () => Promise.resolve(state.session) },
-		store: createFileProviderStore(fileFor, message => warnings.push(message)),
+		store: createFileProviderStore(fileFor, message => warnings.push(message), { rereadUnreadable: options.windows === true }),
 		clearOwed,
 		removeOwed,
 		pinSet: () => state.pin,
@@ -133,15 +156,31 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 
 			return Promise.resolve()
 		},
+		...(options.windows === true
+			? {
+					windows: {
+						startOver: () => {
+							told.startOver++
+						},
+						onSwitchOffHeld: () => {
+							told.held++
+						},
+						unbranded: () => told.unbranded,
+						unsettledRoots: () => told.unsettled,
+						helperMissing: () => told.helperMissing,
+						revealDirectory: () => Promise.resolve(state.windowsRoot)
+					}
+				}
+			: {}),
 		log: { info: message => infos.push(message), warn: message => warnings.push(message) }
 	}
 
-	return { ...fake, service: createFileProviderService(deps), state, files: fileFor, clearOwed, removeOwed, warnings, infos }
+	return { ...fake, service: createFileProviderService(deps), state, files: fileFor, clearOwed, removeOwed, warnings, infos, told }
 }
 
 describe("fileProviderAuth", () => {
 	it("maps the session blob to the extension's AuthFile", () => {
-		const auth = fileProviderAuth(blob(123n))
+		const auth = fileProviderAuth(blob(123n), "darwin")
 
 		expect(auth?.userId).toBe("123")
 		expect(auth?.displayName).toBe("user@example.com")
@@ -167,8 +206,37 @@ describe("fileProviderAuth", () => {
 	})
 
 	it("is null for anything but a session", () => {
-		expect(fileProviderAuth("{}")).toBeNull()
-		expect(fileProviderAuth("not json")).toBeNull()
+		expect(fileProviderAuth("{}", "darwin")).toBeNull()
+		expect(fileProviderAuth("not json", "win32")).toBeNull()
+	})
+
+	it("carries the platform's thumbnail memory budget: 12 MiB for the macOS extension, 256 MiB for the Windows helper", () => {
+		expect(THUMBNAIL_MEM_BUDGET_BYTES).toBe(12 * 1024 * 1024)
+		expect(WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES).toBe(268435456)
+		expect(thumbnailMemBudgetBytes("darwin")).toBe(THUMBNAIL_MEM_BUDGET_BYTES)
+		expect(thumbnailMemBudgetBytes("win32")).toBe(WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES)
+
+		const mac = JSON.parse(fileProviderAuth(blob(123n), "darwin")?.json ?? "") as Record<string, unknown>
+		const windows = JSON.parse(fileProviderAuth(blob(123n), "win32")?.json ?? "") as Record<string, unknown>
+
+		expect(mac["thumbnailMemBudget"]).toBe(THUMBNAIL_MEM_BUDGET_BYTES)
+		expect(windows["thumbnailMemBudget"]).toBe(WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES)
+		expect({ ...windows, thumbnailMemBudget: THUMBNAIL_MEM_BUDGET_BYTES }).toEqual(mac)
+	})
+
+	it("pushes the platform's budget from the service", async () => {
+		const mac = setup()
+		const windows = setup({ windows: true })
+
+		await mac.service.enable()
+		await windows.service.enable()
+
+		expect(mac.pushed.map(json => (JSON.parse(json) as Record<string, unknown>)["thumbnailMemBudget"])).toEqual([
+			THUMBNAIL_MEM_BUDGET_BYTES
+		])
+		expect(windows.pushed.map(json => (JSON.parse(json) as Record<string, unknown>)["thumbnailMemBudget"])).toEqual([
+			WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES
+		])
 	})
 })
 
@@ -399,6 +467,56 @@ describe("file provider service", () => {
 		expect(calls).toEqual([`clear ${domain}`, `remove ${domain}`])
 	})
 
+	it("does nothing on a sign-out with no known user when this run registered nothing", async () => {
+		const { service, calls, fail, files, state } = setup()
+
+		await files("7").write(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+		fail.add("addDomain")
+		await service.launch()
+		fail.delete("addDomain")
+		calls.length = 0
+		state.session = { status: "absent" }
+		await service.signedOut(null)
+
+		expect(calls).toEqual([])
+		expect(files("7").data).not.toBeNull()
+	})
+
+	it("keeps the switch on when the addon cannot be loaded to enable it, for the next launch", async () => {
+		const { service, files, state } = setup()
+
+		state.loadError = new Error("dlopen failed")
+
+		await expect(service.enable()).resolves.toMatchObject({ ok: false })
+		expect(files("7").data).not.toBeNull()
+	})
+
+	it("switches off when the addon cannot be loaded to disable it", async () => {
+		const { service, files, state } = setup()
+
+		await service.enable()
+		state.loadError = new Error("dlopen failed")
+
+		await expect(service.disable()).resolves.toMatchObject({ ok: false })
+		expect(files("7").data).toBeNull()
+	})
+
+	it("counts an unreadable switch as off for the rest of the run", async () => {
+		const file = memoryFile(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+		const read = file.read
+		const warnings: string[] = []
+		const store = createFileProviderStore(
+			() => file,
+			message => warnings.push(message)
+		)
+
+		file.read = () => Promise.reject(Object.assign(new Error("busy"), { code: "EBUSY" }))
+		await expect(store.enabled("7")).resolves.toBe(false)
+		file.read = read
+		await expect(store.enabled("7")).resolves.toBe(false)
+		expect(warnings).toEqual(["file provider: store unreadable: EBUSY"])
+	})
+
 	it("switches the previous user off when another one's session arrives", async () => {
 		const { service, calls, files } = setup()
 
@@ -509,6 +627,18 @@ describe("file provider service", () => {
 		expect(state.opened).toHaveLength(1)
 	})
 
+	it("opens the Filen directory on Windows, not Finder's, and answers notFound while it is not there", async () => {
+		const { service, state } = setup({ windows: true })
+
+		await service.enable()
+		await expect(service.reveal()).resolves.toEqual({ ok: true, value: null })
+		expect(state.opened).toEqual(["C:\\Users\\a\\Filen"])
+
+		state.windowsRoot = null
+		await expect(service.reveal()).resolves.toEqual({ ok: false, error: { code: "notFound" } })
+		expect(state.opened).toHaveLength(1)
+	})
+
 	it("opens System Settings only where supported", async () => {
 		const supported = setup()
 		const unsupported = setup({ supported: false })
@@ -547,18 +677,393 @@ describe("file provider service with the domain removed first (Windows)", () => 
 		}
 	})
 
-	it("clears the session when the removal fails, and reports the removal's code", async () => {
-		const { service, calls, fail, files, clearOwed, warnings } = setup({ windows: true })
+	it("tears down the vault user's root on a sign-out with no known user when this run registered nothing", async () => {
+		const { service, calls, fail, files, state } = setup({ windows: true })
+
+		await files("7").write(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+		fail.add("addDomain")
+		await service.launch()
+		fail.delete("addDomain")
+		calls.length = 0
+		state.session = { status: "absent" }
+		await service.signedOut(null)
+
+		expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		expect(files("7").data).toBeNull()
+	})
+
+	it("reads an unreadable switch again", async () => {
+		const file = memoryFile(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+		const read = file.read
+		const store = createFileProviderStore(
+			() => file,
+			() => undefined,
+			{ rereadUnreadable: true }
+		)
+
+		file.read = () => Promise.reject(Object.assign(new Error("busy"), { code: "EBUSY" }))
+		await expect(store.status("7")).resolves.toBe("unreadable")
+		await expect(store.enabled("7")).resolves.toBe(false)
+		file.read = read
+		await expect(store.status("7")).resolves.toBe("on")
+		await expect(store.enabled("7")).resolves.toBe(true)
+	})
+
+	it("starts a stopped helper over before enabling, disabling, a sign-out and a PIN", async () => {
+		const { service, told, state, fail } = setup({ windows: true })
+
+		fail.add("addDomain")
+		await service.launch()
+		expect(told.startOver).toBe(0)
+		await service.enable()
+		expect(told.startOver).toBe(1)
+		fail.delete("addDomain")
+		await service.enable()
+		await service.disable()
+		expect(told.startOver).toBe(3)
+		await service.enable()
+		await service.signedOut("7")
+		expect(told.startOver).toBe(5)
+		await service.enable()
+		state.pin = true
+		await service.pinChanged()
+		expect(told.startOver).toBe(7)
+	})
+
+	describe("a removal that fails for another reason than changed files", () => {
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		const failures: { code: string; kind: CloudFilesErrorKind; answer: { code: string; message?: string } }[] = [
+			{ code: "os", kind: "reply", answer: { code: "unknown", message: "FilenCloudFiles os" } },
+			{ code: "timeout", kind: "local", answer: { code: "timeout" } },
+			{ code: "helperUnavailable", kind: "local", answer: { code: "helperUnavailable" } },
+			{ code: "shuttingDown", kind: "reply", answer: { code: "helperUnavailable" } }
+		]
+
+		it("keeps the domain and the session on a disable, goes off, shows it held and tries it again", async () => {
+			for (const failure of failures) {
+				vi.useFakeTimers()
+
+				const { service, calls, fail, files, clearOwed, warnings, cloud, told } = setup({ windows: true })
+
+				await service.enable()
+				calls.length = 0
+				fail.add("removeDomain")
+				cloud.code = failure.code
+				cloud.kind = failure.kind
+
+				await expect(service.disable()).resolves.toEqual({ ok: false, error: failure.answer })
+				expect(calls).toEqual([`remove ${domain}`])
+				expect(clearOwed.data).toBeNull()
+				expect(files("7").data).toBeNull()
+				expect(told.held).toBe(0)
+				expect(warnings).toContain(
+					`file provider: domain removal held (FilenCloudFiles ${failure.code}); the domain and the session stay`
+				)
+				await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true })
+
+				fail.delete("removeDomain")
+				await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+				expect(calls).toEqual([`remove ${domain}`, `remove ${domain}`, `clear ${domain}`])
+				await expect(service.state()).resolves.not.toHaveProperty("held")
+				vi.useRealTimers()
+			}
+		})
+
+		it("keeps the domain on a sign-out or an app lock but clears the session at once, tells the user and tries it again", async () => {
+			for (const failure of failures) {
+				for (const end of ["signedOut", "pinChanged"] as const) {
+					vi.useFakeTimers()
+
+					const { service, calls, fail, files, clearOwed, cloud, told, state, infos } = setup({ windows: true })
+
+					await service.enable()
+					calls.length = 0
+					fail.add("removeDomain")
+					cloud.code = failure.code
+					cloud.kind = failure.kind
+
+					if (end === "signedOut") {
+						await service.signedOut("7")
+					} else {
+						state.pin = true
+						await service.pinChanged()
+					}
+
+					// The held root serves none of 7's files while 7 is signed out or locked.
+					expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+					expect(infos).toContain("file provider: held root's session cleared")
+					expect(clearOwed.data).toBeNull()
+					expect(files("7").data).toBeNull()
+					expect(told.held).toBe(1)
+
+					fail.delete("removeDomain")
+					await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+					expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`, `remove ${domain}`, `clear ${domain}`])
+					vi.useRealTimers()
+				}
+			}
+		})
+
+		it("clears the session of a disable's held root once the user signs out", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, cloud, infos } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			cloud.code = "os"
+			await service.disable()
+			calls.length = 0
+			await service.signedOut("7")
+
+			expect(calls).toEqual([`clear ${domain}`])
+			expect(infos).toContain("file provider: held root's session cleared")
+
+			fail.delete("removeDomain")
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			expect(calls).toEqual([`clear ${domain}`, `remove ${domain}`, `clear ${domain}`])
+		})
+
+		it("clears a session that did not go before the held root is tried again", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, cloud } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			fail.add("clearAuth")
+			cloud.code = "timeout"
+			cloud.kind = "local"
+			await service.signedOut("7")
+			expect(calls.slice(-2)).toEqual([`remove ${domain}`, `clear ${domain}`])
+			calls.length = 0
+
+			// Not cleared yet: the root is not tried with the session still there.
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			expect(calls).toEqual([`clear ${domain}`])
+
+			fail.delete("clearAuth")
+			fail.delete("removeDomain")
+			await vi.advanceTimersByTimeAsync(heldRetryDelay(1))
+			expect(calls).toEqual([`clear ${domain}`, `clear ${domain}`, `remove ${domain}`, `clear ${domain}`])
+		})
+
+		it("waits longer after each try, never starts the helper over itself, and waits while the helper is missing", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, cloud, told } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			cloud.code = "helperUnavailable"
+			cloud.kind = "local"
+			await service.signedOut("7")
+
+			const started = told.startOver
+
+			calls.length = 0
+
+			for (const tries of [0, 1, 2, 3, 4, 5]) {
+				await vi.advanceTimersByTimeAsync(heldRetryDelay(tries) - 1)
+				expect(calls).toHaveLength(tries)
+				await vi.advanceTimersByTimeAsync(1)
+				expect(calls).toHaveLength(tries + 1)
+			}
+
+			expect(heldRetryDelay(5)).toBe(HELD_SWITCH_OFF_RETRY_MAX_MS)
+			expect(told.startOver).toBe(started)
+
+			// Missing: nothing is asked of it until it is back.
+			told.helperMissing = true
+			calls.length = 0
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MAX_MS * 3)
+			expect(calls).toEqual([])
+			told.helperMissing = false
+			fail.delete("removeDomain")
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MAX_MS)
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		})
+
+		it("drops a try that fired while the user turned it on again", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, cloud, removeOwed, files } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			cloud.code = "os"
+			await service.disable()
+			fail.delete("removeDomain")
+
+			// The enable waits in its register when the held try fires, which queues behind it.
+			let open = (): void => undefined
+			const gate = new Promise<void>(resolve => {
+				open = resolve
+			})
+			const read = removeOwed.read
+
+			removeOwed.read = async () => {
+				await gate
+
+				return read()
+			}
+			calls.length = 0
+
+			const enabled = service.enable()
+
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			removeOwed.read = read
+			open()
+			await expect(enabled).resolves.toMatchObject({ ok: true, value: { enabled: true, userEnabled: true } })
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MAX_MS)
+
+			expect(calls).toEqual([`add ${domain}`, `push ${domain}`])
+			expect(files("7").data).not.toBeNull()
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+		})
+
+		it("answers the page's state while a held try waits on the helper", async () => {
+			vi.useFakeTimers()
+
+			const { service, fail, cloud, blocked } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			cloud.code = "os"
+			await service.signedOut("7")
+			await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true })
+
+			let finish = (): void => undefined
+
+			blocked.set(
+				"removeDomain",
+				new Promise(resolve => {
+					finish = resolve
+				})
+			)
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true })
+
+			fail.delete("removeDomain")
+			finish()
+			await vi.advanceTimersByTimeAsync(0)
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+		})
+	})
+
+	it("writes the switch off before a sign-out's or an app lock's teardown, so one cut short leaves it off", async () => {
+		for (const end of ["signedOut", "pinChanged"] as const) {
+			const { service, calls, files, blocked, state } = setup({ windows: true })
+			let finish = (): void => undefined
+
+			await service.enable()
+			calls.length = 0
+			blocked.set(
+				"removeDomain",
+				new Promise(resolve => {
+					finish = resolve
+				})
+			)
+
+			let done: Promise<void>
+
+			if (end === "signedOut") {
+				done = service.signedOut("7")
+			} else {
+				state.pin = true
+				done = service.pinChanged()
+			}
+
+			await vi.waitFor(() => {
+				expect(calls).toEqual([`remove ${domain}`])
+			})
+			expect(files("7").data).toBeNull()
+			finish()
+			await done
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		}
+	})
+
+	it("keeps the domain, the session and the switch when a disable would lose changed files, and refuses it", async () => {
+		const { service, calls, fail, files, clearOwed, warnings, told } = setup({ windows: true })
 
 		await service.enable()
 		calls.length = 0
 		fail.add("removeDomain")
 
 		await expect(service.disable()).resolves.toEqual({ ok: false, error: { code: "unsyncedChanges" } })
-		expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		expect(calls).toEqual([`remove ${domain}`])
 		expect(clearOwed.data).toBeNull()
-		expect(files("7").data).toBeNull()
-		expect(warnings).toContain("file provider: domain removal failed (FilenCloudFiles unsyncedChanges); the session is cleared anyway")
+		expect(files("7").data).not.toBeNull()
+		await expect(service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true })
+		expect(told.held).toBe(0)
+		expect(warnings).toContain("file provider: domain removal held (FilenCloudFiles unsyncedChanges); the domain and the session stay")
+	})
+
+	describe("a sign-out or an app lock that would lose changed files", () => {
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		it("goes off without clearing the session, tells the user, and is tried again until the domain goes", async () => {
+			for (const end of ["signedOut", "pinChanged"] as const) {
+				vi.useFakeTimers()
+
+				const { service, calls, fail, files, clearOwed, told, infos, state } = setup({ windows: true })
+
+				await service.enable()
+				calls.length = 0
+				fail.add("removeDomain")
+
+				if (end === "signedOut") {
+					await service.signedOut("7")
+				} else {
+					state.pin = true
+					await service.pinChanged()
+				}
+
+				expect(calls).toEqual([`remove ${domain}`])
+				expect(clearOwed.data).toBeNull()
+				expect(files("7").data).toBeNull()
+				expect(told.held).toBe(1)
+
+				// Still offline: held again, and tried again later.
+				await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+				expect(calls).toEqual([`remove ${domain}`, `remove ${domain}`])
+
+				// Each try that fails doubles the wait.
+				fail.delete("removeDomain")
+				await vi.advanceTimersByTimeAsync(heldRetryDelay(1) - 1)
+				expect(calls).toEqual([`remove ${domain}`, `remove ${domain}`])
+				await vi.advanceTimersByTimeAsync(1)
+				expect(calls).toEqual([`remove ${domain}`, `remove ${domain}`, `remove ${domain}`, `clear ${domain}`])
+				expect(infos).toContain("file provider: held switch-off done")
+				expect(told.held).toBe(1)
+
+				await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS * 3)
+				expect(calls).toHaveLength(4)
+				vi.useRealTimers()
+			}
+		})
+
+		it("is not tried again once the same user turns it on again", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			await service.signedOut("7")
+			fail.delete("removeDomain")
+			await service.enable()
+			calls.length = 0
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS * 2)
+
+			expect(calls).toEqual([])
+		})
 	})
 
 	it("owes a failed clear to the next registration, which pays it after adding the domain", async () => {
@@ -580,16 +1085,118 @@ describe("file provider service with the domain removed first (Windows)", () => 
 		expect(clearOwed.data).toBeNull()
 	})
 
-	it("owes the clear and reports the removal when both fail", async () => {
-		const { service, fail, clearOwed, cloud } = setup({ windows: true })
+	describe("another user's root held", () => {
+		afterEach(() => {
+			vi.useRealTimers()
+		})
 
-		await service.enable()
-		fail.add("removeDomain")
-		fail.add("clearAuth")
-		cloud.code = "shuttingDown"
+		it("refuses the next user's register as rootInUse and keeps trying the held removal", async () => {
+			vi.useFakeTimers()
 
-		await expect(service.disable()).resolves.toEqual({ ok: false, error: { code: "helperUnavailable" } })
-		expect(clearOwed.data).not.toBeNull()
+			const { service, calls, fail, files, told, state } = setup({ windows: true })
+			const other = domainIdentifier("8")
+
+			await service.enable()
+			fail.add("removeDomain")
+			await service.signedOut("7")
+			expect(told.held).toBe(1)
+
+			// User 8, who had it on, signs in: 7's root is still there, which the helper would refuse 8's register for.
+			await files("8").write(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+			state.session = { status: "present", blob: blob(8n) }
+			calls.length = 0
+			await service.sessionChanged(blob(8n))
+			await expect(service.enable()).resolves.toEqual({ ok: false, error: { code: "rootInUse" } })
+			expect(calls).toEqual([])
+			expect(told.held).toBe(1)
+			await expect(service.state()).resolves.toMatchObject({ held: true })
+
+			// Tried again later: still held, then gone, after which 8, who has it on, registers.
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			expect(calls).toEqual([`remove ${domain}`])
+			fail.delete("removeDomain")
+			await vi.advanceTimersByTimeAsync(heldRetryDelay(1))
+			expect(calls).toEqual([`remove ${domain}`, `remove ${domain}`, `clear ${domain}`, `add ${other}`, `push ${other}`])
+			await expect(service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true })
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+		})
+
+		it("holds the previous account's root across an account change, then registers the new account's", async () => {
+			for (const failure of [
+				{ code: "unsyncedChanges", kind: "reply" },
+				{ code: "os", kind: "reply" },
+				{ code: "timeout", kind: "local" }
+			] as const) {
+				vi.useFakeTimers()
+
+				const { service, calls, fail, files, told, state, cloud } = setup({ windows: true })
+				const other = domainIdentifier("8")
+
+				await service.enable()
+				await files("8").write(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+				fail.add("removeDomain")
+				cloud.code = failure.code
+				cloud.kind = failure.kind
+				calls.length = 0
+
+				// Another account signs in without a sign-out: 7's root cannot go yet, so 8's register is refused.
+				state.session = { status: "present", blob: blob(8n) }
+				await service.sessionChanged(blob(8n))
+
+				// 7's session stays only for changed files it alone can still fetch; else it goes at once, as 8 uses the PC.
+				const cleared = failure.code === "unsyncedChanges" ? [] : [`clear ${domain}`]
+
+				expect(calls).toEqual([`remove ${domain}`, ...cleared])
+				expect(told.held).toBe(1)
+				expect(files("7").data).toBeNull()
+				expect(files("8").data).not.toBeNull()
+				await expect(service.state()).resolves.toMatchObject({ enabled: true, held: true, failure: "rootInUse" })
+
+				// Tried again for 7, never with 8's session.
+				await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+				expect(calls).toEqual([`remove ${domain}`, ...cleared, `remove ${domain}`])
+				fail.delete("removeDomain")
+				await vi.advanceTimersByTimeAsync(heldRetryDelay(1))
+				expect(calls).toEqual([
+					`remove ${domain}`,
+					...cleared,
+					`remove ${domain}`,
+					`remove ${domain}`,
+					`clear ${domain}`,
+					`add ${other}`,
+					`push ${other}`
+				])
+				await expect(service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true })
+				await expect(service.state()).resolves.not.toHaveProperty("held")
+				await expect(service.state()).resolves.not.toHaveProperty("failure")
+				expect(told.held).toBe(1)
+				vi.useRealTimers()
+			}
+		})
+
+		it("tries a root the launch's sweep or a register could not unregister again later", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, told, state } = setup({ windows: true })
+
+			state.session = { status: "absent" }
+			told.unsettled = ["9"]
+			await service.launch()
+			await expect(service.state()).resolves.toMatchObject({ held: true })
+			expect(calls).toEqual([])
+
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			expect(calls).toEqual([`remove ${domainIdentifier("9")}`, `clear ${domainIdentifier("9")}`])
+			told.unsettled = []
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+			expect(told.held).toBe(0)
+
+			// A register refused for it arms the retry too.
+			told.unsettled = ["9"]
+			state.session = { status: "present", blob: blob(7n) }
+			await service.enable()
+			await expect(service.state()).resolves.toMatchObject({ held: true })
+		})
 	})
 
 	it("answers a helper that cannot list its roots as on but not registered", async () => {
@@ -598,15 +1205,109 @@ describe("file provider service with the domain removed first (Windows)", () => 
 		await service.enable()
 		fail.add("listDomains")
 		cloud.code = "helperUnavailable"
+		cloud.kind = "local"
 
 		await expect(service.state()).resolves.toEqual({
 			supported: true,
 			enabled: true,
 			lockBlocked: false,
 			userEnabled: null,
-			translocated: false
+			translocated: false,
+			failure: "helperUnavailable"
 		})
 		expect(warnings).toContain("file provider: domains not listed: FilenCloudFiles helperUnavailable")
+	})
+
+	it("tells why the root is not served: the launch's register that failed, until a register goes", async () => {
+		const { service, fail, cloud } = setup({ windows: true })
+
+		await service.enable()
+		await expect(service.state()).resolves.not.toHaveProperty("failure")
+		fail.add("addDomain")
+		cloud.code = "notNtfs"
+		await service.launch()
+		await expect(service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true, failure: "notNtfs" })
+
+		fail.delete("addDomain")
+		await service.launch()
+		await expect(service.state()).resolves.not.toHaveProperty("failure")
+
+		// Off, nothing is told.
+		fail.add("addDomain")
+		await service.launch()
+		await service.disable()
+		await expect(service.state()).resolves.not.toHaveProperty("failure")
+	})
+
+	it("tells a missing helper even while off, and refuses enabling without starting it", async () => {
+		const { service, told, calls, files } = setup({ windows: true })
+
+		told.helperMissing = true
+		await expect(service.state()).resolves.toMatchObject({ supported: true, enabled: false, failure: "extensionMissing" })
+		await expect(service.enable()).resolves.toEqual({ ok: false, error: { code: "extensionMissing" } })
+		expect(calls).toEqual([])
+		expect(files("7").data).toBeNull()
+	})
+
+	it("removes an owed domain before clearing its session", async () => {
+		const { service, calls, removeOwed } = setup({ windows: true })
+
+		await removeOwed.write(Buffer.from(JSON.stringify([domainIdentifier("7")])))
+		await service.launch()
+		expect(calls).toEqual([`remove ${domainIdentifier("7")}`, `clear ${domainIdentifier("7")}`])
+		expect(removeOwed.data).toBeNull()
+	})
+
+	it("reports an elevated run once the helper refused it, refuses enabling for the run and keeps the switch on", async () => {
+		const { service, fail, cloud, files, calls } = setup({ windows: true })
+
+		expect(await service.state()).not.toHaveProperty("elevated")
+		fail.add("addDomain")
+		cloud.code = "elevated"
+		cloud.kind = "fatal"
+
+		await expect(service.enable()).resolves.toEqual({ ok: false, error: { code: "elevated" } })
+		expect(files("7").data).not.toBeNull()
+		await expect(service.state()).resolves.toMatchObject({ enabled: true, userEnabled: null, elevated: true })
+
+		calls.length = 0
+		await expect(service.enable()).resolves.toEqual({ ok: false, error: { code: "elevated" } })
+		expect(calls).toEqual([])
+	})
+
+	it("reports a root served without File Explorer's entries while it is registered, on Windows only", async () => {
+		const { service, told } = setup({ windows: true })
+
+		told.unbranded = true
+		await expect(service.state()).resolves.not.toHaveProperty("unbranded")
+		await expect(service.enable()).resolves.toMatchObject({ ok: true, value: { userEnabled: true, unbranded: true } })
+		told.unbranded = false
+		await expect(service.state()).resolves.not.toHaveProperty("unbranded")
+
+		// macOS's service has no Windows dependency, so never the field.
+		const mac = setup()
+
+		await expect(mac.service.enable()).resolves.toMatchObject({ ok: true })
+		await expect(mac.service.state()).resolves.toEqual({
+			supported: true,
+			enabled: true,
+			lockBlocked: false,
+			userEnabled: true,
+			translocated: false
+		})
+	})
+
+	it("reports an elevated run the launch's registration met", async () => {
+		const { service, fail, cloud, files } = setup({ windows: true })
+
+		await service.enable()
+		fail.add("addDomain")
+		cloud.code = "elevated"
+		cloud.kind = "fatal"
+		await service.launch()
+
+		expect(files("7").data).not.toBeNull()
+		await expect(service.state()).resolves.toMatchObject({ elevated: true })
 	})
 
 	it("reports a helper code without a meaning of its own as unknown, with its code for the log", async () => {

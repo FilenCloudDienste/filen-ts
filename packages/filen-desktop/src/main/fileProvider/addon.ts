@@ -1,5 +1,6 @@
 import path from "node:path"
 import { nativeFilePath, type AddonPathContext } from "../native/addonPath.ts"
+import { cloudFilesHelperPath, MIN_WINDOWS_BUILD, windowsBuild } from "./cloudFiles/paths.ts"
 
 // The File Provider addon (native/fileProvider, built by scripts/buildFpAddon.ts). Every call settles off the JS thread.
 export interface FileProviderDomain {
@@ -33,8 +34,8 @@ export interface FileProviderError extends Error {
 
 export const ADDON_ERROR_DOMAIN = "FilenFileProvider"
 
-export interface FileProviderAddonContext extends Omit<AddonPathContext, "env"> {
-	// os.release(): the Darwin version.
+export interface FileProviderAddonContext extends AddonPathContext {
+	// os.release(): the Darwin version, or Windows's "10.0.<build>".
 	release: string
 	// The running executable, <bundle>.app/Contents/MacOS/<name>.
 	execPath: string
@@ -65,15 +66,45 @@ export function fileProviderAddonPath(ctx: FileProviderAddonContext): string | n
 	return nativeFilePath(ctx, "filen-fp.node")
 }
 
-// Loads the addon on first use only; null where File Provider is unsupported or the addon is missing.
-export function createFileProviderAddon(ctx: FileProviderAddonContext): () => FileProviderAddon | null {
+// Whether this system runs Filen in Finder (macOS 14 and later, with the extension and the addon) or Filen in File
+// Explorer (Windows 10 version 2004 and later); decided without loading or starting anything. A Windows install
+// without the helper is supported all the same, so the page tells it is missing (cloudFilesHelperMissing) rather than
+// hiding Filen in File Explorer as on an older Windows.
+export function fileProviderSupported(ctx: FileProviderAddonContext): boolean {
+	switch (ctx.platform) {
+		case "darwin":
+			return fileProviderAddonPath(ctx) !== null
+		case "win32":
+			return windowsBuild(ctx.release) >= MIN_WINDOWS_BUILD
+		default:
+			return false
+	}
+}
+
+// Windows: the helper's executable is not where it ships (a damaged install, or one an antivirus took).
+export function cloudFilesHelperMissing(ctx: FileProviderAddonContext): boolean {
+	return ctx.platform === "win32" && cloudFilesHelperPath(ctx) === null
+}
+
+// Loads the addon on first use only; null where it is unsupported or missing. On Windows `windows` builds the Cloud
+// Files addon, which starts no helper until its first call.
+export function createFileProviderAddon(
+	ctx: FileProviderAddonContext,
+	windows: () => FileProviderAddon = () => {
+		throw new Error("no Windows addon")
+	}
+): () => FileProviderAddon | null {
 	let addon: FileProviderAddon | null | undefined
 
 	return () => {
 		if (addon === undefined) {
-			const file = fileProviderAddonPath(ctx)
+			if (ctx.platform === "win32") {
+				addon = fileProviderSupported(ctx) ? windows() : null
+			} else {
+				const file = fileProviderAddonPath(ctx)
 
-			addon = file === null ? null : (ctx.load(file) as FileProviderAddon)
+				addon = file === null ? null : (ctx.load(file) as FileProviderAddon)
+			}
 		}
 
 		return addon

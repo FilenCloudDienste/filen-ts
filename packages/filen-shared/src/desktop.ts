@@ -1030,8 +1030,9 @@ export interface DesktopMounts {
 
 // Filen in Finder: the macOS File Provider extension (macOS 14 and later), one domain for the signed-in user. On Windows
 // 10 version 2004 and later the same contract drives Filen in File Explorer (a Cloud Files sync root kept by a helper
-// process), where `userEnabled` is true while the root is registered and `translocated` is always false. Elsewhere
-// `supported` is false and enabling is refused.
+// process), where `userEnabled` is true while the root is registered and `translocated` is always false; `elevated`,
+// `unbranded`, `held` and `failure` are never there on macOS. Elsewhere `supported` is false (on Windows, one older than
+// version 2004) and enabling is refused.
 export interface DesktopFileProviderState {
 	supported: boolean
 	// Switched on for the signed-in user.
@@ -1042,6 +1043,23 @@ export interface DesktopFileProviderState {
 	userEnabled: boolean | null
 	// The app runs from a translocated copy or a disk image, where macOS refuses the extension; enabling is refused.
 	translocated: boolean
+	// Windows: the app runs as administrator (a UAC prompt accepted, the built-in Administrator, UAC off), where the
+	// helper refuses to serve a sync root; enabling is refused for the run, and a switch left on serves again on the next
+	// start that is not elevated. Present (true) once the helper refused to start in this run, absent before.
+	elevated?: boolean
+	// Windows: the root is served, but File Explorer's entries for it could not be written (another Windows account may
+	// own them), so it shows without status icons and pin commands. Present (true) while the helper says so, absent
+	// otherwise.
+	unbranded?: boolean
+	// Windows: a switch-off (or the removal of another account's root left behind) is held, as the helper could not
+	// remove the root yet: some changes in it could not be uploaded or downloaded yet (offline), or the helper failed. The
+	// root stays in File Explorer, served with the session it had, until a later try removes it (every few minutes while
+	// the app runs, and at the next start). Present (true) while one is held, absent otherwise.
+	held?: boolean
+	// Windows: why Filen in File Explorer does not run: `extensionMissing` while the helper is not in the install (always,
+	// and enabling is refused), else, while switched on, the code of the last try in this run to register or list the
+	// root that failed (an elevated run's but, which `elevated` tells). Absent once a register went or it is off.
+	failure?: DesktopFileProviderErrorCode
 }
 
 export type DesktopFileProviderErrorCode =

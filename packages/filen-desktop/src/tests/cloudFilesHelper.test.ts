@@ -633,7 +633,8 @@ describe("createCloudFilesHelper", () => {
 				privateKey: markers.privateKey,
 				apiKey: markers.apiKey,
 				authVersion: 2
-			})
+			}),
+			"win32"
 		)!
 		const secrets = [markers.email, markers.apiKey, markers.privateKey, "MARKERmaster0003", "MARKERmaster0004"]
 		const outcomes: unknown[] = []

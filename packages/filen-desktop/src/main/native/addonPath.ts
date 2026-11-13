@@ -12,10 +12,15 @@ export interface AddonPathContext {
 }
 
 // A file of build/native/<os>-<arch>: shipped beside the asar when packaged, else the staged copy. null when there is none.
-export function nativeFilePath(ctx: Omit<AddonPathContext, "env">, file: string): string | null {
+// Joined with the host's separators unless `paths` names a system's (path.win32 for a file only Windows runs).
+export function nativeFilePath(
+	ctx: Omit<AddonPathContext, "env">,
+	file: string,
+	paths: Pick<path.PlatformPath, "join"> = path
+): string | null {
 	const candidate = ctx.packaged
-		? path.join(ctx.resourcesPath, "native", file)
-		: path.join(ctx.appPath, "build", "native", stagedDirName(ctx.platform, ctx.arch), file)
+		? paths.join(ctx.resourcesPath, "native", file)
+		: paths.join(ctx.appPath, "build", "native", stagedDirName(ctx.platform, ctx.arch), file)
 
 	return ctx.exists(candidate) ? candidate : null
 }

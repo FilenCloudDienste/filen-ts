@@ -82,6 +82,11 @@ describe("fileProviderSwitchLocked", () => {
 		expect(fileProviderSwitchLocked({ ...ON, lockBlocked: true, translocated: true }, null)).toBe(false)
 		expect(fileProviderSwitchLocked({ ...OFF, supported: false }, null)).toBe(true)
 	})
+
+	it("keeps it from going on in an elevated run on Windows, but lets it go off", () => {
+		expect(fileProviderSwitchLocked({ ...OFF, elevated: true }, null)).toBe(true)
+		expect(fileProviderSwitchLocked({ ...ON, userEnabled: null, elevated: true }, null)).toBe(false)
+	})
 })
 
 describe("fileProviderCallouts", () => {
@@ -106,6 +111,21 @@ describe("fileProviderCallouts", () => {
 		])
 	})
 
+	it("tells an elevated run on Windows in place of a failed registration, without repeating its refusal", () => {
+		expect(fileProviderCallouts({ ...ON, userEnabled: null, elevated: true }, null, null)).toEqual(["elevated"])
+		expect(fileProviderCallouts({ ...OFF, elevated: true }, null, "elevated")).toEqual(["elevated"])
+		expect(fileProviderCallouts({ ...OFF, elevated: true }, null, "timeout")).toEqual(["elevated", "error"])
+		expect(fileProviderStatus({ ...ON, userEnabled: null, elevated: true }, null, null)).toBe("error")
+	})
+
+	it("tells a root on Windows served without File Explorer's entries, only while it is on and nothing else is told", () => {
+		expect(fileProviderCallouts({ ...ON, unbranded: true }, null, null)).toEqual(["unbranded"])
+		expect(fileProviderStatus({ ...ON, unbranded: true }, null, null)).toBe("on")
+		expect(fileProviderCallouts({ ...ON, unbranded: true }, null, "timeout")).toEqual(["error"])
+		expect(fileProviderCallouts({ ...ON, unbranded: true }, "disable", null)).toEqual([])
+		expect(fileProviderCallouts({ ...ON, userEnabled: null, unbranded: true }, null, null)).toEqual(["notRegistered"])
+	})
+
 	it("tells a failure over the System Settings switch, and nothing but the blockers while a call runs", () => {
 		expect(fileProviderCallouts({ ...ON, userEnabled: false }, null, "unknown")).toEqual(["error"])
 		expect(fileProviderCallouts({ ...ON, userEnabled: false, lockBlocked: true }, "disable", "unknown")).toEqual(["lockBlocked"])
@@ -113,11 +133,13 @@ describe("fileProviderCallouts", () => {
 
 	it("has a tone for every callout and a string for every one with its own text", () => {
 		expect(Object.keys(FILE_PROVIDER_CALLOUT_TONE).sort()).toEqual([
+			"elevated",
 			"error",
 			"lockBlocked",
 			"needsEnabling",
 			"notRegistered",
-			"translocated"
+			"translocated",
+			"unbranded"
 		])
 
 		for (const key of Object.values(FILE_PROVIDER_CALLOUT_KEY)) {

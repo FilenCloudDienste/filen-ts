@@ -127,6 +127,25 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellNotifyResticStopped: "The restic server stopped. Open Filen to see why.",
 	/** Notification: the local NFS server stopped. */
 	shellNotifyNfsStopped: "The NFS server stopped. Open Filen to see why.",
+	/** Notification (Windows): switching Filen in File Explorer off or signing out kept one item that had not synced. */
+	shellCloudFilesKept_one: "{{count}} item that had not finished syncing was kept beside your Filen directory.",
+	/** Notification (Windows): switching Filen in File Explorer off or signing out kept several items that had not synced. */
+	shellCloudFilesKept_other: "{{count}} items that had not finished syncing were kept beside your Filen directory.",
+	/** Notification (Windows): signing out or the app lock switched Filen in File Explorer off, but Filen could not remove the Filen directory from File Explorer yet. */
+	shellCloudFilesSwitchOffHeld:
+		"Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. Until it's gone, anyone using this Windows account can open the files in it.",
+	/** Notification (Windows): one file in the Filen directory changed on this PC and in the drive at once; the drive's version kept the name. */
+	shellCloudFilesConflicts_one:
+		"{{count}} item in your Filen directory was changed on this PC and in your drive at once. Both are kept: your copy from this PC is beside it under a new name.",
+	/** Notification (Windows): several files in the Filen directory changed on this PC and in the drive at once. */
+	shellCloudFilesConflicts_other:
+		"{{count}} items in your Filen directory were changed on this PC and in your drive at once. Both versions of each are kept: your copies from this PC are beside them under new names.",
+	/** Notification (Windows): one item in the Filen directory was removed from the drive elsewhere but held changes from this PC, so it was kept and uploaded again. */
+	shellCloudFilesKeptLocal_one:
+		"{{count}} item in your Filen directory was removed from your drive, but it held changes from this PC that weren't uploaded yet. It was kept and is uploaded again.",
+	/** Notification (Windows): several items in the Filen directory were removed from the drive elsewhere but held changes from this PC. */
+	shellCloudFilesKeptLocal_other:
+		"{{count}} items in your Filen directory were removed from your drive, but they held changes from this PC that weren't uploaded yet. They were kept and are uploaded again.",
 	/** Dialog title when signing out while the network drive still uploads. */
 	shellSignOutUploadingTitle: "The network drive is still uploading",
 	/** Dialog body when signing out while one file still uploads from the network drive. */

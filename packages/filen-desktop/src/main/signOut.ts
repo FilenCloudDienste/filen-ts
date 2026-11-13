@@ -61,6 +61,9 @@ export interface SignOutDeps {
 	remove(target: string): Promise<void>
 	// What wipeProfileBeforeReady did in this launch.
 	profile(): ProfileOutcome
+	// Windows: how long the wipe waits for the file provider's teardown (FILE_PROVIDER_WAIT_MS); absent, it waits for it
+	// however long it takes.
+	fileProviderWaitMs?: number
 	log: { info(message: string): void; warn(message: string): void }
 }
 
@@ -78,6 +81,12 @@ export interface SignOut {
 	// deletes what the new session writes. Never rejects.
 	signedIn(userId: string): Promise<void>
 }
+
+// How long a sign-out on Windows waits for the file provider's teardown before the wipe goes on without it: it
+// unregisters the Cloud Files root there, which may fetch what changed files lack, for minutes; the wipe touches none of
+// its files (they live under LOCALAPPDATA, not userData), and the teardown finishes behind it, or the next launch's
+// sweep does.
+export const FILE_PROVIDER_WAIT_MS = 60_000
 
 // Node retries EBUSY, EPERM, EMFILE, ENFILE and ENOTEMPTY with a linear backoff: about 3 s in all.
 const REMOVE_RETRIES = 5
@@ -315,10 +324,41 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 		}
 	}
 
+	// Windows: the file provider's teardown, waited for up to `waitMs`; past that it goes on behind the wipe.
+	async function fileProviderAtMost(user: string | null, waitMs: number): Promise<void> {
+		let timer: NodeJS.Timeout | undefined
+		const step = steps.fileProvider(user).then(
+			() => true,
+			(error: unknown) => {
+				log.warn(`sign-out: file provider failed: ${errorCode(error)}`)
+
+				return true
+			}
+		)
+		const done = await Promise.race([
+			step,
+			new Promise<false>(resolve => {
+				timer = setTimeout(() => {
+					resolve(false)
+				}, waitMs)
+			})
+		])
+
+		clearTimeout(timer)
+
+		if (!done) {
+			log.warn("sign-out: the file provider is still tearing down; the wipe goes on")
+		}
+	}
+
 	async function run(userId: string | null): Promise<void> {
 		const user = userId !== null && !(userIdSchema(userId) instanceof type.errors) ? userId : null
 
-		await attempt("file provider", () => steps.fileProvider(user))
+		if (deps.fileProviderWaitMs === undefined) {
+			await attempt("file provider", () => steps.fileProvider(user))
+		} else {
+			await fileProviderAtMost(user, deps.fileProviderWaitMs)
+		}
 
 		const mountsCleared = user !== null && (await attempt("mounts", () => steps.mounts(user))) === true
 

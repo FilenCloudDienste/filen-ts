@@ -56,11 +56,16 @@ export const FILE_PROVIDER_STATUS_TONE: Record<FileProviderStatus, RoleTone> = {
 // The switch waits for the first read and for a call in flight; turning it on waits for the app lock to go and for
 // the app to run from Applications. Turning it off is always possible.
 export function fileProviderSwitchLocked(state: DesktopFileProviderState | null, pending: FileProviderPending): boolean {
-	return state === null || pending !== null || !state.supported || (!state.enabled && (state.lockBlocked || state.translocated))
+	return (
+		state === null ||
+		pending !== null ||
+		!state.supported ||
+		(!state.enabled && (state.lockBlocked || state.translocated || state.elevated === true))
+	)
 }
 
 // What the card explains under it, most fundamental first.
-export type FileProviderCallout = "translocated" | "lockBlocked" | "needsEnabling" | "notRegistered" | "error"
+export type FileProviderCallout = "translocated" | "elevated" | "lockBlocked" | "needsEnabling" | "notRegistered" | "unbranded" | "error"
 
 export function fileProviderCallouts(
 	state: DesktopFileProviderState | null,
@@ -77,6 +82,10 @@ export function fileProviderCallouts(
 		callouts.push("translocated")
 	}
 
+	if (state.elevated === true) {
+		callouts.push("elevated")
+	}
+
 	if (state.lockBlocked) {
 		callouts.push("lockBlocked")
 	}
@@ -86,7 +95,10 @@ export function fileProviderCallouts(
 	}
 
 	// A refusal its own callout already explains is not told twice.
-	const explained = (error === "translocated" && state.translocated) || (error === "appLocked" && state.lockBlocked)
+	const explained =
+		(error === "translocated" && state.translocated) ||
+		(error === "elevated" && state.elevated === true) ||
+		(error === "appLocked" && state.lockBlocked)
 
 	if (error !== null) {
 		if (!explained) {
@@ -94,8 +106,12 @@ export function fileProviderCallouts(
 		}
 	} else if (state.enabled && state.userEnabled === false) {
 		callouts.push("needsEnabling")
-	} else if (state.enabled && state.userEnabled === null) {
+	} else if (state.enabled && state.userEnabled === null && state.elevated !== true) {
+		// Not registered because the app runs elevated is told by its own callout.
 		callouts.push("notRegistered")
+	} else if (state.enabled && state.userEnabled === true && state.unbranded === true) {
+		// Windows: served, without File Explorer's status icons and pin commands.
+		callouts.push("unbranded")
 	}
 
 	return callouts
@@ -103,18 +119,22 @@ export function fileProviderCallouts(
 
 export const FILE_PROVIDER_CALLOUT_TONE: Record<FileProviderCallout, DesktopCalloutTone> = {
 	translocated: "warning",
+	elevated: "warning",
 	lockBlocked: "info",
 	needsEnabling: "warning",
 	notRegistered: "error",
+	unbranded: "info",
 	error: "error"
 }
 
 // The text of every callout but `error`, which tells its error's own.
 export const FILE_PROVIDER_CALLOUT_KEY: Record<Exclude<FileProviderCallout, "error">, MountsKey> = {
 	translocated: "finderTranslocated",
+	elevated: "explorerErrorElevated",
 	lockBlocked: "finderLockBlocked",
 	needsEnabling: "finderNeedsEnabling",
-	notRegistered: "finderNotRegistered"
+	notRegistered: "finderNotRegistered",
+	unbranded: "explorerUnbranded"
 }
 
 export const FILE_PROVIDER_ERROR_KEY: Record<DesktopFileProviderErrorCode, MountsKey> = {

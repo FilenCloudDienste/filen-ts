@@ -59,7 +59,21 @@ import { createQuitAfterDrag } from "./dragOut/quit.ts"
 import { createDragOutService, type DragOutNative } from "./dragOut/service.ts"
 import { DragSessions } from "./dragOut/session.ts"
 import { createDragTemp } from "./dragOut/temp.ts"
-import { createFileProviderAddon, type FileProviderAddonContext, fileProviderAddonPath } from "./fileProvider/addon.ts"
+import {
+	cloudFilesHelperMissing,
+	createFileProviderAddon,
+	type FileProviderAddonContext,
+	fileProviderSupported as fileProviderSupportedOn
+} from "./fileProvider/addon.ts"
+import { type CloudFilesAddon, type CloudFilesNotice, createCloudFilesAddon, sweepAtLaunch } from "./fileProvider/cloudFiles/addon.ts"
+import { cloudFilesHelperEnvironment, spawnHelperProcess } from "./fileProvider/cloudFiles/helper.ts"
+import {
+	CLOUD_FILES_DISPLAY_NAME,
+	cloudFilesDirs,
+	cloudFilesHelperPath,
+	cloudFilesIcon,
+	CLOUD_FILES_EXE
+} from "./fileProvider/cloudFiles/paths.ts"
 import { registerFileProviderIpc } from "./fileProvider/ipc.ts"
 import { createFileProviderService, runsTranslocated } from "./fileProvider/service.ts"
 import { createFileProviderStore } from "./fileProvider/store.ts"
@@ -116,12 +130,19 @@ import { isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { registerAppProtocol, registerDevProxy } from "./serve.ts"
-import { createSessionEnd, shouldConfirmQuit, unloadGuardAsks } from "./quitConfirm.ts"
+import { createSessionEnd, shouldConfirmQuit, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
 import { redact } from "./redact.ts"
 import { registerSessionRecoveryIpc, sessionDiscarder, type VaultDependent } from "./sessionRecovery.ts"
 import { registerBrowserCacheIpc, sessionBrowserCache } from "./browserCache.ts"
 import { fileThirdPartyNotices, registerThirdPartyNoticesIpc } from "./thirdPartyNotices.ts"
-import { createSignOut, deleteProfileStorage, type ProfileOutcome, removeTree, wipeProfileBeforeReady } from "./signOut.ts"
+import {
+	createSignOut,
+	deleteProfileStorage,
+	FILE_PROVIDER_WAIT_MS,
+	type ProfileOutcome,
+	removeTree,
+	wipeProfileBeforeReady
+} from "./signOut.ts"
 import { parseSessionBlob } from "@filen/shared/session"
 import {
 	createSessionVault,
@@ -315,6 +336,7 @@ const signOutFlow = createSignOut({
 	marker: atomicFile(signOutMarkerPath),
 	remove: removeTree,
 	profile: () => profileWipe,
+	...(PLATFORM === "win32" ? { fileProviderWaitMs: FILE_PROVIDER_WAIT_MS } : {}),
 	log: { info, warn }
 })
 // Set before ready, once this instance holds the single-instance lock; see wipeProfileBeforeReady.
@@ -908,7 +930,8 @@ const mountsService = createMountsService({
 const FILE_PROVIDER_SETTINGS_URL = "x-apple.systempreferences:com.apple.ExtensionsPreferences"
 const CLOUD_STORAGE = path.join(os.homedir(), "Library", "CloudStorage")
 
-// Filen in Finder (macOS 14 and later): the addon loads only for a user who has it on, or to switch it off.
+// Filen in Finder (macOS 14 and later) and Filen in File Explorer (Windows 10 version 2004 and later): the addon loads,
+// or the helper starts, only for a user who has it on, or to switch it off.
 const fileProviderContext: FileProviderAddonContext = {
 	...nativeFiles,
 	release: os.release(),
@@ -918,14 +941,11 @@ const fileProviderContext: FileProviderAddonContext = {
 let fileProviderSupport: boolean | undefined
 
 function fileProviderSupported(): boolean {
-	return (fileProviderSupport ??= fileProviderAddonPath(fileProviderContext) !== null)
+	return (fileProviderSupport ??= fileProviderSupportedOn(fileProviderContext))
 }
 
-const fileProvider = createFileProviderService({
-	supported: fileProviderSupported,
-	addon: createFileProviderAddon(fileProviderContext),
-	vault: sessionVault,
-	store: createFileProviderStore(userId => {
+const fileProviderStore = createFileProviderStore(
+	userId => {
 		const file = atomicFile(path.join(mountsRoot, userId, "fileProvider.json"))
 
 		return {
@@ -935,11 +955,166 @@ const fileProvider = createFileProviderService({
 				await file.write(data)
 			}
 		}
-	}, warn),
+	},
+	warn,
+	{ rereadUnreadable: PLATFORM === "win32" }
+)
+
+// Windows: the sync root in the home directory, the helper's state and the users' data in the non-roaming app data.
+const cloudFilesPaths = cloudFilesDirs({
+	home: app.getPath("home"),
+	localAppData: process.env["LOCALAPPDATA"],
+	name: identity.name,
+	userData: identity.userData
+})
+let cloudFiles: CloudFilesAddon | null = null
+
+// The kept notifications shown, held until clicked or closed: one reply may report several, and a notification
+// nothing holds may be collected with its click handler.
+const cloudFilesKeptNotifications = new Set<Notification>()
+
+// Items an unregister kept, renamed aside: always told, as they are the user's only copy of those changes. Without
+// notifications, the folder they are in is opened instead, as the helper forgets a report once main read it.
+function notifyCloudFilesKept(kept: { count: number; path: string }): void {
+	if (!Notification.isSupported()) {
+		warn("cloud-files: notifications are not supported; opening where the kept items are")
+		void shell.openPath(kept.path)
+
+		return
+	}
+
+	const shown = new Notification({ title: "Filen", body: shellPlural("shellCloudFilesKept", kept.count) })
+
+	cloudFilesKeptNotifications.add(shown)
+	shown.on("click", () => {
+		cloudFilesKeptNotifications.delete(shown)
+		void shell.openPath(kept.path)
+	})
+	shown.on("close", () => {
+		cloudFilesKeptNotifications.delete(shown)
+	})
+	shown.show()
+}
+
+// A switch-off the helper held back, as it would delete changed files not downloaded yet: told, as the user expects
+// Filen in File Explorer gone.
+function notifyCloudFilesHeld(): void {
+	if (!Notification.isSupported()) {
+		warn("cloud-files: notifications are not supported; the held switch-off is not told")
+
+		return
+	}
+
+	const shown = new Notification({ title: "Filen", body: shellText("shellCloudFilesSwitchOffHeld") })
+
+	cloudFilesKeptNotifications.add(shown)
+	shown.on("close", () => {
+		cloudFilesKeptNotifications.delete(shown)
+	})
+	shown.on("click", () => {
+		cloudFilesKeptNotifications.delete(shown)
+	})
+	shown.show()
+}
+
+// Conflict copies and kept items in the served root, as the addon gathers them: told, a click opens the Filen
+// directory. Without notifications they are in the log's counts only.
+function notifyCloudFilesNoticed(notice: CloudFilesNotice): void {
+	if (!Notification.isSupported()) {
+		warn("cloud-files: notifications are not supported; conflict copies and kept items are not told")
+
+		return
+	}
+
+	const bodies = [
+		...(notice.conflicts > 0 ? [shellPlural("shellCloudFilesConflicts", notice.conflicts)] : []),
+		...(notice.kept > 0 ? [shellPlural("shellCloudFilesKeptLocal", notice.kept)] : [])
+	]
+
+	for (const body of bodies) {
+		const shown = new Notification({ title: "Filen", body })
+
+		cloudFilesKeptNotifications.add(shown)
+		shown.on("click", () => {
+			cloudFilesKeptNotifications.delete(shown)
+			void shell.openPath(cloudFilesPaths.root)
+		})
+		shown.on("close", () => {
+			cloudFilesKeptNotifications.delete(shown)
+		})
+		shown.show()
+	}
+}
+
+function cloudFilesAddon(): CloudFilesAddon {
+	return (cloudFiles ??= createCloudFilesAddon({
+		helper: {
+			command: () => ({
+				file: cloudFilesHelperPath(fileProviderContext) ?? path.join(process.resourcesPath, "native", CLOUD_FILES_EXE),
+				args: ["--state-dir", cloudFilesPaths.state]
+			}),
+			spawn: (file, args) => spawnHelperProcess(file, args, cloudFilesHelperEnvironment(process.env, { packaged: app.isPackaged })),
+			log: { info, warn },
+			now: Date.now
+		},
+		root: cloudFilesPaths.root,
+		branding: { displayName: CLOUD_FILES_DISPLAY_NAME, icon: cloudFilesIcon(fileProviderContext, warn) },
+		base: cloudFilesPaths.base,
+		stateDir: cloudFilesPaths.state,
+		dataDir: cloudFilesPaths.data,
+		rootConflict: () => Promise.resolve(false),
+		onKept: notifyCloudFilesKept,
+		onNoticed: notifyCloudFilesNoticed,
+		fs: {
+			mtimeMs: async file => {
+				try {
+					return (await stat(file)).mtimeMs
+				} catch (error) {
+					if (errorCode(error) === "ENOENT") {
+						return null
+					}
+
+					throw error
+				}
+			},
+			listDirs: async dir => {
+				try {
+					return (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name)
+				} catch (error) {
+					if (errorCode(error) === "ENOENT") {
+						return []
+					}
+
+					throw error
+				}
+			},
+			removeDir: dir => rm(dir, { recursive: true, force: true })
+		},
+		swept: atomicFile(path.join(userDataPath, "cloudFiles.swept")),
+		log: { info, warn }
+	}))
+}
+
+// Windows, before the launch registers anything: roots an elevated uninstall or an unfinished sign-out left.
+async function sweepCloudFiles(): Promise<void> {
+	if (PLATFORM !== "win32" || !fileProviderSupported() || cloudFilesHelperMissing(fileProviderContext)) {
+		return
+	}
+
+	await sweepAtLaunch({ vault: sessionVault, store: fileProviderStore, sweep: keepUser => cloudFilesAddon().sweep(keepUser) })
+}
+
+const fileProvider = createFileProviderService({
+	supported: fileProviderSupported,
+	addon: createFileProviderAddon(fileProviderContext, cloudFilesAddon),
+	vault: sessionVault,
+	store: fileProviderStore,
 	clearOwed: atomicFile(path.join(userDataPath, "fileProvider.clearOwed")),
 	removeOwed: atomicFile(path.join(userDataPath, "fileProvider.removeOwed")),
 	pinSet: () => appLock?.status().enabled ?? true,
+	// isInApplicationsFolder exists on macOS only.
 	translocated: () =>
+		PLATFORM === "darwin" &&
 		runsTranslocated({ packaged: app.isPackaged, inApplications: app.isInApplicationsFolder(), appPath: app.getAppPath() }),
 	cloudStorage: {
 		root: CLOUD_STORAGE,
@@ -958,7 +1133,22 @@ const fileProvider = createFileProviderService({
 		}
 	},
 	openPath: target => shell.openPath(target),
-	openSettings: () => shell.openExternal(FILE_PROVIDER_SETTINGS_URL),
+	...(PLATFORM === "win32"
+		? {
+				windows: {
+					startOver: () => {
+						cloudFilesAddon().retry()
+					},
+					onSwitchOffHeld: notifyCloudFilesHeld,
+					unbranded: () => cloudFiles?.unbranded() ?? false,
+					unsettledRoots: () => cloudFiles?.unsettledRoots() ?? [],
+					revealDirectory: () => Promise.resolve(existsSync(cloudFilesPaths.root) ? cloudFilesPaths.root : null),
+					helperMissing: () => cloudFilesHelperMissing(fileProviderContext)
+				}
+			}
+		: {}),
+	// Windows has no settings of its own for a sync root.
+	openSettings: () => (PLATFORM === "darwin" ? shell.openExternal(FILE_PROVIDER_SETTINGS_URL) : Promise.resolve()),
 	log: { info, warn }
 })
 
@@ -1832,13 +2022,17 @@ if (!instanceLock.held) {
 		dragOut.quit()
 		assistantService.stop()
 
-		if (nativeSupervisor.active()) {
-			event.preventDefault()
-			info("quit: stopping the native host")
-			void nativeSupervisor.stop().finally(() => {
-				info("quit: native host stopped")
-				app.quit()
+		if (
+			stopBeforeQuit({
+				nativeHost: nativeSupervisor,
+				cloudFiles,
+				info,
+				quit: () => {
+					app.quit()
+				}
 			})
+		) {
+			event.preventDefault()
 
 			return
 		}
@@ -2176,7 +2370,13 @@ if (!instanceLock.held) {
 		const result = await (await appLockLoading).set(valid[0], valid[1])
 
 		if (result.ok) {
-			await fileProvider.pinChanged()
+			// Windows: the teardown waits for the helper's unregister, which may fetch changed files first (up to its
+			// timeout), so the lock is answered without it; a state read queues behind it and answers what it left.
+			if (PLATFORM === "win32") {
+				void fileProvider.pinChanged()
+			} else {
+				await fileProvider.pinChanged()
+			}
 		}
 
 		lockChanged()
@@ -2346,7 +2546,16 @@ if (!instanceLock.held) {
 
 			started = true
 			nativeSupervisor.ensure("launch")
-			void fileProvider.launch()
+			// Windows: the roots an earlier run left go before the launch registers anything.
+			if (PLATFORM === "win32") {
+				void sweepCloudFiles()
+					.catch((error: unknown) => {
+						warn(`cloud-files: sweep failed: ${errorCode(error)}`)
+					})
+					.then(() => fileProvider.launch())
+			} else {
+				void fileProvider.launch()
+			}
 
 			const openedAtLogin = PLATFORM === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin
 

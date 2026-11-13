@@ -69,6 +69,9 @@ export const mounts = {
 	/** Error — the app runs as administrator */
 	explorerErrorElevated:
 		"Filen in File Explorer doesn't run while Filen runs as administrator. Start Filen without administrator rights to use it. On an account where every app runs as administrator (User Account Control off, or the built-in Administrator account), it isn't available.",
+	/** Callout — Filen in File Explorer works, but Windows did not take its status icons and commands */
+	explorerUnbranded:
+		"Filen in File Explorer works, but without its status icons and its commands to keep files on this device. Another account on this computer may have set it up first.",
 	/** Error — the File Explorer helper isn't running or keeps failing */
 	explorerErrorHelperUnavailable: "Filen in File Explorer stopped working. Turn it off and on again, or restart Filen.",
 

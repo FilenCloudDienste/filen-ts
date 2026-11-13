@@ -1,0 +1,576 @@
+import path from "node:path"
+import { type AtomicFile, errorCode } from "../../atomicFile.ts"
+import { serialQueue } from "../../../shared/serial.ts"
+import type { FileProviderAddon, FileProviderDomain } from "../addon.ts"
+import { domainIdentifier, fileProviderAuth } from "../authFile.ts"
+import type { FileProviderStore } from "../store.ts"
+import type { SessionRead } from "../../../shared/channels.ts"
+import { CloudFilesError } from "./errors.ts"
+import { type CloudFilesHelper, type CloudFilesHelperDeps, createCloudFilesHelper, type HelperCall, type HelperRequest } from "./helper.ts"
+import type { CloudFilesIcon } from "./paths.ts"
+import {
+	type CloudFilesEvent,
+	type CloudFilesKeptEarlier,
+	type CloudFilesRootEntry,
+	type CloudFilesUnregisterReport,
+	isUserId
+} from "./protocol.ts"
+
+// What getState may take to answer the sign-out's question: the helper walks the root first.
+export const PENDING_UPLOADS_WAIT_MS = 5000
+
+// How long the conflict copies and kept items of a burst are gathered before the user is told, and the least time between
+// two such notices: a sync that keeps many items tells them in one.
+export const NOTICE_BATCH_MS = 10_000
+export const NOTICE_GAP_MS = 60_000
+
+// What the helper kept beside the drive's version since the last notice: conflict copies (`conflicts`), and items and
+// directories the drive removed that held changes not uploaded yet, uploaded again (`kept`).
+export interface CloudFilesNotice {
+	conflicts: number
+	kept: number
+}
+
+// `<key> <count>` for each key, in the order first seen.
+function countsOf(keys: readonly string[]): string {
+	const counts = new Map<string, number>()
+
+	for (const key of keys) {
+		counts.set(key, (counts.get(key) ?? 0) + 1)
+	}
+
+	return [...counts].map(([key, count]) => `${key} ${count}`).join(", ")
+}
+
+export interface CloudFilesAddonDeps {
+	// The helper's process and log; its restart and event hooks are the addon's.
+	helper: Omit<CloudFilesHelperDeps, "keepAlive" | "replay" | "onEvent">
+	// The sync root every user's drive appears in.
+	root: string
+	// What File Explorer shows for the root, named in every register: its name, and its icon when there is one (else the
+	// system's cloud icon).
+	branding: { displayName: string; icon: CloudFilesIcon | null }
+	// `<LOCALAPPDATA>\@filen\desktop\cloud-files`, holding the state directory and the data directories.
+	base: string
+	stateDir: string
+	dataDir(userId: string): string
+	// True when the root lies inside or around a sync pair or the network drive, which enabling refuses.
+	rootConflict(): Promise<boolean>
+	// unregister kept what had not reached the drive, renamed aside to `path`; once per report, also one the helper
+	// reports again after a restart.
+	onKept(kept: { count: number; path: string }): void
+	// Conflict copies and kept items in the served root, gathered (NOTICE_BATCH_MS) and at most one notice per
+	// NOTICE_GAP_MS; never one with nothing in it.
+	onNoticed(notice: CloudFilesNotice): void
+	fs: {
+		// null when the file is not there.
+		mtimeMs(file: string): Promise<number | null>
+		// The names of the directories in `dir`; [] when it is not there.
+		listDirs(dir: string): Promise<string[]>
+		removeDir(dir: string): Promise<void>
+	}
+	// The mtime of the helper's roots.json after a sweep that left nothing to do; while it is unchanged, the launch's
+	// sweep starts no helper.
+	swept: AtomicFile
+	log: { info(message: string): void; warn(message: string): void }
+}
+
+export interface CloudFilesAddon extends FileProviderAddon {
+	readonly teardownOrder: "removeDomainFirst"
+	// How many items in the root hold what the drive does not have yet; 0 when no helper runs or no root is registered,
+	// null when the helper cannot say (registered but not serving, still looking at the root, busy with another request
+	// past the wait), which may mean some.
+	pendingUploads(): Promise<number | null>
+	// Unregisters every root but `keepUser`'s the helper's index still names (an elevated uninstall's, a failed
+	// teardown's) and deletes data directories it does not know. For a launch without a user who has it on (addDomain
+	// does the same for one who has); runs before anything else the addon does then.
+	sweep(keepUser: string | null): Promise<void>
+	// The helper serves the root but could not write File Explorer's entries for it (another Windows account may own
+	// them): it shows without status icons and pin commands. As the last register or setAuth reply that said.
+	unbranded(): boolean
+	// The other users whose root the launch's sweep or a register found and could not unregister in this run, until an
+	// unregister of it goes: the helper refuses another user's register while one is there.
+	unsettledRoots(): string[]
+	// A helper runs, so quitting waits for it.
+	active(): boolean
+	// For quitting.
+	stop(): Promise<void>
+	// Starts over after the helper crashed repeatedly or refused to start.
+	retry(): void
+}
+
+export interface LaunchSweepDeps {
+	vault: { get(): Promise<SessionRead> }
+	store: Pick<FileProviderStore, "status">
+	sweep(keepUser: null): Promise<void>
+}
+
+// Before the launch registers anything: the roots an elevated uninstall or an unfinished sign-out left go. Only with a
+// readable vault and a signed-in user whose switch reads as off (registering does the same for one who has it on): a
+// switch that cannot be read may be on, and a sweep would unregister that user's own root. True when it swept.
+export async function sweepAtLaunch(deps: LaunchSweepDeps): Promise<boolean> {
+	const read = await deps.vault.get()
+
+	if (read.status === "unreadable") {
+		return false
+	}
+
+	const auth = read.status === "present" ? fileProviderAuth(read.blob, "win32") : null
+
+	if (auth !== null && (await deps.store.status(auth.userId)) !== "off") {
+		return false
+	}
+
+	await deps.sweep(null)
+
+	return true
+}
+
+const IDENTIFIER = /^io\.filen\.drive\.([1-9]\d{0,19})$/
+
+// The user of a domain identifier.
+function userOf(identifier: string): string {
+	const userId = IDENTIFIER.exec(identifier)?.[1]
+
+	if (userId === undefined || !isUserId(userId)) {
+		throw new CloudFilesError("invalidArgument", "local")
+	}
+
+	return userId
+}
+
+function code(error: unknown): string {
+	return error instanceof CloudFilesError ? error.code : errorCode(error)
+}
+
+// Filen in File Explorer: the FileProviderAddon over the Cloud Files helper (one sync root, one user at a time). The
+// helper starts on the first call only, and stops again once no root is registered. The session it is pushed stays in
+// memory for a restart's replay and is never logged.
+export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddon {
+	const serial = serialQueue()
+	const { info, warn } = deps.log
+	// The user whose root a register in this run succeeded for, until it is removed.
+	let registered: string | null = null
+	// The last session pushed in this run.
+	let lastAuth: { userId: string; json: string } | null = null
+	let pendingCount: number | null = null
+	// Whether File Explorer's entries for the registered root were written, as the helper last said; null before it said,
+	// which it does only once it serves the root.
+	let branded: boolean | null = null
+	let lastStatus = ""
+	// The kept reports told in this run, by id: the helper reports one again when it was killed before main's next
+	// request, not knowing whether its reply was read.
+	const told = new Set<string>()
+	// Other users' roots the sweep or a register could not unregister.
+	const unsettled = new Set<string>()
+	// What the next notice tells, and when the last one went.
+	let notice: CloudFilesNotice = { conflicts: 0, kept: 0 }
+	let noticeTimer: NodeJS.Timeout | undefined
+	let noticedAt: number | null = null
+
+	function noticed(kind: keyof CloudFilesNotice, count: number): void {
+		if (count === 0) {
+			return
+		}
+
+		notice[kind] += count
+
+		if (noticeTimer !== undefined) {
+			return
+		}
+
+		const now = deps.helper.now()
+		const delay = Math.max(NOTICE_BATCH_MS, noticedAt === null ? 0 : noticedAt + NOTICE_GAP_MS - now)
+
+		noticeTimer = setTimeout(() => {
+			const told = notice
+
+			noticeTimer = undefined
+			notice = { conflicts: 0, kept: 0 }
+			noticedAt = deps.helper.now()
+			deps.onNoticed(told)
+		}, delay)
+	}
+
+	function onEvent(event: CloudFilesEvent): void {
+		switch (event.t) {
+			case "status": {
+				const status = `${event.state}${event.watching ? ", watching" : ""}`
+
+				if (status !== lastStatus) {
+					lastStatus = status
+					info(`cloud-files: ${status}`)
+				}
+
+				return
+			}
+			case "pendingUploads":
+				pendingCount = event.count
+
+				return
+			case "authRevoked":
+				// The vault and the native host stay the session's authority; the next push replaces it.
+				warn("cloud-files: the served session stopped being accepted")
+
+				return
+			// Names and paths are the user's drive: the log has kinds, reasons and counts only.
+			case "conflict":
+				info(`cloud-files: conflict ${event.kind}, both kept`)
+				noticed("conflicts", 1)
+
+				return
+			case "skippedNames": {
+				const more = event.dropped ?? 0
+
+				info(`cloud-files: not synced: ${countsOf(event.entries.map(entry => entry.reason))}${more > 0 ? ` and ${more} more` : ""}`)
+
+				return
+			}
+			case "activity": {
+				const summary = countsOf(event.entries.map(entry => entry.kind))
+
+				info(`cloud-files: ${summary}${event.dropped !== undefined ? `, ${event.dropped} more` : ""}`)
+				noticed("kept", event.entries.filter(entry => entry.kind === "keptLocal" || entry.kind === "dirKept").length)
+
+				return
+			}
+			case "protocolError":
+				warn(`cloud-files: the helper could not read a line (${event.code})`)
+
+				return
+			case "unregisterAll":
+				return
+		}
+	}
+
+	function registerRequest(userId: string): HelperRequest<"register"> {
+		const { displayName, icon } = deps.branding
+
+		return {
+			t: "register",
+			root: deps.root,
+			userId,
+			dataDir: deps.dataDir(userId),
+			displayName,
+			...(icon !== null ? { iconPath: icon.path, iconIndex: icon.index } : {})
+		}
+	}
+
+	// A register or setAuth reply's `branded`, which only a reply that started serving the root carries.
+	function noteBranded(value: boolean | undefined): void {
+		if (value === undefined) {
+			return
+		}
+
+		branded = value
+
+		if (!value) {
+			warn("cloud-files: File Explorer's entries for the root were not written; it shows without status icons")
+		}
+	}
+
+	// A helper started again after another went away serves the registered root again: a sealed session resumes, else
+	// the last session pushed goes again. A register that fails rejects, so the helper tries the replay again before its
+	// next request; a session that is not taken waits for the next one pushed.
+	async function replay(call: HelperCall): Promise<void> {
+		// What the helper that went away counted.
+		pendingCount = null
+
+		const userId = registered
+
+		if (userId === null) {
+			return
+		}
+
+		branded = null
+
+		const value = await call(registerRequest(userId))
+
+		info(`cloud-files: registered again (${value.state}${value.resumed ? ", resumed" : ""})`)
+		noteBranded(value.branded)
+		keptEarlier(value.keptEarlier)
+
+		if (value.state === "serving" && value.resumed) {
+			return
+		}
+
+		if (lastAuth?.userId === userId) {
+			try {
+				noteBranded((await call({ t: "setAuth", userId, json: lastAuth.json })).branded)
+				info("cloud-files: session pushed again")
+			} catch (error) {
+				warn(`cloud-files: session not pushed again: ${code(error)}`)
+			}
+		}
+	}
+
+	const helper: CloudFilesHelper = createCloudFilesHelper({
+		...deps.helper,
+		keepAlive: () => registered !== null,
+		replay,
+		onEvent
+	})
+
+	function tell(id: string | undefined, count: number, keptIn: string | null): void {
+		if (count === 0) {
+			return
+		}
+
+		if (id !== undefined) {
+			if (told.has(id)) {
+				return
+			}
+
+			told.add(id)
+		}
+
+		// Nowhere the helper knows of (moved or deleted since): told all the same, pointing beside the root, where an
+		// unregister moves what it keeps.
+		const shown = keptIn ?? path.win32.dirname(deps.root)
+
+		info(`cloud-files: kept ${count} items in ${keptIn ?? `a place not known, beside ${deps.root}`}`)
+		deps.onKept({ count, path: shown })
+	}
+
+	// What earlier unregisters kept that the helper could not report before it went away.
+	function keptEarlier(earlier: CloudFilesKeptEarlier[] | undefined): void {
+		for (const entry of earlier ?? []) {
+			tell(entry.id, entry.keptCount, entry.keptIn)
+		}
+	}
+
+	// What the roots listed kept and the helper could not report otherwise (a register it refuses carries none).
+	function listedKept(roots: CloudFilesRootEntry[]): void {
+		for (const entry of roots) {
+			keptEarlier(entry.keptEarlier)
+		}
+	}
+
+	function kept(report: CloudFilesUnregisterReport): void {
+		tell(report.keptId, report.keptCount, report.keptIn)
+		keptEarlier(report.keptEarlier)
+	}
+
+	async function unregister(userId: string): Promise<CloudFilesUnregisterReport> {
+		const report = await helper.call({ t: "unregister", userId, deleteHydrated: true })
+
+		unsettled.delete(userId)
+
+		info(
+			`cloud-files: unregistered ${userId}: ${report.unregistered ? "done" : "nothing registered"}, ${report.deletedHydrated} downloaded files deleted${report.dataDeleted ? "" : ", data left"}${report.keyDeleted ? "" : ", key left"}`
+		)
+		kept(report)
+
+		return report
+	}
+
+	// Deletes the data directories the helper's index does not name (what a sign-out it never finished left), but
+	// `keep`'s; false when one could not be deleted.
+	async function removeUnknownDataDirs(listed: ReadonlySet<string>, keep: string | null): Promise<boolean> {
+		let removed = true
+
+		for (const name of await deps.fs.listDirs(deps.base)) {
+			if (/^\d+$/.test(name) && !listed.has(name) && name !== keep) {
+				try {
+					await deps.fs.removeDir(path.win32.join(deps.base, name))
+					info(`cloud-files: removed leftover data of ${name}`)
+				} catch (error) {
+					removed = false
+					warn(`cloud-files: leftover data not removed: ${errorCode(error)}`)
+				}
+			}
+		}
+
+		return removed
+	}
+
+	// Stops a helper nothing needs any more.
+	async function idleWhenUnused(): Promise<void> {
+		if (registered === null && helper.running()) {
+			await helper.idle()
+		}
+	}
+
+	return {
+		teardownOrder: "removeDomainFirst",
+		addDomain: ({ identifier }) =>
+			serial(async () => {
+				const userId = userOf(identifier)
+
+				if (await deps.rootConflict()) {
+					throw new CloudFilesError("rootOverlap", "local")
+				}
+
+				// Another user's root the index still names: a register would be refused while it stays.
+				const { roots } = await helper.call({ t: "listRoots" })
+
+				listedKept(roots)
+
+				for (const entry of roots) {
+					if (entry.userId !== userId) {
+						await unregister(entry.userId).catch((error: unknown) => {
+							unsettled.add(entry.userId)
+							warn(`cloud-files: another user's root not unregistered: ${code(error)}`)
+						})
+					}
+				}
+
+				await removeUnknownDataDirs(new Set(roots.map(entry => entry.userId)), userId)
+
+				branded = null
+
+				const value = await helper.call(registerRequest(userId))
+
+				registered = userId
+				unsettled.delete(userId)
+
+				if (lastAuth !== null && lastAuth.userId !== userId) {
+					lastAuth = null
+				}
+
+				info(`cloud-files: registered (${value.state}${value.resumed ? ", resumed" : ""})`)
+				noteBranded(value.branded)
+				keptEarlier(value.keptEarlier)
+			}),
+		removeDomain: ({ identifier }) =>
+			serial(async () => {
+				const userId = userOf(identifier)
+
+				await unregister(userId)
+
+				if (registered === userId) {
+					registered = null
+					pendingCount = null
+					branded = null
+				}
+
+				if (lastAuth?.userId === userId) {
+					lastAuth = null
+				}
+			}),
+		listDomains: () =>
+			serial(async (): Promise<FileProviderDomain[]> => {
+				const { roots } = await helper.call({ t: "listRoots" })
+
+				listedKept(roots)
+
+				// Windows has no switch of its own for a root: a registered one is on.
+				return roots
+					.filter(entry => entry.registered)
+					.map(entry => ({ identifier: domainIdentifier(entry.userId), displayName: entry.root, userEnabled: true }))
+			}),
+		pushAuth: ({ identifier, json }) =>
+			serial(async () => {
+				const userId = userOf(identifier)
+				lastAuth = { userId, json }
+
+				const value = await helper.call({ t: "setAuth", userId, json })
+
+				info(`cloud-files: session pushed${value.adopted ? " to the served root" : ""}`)
+				noteBranded(value.branded)
+			}),
+		clearAuth: ({ identifier }) =>
+			serial(async () => {
+				const userId = userOf(identifier)
+
+				if (lastAuth?.userId === userId) {
+					lastAuth = null
+				}
+
+				const value = await helper.call({ t: "clearAuth", userId })
+
+				info(`cloud-files: session ${value.cleared ? "cleared" : "was not there"}`)
+				await idleWhenUnused()
+			}),
+		pendingUploads: async () => {
+			// A root registered in this run is asked about even while its helper is away (it starts again), as it may hold
+			// what is not uploaded yet.
+			if (!helper.running() && registered === null) {
+				return 0
+			}
+
+			// Always asked: the events count only what the helper was told of, and Windows tells it nothing of an edit its
+			// editor still holds open, which only the walk getState runs first finds.
+			let timer: NodeJS.Timeout | undefined
+			const asked = helper.call({ t: "getState" }).then(
+				// No root registered holds nothing; a root the helper does not serve, or not yet looked at whole, may.
+				state => (state.state === "idle" ? 0 : state.pendingUploads),
+				() => null
+			)
+			const count = await Promise.race([
+				asked,
+				new Promise<null>(resolve => {
+					timer = setTimeout(() => {
+						resolve(null)
+					}, PENDING_UPLOADS_WAIT_MS)
+				})
+			])
+
+			clearTimeout(timer)
+
+			return count === null ? null : Math.max(count, pendingCount ?? 0)
+		},
+		sweep: keepUser =>
+			serial(async () => {
+				const index = path.win32.join(deps.stateDir, "roots.json")
+				const before = await deps.fs.mtimeMs(index)
+
+				if (before === null) {
+					return
+				}
+
+				const marker = await deps.swept.read().catch(() => null)
+
+				if (marker?.toString("utf8") === String(before)) {
+					return
+				}
+
+				let left = false
+
+				try {
+					const { roots } = await helper.call({ t: "listRoots" })
+					const listed = new Set(roots.map(entry => entry.userId))
+
+					listedKept(roots)
+
+					for (const entry of roots) {
+						// Nor the root a register in this run holds, should one have come first.
+						if (entry.userId === keepUser || entry.userId === registered) {
+							continue
+						}
+
+						try {
+							const report = await unregister(entry.userId)
+
+							left ||= !report.unregistered || !report.dataDeleted || !report.keyDeleted
+						} catch (error) {
+							left = true
+							unsettled.add(entry.userId)
+							warn(`cloud-files: leftover root not unregistered: ${code(error)}`)
+						}
+					}
+
+					if (!(await removeUnknownDataDirs(listed, keepUser))) {
+						left = true
+					}
+				} finally {
+					await idleWhenUnused()
+				}
+
+				const after = await deps.fs.mtimeMs(index)
+
+				if (!left && after !== null) {
+					await deps.swept.write(Buffer.from(String(after))).catch((error: unknown) => {
+						warn(`cloud-files: sweep not recorded: ${errorCode(error)}`)
+					})
+				}
+			}),
+		unbranded: () => branded === false,
+		unsettledRoots: () => [...unsettled],
+		active: () => helper.running(),
+		stop: () => helper.stop(),
+		retry: () => {
+			helper.retry()
+		}
+	}
+}

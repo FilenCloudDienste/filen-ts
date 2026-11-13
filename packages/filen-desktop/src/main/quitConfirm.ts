@@ -16,6 +16,61 @@ export function unloadGuardAsks(state: { installingUpdate: boolean; sessionEndin
 	return !state.installingUpdate && !state.sessionEnding
 }
 
+// What will-quit stops before the app quits.
+export interface QuitStoppable {
+	active(): boolean
+	stop(): Promise<void>
+}
+
+// will-quit, after the windows closed: the native host closes its engine first. On Windows the Cloud Files helper
+// (`cloudFiles`, null elsewhere) stops serving the root, which then stays registered for the next run, beside the native
+// host. True when the quit was held for that: `quit` runs once every stop settled, whatever it did.
+export function stopBeforeQuit(deps: {
+	nativeHost: QuitStoppable
+	cloudFiles: QuitStoppable | null
+	info(message: string): void
+	quit(): void
+}): boolean {
+	const { nativeHost, cloudFiles, info } = deps
+
+	if (cloudFiles?.active() === true) {
+		const stops: Promise<void>[] = []
+
+		if (nativeHost.active()) {
+			info("quit: stopping the native host")
+			stops.push(
+				nativeHost.stop().finally(() => {
+					info("quit: native host stopped")
+				})
+			)
+		}
+
+		info("quit: stopping the Cloud Files helper")
+		stops.push(
+			cloudFiles.stop().finally(() => {
+				info("quit: Cloud Files helper stopped")
+			})
+		)
+		void Promise.allSettled(stops).then(() => {
+			deps.quit()
+		})
+
+		return true
+	}
+
+	if (nativeHost.active()) {
+		info("quit: stopping the native host")
+		void nativeHost.stop().finally(() => {
+			info("quit: native host stopped")
+			deps.quit()
+		})
+
+		return true
+	}
+
+	return false
+}
+
 interface ShutdownSource {
 	on(event: "shutdown", listener: () => void): unknown
 }

@@ -7,6 +7,7 @@ import { atomicFile } from "../main/atomicFile.ts"
 import {
 	createSignOut,
 	deleteProfileStorage,
+	FILE_PROVIDER_WAIT_MS,
 	PROFILE_ENTRIES,
 	type ProfileOutcome,
 	type ProfileWipeDeps,
@@ -54,7 +55,7 @@ function busy(): Error {
 	return Object.assign(new Error("resource busy or locked"), { code: "EBUSY" })
 }
 
-function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: ProfileOutcome } = {}) {
+function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: ProfileOutcome; fileProviderWaitMs?: number } = {}) {
 	const order: string[] = []
 	const failing = options.failing ?? new Set<string>()
 	const lockFile = at("lock.vault")
@@ -135,6 +136,7 @@ function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: P
 		marker: atomicFile(at("signOut.pending")),
 		remove,
 		profile: () => options.profile ?? { result: "not-due" },
+		...(options.fileProviderWaitMs === undefined ? {} : { fileProviderWaitMs: options.fileProviderWaitMs }),
 		log
 	})
 	const logged = () => [...log.info.mock.calls, ...log.warn.mock.calls].flat().join("\n")
@@ -204,6 +206,69 @@ describe("sign-out", () => {
 			"clearLogs"
 		])
 		expect(forgotten).toEqual([[USER, ["sync", "mounts"]]])
+	})
+
+	it("waits for the file provider's teardown however long it takes", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const { signOut, steps, order, log } = setup()
+			let finish = (): void => undefined
+
+			steps.fileProvider.mockImplementation(() => {
+				order.push("fileProvider")
+
+				return new Promise<void>(resolve => {
+					finish = resolve
+				})
+			})
+
+			const done = signOut.signOut(USER)
+
+			await vi.advanceTimersByTimeAsync(FILE_PROVIDER_WAIT_MS * 10)
+			expect(order).toEqual(["fileProvider"])
+			finish()
+			await vi.advanceTimersByTimeAsync(20)
+			await done
+
+			expect(order.slice(0, 3)).toEqual(["fileProvider", "mounts", "host exited"])
+			expect(log.warn).not.toHaveBeenCalledWith("sign-out: the file provider is still tearing down; the wipe goes on")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("goes on with the wipe on Windows once the file provider's teardown has taken too long, and leaves it running", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const { signOut, steps, order, log } = setup({ fileProviderWaitMs: FILE_PROVIDER_WAIT_MS })
+			let finish = (): void => undefined
+
+			steps.fileProvider.mockImplementation(() => {
+				order.push("fileProvider")
+
+				return new Promise<void>(resolve => {
+					finish = resolve
+				})
+			})
+
+			const done = signOut.signOut(USER)
+
+			await vi.advanceTimersByTimeAsync(FILE_PROVIDER_WAIT_MS - 1)
+			expect(order).toEqual(["fileProvider"])
+			await vi.advanceTimersByTimeAsync(1)
+			// The host's exit.
+			await vi.advanceTimersByTimeAsync(20)
+			await done
+			finish()
+
+			expect(order.slice(0, 3)).toEqual(["fileProvider", "mounts", "host exited"])
+			expect(existsSync(at("sync-engine", USER))).toBe(false)
+			expect(log.warn).toHaveBeenCalledWith("sign-out: the file provider is still tearing down; the wipe goes on")
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 
 	it("keeps the whole mounts directory while its cache may hold uploads", async () => {
