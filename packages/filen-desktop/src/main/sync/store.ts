@@ -90,7 +90,8 @@ const rootProblemSchema = pinned<DesktopSyncRootProblem>()(
 		"insidePair",
 		"containsPair",
 		"insideMount",
-		"containsMount"
+		"containsMount",
+		"fileProviderRoot"
 	)
 )
 

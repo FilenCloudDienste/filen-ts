@@ -35,7 +35,8 @@ export const MOUNT_POINT_PROBLEM_KEY: Record<DesktopMountPointProblem, MountsKey
 	appData: "problemAppData",
 	temporary: "problemTemporary",
 	insidePair: "problemInsidePair",
-	containsPair: "problemContainsPair"
+	containsPair: "problemContainsPair",
+	fileProviderRoot: "problemFileProviderRoot"
 }
 
 export const MOUNT_POINT_PROBLEMS = [
@@ -47,7 +48,8 @@ export const MOUNT_POINT_PROBLEMS = [
 	"appData",
 	"temporary",
 	"insidePair",
-	"containsPair"
+	"containsPair",
+	"fileProviderRoot"
 ] as const satisfies readonly DesktopMountPointProblem[]
 
 const mountPointProblem = type.enumerated(...MOUNT_POINT_PROBLEMS)

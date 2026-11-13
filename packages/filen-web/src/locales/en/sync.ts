@@ -686,6 +686,8 @@ export const sync = {
 	problemInsideMount: "This directory is inside a Filen network drive.",
 	/** Local directory refused — contains a network drive */
 	problemContainsMount: "This directory contains a Filen network drive.",
+	/** Local directory refused — inside or around the directory Filen in File Explorer uses (Windows) */
+	problemFileProviderRoot: "This directory overlaps the Filen directory File Explorer shows.",
 	/** Local directory warning — iCloud Drive */
 	warningICloud: "This directory is in iCloud Drive. iCloud and Filen would both sync its files, which can cause conflicts.",
 	/** Local directory warning — another cloud app (macOS CloudStorage) */

@@ -125,5 +125,15 @@ export const FILE_PROVIDER_ERROR_KEY: Record<DesktopFileProviderErrorCode, Mount
 	extensionMissing: "errorBinaryInvalid",
 	notFound: "finderErrorNotFound",
 	timeout: "errorTimeout",
-	unknown: "errorUnknown"
+	unknown: "errorUnknown",
+	notNtfs: "explorerErrorNotNtfs",
+	rootInvalid: "explorerErrorRootInvalid",
+	rootNotEmpty: "explorerErrorRootNotEmpty",
+	rootInUse: "explorerErrorRootInUse",
+	rootOverlap: "explorerErrorRootOverlap",
+	unsyncedChanges: "explorerErrorUnsyncedChanges",
+	signInFailed: "explorerErrorSignInFailed",
+	credentialStore: "explorerErrorCredentialStore",
+	elevated: "explorerErrorElevated",
+	helperUnavailable: "explorerErrorHelperUnavailable"
 }

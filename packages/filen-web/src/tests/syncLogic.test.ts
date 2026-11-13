@@ -149,7 +149,8 @@ describe("sync copy", () => {
 			"insidePair",
 			"containsPair",
 			"insideMount",
-			"containsMount"
+			"containsMount",
+			"fileProviderRoot"
 		])
 		expectAllKeysExist(ROOT_WARNING_KEY, ["iCloud", "cloudStorage", "oneDrive"])
 	})

@@ -39,7 +39,8 @@ export const ROOT_PROBLEM_KEY: Record<DesktopSyncRootProblem, SyncKey> = {
 	insidePair: "problemInsidePair",
 	containsPair: "problemContainsPair",
 	insideMount: "problemInsideMount",
-	containsMount: "problemContainsMount"
+	containsMount: "problemContainsMount",
+	fileProviderRoot: "problemFileProviderRoot"
 }
 
 export const ROOT_WARNING_KEY: Record<DesktopSyncRootWarning, SyncKey> = {

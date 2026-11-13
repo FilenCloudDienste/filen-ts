@@ -692,6 +692,8 @@ export type DesktopSyncRootProblem =
 	| "containsPair"
 	| "insideMount"
 	| "containsMount"
+	// Inside or around the directory Filen in File Explorer (Windows) keeps the drive in.
+	| "fileProviderRoot"
 
 // A root inside a directory another app syncs: allowed, but both apps then write the same files.
 export type DesktopSyncRootWarning = "iCloud" | "cloudStorage" | "oneDrive"
@@ -935,7 +937,17 @@ export interface DesktopMountsStats {
 
 // Why a chosen directory cannot be the drive's mount point.
 export type DesktopMountPointProblem =
-	"notDirectory" | "notEmpty" | "symlink" | "outsideHome" | "homeDirectory" | "appData" | "temporary" | "insidePair" | "containsPair"
+	| "notDirectory"
+	| "notEmpty"
+	| "symlink"
+	| "outsideHome"
+	| "homeDirectory"
+	| "appData"
+	| "temporary"
+	| "insidePair"
+	| "containsPair"
+	// Inside or around the directory Filen in File Explorer (Windows) keeps the drive in.
+	| "fileProviderRoot"
 
 // `id` stands for the chosen directory in a later setDrive; the page never sends a path back.
 export type DesktopMountPointChoice =
@@ -1016,8 +1028,10 @@ export interface DesktopMounts {
 	retryHost(): void
 }
 
-// Filen in Finder: the macOS File Provider extension (macOS 14 and later), one domain for the signed-in user. Off a
-// supported Mac `supported` is false and enabling is refused.
+// Filen in Finder: the macOS File Provider extension (macOS 14 and later), one domain for the signed-in user. On Windows
+// 10 version 2004 and later the same contract drives Filen in File Explorer (a Cloud Files sync root kept by a helper
+// process), where `userEnabled` is true while the root is registered and `translocated` is always false. Elsewhere
+// `supported` is false and enabling is refused.
 export interface DesktopFileProviderState {
 	supported: boolean
 	// Switched on for the signed-in user.
@@ -1031,7 +1045,35 @@ export interface DesktopFileProviderState {
 }
 
 export type DesktopFileProviderErrorCode =
-	"unsupported" | "appLocked" | "noSession" | "translocated" | "extensionMissing" | "notFound" | "timeout" | "unknown"
+	| "unsupported"
+	| "appLocked"
+	| "noSession"
+	| "translocated"
+	| "extensionMissing"
+	| "notFound"
+	| "timeout"
+	| "unknown"
+	// Windows (Filen in File Explorer) only, from here on.
+	// The Filen directory is not on an NTFS volume.
+	| "notNtfs"
+	// The Filen directory is not a path a sync root can be.
+	| "rootInvalid"
+	// A directory of that name exists, holds something and is not Filen's.
+	| "rootNotEmpty"
+	// The directory is another user's or another app's.
+	| "rootInUse"
+	// The directory overlaps a sync pair, the network drive or Filen's own data.
+	| "rootOverlap"
+	// Switching off would lose changes not uploaded yet; nothing was removed.
+	| "unsyncedChanges"
+	// The session was not accepted (or the server was unreachable).
+	| "signInFailed"
+	// Windows Credential Manager failed.
+	| "credentialStore"
+	// The app runs as administrator, which Windows refuses a sync root.
+	| "elevated"
+	// The helper process is not running or keeps failing.
+	| "helperUnavailable"
 
 // `message`: the system's error domain and code, for the log only.
 export interface DesktopFileProviderError {

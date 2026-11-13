@@ -111,7 +111,8 @@ describe("mounts copy", () => {
 			"appData",
 			"temporary",
 			"insidePair",
-			"containsPair"
+			"containsPair",
+			"fileProviderRoot"
 		]
 
 		expectAllKeysExist(MOUNT_POINT_PROBLEM_KEY, problems)

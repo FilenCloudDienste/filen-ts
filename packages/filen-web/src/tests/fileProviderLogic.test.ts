@@ -25,7 +25,17 @@ const ERROR_CODES = [
 	"extensionMissing",
 	"notFound",
 	"timeout",
-	"unknown"
+	"unknown",
+	"notNtfs",
+	"rootInvalid",
+	"rootNotEmpty",
+	"rootInUse",
+	"rootOverlap",
+	"unsyncedChanges",
+	"signInFailed",
+	"credentialStore",
+	"elevated",
+	"helperUnavailable"
 ] as const satisfies readonly DesktopFileProviderErrorCode[]
 
 describe("fileProviderStatus", () => {

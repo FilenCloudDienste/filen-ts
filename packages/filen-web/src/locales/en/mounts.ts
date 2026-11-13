@@ -48,6 +48,30 @@ export const mounts = {
 	/** Network drive page — note on Macs that offer Filen in Finder */
 	finderRecommended: "Filen in Finder is recommended on this Mac; the network drive stays available for apps that need a mounted drive.",
 
+	// ── Filen in File Explorer (Windows) ────────────────────────────────
+	/** Error — the Filen directory in the user's home directory is not on an NTFS drive */
+	explorerErrorNotNtfs: "Filen in File Explorer needs your user directory on an NTFS drive.",
+	/** Error — the Filen directory's path can't hold a synced drive */
+	explorerErrorRootInvalid: "Filen can't use the Filen directory in your user directory.",
+	/** Error — a non-empty directory named Filen is already in the user's home directory */
+	explorerErrorRootNotEmpty:
+		"A directory named Filen already exists in your user directory and isn't empty. Move or rename it, then try again.",
+	/** Error — the Filen directory belongs to another account or another app */
+	explorerErrorRootInUse: "The Filen directory is in use by another account or app.",
+	/** Error — the Filen directory overlaps a sync pair or the network drive */
+	explorerErrorRootOverlap: "The Filen directory overlaps a synced directory or the network drive. Remove that first.",
+	/** Error — switching off would lose changes that are not uploaded yet */
+	explorerErrorUnsyncedChanges: "Some changes in the Filen directory aren't uploaded yet. Stay online until they are, then try again.",
+	/** Error — the session was not accepted, or the server could not be reached */
+	explorerErrorSignInFailed: "Filen couldn't sign in for File Explorer. Check your connection, then try again.",
+	/** Error — Windows Credential Manager failed */
+	explorerErrorCredentialStore: "Windows couldn't store Filen's key. Try again.",
+	/** Error — the app runs as administrator */
+	explorerErrorElevated:
+		"Filen in File Explorer doesn't run while Filen runs as administrator. Start Filen without administrator rights to use it. On an account where every app runs as administrator (User Account Control off, or the built-in Administrator account), it isn't available.",
+	/** Error — the File Explorer helper isn't running or keeps failing */
+	explorerErrorHelperUnavailable: "Filen in File Explorer stopped working. Turn it off and on again, or restart Filen.",
+
 	/** Rail — accessible name of the Mounts entry when a mount or server needs attention */
 	railAttention: "Mounts, needs attention",
 	/** Rail — accessible name of the Mounts entry while the drive's cache still uploads */
@@ -464,6 +488,8 @@ export const mounts = {
 	problemInsidePair: "It's inside a synced directory.",
 	/** Problem — contains a sync pair */
 	problemContainsPair: "It contains a synced directory.",
+	/** Problem — inside or around the directory Filen in File Explorer uses (Windows) */
+	problemFileProviderRoot: "It overlaps the Filen directory File Explorer shows.",
 	// Keyboard shortcuts (Settings → Keyboard and the ? dialog)
 	/** Keyboard shortcut — opens the Mounts page above the open one in the sidebar */
 	mountsCommandPreviousRole: "Previous mount",

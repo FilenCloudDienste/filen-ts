@@ -72,7 +72,8 @@ describe("add pair dialog", () => {
 			"insidePair",
 			"containsPair",
 			"insideMount",
-			"containsMount"
+			"containsMount",
+			"fileProviderRoot"
 		]
 
 		for (const problem of problems) {
