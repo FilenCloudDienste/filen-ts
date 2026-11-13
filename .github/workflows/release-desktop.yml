@@ -1,8 +1,8 @@
 # Signed release of filen-desktop to the update feed every installed client polls, triggered by a version tag such
 # as `filen-desktop@4.0.0`. The tag must match package.json's version.
 #
-# Order: preflight (tag, version, secrets) -> one web build -> signed per-platform builds, each checked against the
-# feed contract -> real-install and update tests (desktop-e2e.yml) -> a draft GitHub release -> the CDN
+# Order: preflight (tag, version, secrets) -> one web build and the arm64 Cloud Files helper -> signed per-platform
+# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> a draft GitHub release -> the CDN
 # feed, artifacts before manifests -> the published feed read back -> the GitHub release made public. A failure at
 # any step leaves the feed untouched or, after the upload, still serving byte-identical copies of what was checked.
 #
@@ -270,10 +270,103 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  windows:
-    needs: web
-    runs-on: windows-latest
+  # Filen in File Explorer's helper for arm64 (filen-rs's crate filen-cloud-files, scripts/buildCloudFiles.ts), built
+  # natively: its heif-decoder feature compiles the vendored libheif, libde265 and dav1d, which cmake and meson only
+  # build for the machine they run on. The windows job packages it unsigned and signs it with the app.
+  cloud-files-arm64:
+    needs: preflight
+    runs-on: windows-11-arm
+    # A cold build of the helper (the SDK and its cache) after every filen-rs bump.
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/filen-desktop
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The filen-rs submodule with its own heif-decoder/deps submodules.
+      - name: Check out filen-rs for Filen in File Explorer
+        id: cloudfiles
+        working-directory: .
+        run: |
+          git submodule update --init --depth 1 -- packages/filen-desktop/filen-rs
+          git -C packages/filen-desktop/filen-rs submodule update --init --depth 1 -- heif-decoder/deps
+          echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
+      # The toolchain filen-rs's rust-toolchain.toml pins, for the runner's own target. heif-decoder builds
+      # aarch64-pc-windows-msvc only from an aarch64 host toolchain, so the host is set, not left to rustup's default.
+      - name: Set up Rust for Filen in File Explorer
+        working-directory: packages/filen-desktop/filen-rs
+        run: |
+          rustup set default-host aarch64-pc-windows-msvc
+          rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+      # cmake, LLVM and Visual Studio's arm64 tools come with the runner; meson and ninja from pip. dav1d needs no nasm
+      # on arm64: heif-decoder builds it with clang-cl, which its build script looks up on PATH (lld-link, which meson's
+      # link probes take, is beside it), so LLVM's bin directory goes on PATH when the image left it off.
+      - name: Install build tools for heif-decoder's vendored dav1d
+        run: |
+          python -m pip install meson ninja
+          if ! command -v clang-cl > /dev/null; then
+            cygpath -w "/c/Program Files/LLVM/bin" >> "${GITHUB_PATH}"
+          fi
+      # Stops here rather than an hour into the build when clang-cl, lld-link, meson (0.58 or newer for clang-cl) or
+      # ninja is missing, or the toolchain's host is not aarch64.
+      - name: Check the Cloud Files helper's build tools
+        working-directory: packages/filen-desktop/filen-rs
+        run: |
+          clang-cl --version
+          lld-link --version
+          meson --version
+          ninja --version
+          rustc -vV | grep -x 'host: aarch64-pc-windows-msvc'
+      - name: Cache the Cloud Files helper's Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/filen-desktop/filen-rs/target
+            !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
+          key: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-${{ steps.cloudfiles.outputs.filen-rs }}
+          restore-keys: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-
+      # The script needs Node only, no dependencies.
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
+          package-manager-cache: false
+      - name: Build the Cloud Files helper
+        env:
+          CARGO_INCREMENTAL: 0
+        run: node scripts/buildCloudFiles.ts --arch=arm64
+      # Nothing else runs the arm64 helper before it ships (the packaging job is x64): it must start and refuse an empty
+      # command line with its usage line and exit code 2, so a helper that links but cannot start fails here.
+      - name: Check the Cloud Files helper starts
+        run: node scripts/buildCloudFiles.ts --check=build/native/win-arm64/filen-cloud-files.exe
+      # The stamp of its build goes with it: the packaging job's buildCloudFiles.ts checks the features, the exe's hash
+      # and the commit against it.
+      - name: Stage the Cloud Files helper with its stamp
+        run: |
+          mkdir -p "${RUNNER_TEMP}/cloud-files-arm64-upload"
+          cp build/native/win-arm64/filen-cloud-files.exe "${RUNNER_TEMP}/cloud-files-arm64-upload/"
+          cp build/cloudFiles/stamp "${RUNNER_TEMP}/cloud-files-arm64-upload/filen-cloud-files.exe.stamp"
+      - name: Upload the Cloud Files helper
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloud-files-arm64
+          path: ${{ runner.temp }}/cloud-files-arm64-upload
+          if-no-files-found: error
+          # As long as the artifacts of the job that downloads it, so a re-run of that job still finds it.
+          retention-days: 7
+
+  windows:
+    needs: [web, cloud-files-arm64]
+    runs-on: windows-latest
+    # A cold build of the x64 Cloud Files helper (the SDK and its cache) comes on top of the packages.
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -317,6 +410,55 @@ jobs:
             packages/filen-desktop/native/dragOut/win/target
           key: drag-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/native/dragOut/win/rust-toolchain.toml', 'packages/filen-desktop/native/dragOut/win/Cargo.lock') }}
           restore-keys: drag-cargo-${{ runner.os }}-${{ runner.arch }}-
+      # Filen in File Explorer's helper (filen-rs's crate filen-cloud-files, scripts/buildCloudFiles.ts) for x64: the
+      # filen-rs submodule with its own heif-decoder/deps submodules and the toolchain its rust-toolchain.toml pins. The
+      # helper's heif-decoder feature (HEIC, HEIF and AVIF thumbnails) builds the vendored libheif and libde265 with
+      # cmake and clang, which the runner has, and dav1d with meson, ninja and nasm. The arm64 helper comes built from
+      # the cloud-files-arm64 job.
+      - name: Check out filen-rs for Filen in File Explorer
+        id: cloudfiles
+        working-directory: .
+        run: |
+          git submodule update --init --depth 1 -- packages/filen-desktop/filen-rs
+          git -C packages/filen-desktop/filen-rs submodule update --init --depth 1 -- heif-decoder/deps
+          echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
+      - name: Set up Rust for Filen in File Explorer
+        working-directory: packages/filen-desktop/filen-rs
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
+      # meson and ninja from pip (choco's meson is an MSI that does not reach PATH), nasm from choco.
+      - name: Install build tools for heif-decoder's vendored dav1d
+        run: |
+          python -m pip install meson ninja
+          for attempt in 1 2 3; do choco install nasm --yes --no-progress && break; [ "${attempt}" = 3 ] && exit 1; sleep 15; done
+          echo "C:\Program Files\NASM" >> "${GITHUB_PATH}"
+      - name: Cache the Cloud Files helper's Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/filen-desktop/filen-rs/target
+            !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
+          key: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-${{ steps.cloudfiles.outputs.filen-rs }}
+          restore-keys: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-
+      # Named by FILEN_DESKTOP_CLOUD_FILES_EXE_ARM64, which every build of the helper below copies instead of building, once
+      # the stamp beside it (filen-cloud-files.exe.stamp) matches it and this checkout.
+      - name: Download the arm64 Cloud Files helper
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: cloud-files-arm64
+          path: ${{ runner.temp }}/cloud-files-arm64
+      - name: Hand the arm64 Cloud Files helper to the packaging steps
+        run: echo "FILEN_DESKTOP_CLOUD_FILES_EXE_ARM64=${RUNNER_TEMP}/cloud-files-arm64/filen-cloud-files.exe" >> "${GITHUB_ENV}"
+      # As the File Provider extension on macOS: the helper for x64, which the packaging step copies from cargo's output
+      # (the stamp skips the build there), with the arm64 one downloaded above.
+      - name: Build the Cloud Files helper
+        env:
+          CARGO_INCREMENTAL: 0
+        run: node scripts/buildCloudFiles.ts
       # The signer's credentials reach only the step that signs.
       - name: Build and sign
         env:

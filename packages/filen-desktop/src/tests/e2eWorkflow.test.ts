@@ -21,7 +21,8 @@ describe("desktop e2e workflow secrets", () => {
 		// The session job's step outputs: whether each slot minted, which gates saving it to the cache; nothing else.
 		expect(
 			[...new Set([...text.matchAll(/steps\.([\w-]+)\.outputs\.([\w-]+)/g)].map(match => `${match[1] ?? ""}.${match[2] ?? ""}`))]
-				.filter(output => !output.startsWith("plan.") && !output.startsWith("submodules."))
+				// The submodule steps' outputs are the filen-rs commit, for the Cargo caches' keys.
+				.filter(output => !output.startsWith("plan.") && !output.startsWith("submodules.") && !output.startsWith("cloudfiles."))
 				.sort()
 		).toEqual(["pins.older", "quota.minted", "test.minted"])
 	})
