@@ -1,16 +1,17 @@
 # @filen/desktop
 
-The Filen desktop app (4.x): an Electron shell around the [filen-web](../filen-web) build. On top of the web app it adds sync (the `@filen/sdk-rs` Node-API addon in a utility process), network drives and servers through rclone, and, on macOS 14 and later, Filen in Finder (a File Provider extension). It updates installed 3.x clients in place through the same update feed.
+The Filen desktop app (4.x): an Electron shell around the [filen-web](../filen-web) build. On top of the web app it adds sync (the `@filen/sdk-rs` Node-API addon in a utility process), network drives and servers through rclone, on macOS 14 and later, Filen in Finder (a File Provider extension), and, on Windows 10 version 2004 and later, Filen in File Explorer (a Cloud Files sync root kept by a helper process). It updates installed 3.x clients in place through the same update feed.
 
 Agent-facing notes (packaging internals, the 3.x migration, signing order) are in [CLAUDE.md](CLAUDE.md).
 
 ## Requirements
 
-| Tool  | Version                                                                                         |
-| ----- | ----------------------------------------------------------------------------------------------- |
-| Node  | >= 24                                                                                           |
-| pnpm  | >= 12                                                                                           |
-| macOS | Xcode and the Rust toolchain `filen-rs` pins, for the File Provider (see [Building](#building)) |
+| Tool    | Version                                                                                         |
+| ------- | ----------------------------------------------------------------------------------------------- |
+| Node    | >= 24                                                                                           |
+| pnpm    | >= 12                                                                                           |
+| macOS   | Xcode and the Rust toolchain `filen-rs` pins, for the File Provider (see [Building](#building)) |
+| Windows | The Rust toolchain `filen-rs` pins, cmake, clang, meson, ninja, nasm (x64) and LLVM's clang-cl with an aarch64 Rust toolchain (arm64), for the Cloud Files helper (see [Building](#building)) |
 
 ## Development
 
@@ -33,6 +34,17 @@ git submodule update --init -- packages/filen-desktop/filen-ios-file-provider pa
 ```
 
 Set `FILEN_DESKTOP_FP_APPEX` to an already built `FilenFileProvider.appex` to skip that build. Without the submodules or the override, the macOS package fails.
+
+On Windows the package includes the Cloud Files helper `filen-cloud-files.exe`, built from the `filen-rs/` submodule (crate `filen-cloud-files`, feature `heif-decoder` for HEIC, HEIF and AVIF thumbnails) with the Rust toolchain it pins (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` targets). The feature compiles filen-rs's vendored libheif, libde265 and dav1d, from filen-rs's own submodules, with cmake, clang, meson, ninja and, for x64, nasm (for arm64, an aarch64 Rust toolchain, meson 0.58 or newer and LLVM's clang-cl and lld-link on PATH, with which dav1d is compiled), and only for the machine it runs on: the arm64 helper is built on Windows on Arm (`node scripts/buildCloudFiles.ts --arch=arm64`; in CI the `cloud-files-arm64` job on `windows-11-arm`). Set `FILEN_DESKTOP_CLOUD_FILES_EXE_X64` or `FILEN_DESKTOP_CLOUD_FILES_EXE_ARM64` to a helper built that way, with the stamp of its build (`build/cloudFiles/stamp`) beside it as `<exe>.stamp`, to package it instead of building that architecture, and `FILEN_DESKTOP_CLOUD_FILES_RS` to another filen-rs checkout to build from it. Without the crate or a prebuilt helper, the Windows package fails.
+
+```bash
+git submodule update --init -- packages/filen-desktop/filen-rs
+git -C packages/filen-desktop/filen-rs submodule update --init -- heif-decoder/deps
+```
+
+Filen in File Explorer runs only while the app runs: with the app quit, opening a file that is not downloaded yet fails with Windows error 362 ("The cloud file provider is not running"); downloaded files open as usual.
+
+Uninstalling (never an update) removes Filen in File Explorer for every Windows user of the computer who is signed in, whoever runs the uninstaller (a deployment tool runs it as SYSTEM; without Windows PowerShell, or for an install made for one user only, only the uninstalling user's): the helper runs as each of those users, without administrator rights, unregisters their Filen directory, keeps beside it what had not reached the drive, and removes its File Explorer entries, its data and its stored key (a small index of what was kept stays). A signed-out user's Filen directory stays registered with their data, as nothing can run as them; so does a directory with changed files that are not all on this computer, as nothing can download them during an uninstall. Meanwhile, files in it that are not on this computer cannot be opened. The uninstaller's log says what was done for each user.
 
 ## Verify
 
