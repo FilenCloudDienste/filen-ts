@@ -1,2 +1,4 @@
 # pnpm parses patch headers byte for byte; a CRLF checkout on Windows breaks them.
 *.patch text eol=lf
+# The Cloud Files helper's golden protocol lines are pinned by their SHA-256 (cloudFilesProtocol.test.ts).
+packages/filen-desktop/src/tests/fixtures/*.jsonl text eol=lf
