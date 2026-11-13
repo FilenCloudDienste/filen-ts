@@ -1,0 +1,80 @@
+import type { DesktopFileProviderErrorCode } from "@filen/shared/desktop"
+
+// The domain every Cloud Files failure carries, as the macOS addon's NSErrors carry theirs.
+export const CLOUD_FILES_ERROR_DOMAIN = "FilenCloudFiles"
+
+// `reply`: the helper refused a request; `fatal`: it refused to start; `local`: main's own (a timeout, a lost helper).
+export type CloudFilesErrorKind = "reply" | "fatal" | "local"
+
+// `message` is the helper's English message, which holds no pushed value, passed through redact(); never a payload.
+export class CloudFilesError extends Error {
+	readonly domain = CLOUD_FILES_ERROR_DOMAIN
+	readonly code: string
+	readonly kind: CloudFilesErrorKind
+
+	constructor(code: string, kind: CloudFilesErrorKind, message = "") {
+		super(message.length > 0 ? `${CLOUD_FILES_ERROR_DOMAIN} ${code}: ${message}` : `${CLOUD_FILES_ERROR_DOMAIN} ${code}`)
+		this.name = "CloudFilesError"
+		this.code = code
+		this.kind = kind
+	}
+}
+
+export function isCloudFilesError(error: unknown): error is CloudFilesError {
+	return error instanceof CloudFilesError
+}
+
+// The helper's fatal codes and the exit codes that stand for them when no line came (filen-cloud-files' FatalCode).
+export const FATAL_EXIT_CODES: ReadonlyMap<number, string> = new Map([
+	[2, "usage"],
+	[10, "elevated"],
+	[11, "unsupported"],
+	[12, "alreadyRunning"],
+	[13, "stateDirInvalid"],
+	[14, "notWindows"],
+	[15, "runtimeFailed"]
+])
+
+const FATAL: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
+	["usage", "extensionMissing"],
+	["elevated", "elevated"],
+	["unsupported", "unsupported"],
+	["notWindows", "extensionMissing"]
+])
+
+const REPLY: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
+	["notNtfs", "notNtfs"],
+	["rootInvalid", "rootInvalid"],
+	["rootNotEmpty", "rootNotEmpty"],
+	["rootInUse", "rootInUse"],
+	["rootOverlap", "rootOverlap"],
+	["alreadyRegistered", "rootInUse"],
+	["unsyncedChanges", "unsyncedChanges"],
+	["payloadInvalid", "noSession"],
+	["ownerMismatch", "noSession"],
+	["sessionRejected", "signInFailed"],
+	["credentialStore", "credentialStore"],
+	["shuttingDown", "helperUnavailable"],
+	["notRegistered", "helperUnavailable"]
+])
+
+const LOCAL: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
+	["timeout", "timeout"],
+	["helperUnavailable", "helperUnavailable"],
+	["protocolMismatch", "extensionMissing"],
+	["extensionMissing", "extensionMissing"],
+	["rootOverlap", "rootOverlap"]
+])
+
+// What a Cloud Files failure means to the user. A code without a meaning of its own (the helper's io, os, internal,
+// dataDirNotEmpty, a code it adds later; main's payloadTooLarge, invalidArgument) is unknown, its code logged.
+export function cloudFilesErrorCode(error: CloudFilesError): DesktopFileProviderErrorCode {
+	const table = error.kind === "reply" ? REPLY : error.kind === "fatal" ? FATAL : LOCAL
+
+	if (error.kind === "fatal" && !FATAL.has(error.code)) {
+		// alreadyRunning, stateDirInvalid, runtimeFailed: the helper cannot run here now.
+		return "helperUnavailable"
+	}
+
+	return table.get(error.code) ?? "unknown"
+}
