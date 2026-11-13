@@ -873,6 +873,31 @@ async function confirmMountsSignOut(pending: number): Promise<boolean> {
 	return response === 1
 }
 
+// Windows: edits in the Filen in File Explorer root not uploaded yet ask before a sign-out, which keeps them aside once
+// the root is unregistered, or holds the root when that fails (a changed file not all on disk that cannot be fetched,
+// a file open in another program, a helper failure). getState gives a count only, never whether the changed files are
+// all on disk, so one text tells both outcomes.
+async function confirmCloudFilesSignOut(): Promise<boolean> {
+	// null: the helper cannot say yet, or did not in time, so some may be pending.
+	const pending = cloudFiles === null ? 0 : await cloudFiles.pendingUploads()
+
+	if (pending === 0) {
+		return true
+	}
+
+	const options = {
+		type: "warning" as const,
+		buttons: [shellText("shellWait"), shellText("shellSignOut")],
+		defaultId: 0,
+		cancelId: 0,
+		message: shellText("shellSignOutCloudFilesTitle"),
+		detail: pending === null ? shellText("shellSignOutCloudFilesBusyDetail") : shellPlural("shellSignOutCloudFilesDetail", pending)
+	}
+	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+
+	return response === 1
+}
+
 // Where the network drive may not be, with the user's sync pairs.
 async function mountPointContext(userId: string) {
 	return { ...(await reservedDirectories(userId)), pairRoots: (await syncStoreFor(userId)).get().pairs.map(pair => pair.localRoot) }
@@ -928,7 +953,8 @@ const mountsService = createMountsService({
 	dialogs: {
 		showOpenDialog,
 		mountPointContext,
-		confirmSignOut: confirmMountsSignOut
+		confirmSignOut: confirmMountsSignOut,
+		...(PLATFORM === "win32" ? { confirmFileProviderSignOut: confirmCloudFilesSignOut } : {})
 	},
 	shell: { openPath: target => shell.openPath(target) },
 	clipboard: { writeText: text => clipboard.writeText(text) },

@@ -89,6 +89,9 @@ export interface MountsServiceDeps {
 		mountPointContext(userId: string): Promise<MountPointContext>
 		// Uploads from the drive are pending: true to sign out anyway.
 		confirmSignOut(pending: number): Promise<boolean>
+		// Windows: asks, when Filen in File Explorer holds edits not uploaded yet, whether to sign out anyway; true when
+		// none are pending.
+		confirmFileProviderSignOut?(): Promise<boolean>
 	}
 	shell: { openPath(target: string): Promise<string> }
 	clipboard: { writeText(text: string): void }
@@ -884,7 +887,11 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 			const userId = await signedInUser()
 			const pending = userId === null ? null : await uploads(userId)
 
-			return (pending?.pending ?? 0) === 0 || deps.dialogs.confirmSignOut(pending?.pending ?? 0)
+			if ((pending?.pending ?? 0) !== 0 && !(await deps.dialogs.confirmSignOut(pending?.pending ?? 0))) {
+				return false
+			}
+
+			return deps.dialogs.confirmFileProviderSignOut === undefined || deps.dialogs.confirmFileProviderSignOut()
 		},
 		dismissNotice: async notice => {
 			const userId = await signedInUser()

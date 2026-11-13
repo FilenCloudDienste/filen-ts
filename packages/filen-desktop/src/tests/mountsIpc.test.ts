@@ -54,6 +54,7 @@ async function setup(
 		config?: MountsConfig
 		binary?: boolean
 		confirm?: boolean
+		confirmFileProvider?: () => Promise<boolean>
 		install?: MountsServiceDeps["fuse"]["install"]
 		legacy?: MountsServiceDeps["legacy"]
 		// The certificate replaced a stored one.
@@ -138,7 +139,8 @@ async function setup(
 					pairRoots: [],
 					fileProviderRoots: []
 				}),
-			confirmSignOut
+			confirmSignOut,
+			...(options.confirmFileProvider === undefined ? {} : { confirmFileProviderSignOut: options.confirmFileProvider })
 		},
 		shell: { openPath: vi.fn(() => Promise.resolve("")) },
 		clipboard,
@@ -571,6 +573,28 @@ describe("signing out", () => {
 		pending.value = 3
 		expect(await context.invoke("confirmSignOut")).toBe(false)
 		expect(context.confirmSignOut).toHaveBeenCalledWith(3)
+	})
+
+	it("asks the file provider after the drive, and only when the drive's question was answered yes", async () => {
+		const pending = { value: 0 }
+		const asked = { answer: false }
+		const confirmFileProvider = vi.fn(() => Promise.resolve(asked.answer))
+		const context = await setup({
+			confirm: false,
+			confirmFileProvider,
+			answers: { mountsStatus: () => ({ ...DRIVE_RUNNING, uploads: { pending: pending.value, errored: 0 } }) }
+		})
+
+		await withDriveMounted(context)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(confirmFileProvider).toHaveBeenCalledTimes(1)
+
+		asked.answer = true
+		expect(await context.invoke("confirmSignOut")).toBe(true)
+
+		pending.value = 2
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(confirmFileProvider).toHaveBeenCalledTimes(2)
 	})
 
 	it("logout keeps a cache with pending uploads", async () => {

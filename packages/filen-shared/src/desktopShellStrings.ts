@@ -154,6 +154,21 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Dialog body when signing out while several files still upload from the network drive. */
 	shellSignOutUploadingDetail_other:
 		"{{count}} files are not uploaded yet. If you sign out now, they finish uploading when you sign in again.",
+	/** Dialog title (Windows) when signing out while Filen in File Explorer still has changes to upload. */
+	shellSignOutCloudFilesTitle: "Filen in File Explorer is still uploading",
+	/** Dialog body (Windows) when one change in the Filen directory is not uploaded yet. A sign-out keeps it beside the
+	 * directory once the directory is removed; when the removal fails (the changed file is not on this PC and cannot be
+	 * downloaded, a file is open in another program, the helper failed) the directory is held: it stays in File Explorer,
+	 * nothing is kept beside it yet, and Filen tries again while it runs. */
+	shellSignOutCloudFilesDetail_one:
+		"{{count}} change in your Filen directory is not uploaded yet. If you sign out now, it is kept beside the directory, not uploaded, once the directory is removed from File Explorer. If it can't be removed now, for example because a changed file isn't fully on this PC and can't be downloaded, it stays in File Explorer with nothing kept yet, and Filen tries again while it runs. Until then, files not on this PC can't be opened from it; signing in again makes them available.",
+	/** Dialog body (Windows) when several changes in the Filen directory are not uploaded yet; kept or held as for one. */
+	shellSignOutCloudFilesDetail_other:
+		"{{count}} changes in your Filen directory are not uploaded yet. If you sign out now, they are kept beside the directory, not uploaded, once the directory is removed from File Explorer. If it can't be removed now, for example because a changed file isn't fully on this PC and can't be downloaded, it stays in File Explorer with nothing kept yet, and Filen tries again while it runs. Until then, files not on this PC can't be opened from it; signing in again makes them available.",
+	/** Dialog body (Windows) when Filen in File Explorer did not say in time whether changes are not uploaded yet; kept or
+	 * held as for a known count. */
+	shellSignOutCloudFilesBusyDetail:
+		"Changes in your Filen directory may not be uploaded yet. If you sign out now, they are kept beside the directory, not uploaded, once the directory is removed from File Explorer. If it can't be removed now, for example because a changed file isn't fully on this PC and can't be downloaded, it stays in File Explorer with nothing kept yet, and Filen tries again while it runs. Until then, files not on this PC can't be opened from it; signing in again makes them available.",
 	/** Dialog button that keeps the user signed in until uploads finish. */
 	shellWait: "Wait",
 	/** Dialog button that signs out anyway. */
