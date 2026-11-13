@@ -9,11 +9,12 @@ import {
 	NOTICE_BATCH_MS,
 	NOTICE_GAP_MS,
 	PENDING_UPLOADS_WAIT_MS,
+	reservedCloudFilesRoots,
 	sweepAtLaunch
 } from "../main/fileProvider/cloudFiles/addon.ts"
 import { CloudFilesError, cloudFilesErrorCode } from "../main/fileProvider/cloudFiles/errors.ts"
 import { spawnHelperProcess } from "../main/fileProvider/cloudFiles/helper.ts"
-import { createFileProviderStore } from "../main/fileProvider/store.ts"
+import { createFileProviderStore, type FileProviderSwitch } from "../main/fileProvider/store.ts"
 import { defaultResponder, defaultValue, FakeHelperProcess, type FakeRequest, type Responder, settle } from "./cloudFilesFakes.ts"
 import { memoryFile } from "./fileFakes.ts"
 
@@ -50,7 +51,7 @@ interface Fs {
 function setup(
 	options: {
 		responder?: Responder
-		conflict?: boolean
+		conflict?: (userId: string) => boolean
 		command?: () => { file: string; args: string[] }
 		real?: boolean
 		branding?: CloudFilesAddonDeps["branding"]
@@ -102,7 +103,7 @@ function setup(
 		base: BASE,
 		stateDir: STATE,
 		dataDir: userId => `${BASE}\\${userId}`,
-		rootConflict: () => Promise.resolve(options.conflict ?? false),
+		rootConflict: userId => Promise.resolve(options.conflict?.(userId) ?? false),
 		onKept: report => kept.push(report),
 		onNoticed: notice => notices.push(notice),
 		fs: {
@@ -268,7 +269,7 @@ describe("createCloudFilesAddon", () => {
 	})
 
 	it("refuses a root overlapping a sync pair or the network drive before starting the helper", async () => {
-		const { addon, procs } = setup({ conflict: true })
+		const { addon, procs } = setup({ conflict: userId => userId === "42" })
 		const error: unknown = await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" }).catch((e: unknown) => e)
 
 		expect(error).toBeInstanceOf(CloudFilesError)
@@ -322,6 +323,7 @@ describe("createCloudFilesAddon", () => {
 		const { addon, procs } = setup()
 
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		expect(addon.registered()).toBe("42")
 		await addon.pushAuth({ identifier: "io.filen.drive.42", json: "{}" })
 		await addon.removeDomain({ identifier: "io.filen.drive.42" })
 		expect(addon.active()).toBe(true)
@@ -329,6 +331,7 @@ describe("createCloudFilesAddon", () => {
 
 		expect(requests(procs)).toEqual(["listRoots", "register 42", "setAuth 42", "unregister 42", "clearAuth 42", "shutdown"])
 		expect(addon.active()).toBe(false)
+		expect(addon.registered()).toBeNull()
 	})
 
 	it("sends the helper the session as built, its thumbnail memory budget included", async () => {
@@ -945,6 +948,19 @@ describe("sweepAtLaunch", () => {
 		expect(swept).toEqual([])
 		expect(reads).toBe(2)
 		expect(warns).toEqual(["file provider: store unreadable: EBUSY"])
+	})
+})
+
+describe("reservedCloudFilesRoots", () => {
+	it("reserves the root while this run registered it, or while the user's switch is on or unreadable", async () => {
+		const reserved = (registered: string | null, status: FileProviderSwitch) =>
+			reservedCloudFilesRoots({ root: ROOT, registered, status: () => Promise.resolve(status) })
+
+		await expect(reserved("42", "off")).resolves.toEqual([ROOT])
+		// Before the launch's register, or with a helper that never registered in this run: Windows still holds the root.
+		await expect(reserved(null, "on")).resolves.toEqual([ROOT])
+		await expect(reserved(null, "unreadable")).resolves.toEqual([ROOT])
+		await expect(reserved(null, "off")).resolves.toEqual([])
 	})
 })
 

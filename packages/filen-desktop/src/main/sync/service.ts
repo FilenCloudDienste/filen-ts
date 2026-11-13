@@ -76,8 +76,8 @@ export interface SyncServiceDeps {
 	dialogs: {
 		// Bound to the app's window.
 		showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogReturnValue>
-		// Where no pair may be; the pairs and mounts are added here.
-		rootContext(): Omit<LocalRootContext, "pairRoots" | "mountPoints">
+		// Where no pair of the user may be; the pairs and mounts are added here.
+		rootContext(userId: string): Promise<Omit<LocalRootContext, "pairRoots" | "mountPoints">>
 		// The user's network drive mount points, mounted now or not.
 		mountPoints(userId: string): Promise<readonly string[]>
 	}
@@ -262,7 +262,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 	async function rootContext(userId: string, store: SyncStore): Promise<LocalRootContext> {
 		return {
-			...deps.dialogs.rootContext(),
+			...(await deps.dialogs.rootContext(userId)),
 			pairRoots: store.get().pairs.map(pair => pair.localRoot),
 			mountPoints: await deps.dialogs.mountPoints(userId)
 		}
@@ -358,7 +358,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			},
 			now: deps.now,
 			rootContext: async () => ({
-				...deps.dialogs.rootContext(),
+				...(await deps.dialogs.rootContext(userId)),
 				mountPoints: await deps.dialogs.mountPoints(userId)
 			}),
 			driveRoot: await deps.driveRoot(userId),

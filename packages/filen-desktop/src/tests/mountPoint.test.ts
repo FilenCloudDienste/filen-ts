@@ -21,7 +21,8 @@ const darwin: MountPointContext = {
 	home: "/Users/u",
 	appData: ["/Users/u/Library/Application Support/@filen/desktop", "/Users/u/Library/Application Support"],
 	temporary: ["/private/var/folders/ab/xyz/T", "/private/tmp"],
-	pairRoots: ["/Users/u/Work"]
+	pairRoots: ["/Users/u/Work"],
+	fileProviderRoots: []
 }
 
 const linux: MountPointContext = {
@@ -29,7 +30,8 @@ const linux: MountPointContext = {
 	home: "/home/u",
 	appData: ["/home/u/.config/@filen/desktop", "/home/u/.config"],
 	temporary: ["/tmp"],
-	pairRoots: ["/home/u/Sync"]
+	pairRoots: ["/home/u/Sync"],
+	fileProviderRoots: []
 }
 
 describe("mountPointProblem", () => {
@@ -62,6 +64,14 @@ describe("mountPointProblem", () => {
 		expect(mountPointProblem("/home/u/Cloud", { ...linux, pairRoots: ["/home/u/Cloud/Sync"] }, OK)).toBe("containsPair")
 		// Case-sensitive on Linux.
 		expect(mountPointProblem("/home/u/sync", linux, OK)).toBeNull()
+	})
+
+	it("file provider root overlap refused both ways", () => {
+		const served = { ...darwin, fileProviderRoots: ["/Users/u/Filen"] }
+
+		expect(mountPointProblem("/Users/u/Filen/Drive", served, OK)).toBe("fileProviderRoot")
+		expect(mountPointProblem("/Users/u/filen", served, OK)).toBe("fileProviderRoot")
+		expect(mountPointProblem("/Users/u/Drive", served, OK)).toBeNull()
 	})
 })
 
@@ -100,7 +110,7 @@ describe.skipIf(process.platform === "win32")("chooseMountPoint", () => {
 
 	beforeEach(async () => {
 		dir = await realpath(await mkdtemp(path.join(tmpdir(), "filen-mount-point-")))
-		ctx = { platform: process.platform, home: path.join(dir, "home"), appData: [], temporary: [], pairRoots: [] }
+		ctx = { platform: process.platform, home: path.join(dir, "home"), appData: [], temporary: [], pairRoots: [], fileProviderRoots: [] }
 		await mkdir(path.join(dir, "home", "Filen"), { recursive: true })
 		await mkdir(path.join(dir, "home", "Full"), { recursive: true })
 		await writeFile(path.join(dir, "home", "Full", "a.txt"), "x")
@@ -137,6 +147,15 @@ describe.skipIf(process.platform === "win32")("chooseMountPoint", () => {
 
 		expect(tokens.take(id)).toBe(path.join(dir, "home", "Filen"))
 		expect(tokens.take(id)).toBeNull()
+	})
+
+	it("refuses the Filen in File Explorer root reached through a link", async () => {
+		await mkdir(path.join(dir, "home", "Served", "x"), { recursive: true })
+		await symlink(path.join(dir, "home"), path.join(dir, "via"))
+
+		const served = { ...ctx, fileProviderRoots: [path.join(dir, "via", "Served")] }
+
+		expect((await inspectMountPoint(path.join(dir, "home", "Served", "x"), served)).problem).toBe("fileProviderRoot")
 	})
 
 	it("re-checks a path that has gone", async () => {

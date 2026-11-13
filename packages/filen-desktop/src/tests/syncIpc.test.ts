@@ -83,7 +83,15 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		tokens,
 		dialogs: {
 			showOpenDialog: () => Promise.reject(new Error("unused")),
-			rootContext: () => ({ platform: process.platform, home: "/nonexistent-home", appData: [], temporary: [], oneDrive: [] }),
+			rootContext: () =>
+				Promise.resolve({
+					platform: process.platform,
+					home: "/nonexistent-home",
+					appData: [],
+					temporary: [],
+					oneDrive: [],
+					fileProviderRoots: []
+				}),
 			mountPoints: () => Promise.resolve([])
 		},
 		shell: { openPath },

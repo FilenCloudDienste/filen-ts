@@ -113,7 +113,14 @@ function setup(
 		storeFor,
 		credentialsFor: () => credentials,
 		mountPointContext: () =>
-			Promise.resolve({ platform: "linux", home: path.join(directory, "home"), appData: [], temporary: [], pairRoots: [] }),
+			Promise.resolve({
+				platform: "linux",
+				home: path.join(directory, "home"),
+				appData: [],
+				temporary: [],
+				pairRoots: [],
+				fileProviderRoots: []
+			}),
 		resolveHost: () => Promise.resolve(null),
 		endLegacyDriveRclone,
 		log: { info: vi.fn(), warn }

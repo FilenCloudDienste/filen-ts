@@ -65,7 +65,13 @@ import {
 	type FileProviderAddonContext,
 	fileProviderSupported as fileProviderSupportedOn
 } from "./fileProvider/addon.ts"
-import { type CloudFilesAddon, type CloudFilesNotice, createCloudFilesAddon, sweepAtLaunch } from "./fileProvider/cloudFiles/addon.ts"
+import {
+	type CloudFilesAddon,
+	type CloudFilesNotice,
+	createCloudFilesAddon,
+	reservedCloudFilesRoots,
+	sweepAtLaunch
+} from "./fileProvider/cloudFiles/addon.ts"
 import { cloudFilesHelperEnvironment, spawnHelperProcess } from "./fileProvider/cloudFiles/helper.ts"
 import {
 	CLOUD_FILES_DISPLAY_NAME,
@@ -154,7 +160,7 @@ import {
 	type VaultCipher
 } from "./sessionVault.ts"
 import { registerSyncIpc } from "./sync/ipc.ts"
-import { createRootTokens } from "./sync/localRoot.ts"
+import { createRootTokens, overlaps, realOrBelowParent } from "./sync/localRoot.ts"
 import { createSyncService } from "./sync/service.ts"
 import { readLegacyIgnorer, retireLegacySyncState } from "./sync/legacyState.ts"
 import { heldRemotes, loadSyncStore, type SyncStore } from "./sync/store.ts"
@@ -787,13 +793,22 @@ const quitAfterDrag = createQuitAfterDrag({
 	}
 })
 
-// Where neither a sync pair nor the network drive may be.
-function reservedDirectories() {
+// Where neither a sync pair nor the network drive of `userId` may be.
+async function reservedDirectories(userId: string) {
 	return {
 		platform: process.platform,
 		home: app.getPath("home"),
-		appData: [userDataPath, app.getPath("appData")],
-		temporary: [app.getPath("temp"), os.tmpdir()]
+		// Windows: Filen in File Explorer's state and data are in the non-roaming app data.
+		appData: [userDataPath, app.getPath("appData"), ...(PLATFORM === "win32" ? [cloudFilesPaths.localBase] : [])],
+		temporary: [app.getPath("temp"), os.tmpdir()],
+		fileProviderRoots:
+			PLATFORM === "win32" && fileProviderSupported()
+				? await reservedCloudFilesRoots({
+						root: cloudFilesPaths.root,
+						registered: cloudFiles?.registered() ?? null,
+						status: () => fileProviderStore.status(userId)
+					})
+				: []
 	}
 }
 
@@ -803,8 +818,8 @@ const syncService = createSyncService({
 	tokens: createRootTokens(Date.now),
 	dialogs: {
 		showOpenDialog,
-		rootContext: () => ({
-			...reservedDirectories(),
+		rootContext: async userId => ({
+			...(await reservedDirectories(userId)),
 			oneDrive:
 				PLATFORM === "win32"
 					? ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].flatMap(name => {
@@ -860,7 +875,7 @@ async function confirmMountsSignOut(pending: number): Promise<boolean> {
 
 // Where the network drive may not be, with the user's sync pairs.
 async function mountPointContext(userId: string) {
-	return { ...reservedDirectories(), pairRoots: (await syncStoreFor(userId)).get().pairs.map(pair => pair.localRoot) }
+	return { ...(await reservedDirectories(userId)), pairRoots: (await syncStoreFor(userId)).get().pairs.map(pair => pair.localRoot) }
 }
 
 // A slow DNS answer for an old server's host name only turns that server off.
@@ -1062,7 +1077,17 @@ function cloudFilesAddon(): CloudFilesAddon {
 		base: cloudFilesPaths.base,
 		stateDir: cloudFilesPaths.state,
 		dataDir: cloudFilesPaths.data,
-		rootConflict: () => Promise.resolve(false),
+		rootConflict: async userId => {
+			const taken = [
+				...(await syncStoreFor(userId)).get().pairs.map(pair => pair.localRoot),
+				...configuredMountPoints((await mountsStoreFor(userId)).get(), process.platform)
+			]
+
+			// Pair roots are real paths; the root is compared as spelled and as its real path (a junctioned home).
+			const roots = [cloudFilesPaths.root, await realOrBelowParent(cloudFilesPaths.root)]
+
+			return taken.some(dir => roots.some(root => overlaps(root, dir, process.platform)))
+		},
 		onKept: notifyCloudFilesKept,
 		onNoticed: notifyCloudFilesNoticed,
 		fs: {

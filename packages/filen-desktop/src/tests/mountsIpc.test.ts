@@ -130,7 +130,14 @@ async function setup(
 		dialogs: {
 			showOpenDialog: () => Promise.reject(new Error("unused")),
 			mountPointContext: () =>
-				Promise.resolve({ platform: options.platform ?? "linux", home: directory, appData: [], temporary: [], pairRoots: [] }),
+				Promise.resolve({
+					platform: options.platform ?? "linux",
+					home: directory,
+					appData: [],
+					temporary: [],
+					pairRoots: [],
+					fileProviderRoots: []
+				}),
 			confirmSignOut
 		},
 		shell: { openPath: vi.fn(() => Promise.resolve("")) },

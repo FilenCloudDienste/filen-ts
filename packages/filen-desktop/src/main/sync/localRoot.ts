@@ -18,6 +18,8 @@ export interface LocalRootContext {
 	mountPoints: readonly string[]
 	// Windows: the OneDrive roots the environment names.
 	oneDrive: readonly string[]
+	// Windows: the root Filen in File Explorer serves, while it is registered.
+	fileProviderRoots: readonly string[]
 }
 
 export interface LocalRootEntry {
@@ -66,6 +68,11 @@ export function samePath(a: string, b: string, platform: NodeJS.Platform): boole
 	return comparable(a, platform) === comparable(b, platform)
 }
 
+// One of `a` and `b` is the other or inside it.
+export function overlaps(a: string, b: string, platform: NodeJS.Platform): boolean {
+	return isWithin(a, b, platform) || isWithin(b, a, platform)
+}
+
 export function localRootProblem(realPath: string, ctx: LocalRootContext, entry: LocalRootEntry): DesktopSyncRootProblem | null {
 	if (!entry.directory) {
 		return "notDirectory"
@@ -112,6 +119,10 @@ export function localRootProblem(realPath: string, ctx: LocalRootContext, entry:
 		return "containsMount"
 	}
 
+	if (ctx.fileProviderRoots.some(dir => inside(dir) || contains(dir))) {
+		return "fileProviderRoot"
+	}
+
 	return null
 }
 
@@ -154,6 +165,22 @@ export async function realOrSelf(value: string): Promise<string> {
 	}
 }
 
+// The real path of `value` or, while it is not there, its parent's with its name: the Filen in File Explorer root is
+// made by its first register, and its parent is the home directory, which a junction or a symlink may stand for. On
+// Windows, libuv's realpath (GetFinalPathNameByHandle) is expected to spell out an existing path's junctions, SUBST
+// drive and 8.3 names too, which no test here can check; a root whose parent is not there either stays as spelled.
+export async function realOrBelowParent(value: string): Promise<string> {
+	try {
+		return await realpath(value)
+	} catch {
+		try {
+			return path.join(await realpath(path.dirname(value)), path.basename(value))
+		} catch {
+			return value
+		}
+	}
+}
+
 // Resolves the chosen directory and the context's own directories (macOS /var is /private/var) and checks it. Also
 // the re-check addPair runs on a token's path, which may have changed since it was chosen.
 export async function inspectLocalRoot(chosen: string, ctx: LocalRootContext): Promise<InspectedRoot> {
@@ -175,13 +202,14 @@ export async function inspectLocalRoot(chosen: string, ctx: LocalRootContext): P
 			() => true,
 			() => false
 		))
-	const [home, appData, temporary, oneDrive] = await Promise.all([
+	const [home, appData, temporary, oneDrive, fileProviderRoots] = await Promise.all([
 		realOrSelf(ctx.home),
 		Promise.all(ctx.appData.map(realOrSelf)),
 		Promise.all(ctx.temporary.map(realOrSelf)),
-		Promise.all(ctx.oneDrive.map(realOrSelf))
+		Promise.all(ctx.oneDrive.map(realOrSelf)),
+		Promise.all(ctx.fileProviderRoots.map(realOrBelowParent))
 	])
-	const resolved = { ...ctx, home, appData, temporary, oneDrive }
+	const resolved = { ...ctx, home, appData, temporary, oneDrive, fileProviderRoots }
 	const problem = localRootProblem(real, resolved, { directory, writable })
 
 	return { path: real, problem, warnings: problem === null ? localRootWarnings(real, resolved) : [] }

@@ -3,7 +3,7 @@ import { type AtomicFile, errorCode } from "../../atomicFile.ts"
 import { serialQueue } from "../../../shared/serial.ts"
 import type { FileProviderAddon, FileProviderDomain } from "../addon.ts"
 import { domainIdentifier, fileProviderAuth } from "../authFile.ts"
-import type { FileProviderStore } from "../store.ts"
+import type { FileProviderStore, FileProviderSwitch } from "../store.ts"
 import type { SessionRead } from "../../../shared/channels.ts"
 import { CloudFilesError } from "./errors.ts"
 import { type CloudFilesHelper, type CloudFilesHelperDeps, createCloudFilesHelper, type HelperCall, type HelperRequest } from "./helper.ts"
@@ -54,8 +54,8 @@ export interface CloudFilesAddonDeps {
 	base: string
 	stateDir: string
 	dataDir(userId: string): string
-	// True when the root lies inside or around a sync pair or the network drive, which enabling refuses.
-	rootConflict(): Promise<boolean>
+	// True when the root lies inside or around one of the user's sync pairs or the network drive, which enabling refuses.
+	rootConflict(userId: string): Promise<boolean>
 	// unregister kept what had not reached the drive, renamed aside to `path`; once per report, also one the helper
 	// reports again after a restart.
 	onKept(kept: { count: number; path: string }): void
@@ -85,6 +85,8 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	// teardown's) and deletes data directories it does not know. For a launch without a user who has it on (addDomain
 	// does the same for one who has); runs before anything else the addon does then.
 	sweep(keepUser: string | null): Promise<void>
+	// The user whose root a register in this run succeeded for, until it was removed.
+	registered(): string | null
 	// The helper serves the root but could not write File Explorer's entries for it (another Windows account may own
 	// them): it shows without status icons and pin commands. As the last register or setAuth reply that said.
 	unbranded(): boolean
@@ -124,6 +126,17 @@ export async function sweepAtLaunch(deps: LaunchSweepDeps): Promise<boolean> {
 	await deps.sweep(null)
 
 	return true
+}
+
+// The root where no sync pair or network drive of `userId` may be: while a register in this run holds it, or while the
+// user's switch reads on or cannot be read. Windows keeps a root registered across runs and while no helper runs, so
+// what this run registered alone would leave it open until the launch's register.
+export async function reservedCloudFilesRoots(deps: {
+	root: string
+	registered: string | null
+	status(): Promise<FileProviderSwitch>
+}): Promise<string[]> {
+	return deps.registered !== null || (await deps.status()) !== "off" ? [deps.root] : []
 }
 
 const IDENTIFIER = /^io\.filen\.drive\.([1-9]\d{0,19})$/
@@ -397,7 +410,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 			serial(async () => {
 				const userId = userOf(identifier)
 
-				if (await deps.rootConflict()) {
+				if (await deps.rootConflict(userId)) {
 					throw new CloudFilesError("rootOverlap", "local")
 				}
 
@@ -565,6 +578,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 					})
 				}
 			}),
+		registered: () => registered,
 		unbranded: () => branded === false,
 		unsettledRoots: () => [...unsettled],
 		active: () => helper.running(),

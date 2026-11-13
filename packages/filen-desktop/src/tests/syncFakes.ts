@@ -39,7 +39,8 @@ export const ROOT_CONTEXT = {
 	appData: [],
 	temporary: [],
 	mountPoints: [],
-	oneDrive: []
+	oneDrive: [],
+	fileProviderRoots: []
 }
 
 // The shell's record of a pair, with what a test changes.

@@ -5,7 +5,7 @@ import type { OpenDialogOptions, OpenDialogReturnValue } from "electron"
 import type { DesktopMountPointChoice, DesktopMountPointProblem } from "@filen/shared/desktop"
 import { driveLetterSchema } from "../../shared/nativeProtocol.ts"
 import { shellText } from "../shellStrings.ts"
-import { isWithin, realOrSelf, type RootTokens, samePath } from "../sync/localRoot.ts"
+import { isWithin, realOrBelowParent, realOrSelf, type RootTokens, samePath } from "../sync/localRoot.ts"
 import type { MountsConfig } from "./store.ts"
 
 // Where the network drive may be mounted on macOS and Linux: an empty directory of the user's own, never home itself,
@@ -19,6 +19,8 @@ export interface MountPointContext {
 	temporary: readonly string[]
 	// The local roots of the user's sync pairs.
 	pairRoots: readonly string[]
+	// Windows: the root Filen in File Explorer serves, while it is registered.
+	fileProviderRoots: readonly string[]
 }
 
 export interface MountPointEntry {
@@ -62,6 +64,10 @@ export function mountPointProblem(realPath: string, ctx: MountPointContext, entr
 
 	if (ctx.pairRoots.some(contains)) {
 		return "containsPair"
+	}
+
+	if (ctx.fileProviderRoots.some(dir => inside(dir) || contains(dir))) {
+		return "fileProviderRoot"
 	}
 
 	return entry.empty ? null : "notEmpty"
@@ -134,13 +140,17 @@ export async function inspectMountPoint(chosen: string, ctx: MountPointContext):
 			result => result,
 			() => false
 		))
-	const [home, appData, temporary] = await Promise.all([
+	const [home, appData, temporary, fileProviderRoots] = await Promise.all([
 		realOrSelf(ctx.home),
 		Promise.all(ctx.appData.map(realOrSelf)),
-		Promise.all(ctx.temporary.map(realOrSelf))
+		Promise.all(ctx.temporary.map(realOrSelf)),
+		Promise.all(ctx.fileProviderRoots.map(realOrBelowParent))
 	])
 
-	return { path: real, problem: mountPointProblem(real, { ...ctx, home, appData, temporary }, { directory, symlink, empty }) }
+	return {
+		path: real,
+		problem: mountPointProblem(real, { ...ctx, home, appData, temporary, fileProviderRoots }, { directory, symlink, empty })
+	}
 }
 
 // The main-owned directory dialog; `showOpenDialog` is bound to the asking window. The page gets an id for the

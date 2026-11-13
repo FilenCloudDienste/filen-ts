@@ -11,10 +11,18 @@ const darwin: MountPointContext = {
 	home: "/Users/u",
 	appData: ["/Users/u/Library/Application Support/@filen/desktop"],
 	temporary: ["/private/var/folders/ab/xyz/T", "/private/tmp", "/tmp"],
-	pairRoots: []
+	pairRoots: [],
+	fileProviderRoots: []
 }
 
-const win32: MountPointContext = { platform: "win32", home: "C:\\Users\\u", appData: [], temporary: [], pairRoots: [] }
+const win32: MountPointContext = {
+	platform: "win32",
+	home: "C:\\Users\\u",
+	appData: [],
+	temporary: [],
+	pairRoots: [],
+	fileProviderRoots: []
+}
 
 // The old client's defaults.
 const OLD_WEBDAV = {

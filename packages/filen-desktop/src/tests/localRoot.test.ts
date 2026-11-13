@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -21,7 +21,8 @@ const darwin: LocalRootContext = {
 	temporary: ["/private/var/folders/ab/xyz/T"],
 	pairRoots: ["/Users/u/Work"],
 	mountPoints: [],
-	oneDrive: []
+	oneDrive: [],
+	fileProviderRoots: []
 }
 
 const win32: LocalRootContext = {
@@ -31,7 +32,8 @@ const win32: LocalRootContext = {
 	temporary: ["C:\\Users\\u\\AppData\\Local\\Temp"],
 	pairRoots: ["D:\\Sync\\Work"],
 	mountPoints: ["X:\\"],
-	oneDrive: ["C:\\Users\\u\\OneDrive"]
+	oneDrive: ["C:\\Users\\u\\OneDrive"],
+	fileProviderRoots: []
 }
 
 const linux: LocalRootContext = {
@@ -41,7 +43,8 @@ const linux: LocalRootContext = {
 	temporary: ["/tmp"],
 	pairRoots: ["/home/u/Work"],
 	mountPoints: ["/home/u/Filen"],
-	oneDrive: []
+	oneDrive: [],
+	fileProviderRoots: []
 }
 
 describe("localRootProblem", () => {
@@ -66,6 +69,15 @@ describe("localRootProblem", () => {
 		expect(localRootProblem("/home/u/work", linux, OK)).toBeNull()
 		expect(localRootProblem("/home/u/Work/a", linux, OK)).toBe("insidePair")
 		expect(localRootProblem("/home/u/Workshop", linux, OK)).toBeNull()
+	})
+
+	it("refuses the Filen in File Explorer root both ways, case-insensitively on win32", () => {
+		const served = { ...win32, fileProviderRoots: ["C:\\Users\\u\\Filen"] }
+
+		expect(localRootProblem("C:\\Users\\u\\filen\\Photos", served, OK)).toBe("fileProviderRoot")
+		expect(localRootProblem("C:\\Users\\u\\FILEN", served, OK)).toBe("fileProviderRoot")
+		expect(localRootProblem("C:\\Users\\u\\Filen Sync", served, OK)).toBeNull()
+		expect(localRootProblem("C:\\Users\\u\\Filen\\Photos", win32, OK)).toBeNull()
 	})
 
 	it("refuses structural problems", () => {
@@ -141,7 +153,8 @@ describe("chooseLocalDirectory", () => {
 			temporary: [],
 			pairRoots: [],
 			mountPoints: [],
-			oneDrive: []
+			oneDrive: [],
+			fileProviderRoots: []
 		}
 		await mkdir(path.join(dir, "home", "Docs"), { recursive: true })
 		await writeFile(path.join(dir, "file.txt"), "x")
@@ -174,6 +187,23 @@ describe("chooseLocalDirectory", () => {
 			problem: "notDirectory"
 		})
 		expect(await chooseLocalDirectory(dialog([], true), () => ctx, tokens)).toEqual({ status: "canceled" })
+	})
+
+	it("refuses the Filen in File Explorer root reached through a link, there or not yet", async () => {
+		await mkdir(path.join(dir, "real", "Sub", "Filen", "x"), { recursive: true })
+		await mkdir(path.join(dir, "real", "Other"), { recursive: true })
+		// A junction on Windows, which needs no symlink privilege; elsewhere the type is ignored and it is a symlink.
+		await symlink(path.join(dir, "real"), path.join(dir, "link"), "junction")
+
+		const served = { ...ctx, fileProviderRoots: [path.join(dir, "link", "Sub", "Filen")] }
+
+		expect((await inspectLocalRoot(path.join(dir, "real", "Sub", "Filen", "x"), served)).problem).toBe("fileProviderRoot")
+
+		// Not made yet: its parent is resolved.
+		const missing = { ...ctx, fileProviderRoots: [path.join(dir, "link", "Other", "Filen")] }
+
+		expect((await inspectLocalRoot(path.join(dir, "real", "Other"), missing)).problem).toBe("fileProviderRoot")
+		expect((await inspectLocalRoot(path.join(dir, "real", "Sub"), missing)).problem).toBeNull()
 	})
 
 	it("re-checks a path that has gone", async () => {
