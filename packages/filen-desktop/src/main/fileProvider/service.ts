@@ -5,6 +5,7 @@ import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 import { serialQueue } from "../../shared/serial.ts"
 import { ADDON_ERROR_DOMAIN, type FileProviderAddon, type FileProviderDomain } from "./addon.ts"
 import { domainIdentifier, type FileProviderAuth, fileProviderAuth } from "./authFile.ts"
+import { CloudFilesError, cloudFilesErrorCode } from "./cloudFiles/errors.ts"
 import type { FileProviderStore } from "./store.ts"
 
 export interface FileProviderDeps {
@@ -105,8 +106,13 @@ const REFUSALS: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
 	["not found", "notFound"]
 ])
 
-// What a failure means to the user: main's own refusals by their code, the system's by its NSError.
+// What a failure means to the user: main's own refusals by their code, the system's by its NSError, the Windows helper's
+// by its code.
 export function fileProviderErrorCode(error: unknown): DesktopFileProviderErrorCode {
+	if (error instanceof CloudFilesError) {
+		return cloudFilesErrorCode(error)
+	}
+
 	if (error instanceof Error && "domain" in error && "code" in error) {
 		if (error.domain === FILE_PROVIDER_ERROR_DOMAIN) {
 			switch (error.code) {
@@ -295,11 +301,8 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		info("file provider: session pushed")
 	}
 
-	// The extension forgets the session, then the domain goes with its replicated files.
-	async function teardown(userId: string): Promise<void> {
-		const fp = addon()
-		const identifier = domainIdentifier(userId)
-
+	// The extension forgets the session; a failure is owed to the next registration.
+	async function clearOrOwe(fp: FileProviderAddon, identifier: string): Promise<void> {
 		try {
 			await fp.clearAuth({ identifier })
 			info("file provider: session cleared")
@@ -309,6 +312,41 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 				warn(`file provider: owed clear not recorded: ${errorCode(markError)}`)
 			})
 		}
+	}
+
+	// The extension forgets the session, then the domain goes with its replicated files. Where the addon asks for it, the
+	// domain goes first, while the session still serves it; the session is cleared whatever the removal did.
+	async function teardown(userId: string): Promise<void> {
+		const fp = addon()
+		const identifier = domainIdentifier(userId)
+
+		if (fp.teardownOrder === "removeDomainFirst") {
+			if (registered === userId) {
+				registered = null
+			}
+
+			let removal: { error: unknown } | null = null
+
+			try {
+				await fp.removeDomain({ identifier })
+				info("file provider: domain removed")
+			} catch (error) {
+				// Not owed to removeOwed, whose retry clears the session first: this addon's next addDomain and the launch's
+				// sweep remove a root left behind, in the order it needs.
+				removal = { error }
+				warn(`file provider: domain removal failed (${describe(error)}); the session is cleared anyway`)
+			}
+
+			await clearOrOwe(fp, identifier)
+
+			if (removal !== null) {
+				throw removal.error
+			}
+
+			return
+		}
+
+		await clearOrOwe(fp, identifier)
 
 		if (registered === userId) {
 			registered = null
@@ -360,11 +398,12 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		try {
 			domains = await addon().listDomains()
 		} catch (error) {
-			if (!isSystemError(error)) {
+			if (!isSystemError(error) && !(error instanceof CloudFilesError)) {
 				throw error
 			}
 
-			// macOS answers for no domain of this app (no extension, a translocated copy): on, but not registered.
+			// macOS answers for no domain of this app (no extension, a translocated copy), or the Windows helper is not
+			// there: on, but not registered.
 			warn(`file provider: domains not listed: ${describe(error)}`)
 
 			if (fileProviderErrorCode(error) === "translocated") {

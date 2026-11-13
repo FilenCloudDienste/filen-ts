@@ -3,6 +3,7 @@ import { stringifyEnvelope } from "@filen/shared/session"
 import { fileProviderChannel, type SessionRead } from "../shared/channels.ts"
 import type { FileProviderAddon, FileProviderDomain } from "../main/fileProvider/addon.ts"
 import { domainIdentifier, fileProviderAuth, THUMBNAIL_MEM_BUDGET_BYTES } from "../main/fileProvider/authFile.ts"
+import { CloudFilesError } from "../main/fileProvider/cloudFiles/errors.ts"
 import { registerFileProviderIpc } from "../main/fileProvider/ipc.ts"
 import {
 	createFileProviderService,
@@ -28,8 +29,9 @@ function blob(userId: bigint, email = "user@example.com"): string {
 	})
 }
 
-// Records every call; a method named in `fail` rejects like the addon does.
-function fakeAddon() {
+// Records every call; a method named in `fail` rejects like the addon does. `windows` is the Cloud Files addon's shape: the
+// domain goes before the session, and a failure is a CloudFilesError of `cloudCode`.
+function fakeAddon(windows = false) {
 	const calls: string[] = []
 	const domains = new Map<string, FileProviderDomain>()
 	const fail = new Set<keyof FileProviderAddon>()
@@ -38,10 +40,11 @@ function fakeAddon() {
 	const failure = { domain: "FilenFileProvider", code: 3 }
 	// What macOS reports for a newly added domain's switch.
 	const added = { userEnabled: true }
+	const cloud = { code: "unsyncedChanges" }
 
 	function maybeFail(method: keyof FileProviderAddon): Promise<void> {
 		if (fail.has(method)) {
-			return Promise.reject(Object.assign(new Error("failed"), failure))
+			return Promise.reject(windows ? new CloudFilesError(cloud.code, "reply", "m") : Object.assign(new Error("failed"), failure))
 		}
 
 		return Promise.resolve()
@@ -71,14 +74,15 @@ function fakeAddon() {
 		clearAuth: async ({ identifier }) => {
 			calls.push(`clear ${identifier}`)
 			await maybeFail("clearAuth")
-		}
+		},
+		...(windows ? { teardownOrder: "removeDomainFirst" as const } : {})
 	}
 
-	return { addon, calls, domains, fail, failure, added, pushed }
+	return { addon, calls, domains, fail, failure, added, pushed, cloud }
 }
 
-function setup(options: { session?: SessionRead; supported?: boolean; pin?: boolean; translocated?: boolean } = {}) {
-	const fake = fakeAddon()
+function setup(options: { session?: SessionRead; supported?: boolean; pin?: boolean; translocated?: boolean; windows?: boolean } = {}) {
+	const fake = fakeAddon(options.windows)
 	const files = new Map<string, ReturnType<typeof memoryFile>>()
 	const fileFor = (userId: string) => {
 		let file = files.get(userId)
@@ -517,6 +521,107 @@ describe("file provider service", () => {
 	})
 })
 
+describe("file provider service with the domain removed first (Windows)", () => {
+	const domain = domainIdentifier("7")
+
+	it("removes the domain before clearing the session on disable, sign-out and a PIN", async () => {
+		for (const end of ["disable", "signedOut", "pinChanged"] as const) {
+			const { service, calls, files, infos, state } = setup({ windows: true })
+
+			await service.enable()
+			calls.length = 0
+			infos.length = 0
+
+			if (end === "disable") {
+				await expect(service.disable()).resolves.toMatchObject({ ok: true, value: { enabled: false } })
+			} else if (end === "signedOut") {
+				await service.signedOut("7")
+			} else {
+				state.pin = true
+				await service.pinChanged()
+			}
+
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+			expect(infos.slice(0, 2)).toEqual(["file provider: domain removed", "file provider: session cleared"])
+			expect(files("7").data).toBeNull()
+		}
+	})
+
+	it("clears the session when the removal fails, and reports the removal's code", async () => {
+		const { service, calls, fail, files, clearOwed, warnings } = setup({ windows: true })
+
+		await service.enable()
+		calls.length = 0
+		fail.add("removeDomain")
+
+		await expect(service.disable()).resolves.toEqual({ ok: false, error: { code: "unsyncedChanges" } })
+		expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		expect(clearOwed.data).toBeNull()
+		expect(files("7").data).toBeNull()
+		expect(warnings).toContain("file provider: domain removal failed (FilenCloudFiles unsyncedChanges); the session is cleared anyway")
+	})
+
+	it("owes a failed clear to the next registration, which pays it after adding the domain", async () => {
+		const { service, calls, fail, clearOwed } = setup({ windows: true })
+
+		await service.enable()
+		fail.add("clearAuth")
+		calls.length = 0
+		await service.signedOut("7")
+
+		expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+		expect(clearOwed.data).not.toBeNull()
+
+		fail.delete("clearAuth")
+		calls.length = 0
+		await service.enable()
+
+		expect(calls).toEqual([`add ${domain}`, `clear ${domain}`, `push ${domain}`])
+		expect(clearOwed.data).toBeNull()
+	})
+
+	it("owes the clear and reports the removal when both fail", async () => {
+		const { service, fail, clearOwed, cloud } = setup({ windows: true })
+
+		await service.enable()
+		fail.add("removeDomain")
+		fail.add("clearAuth")
+		cloud.code = "shuttingDown"
+
+		await expect(service.disable()).resolves.toEqual({ ok: false, error: { code: "helperUnavailable" } })
+		expect(clearOwed.data).not.toBeNull()
+	})
+
+	it("answers a helper that cannot list its roots as on but not registered", async () => {
+		const { service, fail, cloud, warnings } = setup({ windows: true })
+
+		await service.enable()
+		fail.add("listDomains")
+		cloud.code = "helperUnavailable"
+
+		await expect(service.state()).resolves.toEqual({
+			supported: true,
+			enabled: true,
+			lockBlocked: false,
+			userEnabled: null,
+			translocated: false
+		})
+		expect(warnings).toContain("file provider: domains not listed: FilenCloudFiles helperUnavailable")
+	})
+
+	it("reports a helper code without a meaning of its own as unknown, with its code for the log", async () => {
+		const { service, fail, cloud } = setup({ windows: true })
+
+		fail.add("addDomain")
+		cloud.code = "dataDirNotEmpty"
+
+		await expect(service.enable()).resolves.toEqual({
+			ok: false,
+			error: { code: "unknown", message: "FilenCloudFiles dataDirNotEmpty" }
+		})
+	})
+})
+
 describe("fileProviderErrorCode", () => {
 	function nsError(domain: string, code: number): Error {
 		return Object.assign(new Error("failed"), { domain, code })
@@ -530,6 +635,53 @@ describe("fileProviderErrorCode", () => {
 		expect(fileProviderErrorCode(nsError("FilenFileProvider", 4))).toBe("timeout")
 		expect(fileProviderErrorCode(nsError("FilenFileProvider", 3))).toBe("unknown")
 		expect(fileProviderErrorCode(nsError("NSCocoaErrorDomain", -2002))).toBe("unknown")
+	})
+
+	it("maps the Cloud Files helper's codes", () => {
+		const cases: [string, "reply" | "fatal" | "local", string][] = [
+			["notNtfs", "reply", "notNtfs"],
+			["rootInvalid", "reply", "rootInvalid"],
+			["rootNotEmpty", "reply", "rootNotEmpty"],
+			["rootInUse", "reply", "rootInUse"],
+			["rootOverlap", "reply", "rootOverlap"],
+			["alreadyRegistered", "reply", "rootInUse"],
+			["unsyncedChanges", "reply", "unsyncedChanges"],
+			["payloadInvalid", "reply", "noSession"],
+			["ownerMismatch", "reply", "noSession"],
+			["sessionRejected", "reply", "signInFailed"],
+			["credentialStore", "reply", "credentialStore"],
+			["shuttingDown", "reply", "helperUnavailable"],
+			["notRegistered", "reply", "helperUnavailable"],
+			["invalidJson", "reply", "unknown"],
+			["invalidMessage", "reply", "unknown"],
+			["unknownMessage", "reply", "unknown"],
+			["lineTooLong", "reply", "unknown"],
+			["invalidUtf8", "reply", "unknown"],
+			["dataDirInvalid", "reply", "unknown"],
+			["dataDirNotEmpty", "reply", "unknown"],
+			["io", "reply", "unknown"],
+			["os", "reply", "unknown"],
+			["internal", "reply", "unknown"],
+			["somethingNew", "reply", "unknown"],
+			["usage", "fatal", "extensionMissing"],
+			["elevated", "fatal", "elevated"],
+			["unsupported", "fatal", "unsupported"],
+			["alreadyRunning", "fatal", "helperUnavailable"],
+			["stateDirInvalid", "fatal", "helperUnavailable"],
+			["notWindows", "fatal", "extensionMissing"],
+			["runtimeFailed", "fatal", "helperUnavailable"],
+			["timeout", "local", "timeout"],
+			["helperUnavailable", "local", "helperUnavailable"],
+			["protocolMismatch", "local", "extensionMissing"],
+			["extensionMissing", "local", "extensionMissing"],
+			["rootOverlap", "local", "rootOverlap"],
+			["payloadTooLarge", "local", "unknown"],
+			["invalidArgument", "local", "unknown"]
+		]
+
+		for (const [code, kind, mapped] of cases) {
+			expect([code, kind, fileProviderErrorCode(new CloudFilesError(code, kind))]).toEqual([code, kind, mapped])
+		}
 	})
 
 	it("maps main's own refusals, and anything else to unknown", () => {

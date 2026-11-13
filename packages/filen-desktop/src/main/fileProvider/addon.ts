@@ -18,6 +18,9 @@ export interface FileProviderAddon {
 	// One-shot XPC calls to the extension's auth service.
 	pushAuth(options: { identifier: string; json: string }): Promise<void>
 	clearAuth(options: { identifier: string }): Promise<void>
+	// Present where the domain must go while the session still serves it (Windows: unregistering a root fetches what a
+	// changed file still lacks), so a teardown removes it before clearing the session. Absent, it clears first.
+	readonly teardownOrder?: "removeDomainFirst"
 }
 
 // What every call rejects with: the NSError's domain and code (NSFileProviderErrorDomain among them), or the addon's own
