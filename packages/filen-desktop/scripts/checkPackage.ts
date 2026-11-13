@@ -6,6 +6,7 @@ import { parseArgs } from "node:util"
 import { isFeedPlatform } from "./feed.ts"
 import { APPEX_NAME } from "../src/main/fileProvider/addon.ts"
 import { APPEX_EXECUTABLE } from "./fileProviderAppex.ts"
+import { checkCloudFilesHelper } from "./buildCloudFiles.ts"
 import { LEGACY_EXECUTABLE, LINUX_INSTALL_DIR, listsLegacyExecutableLink } from "./legacyExecutable.ts"
 import { nativeArchOf } from "./nativeArch.ts"
 import { MAC_TEAM } from "./signRclone.ts"
@@ -19,8 +20,9 @@ import { MAC_TEAM } from "./signRclone.ts"
 // runtime, a secure timestamp and exactly build/entitlements.rclone.plist. A macOS app also carries the File Provider
 // addon, filen-mac.node and the extension (Contents/PlugIns) built for its arch; with --signed the app and the extension carry the hardened
 // runtime, a secure timestamp and exactly their entitlements (build/entitlements.mac.plist, .fileprovider.plist).
-// A Windows app carries filen-drag.node (drag-out to Explorer) built for its arch, with --signed Authenticode-signed
-// by the publisher.
+// A Windows app carries filen-drag.node (drag-out to Explorer) and filen-cloud-files.exe (the Filen in File Explorer
+// helper) built for its arch, with --signed both Authenticode-signed by the publisher; the helper of the host's arch
+// must run and refuse an empty command line with its usage line (exit 2), which touches no sync root or key.
 // DESKTOP_FEED_URL, when set, must equal the builder config's feed, so a workflow cannot upload somewhere else.
 //
 //   node scripts/checkPackage.ts <mac|win|linux> <x64|arm64>... [--signed]
@@ -300,6 +302,18 @@ for (const arch of archs) {
 
 	if (platform === "win") {
 		checkBinary(app, path.join(resources, "native", "filen-drag.node"), arch, { authenticode: values.signed })
+	}
+
+	if (platform === "win") {
+		const helper = path.join(resources, "native", "filen-cloud-files.exe")
+
+		if (checkBinary(app, helper, arch, { authenticode: values.signed }) && process.platform === "win32" && arch === process.arch) {
+			const failure = checkCloudFilesHelper(helper)
+
+			if (failure !== null) {
+				failures.push(`${helper}: did not answer an empty command line with its usage line (${failure})`)
+			}
+		}
 	}
 
 	if (platform === "win" && !existsSync(path.join(resources, "deps", "winfsp.msi"))) {

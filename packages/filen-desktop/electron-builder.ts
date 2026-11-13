@@ -68,8 +68,9 @@ const config: Configuration = {
 	// A missing extraResources source is skipped silently; an app without its addon cannot sync, one without rclone
 	// cannot mount or serve, a Windows one without WinFsp's installer cannot mount, a macOS one without the File
 	// Provider addon and extension cannot offer Filen in Finder, one without filen-mac.node cannot quarantine downloads,
-	// a Windows one without filen-drag.node cannot drag items out to Explorer, and one without the assistant's engine runs
-	// the assistant on the page's own (WebGPU) engine only.
+	// a Windows one without filen-drag.node cannot drag items out to Explorer, one without filen-cloud-files.exe cannot
+	// offer Filen in File Explorer, and one without the assistant's engine runs the assistant on the page's own (WebGPU)
+	// engine only.
 	beforePack: context => {
 		const os = context.packager.platform.buildConfigurationKey
 		const staged = `${os}-${Arch[context.arch]}`
@@ -89,6 +90,10 @@ const config: Configuration = {
 		if (os === "win") {
 			required.push({ file: path.join(packageDir, "build", "deps", "win", "winfsp.msi"), stage: "scripts/stageRclone.ts" })
 			required.push({ file: path.join(packageDir, "build", "native", staged, "filen-drag.node"), stage: "scripts/buildDragAddon.ts" })
+			required.push({
+				file: path.join(packageDir, "build", "native", staged, "filen-cloud-files.exe"),
+				stage: "scripts/buildCloudFiles.ts"
+			})
 		}
 
 		if (context.packager instanceof LinuxPackager) {
@@ -171,7 +176,7 @@ const config: Configuration = {
 		// signature (only .exe and signExts files are signed).
 		extraResources: [{ from: "build/deps/win", to: "deps" }],
 		// The sync addon and the assistant engine's backends (llama.cpp's DLLs) are code the app loads, so they are signed
-		// like the executables (rclone.exe among them).
+		// like the executables (rclone.exe and the Cloud Files helper, filen-cloud-files.exe, among them).
 		signExts: [".node", ".dll"],
 		// The default, kept explicit: app-update.yml then names azureSignOptions.publisherName, and electron-updater
 		// installs only an update signed by that publisher.
