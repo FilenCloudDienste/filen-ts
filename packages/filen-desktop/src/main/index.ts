@@ -33,6 +33,7 @@ import os from "node:os"
 import { type } from "arktype"
 import path from "node:path"
 import type {
+	DesktopExplorerCommand,
 	DesktopLogsExport,
 	DesktopMediaTransport,
 	DesktopMenuAction,
@@ -72,6 +73,15 @@ import {
 	reservedCloudFilesRoots,
 	sweepAtLaunch
 } from "./fileProvider/cloudFiles/addon.ts"
+import { CloudFilesError } from "./fileProvider/cloudFiles/errors.ts"
+import {
+	createExplorerCommands,
+	type ExplorerCommands,
+	explorerStartsHidden,
+	launchExplorerCommand,
+	onSecondInstance,
+	requestInstanceLock
+} from "./fileProvider/cloudFiles/explorerCommands.ts"
 import { cloudFilesHelperEnvironment, spawnHelperProcess } from "./fileProvider/cloudFiles/helper.ts"
 import {
 	CLOUD_FILES_DISPLAY_NAME,
@@ -1278,6 +1288,8 @@ function updateInstallFailed(): void {
 // tray) is remembered and honoured once startup finished.
 let started = false
 let showRequested = false
+// Settles where `started` is set.
+const startup = Promise.withResolvers<void>()
 
 // What the current page reported; a new page starts from nothing.
 let unloadHolds = 0
@@ -1572,6 +1584,11 @@ function createWindow(): void {
 			window.webContents.send(CHANNELS.syncOpenPair, pendingOpenPair)
 			pendingOpenPair = null
 		}
+
+		if (pendingExplorerCommand !== null) {
+			window.webContents.send(CHANNELS.explorerCommand, pendingExplorerCommand)
+			pendingExplorerCommand = null
+		}
 	})
 
 	// A new document or none: the old page's sync subscription and plans go, and its assistant engine.
@@ -1809,9 +1826,22 @@ let trayView: TrayView = INITIAL_TRAY_VIEW
 let notification: Notification | null = null
 // A pair to open once the page has loaded.
 let pendingOpenPair: string | null = null
+// Windows: a File Explorer command's dialog to open once the page has loaded.
+let pendingExplorerCommand: DesktopExplorerCommand | null = null
 
 function trayImage(state: TrayState): NativeImage {
 	return nativeImage.createFromPath(path.join(trayDirectory, trayIconFile(PLATFORM, state)))
+}
+
+// Windows: the page opens a File Explorer command's dialog; the preload holds it until the page listens.
+function sendExplorerCommand(command: DesktopExplorerCommand): void {
+	const contents = mainWindow?.webContents
+
+	if (contents !== undefined && !contents.isLoading()) {
+		contents.send(CHANNELS.explorerCommand, command)
+	} else {
+		pendingExplorerCommand = command
+	}
 }
 
 function openSyncPair(pairId: string): void {
@@ -1979,8 +2009,40 @@ function isTrusted(senderFrame: WebFrameMain | null): boolean {
 	return isTrustedUrl(senderFrame?.url)
 }
 
+// Windows: the File Explorer command this launch carries, handed to a running instance or run here.
+const launchCommand = launchExplorerCommand(PLATFORM, process.argv, info)
+
+// Windows: File Explorer's context menu commands on the Filen directory's items.
+const explorerCommands: ExplorerCommands | null =
+	PLATFORM === "win32"
+		? createExplorerCommands({
+				root: cloudFilesPaths.root,
+				whenStarted: startup.promise,
+				checkInactivity: () => {
+					lockInactivity.check()
+				},
+				isLocked,
+				showWindow,
+				identify: target =>
+					cloudFiles === null ? Promise.reject(new CloudFilesError("notRegistered", "local")) : cloudFiles.identify(target),
+				sendToPage: sendExplorerCommand,
+				openExternal: url => shell.openExternal(url),
+				messageBox: async message => {
+					const options = { type: "info" as const, message: shellText(message) }
+
+					await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+				},
+				log: { info, warn },
+				now: Date.now,
+				sleep: ms =>
+					new Promise(resolve => {
+						setTimeout(resolve, ms)
+					})
+			})
+		: null
+
 const instanceLock = acquireInstanceLock({
-	request: () => app.requestSingleInstanceLock(),
+	request: () => requestInstanceLock(launchCommand, (...args) => app.requestSingleInstanceLock(...args)),
 	relaunched: process.env[UPDATER_RELAUNCH_ENV] === "true",
 	now: Date.now,
 	sleep: ms => {
@@ -2037,11 +2099,14 @@ if (!instanceLock.held) {
 	})
 	void signOutFlow.resume().then(signOutResumed.resolve)
 	// A quitting app opens no window: the updater's relaunch asks for the lock while this one stops its native host.
-	app.on("second-instance", () => {
-		if (!quitting) {
-			showWindow()
-		}
+	// Its argv may differ from what it was started with; a File Explorer command comes in its additional data.
+	app.on("second-instance", (_event, _argv, _workingDirectory, additionalData) => {
+		onSecondInstance({ platform: PLATFORM, quitting, additionalData, explorer: explorerCommands, showWindow })
 	})
+
+	if (launchCommand !== null) {
+		explorerCommands?.submit(launchCommand)
+	}
 	// Native transfers hold no page unload guard: main asks itself. Quit never waits for them; will-quit stops the host,
 	// which aborts them. A running OS drag defers the quit (and the prompt) until it ends.
 	app.on("before-quit", event => {
@@ -2608,6 +2673,7 @@ if (!instanceLock.held) {
 			void dragTemp.sweep(3_600_000)
 
 			started = true
+			startup.resolve()
 			nativeSupervisor.ensure("launch")
 			// Windows: the roots an earlier run left go before the launch registers anything.
 			if (PLATFORM === "win32") {
@@ -2622,7 +2688,10 @@ if (!instanceLock.held) {
 
 			const openedAtLogin = PLATFORM === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin
 
-			if (showRequested || !startsHidden(process.argv, prefs.get().startMinimized, openedAtLogin)) {
+			if (
+				showRequested ||
+				!(startsHidden(process.argv, prefs.get().startMinimized, openedAtLogin) || explorerStartsHidden(launchCommand))
+			) {
 				showWindow()
 			}
 		})

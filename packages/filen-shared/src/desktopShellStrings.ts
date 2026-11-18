@@ -155,6 +155,14 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellExplorerWeb: "View on filen.io",
 	/** File Explorer context menu command (Windows, files only): opens Filen's dialog listing the file's versions. */
 	shellExplorerVersions: "Version history",
+	/** Dialog (Windows) after a File Explorer command on an item that has not reached the drive yet. */
+	shellExplorerNotSynced: "This item is not synced with Filen yet.",
+	/** Dialog (Windows) after a File Explorer command while Filen in File Explorer is not running for a signed-in user. */
+	shellExplorerNotReady: "Filen in File Explorer is not running. Sign in to Filen and switch it on, then try again.",
+	/** Dialog (Windows) after a File Explorer command on an item the drive no longer holds (moved away or deleted). */
+	shellExplorerGone: "Filen cannot find this item in your drive. It may have been moved or deleted.",
+	/** Dialog (Windows) after "Share / create public link" on the Filen directory itself. */
+	shellExplorerRoot: "The Filen folder itself has no public link or versions.",
 	/** Dialog title when signing out while the network drive still uploads. */
 	shellSignOutUploadingTitle: "The network drive is still uploading",
 	/** Dialog body when signing out while one file still uploads from the network drive. */

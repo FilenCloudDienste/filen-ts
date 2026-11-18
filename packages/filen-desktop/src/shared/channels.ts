@@ -54,6 +54,8 @@ export const CHANNELS = {
 	syncOverview: "sync:overview",
 	syncActivity: "sync:activity",
 	syncOpenPair: "sync:open-pair",
+	// Windows only. Payload: DesktopExplorerCommand, a File Explorer command's dialog for the page to open.
+	explorerCommand: "cloudFiles:explorer-command",
 	mountsSubscribe: "mounts:subscribe",
 	mountsOverview: "mounts:overview",
 	mountsStats: "mounts:stats",

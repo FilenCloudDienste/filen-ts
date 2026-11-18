@@ -1114,7 +1114,19 @@ export interface DesktopFileProvider {
 	reveal(): Promise<DesktopFileProviderResult<null>>
 	// Opens System Settings where extensions are switched on.
 	openSettings(): Promise<void>
+	// Windows only (absent elsewhere): File Explorer's context menu asked for the link or version dialog of an item of
+	// the signed-in user's drive. The latest command is held until a callback subscribes.
+	onExplorerCommand?(callback: (command: DesktopExplorerCommand) => void): () => void
 }
+
+// A drive item a File Explorer command names, as the helper's cache holds it: a file by its current version and its
+// stable id, a directory by its uuid.
+export type DesktopExplorerItem = { type: "file"; uuid: string; stableUuid: string } | { type: "directory"; uuid: string }
+
+// What the page opens for it: "share" the public link dialog (files and directories), "versions" the version history
+// (files only).
+export type DesktopExplorerCommand =
+	{ action: "share"; item: DesktopExplorerItem } | { action: "versions"; item: Extract<DesktopExplorerItem, { type: "file" }> }
 
 // Drive uploads and downloads the native host runs on real paths. SDK values cross as `stringifyEnvelope` strings
 // (@filen/shared/session, bigint-safe) of the wasm shapes the page holds; main never reads them.

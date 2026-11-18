@@ -3,6 +3,7 @@ import type {
 	DesktopAssistantEvent,
 	DesktopBridge,
 	DesktopDragState,
+	DesktopExplorerCommand,
 	DesktopLockAttempt,
 	DesktopLockStatus,
 	DesktopLogsExport,
@@ -39,6 +40,7 @@ import {
 	VERSION_ARG_PREFIX
 } from "../shared/channels.ts"
 import { createDragStates } from "./dragStates.ts"
+import { createExplorerCommandRelay } from "./explorerCommands.ts"
 import { skippedFileIndexes } from "./skippedIndexes.ts"
 import { directoryRootOf, uploadInCalls, uploadPaths } from "./uploadPaths.ts"
 
@@ -149,6 +151,15 @@ ipcRenderer.on(CHANNELS.syncOpenPair, (_event, pairId: string) => {
 		listener(pairId)
 	}
 })
+
+// Windows only: File Explorer's commands, held until the page listens.
+const explorerCommands = process.platform === "win32" ? createExplorerCommandRelay() : null
+
+if (explorerCommands !== null) {
+	ipcRenderer.on(CHANNELS.explorerCommand, (_event, command: DesktopExplorerCommand) => {
+		explorerCommands.push(command)
+	})
+}
 
 // Main answers each call with the type the bridge declares for it.
 function syncInvoke(call: SyncCall, ...args: unknown[]): Promise<never> {
@@ -562,7 +573,8 @@ const bridge: DesktopBridge = {
 		enable: () => fileProviderInvoke("enable"),
 		disable: () => fileProviderInvoke("disable"),
 		reveal: () => fileProviderInvoke("reveal"),
-		openSettings: () => fileProviderInvoke("openSettings")
+		openSettings: () => fileProviderInvoke("openSettings"),
+		...(explorerCommands !== null ? { onExplorerCommand: explorerCommands.subscribe } : {})
 	},
 	transfers: {
 		download: (items, options) =>
