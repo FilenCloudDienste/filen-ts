@@ -9,7 +9,13 @@ import {
 	type FileProviderAddonContext,
 	fileProviderSupported
 } from "../main/fileProvider/addon.ts"
-import { cloudFilesDirs, cloudFilesHelperPath, cloudFilesIcon, windowsBuild } from "../main/fileProvider/cloudFiles/paths.ts"
+import {
+	cloudFilesCommands,
+	cloudFilesDirs,
+	cloudFilesHelperPath,
+	cloudFilesIcon,
+	windowsBuild
+} from "../main/fileProvider/cloudFiles/paths.ts"
 
 function context(overrides: Partial<FileProviderAddonContext> = {}): FileProviderAddonContext {
 	return {
@@ -265,5 +271,50 @@ describe("cloudFilesIcon", () => {
 
 		expect(throwing.chosen).toBeNull()
 		expect(throwing.logged).toHaveLength(1)
+	})
+})
+
+describe("cloudFilesCommands", () => {
+	const LABELS = { menu: "Filen", share: "Share / create public link", web: "View on filen.io", versions: "Version history" }
+	const EXE = "C:\\Program Files\\Filen\\Filen.exe"
+
+	function commands(packaged: boolean, execPath: string, labels: Partial<typeof LABELS> = {}) {
+		const logged: string[] = []
+		const chosen = cloudFilesCommands({ packaged, execPath }, { ...LABELS, ...labels }, message => logged.push(message))
+
+		return { chosen, logged }
+	}
+
+	it("starts a packaged app's executable with every label", () => {
+		expect(commands(true, EXE)).toEqual({ chosen: { appPath: EXE, ...LABELS }, logged: [] })
+	})
+
+	it("names none in development, where the executable is Electron's", () => {
+		expect(commands(false, "C:\\repo\\node_modules\\electron\\dist\\electron.exe")).toEqual({ chosen: null, logged: [] })
+	})
+
+	it("names none, with one line saying why, for an executable the helper would refuse", () => {
+		for (const execPath of [
+			"\\\\server\\share\\Filen.exe",
+			"C:\\100%\\Filen.exe",
+			'C:\\Fi"len\\Filen.exe',
+			"C:\\Filen\\..\\Filen.exe"
+		]) {
+			const { chosen, logged } = commands(true, execPath)
+
+			expect(chosen, execPath).toBeNull()
+			expect(logged, execPath).toHaveLength(1)
+			expect(logged[0], execPath).toMatch(/^cloud-files: no File Explorer commands \(.+\): /)
+		}
+	})
+
+	it("leaves out a label the helper would refuse, so it shows its own, and says which without the text", () => {
+		const { chosen, logged } = commands(true, EXE, { share: "100% teilen", versions: "" })
+
+		expect(chosen).toEqual({ appPath: EXE, menu: "Filen", web: "View on filen.io" })
+		expect(logged).toEqual([
+			"cloud-files: the share command's label left out (a %)",
+			"cloud-files: the versions command's label left out (not 1 to 255 UTF-16 units)"
+		])
 	})
 })

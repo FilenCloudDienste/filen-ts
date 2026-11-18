@@ -10,6 +10,7 @@ import { type CloudFilesHelper, type CloudFilesHelperDeps, createCloudFilesHelpe
 import type { CloudFilesIcon } from "./paths.ts"
 import {
 	type CloudFilesEvent,
+	type CloudFilesExplorerCommands,
 	type CloudFilesKeptEarlier,
 	type CloudFilesRootEntry,
 	type CloudFilesUnregisterReport,
@@ -50,6 +51,9 @@ export interface CloudFilesAddonDeps {
 	// What File Explorer shows for the root, named in every register: its name, and its icon when there is one (else the
 	// system's cloud icon).
 	branding: { displayName: string; icon: CloudFilesIcon | null }
+	// File Explorer's context menu commands, asked again for every register (a replay's too), so labels follow the UI's
+	// language from the next one; null or absent names none, which leaves those an earlier register wrote.
+	explorerCommands?(): CloudFilesExplorerCommands | null
 	// `<LOCALAPPDATA>\@filen\desktop\cloud-files`, holding the state directory and the data directories.
 	base: string
 	stateDir: string
@@ -258,6 +262,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 	function registerRequest(userId: string): HelperRequest<"register"> {
 		const { displayName, icon } = deps.branding
+		const explorerCommands = deps.explorerCommands?.() ?? null
 
 		return {
 			t: "register",
@@ -265,7 +270,8 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 			userId,
 			dataDir: deps.dataDir(userId),
 			displayName,
-			...(icon !== null ? { iconPath: icon.path, iconIndex: icon.index } : {})
+			...(icon !== null ? { iconPath: icon.path, iconIndex: icon.index } : {}),
+			...(explorerCommands !== null ? { explorerCommands } : {})
 		}
 	}
 

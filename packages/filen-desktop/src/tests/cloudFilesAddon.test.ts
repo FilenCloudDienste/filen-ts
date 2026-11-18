@@ -55,6 +55,7 @@ function setup(
 		command?: () => { file: string; args: string[] }
 		real?: boolean
 		branding?: CloudFilesAddonDeps["branding"]
+		explorerCommands?: CloudFilesAddonDeps["explorerCommands"]
 	} = {}
 ) {
 	const procs: FakeHelperProcess[] = []
@@ -100,6 +101,7 @@ function setup(
 		},
 		root: ROOT,
 		branding: options.branding ?? { displayName: "Filen", icon: ICON },
+		...(options.explorerCommands !== undefined ? { explorerCommands: options.explorerCommands } : {}),
 		base: BASE,
 		stateDir: STATE,
 		dataDir: userId => `${BASE}\\${userId}`,
@@ -206,6 +208,41 @@ describe("createCloudFilesAddon", () => {
 			dataDir: `${BASE}\\42`,
 			displayName: "Filen"
 		})
+	})
+
+	it("names File Explorer's commands in a register only when there are some, asking for them each time", async () => {
+		let labels: { appPath: string; share?: string } | null = null
+		const asked: number[] = []
+		const { addon, procs } = setup({
+			explorerCommands: () => {
+				asked.push(asked.length)
+
+				return labels
+			}
+		})
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		expect(procs[0]?.requests[1]).not.toHaveProperty("explorerCommands")
+
+		labels = { appPath: ICON.path, share: "Freigeben" }
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		expect(procs[0]?.requests[3]).toEqual({
+			t: "register",
+			id: 4,
+			root: ROOT,
+			userId: "42",
+			dataDir: `${BASE}\\42`,
+			...BRANDING,
+			explorerCommands: { appPath: ICON.path, share: "Freigeben" }
+		})
+		expect(asked).toHaveLength(2)
+	})
+
+	it("names no File Explorer commands without the dependency", async () => {
+		const { addon, procs } = setup()
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		expect(procs[0]?.requests[1]).not.toHaveProperty("explorerCommands")
 	})
 
 	it("tells a root served without File Explorer's entries until a reply says they were written", async () => {
@@ -797,6 +834,37 @@ describe("createCloudFilesAddon", () => {
 		expect(procs[1]?.requests.map((request: FakeRequest) => request.t)).toEqual(["register", "setAuth"])
 		expect(procs[1]?.requests[0]).toMatchObject({ t: "register", root: ROOT, userId: "42", dataDir: `${BASE}\\42`, ...BRANDING })
 		expect(procs[1]?.requests[1]).toMatchObject({ json: '{"marker":1}' })
+	})
+
+	it("names File Explorer's commands again in a restarted helper's replay", async () => {
+		let crashed = false
+		const commands = { appPath: ICON.path, menu: "Filen", versions: "Versionen" }
+		const { addon, procs } = setup({
+			explorerCommands: () => commands,
+			responder: (request, proc) => {
+				if (request.t === "getState" && !crashed) {
+					crashed = true
+					setImmediate(() => {
+						proc.exit(1)
+					})
+
+					return { stall: true }
+				}
+
+				return defaultResponder(request, proc)
+			}
+		})
+
+		vi.useFakeTimers(FAKE_TIMERS)
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await expect(addon.pendingUploads()).resolves.toBeNull()
+		await settle()
+		await vi.advanceTimersByTimeAsync(1000)
+		await settle()
+
+		expect(procs).toHaveLength(2)
+		expect(procs[0]?.requests[1]).toMatchObject({ t: "register", explorerCommands: commands })
+		expect(procs[1]?.requests[0]).toMatchObject({ t: "register", explorerCommands: commands })
 	})
 
 	it("tells what a restarted helper's replay says of File Explorer's entries", async () => {

@@ -75,6 +75,7 @@ import {
 import { cloudFilesHelperEnvironment, spawnHelperProcess } from "./fileProvider/cloudFiles/helper.ts"
 import {
 	CLOUD_FILES_DISPLAY_NAME,
+	cloudFilesCommands,
 	cloudFilesDirs,
 	cloudFilesHelperPath,
 	cloudFilesIcon,
@@ -1100,6 +1101,17 @@ function cloudFilesAddon(): CloudFilesAddon {
 		},
 		root: cloudFilesPaths.root,
 		branding: { displayName: CLOUD_FILES_DISPLAY_NAME, icon: cloudFilesIcon(fileProviderContext, warn) },
+		explorerCommands: () =>
+			cloudFilesCommands(
+				{ packaged: app.isPackaged, execPath: process.execPath },
+				{
+					menu: shellText("shellExplorerMenu"),
+					share: shellText("shellExplorerShare"),
+					web: shellText("shellExplorerWeb"),
+					versions: shellText("shellExplorerVersions")
+				},
+				warn
+			),
 		base: cloudFilesPaths.base,
 		stateDir: cloudFilesPaths.state,
 		dataDir: cloudFilesPaths.data,

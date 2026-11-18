@@ -1,6 +1,6 @@
 import path from "node:path"
 import { type AddonPathContext, nativeFilePath } from "../../native/addonPath.ts"
-import { iconPathProblem } from "./protocol.ts"
+import { appPathProblem, type CloudFilesExplorerCommands, commandLabelProblem, iconPathProblem } from "./protocol.ts"
 
 // The helper's floor (filen-cloud-files' MIN_BUILD): Windows 10 version 2004.
 export const MIN_WINDOWS_BUILD = 19041
@@ -67,6 +67,51 @@ export function cloudFilesIcon(
 	}
 
 	return { path: file, index: 0 }
+}
+
+// The labels of File Explorer's context menu commands, in the UI's language.
+export interface CloudFilesCommandLabels {
+	menu: string
+	share: string
+	web: string
+	versions: string
+}
+
+// The context menu commands a register names: a packaged app's own executable, which File Explorer starts with the
+// action and the item's path (a GUI program, so no console shows). null in development, where the executable is
+// Electron's and would need the app's path too, and when the executable is not a path the helper takes; `log` is told
+// why. A label the helper would refuse is left out, so it shows its English one, and logged: a translation never fails
+// the register.
+export function cloudFilesCommands(
+	ctx: { packaged: boolean; execPath: string },
+	labels: CloudFilesCommandLabels,
+	log: (message: string) => void
+): CloudFilesExplorerCommands | null {
+	if (!ctx.packaged) {
+		return null
+	}
+
+	const problem = appPathProblem(ctx.execPath)
+
+	if (problem !== null) {
+		log(`cloud-files: no File Explorer commands (${problem}): ${ctx.execPath}`)
+
+		return null
+	}
+
+	const commands: CloudFilesExplorerCommands = { appPath: ctx.execPath }
+
+	for (const key of ["menu", "share", "web", "versions"] as const) {
+		const labelProblem = commandLabelProblem(labels[key])
+
+		if (labelProblem === null) {
+			commands[key] = labels[key]
+		} else {
+			log(`cloud-files: the ${key} command's label left out (${labelProblem})`)
+		}
+	}
+
+	return commands
 }
 
 export interface CloudFilesDirs {

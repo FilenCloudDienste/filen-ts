@@ -146,6 +146,15 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Notification (Windows): several items in the Filen directory were removed from the drive elsewhere but held changes from this PC. */
 	shellCloudFilesKeptLocal_other:
 		"{{count}} items in your Filen directory were removed from your drive, but they held changes from this PC that weren't uploaded yet. They were kept and are uploaded again.",
+	/** File Explorer context menu (Windows): the submenu holding Filen's commands on items in the Filen directory; the
+	 * app's name, usually kept as is. No % and no leading @. */
+	shellExplorerMenu: "Filen",
+	/** File Explorer context menu command (Windows): opens Filen's dialog to create or manage the item's public link. */
+	shellExplorerShare: "Share / create public link",
+	/** File Explorer context menu command (Windows): opens the item's directory on Filen's website in the browser. */
+	shellExplorerWeb: "View on filen.io",
+	/** File Explorer context menu command (Windows, files only): opens Filen's dialog listing the file's versions. */
+	shellExplorerVersions: "Version history",
 	/** Dialog title when signing out while the network drive still uploads. */
 	shellSignOutUploadingTitle: "The network drive is still uploading",
 	/** Dialog body when signing out while one file still uploads from the network drive. */
