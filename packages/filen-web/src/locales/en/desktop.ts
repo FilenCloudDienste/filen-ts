@@ -133,5 +133,9 @@ export const desktop = {
 	/** Update toast — body; {{version}} is the downloaded version */
 	updateReadyBody: "Filen {{version}} has been downloaded. Restart to install it.",
 	/** Update toast — action that quits, installs and relaunches */
-	updateRestart: "Restart"
+	updateRestart: "Restart",
+
+	// ── File Explorer (Windows) ────────────────────────────────────────
+	/** Toast — an item chosen in File Explorer (Share, Version history) was trashed or deleted since */
+	explorerItemGone: "This item is no longer in your drive"
 } as const

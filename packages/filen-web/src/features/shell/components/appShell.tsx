@@ -40,6 +40,7 @@ import { AssistantNavigationBridge } from "@/features/assistant/tools/navigation
 import { AssistantHiddenSync } from "@/features/assistant/components/assistantHiddenSync"
 import { useAssistantHidden } from "@/features/assistant/store/assistantHidden"
 import { DesktopHost } from "@/features/desktop/components/desktopHost"
+import { ExplorerCommandHost } from "@/features/desktop/components/explorerCommandHost"
 import { desktopBridge } from "@/lib/desktop"
 
 const SIDEBAR_PANEL: Record<SidebarKind, ComponentType> = {
@@ -210,6 +211,8 @@ export function AppShell() {
 			    open. Renders nothing. */}
 			{assistantHidden ? null : <AssistantNavigationBridge />}
 			{IS_DESKTOP ? <DesktopHost /> : null}
+			{/* Windows: File Explorer's link and version commands open their dialogs here. */}
+			{IS_DESKTOP ? <ExplorerCommandHost /> : null}
 			<div className="h-[env(titlebar-area-height,0px)] shrink-0 app-region-drag" />
 			{/* Maintenance notice or service announcement from the remote config; nothing when there is neither. */}
 			<AnnouncementStrip />

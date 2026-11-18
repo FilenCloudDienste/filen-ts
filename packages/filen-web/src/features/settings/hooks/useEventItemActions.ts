@@ -15,7 +15,8 @@ import {
 	type EventItemLookupDeps
 } from "@/features/settings/lib/eventItemActions"
 
-const lookupDeps: EventItemLookupDeps = {
+// The SDK lookups an event's item and File Explorer's commands (desktop, Windows) resolve through.
+export const eventItemLookupDeps: EventItemLookupDeps = {
 	getFile: uuid => sdkApi.getFile(uuid),
 	getFileByStableUuid: stableUuid => sdkApi.getFileByStableUuid(stableUuid),
 	getDirectory: uuid => sdkApi.getDirectory(uuid)
@@ -64,7 +65,7 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 		setItemStatus("pending")
 
 		try {
-			const found = await lookupEventItem(item, lookupDeps)
+			const found = await lookupEventItem(item, eventItemLookupDeps)
 
 			if (found === null) {
 				setItemStatus("gone")
@@ -88,7 +89,7 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 		setLocationPending(true)
 
 		try {
-			go(await locationDestination(uuid, rootUuid, lookupDeps, defaultRevealDeps))
+			go(await locationDestination(uuid, rootUuid, eventItemLookupDeps, defaultRevealDeps))
 		} catch (e) {
 			toast.error(errorLabel(e))
 		}
