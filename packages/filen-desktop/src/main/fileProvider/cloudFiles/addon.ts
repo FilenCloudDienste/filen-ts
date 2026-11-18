@@ -11,6 +11,7 @@ import type { CloudFilesIcon } from "./paths.ts"
 import {
 	type CloudFilesEvent,
 	type CloudFilesExplorerCommands,
+	type CloudFilesIdentified,
 	type CloudFilesKeptEarlier,
 	type CloudFilesRootEntry,
 	type CloudFilesUnregisterReport,
@@ -103,6 +104,10 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	stop(): Promise<void>
 	// Starts over after the helper crashed repeatedly or refused to start.
 	retry(): void
+	// The drive item at `path` in the root, from the helper's placeholder and cache alone (nothing is downloaded). Rejects
+	// with the helper's code (notInRoot, notFound, notSynced, unknownItem, notServing), and with a local notRegistered
+	// while no register in this run holds the root, without starting a helper.
+	identify(path: string): Promise<CloudFilesIdentified>
 }
 
 export interface LaunchSweepDeps {
@@ -591,6 +596,12 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		stop: () => helper.stop(),
 		retry: () => {
 			helper.retry()
-		}
+		},
+		// Not behind the addon's queue, so a click waits on none of the addon's own steps. The helper still answers its
+		// requests one at a time, in the order sent: an identify waits for a register or an unregister sent before it.
+		identify: target =>
+			registered === null
+				? Promise.reject(new CloudFilesError("notRegistered", "local"))
+				: helper.call({ t: "identify", path: target })
 	}
 }

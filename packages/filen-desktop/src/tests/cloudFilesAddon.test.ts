@@ -1124,3 +1124,61 @@ describe("createCloudFilesAddon over real pipes", () => {
 		expect(warns.filter(line => line.includes("exited unexpectedly") || line.includes("killed"))).toEqual([])
 	}, 30_000)
 })
+
+describe("identify", () => {
+	const FILE = {
+		kind: "file",
+		uuid: "00000000-0000-0000-0000-000000000303",
+		stableUuid: "00000000-0000-0000-0000-000000000302",
+		parents: ["00000000-0000-0000-0000-000000000201"]
+	}
+
+	it("refuses before a register in this run, without starting a helper", async () => {
+		const { addon, procs } = setup()
+		const error: unknown = await addon.identify(`${ROOT}\\a.txt`).catch((e: unknown) => e)
+
+		expect(error).toBeInstanceOf(CloudFilesError)
+		expect(error).toMatchObject({ code: "notRegistered", kind: "local" })
+		expect(procs).toHaveLength(0)
+	})
+
+	it("asks the helper for the path and hands its item back", async () => {
+		const { addon, procs } = setup({
+			responder: (request, proc) => (request.t === "identify" ? { value: FILE } : defaultResponder(request, proc))
+		})
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await expect(addon.identify(`${ROOT}\\a\\b.txt`)).resolves.toEqual(FILE)
+		expect(procs[0]?.requests.at(-1)).toEqual({ t: "identify", id: 3, path: `${ROOT}\\a\\b.txt` })
+	})
+
+	it("rejects with the helper's code", async () => {
+		const { addon } = setup({
+			responder: (request, proc) =>
+				request.t === "identify"
+					? { error: { code: "notSynced", message: "the item is not synced with the drive" } }
+					: defaultResponder(request, proc)
+		})
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await expect(addon.identify(`${ROOT}\\new.txt`)).rejects.toMatchObject({ code: "notSynced", kind: "reply" })
+	})
+
+	it("refuses a reply that is not an item", async () => {
+		const { addon } = setup({
+			responder: (request, proc) =>
+				request.t === "identify" ? { value: { ...FILE, kind: "directory" } } : defaultResponder(request, proc)
+		})
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await expect(addon.identify(`${ROOT}\\a\\b.txt`)).rejects.toBeInstanceOf(CloudFilesError)
+	})
+
+	it("refuses again once the root was removed", async () => {
+		const { addon } = setup()
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await addon.removeDomain({ identifier: "io.filen.drive.42" })
+		await expect(addon.identify(`${ROOT}\\a.txt`)).rejects.toMatchObject({ code: "notRegistered", kind: "local" })
+	})
+})
