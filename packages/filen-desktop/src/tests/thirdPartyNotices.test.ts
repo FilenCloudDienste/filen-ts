@@ -10,6 +10,8 @@ import { fakeIpc } from "./ipcFakes.ts"
 import {
 	bundledNpmPackages,
 	DRAG_ADDON_LOCK,
+	HEIF_DECODER_FEATURE,
+	HELPER_DECODERS,
 	NODE_API_HEADERS,
 	packageDir,
 	readDesktopNotices,
@@ -17,10 +19,11 @@ import {
 	type BundledPackage
 } from "../../scripts/thirdPartyNoticesSources.ts"
 import { readVersions } from "../../scripts/stageRclone.ts"
+import { CLOUD_FILES_FEATURES } from "../../scripts/buildCloudFiles.ts"
 
 /**
  * The desktop notices discharge a legal obligation for what the shell ships beyond the web build, so the failure that
- * matters is a silent one: a dependency, addon, Electron, rclone or WinFsp change that skips
+ * matters is a silent one: a dependency, addon, helper feature, Electron, rclone or WinFsp change that skips
  * scripts/generateThirdPartyNotices.ts. The generator cannot run in CI (filen-rs checkout, cargo caches, Go, the
  * network), so every guard reads what CI has: the committed payload, filen-web's committed payload, the installed tree
  * and the pins.
@@ -110,6 +113,25 @@ describe("desktop third-party notices drift guard", () => {
 		expect(file.generated.fileProviderFilenRs).toBe(
 			execFileSync("git", ["-C", packageDir, "rev-parse", "HEAD:./filen-rs"], { encoding: "utf8" }).trim()
 		)
+	})
+
+	it("describes the decoder libraries the Cloud Files helper links, at its features and the filen-rs commit it builds from", () => {
+		const helper = file.generated.cloudFilesHelper
+		const linked = CLOUD_FILES_FEATURES.includes(HEIF_DECODER_FEATURE) ? HELPER_DECODERS : []
+
+		// Its features decide what it links; its submodule pins come from the filen-rs commit, guarded above.
+		expect(helper.features).toEqual(CLOUD_FILES_FEATURES)
+		expect(Object.keys(helper.decoders).sort()).toEqual(linked.map(decoder => decoder.name).sort())
+
+		for (const decoder of linked) {
+			const notice = find("vendored", decoder.name)
+			const terms = notice === undefined ? "" : textsOf(notice).join("\n")
+
+			expect(helper.decoders[decoder.name], decoder.name).toMatch(/^[0-9a-f]{40}$/)
+			expect(notice?.license, decoder.name).toBe(decoder.license)
+			expect(terms, decoder.name).toContain(`/tree/${helper.decoders[decoder.name] ?? ""}`)
+			expect(terms, decoder.name).toContain(`/filen-rs/tree/${file.generated.fileProviderFilenRs}`)
+		}
 	})
 
 	it("describes the assistant engine's prebuilt backends and the llama.cpp in them, at the installed node-llama-cpp", () => {

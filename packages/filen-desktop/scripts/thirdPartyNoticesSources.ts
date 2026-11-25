@@ -20,6 +20,53 @@ export const NODE_API_HEADERS = "node-api-headers"
 
 export type NoticeEcosystem = DesktopThirdPartyNotice["ecosystem"]
 
+// The Cloud Files helper's cargo feature that links filen-rs's vendored C and C++ decoders.
+export const HEIF_DECODER_FEATURE = "heif-decoder"
+
+// What that feature links statically into the helper, each a submodule of filen-rs at the commit the desktop's
+// submodule pins. Its license text is the file `licenseFile`, its holder the copyright line of `holderFile` (the
+// libraries' license files name none of their own) and its version the one its build file declares.
+export interface HelperDecoder {
+	name: string
+	// The submodule's path in filen-rs.
+	path: string
+	license: string
+	licenseFile: string
+	holderFile: string
+	versionFile: string
+	version: RegExp
+}
+
+export const HELPER_DECODERS: readonly HelperDecoder[] = [
+	{
+		name: "libheif",
+		path: "heif-decoder/deps/libheif",
+		license: "LGPL-3.0-or-later",
+		licenseFile: "COPYING",
+		holderFile: "libheif/api/libheif/heif.h",
+		versionFile: "CMakeLists.txt",
+		version: /project\s*\(\s*libheif\b[^)]*\bVERSION\s+(\d+(?:\.\d+)+)/
+	},
+	{
+		name: "libde265",
+		path: "heif-decoder/deps/libde265",
+		license: "LGPL-3.0-or-later",
+		licenseFile: "COPYING",
+		holderFile: "libde265/de265.h",
+		versionFile: "CMakeLists.txt",
+		version: /project\s*\(\s*libde265\b[^)]*\bVERSION\s+(\d+(?:\.\d+)+)/
+	},
+	{
+		name: "dav1d",
+		path: "heif-decoder/deps/dav1d",
+		license: "BSD-2-Clause",
+		licenseFile: "COPYING",
+		holderFile: "COPYING",
+		versionFile: "meson.build",
+		version: /project\s*\(\s*'dav1d'[^)]*\bversion\s*:\s*'(\d+(?:\.\d+)+)'/
+	}
+]
+
 // The committed payload: what it was generated against, then the notices themselves (indices into its own `texts`).
 export interface DesktopNoticesFile extends DesktopThirdPartyNotices {
 	generated: {
@@ -27,6 +74,9 @@ export interface DesktopNoticesFile extends DesktopThirdPartyNotices {
 		filenRsRef: string
 		web: { sdkVersion: string; filenRsRef: string }
 		fileProviderFilenRs: string
+		// The Cloud Files helper's cargo features and, by name, the commit of each decoder library they link (from
+		// filen-rs at fileProviderFilenRs).
+		cloudFilesHelper: { features: string[]; decoders: Record<string, string> }
 		electron: string
 		chromium: string
 		node: string

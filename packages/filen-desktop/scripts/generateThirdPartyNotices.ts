@@ -26,9 +26,12 @@ import { BUILDER_OS } from "../src/shared/buildLayout.ts"
 import { nodeLlamaCppDir } from "./bundles.ts"
 import { backendPackages } from "./stageLlama.ts"
 import { ARCHS, OS, pinnedRclone, rcloneRelease, readVersions } from "./stageRclone.ts"
+import { CLOUD_FILES_FEATURES, CLOUD_FILES_HELPER_FILE } from "./buildCloudFiles.ts"
 import {
 	bundledNpmPackages,
 	DRAG_ADDON_LOCK,
+	HEIF_DECODER_FEATURE,
+	HELPER_DECODERS,
 	NODE_API_HEADERS,
 	packageDir,
 	readWebNotices,
@@ -47,21 +50,24 @@ import {
  * at the same name and version is left to it. What desktop adds:
  *
  * - rust: the crates of the sync addon (@filen/sdk-rs's napi build, from the filen-rs workspace Cargo.lock at the
- *   release tag of the installed @filen/sdk-rs), of the macOS File Provider extension (the same lockfile at the commit
- *   desktop's filen-rs submodule pins) and of Explorer drag-out (native/dragOut/win/Cargo.lock).
+ *   release tag of the installed @filen/sdk-rs), of the macOS File Provider extension and the Windows Cloud Files
+ *   helper (the same lockfile at the commit desktop's filen-rs submodule pins) and of Explorer drag-out
+ *   (native/dragOut/win/Cargo.lock).
  * - npm: the packages esbuild bundles (main, native host, preload, the assistant engine), plus the Node-API headers the
  *   Swift addons compile with.
  * - go: the Go modules linked into the bundled rclone, read from the build info of every pinned release binary, and the
  *   Go standard library at the toolchain version they were built with.
  * - vendored: Electron, the Chromium and Node.js it includes (their full credits ship as LICENSES.chromium.html, which
- *   electron-builder keeps in every package), rclone, the WinFsp installer bundled on Windows, and the assistant
- *   engine's prebuilt node-llama-cpp backends with the llama.cpp compiled into them.
+ *   electron-builder keeps in every package), rclone, the WinFsp installer bundled on Windows, the C and C++ decoder
+ *   libraries the Cloud Files helper's heif-decoder feature links (libheif, libde265 and dav1d, filen-rs submodules at
+ *   the pinned commit), and the assistant engine's prebuilt node-llama-cpp backends with the llama.cpp compiled into
+ *   them.
  *
  * CANNOT RUN IN CI: it needs a filen-rs checkout, the local cargo caches (cargo fetch in the filen-rs checkout, at the
  * submodule's commit and in native/dragOut/win), Go on PATH and the network (rclone release zips, Go modules, the
- * WinFsp and Go license files). Re-run after any @filen/sdk-rs, filen-rs submodule, Electron, rclone, WinFsp or
- * bundled dependency change, and after filen-web's notices are regenerated; src/tests/thirdPartyNotices.test.ts fails
- * until it is.
+ * WinFsp, Go and decoder library license files). Re-run after any @filen/sdk-rs, filen-rs submodule, Cloud Files
+ * helper feature, Electron, rclone, WinFsp or bundled dependency change, and after filen-web's notices are regenerated;
+ * src/tests/thirdPartyNotices.test.ts fails until it is.
  *
  * Run from the package root:
  *   node scripts/generateThirdPartyNotices.ts
@@ -130,7 +136,7 @@ const roots = crateSourceRoots()
 const rustSources: { label: string; lock: string; fetch: string }[] = [
 	{ label: `sync addon (filen-rs ${napi.ref})`, lock: napi.lock, fetch: `cargo fetch in ${checkout.path} at ${napi.ref}` },
 	{
-		label: `File Provider extension (filen-rs ${fileProviderCommit.slice(0, 12)})`,
+		label: `File Provider extension and Cloud Files helper (filen-rs ${fileProviderCommit.slice(0, 12)})`,
 		lock: gitIn(checkout.path, ["show", `${fileProviderCommit}:Cargo.lock`]),
 		fetch: `cargo fetch in a checkout of filen-rs at ${fileProviderCommit}`
 	},
@@ -478,6 +484,89 @@ add(
 	)
 )
 
+// --- the Cloud Files helper's decoder libraries --------------------------------------------------------------------
+
+// With its heif-decoder feature the helper links filen-rs's vendored libheif, libde265 and dav1d statically, each a
+// filen-rs submodule. Pins and URLs come from the filen-rs commit the desktop's submodule records; every text is the
+// file at the pinned commit of the library's own repository.
+const helperDecoders: Record<string, string> = {}
+
+if (CLOUD_FILES_FEATURES.includes(HEIF_DECODER_FEATURE)) {
+	const gitmodules = gitIn(checkout.path, ["show", `${fileProviderCommit}:.gitmodules`])
+	const commitShort = fileProviderCommit.slice(0, 12)
+	// A library vendored beside them that HELPER_DECODERS does not list would ship without a notice.
+	const listed = new Set(HELPER_DECODERS.map(decoder => decoder.path))
+	const unlisted = [...new Set(HELPER_DECODERS.map(decoder => path.posix.dirname(decoder.path)))]
+		.flatMap(dir => gitIn(checkout.path, ["ls-tree", fileProviderCommit, `${dir}/`]).split("\n"))
+		.map(line => /^160000 commit [0-9a-f]{40}\t(.+)$/.exec(line)?.[1])
+		.filter(submodule => submodule !== undefined && !listed.has(submodule))
+
+	if (unlisted.length > 0) {
+		throw new Error(`filen-rs ${commitShort} vendors decoder submodules HELPER_DECODERS does not list: ${unlisted.join(", ")}`)
+	}
+
+	for (const decoder of HELPER_DECODERS) {
+		const pin = /^160000 commit ([0-9a-f]{40})\t/.exec(gitIn(checkout.path, ["ls-tree", fileProviderCommit, decoder.path]))?.[1]
+		const url = gitmodules
+			.split(/^\[submodule /m)
+			.map(section => ({ path: /^\s*path\s*=\s*(\S+)\s*$/m.exec(section)?.[1], url: /^\s*url\s*=\s*(\S+)\s*$/m.exec(section)?.[1] }))
+			.find(section => section.path === decoder.path)?.url
+		const github = url === undefined ? undefined : /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?$/.exec(url)?.[1]
+
+		if (pin === undefined || github === undefined) {
+			throw new Error(
+				`filen-rs ${commitShort} has no GitHub submodule at ${decoder.path} (pin ${pin ?? "none"}, url ${url ?? "none"})`
+			)
+		}
+
+		const at = (file: string) => fetchText(`https://raw.githubusercontent.com/${github}/${pin}/${file}`)
+		const licenseText = await at(decoder.licenseFile)
+		// A license file that names its holder gives it up as a copyright line; the LGPL files name none, so the
+		// holder is the first copyright line of the library's main header, the library's other holders are referred to
+		// the source files that name them, and the file ships whole.
+		const holder =
+			decoder.holderFile === decoder.licenseFile
+				? undefined
+				: /^\W*(Copyright \(c\) .+?)\s*$/im.exec(await at(decoder.holderFile))?.[1]
+		const licensing =
+			decoder.holderFile === decoder.licenseFile
+				? splitCopyright(licenseText)
+				: {
+						copyright:
+							holder === undefined
+								? []
+								: [
+										holder,
+										`and the other copyright holders named in the source files at https://github.com/${github}/tree/${pin}`
+									],
+						terms: licenseText.trim()
+					}
+		const version = decoder.version.exec(await at(decoder.versionFile))?.[1]
+
+		if (version === undefined || licensing.copyright.length === 0) {
+			throw new Error(`${decoder.name} at ${pin}: no version in ${decoder.versionFile} or no holder in ${decoder.holderFile}`)
+		}
+
+		helperDecoders[decoder.name] = pin
+		add(
+			vendoredNotice(
+				{
+					name: decoder.name,
+					version,
+					license: decoder.license,
+					copyright: licensing.copyright,
+					repository: `https://github.com/${github}`,
+					terms: [
+						licensing.terms,
+						`Linked statically into the Windows Cloud Files helper ${CLOUD_FILES_HELPER_FILE} (Filen in File Explorer), which filen-rs's ${HEIF_DECODER_FEATURE} feature builds with it: ${decoder.name} ${version} from https://github.com/${github}/tree/${pin}, the submodule ${decoder.path} of filen-rs at https://github.com/FilenCloudDienste/filen-rs/tree/${fileProviderCommit}, where the helper's own source is too.`
+					]
+				},
+				"vendored"
+			)
+		)
+	}
+}
+
 // --- the assistant engine: llama.cpp and node-llama-cpp's prebuilt backends -------------------------------------------
 
 // node-llama-cpp's own code is bundled (npm, above); its prebuilt backends ship as published (scripts/stageLlama.ts),
@@ -555,6 +644,7 @@ const file: DesktopNoticesFile = {
 		filenRsRef: napi.ref,
 		web: { sdkVersion: web.sdkVersion, filenRsRef: web.filenRsRef },
 		fileProviderFilenRs: fileProviderCommit,
+		cloudFilesHelper: { features: [...CLOUD_FILES_FEATURES], decoders: helperDecoders },
 		electron: electronVersion,
 		chromium: runtime.chrome,
 		node: runtime.node,
