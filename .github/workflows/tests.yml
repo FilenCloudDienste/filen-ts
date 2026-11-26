@@ -368,6 +368,62 @@ jobs:
       - name: Test
         working-directory: packages/filen-desktop
         run: xvfb-run --auto-servernum pnpm test
+  # Filen in File Explorer's suites on Windows, where the helper's supervisor, the addon over it and File Explorer's
+  # commands run, with the fake helper as a real child process. Only these files: the rest of the suite holds Linux and
+  # macOS host assumptions of its own (autostart.test.ts expects posix paths from path.join, for one).
+  test-desktop-windows:
+    needs: changes
+    if: needs.changes.outputs.filen-desktop == 'true' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: filen-desktop-windows-tests-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The golden protocol lines and every fixture as committed, not converted to CRLF.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      # As the Linux job: Electron's postinstall download is cached per Electron version and saved at once.
+      - name: Identify the Electron release
+        id: electron
+        run: echo "version=$(node -p "require('./packages/filen-desktop/package.json').dependencies?.electron ?? require('./packages/filen-desktop/package.json').devDependencies.electron")" >> "$GITHUB_OUTPUT"
+      - name: Restore the Electron download
+        id: electron-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ steps.electron.outputs.version }}
+      - name: Install dependencies
+        working-directory: packages/filen-desktop
+        run: pnpm install --frozen-lockfile --filter @filen/desktop...
+      - name: Save the Electron download
+        if: steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
+      - name: Test
+        working-directory: packages/filen-desktop
+        run: >-
+          pnpm exec vitest run
+          src/tests/cloudFilesAddon.test.ts
+          src/tests/cloudFilesHelper.test.ts
+          src/tests/cloudFilesProtocol.test.ts
+          src/tests/buildCloudFiles.test.ts
+          src/tests/explorerCommands.test.ts
+          src/tests/fileProviderAddon.test.ts
+          src/tests/fileProviderService.test.ts
   # The suites that load the shipped macOS code: the Swift addon, built here, and the sync addon in Electron.
   test-desktop-macos:
     needs: changes
