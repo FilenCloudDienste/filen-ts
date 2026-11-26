@@ -46,8 +46,9 @@ const MIN_DARWIN_MAJOR = 23
 export const APPEX_NAME = "FilenFileProvider.appex"
 
 // The extension inside the running bundle. An unpackaged run (Electron's own bundle) or a build without it has none.
+// A macOS path, so posix on whichever host runs it.
 export function bundledAppexPath(execPath: string): string {
-	return path.join(path.dirname(path.dirname(execPath)), "PlugIns", APPEX_NAME)
+	return path.posix.join(path.posix.dirname(path.posix.dirname(execPath)), "PlugIns", APPEX_NAME)
 }
 
 // Null unless this Mac runs File Provider, the running bundle carries the extension and the addon is there.
