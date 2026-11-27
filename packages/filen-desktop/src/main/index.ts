@@ -67,6 +67,7 @@ import {
 	fileProviderSupported as fileProviderSupportedOn
 } from "./fileProvider/addon.ts"
 import {
+	abandonedOf,
 	type CloudFilesAddon,
 	type CloudFilesNotice,
 	createCloudFilesAddon,
@@ -1216,6 +1217,7 @@ const fileProvider = createFileProviderService({
 					unbranded: () => cloudFiles?.unbranded() ?? false,
 					unsettledRoots: () => cloudFiles?.unsettledRoots() ?? [],
 					heldRoots: () => cloudFiles?.heldRoots() ?? [],
+					abandon: async userId => abandonedOf(await cloudFilesAddon().abandon(userId)),
 					revealDirectory: () => Promise.resolve(existsSync(cloudFilesPaths.root) ? cloudFilesPaths.root : null),
 					helperMissing: () => cloudFilesHelperMissing(fileProviderContext)
 				}

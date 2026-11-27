@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { stringifyEnvelope } from "@filen/shared/session"
 import type { SessionRead } from "../shared/channels.ts"
-import { type CloudFilesAddon, createCloudFilesAddon, sweepAtLaunch } from "../main/fileProvider/cloudFiles/addon.ts"
+import { abandonedOf, type CloudFilesAddon, createCloudFilesAddon, sweepAtLaunch } from "../main/fileProvider/cloudFiles/addon.ts"
 import { createFileProviderService, HELD_SWITCH_OFF_RETRY_MS, heldRetryDelay } from "../main/fileProvider/service.ts"
 import { createFileProviderStore } from "../main/fileProvider/store.ts"
 import { FakeHelperProcess, HeldHelperModel, settle } from "./cloudFilesFakes.ts"
@@ -105,6 +105,7 @@ function run(
 			unbranded: () => cloud.unbranded(),
 			unsettledRoots: () => cloud.unsettledRoots(),
 			heldRoots: () => cloud.heldRoots(),
+			abandon: async userId => abandonedOf(await cloud.abandon(userId)),
 			revealDirectory: () => Promise.resolve(null),
 			helperMissing: () => false
 		},
@@ -457,6 +458,139 @@ describe("a Cloud Files root held by the helper", () => {
 		expect(app.cloud.heldRoots()).toEqual([])
 		await expect(app.service.state()).resolves.toMatchObject({ held: true })
 		await expect(app.service.state()).resolves.not.toHaveProperty("rootHeld")
+	})
+})
+
+describe("removing a held Cloud Files root anyway", () => {
+	// 7 set an app lock with changed files nothing can fetch: the root held, 7's session in the helper, 7 still signed in.
+	async function held(model = new HeldHelperModel()) {
+		const app = run(model)
+
+		await app.service.enable()
+		model.unfetchable.add("7")
+		await end(app, "pinChanged")
+
+		return { app, model, asked: requests(app.procs).length }
+	}
+
+	it("removes it, telling where what was on this PC is and what was saved incomplete, and stops the retries", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const { app, model, asked } = await held()
+
+		model.dropped = 2
+		model.hydrated = 3
+		await expect(app.service.abandon()).resolves.toEqual({
+			ok: true,
+			value: {
+				keptIn: "C:\\Users\\u\\Filen (not synced 2026-11-27)",
+				kept: 1,
+				incomplete: 1,
+				manifest: "C:\\Users\\u\\Filen (not synced 2026-11-27)\\Incomplete files.txt",
+				dropped: 2,
+				pendingOperations: 1
+			}
+		})
+		// Asked with the same deleteHydrated as an unregister, for the root the helper lists held.
+		expect(requests(app.procs).slice(asked)).toEqual(["listRoots", "abandon 7", "shutdown"])
+		expect(app.procs[0]?.requests.find(request => request.t === "abandon")).toMatchObject({ deleteHydrated: true })
+		expect(model.roots.size).toBe(0)
+		expect(app.kept).toEqual([{ count: 1, path: "C:\\Users\\u\\Filen (not synced 2026-11-27)" }])
+		await expect(app.service.state()).resolves.not.toHaveProperty("held")
+
+		await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MAX())
+		expect(requests(app.procs).filter(request => request.startsWith("unregister"))).toHaveLength(1)
+	})
+
+	it("never removes another account's root for the user signed in, who is told it is held", async () => {
+		const { app, model } = await held()
+
+		// The PIN removed, and another account signs in that has it on.
+		app.state.pin = false
+		await app.fileFor("8").write(ON)
+		app.state.session = { status: "present", blob: blob(8n) }
+		await app.service.sessionChanged(blob(8n))
+		await expect(app.service.state()).resolves.toMatchObject({ held: true, failure: "rootInUse" })
+		await expect(app.service.state()).resolves.not.toHaveProperty("rootHeld")
+
+		await expect(app.service.abandon()).resolves.toEqual({ ok: false, error: { code: "notHeld" } })
+		expect(requests(app.procs)).not.toContain("abandon 7")
+		expect(model.roots.get("7")).toEqual({ held: true, sealed: true })
+	})
+
+	it("tells a file changed while it was being saved as a removal to try again, leaving it held", async () => {
+		const { app, model } = await held()
+
+		model.changedWhileSaving = true
+		await expect(app.service.abandon()).resolves.toEqual({
+			ok: false,
+			error: { code: "unknown", message: "FilenCloudFiles changedWhileSaved" }
+		})
+		expect(app.warnings).toContain("cloud-files: a file changed while the abandon saved it")
+		expect(model.roots.get("7")).toEqual({ held: true, sealed: true })
+		await expect(app.service.state()).resolves.toMatchObject({ held: true, rootHeld: true })
+
+		model.changedWhileSaving = false
+		await expect(app.service.abandon()).resolves.toMatchObject({ ok: true })
+	})
+
+	it("refuses when the helper holds nothing, sending no abandon", async () => {
+		const model = new HeldHelperModel()
+		const app = run(model)
+
+		await app.service.enable()
+		await expect(app.service.abandon()).resolves.toEqual({ ok: false, error: { code: "notHeld" } })
+		expect(requests(app.procs)).not.toContain("abandon 7")
+		expect(model.roots.get("7")).toEqual({ held: false, sealed: true })
+	})
+
+	it("leaves it held when a program holds a file in it open, then goes once it closed it", async () => {
+		const { app, model } = await held()
+
+		model.openElsewhere = "d\\a.txt"
+		await expect(app.service.abandon()).resolves.toEqual({ ok: false, error: { code: "fileInUse" } })
+		expect(model.roots.get("7")).toEqual({ held: true, sealed: true })
+		await expect(app.service.state()).resolves.toMatchObject({ held: true, rootHeld: true })
+
+		model.openElsewhere = null
+		await expect(app.service.abandon()).resolves.toMatchObject({ ok: true })
+		expect(model.roots.size).toBe(0)
+	})
+
+	it("tells a helper that predates abandon apart, leaving the root as it is", async () => {
+		const model = new HeldHelperModel()
+		const app = run(model)
+
+		model.roots.set("7", { held: true, sealed: false })
+		model.old = true
+		await expect(app.service.abandon()).resolves.toEqual({ ok: false, error: { code: "extensionMissing" } })
+		expect(app.warnings).toContain("cloud-files: the helper predates abandon")
+		expect(model.roots.get("7")).toEqual({ held: true, sealed: false })
+	})
+})
+
+describe("abandonedOf", () => {
+	it("leaves what it does not know unknown when the abandon only finished an earlier one", () => {
+		// No `abandoned`: the earlier abandon's copies are among the kept items (or an earlier report's), capped lists both.
+		expect(
+			abandonedOf({
+				unregistered: true,
+				deletedHydrated: 0,
+				kept: [{ path: "f.txt.incomplete", reason: "incomplete" }],
+				keptCount: 1,
+				keptIn: "C:\\Users\\u\\Filen (not synced 2026-11-27)",
+				rootRemoved: false,
+				keyDeleted: true,
+				dataDeleted: true
+			})
+		).toEqual({
+			keptIn: "C:\\Users\\u\\Filen (not synced 2026-11-27)",
+			kept: 1,
+			incomplete: null,
+			manifest: null,
+			dropped: 0,
+			pendingOperations: null
+		})
 	})
 })
 

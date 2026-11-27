@@ -59,7 +59,9 @@ const REPLY: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
 	["sessionRejected", "signInFailed"],
 	["credentialStore", "credentialStore"],
 	["shuttingDown", "helperUnavailable"],
-	["notRegistered", "helperUnavailable"]
+	["notRegistered", "helperUnavailable"],
+	// An abandon of a root that is not held (any more).
+	["notHeld", "notHeld"]
 ])
 
 const LOCAL: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
@@ -69,7 +71,10 @@ const LOCAL: ReadonlyMap<string, DesktopFileProviderErrorCode> = new Map([
 	["extensionMissing", "extensionMissing"],
 	["rootOverlap", "rootOverlap"],
 	// Another user's root is held (its unregister failed), which the helper would refuse a register for.
-	["rootInUse", "rootInUse"]
+	["rootInUse", "rootInUse"],
+	["notHeld", "notHeld"],
+	// A helper that predates abandon (a development override's): what it lacks is a part of the install.
+	["helperOutdated", "extensionMissing"]
 ])
 
 // The helper's own words for an unregister or abandon that a file another program holds open stopped (filen-cloud-files'

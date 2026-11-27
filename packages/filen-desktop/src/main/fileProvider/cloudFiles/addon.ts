@@ -4,11 +4,13 @@ import { serialQueue } from "../../../shared/serial.ts"
 import type { FileProviderAddon, FileProviderDomain } from "../addon.ts"
 import { domainIdentifier, fileProviderAuth } from "../authFile.ts"
 import type { FileProviderStore, FileProviderSwitch } from "../store.ts"
+import type { DesktopFileProviderAbandoned } from "@filen/shared/desktop"
 import type { SessionRead } from "../../../shared/channels.ts"
 import { CloudFilesError } from "./errors.ts"
 import { type CloudFilesHelper, type CloudFilesHelperDeps, createCloudFilesHelper, type HelperCall, type HelperRequest } from "./helper.ts"
 import type { CloudFilesIcon } from "./paths.ts"
 import {
+	type CloudFilesAbandonedReport,
 	type CloudFilesEvent,
 	type CloudFilesExplorerCommands,
 	type CloudFilesIdentified,
@@ -17,6 +19,26 @@ import {
 	type CloudFilesUnregisterReport,
 	isUserId
 } from "./protocol.ts"
+
+// What an abandon's reply tells the user: where what had not reached the drive is kept, how many items, how many saved
+// incomplete and the text file listing them (in `keptIn`), how many not all on disk went, how many local changes were
+// given up as operations. An abandon that only finished an earlier one carries no `abandoned`: its copies are among
+// the kept items, or an earlier report's (capped lists both), so how many were saved incomplete is not known then.
+export function abandonedOf(report: CloudFilesAbandonedReport): DesktopFileProviderAbandoned {
+	const saved = report.abandoned
+
+	return {
+		keptIn: report.keptIn,
+		kept: report.keptCount,
+		incomplete: saved?.incompleteCount ?? null,
+		manifest:
+			saved?.manifest !== undefined && saved.manifest !== null && report.keptIn !== null
+				? path.win32.join(report.keptIn, saved.manifest)
+				: null,
+		dropped: saved?.dropped ?? 0,
+		pendingOperations: saved?.pendingOperations ?? null
+	}
+}
 
 // What getState may take to answer the sign-out's question: the helper walks the root first.
 export const PENDING_UPLOADS_WAIT_MS = 5000
@@ -103,6 +125,13 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	// listing of the roots, a register's or setAuth's reply and its status events tell it. Its helper runs as long as one
 	// is held, as a held root still uploads its changes with the session it had.
 	heldRoots(): string[]
+	// Unregisters `userId`'s root the helper holds although changed files cannot be fetched, saving what is on disk of
+	// each: only on that user's explicit request. The helper's listing decides whether it holds it, never what this run
+	// remembers. Rejects with a local notHeld when it lists that root as not held (another user's may be), with a local
+	// helperOutdated when the helper predates abandon, and with a local changedWhileSaved when a file changed while it
+	// was being saved (the helper's unsyncedChanges, which an abandon means as "try again"); else with the helper's
+	// refusal, the root still held.
+	abandon(userId: string): Promise<CloudFilesAbandonedReport>
 	// A helper runs, so quitting waits for it.
 	active(): boolean
 	// For quitting.
@@ -667,6 +696,60 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		unbranded: () => branded === false,
 		unsettledRoots: () => [...unsettled].map(([userId, error]) => ({ userId, error })),
 		heldRoots: () => [...held],
+		abandon: userId =>
+			serial(async () => {
+				const { roots } = await helper.call({ t: "listRoots" })
+
+				listed(roots)
+
+				if (!roots.some(entry => entry.userId === userId && entry.held === true)) {
+					await idleWhenUnused()
+
+					throw new CloudFilesError("notHeld", "local")
+				}
+
+				let report: CloudFilesAbandonedReport
+
+				try {
+					report = await helper.call({ t: "abandon", userId, deleteHydrated: true })
+				} catch (error) {
+					if (error instanceof CloudFilesError && error.kind === "reply" && error.code === "unknownMessage") {
+						warn("cloud-files: the helper predates abandon")
+
+						throw new CloudFilesError("helperOutdated", "local")
+					}
+
+					// A file written to while the abandon saved what it had: nothing went, and it may be tried again.
+					if (error instanceof CloudFilesError && error.kind === "reply" && error.code === "unsyncedChanges") {
+						warn("cloud-files: a file changed while the abandon saved it")
+
+						throw new CloudFilesError("changedWhileSaved", "local")
+					}
+
+					throw error
+				}
+
+				held.delete(userId)
+				unsettled.delete(userId)
+
+				if (registered === userId) {
+					registered = null
+					pendingCount = null
+					branded = null
+				}
+
+				if (lastAuth?.userId === userId) {
+					lastAuth = null
+				}
+
+				info(
+					`cloud-files: abandoned ${userId}: ${report.unregistered ? "done" : "nothing registered"}, ${report.abandoned?.incompleteCount ?? 0} saved incomplete, ${report.abandoned?.dropped ?? 0} not on disk dropped`
+				)
+				kept(report)
+				await idleWhenUnused()
+
+				return report
+			}),
 		active: () => helper.running(),
 		stop: () => helper.stop(),
 		retry: () => {

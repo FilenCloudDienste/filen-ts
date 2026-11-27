@@ -1,5 +1,10 @@
 import path from "node:path"
-import type { DesktopFileProviderErrorCode, DesktopFileProviderResult, DesktopFileProviderState } from "@filen/shared/desktop"
+import type {
+	DesktopFileProviderAbandoned,
+	DesktopFileProviderErrorCode,
+	DesktopFileProviderResult,
+	DesktopFileProviderState
+} from "@filen/shared/desktop"
 import type { SessionRead } from "../../shared/channels.ts"
 import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 import { serialQueue } from "../../shared/serial.ts"
@@ -39,6 +44,9 @@ export interface FileProviderDeps {
 		// The users whose root the helper holds: listed in File Explorer, its files not on disk refused to every program,
 		// its changes still uploaded with the session it had (see FileProviderAddon.removeDomain's `hold`).
 		heldRoots(): readonly string[]
+		// Removes the root of `userId` the helper holds anyway (its listing decides whether it does), keeping what is on
+		// disk; rejects with the helper's refusal, or notHeld when it holds none of theirs.
+		abandon(userId: string): Promise<DesktopFileProviderAbandoned>
 		// The helper serves the root but could not write File Explorer's entries for it.
 		unbranded(): boolean
 		// The users whose root the helper still holds after the launch's sweep or a register could not unregister it, each
@@ -91,6 +99,9 @@ export interface FileProviderService {
 	signedOut(userId: string | null): Promise<void>
 	// A PIN was set: the extension goes off.
 	pinChanged(): Promise<void>
+	// Windows, on the user's explicit request only: the signed-in user's root the helper holds goes anyway. Refused
+	// elsewhere.
+	abandon(): Promise<Result<DesktopFileProviderAbandoned>>
 }
 
 // The addon's NSError domain and code, else the usual code.
@@ -1024,6 +1035,47 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 					await switchOff(user)
 					info("file provider: switched off by the app lock")
 				}
+			}),
+		abandon: () =>
+			result("abandon", async () => {
+				const windows = deps.windows
+
+				if (windows === undefined || !deps.supported()) {
+					throw codedError("file provider unsupported")
+				}
+
+				if (windows.helperMissing()) {
+					throw new CloudFilesError("extensionMissing", "local")
+				}
+
+				// Only the signed-in user's own root: another account's changes are never given up for them, as they were
+				// never told whose it is; that root goes once its own user signs in again or a try removes it.
+				const auth = await presentAuth()
+
+				if (auth === null) {
+					throw codedError("no session")
+				}
+
+				const { userId } = auth
+
+				startOver()
+
+				// A refusal leaves the root held, and its retry armed.
+				const abandoned = await windows.abandon(userId)
+
+				release(userId)
+
+				if (registered === userId) {
+					registered = null
+				}
+
+				// The root is gone whatever the switch's write does; a switch left on registers a new one at the next launch.
+				await deps.store.setEnabled(userId, false).catch((error: unknown) => {
+					warn(`file provider: switch not written off after the held root went: ${errorCode(error)}`)
+				})
+				info("file provider: held root removed anyway")
+
+				return abandoned
 			})
 	}
 }

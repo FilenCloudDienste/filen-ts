@@ -1101,6 +1101,25 @@ export type DesktopFileProviderErrorCode =
 	// A file in the Filen directory is open in another program, which kept it in File Explorer; nothing was removed,
 	// and it may be tried again once that program closed it.
 	| "fileInUse"
+	// The Filen directory is not held (any more), so there was nothing to remove anyway; nothing was removed.
+	| "notHeld"
+
+// What removing the held Filen directory anyway kept. `keptIn`: the directory beside it holding what had not reached the
+// drive (changed files, files not uploaded yet, conflict copies; null when nothing stayed), while downloaded copies of
+// files the drive has are deleted from this computer; `kept`: how many items are there; `incomplete`: how many changed
+// files only partly downloaded were saved there incomplete (their missing parts zeros), each as `<name>.incomplete`
+// (null when not known: the removal only finished an earlier one); `manifest`: the text file there listing them and
+// their missing ranges (null when there is none); `dropped`: how many files not all on this computer that held nothing
+// the drive lacks were removed with it (still in the drive); `pendingOperations`: how many changes made on this computer
+// (deletes and renames included) had not reached the drive and never will (null when not known).
+export interface DesktopFileProviderAbandoned {
+	keptIn: string | null
+	kept: number
+	incomplete: number | null
+	manifest: string | null
+	dropped: number
+	pendingOperations: number | null
+}
 
 // `message`: the system's error domain and code, for the log only.
 export interface DesktopFileProviderError {
@@ -1126,6 +1145,12 @@ export interface DesktopFileProvider {
 	// Windows only (absent elsewhere): File Explorer's context menu asked for the link or version dialog of an item of
 	// the signed-in user's drive. The latest command is held until a callback subscribes.
 	onExplorerCommand?(callback: (command: DesktopExplorerCommand) => void): () => void
+	// Windows only (absent elsewhere), and only on the user's explicit request: removes the signed-in user's Filen
+	// directory the helper holds (`rootHeld`) from File Explorer anyway, keeping beside it what had not reached the drive,
+	// partly downloaded changed files saved incomplete; downloaded copies of files the drive has are deleted. What of
+	// those changed files was never downloaded, and changes not carried to the drive as operations (deletes, renames), are
+	// lost. `notHeld` when the helper holds none of theirs; any other failure leaves it held.
+	abandon?(): Promise<DesktopFileProviderResult<DesktopFileProviderAbandoned>>
 }
 
 // A drive item a File Explorer command names, as the helper's cache holds it: a file by its current version and its

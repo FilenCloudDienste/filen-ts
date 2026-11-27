@@ -197,5 +197,6 @@ export const FILE_PROVIDER_ERROR_KEY: Record<DesktopFileProviderErrorCode, Mount
 	credentialStore: "explorerErrorCredentialStore",
 	elevated: "explorerErrorElevated",
 	helperUnavailable: "explorerErrorHelperUnavailable",
-	fileInUse: "explorerErrorFileInUse"
+	fileInUse: "explorerErrorFileInUse",
+	notHeld: "explorerErrorNotHeld"
 }

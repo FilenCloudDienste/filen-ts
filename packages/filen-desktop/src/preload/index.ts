@@ -574,7 +574,8 @@ const bridge: DesktopBridge = {
 		disable: () => fileProviderInvoke("disable"),
 		reveal: () => fileProviderInvoke("reveal"),
 		openSettings: () => fileProviderInvoke("openSettings"),
-		...(explorerCommands !== null ? { onExplorerCommand: explorerCommands.subscribe } : {})
+		...(explorerCommands !== null ? { onExplorerCommand: explorerCommands.subscribe } : {}),
+		...(process.platform === "win32" ? { abandon: () => fileProviderInvoke("abandon") } : {})
 	},
 	transfers: {
 		download: (items, options) =>

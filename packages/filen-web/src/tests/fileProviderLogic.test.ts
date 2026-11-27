@@ -37,7 +37,8 @@ const ERROR_CODES = [
 	"credentialStore",
 	"elevated",
 	"helperUnavailable",
-	"fileInUse"
+	"fileInUse",
+	"notHeld"
 ] as const satisfies readonly DesktopFileProviderErrorCode[]
 
 describe("fileProviderStatus", () => {

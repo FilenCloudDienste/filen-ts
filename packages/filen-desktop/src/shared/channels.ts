@@ -177,7 +177,9 @@ export const FILE_PROVIDER_CALLS = [
 	"enable",
 	"disable",
 	"reveal",
-	"openSettings"
+	"openSettings",
+	// Windows only.
+	"abandon"
 ] as const satisfies readonly (keyof DesktopFileProvider)[]
 
 export type FileProviderCall = (typeof FILE_PROVIDER_CALLS)[number]

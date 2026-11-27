@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import { replaceEqualDeep } from "@tanstack/react-query"
 import type {
 	DesktopFileProvider,
+	DesktopFileProviderAbandoned,
 	DesktopFileProviderErrorCode,
 	DesktopFileProviderResult,
 	DesktopFileProviderState
@@ -159,6 +160,62 @@ export async function revealFileProvider(): Promise<void> {
 	if (!result.ok) {
 		toast.error(fileProviderErrorLabel(result.error.code))
 	}
+}
+
+// What removing the held Filen directory anyway kept, in words: where, what was saved incomplete and the text file
+// listing it, what went that the drive still has, and the changes that never reach it.
+export function fileProviderAbandonedText(abandoned: DesktopFileProviderAbandoned): string {
+	const list = abandoned.manifest === null ? null : abandoned.manifest.slice(abandoned.manifest.lastIndexOf("\\") + 1)
+	const parts: string[] = [i18n.t("mounts:explorerAbandoned")]
+
+	if (abandoned.keptIn !== null && abandoned.kept > 0) {
+		parts.push(i18n.t("mounts:explorerAbandonedKept", { path: abandoned.keptIn }))
+	}
+
+	if (abandoned.incomplete !== null && abandoned.incomplete > 0 && list !== null) {
+		parts.push(i18n.t("mounts:explorerAbandonedIncomplete", { count: abandoned.incomplete, list }))
+	}
+
+	if (abandoned.dropped > 0) {
+		parts.push(i18n.t("mounts:explorerAbandonedDropped", { count: abandoned.dropped }))
+	}
+
+	if (abandoned.pendingOperations !== null && abandoned.pendingOperations > 0) {
+		parts.push(i18n.t("mounts:explorerAbandonedPending", { count: abandoned.pendingOperations }))
+	}
+
+	return parts.join(" ")
+}
+
+// Whether the shell can remove a held Filen directory anyway (Windows).
+export function fileProviderCanAbandon(): boolean {
+	return fileProviderApi()?.abandon !== undefined
+}
+
+// Removes the Filen directory the shell holds from File Explorer anyway: only on the user's confirmation. What it kept is
+// a toast; a failure is told, and the directory stays held. The state is read again either way. True when it went.
+export async function abandonFileProvider(): Promise<boolean> {
+	const fileProvider = fileProviderApi()
+
+	if (fileProvider?.abandon === undefined) {
+		return false
+	}
+
+	const abandon = fileProvider.abandon.bind(fileProvider)
+	const result = await call(() => abandon())
+
+	await refreshFileProvider()
+
+	if (!result.ok) {
+		log.warn("mounts", "the held Filen directory could not be removed", result.error)
+		toast.error(result.error.code === "unknown" ? i18n.t("mounts:explorerAbandonFailed") : fileProviderErrorLabel(result.error.code))
+
+		return false
+	}
+
+	toast.success(fileProviderAbandonedText(result.value))
+
+	return true
 }
 
 export function openFileProviderSettings(): void {

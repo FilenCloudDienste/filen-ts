@@ -1,12 +1,16 @@
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "@tanstack/react-router"
 import { ExternalLinkIcon } from "lucide-react"
 import { useShallow } from "zustand/shallow"
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { Switch } from "@/components/ui/switch"
 import { ActionRow } from "@/features/desktop/components/actionRow"
 import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
 import {
+	abandonFileProvider,
+	fileProviderCanAbandon,
 	fileProviderErrorLabel,
 	openFileProviderSettings,
 	revealFileProvider,
@@ -110,6 +114,61 @@ export function FinderHero({ overview }: { overview: boolean }) {
 	)
 }
 
+// Windows: removes the Filen directory the shell holds from File Explorer anyway, only once the user confirmed what that
+// keeps and loses; the button and the dialog wait while the removal runs.
+function RemoveHeldRoot() {
+	const { t } = useTranslation(["mounts", "common"])
+	const [confirming, setConfirming] = useState(false)
+	const [removing, setRemoving] = useState(false)
+
+	if (!fileProviderCanAbandon()) {
+		return null
+	}
+
+	const remove = async (): Promise<void> => {
+		setRemoving(true)
+
+		try {
+			await abandonFileProvider()
+		} finally {
+			setRemoving(false)
+			setConfirming(false)
+		}
+	}
+
+	return (
+		<>
+			<Button
+				variant="outline"
+				size="xs"
+				disabled={removing}
+				onClick={() => {
+					setConfirming(true)
+				}}
+			>
+				{t("explorerRemoveAnyway")}
+			</Button>
+			<ConfirmDialog
+				open={confirming}
+				pending={removing}
+				destructive
+				title={t("explorerAbandonTitle")}
+				body={t("explorerAbandonBody")}
+				confirmLabel={t("explorerRemoveAnyway")}
+				cancelLabel={t("common:cancel")}
+				onOpenChange={next => {
+					if (!next) {
+						setConfirming(false)
+					}
+				}}
+				onConfirm={() => {
+					void remove()
+				}}
+			/>
+		</>
+	)
+}
+
 // Why Filen in Finder is off or not showing, and what to do: move the app, the app lock, the System Settings switch,
 // a failed registration, the failure the shell tells (Windows), or the last failure.
 export function FinderCallouts() {
@@ -134,6 +193,8 @@ export function FinderCallouts() {
 					>
 						{t("finderOpenSettings")}
 					</Button>
+				) : callout === "rootHeld" ? (
+					<RemoveHeldRoot />
 				) : undefined
 			}
 		>

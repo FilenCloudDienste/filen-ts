@@ -66,7 +66,36 @@ export const mounts = {
 		"Filen in File Explorer is off, but Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. It stays listed there until then.",
 	/** Callout — the signed-in account's Filen directory is still in File Explorer after it was switched off (a sign-out, an app lock, another account's sign-in), as some changed files in it could not be downloaded or the removal failed; files not on this PC cannot be opened from it meanwhile */
 	explorerRootHeld:
-		"Your Filen directory is still in File Explorer: Filen couldn't remove it yet, as some changed files in it aren't fully on this PC and couldn't be downloaded, or removing it failed. Filen tries again from time to time. Until then, files that aren't on this PC can't be opened from it; turning Filen in File Explorer on makes them available again.",
+		"Your Filen directory is still in File Explorer: Filen couldn't remove it yet, as some changed files in it aren't fully on this PC and couldn't be downloaded, or removing it failed. Filen tries again from time to time. Until then, files that aren't on this PC can't be opened from it; turning Filen in File Explorer on makes them available again. You can also remove it now.",
+	/** Button on that callout — removes the Filen directory from File Explorer anyway, after a confirmation */
+	explorerRemoveAnyway: "Remove anyway",
+	/** Confirmation title before removing the held Filen directory from File Explorer anyway */
+	explorerAbandonTitle: "Remove the Filen directory from File Explorer anyway?",
+	/** Confirmation body: what removing it anyway keeps and what is lost */
+	explorerAbandonBody:
+		"The Filen directory is removed from File Explorer. Changed files and files that aren't in your Filen drive yet are kept in a directory beside it; downloaded copies of files that are in your drive are deleted from this PC. Changed files that were only partly downloaded are saved incomplete and listed in a text file there: their parts that were never downloaded can't be recovered, and deletes and renames that haven't reached your drive yet never will. Close any apps using files in the Filen directory first.",
+	/** Toast after removing the held Filen directory anyway */
+	explorerAbandoned: "Your Filen directory was removed from File Explorer.",
+	/** Toast addition: where what had not reached the drive is kept; {{path}} is that directory */
+	explorerAbandonedKept: "What hadn't reached your Filen drive is kept in {{path}}.",
+	/** Toast addition: one partly downloaded file saved incomplete; {{list}} names the text file listing it */
+	explorerAbandonedIncomplete_one: "{{count}} file that was only partly downloaded is saved there incomplete; {{list}} lists it.",
+	/** Toast addition: several partly downloaded files saved incomplete; {{list}} names the text file listing them */
+	explorerAbandonedIncomplete_other: "{{count}} files that were only partly downloaded are saved there incomplete; {{list}} lists them.",
+	/** Toast addition: one file that wasn't fully downloaded and held nothing new went with the directory but is still in the drive */
+	explorerAbandonedDropped_one: "{{count}} file that wasn't fully on this PC went with it and is still in your Filen drive.",
+	/** Toast addition: several files that weren't fully downloaded and held nothing new went with the directory but are still in the drive */
+	explorerAbandonedDropped_other: "{{count}} files that weren't fully on this PC went with it and are still in your Filen drive.",
+	/** Toast addition: one change made on this PC (a delete, a rename) had not reached the drive and never will */
+	explorerAbandonedPending_one:
+		"{{count}} change made on this PC, such as a delete or a rename, hadn't reached your Filen drive and won't.",
+	/** Toast addition: several changes made on this PC (deletes, renames) had not reached the drive and never will */
+	explorerAbandonedPending_other:
+		"{{count}} changes made on this PC, such as deletes or renames, hadn't reached your Filen drive and won't.",
+	/** Error — removing the held Filen directory anyway failed; it stays in File Explorer */
+	explorerAbandonFailed: "Filen couldn't remove the Filen directory, so it stays in File Explorer. Try again.",
+	/** Error — the Filen directory is not held (any more), so nothing was removed */
+	explorerErrorNotHeld: "Filen isn't holding the Filen directory any more, so nothing was removed.",
 	/** Callout — on, but Windows doesn't know the Filen directory (registering it failed) */
 	explorerNotRegistered: "Filen couldn't add itself to File Explorer. Turn Filen in File Explorer off and on again.",
 	/** Error — Filen in File Explorer needs Windows 10 version 2004 or later */

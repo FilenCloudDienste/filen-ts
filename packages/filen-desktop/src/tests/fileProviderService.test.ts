@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import type { DesktopFileProviderAbandoned } from "@filen/shared/desktop"
 import { stringifyEnvelope } from "@filen/shared/session"
 import { fileProviderChannel, type SessionRead } from "../shared/channels.ts"
 import type { FileProviderAddon, FileProviderDomain } from "../main/fileProvider/addon.ts"
@@ -145,7 +146,10 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 		unbranded: false,
 		unsettled: [] as { userId: string; error: unknown }[],
 		helperMissing: false,
-		heldRoots: [] as string[]
+		heldRoots: [] as string[],
+		// What the helper's abandon of a user's root does: what it kept, or its refusal; `abandoned` counts the calls.
+		abandon: (_userId: string): Promise<DesktopFileProviderAbandoned> => Promise.reject(new CloudFilesError("notHeld", "local")),
+		abandoned: 0
 	}
 	const deps: FileProviderDeps = {
 		supported: () => state.supported,
@@ -187,6 +191,11 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 						unbranded: () => told.unbranded,
 						unsettledRoots: () => told.unsettled,
 						heldRoots: () => told.heldRoots,
+						abandon: userId => {
+							told.abandoned++
+
+							return told.abandon(userId)
+						},
 						helperMissing: () => told.helperMissing,
 						revealDirectory: () => Promise.resolve(state.windowsRoot)
 					}
@@ -1288,6 +1297,143 @@ describe("file provider service with the domain removed first (Windows)", () => 
 		await expect(service.state()).resolves.not.toHaveProperty("rootHeld")
 	})
 
+	describe("removing a held root anyway", () => {
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		const abandoned: DesktopFileProviderAbandoned = {
+			keptIn: "C:\\Users\\a\\Filen (not synced 2026-11-27)",
+			kept: 2,
+			incomplete: 1,
+			manifest: "C:\\Users\\a\\Filen (not synced 2026-11-27)\\Incomplete files.txt",
+			dropped: 3,
+			pendingOperations: 2
+		}
+
+		it("answers what it kept of the signed-in user's root, goes off and stops the retries", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, files, told } = setup({ windows: true })
+			const asked: string[] = []
+
+			await service.enable()
+			fail.add("removeDomain")
+			await service.pinChanged()
+			told.heldRoots = ["7"]
+			fail.delete("removeDomain")
+			calls.length = 0
+			told.abandon = userId => {
+				asked.push(userId)
+				told.heldRoots = []
+
+				return Promise.resolve(abandoned)
+			}
+
+			await expect(service.abandon()).resolves.toEqual({ ok: true, value: abandoned })
+			expect(asked).toEqual(["7"])
+			expect(calls).toEqual([])
+			expect(files("7").data).toBeNull()
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS * 4)
+			expect(calls).toEqual([])
+		})
+
+		it("is done though the switch cannot be written off after the root went", async () => {
+			const { service, fail, files, told, warnings, state } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			await service.pinChanged()
+			// Switched on again while the helper still holds it (its sign-in did not lift the hold).
+			state.pin = false
+			await service.enable()
+			told.heldRoots = ["7"]
+			told.abandon = () => {
+				told.heldRoots = []
+				files("7").remove = () => Promise.reject(Object.assign(new Error("disk full"), { code: "ENOSPC" }))
+
+				return Promise.resolve(abandoned)
+			}
+
+			await expect(service.abandon()).resolves.toEqual({ ok: true, value: abandoned })
+			expect(warnings.some(message => message.startsWith("file provider: switch not written off after the held root went"))).toBe(
+				true
+			)
+		})
+
+		it("asks only for the signed-in user's root, and refuses without a session", async () => {
+			const { service, fail, told, state } = setup({ windows: true })
+			const asked: string[] = []
+
+			await service.enable()
+			fail.add("removeDomain")
+			await service.signedOut("7")
+			told.heldRoots = ["7"]
+			told.abandon = userId => {
+				asked.push(userId)
+
+				return Promise.reject(new CloudFilesError("notHeld", "local"))
+			}
+
+			// Another account signed in: 7's root is not theirs to give up.
+			state.session = { status: "present", blob: blob(8n) }
+			await expect(service.abandon()).resolves.toEqual({ ok: false, error: { code: "notHeld" } })
+			expect(asked).toEqual(["8"])
+
+			state.session = { status: "absent" }
+			await expect(service.abandon()).resolves.toEqual({ ok: false, error: { code: "noSession" } })
+			expect(asked).toEqual(["8"])
+		})
+
+		it("keeps the root held and its retry armed when the helper refuses, telling why", async () => {
+			vi.useFakeTimers()
+
+			const refusals: [CloudFilesError, { code: string; message?: string }][] = [
+				[new CloudFilesError("notHeld", "reply", "the root is not held; an unregister with hold holds it"), { code: "notHeld" }],
+				[new CloudFilesError("notHeld", "local"), { code: "notHeld" }],
+				[replyError("os", `preparing the root failed: a.txt${OPEN_IN_ANOTHER_PROGRAM}`), { code: "fileInUse" }],
+				[new CloudFilesError("shuttingDown", "reply", "the helper is stopping"), { code: "helperUnavailable" }],
+				[new CloudFilesError("helperOutdated", "local"), { code: "extensionMissing" }],
+				[new CloudFilesError("changedWhileSaved", "local"), { code: "unknown", message: "FilenCloudFiles changedWhileSaved" }],
+				[
+					new CloudFilesError("os", "reply", "preparing the root failed: a.txt could not be saved"),
+					{ code: "unknown", message: "FilenCloudFiles os" }
+				]
+			]
+
+			for (const [refusal, answer] of refusals) {
+				const { service, calls, fail, told } = setup({ windows: true })
+
+				await service.enable()
+				fail.add("removeDomain")
+				await service.pinChanged()
+				told.heldRoots = ["7"]
+				told.abandon = () => Promise.reject(refusal)
+				calls.length = 0
+
+				await expect(service.abandon()).resolves.toEqual({ ok: false, error: answer })
+				await expect(service.state()).resolves.toMatchObject({ held: true, rootHeld: true })
+				fail.delete("removeDomain")
+				await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+				expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+			}
+		})
+
+		it("is refused on macOS without asking anything, and while the helper is missing", async () => {
+			const mac = setup()
+
+			await expect(mac.service.abandon()).resolves.toEqual({ ok: false, error: { code: "unsupported" } })
+			expect(mac.state.loads).toBe(0)
+
+			const { service, told } = setup({ windows: true })
+
+			told.helperMissing = true
+			await expect(service.abandon()).resolves.toEqual({ ok: false, error: { code: "extensionMissing" } })
+			expect(told.abandoned).toBe(0)
+		})
+	})
+
 	it("answers a helper that cannot list its roots as on but not registered", async () => {
 		const { service, fail, cloud, warnings } = setup({ windows: true })
 
@@ -1580,6 +1726,30 @@ describe("file provider ipc", () => {
 		await expect(Promise.resolve(state?.(event("filen://app/")))).resolves.toMatchObject({ supported: true })
 		expect(() => state?.(event("https://example.com/"))).toThrow("untrusted sender")
 		expect(() => state?.(event("filen://app/"), "extra")).toThrow("invalid file provider payload")
+	})
+
+	it("registers abandon with the same checks, refusing it while nothing is held and on macOS", async () => {
+		const windows = setup({ windows: true })
+		const mac = setup()
+
+		for (const { service } of [windows, mac]) {
+			const { main, handlers } = ipc()
+
+			registerFileProviderIpc(main, service, url => url === "filen://app/")
+
+			const abandon = handlers.get(fileProviderChannel("abandon"))
+
+			expect(() => abandon?.(event("https://example.com/"))).toThrow("untrusted sender")
+			expect(() => abandon?.(event("filen://app/"), "7")).toThrow("invalid file provider payload")
+
+			const answer = await Promise.resolve(abandon?.(event("filen://app/")))
+
+			expect(answer).toEqual(
+				service === windows.service ? { ok: false, error: { code: "notHeld" } } : { ok: false, error: { code: "unsupported" } }
+			)
+		}
+
+		expect(windows.told.abandoned).toBe(1)
 	})
 
 	it("registers reveal and openSettings with the same checks", async () => {

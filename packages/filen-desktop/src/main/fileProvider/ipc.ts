@@ -10,7 +10,8 @@ const CALLS: Record<FileProviderCall, CheckedCall<FileProviderService>> = {
 	enable: call(type([]), service => service.enable()),
 	disable: call(type([]), service => service.disable()),
 	reveal: call(type([]), service => service.reveal()),
-	openSettings: call(type([]), service => service.openSettings())
+	openSettings: call(type([]), service => service.openSettings()),
+	abandon: call(type([]), service => service.abandon())
 }
 
 // Every request answers the app's own top-level document only and takes no arguments.

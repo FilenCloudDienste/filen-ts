@@ -301,9 +301,13 @@ export class HeldHelperModel {
 	openElsewhere: string | null = null
 	signInFails = false
 	old = false
-	// How many changed files an abandon saves incomplete, and how many clean ones not on disk the OS removes.
+	// How many changed files an abandon saves incomplete, how many clean ones not on disk the OS removes, and how many
+	// clean downloaded ones a deleteHydrated deletes; `changedWhileSaving`: a file is written to while an abandon saves
+	// it, which it answers as unregister/mod.rs does (unsyncedChanges, the root still held).
 	incomplete = 1
 	dropped = 0
+	hydrated = 0
+	changedWhileSaving = false
 
 	private phaseName(): string {
 		if (this.phase === null) {
@@ -341,10 +345,10 @@ export class HeldHelperModel {
 		}
 	}
 
-	private report(abandon: boolean, incomplete: number): object {
+	private report(abandon: boolean, incomplete: number, deleteHydrated: boolean): object {
 		return {
 			unregistered: true,
-			deletedHydrated: 0,
+			deletedHydrated: deleteHydrated ? this.hydrated : 0,
 			kept: abandon
 				? Array.from({ length: incomplete }, (_, index) => ({ path: `f${index}.txt.incomplete`, reason: "incomplete" }))
 				: [],
@@ -473,7 +477,7 @@ export class HeldHelperModel {
 
 				this.gone(userId, proc)
 
-				return { value: this.report(false, 0) }
+				return { value: this.report(false, 0, request["deleteHydrated"] === true) }
 			}
 			case "abandon": {
 				if (this.old) {
@@ -492,6 +496,15 @@ export class HeldHelperModel {
 					return { error: { code: "os", message: openInAnotherProgram(this.openElsewhere) } }
 				}
 
+				if (this.changedWhileSaving) {
+					return {
+						error: {
+							code: "unsyncedChanges",
+							message: "1 changed file(s) are not all on disk and no session can fetch them, first a.txt"
+						}
+					}
+				}
+
 				const incomplete = this.unfetchable.has(userId) ? this.incomplete : 0
 				const pending = this.phase?.userId === userId && this.phase.serving ? 1 : null
 
@@ -500,7 +513,7 @@ export class HeldHelperModel {
 
 				return {
 					value: {
-						...this.report(true, incomplete),
+						...this.report(true, incomplete, request["deleteHydrated"] === true),
 						abandoned: {
 							incomplete: Array.from({ length: incomplete }, (_, index) => ({
 								path: `f${index}.txt.incomplete`,
