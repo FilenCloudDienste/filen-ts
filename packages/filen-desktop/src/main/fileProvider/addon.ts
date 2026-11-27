@@ -13,8 +13,10 @@ export interface FileProviderDomain {
 export interface FileProviderAddon {
 	// Adds the domain, or updates an existing one's display name.
 	addDomain(options: { identifier: string; displayName: string }): Promise<void>
-	// Removes the domain and every replicated file of it.
-	removeDomain(options: { identifier: string }): Promise<void>
+	// Removes the domain and every replicated file of it. `hold` (Windows only, never passed on macOS): a removal the
+	// user did not ask for (a sign-out, an app lock, another account's session), which leaves the root held when it
+	// fails: listed in File Explorer, its files not on disk refused to every other program, its changes still uploaded.
+	removeDomain(options: { identifier: string; hold?: true }): Promise<void>
 	listDomains(): Promise<FileProviderDomain[]>
 	// One-shot XPC calls to the extension's auth service.
 	pushAuth(options: { identifier: string; json: string }): Promise<void>

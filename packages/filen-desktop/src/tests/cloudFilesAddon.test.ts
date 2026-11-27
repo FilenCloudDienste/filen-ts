@@ -335,7 +335,9 @@ describe("createCloudFilesAddon", () => {
 		expect(error).toMatchObject({ code: "alreadyRegistered", kind: "reply" })
 		expect(requests(procs)).toEqual(["listRoots", "unregister 7", "register 42"])
 		expect(warns).toContain("cloud-files: another user's root not unregistered: unsyncedChanges")
-		expect(addon.unsettledRoots()).toEqual(["7"])
+		expect(addon.unsettledRoots()).toEqual([
+			{ userId: "7", error: expect.objectContaining({ code: "unsyncedChanges", kind: "reply" }) }
+		])
 
 		index.refusing.clear()
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
@@ -349,7 +351,9 @@ describe("createCloudFilesAddon", () => {
 
 		fs.mtime = 1
 		await addon.sweep(null)
-		expect(addon.unsettledRoots()).toEqual(["7"])
+		expect(addon.unsettledRoots()).toEqual([
+			{ userId: "7", error: expect.objectContaining({ code: "unsyncedChanges", kind: "reply" }) }
+		])
 
 		index.refusing.clear()
 		await addon.removeDomain({ identifier: "io.filen.drive.7" })
@@ -790,7 +794,11 @@ describe("createCloudFilesAddon", () => {
 
 		fs.mtime = 1000
 		await addon.sweep("42")
-		expect(requests(procs)).toEqual(["listRoots", "unregister 7", "shutdown"])
+		// Asked to hold the leftover root should it stay, which it did: its helper runs on, as it uploads what it holds.
+		expect(requests(procs)).toEqual(["listRoots", "unregister 7"])
+		expect(procs[0]?.requests[1]).toMatchObject({ hold: true, deleteHydrated: true })
+		expect(addon.heldRoots()).toEqual(["7"])
+		expect(addon.active()).toBe(true)
 		expect(swept.data).toBeNull()
 	})
 

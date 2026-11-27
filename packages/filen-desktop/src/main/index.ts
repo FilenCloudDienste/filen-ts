@@ -1215,6 +1215,7 @@ const fileProvider = createFileProviderService({
 					onSwitchOffHeld: notifyCloudFilesHeld,
 					unbranded: () => cloudFiles?.unbranded() ?? false,
 					unsettledRoots: () => cloudFiles?.unsettledRoots() ?? [],
+					heldRoots: () => cloudFiles?.heldRoots() ?? [],
 					revealDirectory: () => Promise.resolve(existsSync(cloudFilesPaths.root) ? cloudFilesPaths.root : null),
 					helperMissing: () => cloudFilesHelperMissing(fileProviderContext)
 				}

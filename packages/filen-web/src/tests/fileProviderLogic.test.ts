@@ -154,8 +154,26 @@ describe("fileProviderCallouts", () => {
 		expect(fileProviderCallouts({ ...OFF, held: true }, null, "timeout")).toEqual(["held", "error"])
 		// Says what holds while it waits, and promises no removal.
 		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.held]).toMatch(/couldn't remove your Filen directory from File Explorer yet/)
-		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.held]).toMatch(/can open the files in it/)
-		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.held]).not.toMatch(/removes it once/)
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.held]).toMatch(/stays listed there/)
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.held]).not.toMatch(/removes it once|can open the files/)
+	})
+
+	it("tells a root the helper holds in place of a held switch-off, and never reports it on", () => {
+		expect(fileProviderCallouts({ ...OFF, held: true, rootHeld: true }, null, null)).toEqual(["rootHeld"])
+		expect(fileProviderStatus({ ...OFF, held: true, rootHeld: true }, null, null)).toBe("off")
+		// Its user signed in again but the hold could not be lifted (offline): on, but not served as it normally is.
+		expect(fileProviderStatus({ ...ON, held: true, rootHeld: true }, null, null)).toBe("error")
+		expect(fileProviderCallouts({ ...ON, held: true, rootHeld: true }, null, null)).toEqual(["rootHeld"])
+		expect(fileProviderCallouts({ ...OFF, lockBlocked: true, held: true, rootHeld: true }, null, null)).toEqual([
+			"lockBlocked",
+			"rootHeld"
+		])
+		// What is true while it is held: listed, its files not on this PC not opened, signing in again lifts it.
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.rootHeld]).toMatch(/still in File Explorer/)
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.rootHeld]).toMatch(/files that aren't on this PC can't be opened/)
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.rootHeld]).not.toMatch(/anyone/)
+		// Its session may be gone (a removal that failed for another reason than changed files), so nothing uploads then.
+		expect(CATALOG[FILE_PROVIDER_CALLOUT_KEY.rootHeld]).not.toMatch(/upload/)
 	})
 
 	it("tells the failure the shell reports on Windows in place of a failed registration, and a missing helper while off", () => {
@@ -185,6 +203,7 @@ describe("fileProviderCallouts", () => {
 			"lockBlocked",
 			"needsEnabling",
 			"notRegistered",
+			"rootHeld",
 			"translocated",
 			"unbranded"
 		])
@@ -218,6 +237,7 @@ describe("fileProviderTextKey", () => {
 				.map(([, key]) => key),
 			FILE_PROVIDER_CALLOUT_KEY.lockBlocked,
 			FILE_PROVIDER_CALLOUT_KEY.held,
+			FILE_PROVIDER_CALLOUT_KEY.rootHeld,
 			FILE_PROVIDER_CALLOUT_KEY.notRegistered,
 			FILE_PROVIDER_CALLOUT_KEY.unbranded
 		] as const

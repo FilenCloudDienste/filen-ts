@@ -36,10 +36,14 @@ export interface FileProviderDeps {
 		// helper did not unregister the root (changed files not all on disk and nothing can fetch them now, offline; or a
 		// timeout, a crash, an io or os error); the user is told it goes later.
 		onSwitchOffHeld(): void
+		// The users whose root the helper holds: listed in File Explorer, its files not on disk refused to every program,
+		// its changes still uploaded with the session it had (see FileProviderAddon.removeDomain's `hold`).
+		heldRoots(): readonly string[]
 		// The helper serves the root but could not write File Explorer's entries for it.
 		unbranded(): boolean
-		// The users whose root the helper still holds after the launch's sweep or a register could not unregister it.
-		unsettledRoots(): readonly string[]
+		// The users whose root the helper still holds after the launch's sweep or a register could not unregister it, each
+		// with why the last try failed.
+		unsettledRoots(): readonly { userId: string; error: unknown }[]
 		// The Filen directory to open in File Explorer, which reveal opens instead of Finder's; null while it is not there.
 		revealDirectory(): Promise<string | null>
 		// The helper's executable is not there (a damaged install): told on the page, and enabling is refused.
@@ -61,8 +65,10 @@ export function heldRetryDelay(tries: number): number {
 
 type Result<T> = DesktopFileProviderResult<T>
 
-// Windows: a held switch-off. `clearSession`: its session goes before it is tried again, so the root serves no files
-// while it waits (`cleared` once the helper confirmed it); `asked`: the user switched it off, still signed in.
+// Windows: a held switch-off. `clearSession`: its session goes before it is tried again (`cleared` once the helper
+// confirmed it), as a try failed for another reason than changed files only that session can still fetch, which every
+// failed try decides again; `asked`: the user switched it off, still signed in, so it is tried without holding the root
+// and its session stays.
 interface Hold {
 	timer: NodeJS.Timeout
 	tries: number
@@ -228,6 +234,11 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	// the try may wait on the helper for minutes.
 	let retrying = false
 	let lastState: DesktopFileProviderState | null = null
+	// Windows: the vault's user as the last state read found them, whose held root `lastState`'s `rootHeld` tells of.
+	let lastStateUser: string | null = null
+	// The user the last sign-in, session push or launch found in the vault, null since a sign-out: a session pushed for
+	// another user is a sign-in.
+	let sessionUser: string | null = null
 	// Windows: why the switched-on user's root is not served, as the last register or listing in this run failed; null
 	// once a register went or it was switched off.
 	let lastFailure: DesktopFileProviderErrorCode | null = null
@@ -282,9 +293,14 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		deps.windows?.startOver()
 	}
 
-	// Windows: the state's `held`, present while a switch-off or another user's root waits to be tried again.
-	function holding(): { held?: true } {
-		return held.size > 0 ? { held: true } : {}
+	// Windows: the state's `held`, present while a switch-off or another user's root waits to be tried again, or while the
+	// helper holds a root (whatever this run remembers of it); `rootHeld` too while the root it holds is `userId`'s, the
+	// vault's user.
+	function holding(userId: string | null): { held?: true; rootHeld?: true } {
+		const heldRoots = deps.windows?.heldRoots() ?? []
+		const rootHeld = userId !== null && heldRoots.includes(userId)
+
+		return held.size > 0 || heldRoots.length > 0 ? { held: true, ...(rootHeld ? { rootHeld: true } : {}) } : {}
 	}
 
 	// Windows: the state's `failure`: a missing helper always, else while switched on the last register's or listing's,
@@ -314,8 +330,9 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		held.delete(userId)
 	}
 
-	// Windows: the held root of `userId` stops serving its files: its session goes, which the helper's unregister then
-	// does without. False when it did not go (the next try asks again).
+	// Windows: the held root of `userId` stops serving: its session goes, which the helper's unregister then does without.
+	// Never for a root held for changed files only that session can still fetch. False when it did not go (the next try
+	// asks again).
 	async function clearHeldSession(userId: string): Promise<boolean> {
 		try {
 			await addon().clearAuth({ identifier: domainIdentifier(userId) })
@@ -326,6 +343,16 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			warn(`file provider: held root's session not cleared (${describe(error)})`)
 
 			return false
+		}
+	}
+
+	// Windows: the helper holds the root of `userId`, who signs in (again): it never left File Explorer, so the switch goes
+	// on again, and the register's session lifts the hold. Only for a sign-in, never for a user who stayed signed in (a
+	// new session of theirs, a launch), whose switch may be off as they asked; not under an app lock, which keeps it off.
+	async function wantHeldRoot(userId: string): Promise<void> {
+		if (deps.windows?.heldRoots().includes(userId) === true && !deps.pinSet()) {
+			await deps.store.setEnabled(userId, true)
+			info("file provider: the held root's user signed in; on again")
 		}
 	}
 
@@ -383,9 +410,15 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 						held.delete(userId)
 
 						try {
-							await teardown(userId)
-						} catch {
-							// Held again: the teardown logged why.
+							await teardown(userId, !next.asked)
+						} catch (error) {
+							// Held again (the teardown logged why); its session goes at once should this try have failed for
+							// another reason than changed files only it can fetch.
+							if (!next.asked && !next.clearSession && fileProviderErrorCode(error) !== "unsyncedChanges") {
+								next.clearSession = true
+								next.cleared = await clearHeldSession(userId)
+							}
+
 							retryLater(userId, next)
 
 							return
@@ -406,12 +439,14 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	}
 
 	// Windows: another user's root the launch's sweep or a register could not unregister is tried again later, as a held
-	// switch-off is; never the root this run registered, nor `keep`'s, whose register is under way. Its session stays, as
-	// the addon does not tell why it stayed, and changed files it could still fetch would be lost without it.
-	function retryUnsettled(windows: NonNullable<FileProviderDeps["windows"]>, keep: string | null): void {
-		for (const userId of windows.unsettledRoots()) {
+	// switch-off is; never the root this run registered, nor `keep`'s, whose register is under way. As for a sign-out, its
+	// session stays only when changed files it could still fetch stopped the unregister, and goes at once otherwise.
+	async function retryUnsettled(windows: NonNullable<FileProviderDeps["windows"]>, keep: string | null): Promise<void> {
+		for (const { userId, error } of windows.unsettledRoots()) {
 			if (userId !== registered && userId !== keep && !held.has(userId)) {
-				retryLater(userId, { tries: 0, clearSession: false, cleared: false, asked: false })
+				const clearSession = fileProviderErrorCode(error) !== "unsyncedChanges"
+
+				retryLater(userId, { tries: 0, asked: false, clearSession, cleared: clearSession && (await clearHeldSession(userId)) })
 			}
 		}
 	}
@@ -536,7 +571,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			await fp.addDomain({ identifier, displayName: auth.displayName })
 		} finally {
 			if (deps.windows !== undefined) {
-				retryUnsettled(deps.windows, auth.userId)
+				await retryUnsettled(deps.windows, auth.userId)
 			}
 		}
 
@@ -577,8 +612,9 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	// (Windows), the domain goes first, while the session still serves it, and the session is cleared only once it went:
 	// a removal that failed (the helper refused it as changed files are not all on disk and no session could fetch them,
 	// offline; or a timeout, a crash, an io or os error) keeps the domain and the session, as a later try needs the
-	// session to fetch them, and a root left registered without one could not be finished.
-	async function teardown(userId: string): Promise<void> {
+	// session to fetch them, and a root left registered without one could not be finished. There `hold` (a removal the
+	// user did not ask for) leaves the root held when it fails; macOS never gets it.
+	async function teardown(userId: string, hold = false): Promise<void> {
 		const fp = addon()
 		const identifier = domainIdentifier(userId)
 
@@ -591,7 +627,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			}
 
 			try {
-				await fp.removeDomain({ identifier })
+				await fp.removeDomain(hold ? { identifier, hold } : { identifier })
 			} catch (error) {
 				if (ours) {
 					registered = userId
@@ -642,33 +678,28 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	}
 
 	// Windows: off for the user, except a disable (`asked`) the helper refused as changed files are not all on disk,
-	// which stays on, as nothing was removed, and is refused. Any other teardown that failed keeps the domain and is
-	// tried again later (held); a disable's failure is the caller's, any other is told. One the user did not ask for (a
-	// sign-out, an app lock, another account's session) writes off before the teardown starts, so one cut short (the app
-	// quit) never registers again on the next sign-in, and is not started again while it is held. Its session goes at
-	// once, so the held root serves none of the user's files while they are signed out or locked, unless the helper
-	// refused the removal for changed files not all on disk, which only that session can still fetch: that root keeps
-	// serving until it goes, which the user is told.
+	// which stays on, as nothing was removed, and is refused: the root stays served as before, as the user is still
+	// signed in. Any other teardown that failed keeps the domain and is tried again later (held); a disable's failure is
+	// the caller's, any other is told. One the user did not ask for (a sign-out, an app lock, another account's session)
+	// writes off before the teardown starts, so one cut short (the app quit) never registers again on the next sign-in,
+	// and is not started again while it is held. It asks the helper to hold the root should it stay: listed in File
+	// Explorer, but no other program downloads its files. For changed files not all on disk, which only the session can
+	// still fetch, the session stays in the helper, which keeps uploading the root's changes; for any other failure it
+	// goes at once, as the owner chose, and the root waits unserved.
 	async function switchOffOrHold(windows: NonNullable<FileProviderDeps["windows"]>, userId: string, asked: boolean): Promise<void> {
 		if (!asked) {
 			await deps.store.setEnabled(userId, false).catch((error: unknown) => {
 				warn(`file provider: switch not written off before the teardown: ${errorCode(error)}`)
 			})
 
-			const hold = held.get(userId)
-
-			if (hold !== undefined) {
-				// Held by a disable while signed in: the session goes now.
-				if (hold.asked) {
-					retryLater(userId, { tries: hold.tries, asked: false, clearSession: true, cleared: await clearHeldSession(userId) })
-				}
-
+			// Held for a sign-out already; one held by a disable while signed in is tried again now, holding the root.
+			if (held.get(userId)?.asked === false) {
 				return
 			}
 		}
 
 		try {
-			await teardown(userId)
+			await teardown(userId, !asked)
 		} catch (error) {
 			const unsynced = fileProviderErrorCode(error) === "unsyncedChanges"
 
@@ -706,15 +737,17 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	}
 
 	async function currentState(): Promise<DesktopFileProviderState> {
-		const state = await readState()
+		const supported = deps.supported()
+		const auth = supported ? await presentAuth() : null
+		const state = await readState(supported, auth)
 
 		lastState = state
+		lastStateUser = auth?.userId ?? null
 
 		return state
 	}
 
-	async function readState(): Promise<DesktopFileProviderState> {
-		const supported = deps.supported()
+	async function readState(supported: boolean, auth: FileProviderAuth | null): Promise<DesktopFileProviderState> {
 		const state: DesktopFileProviderState = {
 			supported,
 			enabled: false,
@@ -722,15 +755,13 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			userEnabled: null,
 			translocated: supported && (translocatedSeen || deps.translocated()),
 			...elevation(),
-			...holding(),
+			...holding(auth?.userId ?? null),
 			...failureOf(false)
 		}
 
 		if (!state.supported) {
 			return state
 		}
-
-		const auth = await presentAuth()
 
 		if (auth === null || !(await deps.store.enabled(auth.userId))) {
 			return state
@@ -800,8 +831,12 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	}
 
 	return {
-		// Windows: while a held switch-off is tried again, the last state read, which still says `held`.
-		state: () => (retrying && lastState !== null ? Promise.resolve({ ...lastState, held: true }) : serial(currentState)),
+		// Windows: while a held switch-off is tried again, the last state read, which still says `held`, with what the helper
+		// holds as the addon last heard it.
+		state: () =>
+			retrying && lastState !== null
+				? Promise.resolve({ ...lastState, held: true, ...holding(lastStateUser) })
+				: serial(currentState),
 		enable: () =>
 			result("enable", async () => {
 				if (!deps.supported()) {
@@ -906,10 +941,12 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 				// Windows: what the sweep before could not unregister is tried again later, as the register does for what it
 				// could not.
 				if (deps.windows !== undefined) {
-					retryUnsettled(deps.windows, null)
+					await retryUnsettled(deps.windows, null)
 				}
 
 				const auth = await presentAuth()
+
+				sessionUser = auth?.userId ?? null
 
 				if (auth === null || !(await deps.store.enabled(auth.userId))) {
 					return
@@ -938,12 +975,20 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 					return
 				}
 
+				const signedIn = sessionUser !== auth.userId
+
+				sessionUser = auth.userId
+
 				if (deps.windows !== undefined) {
 					lastUser = auth.userId
 				}
 
 				if (registered !== null && registered !== auth.userId) {
 					await switchOff(registered)
+				}
+
+				if (signedIn) {
+					await wantHeldRoot(auth.userId)
 				}
 
 				if (!deps.pinSet() && (await deps.store.enabled(auth.userId))) {
@@ -957,6 +1002,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 				const user = userId ?? registered ?? (deps.windows === undefined ? null : lastUser)
 
 				lastUser = null
+				sessionUser = null
 
 				if (!deps.supported() || user === null || (registered !== user && !(await deps.store.enabled(user)))) {
 					return

@@ -272,3 +272,279 @@ export async function settle(rounds = 5): Promise<void> {
 		})
 	}
 }
+
+// The helper's message for an unregister or abandon a file open in another program stopped, verbatim (filen-cloud-files'
+// helper/unregister, Unguarded::message, after the "preparing the root failed: " its callers put first).
+export function openInAnotherProgram(path: string): string {
+	return `preparing the root failed: ${path} is open in another program; nothing was unregistered, and it may be tried again once that program closed it`
+}
+
+// One root of HeldHelperModel's index: `held` as unregister's hold left it, `sealed` while a session is sealed for it.
+export interface ModelRoot {
+	held: boolean
+	sealed: boolean
+}
+
+// The helper's index and phase as supervisor.rs keeps them, as far as main can see them, for tests of held mode: the index
+// outlives a process (a restarted helper reads it again), the phase does not. A register of another user while a root is
+// held, or while another root is registered or served, is refused alreadyRegistered; a register of a root with a sealed
+// session resumes it. An unregister with `hold` holds the root first; a root whose user is in `unfetchable` (changed
+// files not all on disk, nothing can fetch them) answers unsyncedChanges and stays, served held when held; one whose
+// root holds `openElsewhere` open answers os with the helper's message. Only a setAuth of the root's user lifts a hold
+// (unless `signInFails`, offline); clearAuth stops serving and leaves it held. abandon refuses a root that is not held
+// (notHeld) and saves `incomplete` copies. `old` is a helper that predates hold: an unregister with hold is invalidMessage,
+// abandon unknownMessage. Every phase change writes a status event before the reply, as the helper does.
+export class HeldHelperModel {
+	readonly roots = new Map<string, ModelRoot>()
+	phase: { userId: string; serving: boolean } | null = null
+	readonly unfetchable = new Set<string>()
+	openElsewhere: string | null = null
+	signInFails = false
+	old = false
+	// How many changed files an abandon saves incomplete, and how many clean ones not on disk the OS removes.
+	incomplete = 1
+	dropped = 0
+
+	private phaseName(): string {
+		if (this.phase === null) {
+			return "idle"
+		}
+
+		if (this.roots.get(this.phase.userId)?.held === true) {
+			return "held"
+		}
+
+		return this.phase.serving ? "serving" : "registered"
+	}
+
+	private status(proc: FakeHelperProcess): void {
+		proc.writeEvent({
+			t: "status",
+			state: this.phaseName(),
+			userId: this.phase?.userId ?? null,
+			root: this.phase === null ? null : "C:\\Users\\u\\Filen",
+			watching: this.phase?.serving ?? false
+		})
+	}
+
+	// A helper process started over this index: a held root with a sealed session is served held by itself.
+	start(proc: FakeHelperProcess): void {
+		this.phase = null
+
+		for (const [userId, root] of this.roots) {
+			if (root.held && root.sealed) {
+				this.phase = { userId, serving: true }
+				this.status(proc)
+
+				return
+			}
+		}
+	}
+
+	private report(abandon: boolean, incomplete: number): object {
+		return {
+			unregistered: true,
+			deletedHydrated: 0,
+			kept: abandon
+				? Array.from({ length: incomplete }, (_, index) => ({ path: `f${index}.txt.incomplete`, reason: "incomplete" }))
+				: [],
+			keptCount: abandon ? incomplete : 0,
+			keptIn: abandon && incomplete > 0 ? "C:\\Users\\u\\Filen (not synced 2026-11-27)" : null,
+			rootRemoved: !(abandon && incomplete > 0),
+			keyDeleted: true,
+			dataDeleted: true,
+			...(abandon && incomplete > 0 ? { keptId: "00000000000000ab" } : {})
+		}
+	}
+
+	private gone(userId: string, proc: FakeHelperProcess): void {
+		this.roots.delete(userId)
+
+		if (this.phase?.userId === userId) {
+			this.phase = null
+			this.status(proc)
+		}
+	}
+
+	readonly responder: Responder = (request, proc) => {
+		const userId = typeof request["userId"] === "string" ? request["userId"] : ""
+		const root = this.roots.get(userId)
+
+		switch (request.t) {
+			case "register": {
+				if ([...this.roots].some(([user, entry]) => entry.held && user !== userId)) {
+					return {
+						error: {
+							code: "alreadyRegistered",
+							message: "another user's root is held for changes not on the drive yet; unregister it first"
+						}
+					}
+				}
+
+				if (this.phase !== null) {
+					return this.phase.userId === userId
+						? { value: { state: this.phaseName(), resumed: false } }
+						: {
+								error: {
+									code: "alreadyRegistered",
+									message: "another root, user or data directory is registered; unregister it first"
+								}
+							}
+				}
+
+				const entry = root ?? { held: false, sealed: false }
+
+				this.roots.set(userId, entry)
+				this.phase = { userId, serving: entry.sealed && !this.signInFails }
+				this.status(proc)
+
+				return { value: { state: this.phaseName(), resumed: this.phase.serving } }
+			}
+			case "setAuth": {
+				if (this.phase === null) {
+					return { error: { code: "notRegistered", message: "no root is registered" } }
+				}
+
+				if (this.phase.userId !== userId) {
+					return { error: { code: "ownerMismatch", message: "another user's root is registered" } }
+				}
+
+				if (this.signInFails) {
+					return { error: { code: "sessionRejected", message: "the cache did not sign in" } }
+				}
+
+				// A root it served already takes the session over (adopted), as setAuth does in the Serving phase.
+				const adopted = this.phase.serving
+
+				this.roots.set(userId, { held: false, sealed: true })
+				this.phase.serving = true
+				this.status(proc)
+
+				return { value: { state: "serving", adopted } }
+			}
+			case "clearAuth":
+				if (root === undefined) {
+					return { value: { cleared: false } }
+				}
+
+				root.sealed = false
+
+				if (this.phase?.userId === userId && this.phase.serving) {
+					this.phase.serving = false
+					this.status(proc)
+				}
+
+				return { value: { cleared: true } }
+			case "unregister": {
+				if (request["hold"] !== undefined && this.old) {
+					return { error: { code: "invalidMessage", message: "unknown field `hold`" } }
+				}
+
+				if (root === undefined) {
+					return { value: { ...(defaultValue(request) as object), unregistered: false, rootRemoved: false } }
+				}
+
+				if (request["hold"] === true && !root.held) {
+					root.held = true
+
+					if (this.phase?.userId === userId) {
+						this.status(proc)
+					}
+				}
+
+				// Served (with its session) to fetch what it can, as serve_to_unregister does.
+				if (this.phase === null && root.sealed && !this.signInFails) {
+					this.phase = { userId, serving: true }
+					this.status(proc)
+				}
+
+				if (this.openElsewhere !== null) {
+					return { error: { code: "os", message: openInAnotherProgram(this.openElsewhere) } }
+				}
+
+				if (this.unfetchable.has(userId)) {
+					return {
+						error: {
+							code: "unsyncedChanges",
+							message: "1 changed file(s) are not all on disk and no session can fetch them, first a.txt"
+						}
+					}
+				}
+
+				this.gone(userId, proc)
+
+				return { value: this.report(false, 0) }
+			}
+			case "abandon": {
+				if (this.old) {
+					return { error: { code: "unknownMessage", message: "no request named abandon" } }
+				}
+
+				if (root === undefined) {
+					return { error: { code: "notRegistered", message: "the index knows no root of the user's" } }
+				}
+
+				if (!root.held) {
+					return { error: { code: "notHeld", message: "the root is not held; an unregister with hold holds it" } }
+				}
+
+				if (this.openElsewhere !== null) {
+					return { error: { code: "os", message: openInAnotherProgram(this.openElsewhere) } }
+				}
+
+				const incomplete = this.unfetchable.has(userId) ? this.incomplete : 0
+				const pending = this.phase?.userId === userId && this.phase.serving ? 1 : null
+
+				this.unfetchable.delete(userId)
+				this.gone(userId, proc)
+
+				return {
+					value: {
+						...this.report(true, incomplete),
+						abandoned: {
+							incomplete: Array.from({ length: incomplete }, (_, index) => ({
+								path: `f${index}.txt.incomplete`,
+								from: `f${index}.txt`,
+								size: 4096,
+								onDisk: 1024,
+								modified: 10
+							})),
+							incompleteCount: incomplete,
+							manifest: incomplete > 0 ? "Incomplete files.txt" : null,
+							dropped: this.dropped,
+							pendingOperations: pending
+						}
+					}
+				}
+			}
+			case "listRoots":
+				return {
+					value: {
+						roots: [...this.roots].map(([user, entry]) => ({
+							userId: user,
+							root: "C:\\Users\\u\\Filen",
+							registered: true,
+							serving: this.phase?.userId === user && this.phase.serving,
+							...(entry.held ? { held: true } : {})
+						}))
+					}
+				}
+			case "getState":
+				return {
+					value: {
+						state: this.phaseName(),
+						userId: this.phase?.userId ?? null,
+						root: this.phase === null ? null : "C:\\Users\\u\\Filen",
+						watching: this.phase?.serving ?? false,
+						pendingUploads: this.phase?.serving === true ? 0 : null
+					}
+				}
+			case "identify":
+				return this.phaseName() === "held"
+					? { error: { code: "notServing", message: "the root is held" } }
+					: defaultResponder(request, proc)
+			default:
+				return defaultResponder(request, proc)
+		}
+	}
+}

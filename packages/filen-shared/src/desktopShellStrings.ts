@@ -131,9 +131,9 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellCloudFilesKept_one: "{{count}} item that had not finished syncing was kept beside your Filen directory.",
 	/** Notification (Windows): switching Filen in File Explorer off or signing out kept several items that had not synced. */
 	shellCloudFilesKept_other: "{{count}} items that had not finished syncing were kept beside your Filen directory.",
-	/** Notification (Windows): signing out or the app lock switched Filen in File Explorer off, but Filen could not remove the Filen directory from File Explorer yet. */
+	/** Notification (Windows): signing out or the app lock switched Filen in File Explorer off, but Filen could not remove the Filen directory from File Explorer yet; meanwhile files not on this PC cannot be opened from it. */
 	shellCloudFilesSwitchOffHeld:
-		"Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. Until it's gone, anyone using this Windows account can open the files in it.",
+		"Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. Until then it stays listed there, but files that aren't on this PC can't be opened from it.",
 	/** Notification (Windows): one file in the Filen directory changed on this PC and in the drive at once; the drive's version kept the name. */
 	shellCloudFilesConflicts_one:
 		"{{count}} item in your Filen directory was changed on this PC and in your drive at once. Both are kept: your copy from this PC is beside it under a new name.",

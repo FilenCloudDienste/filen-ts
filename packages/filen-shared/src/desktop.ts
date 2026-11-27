@@ -1031,7 +1031,7 @@ export interface DesktopMounts {
 // Filen in Finder: the macOS File Provider extension (macOS 14 and later), one domain for the signed-in user. On Windows
 // 10 version 2004 and later the same contract drives Filen in File Explorer (a Cloud Files sync root kept by a helper
 // process), where `userEnabled` is true while the root is registered and `translocated` is always false; `elevated`,
-// `unbranded`, `held` and `failure` are never there on macOS. Elsewhere `supported` is false (on Windows, one older than
+// `unbranded`, `held`, `rootHeld` and `failure` are never there on macOS. Elsewhere `supported` is false (on Windows, one older than
 // version 2004) and enabling is refused.
 export interface DesktopFileProviderState {
 	supported: boolean
@@ -1052,10 +1052,16 @@ export interface DesktopFileProviderState {
 	// otherwise.
 	unbranded?: boolean
 	// Windows: a switch-off (or the removal of another account's root left behind) is held, as the helper could not
-	// remove the root yet: some changes in it could not be uploaded or downloaded yet (offline), or the helper failed. The
-	// root stays in File Explorer, served with the session it had, until a later try removes it (every few minutes while
-	// the app runs, and at the next start). Present (true) while one is held, absent otherwise.
+	// remove the root yet: some changed files in it are not all on this computer and could not be downloaded (offline),
+	// or the helper failed. The root stays in File Explorer until a later try removes it (every few minutes while the app
+	// runs, and at the next start). Present (true) while one is held, or while `rootHeld` is, absent otherwise.
 	held?: boolean
+	// Windows: the helper holds the signed-in user's root as a sign-out, an app lock or another account's sign-in left
+	// it: still listed in File Explorer, but its files that are not on this computer cannot be opened (no program
+	// downloads them) until it is removed or switched on again, which lifts the hold. The changes it holds still upload
+	// with the session it had, where that stayed. Present (true) while the helper says so, whatever this run remembers,
+	// absent otherwise; another user's root it holds is told by `held` alone.
+	rootHeld?: boolean
 	// Windows: why Filen in File Explorer does not run: `extensionMissing` while the helper is not in the install (always,
 	// and enabling is refused), else, while switched on, the code of the last try in this run to register or list the
 	// root that failed (an elevated run's but, which `elevated` tells). Absent once a register went or it is off.

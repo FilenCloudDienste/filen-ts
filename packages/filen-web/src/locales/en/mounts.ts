@@ -63,7 +63,10 @@ export const mounts = {
 	explorerLockBlocked: "Filen in File Explorer stays off while an app lock PIN is set.",
 	/** Callout — Filen in File Explorer was switched off (sign-out, app lock, switch), but Filen could not remove the Filen directory from File Explorer yet */
 	explorerSwitchOffHeld:
-		"Filen in File Explorer is off, but Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. Until it's gone, anyone using this Windows account can open the files in it.",
+		"Filen in File Explorer is off, but Filen couldn't remove your Filen directory from File Explorer yet and tries again from time to time. It stays listed there until then.",
+	/** Callout — the signed-in account's Filen directory is still in File Explorer after it was switched off (a sign-out, an app lock, another account's sign-in), as some changed files in it could not be downloaded or the removal failed; files not on this PC cannot be opened from it meanwhile */
+	explorerRootHeld:
+		"Your Filen directory is still in File Explorer: Filen couldn't remove it yet, as some changed files in it aren't fully on this PC and couldn't be downloaded, or removing it failed. Filen tries again from time to time. Until then, files that aren't on this PC can't be opened from it; turning Filen in File Explorer on makes them available again.",
 	/** Callout — on, but Windows doesn't know the Filen directory (registering it failed) */
 	explorerNotRegistered: "Filen couldn't add itself to File Explorer. Turn Filen in File Explorer off and on again.",
 	/** Error — Filen in File Explorer needs Windows 10 version 2004 or later */

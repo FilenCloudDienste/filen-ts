@@ -11,7 +11,8 @@ export type FileProviderPending = "enable" | "disable" | null
 
 // Before the first read (null) it reads as off. A failure the page met wins over what the shell reports, but on Windows
 // a refusal the elevated run explains, which its callout tells; on without a domain macOS knows means registering it
-// failed, and on Windows so does a failure the shell tells while on.
+// failed, and on Windows so does a failure the shell tells while on, and a root the helper holds, which is not served as
+// it normally is.
 export function fileProviderStatus(
 	state: DesktopFileProviderState | null,
 	pending: FileProviderPending,
@@ -29,7 +30,7 @@ export function fileProviderStatus(
 		return "off"
 	}
 
-	if (state.userEnabled === null || state.failure !== undefined) {
+	if (state.userEnabled === null || state.failure !== undefined || state.rootHeld === true) {
 		return "error"
 	}
 
@@ -69,7 +70,7 @@ export function fileProviderSwitchLocked(state: DesktopFileProviderState | null,
 // What the card explains under it, most fundamental first.
 // `failed` tells the state's own failure (Windows), `error` the page's.
 export type FileProviderCallout =
-	"translocated" | "elevated" | "lockBlocked" | "held" | "needsEnabling" | "notRegistered" | "unbranded" | "failed" | "error"
+	"translocated" | "elevated" | "lockBlocked" | "held" | "rootHeld" | "needsEnabling" | "notRegistered" | "unbranded" | "failed" | "error"
 
 export function fileProviderCallouts(
 	state: DesktopFileProviderState | null,
@@ -94,8 +95,11 @@ export function fileProviderCallouts(
 		callouts.push("lockBlocked")
 	}
 
-	// Windows: off, but the root is still in File Explorer until a later try removes it.
-	if (state.held === true) {
+	// Windows: off, but the root is still in File Explorer until a later try removes it; held by the helper, what that
+	// means for its files instead.
+	if (state.rootHeld === true) {
+		callouts.push("rootHeld")
+	} else if (state.held === true) {
 		callouts.push("held")
 	}
 
@@ -134,6 +138,7 @@ export const FILE_PROVIDER_CALLOUT_TONE: Record<FileProviderCallout, DesktopCall
 	elevated: "warning",
 	lockBlocked: "info",
 	held: "warning",
+	rootHeld: "warning",
 	needsEnabling: "warning",
 	notRegistered: "error",
 	unbranded: "info",
@@ -147,6 +152,7 @@ export const FILE_PROVIDER_CALLOUT_KEY: Record<Exclude<FileProviderCallout, "err
 	elevated: "explorerErrorElevated",
 	lockBlocked: "finderLockBlocked",
 	held: "explorerSwitchOffHeld",
+	rootHeld: "explorerRootHeld",
 	needsEnabling: "finderNeedsEnabling",
 	notRegistered: "finderNotRegistered",
 	unbranded: "explorerUnbranded"

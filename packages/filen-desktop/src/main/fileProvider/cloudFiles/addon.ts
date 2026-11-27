@@ -96,8 +96,13 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	// them): it shows without status icons and pin commands. As the last register or setAuth reply that said.
 	unbranded(): boolean
 	// The other users whose root the launch's sweep or a register found and could not unregister in this run, until an
-	// unregister of it goes: the helper refuses another user's register while one is there.
-	unsettledRoots(): string[]
+	// unregister of it goes, each with why the last try failed: the helper refuses another user's register while one is
+	// there.
+	unsettledRoots(): { userId: string; error: unknown }[]
+	// The users whose root the helper holds (an unregister with `hold` that could not finish), as it last said: every
+	// listing of the roots, a register's or setAuth's reply and its status events tell it. Its helper runs as long as one
+	// is held, as a held root still uploads its changes with the session it had.
+	heldRoots(): string[]
 	// A helper runs, so quitting waits for it.
 	active(): boolean
 	// For quitting.
@@ -183,8 +188,10 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 	// The kept reports told in this run, by id: the helper reports one again when it was killed before main's next
 	// request, not knowing whether its reply was read.
 	const told = new Set<string>()
-	// Other users' roots the sweep or a register could not unregister.
-	const unsettled = new Set<string>()
+	// Other users' roots the sweep or a register could not unregister, with why the last try failed.
+	const unsettled = new Map<string, unknown>()
+	// The roots the helper holds, by user, as it last said.
+	const held = new Set<string>()
 	// What the next notice tells, and when the last one went.
 	let notice: CloudFilesNotice = { conflicts: 0, kept: 0 }
 	let noticeTimer: NodeJS.Timeout | undefined
@@ -218,6 +225,11 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		switch (event.t) {
 			case "status": {
 				const status = `${event.state}${event.watching ? ", watching" : ""}`
+
+				// A status names the root it is about; idle says nothing of a root held but not registered in this run.
+				if (event.userId !== null && event.state !== "idle" && event.state !== "stopping") {
+					noteHeld(event.userId, event.state === "held")
+				}
 
 				if (status !== lastStatus) {
 					lastStatus = status
@@ -262,6 +274,14 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 				return
 			case "unregisterAll":
 				return
+		}
+	}
+
+	function noteHeld(userId: string, isHeld: boolean): void {
+		if (isHeld) {
+			held.add(userId)
+		} else {
+			held.delete(userId)
 		}
 	}
 
@@ -311,10 +331,12 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		const value = await call(registerRequest(userId))
 
 		info(`cloud-files: registered again (${value.state}${value.resumed ? ", resumed" : ""})`)
+		noteHeld(userId, value.state === "held")
 		noteBranded(value.branded)
 		keptEarlier(value.keptEarlier)
 
-		if (value.state === "serving" && value.resumed) {
+		// Held: only the user's own sign-in lifts the hold, never a session this run pushed before it.
+		if ((value.state === "serving" && value.resumed) || value.state === "held") {
 			return
 		}
 
@@ -330,7 +352,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 	const helper: CloudFilesHelper = createCloudFilesHelper({
 		...deps.helper,
-		keepAlive: () => registered !== null,
+		keepAlive: () => registered !== null || held.size > 0,
 		replay,
 		onEvent
 	})
@@ -363,10 +385,17 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		}
 	}
 
-	// What the roots listed kept and the helper could not report otherwise (a register it refuses carries none).
-	function listedKept(roots: CloudFilesRootEntry[]): void {
+	// What the roots listed kept and the helper could not report otherwise (a register it refuses carries none), and
+	// which of them it holds: a listing names every root, so it replaces what was known.
+	function listed(roots: CloudFilesRootEntry[]): void {
+		held.clear()
+
 		for (const entry of roots) {
 			keptEarlier(entry.keptEarlier)
+
+			if (entry.held === true) {
+				held.add(entry.userId)
+			}
 		}
 	}
 
@@ -375,10 +404,50 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		keptEarlier(report.keptEarlier)
 	}
 
-	async function unregister(userId: string): Promise<CloudFilesUnregisterReport> {
-		const report = await helper.call({ t: "unregister", userId, deleteHydrated: true })
+	// Which roots the helper holds after an unregister with `hold` failed: a refusal it answered left the root held, but
+	// for one that failed before (io, the index not written), and a helper that went away may or may not have held it.
+	async function heldAfter(userId: string, error: unknown): Promise<void> {
+		if (error instanceof CloudFilesError && error.kind === "reply" && error.code !== "io") {
+			held.add(userId)
+
+			return
+		}
+
+		try {
+			listed((await helper.call({ t: "listRoots" })).roots)
+		} catch (listError) {
+			warn(`cloud-files: the held roots not listed: ${code(listError)}`)
+		}
+	}
+
+	// With `hold`, a failure leaves the root held. A helper that predates hold refuses the field (invalidMessage, nothing
+	// changed): the unregister goes again without it, as that helper unregistered before.
+	async function unregister(userId: string, hold: boolean): Promise<CloudFilesUnregisterReport> {
+		let holding = hold
+		let report: CloudFilesUnregisterReport
+
+		try {
+			try {
+				report = await helper.call({ t: "unregister", userId, deleteHydrated: true, ...(hold ? { hold } : {}) })
+			} catch (error) {
+				if (!(hold && error instanceof CloudFilesError && error.kind === "reply" && error.code === "invalidMessage")) {
+					throw error
+				}
+
+				warn("cloud-files: the helper predates holding a root; unregistering without")
+				holding = false
+				report = await helper.call({ t: "unregister", userId, deleteHydrated: true })
+			}
+		} catch (error) {
+			if (holding) {
+				await heldAfter(userId, error)
+			}
+
+			throw error
+		}
 
 		unsettled.delete(userId)
+		held.delete(userId)
 
 		info(
 			`cloud-files: unregistered ${userId}: ${report.unregistered ? "done" : "nothing registered"}, ${report.deletedHydrated} downloaded files deleted${report.dataDeleted ? "" : ", data left"}${report.keyDeleted ? "" : ", key left"}`
@@ -408,9 +477,9 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		return removed
 	}
 
-	// Stops a helper nothing needs any more.
+	// Stops a helper nothing needs any more: none registered in this run, and none held, which uploads while it runs.
 	async function idleWhenUnused(): Promise<void> {
-		if (registered === null && helper.running()) {
+		if (registered === null && held.size === 0 && helper.running()) {
 			await helper.idle()
 		}
 	}
@@ -425,15 +494,16 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 					throw new CloudFilesError("rootOverlap", "local")
 				}
 
-				// Another user's root the index still names: a register would be refused while it stays.
+				// Another user's root the index still names: a register would be refused while it stays. Held, should it
+				// stay: never served to this user's programs.
 				const { roots } = await helper.call({ t: "listRoots" })
 
-				listedKept(roots)
+				listed(roots)
 
 				for (const entry of roots) {
 					if (entry.userId !== userId) {
-						await unregister(entry.userId).catch((error: unknown) => {
-							unsettled.add(entry.userId)
+						await unregister(entry.userId, true).catch((error: unknown) => {
+							unsettled.set(entry.userId, error)
 							warn(`cloud-files: another user's root not unregistered: ${code(error)}`)
 						})
 					}
@@ -453,14 +523,15 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 				}
 
 				info(`cloud-files: registered (${value.state}${value.resumed ? ", resumed" : ""})`)
+				noteHeld(userId, value.state === "held")
 				noteBranded(value.branded)
 				keptEarlier(value.keptEarlier)
 			}),
-		removeDomain: ({ identifier }) =>
+		removeDomain: ({ identifier, hold }) =>
 			serial(async () => {
 				const userId = userOf(identifier)
 
-				await unregister(userId)
+				await unregister(userId, hold === true)
 
 				if (registered === userId) {
 					registered = null
@@ -476,7 +547,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 			serial(async (): Promise<FileProviderDomain[]> => {
 				const { roots } = await helper.call({ t: "listRoots" })
 
-				listedKept(roots)
+				listed(roots)
 
 				// Windows has no switch of its own for a root: a registered one is on.
 				return roots
@@ -490,6 +561,8 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 				const value = await helper.call({ t: "setAuth", userId, json })
 
+				// The user signed in again: a hold of the root is lifted.
+				held.delete(userId)
 				info(`cloud-files: session pushed${value.adopted ? " to the served root" : ""}`)
 				noteBranded(value.branded)
 			}),
@@ -553,9 +626,9 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 				try {
 					const { roots } = await helper.call({ t: "listRoots" })
-					const listed = new Set(roots.map(entry => entry.userId))
+					const names = new Set(roots.map(entry => entry.userId))
 
-					listedKept(roots)
+					listed(roots)
 
 					for (const entry of roots) {
 						// Nor the root a register in this run holds, should one have come first.
@@ -563,18 +636,19 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 							continue
 						}
 
+						// Held, should it stay: what was left of a sign-out is never served to other programs.
 						try {
-							const report = await unregister(entry.userId)
+							const report = await unregister(entry.userId, true)
 
 							left ||= !report.unregistered || !report.dataDeleted || !report.keyDeleted
 						} catch (error) {
 							left = true
-							unsettled.add(entry.userId)
+							unsettled.set(entry.userId, error)
 							warn(`cloud-files: leftover root not unregistered: ${code(error)}`)
 						}
 					}
 
-					if (!(await removeUnknownDataDirs(listed, keepUser))) {
+					if (!(await removeUnknownDataDirs(names, keepUser))) {
 						left = true
 					}
 				} finally {
@@ -591,7 +665,8 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 			}),
 		registered: () => registered,
 		unbranded: () => branded === false,
-		unsettledRoots: () => [...unsettled],
+		unsettledRoots: () => [...unsettled].map(([userId, error]) => ({ userId, error })),
+		heldRoots: () => [...held],
 		active: () => helper.running(),
 		stop: () => helper.stop(),
 		retry: () => {

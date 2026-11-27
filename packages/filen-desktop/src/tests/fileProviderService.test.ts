@@ -50,6 +50,8 @@ function fakeAddon(windows = false) {
 	const domains = new Map<string, FileProviderDomain>()
 	const fail = new Set<keyof FileProviderAddon>()
 	const pushed: string[] = []
+	// The identifiers a removal asked to hold, in order (Windows).
+	const holds: string[] = []
 	// What addDomain rejects with when it fails; the addon's "no auth service" by default.
 	const failure = { domain: "FilenFileProvider", code: 3 }
 	// What macOS reports for a newly added domain's switch.
@@ -74,8 +76,13 @@ function fakeAddon(windows = false) {
 			await maybeFail("addDomain")
 			domains.set(identifier, { identifier, displayName, userEnabled: added.userEnabled })
 		},
-		removeDomain: async ({ identifier }) => {
+		removeDomain: async ({ identifier, hold }) => {
 			calls.push(`remove ${identifier}`)
+
+			if (hold === true) {
+				holds.push(identifier)
+			}
+
 			await maybeFail("removeDomain")
 			domains.delete(identifier)
 		},
@@ -96,7 +103,7 @@ function fakeAddon(windows = false) {
 		...(windows ? { teardownOrder: "removeDomainFirst" as const } : {})
 	}
 
-	return { addon, calls, domains, fail, failure, added, pushed, cloud, blocked }
+	return { addon, calls, domains, fail, failure, added, pushed, cloud, blocked, holds }
 }
 
 function setup(options: { session?: SessionRead; supported?: boolean; pin?: boolean; translocated?: boolean; windows?: boolean } = {}) {
@@ -132,7 +139,14 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 	const warnings: string[] = []
 	const infos: string[] = []
 	// Windows: how often the helper was told to start over, and how often a held switch-off was told.
-	const told = { held: 0, startOver: 0, unbranded: false, unsettled: [] as string[], helperMissing: false }
+	const told = {
+		held: 0,
+		startOver: 0,
+		unbranded: false,
+		unsettled: [] as { userId: string; error: unknown }[],
+		helperMissing: false,
+		heldRoots: [] as string[]
+	}
 	const deps: FileProviderDeps = {
 		supported: () => state.supported,
 		addon: () => {
@@ -172,6 +186,7 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 						},
 						unbranded: () => told.unbranded,
 						unsettledRoots: () => told.unsettled,
+						heldRoots: () => told.heldRoots,
 						helperMissing: () => told.helperMissing,
 						revealDirectory: () => Promise.resolve(state.windowsRoot)
 					}
@@ -751,7 +766,7 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			for (const failure of failures) {
 				vi.useFakeTimers()
 
-				const { service, calls, fail, files, clearOwed, warnings, cloud, told } = setup({ windows: true })
+				const { service, calls, fail, files, clearOwed, warnings, cloud, told, holds } = setup({ windows: true })
 
 				await service.enable()
 				calls.length = 0
@@ -761,6 +776,7 @@ describe("file provider service with the domain removed first (Windows)", () => 
 
 				await expect(service.disable()).resolves.toEqual({ ok: false, error: failure.answer })
 				expect(calls).toEqual([`remove ${domain}`])
+				expect(holds).toEqual([])
 				expect(clearOwed.data).toBeNull()
 				expect(files("7").data).toBeNull()
 				expect(told.held).toBe(0)
@@ -782,7 +798,7 @@ describe("file provider service with the domain removed first (Windows)", () => 
 				for (const end of ["signedOut", "pinChanged"] as const) {
 					vi.useFakeTimers()
 
-					const { service, calls, fail, files, clearOwed, cloud, told, state, infos } = setup({ windows: true })
+					const { service, calls, fail, files, clearOwed, cloud, told, state, infos, holds } = setup({ windows: true })
 
 					await service.enable()
 					calls.length = 0
@@ -797,8 +813,9 @@ describe("file provider service with the domain removed first (Windows)", () => 
 						await service.pinChanged()
 					}
 
-					// The held root serves none of 7's files while 7 is signed out or locked.
+					// Held, and its session gone at once: the root serves none of 7's files while 7 is signed out or locked.
 					expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+					expect(holds).toEqual([domain])
 					expect(infos).toContain("file provider: held root's session cleared")
 					expect(clearOwed.data).toBeNull()
 					expect(files("7").data).toBeNull()
@@ -812,24 +829,50 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			}
 		})
 
-		it("clears the session of a disable's held root once the user signs out", async () => {
+		it("tries a disable's held root again once the user signs out, holding it, and clears the session when that fails too", async () => {
 			vi.useFakeTimers()
 
-			const { service, calls, fail, cloud, infos } = setup({ windows: true })
+			const { service, calls, fail, cloud, infos, holds, told } = setup({ windows: true })
 
 			await service.enable()
 			fail.add("removeDomain")
 			cloud.code = "os"
 			await service.disable()
+			// A disable while signed in never holds the root.
+			expect(holds).toEqual([])
 			calls.length = 0
 			await service.signedOut("7")
 
-			expect(calls).toEqual([`clear ${domain}`])
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+			expect(holds).toEqual([domain])
 			expect(infos).toContain("file provider: held root's session cleared")
+			expect(told.held).toBe(1)
 
 			fail.delete("removeDomain")
 			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
-			expect(calls).toEqual([`clear ${domain}`, `remove ${domain}`, `clear ${domain}`])
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`, `remove ${domain}`, `clear ${domain}`])
+			expect(holds).toEqual([domain, domain])
+		})
+
+		it("goes at once when a disable's held root can be removed by the time the user signs out", async () => {
+			vi.useFakeTimers()
+
+			const { service, calls, fail, cloud, told } = setup({ windows: true })
+
+			await service.enable()
+			fail.add("removeDomain")
+			cloud.code = "timeout"
+			cloud.kind = "local"
+			await service.disable()
+			fail.delete("removeDomain")
+			calls.length = 0
+			await service.signedOut("7")
+
+			expect(calls).toEqual([`remove ${domain}`, `clear ${domain}`])
+			expect(told.held).toBe(0)
+			await expect(service.state()).resolves.not.toHaveProperty("held")
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MAX_MS)
+			expect(calls).toHaveLength(2)
 		})
 
 		it("clears a session that did not go before the held root is tried again", async () => {
@@ -933,7 +976,7 @@ describe("file provider service with the domain removed first (Windows)", () => 
 		it("answers the page's state while a held try waits on the helper", async () => {
 			vi.useFakeTimers()
 
-			const { service, fail, cloud, blocked } = setup({ windows: true })
+			const { service, fail, cloud, blocked, told } = setup({ windows: true })
 
 			await service.enable()
 			fail.add("removeDomain")
@@ -951,6 +994,11 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			)
 			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
 			await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true })
+			await expect(service.state()).resolves.not.toHaveProperty("rootHeld")
+			// The helper holds the root since the last state read: told without waiting for the try.
+			told.heldRoots = ["7"]
+			await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true, rootHeld: true })
+			told.heldRoots = []
 
 			fail.delete("removeDomain")
 			finish()
@@ -1017,7 +1065,7 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			for (const end of ["signedOut", "pinChanged"] as const) {
 				vi.useFakeTimers()
 
-				const { service, calls, fail, files, clearOwed, told, infos, state } = setup({ windows: true })
+				const { service, calls, fail, files, clearOwed, told, infos, state, holds } = setup({ windows: true })
 
 				await service.enable()
 				calls.length = 0
@@ -1030,7 +1078,9 @@ describe("file provider service with the domain removed first (Windows)", () => 
 					await service.pinChanged()
 				}
 
+				// Held in the helper, its session kept there for the changed files only it can still fetch.
 				expect(calls).toEqual([`remove ${domain}`])
+				expect(holds).toEqual([domain])
 				expect(clearOwed.data).toBeNull()
 				expect(files("7").data).toBeNull()
 				expect(told.held).toBe(1)
@@ -1179,13 +1229,13 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			}
 		})
 
-		it("tries a root the launch's sweep or a register could not unregister again later", async () => {
+		it("tries a root the launch's sweep or a register could not unregister again later, with its session for changed files it can still fetch", async () => {
 			vi.useFakeTimers()
 
 			const { service, calls, told, state } = setup({ windows: true })
 
 			state.session = { status: "absent" }
-			told.unsettled = ["9"]
+			told.unsettled = [{ userId: "9", error: new CloudFilesError("unsyncedChanges", "reply") }]
 			await service.launch()
 			await expect(service.state()).resolves.toMatchObject({ held: true })
 			expect(calls).toEqual([])
@@ -1197,11 +1247,45 @@ describe("file provider service with the domain removed first (Windows)", () => 
 			expect(told.held).toBe(0)
 
 			// A register refused for it arms the retry too.
-			told.unsettled = ["9"]
+			told.unsettled = [{ userId: "9", error: new CloudFilesError("unsyncedChanges", "reply") }]
 			state.session = { status: "present", blob: blob(7n) }
 			await service.enable()
 			await expect(service.state()).resolves.toMatchObject({ held: true })
 		})
+
+		it.each([
+			["a timeout", new CloudFilesError("timeout", "local")],
+			["a file open in another program", replyError("os", `preparing the root failed: a.txt${OPEN_IN_ANOTHER_PROGRAM}`)],
+			["an io error", new CloudFilesError("io", "reply")]
+		])("clears the session at once of a root the launch's sweep could not unregister for %s", async (_, error) => {
+			vi.useFakeTimers()
+
+			const { service, calls, told, state } = setup({ windows: true })
+
+			state.session = { status: "absent" }
+			told.unsettled = [{ userId: "9", error }]
+			await service.launch()
+			expect(calls).toEqual([`clear ${domainIdentifier("9")}`])
+			await expect(service.state()).resolves.toMatchObject({ held: true })
+
+			// Tried again without clearing it twice.
+			await vi.advanceTimersByTimeAsync(HELD_SWITCH_OFF_RETRY_MS)
+			expect(calls).toEqual([`clear ${domainIdentifier("9")}`, `remove ${domainIdentifier("9")}`, `clear ${domainIdentifier("9")}`])
+		})
+	})
+
+	it("reports a root the helper holds as held, whatever this run remembers, and never on macOS", async () => {
+		const { service, told } = setup({ windows: true })
+
+		await expect(service.state()).resolves.not.toHaveProperty("held")
+		told.heldRoots = ["7"]
+		await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true, rootHeld: true })
+		told.heldRoots = []
+		await expect(service.state()).resolves.not.toHaveProperty("rootHeld")
+		// Another user's root: held, but not the vault user's to tell of.
+		told.heldRoots = ["9"]
+		await expect(service.state()).resolves.toMatchObject({ enabled: false, held: true })
+		await expect(service.state()).resolves.not.toHaveProperty("rootHeld")
 	})
 
 	it("answers a helper that cannot list its roots as on but not registered", async () => {
