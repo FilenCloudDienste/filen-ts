@@ -1092,6 +1092,9 @@ export type DesktopFileProviderErrorCode =
 	| "elevated"
 	// The helper process is not running or keeps failing.
 	| "helperUnavailable"
+	// A file in the Filen directory is open in another program, which kept it in File Explorer; nothing was removed,
+	// and it may be tried again once that program closed it.
+	| "fileInUse"
 
 // `message`: the system's error domain and code, for the log only.
 export interface DesktopFileProviderError {

@@ -36,7 +36,8 @@ const ERROR_CODES = [
 	"signInFailed",
 	"credentialStore",
 	"elevated",
-	"helperUnavailable"
+	"helperUnavailable",
+	"fileInUse"
 ] as const satisfies readonly DesktopFileProviderErrorCode[]
 
 describe("fileProviderStatus", () => {

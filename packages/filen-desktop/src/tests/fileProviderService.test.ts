@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { stringifyEnvelope } from "@filen/shared/session"
 import { fileProviderChannel, type SessionRead } from "../shared/channels.ts"
@@ -9,7 +10,7 @@ import {
 	thumbnailMemBudgetBytes,
 	WINDOWS_THUMBNAIL_MEM_BUDGET_BYTES
 } from "../main/fileProvider/authFile.ts"
-import { CloudFilesError, type CloudFilesErrorKind } from "../main/fileProvider/cloudFiles/errors.ts"
+import { CloudFilesError, type CloudFilesErrorKind, OPEN_IN_ANOTHER_PROGRAM, replyError } from "../main/fileProvider/cloudFiles/errors.ts"
 import { registerFileProviderIpc } from "../main/fileProvider/ipc.ts"
 import {
 	createFileProviderService,
@@ -25,6 +26,10 @@ import { createFileProviderStore } from "../main/fileProvider/store.ts"
 import type { IpcEvent } from "../main/pages.ts"
 import { fakeIpc } from "./ipcFakes.ts"
 import { memoryFile } from "./fileFakes.ts"
+
+// The helper's unregister in the filen-rs submodule, there while it is checked out: it words the refusal for a file open
+// in another program, which OPEN_IN_ANOTHER_PROGRAM matches.
+const HELPER_UNREGISTER = new URL("../../filen-rs/filen-cloud-files/src/helper/unregister/mod.rs", import.meta.url)
 
 function blob(userId: bigint, email = "user@example.com"): string {
 	return stringifyEnvelope({
@@ -1382,6 +1387,43 @@ describe("fileProviderErrorCode", () => {
 
 		for (const [code, kind, mapped] of cases) {
 			expect([code, kind, fileProviderErrorCode(new CloudFilesError(code, kind))]).toEqual([code, kind, mapped])
+		}
+	})
+
+	it("maps the helper's refusal for a file open in another program, and no other os refusal, to fileInUse", () => {
+		// filen-cloud-files' helper/unregister (Unguarded::message, and its tests' assert_held_open), verbatim.
+		const helper =
+			"preparing the root failed: d\\edited.txt is open in another program; nothing was unregistered, and it may be tried again once that program closed it"
+
+		expect(fileProviderErrorCode(replyError("os", helper))).toBe("fileInUse")
+		expect(
+			fileProviderErrorCode(
+				replyError("os", "preparing the root failed: d\\edited.txt was written to after it was saved; nothing was unregistered")
+			)
+		).toBe("unknown")
+		// Only the helper's os refusal says it.
+		expect(fileProviderErrorCode(replyError("io", helper))).toBe("unknown")
+		expect(fileProviderErrorCode(new CloudFilesError("os", "local", helper))).toBe("unknown")
+	})
+
+	// Skipped, and so reported, where the filen-rs submodule is not checked out, as the golden lines' comparison is.
+	it.skipIf(!existsSync(HELPER_UNREGISTER))("matches the words the helper in the filen-rs submodule writes", () => {
+		// Rust's string continuations (a backslash ending the line) drop the line break and the next line's indent.
+		const source = readFileSync(HELPER_UNREGISTER, "utf8").replace(/\\\n\s*/g, "")
+
+		expect(source).toContain(`"{path}${OPEN_IN_ANOTHER_PROGRAM}"`)
+	})
+
+	it("tells a file open in another program apart by the helper's own words, which redaction may rewrite", () => {
+		// A last component redact() takes for an Authorization value or a secret flag eats the " is" after it.
+		for (const path of ["d\\Basic", "d\\Bearer", "d\\--token", "d\\notes--api-key"]) {
+			const error = replyError(
+				"os",
+				`preparing the root failed: ${path} is open in another program; nothing was unregistered, and it may be tried again once that program closed it`
+			)
+
+			expect([path, error.message.includes(OPEN_IN_ANOTHER_PROGRAM)]).toEqual([path, false])
+			expect([path, fileProviderErrorCode(error)]).toEqual([path, "fileInUse"])
 		}
 	})
 

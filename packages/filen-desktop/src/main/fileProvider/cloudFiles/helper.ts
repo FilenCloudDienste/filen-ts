@@ -7,7 +7,7 @@ import { CALL_TIMEOUT_MS } from "../../native/rpc.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../../native/supervisor.ts"
 import { redact } from "../../redact.ts"
 import { serialQueue } from "../../../shared/serial.ts"
-import { CloudFilesError, FATAL_EXIT_CODES } from "./errors.ts"
+import { CloudFilesError, FATAL_EXIT_CODES, replyError } from "./errors.ts"
 import {
 	type CloudFilesEvent,
 	type CloudFilesOp,
@@ -321,7 +321,7 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 		clearTimeout(waiting.timer)
 
 		if (!outcome.ok) {
-			waiting.reject(new CloudFilesError(outcome.code, "reply", redact(outcome.message)))
+			waiting.reject(replyError(outcome.code, outcome.message))
 
 			return
 		}

@@ -98,6 +98,9 @@ export const mounts = {
 		"Filen in File Explorer works, but without its status icons and its commands to keep files on this device. Another account on this computer may have set it up first.",
 	/** Error — the File Explorer helper isn't running or keeps failing */
 	explorerErrorHelperUnavailable: "Filen in File Explorer stopped working. Turn it off and on again, or restart Filen.",
+	/** Error — Filen couldn't remove the Filen directory from File Explorer because another app has a file in it open; nothing was removed */
+	explorerErrorFileInUse:
+		"A file in your Filen directory is open in another app, so Filen couldn't remove the directory from File Explorer. Close that app, then try again.",
 	/** Error — the File Explorer helper is missing from the install (damaged, or removed by security software) */
 	explorerErrorHelperMissing: "Part of Filen in File Explorer is missing from this install. Reinstall Filen to use it.",
 
