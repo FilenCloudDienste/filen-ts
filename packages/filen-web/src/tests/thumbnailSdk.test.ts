@@ -38,6 +38,7 @@ const { thumbnailSdk, releaseIdleThumbnailSdk } = await import("@/lib/sdk/thumbn
 const { releaseAllPreviewWorkers } = await import("@/lib/workers/ownedWorker")
 const { runPreviewDisposers } = await import("@/lib/workers/previewDisposers")
 const { trackSessionEpoch } = await import("@/lib/sdk/sessionEpoch")
+const { setSdkRejectionObserver } = await import("@/lib/sdk/sessionHealth")
 
 const THUMB = { type: "thumbnail", bytes: new Uint8Array([1]), width: 1, height: 1, fromEmbeddedPreview: false }
 
@@ -189,6 +190,28 @@ describe("thumbnail SDK lifecycle", () => {
 		expect(workers[0]?.terminate).toHaveBeenCalledOnce()
 		await expect(thumbnailSdk.makeThumbnail(FILE, 384, 768, 80)).resolves.toEqual(THUMB)
 		expect(workers).toHaveLength(2)
+	})
+
+	it("never hands a failed decode to the connectivity observer, even a network-class one", async () => {
+		const observer = vi.fn()
+		const off = setSdkRejectionObserver(observer)
+		const network = { species: "sdk", kind: "Reqwest", label: "", message: "" }
+
+		wrap.mockImplementationOnce(() => {
+			const remote = fakeRemote()
+
+			remote.makeThumbnail.mockRejectedValue(network)
+			remotes.push(remote)
+
+			return remote
+		})
+
+		await expect(thumbnailSdk.makeThumbnail(FILE, 384, 768, 80)).rejects.toBe(network)
+		await Promise.resolve()
+
+		expect(observer).not.toHaveBeenCalled()
+
+		off()
 	})
 })
 
