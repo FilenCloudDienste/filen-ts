@@ -6,7 +6,7 @@ import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import { sdkApi } from "@/lib/sdk/client"
 import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
 import { onSessionEpoch, sessionEpoch } from "@/lib/sdk/sessionEpoch"
-import { noteSdkRejection } from "@/lib/sdk/sessionHealth"
+import { noteSessionRejection } from "@/lib/sdk/sessionHealth"
 import { statelessWorker, type WorkerHandle } from "@/lib/workers/ownedWorker"
 import { trackWorkerCalls } from "@/e2e-hooks/sdkCalls"
 import { EarlyCancels } from "@/workers/earlyCancels"
@@ -158,8 +158,9 @@ function run<R>(authed: boolean, call: (remote: Remote) => Promise<R>): Promise<
 		return await call(state.remote)
 	})
 
-	// An API key the server no longer accepts reaches the session check from here too.
-	result.catch(noteSdkRejection)
+	// An API key the server no longer accepts reaches the session check from here too. A failed decode is no
+	// evidence about the network, so it never asks for a reachability probe.
+	result.catch(noteSessionRejection)
 
 	return result
 }

@@ -10,8 +10,6 @@ const { health, reconnectSocket, subscribeToSocket, unsubscribeFromSocket } = vi
 	unsubscribeFromSocket: vi.fn<() => void>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { health, reconnectSocket, subscribeToSocket, unsubscribeFromSocket } }))
-
 const { desktop } = vi.hoisted(() => ({ desktop: { bridge: undefined as { networkOnline: () => void } | undefined } }))
 
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => desktop.bridge }))
@@ -32,15 +30,23 @@ function sdkError(kind: string): { species: "sdk"; kind: string; label: string; 
 }
 
 async function load() {
-	const [{ onlineManager }, reachabilityModule, socketSession, socket, { connectionTrust }] = await Promise.all([
+	const [{ onlineManager }, reachabilityModule, socketSession, socket, { connectionTrust }, { noteSdkRejection }] = await Promise.all([
 		import("@tanstack/react-query"),
 		import("@/lib/reachability"),
 		import("@/lib/sdk/socketSession"),
 		import("@/lib/sdk/socket"),
-		import("@/lib/connectionTrust")
+		import("@/lib/connectionTrust"),
+		import("@/lib/sdk/sessionHealth")
 	])
 
-	return { onlineManager, ...reachabilityModule, ...socketSession, socketBridge: socket.socketBridge, connectionTrust }
+	return {
+		onlineManager,
+		...reachabilityModule,
+		...socketSession,
+		socketBridge: socket.socketBridge,
+		connectionTrust,
+		noteSdkRejection
+	}
 }
 
 // Starts reachability and lets the boot-ready probe registration and the first probe settle.
@@ -68,6 +74,14 @@ let documentListeners: MockInstance<typeof document.addEventListener>
 
 beforeEach(() => {
 	vi.resetModules()
+
+	// Wrapped as the real client is, so each call's rejection takes the real noteSdkRejection path. Registered per
+	// test: a hoisted factory runs once, and its proxy would keep the first test's sessionHealth instance.
+	vi.doMock("@/lib/sdk/client", async () => {
+		const { watchSessionHealth } = await import("@/lib/sdk/sessionHealth")
+
+		return { sdkApi: watchSessionHealth({ health, reconnectSocket, subscribeToSocket, unsubscribeFromSocket }) }
+	})
 	vi.useFakeTimers()
 
 	health.mockReset()
@@ -381,6 +395,106 @@ describe("web reachability wiring", () => {
 		await vi.advanceTimersByTimeAsync(120_000)
 
 		expect(health).not.toHaveBeenCalled()
+	})
+
+	it("a network-class rejection of any SDK call while online asks for one probe", async () => {
+		const { noteSdkRejection } = await start()
+
+		expect(health).toHaveBeenCalledTimes(1)
+
+		noteSdkRejection(sdkError("Reqwest"))
+		noteSdkRejection(sdkError("RetryFailed"))
+		noteSdkRejection(sdkError("Response"))
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(health).toHaveBeenCalledTimes(2)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs * 2)
+
+		expect(health).toHaveBeenCalledTimes(2)
+	})
+
+	it("a network-class rejection while already offline asks for nothing", async () => {
+		health.mockRejectedValue(sdkError("Reqwest"))
+
+		const { noteSdkRejection, onlineManager } = await start()
+
+		expect(onlineManager.isOnline()).toBe(false)
+
+		noteSdkRejection(sdkError("Reqwest"))
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs - 1)
+
+		expect(health).toHaveBeenCalledTimes(1)
+	})
+
+	it("a TlsVerification rejection marks the connection unverified and asks for a confirming probe", async () => {
+		const { noteSdkRejection, connectionTrust } = await start()
+
+		noteSdkRejection(sdkError("TlsVerification"))
+
+		expect(connectionTrust.isUnverified()).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(health).toHaveBeenCalledTimes(2)
+	})
+
+	it("a Cancelled, plain or API rejection asks for nothing", async () => {
+		const { noteSdkRejection, connectionTrust } = await start()
+
+		noteSdkRejection(sdkError("Cancelled"))
+		noteSdkRejection(new Error("x"))
+		noteSdkRejection({ species: "plain", label: "x", message: "x" })
+		noteSdkRejection(sdkError("Server"))
+		noteSdkRejection(sdkError("Unauthenticated"))
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs * 2)
+
+		expect(health).toHaveBeenCalledTimes(1)
+		expect(connectionTrust.isUnverified()).toBe(false)
+	})
+
+	it("the probe's own failure asks for no second probe", async () => {
+		health.mockRejectedValue(sdkError("Reqwest"))
+
+		await start()
+
+		expect(health).toHaveBeenCalledTimes(1)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs - 1)
+
+		expect(health).toHaveBeenCalledTimes(1)
+
+		await vi.advanceTimersByTimeAsync(1)
+
+		expect(health).toHaveBeenCalledTimes(2)
+	})
+
+	it("a timed-out probe failing late, after the socket proved Filen reachable, asks for nothing", async () => {
+		let fail: (e: unknown) => void = () => undefined
+
+		health.mockReturnValueOnce(
+			new Promise<void>((_resolve, reject) => {
+				fail = reject
+			})
+		)
+
+		const { socketBridge, socketAuthenticated, onlineManager } = await load()
+
+		await socketBridge.start()
+		await start()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.timeoutMs)
+
+		socketAuthenticated()
+
+		expect(onlineManager.isOnline()).toBe(true)
+
+		fail(sdkError("Reqwest"))
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(health).toHaveBeenCalledTimes(1)
+		expect(onlineManager.isOnline()).toBe(true)
 	})
 
 	it("starting twice adds no second listener", async () => {

@@ -1,10 +1,13 @@
 import { onlineManager } from "@tanstack/react-query"
+import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared"
 import { Reachability } from "@filen/shared/reachability"
 import { connectionTrust } from "@/lib/connectionTrust"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
 import { whenBootReady } from "@/lib/sdk/boot"
-import { probeGateway } from "@/lib/sdk/reachabilityProbe"
+import { asErrorDTO } from "@/lib/sdk/errors"
+import { isProbeCallPending, probeGateway } from "@/lib/sdk/reachabilityProbe"
+import { setSdkRejectionObserver } from "@/lib/sdk/sessionHealth"
 import { socketBridge, wakeSocket } from "@/lib/sdk/socket"
 import { currentSocketEpoch, subscribeSocketLive } from "@/lib/sdk/socketSession"
 import { useBootStore } from "@/stores/boot"
@@ -38,6 +41,27 @@ function networkMayBeBack(): void {
 	desktopBridge()?.networkOnline()
 }
 
+// A failed SDK call is evidence: a certificate rejection marks the connection unverified (the trust listener asks
+// for the confirming probe), a network failure while believed online asks for a probe. The probe's own health call
+// is excluded: a late failure of one that timed out would otherwise re-run the probe on that same rejected call.
+export function noteConnectivityRejection(error: unknown): void {
+	const { species, kind } = asErrorDTO(error)
+
+	if (species !== "sdk") {
+		return
+	}
+
+	if (isTlsVerificationErrorKind(kind)) {
+		connectionTrust.markUnverified()
+
+		return
+	}
+
+	if (isNetworkClassErrorKind(kind) && reachability.isOnline() && !isProbeCallPending()) {
+		reachability.requestProbe()
+	}
+}
+
 let started = false
 
 // Feeds TanStack's onlineManager from the interface events and Filen's reachability probe. Idempotent.
@@ -51,6 +75,7 @@ export function startReachability(): void {
 	// Before the reconnect hook, so a page load sends no reconnect and no native-host nudge.
 	reachability.setInterface(navigator.onLine, null)
 	reachability.setSocketReconnect(networkMayBeBack)
+	setSdkRejectionObserver(noteConnectivityRejection)
 
 	window.addEventListener("online", () => {
 		reachability.setInterface(true, null)

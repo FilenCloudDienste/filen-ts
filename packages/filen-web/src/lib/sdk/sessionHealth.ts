@@ -21,10 +21,37 @@ export function reportSessionSuspect(): void {
 	listener?.()
 }
 
-// Every rejection of an SDK worker call passes here; only an Unauthenticated one does anything.
-export function noteSdkRejection(e: unknown): void {
+// A rejection seen only for the session check: the thumbnail worker's calls, which are no evidence about the network.
+export function noteSessionRejection(e: unknown): void {
 	if (isUnauthenticated(e)) {
 		reportSessionSuspect()
+	}
+}
+
+// Hears every page SDK rejection (lib/reachability.ts: a network failure asks for a probe).
+let observer: ((e: unknown) => void) | null = null
+
+// A failure that is evidence about the network but already reached the session check, or never could
+// (a transfer the service worker streamed).
+export function noteConnectivityEvidence(e: unknown): void {
+	observer?.(e)
+}
+
+// Every rejection of a page SDK worker call passes here: the observer sees each one, the session check only an
+// Unauthenticated one.
+export function noteSdkRejection(e: unknown): void {
+	noteConnectivityEvidence(e)
+	noteSessionRejection(e)
+}
+
+// Returns the unsubscribe.
+export function setSdkRejectionObserver(next: (e: unknown) => void): () => void {
+	observer = next
+
+	return () => {
+		if (observer === next) {
+			observer = null
+		}
 	}
 }
 

@@ -13,6 +13,11 @@ export function classifyProbeError(error: unknown): ProbeOutcome {
 // interest was dropped (a timeout) leaves it running, and the next probe waits on it instead of sending another.
 let pending: Promise<void> | null = null
 
+// True while that call is outstanding: its own rejection, and any other failure meanwhile, is the probe's to answer.
+export function isProbeCallPending(): boolean {
+	return pending !== null
+}
+
 function health(): Promise<void> {
 	if (pending !== null) {
 		return pending
