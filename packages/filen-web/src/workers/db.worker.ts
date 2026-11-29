@@ -109,6 +109,8 @@ async function waitForPoolRelease(): Promise<void> {
 // error (see @/lib/storage/errors) instead of silently swapping to a `:memory:` database, so the
 // caller can map it to the dedicated `opfs` boot-failure reason.
 async function open(): Promise<void> {
+	// Only opfs-sahpool is used: the "opfs" and "opfs-wl" VFSes would each start an async proxy worker of their own.
+	Object.assign(globalThis, { sqlite3ApiConfig: { disable: { vfs: { opfs: true, "opfs-vfs": true, "opfs-wl": true } } } })
 	const [sqlite3] = await Promise.all([sqlite3InitModule(), waitForPoolRelease()])
 
 	try {
