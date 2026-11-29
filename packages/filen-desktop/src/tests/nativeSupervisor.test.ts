@@ -423,6 +423,67 @@ describe("createNativeSupervisor", () => {
 		expect(last().sent.at(-1)).toEqual({ t: "subscribe", overview: false, mounts: false })
 	})
 
+	it("the overview starts no host without work, and one started for work streams it", async () => {
+		const { supervisor, forks, deps, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+		supervisor.subscribe(true)
+		await settle(IDLE_STOP_MS)
+		expect(forks).toHaveLength(0)
+		expect(supervisor.state()).toEqual({ state: "off" })
+
+		// The first pair.
+		deps.demand.mockResolvedValue(true)
+		supervisor.ensure("pair added")
+		await settle()
+		expect(forks).toHaveLength(1)
+		ready(last())
+		expect(last().sent.at(-1)).toEqual({ t: "subscribe", overview: true, mounts: false })
+	})
+
+	it("the overview keeps no host once its work is gone; the mounts stats do", async () => {
+		const { supervisor, deps, last } = harness()
+
+		supervisor.subscribe(true)
+		await settle()
+		ready(last())
+		await settle()
+
+		// The last pair removed.
+		deps.demand.mockResolvedValue(false)
+		supervisor.ensure("pair removed")
+		await settle(IDLE_STOP_MS)
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+		expect(supervisor.state()).toEqual({ state: "off" })
+
+		deps.demand.mockResolvedValue(true)
+		supervisor.ensure("mounts enabled")
+		await settle()
+		ready(last())
+		supervisor.subscribe(true, "mounts")
+		deps.demand.mockResolvedValue(false)
+		supervisor.ensure("test")
+		await settle(IDLE_STOP_MS)
+		expect(supervisor.state()).toEqual({ state: "running" })
+	})
+
+	it("a call with the overview shown stops its host once nothing else needs it", async () => {
+		const { supervisor, deps, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+		supervisor.subscribe(true)
+
+		const result = supervisor.call("listPairs", {})
+
+		await settle()
+		ready(last())
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: [] })
+		await result
+		await settle(IDLE_STOP_MS)
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+	})
+
 	it("passes a socket reconnect to a ready host only, and never starts one for it", async () => {
 		const { supervisor, forks, deps, last } = harness()
 		const reconnects = () => last().sent.filter(message => message.t === "reconnectSocket")

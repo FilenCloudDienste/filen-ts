@@ -103,7 +103,8 @@ export interface NativeSupervisor {
 	callTransfersIfRunning<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeTransfersResult<K>>
 	// Counts the host's entries into `running`: what a running host acked belongs to the generation it ran in.
 	generation(): number
-	// A page shows the overview (or the mounts stats): the host streams it and stays up.
+	// A page shows the overview (or the mounts stats): a ready host streams it. Only the mounts stats keep a host up;
+	// the overview never starts one.
 	subscribe(on: boolean, topic?: NativeTopic): void
 	// The network may be back (a wake from sleep, the page going online): a running host's socket cuts a reconnect
 	// backoff short. Never starts a host.
@@ -157,6 +158,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let generation = 0
 	let current: Child | null = null
 	const topics: Record<NativeTopic, boolean> = { overview: false, mounts: false }
+	// A page topic that keeps the host up: the mounts stats, asked for only while a role runs. The overview is none:
+	// main's store answers it, and the pairs or an import that give the host work keep it through `demand`.
 	let subscribed = false
 	let inFlight = 0
 	let quitting = false
@@ -271,7 +274,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 
 		if (read.status === "unreadable") {
 			// Never a sign-out: nothing is cleared. Reported once sync was asked for; retried on the next ensure.
-			if (current === null && (subscribed || inFlight > 0 || state.state !== "off")) {
+			if (current === null && (topics.overview || topics.mounts || inFlight > 0 || state.state !== "off")) {
 				setState({ state: "failed", reason: "keychainLocked" })
 			}
 
@@ -518,7 +521,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 				deps.log.info(`native: ready (${message.pairs.length} pairs${message.reset ? ", baseline reset" : ""})`)
 				setState({ state: "running" })
 
-				if (subscribed) {
+				if (topics.overview || topics.mounts) {
 					send(child, { t: "subscribe", ...topics })
 				}
 
@@ -655,7 +658,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			}
 
 			topics[topic] = on
-			subscribed = topics.overview || topics.mounts
+			subscribed = topics.mounts
 
 			if (current?.ready === true) {
 				send(current, { t: "subscribe", ...topics })
