@@ -104,6 +104,7 @@ import {
 	IDLE_DESTROY_DELAY_MS,
 	idleDestroyDue,
 	rendererGoneAction,
+	reopenUrl,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -668,7 +669,7 @@ const nativeSupervisor = createNativeSupervisor({
 	},
 	onRevoked: userId => {
 		info("session revoked by the server; signed out")
-		void signOutFlow.signOut(userId)
+		void signOut(userId)
 		mainWindow?.webContents.send(CHANNELS.sessionRevoked)
 	}
 })
@@ -1238,7 +1239,12 @@ const fileProvider = createFileProviderService({
 })
 
 // The session left the vault: rclone stops, then the host, then the user's local data goes (signOut.ts).
+// Where the page last was, kept in memory so a window recreated after the idle destroy reopens there (reopenUrl).
+let lastPageUrl: string | null = null
+
 function signOut(userId: string | null): Promise<void> {
+	lastPageUrl = null
+
 	return signOutFlow.signOut(userId)
 }
 
@@ -1645,6 +1651,15 @@ function createWindow(): void {
 
 	window.webContents.on("did-navigate", resetPageState)
 
+	const rememberUrl = (_event: unknown, url: string) => {
+		if (mainWindow === window && classifyNavigation(url, APP_ORIGIN) === "inApp") {
+			lastPageUrl = url
+		}
+	}
+
+	window.webContents.on("did-navigate", rememberUrl)
+	window.webContents.on("did-navigate-in-page", rememberUrl)
+
 	// A reload after a crash that crashes again before its page came up leaves the window to be recreated.
 	let recovering = false
 
@@ -1670,6 +1685,8 @@ function createWindow(): void {
 			recovering = true
 			window.webContents.reload()
 		} else {
+			// It crashed again while recovering: the next window starts at the root, not on the page that crashed.
+			lastPageUrl = null
 			window.destroy()
 		}
 	})
@@ -1733,7 +1750,7 @@ function createWindow(): void {
 	mainWindow = window
 	// The input listener moves to the new contents.
 	lockInactivity.rearm()
-	void window.loadURL(`${APP_ORIGIN}/`)
+	void window.loadURL(reopenUrl(lastPageUrl, APP_ORIGIN))
 }
 
 // A menu click reaches the page once it listens; with no window one is created and the action waits for it.

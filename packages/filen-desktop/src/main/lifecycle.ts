@@ -5,6 +5,12 @@ import { SHUTDOWN_TIMEOUT_MS } from "./native/supervisor.ts"
 // the web app (bundle, wasm compile, cache restore, socket reconnect), so a window hidden for a moment keeps it.
 export const IDLE_DESTROY_DELAY_MS = 3 * 60 * 1000
 
+// The URL a recreated window opens: where its page last was, so reopening after the idle destroy lands there again,
+// or the app's root. Only an in-app URL is kept; the caller forgets it on sign-out and after a crash loop.
+export function reopenUrl(lastUrl: string | null, appOrigin: string): string {
+	return lastUrl !== null && lastUrl.startsWith(`${appOrigin}/`) ? lastUrl : `${appOrigin}/`
+}
+
 // Passed by the login item: start in the tray (or dock) without a window.
 export const HIDDEN_ARG = "--hidden"
 

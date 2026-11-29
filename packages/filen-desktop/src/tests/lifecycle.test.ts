@@ -8,6 +8,7 @@ import {
 	RELAUNCH_LOCK_RETRY_MS,
 	RELAUNCH_LOCK_WAIT_MS,
 	rendererGoneAction,
+	reopenUrl,
 	startsHidden
 } from "../main/lifecycle.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
@@ -158,5 +159,23 @@ describe("rendererGoneAction", () => {
 
 	it("destroys a hidden window", () => {
 		expect(rendererGoneAction("killed", false, false)).toBe("destroy")
+	})
+})
+
+describe("reopenUrl", () => {
+	const origin = "filen://app"
+
+	it("reopens where the page last was", () => {
+		expect(reopenUrl("filen://app/chats/abc", origin)).toBe("filen://app/chats/abc")
+		expect(reopenUrl("filen://app/drive/x/y?view=grid", origin)).toBe("filen://app/drive/x/y?view=grid")
+	})
+
+	it("opens the root without a remembered page", () => {
+		expect(reopenUrl(null, origin)).toBe("filen://app/")
+	})
+
+	it("never reopens a URL outside the app", () => {
+		expect(reopenUrl("https://filen.io/", origin)).toBe("filen://app/")
+		expect(reopenUrl("filen://appx/drive", origin)).toBe("filen://app/")
 	})
 })
