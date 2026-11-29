@@ -112,6 +112,16 @@ describe("compressJobStatus", () => {
 				})
 			)
 		).toEqual({ kind: "files", done: 12, count: 40 })
+		// Every source read while the archive's buffered chunks still upload: the uploaded archive bytes.
+		expect(
+			compressJobStatus(
+				compressJob({
+					phase: "compressing",
+					totals: { dirs: 0, files: 40, bytes: 9 },
+					counts: { ...compressJob().counts, filesDone: 40, bytesRead: 9, bytesWritten: 5 }
+				})
+			)
+		).toEqual({ kind: "uploadingArchive", written: 5 })
 		expect(compressJobStatus(compressJob({ phase: "finishing" }))).toEqual({ kind: "key", key: "transfersCopyPhaseFinishing" })
 		expect(compressJobStatus(compressJob({ phase: "verifying" }))).toEqual({ kind: "key", key: "transfersCompressPhaseVerifying" })
 		expect(compressJobStatus(compressJob({ phase: "disposingSources", dispose: "trash" }))).toEqual({

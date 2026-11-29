@@ -274,6 +274,10 @@ function JobStatusLine({ model }: { model: JobCardModel }) {
 			text = t("transfersCompressPhaseListing", { done: status.done, count: status.count })
 
 			break
+		case "uploadingArchive":
+			text = t("transfersCompressPhaseUploading", { written: formatBytes(status.written) })
+
+			break
 		case "error":
 			text = errorLabelOr(status.error, t("transfersCopyErrorGeneric"))
 

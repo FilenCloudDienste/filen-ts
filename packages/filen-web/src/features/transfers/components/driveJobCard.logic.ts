@@ -81,6 +81,7 @@ export type JobCardStatus =
 	| JobCardKeyStatus
 	| { kind: "files"; done: number; count: number }
 	| { kind: "listing"; done: number; count: number }
+	| { kind: "uploadingArchive"; written: number }
 	| { kind: "error"; error: ErrorDTO; trash?: JobCardKeyStatus }
 	| { kind: "quota"; neededBytes: number | null; freeBytes: number }
 	| { kind: "password"; wrong: boolean }

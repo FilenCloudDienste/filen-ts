@@ -104,6 +104,8 @@ export type ArchiveJobStatus =
 	| ArchiveJobKeyStatus
 	| { kind: "files"; done: number; count: number }
 	| { kind: "listing"; done: number; count: number }
+	// Every source read; the archive's last chunks still uploading (`written` of them uploaded).
+	| { kind: "uploadingArchive"; written: number }
 	| { kind: "error"; error: ErrorDTO; trash?: ArchiveJobKeyStatus }
 	| { kind: "quota"; neededBytes: number | null; freeBytes: number }
 	| { kind: "password"; wrong: boolean }
@@ -165,8 +167,16 @@ function compressPhaseStatus(job: CompressJob): ArchiveJobStatus {
 		case "disposingSources":
 			return disposalStatus(job.dispose)
 		default:
-			return { kind: "files", done: job.counts.filesDone, count: job.totals.files }
+			// The bar follows the sources read, so once they all are it would stand still while the archive's
+			// buffered chunks upload: say so, with the archive bytes actually uploaded.
+			return allSourcesRead(job)
+				? { kind: "uploadingArchive", written: job.counts.bytesWritten }
+				: { kind: "files", done: job.counts.filesDone, count: job.totals.files }
 	}
+}
+
+function allSourcesRead(job: CompressJob): boolean {
+	return job.phase === "compressing" && job.totals.bytes > 0 && job.counts.bytesRead >= job.totals.bytes
 }
 
 export function extractJobStatus(job: ExtractJob): ArchiveJobStatus {

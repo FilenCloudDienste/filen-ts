@@ -249,6 +249,8 @@ export const transfers = {
 	transfersCopyPhaseCreatingDirectories: "Creating directories",
 	/** Job card (copy, compress, extract) — status while the last files are being finalized */
 	transfersCopyPhaseFinishing: "Finishing",
+	/** Compress job status once every source is read and the archive's last chunks upload; {{written}} = archive bytes uploaded so far, e.g. "12 MB" */
+	transfersCompressPhaseUploading: "Finishing · {{written}} uploaded",
 	/** Job card (copy, compress, extract) — status after pause was pressed, while files already in flight finish */
 	transfersCopyPhasePausing: "Pausing…",
 	/** Job card (copy, compress, extract) — status after stop was confirmed, until the job has stopped */
