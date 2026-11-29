@@ -2,7 +2,7 @@ import { FilenSdkError, ErrorKind } from "@filen/sdk-rs"
 import { isNetworkClassErrorKind, isPermanentRejection } from "@filen/shared"
 import i18n from "@/lib/i18n"
 import { type en } from "@/locales/en"
-import type { ProbeOutcome } from "@/lib/reachability"
+import { classifyProbeErrorKind, type ProbeOutcome } from "@filen/shared/reachability"
 
 export function unwrapSdkError(error: unknown): FilenSdkError | null {
 	if (FilenSdkError.hasInner(error)) {
@@ -53,21 +53,10 @@ export function isTlsVerificationError(error: unknown): boolean {
 export function classifyReachabilityProbeError(error: unknown): ProbeOutcome {
 	const unwrapped = unwrapSdkError(error)
 
-	if (unwrapped === null) {
-		return "inconclusive"
-	}
-
-	const kind = unwrapped.kind()
-
-	if (isTlsVerificationErrorKind(kind)) {
-		return "unverified"
-	}
-
-	if (kind === ErrorKind.Cancelled) {
-		return "inconclusive"
-	}
-
-	return isNetworkClassErrorKind(ErrorKind[kind]) ? "unreachable" : "reachable"
+	return classifyProbeErrorKind({
+		hasSdkError: unwrapped !== null,
+		kind: unwrapped !== null ? ErrorKind[unwrapped.kind()] : undefined
+	})
 }
 
 const ERROR_KEY_BY_KIND: Partial<Record<ErrorKind, keyof typeof en>> = {

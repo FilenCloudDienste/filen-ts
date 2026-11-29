@@ -22,7 +22,7 @@ import { EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS, AUTO_SYNC_MIN_INTERVAL_MS 
 import * as ImageManipulator from "expo-image-manipulator"
 import { renderAndSave } from "@/lib/imageManipulator"
 import NetInfo from "@react-native-community/netinfo"
-import { computeOnline } from "@/lib/connectivity"
+import { computeOnline } from "@filen/shared/reachability"
 import reachability from "@/lib/reachability"
 import * as Battery from "expo-battery"
 import { hasAllNeededMediaPermissions } from "@/hooks/useMediaPermissions"
