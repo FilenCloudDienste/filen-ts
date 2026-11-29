@@ -136,10 +136,12 @@ export const common = {
 	legalPrivacy: "Privacy Policy",
 	// Global offline indicator — a fixed, non-blocking pill mounted once at the app root so it covers
 	// every route (authed shell and the unauthenticated sign-in/register/reset pages alike)
-	/** Offline indicator — shown while the browser has no connection */
+	/** Offline indicator — shown while the device has no connection or Filen does not answer */
 	offline: "Offline",
 	/** Offline indicator — transient confirmation shown for a few seconds after connectivity returns */
 	backOnline: "Back online",
+	/** Offline indicator — Filen's server certificate failed verification (an intercepting proxy or captive portal); shown instead of "Offline" */
+	connectionUnverified: "Connection not verified",
 	/** Disabled-control tooltip/title suffix — appended wherever a mutating action is disabled purely because the app is offline */
 	offlineActionDisabled: "Unavailable while offline",
 	// Undecryptable-item explainer — shown in place of the normal content wherever an item whose

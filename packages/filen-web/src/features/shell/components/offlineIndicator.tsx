@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { WifiOffIcon, WifiIcon } from "lucide-react"
+import { ShieldAlertIcon, WifiOffIcon, WifiIcon } from "lucide-react"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { useIsConnectionUnverified } from "@/lib/useIsConnectionUnverified"
 import { cn } from "@filen/shared"
 
 const BACK_ONLINE_DURATION_MS = 2000
@@ -9,10 +10,12 @@ const BACK_ONLINE_DURATION_MS = 2000
 // Mounted exactly once at the app root (RootLayout) — a fixed, non-blocking pill that overlays
 // every route, so the same instance covers both the authed shell and the unauthenticated sign-in/
 // register/reset pages without a second mount. Renders nothing while online; a calm neutral pill
-// while offline; a brief success pill confirming "Back online" that then self-dismisses.
+// while offline or while Filen's certificate failed verification (that state wins, online or not); a
+// brief success pill confirming "Back online" that then self-dismisses.
 export function OfflineIndicator() {
 	const { t } = useTranslation()
 	const isOnline = useIsOnline()
+	const unverified = useIsConnectionUnverified()
 	// Offline is exactly `!isOnline`; only the transient "back online" confirmation needs state.
 	const [backOnline, setBackOnline] = useState(false)
 	const [prevIsOnline, setPrevIsOnline] = useState(isOnline)
@@ -41,11 +44,11 @@ export function OfflineIndicator() {
 		}
 	}, [backOnline])
 
-	if (isOnline && !backOnline) {
+	if (!unverified && isOnline && !backOnline) {
 		return null
 	}
 
-	const offline = !isOnline
+	const muted = unverified || !isOnline
 
 	return (
 		<div
@@ -56,11 +59,25 @@ export function OfflineIndicator() {
 			<div
 				className={cn(
 					"flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium shadow-sm",
-					offline ? "text-muted-foreground" : "text-foreground"
+					muted ? "text-muted-foreground" : "text-foreground"
 				)}
 			>
-				{offline ? <WifiOffIcon className="size-3.5" /> : <WifiIcon className="size-3.5" />}
-				{offline ? t("offline") : t("backOnline")}
+				{unverified ? (
+					<>
+						<ShieldAlertIcon className="size-3.5" />
+						{t("connectionUnverified")}
+					</>
+				) : !isOnline ? (
+					<>
+						<WifiOffIcon className="size-3.5" />
+						{t("offline")}
+					</>
+				) : (
+					<>
+						<WifiIcon className="size-3.5" />
+						{t("backOnline")}
+					</>
+				)}
 			</div>
 		</div>
 	)
