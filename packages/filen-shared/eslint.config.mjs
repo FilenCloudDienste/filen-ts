@@ -55,6 +55,23 @@ export default defineConfig(
 		}
 	},
 	{
+		// The reachability subpath reads the verified kind allowlist in src/sdkRetryPolicy.ts; it may step up
+		// into src/ but never out of it.
+		files: ["src/reachability/**"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ ...parentEscapePattern, regex: "^\\.\\./\\.\\." },
+						...platformFreeImportPatterns.slice(1),
+						selfImportPattern
+					]
+				}
+			]
+		}
+	},
+	{
 		// Tests reach the package by self-reference as "@filen/shared"
 		files: ["src/tests/**"],
 		rules: {

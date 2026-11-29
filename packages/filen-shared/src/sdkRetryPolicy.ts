@@ -7,10 +7,11 @@
 // numeric uniffi ErrorKind enum, web's wasm ErrorDTO), reduced to a raw `kind: string | undefined` by
 // a thin per-platform adapter before it reaches these predicates.
 //
-// SPELLING GUARD: only the five kind names below are verified identical on both generated SDK
-// surfaces — e.g. `Io` (uniffi) vs `IO` (wasm) proves the two enums diverge in casing elsewhere. This
-// is a verified-identical-spelling allowlist, never a general kind taxonomy; check both generated
-// surfaces before adding to it.
+// SPELLING GUARD: only the seven kind names below (Reqwest, RetryFailed, Response, Unauthenticated,
+// LockLost, TlsVerification, Cancelled) are verified identical on both generated SDK surfaces — e.g.
+// `Io` (uniffi) vs `IO` (wasm) proves the two enums diverge in casing elsewhere. This is a
+// verified-identical-spelling allowlist, never a general kind taxonomy; check both generated surfaces
+// before adding to it.
 
 // Wire/transport failures the SDK already retried internally. A push that fails with one of these
 // keeps its entry and retries forever (offline-safe).
@@ -40,6 +41,14 @@ export const TLS_VERIFICATION_ERROR_KIND = "TlsVerification"
 
 export function isTlsVerificationErrorKind(kind: string | undefined): boolean {
 	return kind === TLS_VERIFICATION_ERROR_KIND
+}
+
+// The call was cancelled before it finished (its signal aborted, or the client shut it down). Says nothing
+// about the item or the network. Matched by name: uniffi and wasm spell it identically.
+export const CANCELLED_ERROR_KIND = "Cancelled"
+
+export function isCancelledErrorKind(kind: string | undefined): boolean {
+	return kind === CANCELLED_ERROR_KIND
 }
 
 // A genuine read-only/permission rejection must eventually DROP so the wedged consumer (a note's
