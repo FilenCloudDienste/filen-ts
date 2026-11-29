@@ -45,9 +45,9 @@ describe("threadCount", () => {
 		expect(withCores(4)).toBe(2)
 	})
 
-	it("caps at twelve threads", () => {
-		expect(withCores(14)).toBe(12)
-		expect(withCores(64)).toBe(12)
+	it("caps at eight threads", () => {
+		expect(withCores(14)).toBe(8)
+		expect(withCores(64)).toBe(8)
 	})
 
 	it("falls back to the minimum pool where the browser reports no core count", () => {
