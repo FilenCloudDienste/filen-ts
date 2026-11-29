@@ -4,14 +4,42 @@
 // bridge (socket.ts) updates it before any handler sees the event.
 let lastEpoch = 0
 let liveEpoch: number | null = null
+const liveListeners = new Set<(live: boolean) => void>()
+
+function notifyLive(live: boolean): void {
+	for (const listener of liveListeners) {
+		listener(live)
+	}
+}
 
 export function socketAuthenticated(): void {
+	const wasLive = liveEpoch !== null
+
 	lastEpoch++
 	liveEpoch = lastEpoch
+
+	if (!wasLive) {
+		notifyLive(true)
+	}
 }
 
 export function socketDropped(): void {
+	if (liveEpoch === null) {
+		return
+	}
+
 	liveEpoch = null
+
+	notifyLive(false)
+}
+
+// Called when the socket goes live or drops; a re-auth that keeps it live is not a transition.
+export function subscribeSocketLive(listener: (live: boolean) => void): () => void {
+	liveListeners.add(listener)
+
+	return () => {
+		liveListeners.delete(listener)
+	}
 }
 
 // Read at the start of a server read and handed to socketLiveSince when it settles.

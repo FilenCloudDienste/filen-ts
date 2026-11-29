@@ -20,6 +20,7 @@ import { LANGUAGE_STORAGE_KEY, startLanguage } from "@/lib/i18n/language"
 import { prepareLegacyWebStartup } from "@/lib/legacyWebMigration.logic"
 import { legacyUrlTarget } from "@/lib/legacyUrl.logic"
 import { installSessionEndedCheck } from "@/features/shell/lib/sessionEnded"
+import { startReachability } from "@/lib/reachability"
 import { desktopBridge } from "@/lib/desktop"
 import { syncDesktopShellStrings } from "@/lib/i18n/desktopShell"
 import { refreshDocumentTitle } from "@/lib/head/refreshTitle"
@@ -50,6 +51,9 @@ if (desktopBridge() === undefined) {
 
 // Signs out, with a note on the sign-in screen, once the server stops accepting the session.
 installSessionEndedCheck()
+
+// Online is the interface AND Filen answering; onlineManager follows it from here on.
+startReachability()
 
 advanceBootSplash("bundle")
 

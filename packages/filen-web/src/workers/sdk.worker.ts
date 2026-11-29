@@ -3563,6 +3563,12 @@ const api = {
 	async reconnectSocket(): Promise<void> {
 		await client?.reconnectSocket()
 	},
+	// The reachability probe: one GET v3/health, with no retry. The signed-in client answers it directly;
+	// signed out, a throwaway unauthed client does. Wasm takes no AbortSignal, so a caller that gives up
+	// leaves the request running to its own end.
+	async health(): Promise<void> {
+		await (client !== null ? client.health() : withUnauth(unauth => unauth.health()))
+	},
 	searchSetName(name: string): Promise<boolean> {
 		return searchEngine.setName(name)
 	},

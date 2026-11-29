@@ -2,7 +2,6 @@ import * as Comlink from "comlink"
 import type { SocketEvent, MaybeEncrypted } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { log } from "@/lib/log"
-import { desktopBridge } from "@/lib/desktop"
 import { currentSocketEpoch, socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
 import { reportSessionSuspect } from "@/lib/sdk/sessionHealth"
 
@@ -97,9 +96,10 @@ export function decryptedOrSkip<T>(value: MaybeEncrypted<T>, context: string): T
 }
 
 // The network may be back: a socket waiting out its reconnect backoff tries now instead (the SDK backs
-// failed connects off up to a minute). Nothing to cut short while the socket is authenticated.
-function wakeSocket(): void {
-	if (currentSocketEpoch() !== null) {
+// failed connects off up to a minute). Nothing to cut short while the socket is authenticated, and nothing
+// is asked before start() (signed out) or after stop() (logout).
+export function wakeSocket(): void {
+	if (currentSocketEpoch() !== null || !socketBridge.isStarted()) {
 		return
 	}
 
@@ -108,22 +108,8 @@ function wakeSocket(): void {
 	})
 }
 
-// In the desktop app the sync engine's socket, in the native host, is told too (whether or not this page's is up).
-function onOnline(): void {
-	desktopBridge()?.networkOnline()
-	wakeSocket()
-}
-
-function wakeSocketIfVisible(): void {
-	if (document.visibilityState === "visible") {
-		wakeSocket()
-	}
-}
-
 class SocketBridge {
 	private started = false
-	// Removes the network and visibility listeners, which live exactly as long as the subscription.
-	private wakeListeners: AbortController | null = null
 	// The Comlink.proxy handed to the worker. Held so it is not GC'd while the worker's ListenerHandle
 	// still references it; a plain wrapping fn, same idiom as the upload/download onProgress proxies.
 	private proxied: StoredHandler | null = null
@@ -138,10 +124,6 @@ class SocketBridge {
 
 		this.started = true
 		this.proxied = Comlink.proxy(dispatch)
-		this.wakeListeners = new AbortController()
-
-		window.addEventListener("online", onOnline, { signal: this.wakeListeners.signal })
-		document.addEventListener("visibilitychange", wakeSocketIfVisible, { signal: this.wakeListeners.signal })
 
 		try {
 			await sdkApi.subscribeToSocket(this.proxied)
@@ -150,7 +132,6 @@ class SocketBridge {
 			// subscribe/logout.
 			this.started = false
 			this.proxied = null
-			this.stopWakeListeners()
 
 			log.error("socket", "subscribeToSocket failed", e)
 		}
@@ -166,7 +147,6 @@ class SocketBridge {
 
 		this.started = false
 		this.proxied = null
-		this.stopWakeListeners()
 		socketDropped()
 
 		try {
@@ -176,9 +156,9 @@ class SocketBridge {
 		}
 	}
 
-	private stopWakeListeners(): void {
-		this.wakeListeners?.abort()
-		this.wakeListeners = null
+	// The authed shell's subscription is running (or being made): the user is signed in.
+	public isStarted(): boolean {
+		return this.started
 	}
 }
 
