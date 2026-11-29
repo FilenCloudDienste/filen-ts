@@ -36,6 +36,7 @@ import {
 	type DesktopTransferError,
 	type DesktopVfsTuning
 } from "@filen/shared/desktop"
+import { DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
 import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
 import { SESSION_BLOB_MAX_LENGTH, TRANSFER_ITEMS_MAX } from "./channels.ts"
 import { pinned, tagged } from "./schema.ts"
@@ -888,6 +889,24 @@ export interface NativeInit {
 	speed: DesktopSpeed
 }
 
+// The text the host's chat and contact notifications need, in the UI language (main's shell strings).
+export interface NativeNotificationLabels {
+	undecryptableChat: string
+	soloFallback: string
+	undecryptableMessage: string
+	contactRequestTitle: string
+}
+
+// Which notifications the host raises; both off stops its socket listener. Off while the app is locked.
+export interface NativeNotificationsConfig {
+	chat: boolean
+	contact: boolean
+	labels: NativeNotificationLabels
+}
+
+// What a clicked notification opens: the chat, or the contact requests.
+export type NativeNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequest"; uuid: string }
+
 export type NativeCall = { [K in NativeOp]: { t: "call"; id: number; op: K; args: NativeOpArgs<K> } }[NativeOp]
 
 // `overview`: the sync runtime; `mounts`: mounts stats at 1 Hz. `reconnectSocket`: the network may be back, so the
@@ -898,6 +917,8 @@ export type ToNative =
 	| { t: "subscribe"; overview: boolean; mounts: boolean }
 	| { t: "reconnectSocket" }
 	| { t: "speed"; speed: DesktopSpeed }
+	| { t: "notifications"; config: NativeNotificationsConfig }
+	| { t: "notificationsStale" }
 	| { t: "shutdown" }
 
 const initSchema = pinned<NativeInit>()(
@@ -914,6 +935,38 @@ const initSchema = pinned<NativeInit>()(
 	})
 )
 
+const labelSchema = type("string").atMostLength(DESKTOP_SHELL_STRING_MAX_LENGTH)
+
+const notificationsConfigSchema = pinned<NativeNotificationsConfig>()(
+	type({
+		chat: "boolean",
+		contact: "boolean",
+		labels: {
+			undecryptableChat: labelSchema,
+			soloFallback: labelSchema,
+			undecryptableMessage: labelSchema,
+			contactRequestTitle: labelSchema,
+			"+": "reject"
+		},
+		"+": "reject"
+	})
+)
+
+// A chat or contact request uuid.
+const notificationIdSchema = type("0 < string <= 64").narrow(noNul)
+
+const notificationTargetSchema = pinned<NativeNotificationTarget>()(
+	type.or(
+		{ kind: "'chat'", chat: notificationIdSchema, "+": "reject" },
+		{ kind: "'contactRequest'", uuid: notificationIdSchema, "+": "reject" }
+	)
+)
+
+// Bounds what main hands the OS; the host truncates the message text itself.
+export const NOTIFICATION_TEXT_MAX_LENGTH = 4096
+
+const notificationTextSchema = type("string").atMostLength(NOTIFICATION_TEXT_MAX_LENGTH)
+
 // Takes the call alone, as specsFit does.
 function validOpArguments(call: { op: NativeOp; args: unknown }): boolean {
 	const args: Type<unknown> = NATIVE_OPS[call.op].args
@@ -929,6 +982,8 @@ export const toNativeSchema = tagged<ToNative>()({
 	subscribe: type({ t: "'subscribe'", overview: "boolean", mounts: "boolean", "+": "reject" }),
 	reconnectSocket: type({ t: "'reconnectSocket'", "+": "reject" }),
 	speed: type({ t: "'speed'", speed: speedSchema, "+": "reject" }),
+	notifications: type({ t: "'notifications'", config: notificationsConfigSchema, "+": "reject" }),
+	notificationsStale: type({ t: "'notificationsStale'", "+": "reject" }),
 	shutdown: type({ t: "'shutdown'", "+": "reject" })
 })
 
@@ -949,6 +1004,7 @@ export type FromNative =
 	| { t: "mounts"; status: NativeMountsStatus }
 	| { t: "mountsStats"; stats: DesktopMountsStats }
 	| { t: "transfers"; events: NativeTransferEvent[] }
+	| { t: "notification"; target: NativeNotificationTarget; title: string; body: string }
 	| { t: "authRevoked" }
 	| { t: "fatal"; reason: NativeFatalReason }
 	| { t: "stopped" }
@@ -972,6 +1028,13 @@ export const fromNativeSchema = tagged<FromNative>()({
 	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),
 	mountsStats: type({ t: "'mountsStats'", stats: mountsStatsSchema, "+": "reject" }),
 	transfers: type({ t: "'transfers'", events: transferEventSchema.array().atMostLength(TRANSFER_EVENTS_MAX), "+": "reject" }),
+	notification: type({
+		t: "'notification'",
+		target: notificationTargetSchema,
+		title: notificationTextSchema,
+		body: notificationTextSchema,
+		"+": "reject"
+	}),
 	authRevoked: type({ t: "'authRevoked'", "+": "reject" }),
 	fatal: type({ t: "'fatal'", reason: "'addonLoad' | 'session' | 'baselineInUse' | 'open'", "+": "reject" }),
 	stopped: type({ t: "'stopped'", "+": "reject" })

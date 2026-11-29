@@ -7,6 +7,7 @@ import {
 	type FromNative,
 	fromNativeSchema,
 	type MountsOp,
+	type NativeNotificationsConfig,
 	type NativeOp,
 	type NativeOpArgs,
 	type SyncOp,
@@ -50,7 +51,7 @@ export interface SyncUser {
 // What the host reports that the supervisor passes on.
 export type NativeEvent = Extract<
 	FromNative,
-	{ t: "ready" | "overview" | "aggregate" | "activity" | "passEnded" | "mounts" | "mountsStats" | "transfers" }
+	{ t: "ready" | "overview" | "aggregate" | "activity" | "passEnded" | "mounts" | "mountsStats" | "transfers" | "notification" }
 >
 
 // What a page listens to: the sync runtime, or the mounts stats.
@@ -112,6 +113,12 @@ export interface NativeSupervisor {
 	// The user changed the clients' speed: a running host applies it at once, a later start is built with it. Never
 	// starts a host.
 	setSpeed(speed: DesktopSpeed): void
+	// Which chat and contact notifications the host raises, in what words: a running host applies it at once, a later
+	// start right after init. Never starts a host (demand does, through notificationsDemand).
+	setNotifications(config: NativeNotificationsConfig): void
+	// The chats or blocked contacts may have changed (the window was focused): a running host reads them again before
+	// its next notification. Never starts a host.
+	notificationsStale(): void
 	// After a failure: start again from a clean slate.
 	retry(): void
 	// The signed-in user, from the vault; null when signed out or unreadable.
@@ -132,6 +139,12 @@ export async function anyDemand(sources: readonly (() => boolean | Promise<boole
 	}
 
 	return false
+}
+
+// A demand reason of its own: the signed-in user wants chat or contact notifications, which the host's socket raises,
+// and the app is unlocked (a locked app shows none).
+export function notificationsDemand(prefs: { chatNotifications: boolean; contactNotifications: boolean }, locked: boolean): boolean {
+	return !locked && (prefs.chatNotifications || prefs.contactNotifications)
 }
 
 interface Child {
@@ -172,6 +185,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let sessionTimer: NodeJS.Timeout | undefined
 	// The last speed set, newer than a stored one a start read before it.
 	let latestSpeed: DesktopSpeed | null = null
+	// The last notifications config set; none sent while null.
+	let notifications: NativeNotificationsConfig | null = null
 	const readyWaiters = new Set<(ready: boolean) => void>()
 
 	function setState(next: DesktopSyncHostState): void {
@@ -412,6 +427,10 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			macAddonPath: deps.macAddonPath(),
 			speed: latestSpeed ?? storedSpeed
 		})
+
+		if (notifications !== null) {
+			send(child, { t: "notifications", config: notifications })
+		}
 	}
 
 	function pipeLines(stream: NodeJS.ReadableStream | null, write: (message: string) => void): void {
@@ -677,6 +696,22 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			// The host applies it whenever its clients exist; init, sent first, builds them.
 			if (current !== null) {
 				send(current, { t: "speed", speed })
+			}
+		},
+		setNotifications: config => {
+			if (JSON.stringify(config) === JSON.stringify(notifications)) {
+				return
+			}
+
+			notifications = config
+
+			if (current !== null) {
+				send(current, { t: "notifications", config })
+			}
+		},
+		notificationsStale: () => {
+			if (current !== null && !current.revoked) {
+				send(current, { t: "notificationsStale" })
 			}
 		},
 		retry: () => {

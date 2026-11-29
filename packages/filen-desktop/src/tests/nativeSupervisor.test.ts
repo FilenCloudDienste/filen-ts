@@ -6,6 +6,7 @@ import { BACKOFF_BASE_MS, backoffDelay, BACKOFF_CAP_MS, createCrashHistory, CRAS
 import {
 	createNativeSupervisor,
 	IDLE_STOP_MS,
+	notificationsDemand,
 	SESSION_DEBOUNCE_MS,
 	SHUTDOWN_TIMEOUT_MS,
 	type NativeSupervisorDeps,
@@ -122,6 +123,22 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.useRealTimers()
+})
+
+const LABELS = {
+	undecryptableChat: "Encrypted conversation",
+	soloFallback: "Just you",
+	undecryptableMessage: "Message could not be decrypted",
+	contactRequestTitle: "New contact request"
+}
+
+describe("notificationsDemand", () => {
+	it("wants the host while chat or contact notifications are on and the app is unlocked", () => {
+		expect(notificationsDemand({ chatNotifications: true, contactNotifications: false }, false)).toBe(true)
+		expect(notificationsDemand({ chatNotifications: false, contactNotifications: true }, false)).toBe(true)
+		expect(notificationsDemand({ chatNotifications: false, contactNotifications: false }, false)).toBe(false)
+		expect(notificationsDemand({ chatNotifications: true, contactNotifications: true }, true)).toBe(false)
+	})
 })
 
 describe("backoff", () => {
@@ -540,6 +557,45 @@ describe("createNativeSupervisor", () => {
 		supervisor.ensure("launch")
 		await settle()
 		expect(last().sent[0]).toMatchObject({ t: "init", speed: stored })
+	})
+
+	it("sends the notifications config after init and on change, never starting a host for it", async () => {
+		const { supervisor, forks, deps, last } = harness()
+		const config = { chat: true, contact: false, labels: LABELS }
+		const notifications = () => last().sent.filter(message => message.t === "notifications")
+
+		deps.demand.mockResolvedValue(false)
+		supervisor.setNotifications(config)
+		supervisor.notificationsStale()
+		await settle()
+		expect(forks).toHaveLength(0)
+
+		deps.demand.mockResolvedValue(true)
+		supervisor.ensure("notifications on")
+		await settle()
+		expect(last().sent.slice(0, 2)).toMatchObject([{ t: "init" }, { t: "notifications", config }])
+
+		// Unchanged: not sent again.
+		supervisor.setNotifications({ ...config, labels: { ...LABELS } })
+		supervisor.setNotifications({ ...config, chat: false })
+		expect(notifications()).toEqual([
+			{ t: "notifications", config },
+			{ t: "notifications", config: { ...config, chat: false } }
+		])
+
+		supervisor.notificationsStale()
+		expect(last().sent.at(-1)).toEqual({ t: "notificationsStale" })
+	})
+
+	it("passes the host's notifications on", async () => {
+		const { supervisor, deps, last } = harness()
+		const notification = { t: "notification", target: { kind: "chat", chat: "c" }, title: "Peer", body: "hi" } as const
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		last().reply(notification)
+		expect(deps.onMessage).toHaveBeenCalledWith(notification, "1")
 	})
 
 	it("mounts stats are a topic of their own", async () => {

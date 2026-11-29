@@ -1,4 +1,4 @@
-import { DESKTOP_SHELL_STRING_KEYS } from "@filen/shared/desktopShellStrings"
+import { DESKTOP_SHELL_BORROWED_STRINGS, DESKTOP_SHELL_STRING_KEYS } from "@filen/shared/desktopShellStrings"
 import { desktopBridge } from "@/lib/desktop"
 import { i18n } from "@/lib/i18n"
 
@@ -12,9 +12,9 @@ export function shellStringsFor(language: string): Record<string, string> {
 	const chain = new Set([language, language.split("-")[0] ?? language, "en"])
 	const categories = new Intl.PluralRules(language).resolvedOptions().pluralCategories
 	const strings: Record<string, string> = {}
-	const resolve = (key: string): string | undefined => {
+	const resolve = (key: string, namespace = "settings"): string | undefined => {
 		for (const code of chain) {
-			const value: unknown = i18n.getResource(code, "settings", key)
+			const value: unknown = i18n.getResource(code, namespace, key)
 
 			if (typeof value === "string") {
 				return value
@@ -35,6 +35,15 @@ export function shellStringsFor(language: string): Record<string, string> {
 			if (value !== undefined) {
 				strings[form] = value
 			}
+		}
+	}
+
+	// Text another namespace already translates, under its own key there.
+	for (const [shellKey, { namespace, key }] of Object.entries(DESKTOP_SHELL_BORROWED_STRINGS)) {
+		const value = resolve(key, namespace)
+
+		if (value !== undefined) {
+			strings[shellKey] = value
 		}
 	}
 

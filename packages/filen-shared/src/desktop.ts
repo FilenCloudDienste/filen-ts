@@ -47,8 +47,8 @@ export interface DesktopSessionVault {
 	onRevoked(callback: () => void): () => void
 }
 
-// Shell preferences, kept by main in userData. `launchAtLogin` starts the app hidden. `chatNotifications` or
-// `contactNotifications` also keeps the hidden window's page alive, since it owns the socket those come from;
+// Shell preferences, kept by main in userData. `launchAtLogin` starts the app hidden. `chatNotifications` and
+// `contactNotifications` are raised by the native host from its socket, with or without a window;
 // `syncNotifications` covers main's own sync and mount alerts. `notificationSound` lets both play the OS sound.
 // `lockAfterSeconds` applies only while a PIN is set. `downloadDirectory`: where downloads go without asking, null to ask
 // every time; only main's own directory picker sets a path. `speed`: the native host's sync client and its uploads and
@@ -134,6 +134,9 @@ export interface DesktopThirdPartyNotices {
 	notices: DesktopThirdPartyNotice[]
 }
 
+// What a clicked notification opens.
+export type DesktopNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequests" }
+
 export interface DesktopApp {
 	readonly version: string
 	// Unread chat messages, shown on the dock / taskbar.
@@ -161,6 +164,9 @@ export interface DesktopApp {
 	// A downloaded update waiting to be installed: calls back with its version right away when one is ready, and when
 	// one becomes ready. Returns the unsubscribe.
 	onUpdateReady(callback: (version: string) => void): () => void
+	// A clicked chat or contact request notification (the native host raises them): the chat or the contact requests to
+	// show. Calls back with the last one clicked before subscribing.
+	onOpenNotification(callback: (target: DesktopNotificationTarget) => void): () => void
 	// Quits and installs the downloaded update, then relaunches. Without one, nothing happens. A quit the page's unload
 	// guard cancels installs on the next quit instead.
 	installUpdate(): void

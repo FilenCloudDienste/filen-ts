@@ -1,5 +1,6 @@
 import { type } from "arktype"
 import {
+	DESKTOP_SHELL_BORROWED_STRINGS,
 	DESKTOP_SHELL_STRINGS,
 	DESKTOP_SHELL_STRING_MAX_LENGTH,
 	formatShellString,
@@ -29,7 +30,11 @@ const PLURAL_BASES = new Set(
 )
 
 function isKnownKey(key: string): boolean {
-	return key in DESKTOP_SHELL_STRINGS || (PLURAL_SUFFIX.test(key) && PLURAL_BASES.has(key.replace(PLURAL_SUFFIX, "")))
+	return (
+		key in DESKTOP_SHELL_STRINGS ||
+		key in DESKTOP_SHELL_BORROWED_STRINGS ||
+		(PLURAL_SUFFIX.test(key) && PLURAL_BASES.has(key.replace(PLURAL_SUFFIX, "")))
+	)
 }
 
 let language = "en"
@@ -38,7 +43,10 @@ let strings = new Map<string, string>()
 let writing: Promise<void> = Promise.resolve()
 
 function english(key: string): string | undefined {
-	return (DESKTOP_SHELL_STRINGS as Readonly<Record<string, string>>)[key]
+	return (
+		(DESKTOP_SHELL_STRINGS as Readonly<Record<string, string>>)[key] ??
+		(DESKTOP_SHELL_BORROWED_STRINGS as Readonly<Record<string, { english: string } | undefined>>)[key]?.english
+	)
 }
 
 /** The text of `key` in the current language, `{{name}}` placeholders filled from `values`. */

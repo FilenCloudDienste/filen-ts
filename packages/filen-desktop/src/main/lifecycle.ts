@@ -22,13 +22,11 @@ export interface RendererKeepAlive {
 	// lib/unloadGuard.ts holds: transfers, unsaved editors and the like.
 	unloadHolds: number
 	audioPlaying: boolean
-	// Chat or contact notifications are on: the page owns the socket they come from. Main raises sync and mount
-	// alerts itself, so those never count.
-	socketNotifications: boolean
 }
 
-export function keepsRendererAlive({ unloadHolds, audioPlaying, socketNotifications }: RendererKeepAlive): boolean {
-	return unloadHolds > 0 || audioPlaying || socketNotifications
+// Notifications never count: the native host raises chat and contact ones, main sync and mount alerts.
+export function keepsRendererAlive({ unloadHolds, audioPlaying }: RendererKeepAlive): boolean {
+	return unloadHolds > 0 || audioPlaying
 }
 
 export interface IdleDestroyInput extends RendererKeepAlive {

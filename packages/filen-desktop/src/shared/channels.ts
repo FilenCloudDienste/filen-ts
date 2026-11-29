@@ -38,6 +38,8 @@ export const CHANNELS = {
 	menuReady: "app:menu-ready",
 	menuAction: "app:menu-action",
 	updateReady: "app:update-ready",
+	// Payload: DesktopNotificationTarget, what a clicked chat or contact notification opens.
+	notificationOpen: "app:notification-open",
 	installUpdate: "app:install-update",
 	browserCacheSize: "app:browser-cache-size",
 	clearBrowserCache: "app:clear-browser-cache",

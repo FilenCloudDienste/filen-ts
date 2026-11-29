@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
+import { DESKTOP_SHELL_BORROWED_STRINGS, DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
 
 const app = vi.hoisted(() => ({ setShellStrings: vi.fn() }))
 
@@ -15,6 +15,18 @@ describe("desktop shell strings", () => {
 		expect(strings["shellOpen"]).toBe(DESKTOP_SHELL_STRINGS.shellOpen)
 		expect(strings["shellTrayDriveMounted"]).toBe("Network drive: mounted at {{path}}")
 		expect(strings["shellSignOutUploadingDetail_one"]).toBe(DESKTOP_SHELL_STRINGS.shellSignOutUploadingDetail_one)
+	})
+
+	it("borrow the notifications' text from its own namespace, its English the same as main's fallback", () => {
+		const strings = shellStringsFor("en")
+
+		for (const [shellKey, { english }] of Object.entries(DESKTOP_SHELL_BORROWED_STRINGS)) {
+			expect(strings[shellKey]).toBe(english)
+		}
+
+		i18n.addResourceBundle("de", "chats", { chatJustYou: "Nur du" }, true, true)
+		expect(shellStringsFor("de")["shellChatJustYou"]).toBe("Nur du")
+		i18n.removeResourceBundle("de", "chats")
 	})
 
 	it("send every plural form the language selects, falling back to English", () => {

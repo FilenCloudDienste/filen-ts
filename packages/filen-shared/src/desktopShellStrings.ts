@@ -245,11 +245,30 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellDragOutFailed: "Filen could not download this item."
 } as const
 
-export type DesktopShellStringKey = keyof typeof DESKTOP_SHELL_STRINGS
+/**
+ * Shell text the web app already translates in another namespace, so the page sends it from there instead of a copy
+ * in the settings catalog: the native host's chat and contact notifications read as the page's used to. `english`
+ * is main's fallback and matches the web's English catalog.
+ */
+export const DESKTOP_SHELL_BORROWED_STRINGS = {
+	/** Title of a chat notification whose conversation did not decrypt. */
+	shellChatUndecryptable: { namespace: "chats", key: "chatUndecryptable", english: "Encrypted conversation" },
+	/** Title of a chat notification in a conversation everyone else left. */
+	shellChatJustYou: { namespace: "chats", key: "chatJustYou", english: "Just you" },
+	/** Body of a chat notification whose message did not decrypt. */
+	shellChatMessageUndecryptable: { namespace: "chats", key: "chatMessageUndecryptable", english: "Message could not be decrypted" },
+	/** Title of a contact request notification; the sender's name is the body. */
+	shellContactRequestTitle: { namespace: "contacts", key: "contactsRequestNotificationTitle", english: "New contact request" }
+} as const
+
+export type DesktopShellBorrowedStringKey = keyof typeof DESKTOP_SHELL_BORROWED_STRINGS
+
+export type DesktopShellStringKey = keyof typeof DESKTOP_SHELL_STRINGS | DesktopShellBorrowedStringKey
 
 export type DesktopShellStrings = Record<DesktopShellStringKey, string>
 
-export const DESKTOP_SHELL_STRING_KEYS = Object.keys(DESKTOP_SHELL_STRINGS) as DesktopShellStringKey[]
+// The settings catalog's keys; the borrowed ones are DESKTOP_SHELL_BORROWED_STRINGS's.
+export const DESKTOP_SHELL_STRING_KEYS = Object.keys(DESKTOP_SHELL_STRINGS) as (keyof typeof DESKTOP_SHELL_STRINGS)[]
 
 // What the page sends main: the UI language and its text per key, plural keys in every form the language selects
 // (`shellSignOutUploadingDetail_few`). Main falls back to English for any key it lacks.

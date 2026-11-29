@@ -1,0 +1,353 @@
+import type * as sdk from "@filen/sdk-rs"
+import {
+	type BlockedUsers,
+	chatMessageNotification,
+	contactDisplayName,
+	deriveBlockedUsers,
+	EMPTY_BLOCKED_USERS,
+	type NotificationChat,
+	type NotificationContent,
+	type NotificationMessage
+} from "@filen/shared/chatNotification"
+import {
+	type FromNative,
+	NOTIFICATION_TEXT_MAX_LENGTH,
+	type NativeNotificationsConfig,
+	type NativeNotificationTarget
+} from "../shared/nativeProtocol.ts"
+
+// The desktop app's chat and contact notifications, raised from the host's socket so no page has to stay alive for
+// them. Main shows them (window focus, the sound pref, the click); the host decides whether a message is worth one and
+// words it, with the rule the page used (@filen/shared/chatNotification). Chats and blocked contacts are read once,
+// lazily before the first message that needs them, and again only after a sign that they may have changed: a
+// reconnect, main's "stale" (the window was focused, where the user mutes and blocks) or a message for an unknown
+// chat. Logs never carry message text, names or ids.
+
+// The socket events read: messages and contact requests, and what changes a known chat.
+export const NOTIFICATION_EVENT_TYPES = [
+	"authSuccess",
+	"chatMessageNew",
+	"chatConversationsNew",
+	"chatConversationDeleted",
+	"chatConversationNameEdited",
+	"chatConversationParticipantNew",
+	"chatConversationParticipantLeft",
+	"contactRequestReceived"
+]
+
+export type NotifierClient = Pick<sdk.JsClient, "addEventListener" | "listChats" | "getBlockedContacts" | "toStringified">
+
+export type HostNotification = Extract<FromNative, { t: "notification" }>
+
+export interface NotifierDeps {
+	post(message: HostNotification): void
+	log: { info(message: string): void; warn(message: string): void }
+	describe(error: unknown): string
+}
+
+export interface Notifier {
+	// The config main sent last; null before it sent any.
+	configure(config: NativeNotificationsConfig): void
+	// The client the listener runs on, once it exists.
+	attach(client: NotifierClient): void
+	// The chats or blocked contacts may have changed: read them again before the next message.
+	stale(): void
+	// Stops the listener for good (a shutdown, a revoked session).
+	stop(): void
+}
+
+// The Node-API chat as the shared rule reads it.
+export function notificationChat(chat: sdk.Chat): NotificationChat {
+	return {
+		name: chat.name,
+		participants: chat.participants,
+		muted: chat.muted,
+		lastFocus: chat.lastFocus,
+		undecryptable: chat.key === undefined
+	}
+}
+
+export function notificationMessage(message: sdk.ChatMessage): NotificationMessage {
+	return {
+		senderId: message.inner.senderId,
+		senderEmail: message.inner.senderEmail,
+		senderNickName: message.inner.senderNickName,
+		message: message.inner.message,
+		sentTimestamp: message.sentTimestamp
+	}
+}
+
+function clamp(text: string): string {
+	return text.length <= NOTIFICATION_TEXT_MAX_LENGTH ? text : text.slice(0, NOTIFICATION_TEXT_MAX_LENGTH)
+}
+
+function hostNotification(target: NativeNotificationTarget, content: NotificationContent): HostNotification {
+	return { t: "notification", target, title: clamp(content.title), body: clamp(content.body) }
+}
+
+export interface NotifierState {
+	userId: bigint | undefined
+	chats: Map<string, sdk.Chat>
+	blocked: BlockedUsers
+}
+
+// A chat message's notification, or null: the adapter from the Node-API event to the shared rule.
+export function chatNotificationFor(
+	message: sdk.ChatMessage,
+	state: NotifierState,
+	config: NativeNotificationsConfig
+): HostNotification | null {
+	if (!config.chat) {
+		return null
+	}
+
+	const chat = state.chats.get(message.chat)
+	const content = chatMessageNotification(
+		notificationMessage(message),
+		chat === undefined ? undefined : notificationChat(chat),
+		state.userId,
+		state.blocked,
+		config.labels
+	)
+
+	return content === null ? null : hostNotification({ kind: "chat", chat: message.chat }, content)
+}
+
+export function contactNotificationFor(request: sdk.ContactRequestReceived, config: NativeNotificationsConfig): HostNotification | null {
+	if (!config.contact) {
+		return null
+	}
+
+	return hostNotification(
+		{ kind: "contactRequest", uuid: request.uuid },
+		{
+			title: config.labels.contactRequestTitle,
+			body: contactDisplayName({ email: request.senderEmail, nickName: request.senderNickName })
+		}
+	)
+}
+
+// Applies a chat event that changes what is known of a chat; true when it was one.
+export function applyChatChange(event: sdk.ChatEvent, state: NotifierState): boolean {
+	switch (event.tag) {
+		case "ConversationsNew": {
+			const chat = event.inner[0].chat
+
+			state.chats.set(chat.uuid, chat)
+
+			return true
+		}
+		case "ConversationDeleted":
+			state.chats.delete(event.inner[0].uuid)
+
+			return true
+		case "ConversationNameEdited": {
+			const { chat: uuid, newName } = event.inner[0]
+			const chat = state.chats.get(uuid)
+
+			if (chat !== undefined && newName.tag === "Decrypted") {
+				state.chats.set(uuid, { ...chat, name: newName.inner[0] })
+			}
+
+			return true
+		}
+		case "ConversationParticipantNew": {
+			const { chat: uuid, participant } = event.inner[0]
+			const chat = state.chats.get(uuid)
+
+			if (chat !== undefined) {
+				state.chats.set(uuid, {
+					...chat,
+					participants: [...chat.participants.filter(p => p.userId !== participant.userId), participant]
+				})
+			}
+
+			return true
+		}
+		case "ConversationParticipantLeft": {
+			const { uuid, userId } = event.inner[0]
+			const chat = state.chats.get(uuid)
+
+			if (userId === state.userId) {
+				state.chats.delete(uuid)
+			} else if (chat !== undefined) {
+				state.chats.set(uuid, { ...chat, participants: chat.participants.filter(p => p.userId !== userId) })
+			}
+
+			return true
+		}
+		default:
+			return false
+	}
+}
+
+function wanted(config: NativeNotificationsConfig | null): boolean {
+	return config !== null && (config.chat || config.contact)
+}
+
+export function createNotifier(deps: NotifierDeps): Notifier {
+	let config: NativeNotificationsConfig | null = null
+	let client: NotifierClient | null = null
+	let stopped = false
+	// The registration in flight or held; the handle is kept so it is not collected (that unregisters it).
+	let listening: { abort: AbortController; handle: sdk.ListenerHandle | null } | null = null
+	const state: NotifierState = { userId: undefined, chats: new Map(), blocked: EMPTY_BLOCKED_USERS }
+	let fresh = false
+	let refreshing: Promise<void> | null = null
+
+	function refresh(current: NotifierClient): Promise<void> {
+		refreshing ??= (async () => {
+			try {
+				state.userId ??= (await current.toStringified()).userId
+
+				const [chats, blocked] = await Promise.all([current.listChats(), current.getBlockedContacts()])
+
+				state.chats = new Map(chats.map(chat => [chat.uuid, chat]))
+				state.blocked = blocked.length === 0 ? EMPTY_BLOCKED_USERS : deriveBlockedUsers(blocked)
+				fresh = true
+			} catch (error) {
+				// The next message tries again; this one is decided on what is known.
+				deps.log.warn(`notifications: chats not read: ${deps.describe(error)}`)
+			} finally {
+				refreshing = null
+			}
+		})()
+
+		return refreshing
+	}
+
+	async function onMessage(current: NotifierClient, message: sdk.ChatMessage): Promise<void> {
+		// Own messages need no chat list: the cheap check first, once the account is known.
+		if (state.userId !== undefined && message.inner.senderId === state.userId) {
+			return
+		}
+
+		if (!fresh || !state.chats.has(message.chat)) {
+			await refresh(current)
+		}
+
+		if (listening === null || config === null) {
+			return
+		}
+
+		const notification = chatNotificationFor(message, state, config)
+
+		if (notification !== null) {
+			deps.post(notification)
+		}
+	}
+
+	function onEvent(current: NotifierClient, event: sdk.SocketEvent): void {
+		if (listening === null || config === null) {
+			return
+		}
+
+		switch (event.tag) {
+			case "AuthSuccess":
+				// A reconnect: what changed while it was down was not heard.
+				fresh = false
+
+				return
+			case "Chat": {
+				const inner = event.inner[0].inner
+
+				if (inner.tag === "MessageNew") {
+					void onMessage(current, inner.inner[0].msg)
+				} else {
+					applyChatChange(inner, state)
+				}
+
+				return
+			}
+			case "Contact": {
+				const inner = event.inner[0].inner
+
+				if (inner.tag === "ContactRequestReceived") {
+					const notification = contactNotificationFor(inner.inner[0], config)
+
+					if (notification !== null) {
+						deps.post(notification)
+					}
+				}
+
+				return
+			}
+			default:
+				return
+		}
+	}
+
+	function stopListening(): void {
+		if (listening === null) {
+			return
+		}
+
+		listening.abort.abort()
+		listening.handle?.uniffiDestroy()
+		listening = null
+		// Not heard while off: read again once on.
+		fresh = false
+		deps.log.info("notifications: listener stopped")
+	}
+
+	function startListening(current: NotifierClient): void {
+		const registration: { abort: AbortController; handle: sdk.ListenerHandle | null } = {
+			abort: new AbortController(),
+			handle: null
+		}
+
+		listening = registration
+		current
+			.addEventListener(
+				{
+					onEvent: event => {
+						onEvent(current, event)
+					}
+				},
+				NOTIFICATION_EVENT_TYPES,
+				{ signal: registration.abort.signal }
+			)
+			.then(
+				handle => {
+					if (listening === registration) {
+						registration.handle = handle
+						deps.log.info("notifications: listener started")
+					} else {
+						handle.uniffiDestroy()
+					}
+				},
+				(error: unknown) => {
+					if (listening === registration) {
+						listening = null
+						deps.log.warn(`notifications: listener not started: ${deps.describe(error)}`)
+					}
+				}
+			)
+	}
+
+	function apply(): void {
+		if (stopped || client === null || !wanted(config)) {
+			stopListening()
+		} else if (listening === null) {
+			startListening(client)
+		}
+	}
+
+	return {
+		configure: next => {
+			config = next
+			apply()
+		},
+		attach: next => {
+			client = next
+			apply()
+		},
+		stale: () => {
+			fresh = false
+		},
+		stop: () => {
+			stopped = true
+			apply()
+		}
+	}
+}

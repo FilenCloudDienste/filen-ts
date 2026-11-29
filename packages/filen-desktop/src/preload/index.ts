@@ -10,6 +10,7 @@ import type {
 	DesktopMenuAction,
 	DesktopMountsOverview,
 	DesktopMountsStats,
+	DesktopNotificationTarget,
 	DesktopPlatform,
 	DesktopSyncActivity,
 	DesktopSyncOverview,
@@ -66,6 +67,23 @@ const menuActionListeners = new Set<(action: DesktopMenuAction) => void>()
 ipcRenderer.on(CHANNELS.menuAction, (_event, action: DesktopMenuAction) => {
 	for (const listener of menuActionListeners) {
 		listener(action)
+	}
+})
+
+// A clicked notification can arrive before the page listens (it may have just been created for it); the last one is
+// delivered on subscribing.
+let pendingNotification: DesktopNotificationTarget | null = null
+const notificationListeners = new Set<(target: DesktopNotificationTarget) => void>()
+
+ipcRenderer.on(CHANNELS.notificationOpen, (_event, target: DesktopNotificationTarget) => {
+	if (notificationListeners.size === 0) {
+		pendingNotification = target
+
+		return
+	}
+
+	for (const listener of notificationListeners) {
+		listener(target)
 	}
 })
 
@@ -406,6 +424,21 @@ const bridge: DesktopBridge = {
 
 			return () => {
 				updateReadyListeners.delete(callback)
+			}
+		},
+		onOpenNotification: callback => {
+			notificationListeners.add(callback)
+
+			const pending = pendingNotification
+
+			pendingNotification = null
+
+			if (pending !== null) {
+				callback(pending)
+			}
+
+			return () => {
+				notificationListeners.delete(callback)
 			}
 		},
 		installUpdate: () => {

@@ -38,13 +38,14 @@ import type {
 	DesktopMediaTransport,
 	DesktopMenuAction,
 	DesktopMountsRole,
+	DesktopNotificationTarget,
 	DesktopPlatform,
 	DesktopSyncHostState,
 	WindowState
 } from "@filen/shared/desktop"
 import { desktopPinSchema } from "@filen/shared/desktopLock"
 import { CHANNELS } from "../shared/channels.ts"
-import type { NativeAggregate } from "../shared/nativeProtocol.ts"
+import type { FromNative, NativeAggregate } from "../shared/nativeProtocol.ts"
 import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
@@ -141,7 +142,8 @@ import { bakedRcloneSha256, rclonePaths } from "./mounts/rclonePath.ts"
 import { createMountsService } from "./mounts/service.ts"
 import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
-import { anyDemand, createNativeSupervisor } from "./native/supervisor.ts"
+import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
+import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
 import { classifyNavigation, isTrustedSender } from "./navigation.ts"
 import { isPermissionAllowed } from "./permissions.ts"
@@ -617,11 +619,18 @@ const nativeSupervisor = createNativeSupervisor({
 			async () => (await syncStoreFor(userId)).hasPairs(),
 			async () => (await migrationStash.pending(userId, "sync")) !== undefined,
 			async () => (await mountsStoreFor(userId)).anyEnabled(),
-			() => legacyMounts.wanted(userId)
+			() => legacyMounts.wanted(userId),
+			() => notificationsDemand(currentPrefs(), isLocked())
 		]),
 	speed: async () => (await prefsLoading).get().speed,
 	log: { info, warn },
 	onMessage: (message, userId) => {
+		if (message.t === "notification") {
+			showChatNotification(message)
+
+			return
+		}
+
 		if (message.t === "transfers") {
 			transfersService.nativeEvent(message, userId)
 
@@ -1426,17 +1435,7 @@ function scheduleIdleDestroy(): void {
 		return
 	}
 
-	const idle = () => {
-		const { chatNotifications, contactNotifications } = currentPrefs()
-
-		return idleDestroyDue({
-			visible: window.isVisible(),
-			current: mainWindow === window,
-			unloadHolds,
-			audioPlaying,
-			socketNotifications: chatNotifications || contactNotifications
-		})
-	}
+	const idle = () => idleDestroyDue({ visible: window.isVisible(), current: mainWindow === window, unloadHolds, audioPlaying })
 
 	if (!idle()) {
 		return
@@ -1460,6 +1459,7 @@ function lockChanged(): void {
 	lockInactivity.rearm()
 	applyMenu()
 	applyTrayMenu()
+	applyNotifications()
 }
 
 function lockNow(): void {
@@ -1591,6 +1591,11 @@ function createWindow(): void {
 		if (pendingExplorerCommand !== null) {
 			window.webContents.send(CHANNELS.explorerCommand, pendingExplorerCommand)
 			pendingExplorerCommand = null
+		}
+
+		if (pendingNotificationTarget !== null) {
+			window.webContents.send(CHANNELS.notificationOpen, pendingNotificationTarget)
+			pendingNotificationTarget = null
 		}
 	})
 
@@ -1855,6 +1860,65 @@ function openSyncPair(pairId: string): void {
 	} else {
 		pendingOpenPair = pairId
 	}
+}
+
+// A clicked chat or contact notification's target, to open once the page has loaded.
+let pendingNotificationTarget: DesktopNotificationTarget | null = null
+// The chat and contact notifications shown, by tag; held so they are not collected before they are clicked.
+const chatNotificationsShown = new Map<string, Notification>()
+// Whether the host was last told to raise any: a change is a change of demand.
+let notificationsWanted: boolean | null = null
+
+// What the host raises follows the prefs, the lock and the UI language.
+function applyNotifications(): void {
+	const config = notificationsConfig(currentPrefs(), isLocked(), shellText)
+	const wanted = config.chat || config.contact
+
+	nativeSupervisor.setNotifications(config)
+
+	if (started && wanted !== notificationsWanted) {
+		notificationsWanted = wanted
+		nativeSupervisor.ensure(wanted ? "notifications on" : "notifications off")
+	}
+}
+
+function openNotificationTarget(target: DesktopNotificationTarget): void {
+	const contents = mainWindow?.webContents
+
+	if (contents !== undefined && !contents.isLoading()) {
+		contents.send(CHANNELS.notificationOpen, target)
+	} else {
+		pendingNotificationTarget = target
+	}
+}
+
+// A chat message or contact request the host raised, as the page showed them: only while the user is elsewhere, with
+// that kind's pref on and the app unlocked; one per chat or request, replacing the one before.
+function showChatNotification(message: Extract<FromNative, { t: "notification" }>): void {
+	const prefs = currentPrefs()
+
+	if (!showsNotification(message.target, prefs, isLocked(), BrowserWindow.getFocusedWindow() !== null) || !Notification.isSupported()) {
+		return
+	}
+
+	const tag = notificationTag(message.target)
+	const opens = notificationOpens(message.target)
+	const shown = new Notification({ title: message.title, body: message.body, silent: !prefs.notificationSound })
+	const forget = () => {
+		if (chatNotificationsShown.get(tag) === shown) {
+			chatNotificationsShown.delete(tag)
+		}
+	}
+
+	chatNotificationsShown.get(tag)?.close()
+	chatNotificationsShown.set(tag, shown)
+	shown.on("click", () => {
+		forget()
+		showWindow()
+		openNotificationTarget(opens)
+	})
+	shown.on("close", forget)
+	shown.show()
 }
 
 // Sync and mount alerts, only while the user is elsewhere and wants them.
@@ -2174,6 +2238,8 @@ if (!instanceLock.held) {
 		fileLog.flushSync()
 	})
 	app.on("browser-window-focus", () => {
+		// The page is where chats are muted and contacts blocked: the host reads them again before its next notification.
+		nativeSupervisor.notificationsStale()
 		nativeSupervisor.ensure("focus")
 	})
 	app.on("activate", showWindow)
@@ -2298,6 +2364,8 @@ if (!instanceLock.held) {
 			nativeSupervisor.setSpeed(next.speed)
 		}
 
+		applyNotifications()
+
 		return next
 	})
 
@@ -2417,6 +2485,7 @@ if (!instanceLock.held) {
 		applyTray()
 		applyTrayMenu()
 		applyBadge()
+		applyNotifications()
 	})
 
 	ipcMain.on(CHANNELS.setMenuShortcuts, (event, payload: unknown) => {
@@ -2677,6 +2746,8 @@ if (!instanceLock.held) {
 
 			started = true
 			startup.resolve()
+			// Before the first start, so a host started for notifications alone raises them from the beginning.
+			applyNotifications()
 			nativeSupervisor.ensure("launch")
 			// Windows: the roots an earlier run left go before the launch registers anything.
 			if (PLATFORM === "win32") {

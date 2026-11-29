@@ -29,13 +29,12 @@ describe("closeAction", () => {
 
 describe("keepsRendererAlive", () => {
 	it("lets an idle page go", () => {
-		expect(keepsRendererAlive({ unloadHolds: 0, audioPlaying: false, socketNotifications: false })).toBe(false)
+		expect(keepsRendererAlive({ unloadHolds: 0, audioPlaying: false })).toBe(false)
 	})
 
 	it.each([
-		{ unloadHolds: 2, audioPlaying: false, socketNotifications: false },
-		{ unloadHolds: 0, audioPlaying: true, socketNotifications: false },
-		{ unloadHolds: 0, audioPlaying: false, socketNotifications: true }
+		{ unloadHolds: 2, audioPlaying: false },
+		{ unloadHolds: 0, audioPlaying: true }
 	])("keeps %o", state => {
 		expect(keepsRendererAlive(state)).toBe(true)
 	})
@@ -120,7 +119,7 @@ describe("acquireInstanceLock", () => {
 })
 
 describe("idleDestroyDue", () => {
-	const hidden = { visible: false, current: true, unloadHolds: 0, audioPlaying: false, socketNotifications: false }
+	const hidden = { visible: false, current: true, unloadHolds: 0, audioPlaying: false }
 
 	it("destroys a hidden window with an idle page", () => {
 		expect(idleDestroyDue(hidden)).toBe(true)
@@ -135,7 +134,6 @@ describe("idleDestroyDue", () => {
 		["shown again", { visible: true }],
 		["started audio", { audioPlaying: true }],
 		["holds an unload", { unloadHolds: 1 }],
-		["owns the notification socket", { socketNotifications: true }],
 		["was replaced", { current: false }]
 	])("keeps the page at fire time when it %s", (_label, change) => {
 		expect(idleDestroyDue(hidden)).toBe(true)

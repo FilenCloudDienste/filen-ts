@@ -1,17 +1,8 @@
 import { useEffect } from "react"
-import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
-import { contactDisplayName, deriveBlockedUsers, EMPTY_BLOCKED_USERS } from "@filen/shared"
-import { registerSocketHandler } from "@/lib/sdk/socket"
 import { desktopBridge } from "@/lib/desktop"
-import { accountQueryGet } from "@/queries/account"
-import { chatsQueryGet } from "@/features/chats/queries/chats"
-import { contactsQueryGet } from "@/features/contacts/queries/contacts"
-import type { TypedChatSocketEvent } from "@/features/chats/lib/socketHandlers"
-import { chatMessageNotification, type NotificationContent } from "@/features/desktop/lib/notifications"
-import { loadDesktopPrefs, useDesktopPrefs } from "@/features/desktop/lib/prefs"
-import { isDesktopLocked } from "@/features/desktop/lib/lock"
+import { loadDesktopPrefs } from "@/features/desktop/lib/prefs"
 import { reportAssistantHidden, reportMediaTransport, reportSmoothTransitions } from "@/features/desktop/lib/mediaTransport"
 import { performLogout } from "@/features/shell/lib/performLogout"
 import { loadSync } from "@/features/sync/lib/syncStore"
@@ -24,36 +15,10 @@ import { i18n } from "@/lib/i18n"
 // One prompt however often main reports the same download (each page load hears it again).
 const UPDATE_TOAST_ID = "desktop-update"
 
-// OS notifications only while the user is elsewhere, only with that kind's pref on, and never while the app is locked
-// (they would show message text the lock hides). A tag replaces the previous notification for the same chat instead of
-// stacking a burst; the sound is the OS default one, when wanted.
-function notify(kind: "chat" | "contact", content: NotificationContent, tag: string, open: () => void): void {
-	const prefs = useDesktopPrefs.getState().prefs
-
-	if (
-		prefs === null ||
-		!(kind === "chat" ? prefs.chatNotifications : prefs.contactNotifications) ||
-		document.hasFocus() ||
-		Notification.permission !== "granted" ||
-		isDesktopLocked()
-	) {
-		return
-	}
-
-	const notification = new Notification(content.title, { body: content.body, tag, silent: !prefs.notificationSound })
-
-	notification.onclick = () => {
-		desktopBridge()?.showWindow()
-		open()
-	}
-}
-
-// Desktop-only duties of the authed shell: notifications for new chat messages and contact requests, which come
-// from this page's socket (main has none yet, so the shell keeps a hidden window's page alive while they are on),
-// the sync overview and the sign-out after a revoked session, and the prompt to restart into a downloaded update. Mounted by appShell only with the desktop bridge. Renders
-// nothing.
+// Desktop-only duties of the authed shell: opening what a clicked chat or contact notification names (the native
+// host raises them, with or without this page), the sync overview and the sign-out after a revoked session, and the
+// prompt to restart into a downloaded update. Mounted by appShell only with the desktop bridge. Renders nothing.
 export function DesktopHost(): null {
-	const { t } = useTranslation(["chats", "contacts", "common"])
 	const navigate = useNavigate()
 
 	// Kept loaded: the upload pickers choose between the native dialog and the page's input from it, within the click.
@@ -61,11 +26,6 @@ export function DesktopHost(): null {
 
 	useEffect(() => {
 		void loadDesktopPrefs()
-
-		// The shell grants it without asking; "default" only means nothing asked yet.
-		if (Notification.permission === "default") {
-			void Notification.requestPermission()
-		}
 	}, [])
 
 	// The macOS Controls menu and the tray offer the audio player's transport while it has a queue, Smooth Transitions
@@ -129,51 +89,14 @@ export function DesktopHost(): null {
 	}, [])
 
 	useEffect(() => {
-		const unregisterChat = registerSocketHandler("chat", (event: TypedChatSocketEvent) => {
-			if (event.inner.type !== "messageNew") {
-				return
-			}
-
-			const message = event.inner.msg
-			const blocked = contactsQueryGet()?.blocked
-			const content = chatMessageNotification(
-				message,
-				chatsQueryGet()?.find(chat => chat.uuid === message.chat),
-				accountQueryGet()?.id,
-				blocked === undefined || blocked.length === 0 ? EMPTY_BLOCKED_USERS : deriveBlockedUsers(blocked),
-				{
-					undecryptableChat: t("chats:chatUndecryptable"),
-					soloFallback: t("chats:chatJustYou"),
-					undecryptableMessage: t("chats:chatMessageUndecryptable")
-				}
-			)
-
-			if (content !== null) {
-				notify("chat", content, message.chat, () => {
-					void navigate({ to: "/chats/$uuid", params: { uuid: message.chat } })
-				})
+		return desktopBridge()?.app.onOpenNotification(target => {
+			if (target.kind === "chat") {
+				void navigate({ to: "/chats/$uuid", params: { uuid: target.chat } })
+			} else {
+				void navigate({ to: "/contacts/$section", params: { section: "requests" } })
 			}
 		})
-
-		const unregisterContact = registerSocketHandler("contact", event => {
-			notify(
-				"contact",
-				{
-					title: t("contacts:contactsRequestNotificationTitle"),
-					body: contactDisplayName({ email: event.inner.senderEmail, nickName: event.inner.senderNickName })
-				},
-				`contact-request-${event.inner.uuid}`,
-				() => {
-					void navigate({ to: "/contacts/$section", params: { section: "requests" } })
-				}
-			)
-		})
-
-		return () => {
-			unregisterChat()
-			unregisterContact()
-		}
-	}, [navigate, t])
+	}, [navigate])
 
 	return null
 }

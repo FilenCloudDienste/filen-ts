@@ -27,6 +27,7 @@ import { openEngine } from "./engine.ts"
 import { classify } from "./errors.ts"
 import { createBinaryCheck, runProgram } from "./mounts/binaryCheck.ts"
 import { classifyMounts } from "./mounts/errors.ts"
+import { createNotifier } from "./notifications.ts"
 import { createMountsHost, type MountsHost, type MountsOpHandlers } from "./mounts/host.ts"
 import { createHostEngine, type HostEngine, type OpHandlers, toNativePair } from "./ops.ts"
 import { createPlanRegistry } from "./plans.ts"
@@ -138,6 +139,13 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 	}
 
+	// Chat and contact notifications from the sync client's socket, as main configures them.
+	const notifier = createNotifier({
+		post,
+		log,
+		describe: error => (sdk === null ? String(error) : describe(classify(sdk, error)))
+	})
+
 	// Read through a call: the phase changes in other handlers while init awaits.
 	function stopping(): boolean {
 		return phase === "stopping"
@@ -162,6 +170,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 	function authRevoked(): void {
 		if (!revoked) {
 			revoked = true
+			notifier.stop()
 			console.error("the server rejected the session")
 			post({ t: "authRevoked" })
 		}
@@ -206,6 +215,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		const sessionClient = clients.sync
 
 		client = sessionClient
+		notifier.attach(sessionClient)
 		speed = createSpeedApplier(clients, message.speed, log)
 
 		const bindings = transferBindings(addon, clients.transfers)
@@ -429,6 +439,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 
 		phase = "stopping"
 		console.log("shutting down")
+		notifier.stop()
 		abort.abort()
 		transfers?.registry.abortAll()
 		feed?.stop()
@@ -487,6 +498,15 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			// Before init built the clients there is nothing to apply it to: main sends it only after init.
 			case "speed":
 				void speed?.apply(message.speed)
+
+				return
+			// Kept until init built the client, then applied to it.
+			case "notifications":
+				notifier.configure(message.config)
+
+				return
+			case "notificationsStale":
+				notifier.stale()
 
 				return
 			case "shutdown":
