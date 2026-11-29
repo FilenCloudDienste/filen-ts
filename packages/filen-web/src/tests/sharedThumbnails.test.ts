@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { File as SdkFile, SharedFile, SharingRole, UuidStr } from "@filen/sdk-rs"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 
 // End to end over the REAL decision code — thumbnailCategory, the thumbnail service, the registered
 // sdk generator and download.ts's narrowToAnyFile — with only the worker boundary and browser-only
@@ -13,6 +13,7 @@ const { makeSdkThumbnailMock, storeThumbnailMock } = vi.hoisted(() => ({
 	storeThumbnailMock: vi.fn<(uuid: string, bytes: Uint8Array) => Promise<void>>()
 }))
 
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({ thumbnailSdk: { makeThumbnail: makeSdkThumbnailMock, makeThumbnailFromFile: vi.fn() } }))
 vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: {
 		makeSdkThumbnail: makeSdkThumbnailMock,

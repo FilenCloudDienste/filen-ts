@@ -1,6 +1,7 @@
 import * as Comlink from "comlink"
 import type { AnyFile } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
+import { thumbnailSdk } from "@/lib/sdk/thumbnailSdk"
 import { log } from "@/lib/log"
 import { readThumbnailBlob } from "@/features/drive/lib/thumbCache"
 import { readStoreBlob } from "@/lib/storage/opfsBlobStore"
@@ -9,7 +10,7 @@ import { SAMPLE_HEIGHT, SAMPLE_WIDTH, fitMode, isDark, sampleOf, type FrameSampl
 import { RankedGate } from "@/features/drive/lib/rankedGate"
 import { onAbort } from "@/lib/abort"
 import { SharedWork } from "@/lib/sharedWork"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import type { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import { artRecords } from "@/features/videos/lib/records"
 import { ART_STORE, artKey, type ArtSlotCode } from "@/features/videos/lib/artStore.logic"
@@ -572,9 +573,9 @@ export async function measureImage(blob: Blob): Promise<MeasuredImage | null> {
 
 export const artLoader = new ArtLoader({
 	makeArt: (file, range, box, token) =>
-		sdkApi.makeArtFromRange(file, range, { maxWidth: box.width, maxHeight: box.height, lossyQuality: ART_LOSSY_QUALITY }, token),
+		thumbnailSdk.makeArtFromRange(file, range, { maxWidth: box.width, maxHeight: box.height, lossyQuality: ART_LOSSY_QUALITY }, token),
 	cancel: token => {
-		void sdkApi.cancelPreviewDownload(token)
+		thumbnailSdk.cancel(token)
 	},
 	storeArt: (key, bytes) => sdkApi.storeArt(key, Comlink.transfer(bytes, [bytes.buffer])),
 	readArt: key => readStoreBlob(ART_STORE, key),

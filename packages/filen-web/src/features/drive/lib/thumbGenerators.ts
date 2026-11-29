@@ -3,6 +3,7 @@ import * as Comlink from "comlink"
 import { onlineManager } from "@tanstack/react-query"
 import type { AnyFile, File as SdkFile } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
+import { thumbnailSdk } from "@/lib/sdk/thumbnailSdk"
 import { runOp } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
@@ -45,7 +46,7 @@ import { onAbort } from "@/lib/abort"
 import { SAMPLE_HEIGHT, SAMPLE_WIDTH, isDark, meanLuma } from "@/lib/media/framePick.logic"
 import { allowedMediaContentType } from "@/features/preview/lib/mediaType"
 import { driveItemMime, narrowItem, type BaseFileItem, type DriveItem } from "@/features/drive/lib/item"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import { getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker } from "pdfjs-dist"
 import { openPdf, PdfReadError, type PdfDocument, type PdfJs, type PdfSource } from "@filen/office/dom/pdf"
 import { BLOCK_BYTES, ReadBudgetError, type ProbeTier, type VideoProbe } from "@filen/shared/videos"
@@ -118,9 +119,9 @@ export const DRIVE_THUMB_READERS: ThumbByteReaders = {
 	readFileBytesRange: (file, start, end, token) => sdkApi.readFileBytesRange(file, start, end, token),
 	readVideoProbe: (file, uuid, tier, token) => sdkApi.readVideoProbe(file, uuid, tier, token),
 	openRangePort: (port, file, token) => sdkApi.openRangePort(port, file, token),
-	makeSdkThumbnail: (file, maxWidth, maxHeight, lossyQuality) => sdkApi.makeSdkThumbnail(file, maxWidth, maxHeight, lossyQuality),
+	makeSdkThumbnail: (file, maxWidth, maxHeight, lossyQuality) => thumbnailSdk.makeThumbnail(file, maxWidth, maxHeight, lossyQuality),
 	makeSdkThumbnailFromFile: (file, maxWidth, maxHeight, lossyQuality) =>
-		sdkApi.makeSdkThumbnailFromFile(file, maxWidth, maxHeight, lossyQuality),
+		thumbnailSdk.makeThumbnailFromFile(file, maxWidth, maxHeight, lossyQuality),
 	keyframeRecords: () => ({ probes: probeRecords, hints: frameHints })
 }
 
@@ -287,7 +288,7 @@ export function warmUploadThumbnail(uploaded: SdkFile, file: File): void {
 	// In an image generation slot: it takes the SDK's decoder exactly as the drive-side arm would.
 	seedThumbnail(item, () =>
 		withGenerationSlot("sdk", async (): Promise<ThumbSeedResult> => {
-			const result = await sdkApi.makeSdkThumbnailFromFile(file, THUMB_MAX_DIM, THUMB_SDK_MAX_HEIGHT, THUMB_SDK_LOSSY_QUALITY)
+			const result = await thumbnailSdk.makeThumbnailFromFile(file, THUMB_MAX_DIM, THUMB_SDK_MAX_HEIGHT, THUMB_SDK_LOSSY_QUALITY)
 
 			if (result.type === "thumbnail") {
 				return { type: "bytes", bytes: result.bytes }

@@ -34,7 +34,6 @@ import {
 	DEFAULT_TRANSFER_PREFERENCES,
 	rememberAppliedTransferConfig
 } from "@/features/settings/lib/transferConfig"
-import { SDK_THUMBNAIL_DECODES } from "@/features/drive/lib/thumbnails.logic"
 import { getArchivePreferences, buildArchiveClientConfig, DEFAULT_ARCHIVE_PREFERENCES } from "@/features/settings/lib/archiveConfig"
 import { loadOfficeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { loadRibbonCollapsed } from "@/features/office/lib/ribbonSettings"
@@ -289,7 +288,7 @@ export async function bootSdk(): Promise<void> {
 			])
 
 			rememberAppliedTransferConfig(transfer)
-			await sdkApi.setClientConfig({ ...transfer, ...archive, thumbnailDecodeConcurrency: SDK_THUMBNAIL_DECODES })
+			await sdkApi.setClientConfig({ ...transfer, ...archive })
 		} catch (e) {
 			log.warn("boot", "failed to apply client config; using defaults", e)
 		}

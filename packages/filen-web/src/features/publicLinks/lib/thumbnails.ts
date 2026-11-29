@@ -3,6 +3,7 @@ import { thumbGeneratorsWith, type ThumbByteReaders } from "@/features/drive/lib
 import type { ThumbnailSource } from "@/features/drive/lib/thumbnailSource"
 import { linkFrameHints, linkProbeRecords } from "@/features/videos/lib/records"
 import { sdkApi } from "@/lib/sdk/client"
+import { thumbnailSdk } from "@/lib/sdk/thumbnailSdk"
 import { previewCacheScope } from "@/features/preview/lib/accessMode"
 import { deleteLinkThumbnail, readLinkThumbnail, storeLinkThumbnail } from "@/features/publicLinks/lib/thumbCache"
 
@@ -17,9 +18,9 @@ export const LINK_THUMB_READERS: ThumbByteReaders = {
 	readVideoProbe: (file, _uuid, tier, token) => sdkApi.readLinkedVideoProbeAnon(file, tier, token),
 	openRangePort: (port, file, token) => sdkApi.openLinkedRangePortAnon(port, file, token),
 	makeSdkThumbnail: (file, maxWidth, maxHeight, lossyQuality) =>
-		sdkApi.makeLinkedSdkThumbnailAnon(file, maxWidth, maxHeight, lossyQuality),
+		thumbnailSdk.makeLinkedThumbnail(file, maxWidth, maxHeight, lossyQuality),
 	makeSdkThumbnailFromFile: (file, maxWidth, maxHeight, lossyQuality) =>
-		sdkApi.makeLinkedSdkThumbnailFromFileAnon(file, maxWidth, maxHeight, lossyQuality),
+		thumbnailSdk.makeLinkedThumbnailFromFile(file, maxWidth, maxHeight, lossyQuality),
 	keyframeRecords: () => ({ probes: linkProbeRecords, hints: linkFrameHints })
 }
 

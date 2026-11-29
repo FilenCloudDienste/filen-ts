@@ -29,6 +29,7 @@ const { stored, makeLinkedSdkThumbnailAnon, downloadLinkedFileBytesAnon } = vi.h
 	}
 })
 
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({ thumbnailSdk: { makeLinkedThumbnail: makeLinkedSdkThumbnailAnon } }))
 vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: {
 		makeLinkedSdkThumbnailAnon,

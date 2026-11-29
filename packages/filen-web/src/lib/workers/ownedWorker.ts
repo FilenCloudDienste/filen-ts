@@ -165,8 +165,14 @@ export function useOwnedWorker<Api>(create: () => Worker, key: string, label: st
 
 // Stateless request/response workers: idle out after `idleMs` with no call in flight, are terminated at sign-out even
 // while busy (calls in flight reject as cancelled), and a later call starts a fresh one. Each pool member is its own
-// instance with its own label. A call rejects once its worker is gone rather than hanging.
-export function statelessWorker<Api>(create: () => Worker, idleMs: number, label: string): IdleResource<WorkerHandle<Api>> {
+// instance with its own label. A call rejects once its worker is gone rather than hanging. `onEnd` hears each worker's
+// end, whatever ended it.
+export function statelessWorker<Api>(
+	create: () => Worker,
+	idleMs: number,
+	label: string,
+	onEnd?: (handle: WorkerHandle<Api>, reason: Error) => void
+): IdleResource<WorkerHandle<Api>> {
 	const started = new WeakMap<WorkerHandle<Api>, StartedWorker<Api>>()
 	const endings = new WeakMap<StartedWorker<Api>, Error>()
 	const stop = (worker: StartedWorker<Api>, reason: Error) => {
@@ -184,7 +190,10 @@ export function statelessWorker<Api>(create: () => Worker, idleMs: number, label
 			return worker
 		},
 		worker => {
-			worker.end(endings.get(worker) ?? workerEndedError(label, "idle"))
+			const reason = endings.get(worker) ?? workerEndedError(label, "idle")
+
+			worker.end(reason)
+			onEnd?.(worker.handle, reason)
 		},
 		idleMs
 	)

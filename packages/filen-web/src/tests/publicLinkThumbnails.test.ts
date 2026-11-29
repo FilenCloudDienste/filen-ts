@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { File as SdkFile } from "@filen/sdk-rs"
 import { narrowItem, type BaseFileItem } from "@/features/drive/lib/item"
 import type { ThumbGeneratorCategory } from "@/features/drive/lib/thumbnails"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import type { ProbeServiceDeps } from "@/features/videos/lib/probeService"
 import type { FrameGeneratorDeps } from "@/features/videos/lib/frames"
 import { testUuid } from "@/tests/support/uuid"
@@ -38,6 +38,14 @@ const { sdk } = vi.hoisted(() => ({
 	}
 }))
 
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({
+	thumbnailSdk: {
+		makeThumbnail: sdk.makeSdkThumbnail,
+		makeThumbnailFromFile: sdk.makeSdkThumbnailFromFile,
+		makeLinkedThumbnail: sdk.makeLinkedSdkThumbnailAnon,
+		makeLinkedThumbnailFromFile: sdk.makeLinkedSdkThumbnailFromFileAnon
+	}
+}))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
 vi.mock("@/features/drive/lib/thumbnails", () => ({
 	registerThumbGenerator: vi.fn(),

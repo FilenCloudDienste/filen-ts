@@ -188,16 +188,6 @@ describe("sdk worker whole-buffer preview reads", () => {
 		expect(signal?.aborted).toBe(false)
 	})
 
-	it("decodes bytes in hand through the linked unauth client", async () => {
-		fakeUnauth.makeThumbnailFromStream.mockResolvedValue({ type: "unsupported" })
-
-		await expect(api.makeLinkedSdkThumbnailFromFileAnon(new File([new Uint8Array(3)], "a.jpg"), 1, 1, 1)).resolves.toEqual({
-			type: "unsupported"
-		})
-		expect(fakeUnauth.makeThumbnailFromStream.mock.calls[0]?.[0]).toMatchObject({ knownSize: 3 })
-		expect(fakeClient.makeThumbnailFromStream).not.toHaveBeenCalled()
-	})
-
 	it("refuses to store a public link thumbnail outside a tab's directory", async () => {
 		await expect(api.storeLinkedThumbnail("../thumbnails", "u1", new Uint8Array(1))).rejects.toThrow()
 	})
@@ -347,49 +337,18 @@ describe("sdk worker preview cancels", () => {
 	})
 })
 
-describe("sdk worker artwork from a byte range", () => {
-	it("streams only the range into the decoder", async () => {
-		const jpeg = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 1]
-		const received: number[] = []
-
-		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [jpeg.slice(0, 5), jpeg.slice(5)]))
-		fakeClient.makeThumbnailFromStream.mockImplementation(async params => {
-			const reader = params.reader.getReader()
-
-			for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-				received.push(...chunk.value)
-			}
-
-			return { type: "thumbnail", thumbnail: { webpData: new Uint8Array([7]), width: 2, height: 3, fromEmbeddedPreview: false } }
-		})
-
-		const made = await api.makeArtFromRange(
-			fileOf(1000),
-			{ offset: 100, size: jpeg.length },
-			{ maxWidth: 342, maxHeight: 513, lossyQuality: 80 },
-			"art1"
-		)
-
-		expect(made).toMatchObject({ type: "thumbnail", width: 2, height: 3 })
-		expect(received).toEqual(jpeg)
-		expect(fakeClient.downloadFileToWriter.mock.calls[0]?.[0]).toMatchObject({ start: 100n, end: BigInt(100 + jpeg.length) })
-	})
-
-	it("answers notImage for bytes that are no image", async () => {
-		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [Array.from(text("<html>not a picture</html>"))]))
-		fakeClient.makeThumbnailFromStream.mockImplementation(async params => {
-			const reader = params.reader.getReader()
-
-			for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-				// Drains until the sniff errors the stream.
-			}
-
-			return { type: "unsupported" }
-		})
-
-		expect(
-			await api.makeArtFromRange(fileOf(1000), { offset: 0, size: 26 }, { maxWidth: 342, maxHeight: 513, lossyQuality: 80 }, "art2")
-		).toEqual({ type: "notImage" })
+// Decodes grow the wasm heap for good, so they run in the thumbnail SDK worker (thumbnailWorker.test.ts), never here.
+describe("sdk worker thumbnail decodes", () => {
+	it("exposes no decode", () => {
+		for (const method of [
+			"makeSdkThumbnail",
+			"makeSdkThumbnailFromFile",
+			"makeLinkedSdkThumbnailAnon",
+			"makeLinkedSdkThumbnailFromFileAnon",
+			"makeArtFromRange"
+		]) {
+			expect(method in api).toBe(false)
+		}
 	})
 })
 

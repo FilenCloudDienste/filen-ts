@@ -1,6 +1,9 @@
 import { onlineManager } from "@tanstack/react-query"
 import { InFlight } from "@filen/shared"
+import * as Comlink from "comlink"
 import { sdkApi } from "@/lib/sdk/client"
+import { thumbnailSdk } from "@/lib/sdk/thumbnailSdk"
+import { THUMB_MAX_DIM, THUMB_SDK_LOSSY_QUALITY } from "@/features/drive/lib/thumbnails.logic"
 import { rangeReads } from "@/lib/media/rangeReads"
 import { log } from "@/lib/log"
 import { defaultObjectUrlFns, type ObjectUrlFns } from "@/lib/objectUrl"
@@ -489,6 +492,19 @@ function considerOggVideo(track: QueueTrack, facts: OggVideoFacts): void {
 // decodingInfo's bitrate hint for a stream whose own the head does not state.
 const OGG_VIDEO_BITRATE_HINT = 2_000_000
 
+// An embedded cover, decoded by the thumbnail SDK for the SDK worker's metadata read (which stores the result); null
+// when it cannot be thumbnailed. The cover arrives transferred and goes on the same way.
+async function coverThumbnail(cover: Uint8Array): Promise<Uint8Array | null> {
+	const result = await thumbnailSdk.makeCoverThumbnail(
+		Comlink.transfer(cover, [cover.buffer]),
+		THUMB_MAX_DIM,
+		THUMB_MAX_DIM,
+		THUMB_SDK_LOSSY_QUALITY
+	)
+
+	return result.type === "thumbnail" ? Comlink.transfer(result.bytes, [result.bytes.buffer]) : null
+}
+
 export const trackMetadata = new TrackMetadataService({
 	onOggVideo: considerOggVideo,
 	onReset: () => {
@@ -497,7 +513,7 @@ export const trackMetadata = new TrackMetadataService({
 	// Downloads share the media features' range-read cap.
 	readRemote: (track, token, options) =>
 		rangeReads.run<AudioMetadataResult>(firstInLine, () =>
-			sdkApi.readAudioMetadata(track.file, track.uuid, track.mime, token, options)
+			sdkApi.readAudioMetadata(track.file, track.uuid, track.mime, token, options, Comlink.proxy(coverThumbnail))
 		),
 	cancelRead: token => {
 		void sdkApi.cancelPreviewDownload(token)

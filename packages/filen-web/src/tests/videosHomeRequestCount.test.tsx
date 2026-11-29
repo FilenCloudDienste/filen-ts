@@ -35,6 +35,9 @@ const { sdkApi, catalog, observers } = vi.hoisted(() => {
 	}
 })
 
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({
+	thumbnailSdk: { makeArtFromRange: sdkApi.makeArtFromRange, cancel: sdkApi.cancelPreviewDownload }
+}))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi }))
 vi.mock("@/features/videos/workers/frame.worker.ts?worker", () => ({ default: vi.fn() }))
 vi.mock("@/features/drive/lib/thumbCache", () => ({ readThumbnailBlob: () => Promise.resolve(null) }))

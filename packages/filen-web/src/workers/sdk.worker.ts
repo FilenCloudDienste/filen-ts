@@ -1,7 +1,6 @@
 /// <reference lib="webworker" />
 import * as Comlink from "comlink"
-import init, {
-	initThreadPool,
+import {
 	UnauthClient,
 	PauseSignal,
 	archiveDefaultName,
@@ -63,7 +62,6 @@ import init, {
 	type NoteType,
 	type DuplicateNoteResponse,
 	type AddTagToNoteResponse,
-	type MakeThumbnailInMemoryResult,
 	type EmbeddedPreviewResult,
 	type ManagedFuture,
 	type SocketEvent,
@@ -87,7 +85,7 @@ import init, {
 	type LockEvent,
 	type LockId
 } from "@filen/sdk-rs"
-import { InFlight, isUuid, nameCollisionKey, run, runEffect, runTimeout } from "@filen/shared"
+import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import {
 	compressReportToDTO,
@@ -129,7 +127,7 @@ import { isPhotoCandidate } from "@/features/photos/lib/predicate"
 import { slideKindOf } from "@/features/preview/lib/slideshow.logic"
 import { NO_HIDING, orderSlideshowFiles, type SlideshowOrderRules } from "@/features/preview/lib/slideshowOrder"
 import { FLAT_LISTING_KINDS, type FlatListingKind } from "@/features/drive/lib/flatListing"
-import { THUMB_CACHE_CAP, THUMB_MAX_DIM, THUMB_SDK_LOSSY_QUALITY, type ThumbnailCopy } from "@/features/drive/lib/thumbnails.logic"
+import { THUMB_CACHE_CAP, type ThumbnailCopy } from "@/features/drive/lib/thumbnails.logic"
 import {
 	DRIVE_THUMB_STORE,
 	copyThumbs,
@@ -158,7 +156,8 @@ import type { TransferClientConfig } from "@/features/settings/lib/transferConfi
 import { readAudioMetadata as parseAudioMetadata, type AudioMetadataDeps, type AudioMetadataResult } from "@/workers/audioMetadata"
 import { createMemorySink, toRawPreviewResult, type RawPreviewResult } from "@/features/preview/lib/rawPreview.logic"
 import { probeSource, probeVideo, type ProbeTier, type VideoProbe } from "@filen/shared/videos"
-import { asByteStream, imageSniffStream } from "@/lib/media/imageSniff"
+import { asByteStream } from "@/lib/media/imageSniff"
+import { clientFromStringified, compiledSdkModule, exposeWithErrorDTOs, initSdk, startThreadPool } from "@/workers/sdkRuntime"
 import { EarlyCancels } from "@/workers/earlyCancels"
 import { exposeRangePort } from "@/lib/media/rangePort"
 import { serveFileSyncRange } from "@/lib/media/syncRangeServe"
@@ -905,13 +904,14 @@ function serveOriginSyncRange(
 	}
 }
 
-// The shared frame of both audio-metadata entry points: the abort registry, the cover thumbnail's decode
-// and persist, and the transfer of the thumbnail back.
+// The shared frame of both audio-metadata entry points: the abort registry, the cover thumbnail's persist, and the
+// transfer of the thumbnail back. The cover is decoded by `makeThumbnail`, the page's thumbnail SDK
+// (lib/sdk/thumbnailSdk.ts): this worker never runs a thumbnail decode, whose memory its wasm heap would keep.
 async function runAudioMetadata(
-	c: Client,
 	uuid: string,
 	previewToken: string,
 	skipCover: boolean,
+	makeThumbnail: AudioMetadataDeps["makeThumbnail"],
 	run: (deps: AudioMetadataDeps) => Promise<AudioMetadataResult>
 ): Promise<AudioMetadataResult> {
 	const controller = new AbortController()
@@ -920,16 +920,11 @@ async function runAudioMetadata(
 		const result = await run({
 			signal: controller.signal,
 			skipCover,
-			makeThumbnail: async cover => {
-				const thumbnail = await c.makeThumbnailFromStream({
-					reader: new Blob([cover as Uint8Array<ArrayBuffer>]).stream(),
-					maxWidth: THUMB_MAX_DIM,
-					maxHeight: THUMB_MAX_DIM,
-					knownSize: cover.length,
-					lossyQuality: THUMB_SDK_LOSSY_QUALITY
-				})
+			// A copy of the cover alone, transferred: the parse's view may sit in a larger block.
+			makeThumbnail: cover => {
+				const own = cover.slice()
 
-				return thumbnail.type === "thumbnail" ? thumbnail.thumbnail.webpData : null
+				return makeThumbnail(Comlink.transfer(own, [own.buffer]))
 			},
 			storeThumbnail: bytes => {
 				armThumbSweep()
@@ -941,6 +936,7 @@ async function runAudioMetadata(
 		return result.type === "parsed" && result.thumbnail !== null ? Comlink.transfer(result, [result.thumbnail.buffer]) : result
 	} finally {
 		previewAborts.delete(previewToken)
+		;(makeThumbnail as Partial<Comlink.ProxyMethods>)[Comlink.releaseProxy]?.()
 	}
 }
 
@@ -1334,33 +1330,6 @@ function sharedPathDeps(c: Client, variant: "sharedIn" | "sharedOut"): SharedPat
 // the global constructor, and this alias recovers its instance type for the one op that needs it.
 type BrowserFile = InstanceType<typeof File>
 
-// The plain-object mirror of the SDK's MakeThumbnailInMemoryResult, minus the wasm-side
-// InMemoryThumbnail wrapper: `webpData` is lifted to a top-level `bytes` so a caller's transfer list
-// is derivable without reaching through a nested object. The three byte-less arms stay DISTINCT
-// rather than collapsing to null — each is a SETTLED verdict about the file itself (no decoder for
-// this format / past the decode memory budget / these bytes are damaged) that no amount of retrying
-// changes, unlike a network or worker failure, which is worth retrying. features/drive/lib/thumbnails.ts
-// keys its session-only `unavailable` set off exactly that distinction.
-export type SdkThumbnailResult =
-	| { type: "thumbnail"; bytes: Uint8Array; width: number; height: number; fromEmbeddedPreview: boolean }
-	| { type: "unsupported" }
-	| { type: "overBudget" }
-	| { type: "corrupt"; message: string }
-
-// Lifts one SDK result into the DTO above. The single arm carrying bytes transfers its buffer out
-// rather than cloning it (same rule as downloadFileBytes): Comlink.transfer marks the OUTER object
-// with the nested buffer in the transfer list. The byte-less arms are already structurally identical
-// to their DTO counterparts, so they pass straight through as ordinary structured clones.
-function asThumbnailResult(result: MakeThumbnailInMemoryResult): SdkThumbnailResult {
-	if (result.type !== "thumbnail") {
-		return result
-	}
-
-	const { webpData, width, height, fromEmbeddedPreview } = result.thumbnail
-
-	return Comlink.transfer({ type: "thumbnail", bytes: webpData, width, height, fromEmbeddedPreview }, [webpData.buffer])
-}
-
 // Recursive listings, one per directory at a time, shared by Photos and the Videos index. A trashed or
 // unresolvable directory is not found, as for any other walk.
 const walkCoordinator = new WalkCoordinator<DirsAndFiles>(async dirUuid => {
@@ -1479,7 +1448,7 @@ let videoIndexUnsubscribe: (() => void) | null = null
 const api = {
 	async boot({ threads }: { threads: number }): Promise<BootResult> {
 		// The wasm download overlaps the preflight; the preflight verdict still wins over an init failure.
-		const initializing = init({ module_or_path: new URL("sdk-rs_bg.wasm", self.location.href) }) // same base as the runtime spawn — no double download
+		const initializing = initSdk(null) // same base as the runtime spawn — no double download
 		void initializing.catch(() => undefined) // a rejection discarded by a failed preflight is not unhandled
 		const missing = await preflightArtifacts()
 		if (missing !== null) {
@@ -1489,12 +1458,16 @@ const api = {
 		if (!self.crossOriginIsolated) {
 			return { ok: false, reason: "coi", detail: "crossOriginIsolated=false" }
 		}
-		// initThreadPool HANGS (not rejects) on a snippets 404 — runTimeout surfaces it as a pool error.
-		const pool = await runTimeout(() => initThreadPool(threads), 15_000)
+		// initThreadPool HANGS (not rejects) on a snippets 404 — the timeout surfaces it as a pool error.
+		const pool = await startThreadPool(threads)
 		if (!pool.success) {
 			return { ok: false, reason: "pool", detail: toErrorDTO(pool.error).label }
 		}
 		return { ok: true, threads }
+	},
+	// The compiled SDK module, handed to the thumbnail worker (lib/sdk/thumbnailSdk.ts) so its start skips the compile.
+	wasmModule(): WebAssembly.Module | null {
+		return compiledSdkModule()
 	},
 	login(params: { email: string; password: string; twoFactorCode?: string }): Promise<StringifiedClient> {
 		return withUnauth(async unauth => {
@@ -1538,20 +1511,7 @@ const api = {
 		return withUnauth(unauth => unauth.resendRegistrationConfirmation(email))
 	},
 	injectClient(blob: StringifiedClient): void {
-		const r = runEffect(
-			defer => {
-				const unauth = UnauthClient.from_config(clientConfig)
-				defer(() => {
-					unauth.free()
-				})
-				return unauth.fromStringified(blob) // INSTANCE method (verified .d.ts:1486 + glue) — synchronous, zero network
-			},
-			{ automaticCleanup: true }
-		)
-		if (!r.success) {
-			throw r.error
-		}
-		adoptClient(r.data)
+		adoptClient(clientFromStringified(blob, clientConfig))
 	},
 	async probeAuthedRead(): Promise<boolean> {
 		if (client === null) {
@@ -2788,32 +2748,6 @@ const api = {
 	fetchLinkedRawPreviewAnon(file: AnyFile, previewToken: string): Promise<RawPreviewResult> {
 		return withLinkedUnauth(unauth => writeRawPreview(previewToken, params => unauth.writeEmbeddedPreview({ file, ...params })))
 	},
-	// The anon mirror of makeSdkThumbnail, for a public directory's listing: the same decode through the public-link
-	// client. Arms no drive sweep: a link's thumbnails go to their own sealed store (storeLinkedThumbnail).
-	async makeLinkedSdkThumbnailAnon(
-		file: AnyFile,
-		maxWidth: number,
-		maxHeight: number,
-		lossyQuality: number
-	): Promise<SdkThumbnailResult> {
-		return withLinkedUnauth(async unauth =>
-			asThumbnailResult(await unauth.makeThumbnailInMemory({ file, maxWidth, maxHeight, lossyQuality }))
-		)
-	},
-	// The anon mirror of makeSdkThumbnailFromFile, for the preview a public link's Photoshop or EPS file embeds: bytes
-	// already in hand, decoded by the public-link client.
-	async makeLinkedSdkThumbnailFromFileAnon(
-		file: BrowserFile,
-		maxWidth: number,
-		maxHeight: number,
-		lossyQuality: number
-	): Promise<SdkThumbnailResult> {
-		return withLinkedUnauth(async unauth =>
-			asThumbnailResult(
-				await unauth.makeThumbnailFromStream({ reader: file.stream(), maxWidth, maxHeight, knownSize: file.size, lossyQuality })
-			)
-		)
-	},
 	// Persists a public link's thumbnail, already sealed by the page under its tab's key, in that tab's own directory
 	// (publicLinks/lib/thumbCache.ts), never the drive's store. A name that is no tab's is refused.
 	async storeLinkedThumbnail(tab: string, uuid: string, sealed: Uint8Array): Promise<void> {
@@ -3190,56 +3124,11 @@ const api = {
 		return requireClient().removeSharedItem(item)
 	},
 	// ── Thumbnails ───────────────────────────────────────────────────────────
-	// The SDK decodes every STILL image on the drive — plain raster, HEIC and camera RAW alike — for
-	// one already-fetched file (the caller's own DriveItem file-arm data, structurally a File: the
-	// same held-item convention renameFile/trashFile above use). Nothing is downloaded into JS: the
-	// SDK reads the ranges it needs itself (an embedded-preview probe first, at worst a whole-file
-	// range read), and only the small webp result crosses back. Video and pdf are NOT here — Rust
-	// decodes neither, so those keep their own client-side generators (thumbGenerators.ts).
-	// Persisting is the CALLER's job (features/drive/lib/thumbnails.ts stores whatever any generator
-	// returns, uniformly) — a persist here would double-write the same uuid.
-	// `lossyQuality` is threaded from the caller like the dimensions rather than read from a constant
-	// here: all three describe the artifact the CALLER is about to persist under its own cache
-	// generation, and splitting them across the boundary is how they drift.
-	async makeSdkThumbnail(file: AnyFile, maxWidth: number, maxHeight: number, lossyQuality: number): Promise<SdkThumbnailResult> {
-		armThumbSweep()
-
-		return asThumbnailResult(await requireClient().makeThumbnailInMemory({ file, maxWidth, maxHeight, lossyQuality }))
-	},
-	// The same decode for bytes that are NOT on the drive yet — what the upload path hands over the
-	// moment an upload lands, so the client never re-downloads a file it just sent. The browser File
-	// crosses Comlink as a structured clone, which for a Blob is a cheap handle onto the same
-	// underlying storage rather than a byte copy, and `.stream()` is called HERE, in the realm that
-	// consumes it — exactly what uploadFile above already does. That is also what keeps a retry safe:
-	// every call gets a FRESH reader off the same File, where a transferred ReadableStream would be
-	// one-shot and dead the moment anything needed a second attempt.
-	async makeSdkThumbnailFromFile(
-		file: BrowserFile,
-		maxWidth: number,
-		maxHeight: number,
-		lossyQuality: number
-	): Promise<SdkThumbnailResult> {
-		armThumbSweep()
-
-		// `managedFuture` is omissible because the Rust field carries `#[serde(default)]`
-		// (filen-sdk-rs/src/thumbnail.rs) and `ManagedFuture` derives `Default`, so a missing key
-		// deserialises to the default instead of failing the boundary. That serde attribute, not the `?:`
-		// in the generated .d.ts, is what makes a key droppable at this boundary. Omitted rather than fed
-		// a controller nothing ever aborts, so the signature does not imply a cancellation path that no
-		// caller has.
-		return asThumbnailResult(
-			await requireClient().makeThumbnailFromStream({
-				reader: file.stream(),
-				maxWidth,
-				maxHeight,
-				knownSize: file.size,
-				lossyQuality
-			})
-		)
-	},
+	// Every thumbnail DECODE runs in the thumbnail SDK worker (lib/sdk/thumbnailSdk.ts), never here: wasm memory
+	// never shrinks, and this worker lives for the whole session. Persisting stays here, beside the OPFS store.
 	// Persists thumbnail bytes a CLIENT-side generator produced outside this worker — the video and
-	// pdf generators decode on the main thread and route their result through here, and the upload
-	// path stores what makeSdkThumbnailFromFile handed it. Callers Comlink.transfer the buffer in,
+	// pdf generators decode on the main thread and route their result through here, as does every
+	// thumbnail the thumbnail SDK worker decodes. Callers Comlink.transfer the buffer in,
 	// never clone; rejection is the caller's own to handle (mirrors writeThumb's own propagation past
 	// the second-open collision it already swallows). Arms the once-per-session cache sweep too (see
 	// armThumbSweep).
@@ -3257,8 +3146,9 @@ const api = {
 	},
 	// ── Audio metadata ───────────────────────────────────────────────────────
 	// Tags plus a cover thumbnail for one audio file, parsed here so the parser's reads go straight to
-	// the SDK by range and the full-size cover never crosses to the page. The thumbnail is stored in the
-	// thumbnail cache under the file's uuid and also handed back, so the caller need not read it again.
+	// the SDK by range. The cover is decoded through `makeThumbnail`, a Comlink proxy onto the thumbnail SDK; the
+	// thumbnail is stored in the thumbnail cache under the file's uuid and also handed back, so the caller need not
+	// read it again.
 	// Cancelled through cancelPreviewDownload(previewToken), like the other preview reads. `skipCover`: a re-read
 	// for the ReplayGain tags alone, which neither reads nor stores the cover.
 	async readAudioMetadata(
@@ -3266,11 +3156,12 @@ const api = {
 		uuid: string,
 		mime: string,
 		previewToken: string,
-		options: { skipCover?: boolean } = {}
+		options: { skipCover?: boolean },
+		makeThumbnail: AudioMetadataDeps["makeThumbnail"]
 	): Promise<AudioMetadataResult> {
 		const c = requireClient()
 
-		return runAudioMetadata(c, uuid, previewToken, options.skipCover === true, deps =>
+		return runAudioMetadata(uuid, previewToken, options.skipCover === true, makeThumbnail, deps =>
 			parseAudioMetadata(Number(file.size), mime, (start, end) => readFileRange(c, file, start, end, deps.signal), deps)
 		)
 	},
@@ -3281,65 +3172,6 @@ const api = {
 	// preview reads. The uuid keeps the call shape of readAudioMetadata, whose caller keys by it too.
 	readVideoProbe(file: AnyFile, _uuid: string, tier: ProbeTier, previewToken: string): Promise<VideoProbe | null> {
 		return probeWith(requireClient(), file, tier, previewToken)
-	},
-	// An image inside or as a file — an embedded cover's byte range (a probe's `cover`) or a whole sidecar
-	// image — made into a thumbnail-sized one: only the range is downloaded, streamed into the SDK's
-	// decoder through a sniff of its first bytes, so the full-size image never reaches JS. "notImage" when
-	// those bytes are no image. Cancelled through cancelPreviewDownload(previewToken), even before it starts.
-	async makeArtFromRange(
-		file: AnyFile,
-		range: { offset: number; size: number },
-		size: { maxWidth: number; maxHeight: number; lossyQuality: number },
-		previewToken: string
-	): Promise<SdkThumbnailResult | { type: "notImage" }> {
-		const c = requireClient()
-		const controller = new AbortController()
-		const sniff = imageSniffStream()
-		const managedFuture = { abortSignal: controller.signal }
-		const failure: { download: unknown } = { download: null }
-
-		registerPreviewAbort(previewToken, controller)
-
-		// A failed download stops the decoder, which would otherwise wait on bytes that never come.
-		const download = c
-			.downloadFileToWriter({
-				file,
-				writer: sniff.stream.writable,
-				start: BigInt(range.offset),
-				end: BigInt(range.offset + range.size),
-				managedFuture
-			})
-			.catch((error: unknown) => {
-				failure.download = error
-				controller.abort()
-			})
-
-		try {
-			return asThumbnailResult(
-				await c.makeThumbnailFromStream({
-					reader: asByteStream(sniff.stream.readable),
-					maxWidth: size.maxWidth,
-					maxHeight: size.maxHeight,
-					knownSize: range.size,
-					lossyQuality: size.lossyQuality,
-					managedFuture
-				})
-			)
-		} catch (error) {
-			if (sniff.notImage()) {
-				return { type: "notImage" }
-			}
-
-			throw failure.download ?? error
-		} finally {
-			// A decoder that stopped reading early must not leave the download blocked on its writes.
-			controller.abort()
-			await download
-
-			if (previewAborts.get(previewToken) === controller) {
-				previewAborts.delete(previewToken)
-			}
-		}
 	},
 	// Persists an artwork image (features/videos/lib/artwork.ts) in the Videos art store, under its own cap.
 	async storeArt(key: string, bytes: Uint8Array): Promise<void> {
@@ -3832,29 +3664,4 @@ const api = {
 }
 export type SdkWorkerApi = typeof api
 
-// DTO-at-the-boundary: FilenSdkError clones hollow; Comlink re-throws plain thrown objects intact. An
-// ErrorWithDTO (a report's error) crosses as its own DTO.
-Comlink.expose(
-	new Proxy(api, {
-		get(t, p, r) {
-			const v = Reflect.get(t, p, r) as unknown
-			if (typeof v !== "function") {
-				return v
-			}
-			return async (...args: unknown[]) => {
-				try {
-					return await (v as (...a: unknown[]) => unknown).apply(t, args)
-				} catch (e) {
-					const dto = asErrorDTO(e)
-					// The method, so a failure the caller swallows still says which call it was. A cancel is the
-					// caller's own doing (a scrolled-away thumbnail, a stopped transfer), not a failure.
-					if (dto.kind !== "Cancelled") {
-						log.error("sdk.worker", String(p), e)
-					}
-					// eslint-disable-next-line @typescript-eslint/only-throw-error -- deliberate: Comlink structured-clones a plain thrown object intact; an Error subclass would lose the DTO's custom fields to Comlink's lossy Error serializer.
-					throw dto
-				}
-			}
-		}
-	})
-)
+exposeWithErrorDTOs(api, "sdk.worker")

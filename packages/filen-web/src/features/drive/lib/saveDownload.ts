@@ -1,7 +1,6 @@
 import type { AnyFile, AnyItemWithContext } from "@filen/sdk-rs"
 import { isAbortError } from "@filen/shared"
-import { sdkApi } from "@/lib/sdk/client"
-import { getAppliedTransferConfig } from "@/features/settings/lib/transferConfig"
+import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
 import { DOWNLOAD_NEEDS_RELOAD, DOWNLOAD_STALLED, DOWNLOAD_WORKER_UNAVAILABLE, ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import { allowNextUnload } from "@/lib/unloadGuard"
 import { pipeWorkerToSink } from "@/lib/pipeWorkerToSink"
@@ -179,11 +178,11 @@ async function initSwClient(): Promise<void> {
 		throw new ErrorWithDTO(plainErrorDTO("downloads need the page reloaded", DOWNLOAD_NEEDS_RELOAD))
 	}
 
-	const blob = await sdkApi.toStringified()
+	// The SW's client runs every download FSA cannot, so it gets the transfer preset this page applied.
+	const { blob, config } = await sessionHandoff()
 	const target = await activeServiceWorker()
 
-	// The SW's client runs every download FSA cannot, so it gets the transfer preset this page applied.
-	await sendToSw(target, SW_MSG_INIT_CLIENT, { blob, config: getAppliedTransferConfig() }, [], SW_INIT_CLIENT_TIMEOUT_MS)
+	await sendToSw(target, SW_MSG_INIT_CLIENT, { blob, config }, [], SW_INIT_CLIENT_TIMEOUT_MS)
 }
 
 export function ensureSwClientReady(): Promise<void> {

@@ -12,7 +12,7 @@ import {
 	THUMB_SVG_SIZE_GATE,
 	THUMB_WARM_SIZE_GATE
 } from "@/features/drive/lib/thumbnails.logic"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import type { ProbeTier } from "@filen/shared/videos"
 import type { ProbeRecord } from "@/features/videos/lib/probeService.logic"
 import type { FrameGeneratorDeps, FrameRequest, GeneratedFrame } from "@/features/videos/lib/frames"
@@ -68,6 +68,9 @@ const {
 		vi.fn<(file: File, maxWidth: number, maxHeight: number, lossyQuality: number) => Promise<SdkThumbnailResult>>()
 }))
 
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({
+	thumbnailSdk: { makeThumbnail: makeSdkThumbnailMock, makeThumbnailFromFile: makeSdkThumbnailFromFileMock }
+}))
 vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: {
 		downloadFileBytes: downloadFileBytesMock,

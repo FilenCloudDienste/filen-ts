@@ -222,6 +222,7 @@ export function rowRank(row: number, visible: VisibleRows | null): number {
 }
 
 // How many image thumbnails the SDK decodes at once: its pool of decode workers on the web, each holding up
-// to THUMB_SDK_MEM_BUDGET while it runs and never handing its memory back to the tab. Boot passes it as the
-// client's thumbnailDecodeConcurrency, and the generation gate for image thumbnails is sized by it.
+// to THUMB_SDK_MEM_BUDGET while it runs and never handing that memory back to its wasm heap's owner. The thumbnail
+// SDK (lib/sdk/thumbnailSdk.ts), the only instance that decodes, takes it as its clients'
+// thumbnailDecodeConcurrency, and the generation gate for image thumbnails is sized by it.
 export const SDK_THUMBNAIL_DECODES = 3

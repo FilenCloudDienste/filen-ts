@@ -4,6 +4,7 @@ import type { SdkWorkerApi } from "@/workers/sdk.worker"
 import { trackSdkCalls } from "@/e2e-hooks/sdkCalls"
 import { installOwedLocksHandoff, onLockEvent } from "@/lib/sdk/owedLocks"
 import { watchSessionHealth } from "@/lib/sdk/sessionHealth"
+import { trackSessionEpoch } from "@/lib/sdk/sessionEpoch"
 import { log } from "@/lib/log"
 
 // rayon pool sizing: every core but two, which stay free for the UI thread and the SDK's single
@@ -37,5 +38,8 @@ void remote.setLockSink(Comlink.proxy(onLockEvent))
 installOwedLocksHandoff()
 
 // Every call's rejection also reaches the session check (lib/sdk/sessionHealth.ts), so an API key the server no
-// longer accepts signs the user out wherever it first shows.
-export const sdkApi: Comlink.Remote<SdkWorkerApi> = watchSessionHealth(import.meta.env.VITE_E2E === "1" ? trackSdkCalls(remote) : remote)
+// longer accepts signs the user out wherever it first shows. A session change bumps the epoch (lib/sdk/sessionEpoch.ts),
+// so no copy of the session outlives it.
+export const sdkApi: Comlink.Remote<SdkWorkerApi> = trackSessionEpoch(
+	watchSessionHealth(import.meta.env.VITE_E2E === "1" ? trackSdkCalls(remote) : remote)
+)

@@ -25,7 +25,7 @@ import {
 	type ArtRecord
 } from "@/features/videos/lib/artwork.logic"
 import { mergeProbe, PROBE_REVISION, type ProbeRecord } from "@/features/videos/lib/probeService.logic"
-import type { SdkThumbnailResult } from "@/workers/sdk.worker"
+import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import { memoryKv } from "@/tests/support/memoryKv"
 

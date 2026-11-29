@@ -3,6 +3,7 @@ import type { DesktopLockStatus } from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
 import { performLogout } from "@/features/shell/lib/performLogout"
+import { releaseIdleThumbnailSdk } from "@/lib/sdk/thumbnailSdk"
 
 interface DesktopLockState {
 	// null until main answered; always null in a browser.
@@ -22,6 +23,11 @@ export const useDesktopLock = create<DesktopLockState>(() => ({ status: null, re
 const UNANSWERED: DesktopLockStatus = { enabled: true, locked: true, unreadable: true, retryAt: null, waitingForSecureStorage: false }
 
 function apply(status: DesktopLockStatus): void {
+	// Nothing behind the lock asks for thumbnails: the idle thumbnail SDK, with its copy of the session, goes now.
+	if (status.locked) {
+		releaseIdleThumbnailSdk()
+	}
+
 	useDesktopLock.setState(state => ({ status, revealed: state.revealed || (!status.locked && !state.signingOut) }))
 }
 
