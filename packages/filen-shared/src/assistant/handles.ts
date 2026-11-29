@@ -9,11 +9,14 @@ import { isAppResultKey } from "./untrusted"
 // A handle: a lowercase letter and a number, not inside a word, a file name ("d2.txt") or a path.
 const HANDLE = String.raw`(?<![\p{L}\p{N}_./\\@#-])[a-z]\d{1,6}(?![\p{L}\p{N}_]|[./\\@-][\p{L}\p{N}])`
 
+// Characters above U+00FF in a String.raw are written as \u escapes, which the "u" regexes read the same: the web
+// bundle must stay Latin-1 (filen-web vite.config.ts, latin1Output).
+
 // Markdown a model wraps a handle in.
 const WRAP = String.raw`(?:\*\*|\*|__|\x60)?`
 
 // The handle, its markdown and a "handle:" label before it.
-const TOKEN = new RegExp(String.raw`(\b[Hh]andle\s*[:：=]?\s*)?(${WRAP})(${HANDLE})(${WRAP})`, "gu")
+const TOKEN = new RegExp(String.raw`(\b[Hh]andle\s*[:\uFF1A=]?\s*)?(${WRAP})(${HANDLE})(${WRAP})`, "gu")
 
 // A markdown link whose target is only a handle, with or without a scheme: "[CV.pdf](f3)", "[CV.pdf](file://f3)".
 const HANDLE_LINK = /\[([^\]\n]+)\]\(\s*(?:[a-z][\w+.-]*:\/\/)?([a-z]\d{1,6})\s*\)/gu
@@ -22,7 +25,7 @@ const HANDLE_LINK = /\[([^\]\n]+)\]\(\s*(?:[a-z][\w+.-]*:\/\/)?([a-z]\d{1,6})\s*
 const LABEL_GAP = /^\s*(?:[:：.=]|[-–—](?=\s))?\s*/u
 
 // What may stand around a name: quotes and markdown.
-const QUOTES = String.raw`["'«»“”„‚‘’「」『』《》*_\x60]*`
+const QUOTES = String.raw`["'«»\u201C\u201D\u201E\u201A\u2018\u2019\u300C\u300D\u300E\u300F\u300A\u300B*_\x60]*`
 
 // Inside brackets: the text since the bracket opened, and up to where it closes.
 const IN_BRACKET_BEFORE = /[(（[]([^()（）[\]\n]*)$/u
@@ -62,7 +65,7 @@ function usable(name: string | undefined): string | undefined {
 
 // Text that ends with the item's name, give or take quotes, markdown and a colon.
 function endsWithName(text: string, name: string): boolean {
-	return new RegExp(String.raw`(?<![\p{L}\p{N}_])${escapeRegExp(name)}${QUOTES}\s*[:：]?\s*$`, "iu").test(text)
+	return new RegExp(String.raw`(?<![\p{L}\p{N}_])${escapeRegExp(name)}${QUOTES}\s*[:\uFF1A]?\s*$`, "iu").test(text)
 }
 
 // The reply as the user sees it, with the handles of the items `name` knows (those the app gave out and the
@@ -142,10 +145,11 @@ export function replyWithoutHandles(
 		const named = escapeRegExp(item)
 		const wrapped = open === close ? `${open}${item}${close}` : item
 		const gap = LABEL_GAP.exec(after)?.[0] ?? ""
-		const bracketed = new RegExp(String.raw`^\s*[(（]${QUOTES}${named}${QUOTES}[)）]`, "iu").exec(after)
-		const described = new RegExp(String.raw`^\s*([(（][^()（）\n]{1,24}[)）])\s*[:：]?\s*(${QUOTES}${named}${QUOTES})`, "iu").exec(
-			after
-		)
+		const bracketed = new RegExp(String.raw`^\s*[(\uFF08]${QUOTES}${named}${QUOTES}[)\uFF09]`, "iu").exec(after)
+		const described = new RegExp(
+			String.raw`^\s*([(\uFF08][^()\uFF08\uFF09\n]{1,24}[)\uFF09])\s*[:\uFF1A]?\s*(${QUOTES}${named}${QUOTES})`,
+			"iu"
+		).exec(after)
 		// The name before the handle, or before the brackets it stands in.
 		const nameBefore = endsWithName(inBracket !== null && enclosed ? before.slice(0, inBracket.index) : before, item)
 		let replacement: string | null = null

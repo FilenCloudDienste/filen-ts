@@ -124,6 +124,41 @@ function arkTypeJitless(): Plugin {
 	}
 }
 
+// V8 keeps a script's source for lazy compilation, one byte a character only while every character is Latin-1: a
+// single one above U+00FF doubles the bundle's ~16 MB source in memory. Output is written with `charset: "ascii"`,
+// which escapes what it can; String.raw templates it cannot, so the build fails on any left. Unminified builds (the
+// bundle tests) keep comments, which may hold anything, and are not checked.
+function latin1Output(): Plugin {
+	let minified = true
+
+	return {
+		name: "filen:latin1-output",
+		apply: "build",
+		configResolved(config) {
+			minified = config.build.minify !== false
+		},
+		generateBundle(_options, bundle) {
+			if (!minified) {
+				return
+			}
+
+			for (const chunk of Object.values(bundle)) {
+				if (chunk.type !== "chunk") {
+					continue
+				}
+
+				for (let i = 0; i < chunk.code.length; i++) {
+					if (chunk.code.charCodeAt(i) > 0xff) {
+						this.error(
+							`${chunk.fileName} holds a character above U+00FF near ${JSON.stringify(chunk.code.slice(Math.max(0, i - 40), i + 10))}; write it as a \\u escape`
+						)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Hardened CSP, preview/prod only (the dev server needs HMR inline/eval).
 // connect-src: the JS glue (sdk-rs.js) contains NO literal hosts, but the wasm BINARY does —
 // confirmed by running `strings` over sdk-rs_bg.wasm: egest/gateway/ingest hosts across
@@ -220,6 +255,7 @@ export default defineConfig(({ mode }) => ({
 		responseHeaders(previewHeaderSet(mode)),
 		deployHeaders(previewHeaderSet(mode)),
 		arkTypeJitless(),
+		latin1Output(),
 		tanstackRouter({ target: "react", autoCodeSplitting: false }),
 		// @rolldown/plugin-babel's real API (verified against the installed 0.2.3 package:
 		// README + dist/index.d.mts) is a DEFAULT export taking flat `presets`/`plugins`/`include`
@@ -296,7 +332,7 @@ export default defineConfig(({ mode }) => ({
 	build: {
 		minify: "oxc",
 		cssMinify: "lightningcss",
-		rolldownOptions: { output: { codeSplitting: false } }
+		rolldownOptions: { output: { codeSplitting: false, charset: "ascii" } }
 	},
 	server: {
 		headers: DEV_HEADERS,
@@ -316,11 +352,12 @@ export default defineConfig(({ mode }) => ({
 	worker: {
 		format: "es",
 		plugins: () => [
+			latin1Output(),
 			officeFonts({ emit: false }),
 			officeHyphenation({ emit: false }),
 			ocrAssets({ emit: false }),
 			threeAssets({ emit: false })
 		],
-		rolldownOptions: { output: { codeSplitting: false, comments: { annotation: false } } }
+		rolldownOptions: { output: { codeSplitting: false, charset: "ascii", comments: { annotation: false } } }
 	}
 }))
