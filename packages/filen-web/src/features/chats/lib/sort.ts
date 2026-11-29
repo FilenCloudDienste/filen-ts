@@ -1,4 +1,4 @@
-import { compareIds, EMPTY_BLOCKED_USERS, resolveChatParticipantsDisplayName, contactDisplayName, type BlockedUsers } from "@filen/shared"
+import { chatDisplayNameCore, compareIds, EMPTY_BLOCKED_USERS, contactDisplayName, type BlockedUsers } from "@filen/shared"
 import type { Chat, ChatMessagePartial, ChatParticipant } from "@filen/sdk-rs"
 import { safeAvatarUrl } from "@/lib/avatarUrl"
 import { isSenderBlocked } from "@/features/chats/lib/sender"
@@ -34,24 +34,14 @@ export function otherParticipants(chat: Chat, userId: bigint | undefined): ChatP
 }
 
 // Display-name derivation for unnamed chats: an explicit chat.name wins, else the other
-// participant(s)' nickName-or-email via @filen/shared's resolveChatParticipantsDisplayName
+// participant(s)' nickName-or-email: @filen/shared's chatDisplayNameCore, the rule the desktop host's notifications use
 // (shared with mobile's chatDisplayName, lib/decryption.ts).
 //
 // Undecryptable-placeholder COPY (mobile's i18n `cannot_decrypt_${uuid}` string) is passed in by the
 // rendering components through chatTitle, so this foundation layer falls back to the raw uuid, not a
 // placeholder string.
 export function chatDisplayName(chat: Chat, currentUserId: bigint, soloFallback: string): string {
-	if (isChatUndecryptable(chat)) {
-		return chat.uuid
-	}
-
-	if (chat.name && chat.name.length > 0) {
-		return chat.name
-	}
-
-	const others = otherParticipants(chat, currentUserId)
-
-	return resolveChatParticipantsDisplayName(others, soloFallback)
+	return isChatUndecryptable(chat) ? chat.uuid : chatDisplayNameCore(chat, currentUserId, soloFallback)
 }
 
 // The title a chat renders under: the undecryptable placeholder, else the display name, else the uuid

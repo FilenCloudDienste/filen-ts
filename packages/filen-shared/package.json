@@ -47,6 +47,7 @@
 		"./formatControls": "./src/formatControls.ts",
 		"./calendarFile": "./src/calendarFile.ts",
 		"./contactFile": "./src/contactFile.ts",
+		"./chatNotification": "./src/chatNotification.ts",
 		"./session": "./src/session.ts",
 		"./legacySession": "./src/legacySession.ts"
 	},

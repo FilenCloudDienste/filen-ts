@@ -21,3 +21,23 @@ export function resolveChatParticipantsDisplayName(others: readonly ContactLike[
 
 	return others.map(contactDisplayName).sort(fastLocaleCompare).join(", ")
 }
+
+// What a chat's display name is derived from: an optional explicit name and the participants. Web's and the desktop
+// host's chats fit as they are.
+export interface NamedChat {
+	name?: string | undefined
+	participants: readonly (ContactLike & { userId: bigint })[]
+}
+
+// A decryptable chat's display name: its explicit name wins, else the participants other than the viewer. The
+// undecryptable placeholder stays with each caller.
+export function chatDisplayNameCore(chat: NamedChat, currentUserId: bigint, soloFallback: string): string {
+	if (chat.name !== undefined && chat.name.length > 0) {
+		return chat.name
+	}
+
+	return resolveChatParticipantsDisplayName(
+		chat.participants.filter(participant => participant.userId !== currentUserId),
+		soloFallback
+	)
+}
