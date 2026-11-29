@@ -75,6 +75,9 @@ export function bundleOptions(): BuildOptions[] {
 		js: 'import { createRequire as __filenCreateRequire } from "node:module"; const require = __filenCreateRequire(import.meta.url);'
 	}
 
+	// Run before anything else in each Node bundle, so arktype loads jitless (the module says why).
+	const arkJitless = ["src/shared/arkJitless.ts"]
+
 	// The sha256 of each staged Linux rclone (scripts/stageRclone.ts), which main hands the native host to check the
 	// binary against; {} elsewhere, where the binary is signed instead.
 	const rcloneManifest = "build/rclone/manifest.json"
@@ -86,6 +89,7 @@ export function bundleOptions(): BuildOptions[] {
 		{
 			...common,
 			entryPoints: ["src/main/index.ts"],
+			inject: arkJitless,
 			outfile: "dist/main.js",
 			format: "esm",
 			banner: esmRequire,
@@ -95,6 +99,7 @@ export function bundleOptions(): BuildOptions[] {
 		{
 			...common,
 			entryPoints: ["src/native/main.ts"],
+			inject: arkJitless,
 			outfile: "dist/native.js",
 			format: "esm",
 			conditions: ["filen-desktop"],
@@ -105,6 +110,7 @@ export function bundleOptions(): BuildOptions[] {
 		{
 			...common,
 			entryPoints: ["src/assistant/main.ts"],
+			inject: arkJitless,
 			outfile: ASSISTANT_ENGINE_BUNDLE,
 			format: "esm",
 			banner: esmRequire,

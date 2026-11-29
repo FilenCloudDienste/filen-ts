@@ -9,7 +9,8 @@ import type {
 	DesktopSyncReviewFinding,
 	DesktopSyncRootProblem
 } from "@filen/shared/desktop"
-import { localPathSchema, pairIdSchema, pinned, planSummarySchema, syncModeSchema } from "../../shared/nativeProtocol.ts"
+import { localPathSchema, pairIdSchema, planSummarySchema, syncModeSchema } from "../../shared/nativeProtocol.ts"
+import { pinned } from "../../shared/schema.ts"
 import { type AtomicFile, readStoreFile } from "../atomicFile.ts"
 import { serialQueue } from "../../shared/serial.ts"
 

@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { pinned } from "../../../shared/nativeProtocol.ts"
+import { pinned, tagged } from "../../../shared/schema.ts"
 
 // The Cloud Files helper's stdio protocol (filen-rs, crate filen-cloud-files, src/helper/protocol): one UTF-8 JSON object
 // per line, requests on the helper's stdin, replies and events on its stdout. A request is `{"t":<name>,"id",...fields}`,
@@ -446,9 +446,11 @@ const MAX_PARENTS = 4096
 const parentsSchema = type(UUID).array().atMostLength(MAX_PARENTS)
 
 const identifiedSchema = pinned<CloudFilesIdentified>()(
-	type({ kind: "'file'", uuid: UUID, stableUuid: UUID, parents: parentsSchema, "+": "reject" })
-		.or({ kind: "'dir'", uuid: UUID, parents: parentsSchema, "+": "reject" })
-		.or({ kind: "'root'", uuid: UUID, parents: type(UUID).array().atMostLength(0), "+": "reject" })
+	type.or(
+		{ kind: "'file'", uuid: UUID, stableUuid: UUID, parents: parentsSchema, "+": "reject" },
+		{ kind: "'dir'", uuid: UUID, parents: parentsSchema, "+": "reject" },
+		{ kind: "'root'", uuid: UUID, parents: type(UUID).array().atMostLength(0), "+": "reject" }
+	)
 )
 
 // Each reply's value, checked against the op of the request its id answers.
@@ -557,19 +559,7 @@ const MESSAGE_SCHEMAS = {
 
 type MessageName = keyof typeof MESSAGE_SCHEMAS
 
-export const helperMessageSchema = pinned<CloudFilesMessage>()(
-	MESSAGE_SCHEMAS.hello
-		.or(MESSAGE_SCHEMAS.fatal)
-		.or(MESSAGE_SCHEMAS.reply)
-		.or(MESSAGE_SCHEMAS.status)
-		.or(MESSAGE_SCHEMAS.activity)
-		.or(MESSAGE_SCHEMAS.conflict)
-		.or(MESSAGE_SCHEMAS.skippedNames)
-		.or(MESSAGE_SCHEMAS.pendingUploads)
-		.or(MESSAGE_SCHEMAS.authRevoked)
-		.or(MESSAGE_SCHEMAS.protocolError)
-		.or(MESSAGE_SCHEMAS.unregisterAll)
-)
+export const helperMessageSchema = tagged<CloudFilesMessage>()(MESSAGE_SCHEMAS)
 
 // What one helper line holds. `invalid` names the line's `t` when it had a known one, for the log; nothing of the line's
 // values is kept, as a line can echo paths. `mismatch` is a hello of another protocol version, whatever else it says.

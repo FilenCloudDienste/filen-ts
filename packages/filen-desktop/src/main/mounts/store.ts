@@ -5,11 +5,11 @@ import {
 	driveLetterSchema,
 	listenHostSchema,
 	localPathSchema,
-	pinned,
 	portSchema,
 	SERVE_PROTOCOLS,
 	vfsTuningSchema
 } from "../../shared/nativeProtocol.ts"
+import { pinned } from "../../shared/schema.ts"
 import { type AtomicFile, readStoreFile } from "../atomicFile.ts"
 import { serialQueue } from "../../shared/serial.ts"
 

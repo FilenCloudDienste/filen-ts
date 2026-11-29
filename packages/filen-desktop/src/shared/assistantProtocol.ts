@@ -2,6 +2,7 @@ import { type } from "arktype"
 import type { AssistantGenerateRequest } from "@filen/shared/assistant"
 import type { DesktopAssistantError } from "@filen/shared/desktop"
 import type { AssistantModelFiles } from "@filen/shared/dom/assistantModel/manifest"
+import { tagged } from "./schema.ts"
 
 // The messages between main and the assistant's engine (the "Filen Assistant" utility process running llama.cpp
 // through node-llama-cpp). Main validates what the engine sends; the engine takes what main sends as is.
@@ -44,22 +45,30 @@ const resultSchema = type({ ok: "true", value: "unknown", "+": "reject" }).or({
 	"+": "reject"
 })
 
-const updateSchema = type({ type: "'text'", text: "string", "+": "reject" })
-	.or({ type: "'progress'", processed: "number.integer >= 0", total: "number.integer >= 0", "+": "reject" })
-	.or({ type: "'call'", index: "number.integer >= 0", name: "string", "+": "reject" })
+const updateSchema = type.or(
+	{ type: "'text'", text: "string", "+": "reject" },
+	{ type: "'progress'", processed: "number.integer >= 0", total: "number.integer >= 0", "+": "reject" },
+	{ type: "'call'", index: "number.integer >= 0", name: "string", "+": "reject" }
+)
 
-export const fromEngineSchema = type({ t: "'reply'", id: callId, result: resultSchema, "+": "reject" })
-	.or({ t: "'progress'", receivedBytes: "number.integer >= 0", waiting: "boolean", "+": "reject" })
-	.or({ t: "'verifying'", "+": "reject" })
-	.or({ t: "'trying'", backend: type.enumerated(...ENGINE_BACKENDS), "+": "reject" })
-	.or({ t: "'started'", backend: type.enumerated(...ENGINE_BACKENDS), "+": "reject" })
-	.or({ t: "'update'", gen: callId, update: updateSchema, "+": "reject" })
-	.or({ t: "'log'", level: "'info' | 'warn'", message: "string", "+": "reject" })
+const FROM_ENGINE_SCHEMAS = {
+	reply: type({ t: "'reply'", id: callId, result: resultSchema, "+": "reject" }),
+	progress: type({ t: "'progress'", receivedBytes: "number.integer >= 0", waiting: "boolean", "+": "reject" }),
+	verifying: type({ t: "'verifying'", "+": "reject" }),
+	trying: type({ t: "'trying'", backend: type.enumerated(...ENGINE_BACKENDS), "+": "reject" }),
+	started: type({ t: "'started'", backend: type.enumerated(...ENGINE_BACKENDS), "+": "reject" }),
+	update: type({ t: "'update'", gen: callId, update: updateSchema, "+": "reject" }),
+	log: type({ t: "'log'", level: "'info' | 'warn'", message: "string", "+": "reject" })
+} as const
 
 // "trying" is sent before a backend's binary is loaded and "started" once it runs: an exit between the two means that
 // backend crashed the process; one after "started" happened reading the model (its memory, a driver), which another
 // load may not repeat.
-export type FromEngine = typeof fromEngineSchema.infer
+export type FromEngine = {
+	[K in keyof typeof FROM_ENGINE_SCHEMAS]: (typeof FROM_ENGINE_SCHEMAS)[K]["infer"]
+}[keyof typeof FROM_ENGINE_SCHEMAS]
+
+export const fromEngineSchema = tagged<FromEngine>()(FROM_ENGINE_SCHEMAS)
 
 // The loaded result's shape, checked where main hands it on.
 export const loadedSchema = type({

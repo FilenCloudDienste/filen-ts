@@ -1,7 +1,8 @@
 import { type } from "arktype"
 import type { DesktopDownloadItem, DesktopTransferKind, DesktopUploadParent } from "@filen/shared/desktop"
 import { CHANNELS, TRANSFER_ITEMS_MAX, type TransfersCall, transfersChannel } from "../../shared/channels.ts"
-import { absolutePathSchema, countSchema, pinned, sdkRefSchema, sdkValuesFit, transferIdSchema } from "../../shared/nativeProtocol.ts"
+import { absolutePathSchema, countSchema, sdkRefSchema, sdkValuesFit, transferIdSchema } from "../../shared/nativeProtocol.ts"
+import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import type { TransfersService } from "./service.ts"
 
@@ -12,12 +13,13 @@ const itemSchema = pinned<DesktopDownloadItem>()(
 	type({ kind: kindSchema, ref: sdkRefSchema, name: "0 < string <= 1024", size: countSchema, "+": "reject" })
 )
 
+// SDK values of at most 16 MiB together; the value alone, like the host's specsFit, so a passing check stays fast.
+function downloadItemsFit(items: DesktopDownloadItem[]): boolean {
+	return sdkValuesFit(items, item => item.ref.value.length)
+}
+
 // Also what a drag-out prepare carries.
-export const downloadItemsSchema = itemSchema
-	.array()
-	.moreThanLength(0)
-	.atMostLength(TRANSFER_ITEMS_MAX)
-	.narrow((items, ctx) => sdkValuesFit(items, item => item.ref.value.length) || ctx.mustBe("SDK values of at most 16 MiB together"))
+export const downloadItemsSchema = itemSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX).narrow(downloadItemsFit)
 
 const parentSchema = pinned<DesktopUploadParent>()(type({ uuid: "string.uuid", ref: sdkRefSchema, "+": "reject" }))
 

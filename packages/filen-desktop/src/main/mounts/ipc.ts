@@ -5,12 +5,12 @@ import {
 	basicAuthSchema,
 	driveLetterSchema,
 	listenHostSchema,
-	pinned,
 	portSchema,
 	s3AuthSchema,
 	serveProtocolSchema,
 	vfsTuningSchema
 } from "../../shared/nativeProtocol.ts"
+import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import { rootIdSchema } from "../sync/ipc.ts"
 import { CREDENTIAL_PROTOCOLS } from "./credentials.ts"

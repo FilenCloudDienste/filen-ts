@@ -38,17 +38,10 @@ import {
 } from "@filen/shared/desktop"
 import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
 import { SESSION_BLOB_MAX_LENGTH, TRANSFER_ITEMS_MAX } from "./channels.ts"
+import { pinned, tagged } from "./schema.ts"
 
 // The messages between main and the native host (the utility process that owns the sync engine), validated on both
 // ends. Plain JSON-safe values only: pair ids travel as decimal strings, bigints exist only inside the host.
-
-type Equal<X, Y> = (<V>() => V extends X ? 1 : 2) extends <V>() => V extends Y ? 1 : 2 ? true : false
-
-// Ties a schema to the bridge type it validates, both ways: a field or literal added to only one of them fails to
-// compile.
-export function pinned<T>() {
-	return <S extends Type<T>>(schema: S & (Equal<S["infer"], T> extends true ? unknown : never)): S => schema
-}
 
 const noNul = (value: string): boolean => !value.includes("\0")
 
@@ -297,11 +290,13 @@ const ignoredSchema = pinned<DesktopSyncIgnored>()(
 )
 
 const planPageSchema = pinned<DesktopSyncPlanPage>()(
-	type({ list: "'actions' | 'held'", total: countSchema, entries: planActionSchema.array(), "+": "reject" })
-		.or({ list: "'conflicts'", total: countSchema, entries: conflictSchema.array(), "+": "reject" })
-		.or({ list: "'unsyncable'", total: countSchema, entries: unsyncableSchema.array(), "+": "reject" })
-		.or({ list: "'skippedSymlinks'", total: countSchema, entries: skippedSymlinkSchema.array(), "+": "reject" })
-		.or({ list: "'ignored'", total: countSchema, entries: ignoredSchema.array(), "+": "reject" })
+	type.or(
+		{ list: "'actions' | 'held'", total: countSchema, entries: planActionSchema.array(), "+": "reject" },
+		{ list: "'conflicts'", total: countSchema, entries: conflictSchema.array(), "+": "reject" },
+		{ list: "'unsyncable'", total: countSchema, entries: unsyncableSchema.array(), "+": "reject" },
+		{ list: "'skippedSymlinks'", total: countSchema, entries: skippedSymlinkSchema.array(), "+": "reject" },
+		{ list: "'ignored'", total: countSchema, entries: ignoredSchema.array(), "+": "reject" }
+	)
 )
 
 const scanGapSchema = pinned<DesktopSyncScanGap>()(
@@ -504,7 +499,7 @@ export const s3AuthSchema = type({
 	"+": "reject"
 })
 
-const serveAuthSchema = basicAuthSchema.or(s3AuthSchema).or({ kind: "'none'", "+": "reject" })
+const serveAuthSchema = type.or(basicAuthSchema, s3AuthSchema, { kind: "'none'", "+": "reject" })
 
 export type NativeServeAuth = typeof serveAuthSchema.infer
 
@@ -681,32 +676,34 @@ const transferConflictSchema = type("'replace' | 'keepBoth'")
 
 // downloadDirectory: the host creates a free name (keep both). downloadListed: a file of a held listing, written over
 // what is there (temp directories only).
-const transferSpecSchema = type({
-	id: transferIdSchema,
-	t: "'downloadFile'",
-	file: sdkRefSchema,
-	path: absolutePathSchema,
-	conflict: transferConflictSchema,
-	"+": "reject"
-})
-	.or({ id: transferIdSchema, t: "'downloadDirectory'", dir: sdkRefSchema, path: absolutePathSchema, "+": "reject" })
-	.or({
+const transferSpecSchema = type.or(
+	{
+		id: transferIdSchema,
+		t: "'downloadFile'",
+		file: sdkRefSchema,
+		path: absolutePathSchema,
+		conflict: transferConflictSchema,
+		"+": "reject"
+	},
+	{ id: transferIdSchema, t: "'downloadDirectory'", dir: sdkRefSchema, path: absolutePathSchema, "+": "reject" },
+	{
 		id: transferIdSchema,
 		t: "'downloadListed'",
 		listingId: listingIdSchema,
 		index: countSchema,
 		path: absolutePathSchema,
 		"+": "reject"
-	})
-	.or({ id: transferIdSchema, t: "'uploadFile'", path: absolutePathSchema, parent: sdkRefSchema, "+": "reject" })
-	.or({
+	},
+	{ id: transferIdSchema, t: "'uploadFile'", path: absolutePathSchema, parent: sdkRefSchema, "+": "reject" },
+	{
 		id: transferIdSchema,
 		t: "'uploadDirectory'",
 		path: absolutePathSchema,
 		parent: sdkRefSchema,
 		name: "0 < string <= 255",
 		"+": "reject"
-	})
+	}
+)
 
 export type NativeTransferSpec = typeof transferSpecSchema.infer
 
@@ -754,12 +751,22 @@ export type NativeTreeEntry = typeof treeEntrySchema.infer
 // A held listing not used for this long is dropped by the host (it holds file keys in memory); main forgets it then too.
 export const LISTING_TTL_MS = 30 * 60_000
 
+// SDK values of at most 16 MiB together. These narrows take the value alone: one that also takes arktype's context
+// makes every check of its schema collect errors as it goes, ~20 times slower jitless on a 10k-item call.
+function specsFit(args: { specs: NativeTransferSpec[] }): boolean {
+	return sdkValuesFit(args.specs, specSdkLength)
+}
+
+function listItemsFit(args: { items: { ref: DesktopSdkRef }[] }): boolean {
+	return sdkValuesFit(args.items, item => item.ref.value.length)
+}
+
 // The calls that run drive transfers on real paths. transfersListTree lists each directory item once
 // (listDirRecursiveWithPaths); the host keeps the files under `listingId` until released, restarted or 30 min unused.
 export const TRANSFER_OPS = {
 	transfersStart: {
 		args: type({ specs: transferSpecSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" }).narrow(
-			(args, ctx) => sdkValuesFit(args.specs, specSdkLength) || ctx.mustBe("SDK values of at most 16 MiB together")
+			specsFit
 		),
 		result: done
 	},
@@ -774,13 +781,11 @@ export const TRANSFER_OPS = {
 				.atMostLength(TRANSFER_ITEMS_MAX),
 			maxEntries: "1 <= number.integer <= 10000",
 			"+": "reject"
-		}).narrow(
-			(args, ctx) => sdkValuesFit(args.items, item => item.ref.value.length) || ctx.mustBe("SDK values of at most 16 MiB together")
-		),
-		result: type({ entries: treeEntrySchema.array().atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" }).or({
-			tooMany: countSchema,
-			"+": "reject"
-		})
+		}).narrow(listItemsFit),
+		result: type.or(
+			{ entries: treeEntrySchema.array().atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" },
+			{ tooMany: countSchema, "+": "reject" }
+		)
 	},
 	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done }
 } as const
@@ -909,19 +914,23 @@ const initSchema = pinned<NativeInit>()(
 	})
 )
 
-const callSchema = type({ t: "'call'", id: callIdSchema, op: opSchema, args: "unknown", "+": "reject" }).narrow((call, ctx) => {
+// Takes the call alone, as specsFit does.
+function validOpArguments(call: { op: NativeOp; args: unknown }): boolean {
 	const args: Type<unknown> = NATIVE_OPS[call.op].args
 
-	return !(args(call.args) instanceof type.errors) || ctx.mustBe(`valid ${call.op} arguments`)
-})
+	return args.allows(call.args)
+}
 
-export const toNativeSchema = initSchema
-	.or(callSchema)
-	.or({ t: "'subscribe'", overview: "boolean", mounts: "boolean", "+": "reject" })
-	.or({ t: "'reconnectSocket'", "+": "reject" })
-	.or({ t: "'speed'", speed: speedSchema, "+": "reject" })
-	.or({ t: "'shutdown'", "+": "reject" })
-	.as<ToNative>()
+const callSchema = type({ t: "'call'", id: callIdSchema, op: opSchema, args: "unknown", "+": "reject" }).narrow(validOpArguments)
+
+export const toNativeSchema = tagged<ToNative>()({
+	init: initSchema,
+	call: callSchema.as<NativeCall>(),
+	subscribe: type({ t: "'subscribe'", overview: "boolean", mounts: "boolean", "+": "reject" }),
+	reconnectSocket: type({ t: "'reconnectSocket'", "+": "reject" }),
+	speed: type({ t: "'speed'", speed: speedSchema, "+": "reject" }),
+	shutdown: type({ t: "'shutdown'", "+": "reject" })
+})
 
 export type NativeAggregate = "idle" | "syncing" | "attention"
 
@@ -944,24 +953,26 @@ export type FromNative =
 	| { t: "fatal"; reason: NativeFatalReason }
 	| { t: "stopped" }
 
-export const fromNativeSchema = pinned<FromNative>()(
-	type({ t: "'ready'", pairs: nativePairSchema.array(), reset: "boolean", "+": "reject" })
-		.or({ t: "'reply'", id: callIdSchema, ok: "true", value: "unknown", "+": "reject" })
-		.or({
+export const fromNativeSchema = tagged<FromNative>()({
+	ready: type({ t: "'ready'", pairs: nativePairSchema.array(), reset: "boolean", "+": "reject" }),
+	reply: type.or(
+		{ t: "'reply'", id: callIdSchema, ok: "true", value: "unknown", "+": "reject" },
+		{
 			t: "'reply'",
 			id: callIdSchema,
 			ok: "false",
-			error: nativeErrorSchema.or(mountsErrorSchema).or(transferErrorSchema),
+			error: type.or(nativeErrorSchema, mountsErrorSchema, transferErrorSchema),
 			"+": "reject"
-		})
-		.or({ t: "'overview'", pairs: nativePairRuntimeSchema.array(), "+": "reject" })
-		.or({ t: "'aggregate'", state: "'idle' | 'syncing' | 'attention'", "+": "reject" })
-		.or({ t: "'activity'", entries: nativeActivitySchema.array(), "+": "reject" })
-		.or({ t: "'passEnded'", pairId: pairIdSchema, "+": "reject" })
-		.or({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" })
-		.or({ t: "'mountsStats'", stats: mountsStatsSchema, "+": "reject" })
-		.or({ t: "'transfers'", events: transferEventSchema.array().atMostLength(TRANSFER_EVENTS_MAX), "+": "reject" })
-		.or({ t: "'authRevoked'", "+": "reject" })
-		.or({ t: "'fatal'", reason: "'addonLoad' | 'session' | 'baselineInUse' | 'open'", "+": "reject" })
-		.or({ t: "'stopped'", "+": "reject" })
-)
+		}
+	),
+	overview: type({ t: "'overview'", pairs: nativePairRuntimeSchema.array(), "+": "reject" }),
+	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'attention'", "+": "reject" }),
+	activity: type({ t: "'activity'", entries: nativeActivitySchema.array(), "+": "reject" }),
+	passEnded: type({ t: "'passEnded'", pairId: pairIdSchema, "+": "reject" }),
+	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),
+	mountsStats: type({ t: "'mountsStats'", stats: mountsStatsSchema, "+": "reject" }),
+	transfers: type({ t: "'transfers'", events: transferEventSchema.array().atMostLength(TRANSFER_EVENTS_MAX), "+": "reject" }),
+	authRevoked: type({ t: "'authRevoked'", "+": "reject" }),
+	fatal: type({ t: "'fatal'", reason: "'addonLoad' | 'session' | 'baselineInUse' | 'open'", "+": "reject" }),
+	stopped: type({ t: "'stopped'", "+": "reject" })
+})

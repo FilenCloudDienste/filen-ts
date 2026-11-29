@@ -1,3 +1,4 @@
+import { type } from "arktype"
 import { describe, expect, it, vi } from "vitest"
 import { listenAddresses, listenAddressKind } from "../main/mounts/addresses.ts"
 import { createCredentialStore } from "../main/mounts/credentials.ts"
@@ -43,7 +44,7 @@ describe("mountsDesired", () => {
 			["s3", "s3", null],
 			["nfs", "none", null]
 		])
-		expect(toNativeSchema.allows({ t: "call", id: 1, op: "mountsApply", args: { desired } })).toBe(true)
+		expect(toNativeSchema({ t: "call", id: 1, op: "mountsApply", args: { desired } })).not.toBeInstanceOf(type.errors)
 	})
 
 	it("Windows mounts on the letter and runs no nfs", async () => {
