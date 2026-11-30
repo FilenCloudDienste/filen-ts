@@ -13,6 +13,7 @@ import { listingRows, rootDirRow, standaloneRow } from "../native/offline/entrie
 import { parentUuidOf } from "../native/offline/events.ts"
 import type { OfflineFs } from "../native/offline/files.ts"
 import { OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
+import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir } from "../shared/offlineLayout.ts"
 import { fakeSdk, sdkError } from "./nativeFakes.ts"
@@ -319,8 +320,10 @@ describe("change detection", () => {
 		const offline = engine()
 
 		await offline.start()
-		await settle()
+		// The empty snapshot start posts for main's demand, once; nothing is timed after it.
+		await advance(FEED_INTERVAL_MS)
 
+		expect(offlineMessages()).toHaveLength(1)
 		expect(sync.calls).toEqual([])
 		expect(transfers.calls).toEqual([])
 		expect(vi.getTimerCount()).toBe(0)

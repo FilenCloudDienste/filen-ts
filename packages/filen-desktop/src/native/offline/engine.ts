@@ -1248,6 +1248,18 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				settleMark(job.rowId, "error", classified)
 			}
 
+			// The rows a cancel handed to this unmark end with its failure; a row never waits for a host exit.
+			if (job.t === "unmark") {
+				const wanted = new Set(job.uuids)
+
+				for (const [id, mark] of marks) {
+					if (mark.inserted && wanted.has(mark.uuid)) {
+						mark.controller?.abort()
+						settleMark(id, "error", classified)
+					}
+				}
+			}
+
 			return "done"
 		} finally {
 			resolveWaiter(job)
@@ -1795,7 +1807,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					() => false
 				)
 
-				if (!exists || closing) {
+				if (closing) {
+					return
+				}
+
+				// No store: say so, so main's demand learns there is nothing to keep (a mark cut short before the
+				// store was made, or a status it could not read).
+				if (!exists) {
+					feed.snapshot(emptyUuids())
+					postStatus()
+
 					return
 				}
 

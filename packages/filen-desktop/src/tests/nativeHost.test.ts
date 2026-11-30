@@ -478,7 +478,7 @@ describe("native host: offline", () => {
 		expect(transfers.of("addEventListener")).toHaveLength(0)
 	})
 
-	it("an existing store posts its snapshot after init; a missing one posts nothing", async () => {
+	it("an existing store posts its snapshot after init; a missing one posts an empty one and creates nothing", async () => {
 		const seedSync = new FakeOfflineClient()
 		const seedTransfers = new FakeOfflineClient()
 		const seedPosts: FromNative[] = []
@@ -529,7 +529,17 @@ describe("native host: offline", () => {
 			})
 			await new Promise(resolve => setTimeout(resolve, 350))
 
-			expect(fresh.of("offline")).toEqual([])
+			// Main's demand learns there is nothing to keep.
+			expect(fresh.of("offline")).toEqual([
+				{
+					t: "offline",
+					snapshot: true,
+					final: true,
+					status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
+					added: { files: [], directories: [], roots: [] },
+					removed: { files: [], directories: [], roots: [] }
+				}
+			])
 			expect(fs.existsSync(offlineDbPath(empty))).toBe(false)
 		} finally {
 			fs.rmSync(empty, { recursive: true, force: true })

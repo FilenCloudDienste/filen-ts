@@ -51,13 +51,13 @@ afterEach(async () => {
 	fs.rmSync(dir, { recursive: true, force: true })
 })
 
-function engine(): OfflineEngine {
+function engine(fs: typeof fsp = fsp): OfflineEngine {
 	const created = createOfflineEngine({
 		sdk: offlineSdk,
 		sync,
 		transfers,
 		dir,
-		fs: fsp,
+		fs,
 		post: message => posts.push(message),
 		onAuthFailed,
 		now: () => 1_000,
@@ -599,6 +599,46 @@ describe("cancel and unmark", () => {
 		expect(filesOnDisk()).toEqual([])
 	})
 
+	test("a cancel whose unmark fails still settles the row, with the failure", async () => {
+		let failRm = false
+		const offline = engine({
+			...fsp,
+			rm: (target, options) =>
+				failRm && String(target).includes(`${path.sep}files${path.sep}`)
+					? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }))
+					: fsp.rm(target, options)
+		})
+
+		await offline.start()
+		transfers.held.add("downloadFileToPath")
+
+		const { item } = markFile(offline)
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+		failRm = true
+		offline.cancel([item.id])
+		transfers.of("downloadFileToPath")[0]?.reject(sdkError(fakeSdk.ErrorKind.Cancelled, "cancelled"))
+
+		expect(await settled(item.id)).toMatchObject({ outcome: "error" })
+	})
+
+	test("a store that does not exist posts an empty snapshot and status at start", async () => {
+		await started()
+		await until(() => offlineMessages().length > 0)
+
+		expect(offlineMessages()).toEqual([
+			{
+				t: "offline",
+				snapshot: true,
+				final: true,
+				status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
+				added: { files: [], directories: [], roots: [] },
+				removed: { files: [], directories: [], roots: [] }
+			}
+		])
+		expect(fs.existsSync(path.join(dir, "offline.db"))).toBe(false)
+	})
+
 	test("unmark removes entries and files and posts the removed uuids", async () => {
 		const offline = await started()
 		const root = randomUUID()
@@ -836,12 +876,13 @@ describe("lifecycle", () => {
 		expect(stored(file.uuid)).toBe("committed")
 	})
 
-	test("start opens nothing when no database exists", async () => {
+	test("start opens nothing when no database exists and posts only an empty snapshot", async () => {
 		await started()
 		await new Promise(resolve => setTimeout(resolve, 350))
 
 		expect(fs.existsSync(offlineDbPath(dir))).toBe(false)
-		expect(posts).toEqual([])
+		// Only the empty snapshot main's demand needs.
+		expect(posts.map(message => message.t)).toEqual(["offline"])
 		expect(sync.calls).toEqual([])
 		expect(transfers.calls).toEqual([])
 	})

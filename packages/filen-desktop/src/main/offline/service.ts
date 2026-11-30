@@ -48,9 +48,9 @@ export interface OfflineService {
 	hostReset(): void
 	// Demand: answered from the status file, read once per user.
 	hasItems(userId: string): Promise<boolean>
-	// For the page plan's filen:// route: the stored copy of a file uuid the store holds, else null.
+	// For the filen:// route: the stored copy of a file uuid the store holds, else null.
 	localPath(uuid: string): string | null
-	// For the page plan's route: a copy the route found missing; sent only to a running host.
+	// For the filen:// route: a copy the route found missing; sent only to a running host.
 	missing(uuid: string): void
 	// Forgets what it holds of a user (sign-out): the mirror and the cached status.
 	signedOut(): void
