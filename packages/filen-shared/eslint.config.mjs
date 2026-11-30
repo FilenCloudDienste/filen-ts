@@ -8,13 +8,12 @@ const parentEscapePattern = {
 	message: 'Parent-escaping relative imports leave the package; import siblings with "./".'
 }
 
-const platformFreeImportPatterns = [
-	parentEscapePattern,
-	{
-		group: ["node:*", "react", "react-dom", "react-native", "react-native/*", "expo", "expo-*", "@expo/*"],
-		message: "@filen/shared is platform-free: no Node, React, React Native or Expo imports."
-	}
-]
+const platformImportPattern = {
+	group: ["node:*", "react", "react-dom", "react-native", "react-native/*", "expo", "expo-*", "@expo/*"],
+	message: "@filen/shared is platform-free: no Node, React, React Native or Expo imports."
+}
+
+const platformFreeImportPatterns = [parentEscapePattern, platformImportPattern]
 
 // Reaching the barrel from inside the package routes every value import through index.ts,
 // which is an initialisation-order hazard on Metro/Hermes.
@@ -56,15 +55,18 @@ export default defineConfig(
 	},
 	{
 		// The reachability subpath reads the verified kind allowlist in src/sdkRetryPolicy.ts; it may step up
-		// into src/ but never out of it.
+		// into src/ but never out of it, and never into the root barrel ("..", "../", "../index").
 		files: ["src/reachability/**"],
 		rules: {
 			"no-restricted-imports": [
 				"error",
 				{
 					patterns: [
-						{ ...parentEscapePattern, regex: "^\\.\\./\\.\\." },
-						...platformFreeImportPatterns.slice(1),
+						{
+							regex: "^\\.\\.(/\\.\\.|/index(\\.[jt]s)?$|/?$)",
+							message: "Import a sibling module of src/ directly; never leave the package or reach the barrel."
+						},
+						platformImportPattern,
 						selfImportPattern
 					]
 				}
