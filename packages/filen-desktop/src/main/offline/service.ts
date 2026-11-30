@@ -406,7 +406,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 			const rows = transfers.startExternal({
 				userId,
 				origin: "offline",
-				rows: items.map(item => ({ kind: item.kind, name: item.name, parentUuid: null, size: item.size })),
+				rows: items.map(item => ({ kind: item.kind, name: item.name, parentUuid: null, size: item.size, itemUuid: item.uuid })),
 				cancel: ids => {
 					void supervisor.callOffline("offlineCancel", { ids: [...ids] }, userId).then(warnFailed("offlineCancel"))
 				}

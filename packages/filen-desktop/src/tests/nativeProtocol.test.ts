@@ -791,11 +791,15 @@ describe("offline", () => {
 		expect(mark([...fits, MARK_ITEM])).toBe(false)
 	})
 
-	it("markItemSchema checks one bridge item without a row id", () => {
-		expect(accepts(markItemSchema, MARK_ITEM)).toBe(true)
-		expect(accepts(markItemSchema, { ...MARK_ITEM, parent: SHARED_DIR_REF })).toBe(true)
-		expect(accepts(markItemSchema, { ...MARK_ITEM, id: TRANSFER_ID })).toBe(false)
-		expect(accepts(markItemSchema, { ...MARK_ITEM, ref: { ...FILE_REF, variant: "AnyFile.Linked" } })).toBe(false)
+	it("markItemSchema checks one bridge item, with its uuid and without a row id", () => {
+		const item = { ...MARK_ITEM, uuid: UUID }
+
+		expect(accepts(markItemSchema, item)).toBe(true)
+		expect(accepts(markItemSchema, { ...item, parent: SHARED_DIR_REF })).toBe(true)
+		expect(accepts(markItemSchema, MARK_ITEM)).toBe(false)
+		expect(accepts(markItemSchema, { ...item, uuid: "not-a-uuid" })).toBe(false)
+		expect(accepts(markItemSchema, { ...item, id: TRANSFER_ID })).toBe(false)
+		expect(accepts(markItemSchema, { ...item, ref: { ...FILE_REF, variant: "AnyFile.Linked" } })).toBe(false)
 	})
 
 	it("offline ops report transfer errors", () => {

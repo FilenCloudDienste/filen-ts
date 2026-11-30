@@ -119,7 +119,7 @@ function sharedDirUuid(parent: Napi.AnyDirWithContext): string {
 }
 
 // What the page's mark item names; throws SdkShapeError when the value does not fit its variant.
-export function markTarget(item: DesktopOfflineMarkItem): MarkTarget {
+export function markTarget(item: Omit<DesktopOfflineMarkItem, "uuid">): MarkTarget {
 	const value = ubrnOf(item.ref.variant, parseEnvelope(item.ref.value))
 	const parent = item.parent === null ? null : (ubrnOf(item.parent.variant, parseEnvelope(item.parent.value)) as Napi.AnyDirWithContext)
 

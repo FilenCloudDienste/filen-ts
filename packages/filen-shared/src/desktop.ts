@@ -1246,6 +1246,7 @@ export interface DesktopTransferFiles {
 
 // `group`: the transfers one call started share it. `files`: null for a single file. `startedAt` is epoch ms.
 // `revealable`: a finished download main can show or open (false for drag temp copies and uploads).
+// `itemUuid`: an "offline" row's marked item, which the Offline store's retry takes; absent on every other row.
 export interface DesktopTransfer {
 	id: string
 	direction: DesktopTransferDirection
@@ -1260,6 +1261,7 @@ export interface DesktopTransfer {
 	paused: boolean
 	startedAt: number
 	revealable: boolean
+	itemUuid?: string
 }
 
 export interface DesktopTransferProgress {
@@ -1337,7 +1339,9 @@ export type DesktopOfflineItemState = "downloading" | "ready" | "error"
 // ref: AnyFile.File | AnyFile.Shared (file), AnyDirWithContext.Normal.Dir | .Shared.Dir | .Shared.Root (directory).
 // parent: for an AnyFile.File or AnyFile.Shared, the shared-with-me directory it was listed in
 // (AnyDirWithContext.Shared.Dir | .Shared.Root); null for own items, directories and files at the shared-with-me root.
+// uuid: the item's own (as the store keys it), carried on its transfers row (DesktopTransfer.itemUuid).
 export interface DesktopOfflineMarkItem {
+	uuid: string
 	kind: DesktopTransferKind
 	ref: DesktopSdkRef
 	name: string

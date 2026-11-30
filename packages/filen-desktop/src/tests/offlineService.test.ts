@@ -14,8 +14,15 @@ const OTHER = "7d6e5f4a-3b2c-4d1e-8f9a-8b7c6d5e4f3a"
 const OFFLINE_DIR = path.resolve("offline", "1")
 
 const ITEMS: DesktopOfflineMarkItem[] = [
-	{ kind: "file", ref: { variant: "AnyFile.File", value: '{"uuid":"f"}' }, name: "a.txt", size: 10, parent: null },
-	{ kind: "directory", ref: { variant: "AnyDirWithContext.Normal.Dir", value: '{"uuid":"d"}' }, name: "Projects", size: 0, parent: null }
+	{ uuid: FILE, kind: "file", ref: { variant: "AnyFile.File", value: `{"uuid":"${FILE}"}` }, name: "a.txt", size: 10, parent: null },
+	{
+		uuid: DIR,
+		kind: "directory",
+		ref: { variant: "AnyDirWithContext.Normal.Dir", value: `{"uuid":"${DIR}"}` },
+		name: "Projects",
+		size: 0,
+		parent: null
+	}
 ]
 
 const IDLE: DesktopOfflineStatus = { items: 0, errors: 0, totalBytes: 0, syncing: false }
@@ -130,7 +137,7 @@ async function flush(): Promise<void> {
 }
 
 describe("offline service: mark", () => {
-	it("mark shows one offline row per item and sends their ids", async () => {
+	it("mark shows one offline row per item, carrying its item's uuid, and sends their ids without it", async () => {
 		const { service, supervisor, external } = setup({ status: '{"version":1,"hasItems":true}' })
 		const result = await service.mark(ITEMS)
 
@@ -140,17 +147,14 @@ describe("offline service: mark", () => {
 			userId: "1",
 			origin: "offline",
 			rows: [
-				{ kind: "file", name: "a.txt", parentUuid: null, size: 10 },
-				{ kind: "directory", name: "Projects", parentUuid: null, size: 0 }
+				{ kind: "file", name: "a.txt", parentUuid: null, size: 10, itemUuid: FILE },
+				{ kind: "directory", name: "Projects", parentUuid: null, size: 0, itemUuid: DIR }
 			]
 		})
 		expect(supervisor.callOffline).toHaveBeenCalledWith(
 			"offlineMark",
 			{
-				items: [
-					{ ...ITEMS[0], id: "row-0" },
-					{ ...ITEMS[1], id: "row-1" }
-				]
+				items: ITEMS.map(({ uuid: _uuid, ...item }, index) => ({ ...item, id: `row-${String(index)}` }))
 			},
 			"1"
 		)

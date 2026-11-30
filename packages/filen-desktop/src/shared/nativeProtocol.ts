@@ -844,8 +844,11 @@ const markItemFields = {
 	"+": "reject"
 } as const
 
-// One item to mark, checked by the op and by the bridge IPC.
-export const markItemSchema = pinned<DesktopOfflineMarkItem>()(type(markItemFields).narrow(markItemVariantValid))
+// One item to mark as the bridge IPC checks it: with its uuid, which main keeps on the item's transfers row. The op
+// takes the fields without it (the host reads the uuid from the ref).
+export const markItemSchema = pinned<DesktopOfflineMarkItem>()(
+	type({ ...markItemFields, uuid: storeUuidSchema }).narrow(markItemVariantValid)
+)
 
 // Takes the value alone, as specsFit does.
 function markItemsFit(args: { items: { ref: DesktopSdkRef; parent: DesktopSdkRef | null }[] }): boolean {

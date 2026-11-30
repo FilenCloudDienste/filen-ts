@@ -1441,9 +1441,11 @@ describe("transfers service: retry", () => {
 })
 
 describe("transfers service: external rows", () => {
+	const ITEM_FILE = "4f8e2c1a-3b5d-4e6f-8a9b-0c1d2e3f4a5b"
+	const ITEM_DIR = "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f"
 	const ROWS = [
-		{ kind: "file" as const, name: "a.txt", parentUuid: null, size: 10 },
-		{ kind: "directory" as const, name: "Projects", parentUuid: PARENT_UUID, size: 0 }
+		{ kind: "file" as const, name: "a.txt", parentUuid: null, size: 10, itemUuid: ITEM_FILE },
+		{ kind: "directory" as const, name: "Projects", parentUuid: PARENT_UUID, size: 0, itemUuid: ITEM_DIR }
 	]
 
 	it("external rows show as non-revealable downloads, progress and settle from host events, and count as active", async () => {
@@ -1473,9 +1475,17 @@ describe("transfers service: external rows", () => {
 						files: null,
 						paused: false,
 						startedAt: 1000,
-						revealable: false
+						revealable: false,
+						itemUuid: ITEM_FILE
 					},
-					expect.objectContaining({ id: dir, kind: "directory", origin: "offline", parentUuid: PARENT_UUID, revealable: false })
+					expect.objectContaining({
+						id: dir,
+						kind: "directory",
+						origin: "offline",
+						parentUuid: PARENT_UUID,
+						revealable: false,
+						itemUuid: ITEM_DIR
+					})
 				]
 			}
 		])

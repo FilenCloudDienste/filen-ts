@@ -10,7 +10,7 @@ const ID = "0d3c6b1e-8f4a-4c2d-9b7e-5a1f3e2d4c6b"
 const FILE_REF = { variant: "AnyFile.File", value: '{"uuid":"x"}' }
 const DIR_REF = { variant: "AnyDirWithContext.Normal.Dir", value: '{"uuid":"y"}' }
 const SHARED_DIR_REF = { variant: "AnyDirWithContext.Shared.Dir", value: '{"uuid":"s"}' }
-const ITEM = { kind: "file", ref: FILE_REF, name: "a.txt", size: 10, parent: null }
+const ITEM = { uuid: "4f8e2c1a-3b5d-4e6f-8a9b-0c1d2e3f4a5b", kind: "file", ref: FILE_REF, name: "a.txt", size: 10, parent: null }
 const REFUSED = "invalid offline payload"
 
 function setup(senderUrl = APP) {
@@ -70,7 +70,7 @@ describe("offline ipc", () => {
 		const { invoke, service } = setup()
 		const items = [
 			ITEM,
-			{ kind: "directory", ref: DIR_REF, name: "Projects", size: 0, parent: null },
+			{ uuid: ID, kind: "directory", ref: DIR_REF, name: "Projects", size: 0, parent: null },
 			{ ...ITEM, ref: { ...FILE_REF, variant: "AnyFile.Shared" }, parent: SHARED_DIR_REF }
 		]
 
@@ -85,13 +85,14 @@ describe("offline ipc", () => {
 
 		await expect(
 			invoke("mark", [
-				{ kind: "directory", ref: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Root" }, name: "Root", size: 0, parent: null }
+				{ ...ITEM, kind: "directory", ref: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Root" }, name: "Root", size: 0 }
 			])
 		).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", [{ ...ITEM, ref: { ...FILE_REF, variant: "AnyFile.Linked" } }])).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", [{ ...ITEM, parent: DIR_REF }])).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", [{ ...ITEM, name: "" }])).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", [{ ...ITEM, id: ID }])).rejects.toThrow(REFUSED)
+		await expect(invoke("mark", [{ ...ITEM, uuid: "x" }])).rejects.toThrow(REFUSED)
 		await expect(
 			invoke(
 				"mark",

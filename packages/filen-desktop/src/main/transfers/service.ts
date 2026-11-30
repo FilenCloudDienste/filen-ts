@@ -82,11 +82,13 @@ export interface DownloadWatch {
 	onSettled(settle: DownloadSettle): void
 }
 
+// itemUuid: the item the row works on (DesktopTransfer.itemUuid).
 export interface ExternalRowSpec {
 	kind: DesktopTransferKind
 	name: string
 	parentUuid: string | null
 	size: number
+	itemUuid: string
 }
 
 // Rows another service runs on the host: direction "download", one group per call, revealable false; shown,
@@ -555,7 +557,10 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 
 	function newRow(
 		userId: string,
-		fields: Pick<DesktopTransfer, "direction" | "kind" | "origin" | "group" | "name" | "parentUuid" | "size" | "revealable">,
+		fields: Pick<
+			DesktopTransfer,
+			"direction" | "kind" | "origin" | "group" | "name" | "parentUuid" | "size" | "revealable" | "itemUuid"
+		>,
 		extra: {
 			path: string | null
 			reissue: Reissue | null
@@ -1043,7 +1048,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 						name: spec.name,
 						parentUuid: spec.parentUuid,
 						size: spec.size,
-						revealable: false
+						revealable: false,
+						itemUuid: spec.itemUuid
 					},
 					{ path: null, reissue: null, external: request.cancel }
 				)
