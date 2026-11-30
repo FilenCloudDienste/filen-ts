@@ -172,9 +172,18 @@ export async function visibleWindowsOf(pid: number): Promise<string[]> {
 	return result.status === 0 ? result.stdout.split("\n").filter(line => line.trim() !== "") : []
 }
 
+// Whether X window `id` is a dialog (_NET_WM_WINDOW_TYPE_DIALOG, GtkDialog's type hint; Chromium's tooltips and popups
+// have types of their own). xprop is x11-utils' (desktop-e2e.yml DEEP_PACKAGES).
+async function isDialog(id: string): Promise<boolean> {
+	const result = await runBounded("xprop", ["-id", id, "_NET_WM_WINDOW_TYPE"], TOOL_TIMEOUT_MS)
+
+	return result.status === 0 && result.stdout.includes("_NET_WM_WINDOW_TYPE_DIALOG")
+}
+
 // Cancels a message box main shows: GTK's, transient for the app's window, takes keys only on its own window (a key sent
-// to the page never reaches it). The first visible window of `pids` that `before` does not list gets Escape, which GTK
-// answers as the box's cancel. Done when that window is gone; PNGs of the screen are left as `<evidence>-*.png` when not.
+// to the page never reaches it). The first visible dialog window of `pids` that `before` does not list gets Escape,
+// which GTK answers as the box's cancel. Done when that window is gone; PNGs of the screen are left as
+// `<evidence>-*.png` when not.
 export async function cancelMessageBox(
 	pids: readonly number[],
 	before: ReadonlySet<string>,
@@ -182,13 +191,24 @@ export async function cancelMessageBox(
 	evidence: string
 ): Promise<string> {
 	const listed = async () => (await Promise.all(pids.map(visibleWindowsOf))).flat()
-	const box = await waitFor("main's message box", timeoutMs, async () => (await listed()).find(window => !before.has(window)), 500).catch(
-		async (error: unknown) => {
-			await screenDump(`${evidence}-no-box.png`)
+	const box = await waitFor(
+		"main's message box",
+		timeoutMs,
+		async () => {
+			for (const window of (await listed()).filter(id => !before.has(id))) {
+				if (await isDialog(window)) {
+					return window
+				}
+			}
 
-			return fail(`${errorMessage(error)}; windows before: ${[...before].join(", ") || "none"}`)
-		}
-	)
+			return null
+		},
+		500
+	).catch(async (error: unknown) => {
+		await screenDump(`${evidence}-no-box.png`)
+
+		return fail(`${errorMessage(error)}; windows before: ${[...before].join(", ") || "none"}`)
+	})
 
 	await xdotool(["windowfocus", "--sync", box])
 	await xdotool(["key", "--clearmodifiers", "Escape"])

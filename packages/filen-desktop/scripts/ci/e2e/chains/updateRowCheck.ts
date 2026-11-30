@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type { DesktopLockStatus } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
@@ -16,8 +16,9 @@ import { SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
 
 // Chain P's P18, inside N-1's update launch (FILEN_DESKTOP_TEST_UPDATE_INSTALL=quit, so the update waits for Restart):
 // once N is ready, Settings > Desktop > Updates shows N-1's version, N as ready and Restart now; with a sync pass
-// running (a 50 MB file in the two-way pair) Restart now asks first and a cancel leaves N-1 running; once the pass is
-// done Restart now asks nothing and starts the install, which P1 (the update scenario) then verifies.
+// running (a 50 MB file and 1000 small ones in the two-way pair) Restart now asks first and a cancel leaves N-1
+// running; once the pass is done Restart now asks nothing and starts the install, which P1 (the update scenario) then
+// verifies.
 
 // How long N may take to download from the loopback feed and be ready.
 const READY_TIMEOUT_MS = 10 * 60 * 1000
@@ -28,6 +29,11 @@ const BOX_TIMEOUT_MS = 30_000
 const RESTART_TIMEOUT_MS = 60_000
 const BUSY_FILE = "p18-busy.bin"
 const BUSY_SIZE = 50 * 1024 * 1024
+// Beside the 50 MB file, small files the pass uploads one by one: each costs its own requests whatever the runner's
+// bandwidth, so the pass stays busy well past the click and the box on a fast runner too.
+const BUSY_DIR = "p18-busy"
+const BUSY_FILES = 1000
+const BUSY_FILE_SIZE = 4096
 const READY_LOG = "is ready to install"
 const ASKED_LOG = "updater: restart asked while busy"
 const CANCELLED_LOG = "updater: restart cancelled while busy"
@@ -46,12 +52,37 @@ export interface UpdateRowCheck {
 	rebaseline(): Promise<void>
 }
 
+function writeBusyFiles(root: string): void {
+	mkdirSync(path.join(root, BUSY_DIR), { recursive: true })
+
+	for (let index = 0; index < BUSY_FILES; index++) {
+		writeFileSync(path.join(root, BUSY_DIR, `${String(index).padStart(4, "0")}.bin`), randomBytes(BUSY_FILE_SIZE))
+	}
+
+	writeFileSync(path.join(root, BUSY_FILE), randomBytes(BUSY_SIZE))
+}
+
 export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Promise<void> {
 	const { findings, target, os, artifacts } = chain
 	const page = () => chain.page()
 	const restartNow = () => page().getByRole("button", { name: DESKTOP_TEXT.settingsUpdatesRestartNow, exact: true })
 	const mainPids = () => target.mainProcesses().map(entry => entry.pid)
 	const phases = async () => (await chain.syncOverview()).pairs.map(pair => pair.phase)
+	const allIdle = () =>
+		waitFor("every pair idle", PASS_TIMEOUT_MS, async () => ((await phases()).every(phase => phase === "idle") ? true : null), 2000)
+	// The windows a Linux box is told apart from (no message box driver there), null elsewhere.
+	const windowsBefore = async (pids: readonly number[]) =>
+		target.platform === "linux" ? new Set((await Promise.all(pids.map(visibleWindowsOf))).flat()) : null
+	// Main's busy prompt cancelled: Cancel through the OS's driver; on Linux, Escape to the box's window.
+	const cancelBox = async (pids: readonly number[], before: ReadonlySet<string> | null, evidence: string) =>
+		before === null
+			? (os.answerMessageBox ?? fail(`no message box driver on ${target.platform}`))(
+					CANCEL,
+					pids,
+					BOX_TIMEOUT_MS,
+					path.join(artifacts, evidence)
+				)
+			: cancelMessageBox(pids, before, BOX_TIMEOUT_MS, path.join(artifacts, evidence))
 	let restarted = false
 
 	try {
@@ -94,27 +125,20 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 
 		const pids = mainPids()
 		const busy = await findings.check("P18 Restart now while a pass syncs asks first; Cancel keeps N-1 running", async () => {
-			writeFileSync(path.join(check.busyPair, BUSY_FILE), randomBytes(BUSY_SIZE))
+			writeBusyFiles(check.busyPair)
 			await waitFor("a sync pass", SETUP_TIMEOUT_MS, async () => ((await phases()).includes("syncing") ? true : null), 250)
 
-			const before = target.platform === "linux" ? new Set((await Promise.all(pids.map(visibleWindowsOf))).flat()) : null
+			const before = await windowsBefore(pids)
 			const mark = logMark(target)
 
 			await underReminder(page(), () => restartNow().click({ timeout: 30_000 }))
+			await waitFor("the busy prompt", BOX_TIMEOUT_MS, () =>
+				logSince(target, mark).includes(`${ASKED_LOG} (shellBusySyncDetail)`) ? true : null
+			).catch(async (error: unknown) =>
+				fail(`${errorMessage(error)}; pair phases now: ${(await phases().catch(() => [errorMessage(error)])).join(", ")}`)
+			)
 
-			let answered: string
-
-			if (before === null) {
-				const answer = os.answerMessageBox ?? fail(`no message box driver on ${target.platform}`)
-
-				answered = await answer(CANCEL, pids, BOX_TIMEOUT_MS, path.join(artifacts, "previous-P18-busy"))
-			} else {
-				// No message box driver: main's log says the box came, and its window gets Escape.
-				await waitFor("the busy prompt", BOX_TIMEOUT_MS, () =>
-					logSince(target, mark).includes(`${ASKED_LOG} (shellBusySyncDetail)`) ? true : null
-				)
-				answered = await cancelMessageBox(pids, before, BOX_TIMEOUT_MS, path.join(artifacts, "previous-P18-busy"))
-			}
+			const answered = await cancelBox(pids, before, "previous-P18-busy")
 
 			await waitFor(`"${CANCELLED_LOG}"`, BOX_TIMEOUT_MS, () => (logSince(target, mark).includes(CANCELLED_LOG) ? true : null))
 
@@ -124,7 +148,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 				fail(`N-1's main process changed: ${pids.join(", ")} before, ${now.join(", ") || "none"} now`)
 			}
 
-			return `${answered}; N-1 still pid ${pids.join(", ")}; main.log: ${CANCELLED_LOG}`
+			return `main.log: ${ASKED_LOG}; ${answered}; N-1 still pid ${pids.join(", ")}; main.log: ${CANCELLED_LOG}`
 		})
 
 		if (!busy) {
@@ -132,52 +156,54 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 		}
 
 		await findings.check("P18 once the pass is done, Restart now asks nothing and starts the install", async () => {
-			await waitFor(
-				"every pair idle",
-				PASS_TIMEOUT_MS,
-				async () => ((await phases()).every(phase => phase === "idle") ? true : null),
-				2000
-			)
+			await allIdle()
 			await check.rebaseline()
 
+			const before = await windowsBefore(pids)
 			const mark = logMark(target)
 
-			await underReminder(page(), () => restartNow().click({ timeout: 30_000 }))
+			// Counted from before the click: the install may quit N-1 and close the page before the click settles.
 			restarted = true
 
-			const gone = await waitFor(
+			const clicked = await underReminder(page(), () => restartNow().click({ timeout: 30_000 })).then(
+				() => null,
+				(error: unknown) => errorMessage(error)
+			)
+			const outcome = await waitFor(
 				"N-1 to quit for its install",
 				RESTART_TIMEOUT_MS,
-				() => {
-					if (logSince(target, mark).includes(ASKED_LOG)) {
-						fail(`main.log: ${ASKED_LOG}`)
-					}
-
-					return mainPids().some(pid => pids.includes(pid)) ? null : true
-				},
+				() => (logSince(target, mark).includes(ASKED_LOG) ? "asked" : mainPids().some(pid => pids.includes(pid)) ? null : "gone"),
 				500
-			).catch((error: unknown) => {
-				if (logSince(target, mark).includes(ASKED_LOG)) {
-					throw error
-				}
+			).catch(() => "running")
 
-				return false
-			})
+			if (outcome === "asked") {
+				// A box left open blocks N-1's main process, and P1 behind it: cancelled, then the fallback installs.
+				const cancelled = await cancelBox(pids, before, "previous-P18-unexpected").catch(errorMessage)
 
-			return `no busy prompt; N-1 ${gone ? "quit for its install" : `still running after ${String(RESTART_TIMEOUT_MS / 1000)} s`}`
+				restarted = false
+				fail(`main.log: ${ASKED_LOG}; the prompt: ${cancelled}`)
+			}
+
+			if (outcome === "running" && clicked !== null) {
+				fail(`the click: ${clicked}`)
+			}
+
+			return `no busy prompt; N-1 ${outcome === "gone" ? "quit for its install" : `still running after ${String(RESTART_TIMEOUT_MS / 1000)} s`}${clicked === null ? "" : ` (the click: ${clicked})`}`
 		})
 	} finally {
-		// The update must still go ahead for P1 when P18 stopped before its Restart: the contract's, once the passes settle.
+		// The update must still go ahead for P1 when P18 stopped before its Restart: the contract's, once the passes settle,
+		// with what N must hold untouched taken again when the busy files went in (P4).
 		if (!restarted && chain.renderer !== null) {
 			findings.info(
 				"P18 stopped before its Restart; the install started through the contract",
-				await waitFor(
-					"every pair idle",
-					PASS_TIMEOUT_MS,
-					async () => ((await phases()).every(phase => phase === "idle") ? true : null),
-					2000
-				)
-					.then(() => desktopCall(page(), "window.desktop.app.installUpdate()"))
+				await allIdle()
+					.then(async () => {
+						if (existsSync(path.join(check.busyPair, BUSY_FILE))) {
+							await check.rebaseline()
+						}
+
+						await desktopCall(page(), "window.desktop.app.installUpdate()")
+					})
 					.then(
 						() => "asked",
 						(error: unknown) => errorMessage(error)

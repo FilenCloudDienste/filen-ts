@@ -918,7 +918,7 @@ jobs:
         env:
           # Deep: a secret service for the session vault, the X tools that drive and record the folder chooser, FUSE
           # for the drive, gdb for a crash's core dump.
-          DEEP_PACKAGES: ${{ matrix.deep && 'gnome-keyring libsecret-tools dbus-daemon xdotool x11-apps fuse3 gdb' || '' }}
+          DEEP_PACKAGES: ${{ matrix.deep && 'gnome-keyring libsecret-tools dbus-daemon xdotool x11-apps x11-utils fuse3 gdb' || '' }}
           # Chain D: an X11 file manager that takes the drops.
           DRAG_PACKAGES: ${{ matrix.dragout && 'thunar' || '' }}
         run: |

@@ -207,7 +207,8 @@ throw 'the dialog was not answered; cancelled'
 
 // Electron's task dialog gives the button at index i of showMessageBox's `buttons` the id 100 + i (kIDStart in
 // shell/browser/ui/message_box_win.cc), unless its label, lowercased, is a common button's (MapToCommonID): that one is
-// the common button, with its Win32 id.
+// the common button, with its Win32 id. That holds only while the box leaves `noLink` unset; with `noLink: true` every
+// button is 100 + i.
 const TASK_DIALOG_FIRST_ID = 100
 const COMMON_BUTTON_IDS: Readonly<Record<string, number>> = { ok: 1, cancel: 2, retry: 4, yes: 6, no: 7, close: 8 }
 
