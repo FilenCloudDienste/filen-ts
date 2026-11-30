@@ -745,18 +745,27 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		},
 		// No rollback once the old pair is gone: its cloud directory was deleted, so adding it again is refused the same way.
 		replaceRemoteRoot: async (page, pairId, remoteRoot) => {
-			const found = await findHeld(pairId)
 			const user = await supervisor.user()
 
-			if (found === null || user === null) {
+			if (user === null) {
+				return fail("hostUnavailable")
+			}
+
+			const found = await findHeld(pairId)
+
+			// Only a pair in sync is replaced: one in review or still preparing would lose its imported rules and review,
+			// and is never offered it, as syncNow refuses a preparing pair.
+			if (found?.pair.state !== "active") {
 				return fail("pairNotFound")
 			}
 
-			// Checked before anything is removed; the pair's own directory is no other pair's.
-			const context = await rootContext(user.userId, found.store)
+			// Checked before anything is removed; the pair itself is left out of the overlap check, the others are not.
 			const inspected = await inspectLocalRoot(found.pair.localRoot, {
-				...context,
-				pairRoots: context.pairRoots.filter(root => root !== found.pair.localRoot)
+				...(await rootContext(user.userId, found.store)),
+				pairRoots: found.store
+					.get()
+					.pairs.filter(pair => shellPairId(pair) !== pairId)
+					.map(pair => pair.localRoot)
 			})
 
 			if (inspected.problem !== null) {

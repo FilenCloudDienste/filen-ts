@@ -74,7 +74,7 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		subscribe: vi.fn(),
 		ensure: vi.fn(),
 		retry: vi.fn(),
-		user: () => Promise.resolve({ userId: "1" }),
+		user: vi.fn((): Promise<{ userId: string } | null> => Promise.resolve({ userId: "1" })),
 		state: () => host
 	}
 	const tokens = createRootTokens(() => clock)
@@ -318,6 +318,39 @@ describe("registerSyncIpc", () => {
 		expect(await invoke("replaceRemoteRoot", "99", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
 		await expect(invoke("replaceRemoteRoot", "3", "not-a-uuid")).rejects.toThrow("invalid sync payload")
 		expect(ops()).toEqual([])
+	})
+
+	it("replaceRemoteRoot says the host is unavailable while it is down", async () => {
+		const { invoke, ops, supervisor } = setup({ pairs: [shellPair({ pairId: "3", localRoot: directory })] })
+
+		supervisor.user.mockResolvedValue(null)
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+		expect(ops()).toEqual([])
+	})
+
+	it("replaceRemoteRoot leaves a pair in review or preparing alone", async () => {
+		const review = shellPair({ pairId: "3", localRoot: directory, state: "review" })
+		const preparing = shellPair({ pairId: "4", localRoot: path.join(directory, "other"), state: "preparing" })
+		const { invoke, ops, store } = setup({ pairs: [review, preparing] })
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
+		expect(await invoke("replaceRemoteRoot", "4", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
+		expect(ops()).toEqual([])
+		expect(store.get().pairs).toEqual([review, preparing])
+	})
+
+	it("replaceRemoteRoot still refuses a directory another pair syncs", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: directory })
+		const other = shellPair({ pairId: "4", localRoot: directory, remoteRoot: OTHER_REMOTE })
+		const { invoke, ops, store } = setup({ pairs: [pair, other] })
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
+			ok: false,
+			error: { code: "rootRefused", message: "insidePair" }
+		})
+		expect(ops()).toEqual([])
+		expect(store.get().pairs).toEqual([pair, other])
 	})
 
 	it("setMode from backup requires backlog", async () => {
