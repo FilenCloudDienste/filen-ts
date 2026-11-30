@@ -37,7 +37,13 @@ import {
 import { isDirectoryEntry, readEntriesBatch, startDirectoryUpload } from "@/features/drive/lib/uploadDirectory"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { errorDtoOf, rowOf, uploadParentOf } from "@/features/transfers/lib/nativeTransfers.logic"
-import { NATIVE_FAILURE_TOAST_ID, nativeFeedChanged, toastNativeFailure } from "@/features/transfers/lib/nativeHost"
+import {
+	NATIVE_FAILURE_TOAST_ID,
+	markAutoRestartedNative,
+	nativeFeedChanged,
+	takeAutoRestartedNative,
+	toastNativeFailure
+} from "@/features/transfers/lib/nativeHost"
 import {
 	isActiveTransfer,
 	transferById,
@@ -73,8 +79,6 @@ interface Group {
 const groups = new Map<string, Group>()
 // Row id → its group.
 const groupOf = new Map<string, string>()
-// Rows main re-issued for lib/autoRestart.ts's restart, until they settle: a failure of theirs is not restarted again.
-const autoRestartedNative = new Set<string>()
 let unsubscribe: (() => void) | null = null
 
 function stop(): void {
@@ -83,7 +87,6 @@ function stop(): void {
 	nativeFeedChanged(false)
 	groups.clear()
 	groupOf.clear()
-	autoRestartedNative.clear()
 }
 
 // Idempotent; the returned stop ends the feed for whoever started it.
@@ -336,7 +339,7 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const row = storeRow(event.id)
 	const groupId = groupOf.get(event.id)
 	const group = groupId === undefined ? undefined : groups.get(groupId)
-	const autoRestarted = autoRestartedNative.delete(event.id)
+	const autoRestarted = takeAutoRestartedNative(event.id)
 
 	// An SDK failure is news about the network; one of the host's own (a local path, a stopped host) is not.
 	if (event.outcome === "error" && event.error?.kind !== undefined) {
@@ -479,26 +482,8 @@ export async function retryNativeTransfers(rows: readonly Transfer[], origin?: R
 		store.dropRetry(skipped)
 	}
 
-	if (origin?.autoRestarted !== true) {
-		return
-	}
-
-	// A new row that already failed before main answered is marked here instead.
-	const settled = new Set<string>()
-
-	for (const id of result.value.ids) {
-		const row = storeRow(id)
-
-		if (row === undefined || isActiveTransfer(row.status)) {
-			autoRestartedNative.add(id)
-		} else if (row.retry?.kind === "native") {
-			settled.add(id)
-			store.setRetry(id, { ...row.retry, autoRestarted: true })
-		}
-	}
-
-	if (settled.size > 0) {
-		store.clearNetworkFailed(settled)
+	if (origin?.autoRestarted === true) {
+		markAutoRestartedNative(result.value.ids)
 	}
 }
 
@@ -521,11 +506,13 @@ function uploadParent(parentUuid: string | null): DesktopUploadParent | null {
 }
 
 // `pendingToastId`: a toast already showing for this work (a drop's scan), turned into the started toast or dismissed.
+// `origin`: an auto-restart's re-run (lib/autoRestart.ts), whose rows are not restarted again.
 async function uploadNatively(
 	files: File[],
 	parentUuid: string | null,
 	noun: "files" | "items",
-	pendingToastId?: string | number
+	pendingToastId?: string | number,
+	origin?: RetryOrigin
 ): Promise<void> {
 	const bridge = desktopBridge()
 	const parent = bridge === undefined || files.length === 0 ? null : uploadParent(parentUuid)
@@ -542,7 +529,9 @@ async function uploadNatively(
 	const convertHeic = await heicUploadConversionEnabled(defaultHeicUploadDeps, files)
 	const web = convertHeic ? files.filter(isHeicUploadCandidate) : []
 	const native = convertHeic ? files.filter(file => !isHeicUploadCandidate(file)) : files
-	const uploads: Promise<void>[] = web.length === 0 ? [] : [startUploads(web, parentUuid)]
+	const pageUploads = (pageFiles: File[]): Promise<void> =>
+		origin === undefined ? startUploads(pageFiles, parentUuid) : startUploads(pageFiles, parentUuid, origin)
+	const uploads: Promise<void>[] = web.length === 0 ? [] : [pageUploads(web)]
 
 	// Plain files keep the page's quota check; a directory's size the host learns only as it reads it.
 	if (native.length > 0 && (await ensureUploadQuota(sumBytes(native.map(file => file.size))))) {
@@ -556,8 +545,12 @@ async function uploadNatively(
 				const skipped = result.value.skipped.flatMap(index => native[index] ?? [])
 				const [first] = native
 
+				if (origin?.autoRestarted === true) {
+					markAutoRestartedNative(result.value.ids)
+				}
+
 				if (skipped.length > 0) {
-					uploads.push(startUploads(skipped, parentUuid))
+					uploads.push(pageUploads(skipped))
 				}
 
 				if (first !== undefined && result.value.ids.length > 0) {
@@ -578,14 +571,19 @@ async function uploadNatively(
 	await Promise.all(uploads)
 }
 
-// Picked files, or (`asDirectory`) one webkitdirectory input's contents, which upload as one directory.
-export async function startNativeUploads(files: File[], parentUuid: string | null, options?: { asDirectory?: boolean }): Promise<void> {
+// Picked files, or (`asDirectory`) one webkitdirectory input's contents, which upload as one directory. `origin`: an
+// auto-restart's re-run of files (lib/autoRestart.ts).
+export async function startNativeUploads(
+	files: File[],
+	parentUuid: string | null,
+	options?: { asDirectory?: boolean; origin?: RetryOrigin | undefined }
+): Promise<void> {
 	if (refuseOffline()) {
 		return
 	}
 
 	if (options?.asDirectory !== true) {
-		await uploadNatively(files, parentUuid, "files")
+		await uploadNatively(files, parentUuid, "files", undefined, options?.origin)
 
 		return
 	}

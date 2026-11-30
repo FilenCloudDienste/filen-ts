@@ -221,7 +221,7 @@ export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): 
 	}
 
 	if (nativeTransfersAvailable() && !held) {
-		await startNativeDownloads(items)
+		await (origin === undefined ? startNativeDownloads(items) : startNativeDownloads(items, { origin }))
 
 		return
 	}

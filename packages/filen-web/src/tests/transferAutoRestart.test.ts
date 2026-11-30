@@ -30,13 +30,31 @@ vi.mock("@/features/transfers/lib/nativeHost", async importOriginal => ({
 	nativeTransfersAvailable: nativeAvailable
 }))
 
-const { bridgeRetry } = vi.hoisted(() => ({ bridgeRetry: vi.fn<(ids: string[]) => Promise<unknown>>() }))
+const { bridgeRetry, bridgeUpload, bridgeDownload } = vi.hoisted(() => ({
+	bridgeRetry: vi.fn<(ids: string[]) => Promise<unknown>>(),
+	bridgeUpload: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+	bridgeDownload: vi.fn<(...args: unknown[]) => Promise<unknown>>()
+}))
 
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ transfers: { onEvents: () => () => undefined, retry: bridgeRetry } }) }))
+vi.mock("@/lib/desktop", () => ({
+	desktopBridge: () => ({
+		transfers: { onEvents: () => () => undefined, retry: bridgeRetry, upload: bridgeUpload, download: bridgeDownload }
+	})
+}))
+vi.mock("@/features/drive/lib/quota", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/drive/lib/quota")>()),
+	ensureUploadQuota: () => Promise.resolve(true)
+}))
+vi.mock("@/queries/account", async importOriginal => ({
+	...(await importOriginal<typeof import("@/queries/account")>()),
+	accountQueryGet: () => ({ rootDirUuid: "root" })
+}))
 
 import { useTransfersStore, type Transfer, type TransferRetry } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
 import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
+import { narrowItem } from "@/features/drive/lib/item"
+import { mockSharedFile } from "@/tests/fixtures/sdk"
 
 const NETWORK: ErrorDTO = { species: "sdk", kind: "Reqwest", label: "Reqwest", message: "connection reset" }
 const UPLOAD: TransferRetry = { kind: "upload", file: new File(["x"], "a.txt") }
@@ -255,6 +273,146 @@ describe("restarting once Filen is reachable again", () => {
 
 		expect(row("n1")).toMatchObject({ status: "error", retry: { kind: "native", id: "n1", autoRestarted: true } })
 		expect(bridgeRetry).toHaveBeenCalledOnce()
+	})
+
+	describe("on the desktop app, page rows the host takes over", () => {
+		async function nativeFeed(): Promise<typeof import("@/features/transfers/lib/nativeTransfers")> {
+			const actual = await vi.importActual<typeof import("@/features/transfers/lib/retryActions")>(
+				"@/features/transfers/lib/retryActions"
+			)
+
+			retryTransfers.mockImplementation(actual.retryTransfers)
+			nativeAvailable.mockReturnValue(true)
+
+			return import("@/features/transfers/lib/nativeTransfers")
+		}
+
+		// Main's row for the re-run, failing on the network.
+		function nativeNetworkFailure(
+			applyNativeEvent: (typeof import("@/features/transfers/lib/nativeTransfers"))["applyNativeEvent"],
+			id: string,
+			direction: "upload" | "download"
+		): void {
+			applyNativeEvent({
+				t: "added",
+				transfers: [
+					{
+						id,
+						direction,
+						kind: "file",
+						origin: "page",
+						group: `group-${id}`,
+						name: "a.txt",
+						parentUuid: null,
+						size: 1,
+						bytes: 0,
+						files: null,
+						paused: false,
+						startedAt: 1,
+						revealable: true
+					}
+				]
+			})
+			applyNativeEvent({ t: "settled", id, outcome: "error", error: { code: "unknown", kind: "Reqwest" } })
+		}
+
+		it("marks the rows a restarted page upload became, so a second outage restarts nothing", async () => {
+			const { applyNativeEvent } = await nativeFeed()
+
+			bridgeUpload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["u1"], skipped: [] } })
+			stop = startTransferAutoRestart()
+			fail("u0")
+
+			flip(false)
+			flip(true)
+			await vi.waitFor(() => {
+				expect(bridgeUpload).toHaveBeenCalledOnce()
+			})
+
+			expect(row("u0")).toBeUndefined()
+
+			nativeNetworkFailure(applyNativeEvent, "u1", "upload")
+			flip(false)
+			flip(true)
+			await Promise.resolve()
+			await Promise.resolve()
+
+			expect(row("u1")).toMatchObject({ status: "error", retry: { kind: "native", id: "u1", autoRestarted: true } })
+			expect(row("u1")?.networkFailedAt).toBeUndefined()
+			expect(bridgeUpload).toHaveBeenCalledOnce()
+			expect(bridgeRetry).not.toHaveBeenCalled()
+		})
+
+		it("marks a restarted page upload's row that failed before main answered", async () => {
+			const { applyNativeEvent } = await nativeFeed()
+			let answer: (value: unknown) => void = () => undefined
+
+			bridgeUpload.mockReturnValue(
+				new Promise(resolve => {
+					answer = resolve
+				})
+			)
+			stop = startTransferAutoRestart()
+			fail("u0")
+
+			flip(false)
+			flip(true)
+			await vi.waitFor(() => {
+				expect(bridgeUpload).toHaveBeenCalledOnce()
+			})
+
+			nativeNetworkFailure(applyNativeEvent, "u1", "upload")
+
+			expect(row("u1")?.networkFailedAt).toBe(Date.now())
+
+			answer({ ok: true, value: { status: "started", ids: ["u1"], skipped: [] } })
+			await vi.waitFor(() => {
+				expect(row("u1")?.retry).toMatchObject({ autoRestarted: true })
+			})
+
+			expect(row("u1")?.networkFailedAt).toBeUndefined()
+		})
+
+		it("marks the rows a restarted page download became, so a second outage restarts nothing", async () => {
+			const { applyNativeEvent } = await nativeFeed()
+
+			bridgeDownload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["d1"] } })
+			stop = startTransferAutoRestart()
+			fail("d0", NETWORK, { kind: "download", items: [narrowItem(mockSharedFile())] })
+
+			flip(false)
+			flip(true)
+			await vi.waitFor(() => {
+				expect(bridgeDownload).toHaveBeenCalledOnce()
+			})
+
+			nativeNetworkFailure(applyNativeEvent, "d1", "download")
+			flip(false)
+			flip(true)
+			await Promise.resolve()
+			await Promise.resolve()
+
+			expect(row("d1")).toMatchObject({ status: "error", retry: { kind: "native", id: "d1", autoRestarted: true } })
+			expect(row("d1")?.networkFailedAt).toBeUndefined()
+			expect(bridgeDownload).toHaveBeenCalledOnce()
+			expect(bridgeRetry).not.toHaveBeenCalled()
+		})
+
+		it("a manual Retry's page upload on the host is flagged again", async () => {
+			const { applyNativeEvent } = await nativeFeed()
+
+			bridgeUpload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["m1"], skipped: [] } })
+			fail("m0")
+			retryTransfers([row("m0")].flatMap(transfer => transfer ?? []))
+			await vi.waitFor(() => {
+				expect(bridgeUpload).toHaveBeenCalledOnce()
+			})
+
+			nativeNetworkFailure(applyNativeEvent, "m1", "upload")
+
+			expect(row("m1")?.networkFailedAt).toBe(Date.now())
+			expect(row("m1")?.retry).not.toHaveProperty("autoRestarted")
+		})
 	})
 
 	it("starting twice subscribes once", () => {

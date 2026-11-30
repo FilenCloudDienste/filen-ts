@@ -596,6 +596,18 @@ describe("native entry points: uploads", () => {
 		expect(startUploads).toHaveBeenCalledWith([files[0]], PARENT)
 	})
 
+	it("an auto-restart's re-run keeps its origin on the page's HEIC and skipped files", async () => {
+		const files = [localFile("a.heic"), localFile("b.txt"), localFile("c.txt")]
+		const origin = { autoRestarted: true } as const
+
+		convertPreference.on = true
+		bridge.transfers.upload.mockResolvedValueOnce({ ok: true, value: { status: "started", ids: ["x"], skipped: [1] } })
+		await startNativeUploads(files, PARENT, { origin })
+
+		expect(startUploads).toHaveBeenCalledWith([files[0]], PARENT, origin)
+		expect(startUploads).toHaveBeenCalledWith([files[2]], PARENT, origin)
+	})
+
 	it("the root uploads into the account's root directory", async () => {
 		await startNativeUploads([localFile("b.txt")], null)
 

@@ -8,10 +8,14 @@ import { retryUploadRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 // A transfer row's Retry and Upload again (transferRow.tsx), starting uploads as the upload menu does: through the
-// desktop app's host where it runs.
+// desktop app's host where it runs. `origin` is how the re-run started (lib/autoRestart.ts).
 
-function startFileUploads(files: File[], parentUuid: string | null): void {
-	void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid))
+function startFileUploads(files: File[], parentUuid: string | null, origin?: RetryOrigin): void {
+	if (origin === undefined) {
+		void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid))
+	} else {
+		void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid, { origin }) : startUploads(files, parentUuid, origin))
+	}
 }
 
 // Re-runs the rows that can be: their uploads into the directory each went to, each download as it was asked for, and
@@ -22,16 +26,12 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 		return
 	}
 
-	const start =
-		origin === undefined
-			? startFileUploads
-			: (files: File[], parentUuid: string | null): void => {
-					void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid, origin))
-				}
-
 	const native: Transfer[] = []
+	const others = retryUploadRows(rows, (files, parentUuid) => {
+		startFileUploads(files, parentUuid, origin)
+	})
 
-	for (const row of retryUploadRows(rows, start)) {
+	for (const row of others) {
 		if (row.retry?.kind === "download") {
 			void (origin === undefined ? startDownloads(row.retry.items) : startDownloads(row.retry.items, origin))
 		} else if (row.retry?.kind === "native") {
