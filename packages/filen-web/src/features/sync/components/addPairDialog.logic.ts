@@ -9,6 +9,13 @@ export type AddPairStep = "local" | "remote" | "mode" | "name"
 
 export const ADD_PAIR_STEPS: readonly AddPairStep[] = ["local", "remote", "mode", "name"]
 
+const REPLACE_STEPS: readonly AddPairStep[] = ["remote"]
+
+// Moving a pair to another cloud directory keeps its local directory, mode and name: only the remote step is left.
+export function addPairSteps(replacing: boolean): readonly AddPairStep[] {
+	return replacing ? REPLACE_STEPS : ADD_PAIR_STEPS
+}
+
 export type LocalChoice = Extract<DesktopSyncLocalRootChoice, { status: "ok" }>
 
 export interface AddPairForm {
@@ -56,12 +63,12 @@ export function defaultPairName(choice: LocalChoice): string {
 	return name.length > 0 ? name : pathBasename(choice.path)
 }
 
-export function canAdvance(step: AddPairStep, form: AddPairForm): boolean {
+export function canAdvance(step: AddPairStep, form: AddPairForm, replacing = false): boolean {
 	switch (step) {
 		case "local":
 			return form.local !== null
 		case "remote":
-			return form.local !== null && form.remote !== null
+			return form.remote !== null && (replacing || form.local !== null)
 		case "mode":
 			return form.local !== null && form.remote !== null
 		case "name":
@@ -69,14 +76,14 @@ export function canAdvance(step: AddPairStep, form: AddPairForm): boolean {
 	}
 }
 
-export function nextStep(step: AddPairStep): AddPairStep | null {
-	return ADD_PAIR_STEPS[ADD_PAIR_STEPS.indexOf(step) + 1] ?? null
+export function nextStep(step: AddPairStep, steps: readonly AddPairStep[] = ADD_PAIR_STEPS): AddPairStep | null {
+	return steps[steps.indexOf(step) + 1] ?? null
 }
 
-export function previousStep(step: AddPairStep): AddPairStep | null {
-	const index = ADD_PAIR_STEPS.indexOf(step)
+export function previousStep(step: AddPairStep, steps: readonly AddPairStep[] = ADD_PAIR_STEPS): AddPairStep | null {
+	const index = steps.indexOf(step)
 
-	return index > 0 ? (ADD_PAIR_STEPS[index - 1] ?? null) : null
+	return index > 0 ? (steps[index - 1] ?? null) : null
 }
 
 // The new pair as addPair takes it; null until every step is filled in.

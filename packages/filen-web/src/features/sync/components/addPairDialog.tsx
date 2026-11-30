@@ -8,6 +8,8 @@ import type { DesktopSyncMode, DesktopSyncPlan } from "@filen/shared/desktop"
 import { cn } from "@filen/shared"
 import { useAccountQuery } from "@/queries/account"
 import { log } from "@/lib/log"
+import { i18n } from "@/lib/i18n"
+import { forgetLastOpened } from "@/features/shell/lib/lastOpened"
 import { useDirectoryPicker } from "@/features/drive/hooks/useDirectoryPicker"
 import { usePickerNewDirectory } from "@/features/drive/hooks/usePickerNewDirectory"
 import { LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
@@ -20,13 +22,13 @@ import { Switch } from "@/components/ui/switch"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Spinner } from "@/components/ui/spinner"
 import { SURFACE_RING } from "@/components/ui/surface"
-import { syncApi } from "@/features/sync/lib/syncStore"
+import { syncApi, type ReplaceRemoteTarget } from "@/features/sync/lib/syncStore"
 import { syncErrorLabel } from "@/features/sync/lib/syncActions"
 import { ROOT_WARNING_KEY } from "@/features/sync/lib/syncErrors.logic"
 import { MODE_DESCRIPTION_KEY, MODE_KEY, MODES } from "@/features/sync/lib/syncStatus.logic"
 import {
-	ADD_PAIR_STEPS,
 	addPairRequest,
+	addPairSteps,
 	canAdvance,
 	INITIAL_ADD_PAIR_FORM,
 	isWholeDrivePick,
@@ -75,8 +77,9 @@ function releasePlan(plan: DesktopSyncPlan | null): void {
 	}
 }
 
-// Removes a pair the user never started. Its files stay on both sides.
-async function discardPair(added: AddedPair): Promise<void> {
+// Removes a pair the user never started. Its files stay on both sides. For a move to another cloud directory the old
+// pair is already gone, so no pair remains: said once, here, whichever way the dialog closed.
+async function discardPair(added: AddedPair, replaced: ReplaceRemoteTarget | null): Promise<void> {
 	releasePlan(added.plan)
 
 	try {
@@ -84,6 +87,13 @@ async function discardPair(added: AddedPair): Promise<void> {
 
 		if (!result.ok) {
 			toast.error(syncErrorLabel(result.error))
+
+			return
+		}
+
+		if (replaced !== null) {
+			forgetLastOpened("sync", replaced.pairId)
+			toast.info(i18n.t("sync:replaceRemoteCancelled"))
 		}
 	} catch (error) {
 		log.warn("sync", "unstarted pair could not be removed", error)
@@ -92,14 +102,19 @@ async function discardPair(added: AddedPair): Promise<void> {
 
 // The add-pair flow: local directory (chosen in main's own dialog; a refusal blocks, cloud-app warnings do not)
 // → remote directory → mode → name → addPair, which adds the pair paused and dry-runs it → the review, where
-// Start starts it and closing removes it again.
-export function AddPairDialog({ onClose }: { onClose: () => void }) {
+// Start starts it and closing removes it again. With `replace`, only the remote step: replaceRemoteRoot removes the pair
+// and adds it again there with its local directory, mode and name, and the same review follows.
+export function AddPairDialog({ onClose, replace }: { onClose: () => void; replace?: ReplaceRemoteTarget | null }) {
 	const { t } = useTranslation(["sync", "common", "drive"])
 	const navigate = useNavigate()
 	const id = useId()
 	const accountRoot = useAccountQuery().data?.rootDirUuid
 	const picker = useDirectoryPicker()
-	const [step, setStep] = useState<AddPairStep>("local")
+	// Fixed for the dialog's life (the route keys it by the pair), so the unmount cleanup reads the one it opened with.
+	const [replaced] = useState<ReplaceRemoteTarget | null>(replace ?? null)
+	const replacing = replaced !== null
+	const steps = addPairSteps(replacing)
+	const [step, setStep] = useState<AddPairStep>(replacing ? "remote" : "local")
 	const [fields, setFields] = useState<Omit<AddPairForm, "remote">>(INITIAL_ADD_PAIR_FORM)
 	const [refusal, setRefusal] = useState<{ path: string; message: string } | null>(null)
 	const [addError, setAddError] = useState<string | null>(null)
@@ -132,10 +147,10 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 
 			if (unstarted !== null) {
 				unstartedRef.current = null
-				void discardPair(unstarted)
+				void discardPair(unstarted, replaced)
 			}
 		}
-	}, [])
+	}, [replaced])
 
 	async function close(): Promise<void> {
 		const unstarted = unstartedRef.current
@@ -143,10 +158,15 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 		if (unstarted !== null) {
 			setBusy("removing")
 			unstartedRef.current = null
-			await discardPair(unstarted)
+			await discardPair(unstarted, replaced)
 		}
 
 		onClose()
+
+		// The old pair's page is gone with it.
+		if (unstarted !== null && replaced !== null) {
+			void navigate({ to: "/sync" })
+		}
 	}
 
 	// The review's dry run expired (the shell releases it minutes after its last read): plan the pair again, from the
@@ -223,7 +243,61 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 		}
 	}
 
+	// The old pair goes only once the new cloud directory is known to work, so a refusal keeps it and the step.
+	async function replaceRemote(target: ReplaceRemoteTarget, remoteRoot: string): Promise<void> {
+		setBusy("adding")
+		setAddError(null)
+
+		try {
+			const result = await syncApi().replaceRemoteRoot(target.pairId, remoteRoot)
+
+			if (!result.ok) {
+				setAddError(syncErrorLabel(result.error))
+
+				return
+			}
+
+			const replacedPair = result.value
+
+			if (replacedPair.status === "removed") {
+				forgetLastOpened("sync", target.pairId)
+				toast.error(t("replaceRemoteRemoved", { reason: syncErrorLabel(replacedPair.error) }))
+
+				if (!unmountedRef.current) {
+					onClose()
+					void navigate({ to: "/sync" })
+				}
+
+				return
+			}
+
+			const addedPair: AddedPair = { pairId: replacedPair.pairId, plan: replacedPair.plan }
+
+			if (unmountedRef.current) {
+				void discardPair(addedPair, target)
+
+				return
+			}
+
+			unstartedRef.current = addedPair
+			setAdded(addedPair)
+		} catch (error) {
+			log.warn("sync", "pair could not be moved to another cloud directory", error)
+			setAddError(t("errorUnknown"))
+		} finally {
+			setBusy(null)
+		}
+	}
+
 	async function create(): Promise<void> {
+		if (replaced !== null) {
+			if (remote !== null) {
+				await replaceRemote(replaced, remote)
+			}
+
+			return
+		}
+
 		const request = addPairRequest(form)
 
 		if (request === null) {
@@ -237,7 +311,7 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 			const result = await syncApi().addPair(request)
 
 			if (result.ok && unmountedRef.current) {
-				void discardPair(result.value)
+				void discardPair(result.value, null)
 
 				return
 			}
@@ -290,9 +364,10 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 		}
 	}
 
-	const stepIndex = ADD_PAIR_STEPS.indexOf(step)
-	const back = previousStep(step)
-	const forward = nextStep(step)
+	const stepIndex = steps.indexOf(step)
+	const back = previousStep(step, steps)
+	const forward = nextStep(step, steps)
+	const advance = canAdvance(step, form, replacing)
 
 	function renderStep() {
 		switch (step) {
@@ -367,6 +442,7 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 						<p className="text-xs text-muted-foreground">
 							{remote === null ? t("addRemotePickNone") : t("addRemotePick", { name: remoteName ?? "…" })}
 						</p>
+						{replacing && addError !== null ? <DesktopCallout tone="error">{addError}</DesktopCallout> : null}
 					</>
 				)
 			case "mode":
@@ -466,7 +542,9 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 					<>
 						<DialogHeader>
 							<p className="text-xs font-medium text-muted-foreground">
-								{t("syncAddPair")} · {t("addStep", { step: stepIndex + 1, total: ADD_PAIR_STEPS.length })}
+								{replacing
+									? t("replaceRemoteTitle")
+									: `${t("syncAddPair")} · ${t("addStep", { step: stepIndex + 1, total: steps.length })}`}
 							</p>
 							<DialogTitle>{t(STEP_TITLE[step])}</DialogTitle>
 							<DialogDescription>{t(STEP_DESCRIPTION[step])}</DialogDescription>
@@ -487,17 +565,17 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 							)}
 							{forward === null ? (
 								<Button
-									disabled={busy !== null || !canAdvance(step, form)}
+									disabled={busy !== null || newDirectory.pending || !advance}
 									onClick={() => {
 										void create()
 									}}
 								>
 									{busy === "adding" ? <Spinner data-icon="inline-start" /> : null}
-									{t("addCreate")}
+									{replacing ? t("replaceRemoteConfirm") : t("addCreate")}
 								</Button>
 							) : (
 								<Button
-									disabled={busy !== null || newDirectory.pending || !canAdvance(step, form)}
+									disabled={busy !== null || newDirectory.pending || !advance}
 									onClick={() => {
 										setStep(forward)
 									}}
@@ -523,6 +601,7 @@ export function AddPairDialog({ onClose }: { onClose: () => void }) {
 								}}
 							/>
 						</div>
+						{replacing ? <DesktopCallout tone="info">{t("replaceRemoteReviewNote")}</DesktopCallout> : null}
 						<DialogFooter className="mt-auto">
 							<Button
 								variant="outline"

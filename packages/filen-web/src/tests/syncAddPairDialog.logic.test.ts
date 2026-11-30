@@ -3,6 +3,7 @@ import type { DesktopSyncRootProblem } from "@filen/shared/desktop"
 import { sync } from "@/locales/en/sync"
 import {
 	addPairRequest,
+	addPairSteps,
 	canAdvance,
 	defaultPairName,
 	INITIAL_ADD_PAIR_FORM,
@@ -117,5 +118,15 @@ describe("add pair dialog", () => {
 		expect(canAdvance("remote", { ...FILLED, remote: remotePick(null, "root-uuid", false) })).toBe(false)
 		expect(isHiddenRemoteRow(".filen", true)).toBe(true)
 		expect(isHiddenRemoteRow(".filen", false)).toBe(false)
+	})
+
+	it("a replace walks the remote step only", () => {
+		expect(addPairSteps(true)).toEqual(["remote"])
+		expect(addPairSteps(false)).toEqual(["local", "remote", "mode", "name"])
+		expect(nextStep("remote", addPairSteps(true))).toBeNull()
+		expect(previousStep("remote", addPairSteps(true))).toBeNull()
+		expect(canAdvance("remote", { ...INITIAL_ADD_PAIR_FORM, remote: "r" }, true)).toBe(true)
+		expect(canAdvance("remote", { ...INITIAL_ADD_PAIR_FORM, remote: null }, true)).toBe(false)
+		expect(canAdvance("remote", { ...INITIAL_ADD_PAIR_FORM, remote: "r" })).toBe(false)
 	})
 })

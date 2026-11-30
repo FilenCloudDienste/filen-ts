@@ -19,16 +19,24 @@ export const Route = createFileRoute("/_app/sync")({
 })
 
 // The add-pair dialog mounts here rather than in the sidebar, which unmounts with the narrow-viewport drawer.
-// Leaving the section closes it, so returning does not reopen it at its first step.
+// Leaving the section closes it, so returning does not reopen it at its first step. Moving a pair to another cloud
+// directory opens it here too, so it outlives the old pair's page, which goes once the pair is removed.
 function SyncLayout() {
 	const addPairOpen = useSyncStore(state => state.addPairOpen)
+	const replaceTarget = useSyncStore(state => state.replaceTarget)
 
 	useEffect(() => closeAddPair, [])
 
 	return (
 		<>
 			<Outlet />
-			{addPairOpen ? <AddPairDialog onClose={closeAddPair} /> : null}
+			{addPairOpen ? (
+				<AddPairDialog
+					key={replaceTarget?.pairId ?? "add"}
+					replace={replaceTarget}
+					onClose={closeAddPair}
+				/>
+			) : null}
 		</>
 	)
 }

@@ -16,6 +16,7 @@ import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
 import { HoldBanner, InfoNotices, NoticeBanner } from "@/features/sync/components/noticeBanner"
 import { ReviewCard } from "@/features/sync/components/reviewCard"
 import { RemovePairDialog } from "@/features/sync/components/removePairDialog"
+import { RootDeletedCallout } from "@/features/sync/components/rootDeletedCallout"
 import { ActivityTab } from "@/features/sync/components/activityTab"
 import { IssuesTab } from "@/features/sync/components/issuesTab"
 import { IgnoredTab } from "@/features/sync/components/ignoredTab"
@@ -244,7 +245,14 @@ export function SyncPairDetail({ pair, tab }: { pair: DesktopSyncPair; tab: Sync
 	const [refreshing, setRefreshing] = useState(false)
 	const [removing, setRemoving] = useState(false)
 	// One gate per control, shared by its button and its key.
-	const pauseDisabled = toggling || pair.phase === "preparing" || pair.phase === "waitingForRoot" || pair.phase === "unsupported"
+	// A running pair whose cloud directory was deleted keeps retrying, which is what resumes it after a restore from the
+	// trash; pausing would stop that. A paused one can still be resumed.
+	const pauseDisabled =
+		toggling ||
+		pair.phase === "preparing" ||
+		pair.phase === "waitingForRoot" ||
+		pair.phase === "unsupported" ||
+		(!pair.paused && pair.phase === "remoteRootDeleted")
 	const syncNowDisabled = refreshing || pair.paused || pair.phase === "syncing" || pair.phase === "preparing"
 
 	async function togglePause(): Promise<void> {
@@ -374,6 +382,7 @@ export function SyncPairDetail({ pair, tab }: { pair: DesktopSyncPair; tab: Sync
 						/>
 					)}
 					{pair.phase === "waitingForRoot" ? <DesktopCallout tone="warning">{t("detailWaitingForRoot")}</DesktopCallout> : null}
+					{pair.phase === "remoteRootDeleted" ? <RootDeletedCallout pair={pair} /> : null}
 					{pair.degraded.local ? <DesktopCallout tone="info">{t("detailDegradedLocal")}</DesktopCallout> : null}
 					{pair.degraded.remote ? <DesktopCallout tone="info">{t("detailDegradedRemote")}</DesktopCallout> : null}
 					<NoticeBanner

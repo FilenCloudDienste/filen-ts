@@ -129,6 +129,13 @@ export const sync = {
 	detailDegradedRemote: "Filen can't follow changes in the cloud directory live, so it checks it every few minutes instead.",
 	/** Detail — the local directory is missing */
 	detailWaitingForRoot: "The directory on this device is missing. Filen starts syncing it again once it's back.",
+	/** Detail — the pair's cloud directory was deleted or moved to the trash */
+	detailRootDeleted:
+		"The cloud directory of this sync was deleted. The files on this device are kept, and Filen syncs again once the directory is restored from the trash.",
+	/** Detail — remove the pair whose cloud directory was deleted */
+	detailRootDeletedRemove: "Remove sync",
+	/** Detail — pick another cloud directory for the pair */
+	detailRootDeletedChoose: "Choose another cloud directory",
 	/** Detail — pause the pair */
 	detailPause: "Pause",
 	/** Detail — resume the pair */
@@ -741,6 +748,17 @@ export const sync = {
 	addCreate: "Add pair",
 	/** Toast — the pair started */
 	addStarted: "Sync started",
+	/** Add — eyebrow of the dialog that moves a pair to another cloud directory */
+	replaceRemoteTitle: "Choose another cloud directory",
+	/** Add — confirm the cloud directory a pair moves to */
+	replaceRemoteConfirm: "Use this directory",
+	/** Add — toast: the pair was removed but could not be added on the new cloud directory; {{reason}} is the error */
+	replaceRemoteRemoved: "The sync pair was removed but couldn't be added on the new directory: {{reason}}",
+	/** Add — under the review when moving a pair to another cloud directory */
+	replaceRemoteReviewNote:
+		"The old sync pair is already removed. Closing without starting leaves no sync pair; the files on this device stay.",
+	/** Add — toast: the review of a move to another cloud directory was closed without starting */
+	replaceRemoteCancelled: "The sync pair was removed. The files on this device are kept, and you can set up the sync again anytime.",
 	// Keyboard shortcuts (Settings → Keyboard and the ? dialog)
 	/** Keyboard shortcut — opens the add-pair dialog */
 	syncCommandAddPair: "Add sync pair",

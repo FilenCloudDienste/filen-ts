@@ -5,7 +5,7 @@ const sync = vi.hoisted(() => ({ onOverview: vi.fn(), overview: vi.fn() }))
 
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ sync }) }))
 
-const { loadSync, useSyncStore } = await import("@/features/sync/lib/syncStore")
+const { closeAddPair, loadSync, openAddPair, openReplaceRemoteRoot, useSyncStore } = await import("@/features/sync/lib/syncStore")
 
 const PAIR: DesktopSyncPair = {
 	id: "1",
@@ -66,5 +66,19 @@ describe("sync store", () => {
 		// The initial read does not overwrite a pushed overview.
 		await Promise.resolve()
 		expect(useSyncStore.getState().overview?.pairs).toHaveLength(2)
+	})
+
+	it("opening the add dialog plainly clears a replace target", () => {
+		const target = { pairId: "3", localPath: "/Users/a/Work", mode: "twoWay" as const, name: "Work" }
+
+		openReplaceRemoteRoot(target)
+		expect(useSyncStore.getState()).toMatchObject({ addPairOpen: true, replaceTarget: target })
+
+		closeAddPair()
+		expect(useSyncStore.getState()).toMatchObject({ addPairOpen: false, replaceTarget: null })
+
+		openReplaceRemoteRoot(target)
+		openAddPair()
+		expect(useSyncStore.getState()).toMatchObject({ addPairOpen: true, replaceTarget: null })
 	})
 })

@@ -1,7 +1,14 @@
 import { create } from "zustand"
 import { useShallow } from "zustand/shallow"
 import { replaceEqualDeep } from "@tanstack/react-query"
-import type { DesktopSync, DesktopSyncHostState, DesktopSyncImportNote, DesktopSyncOverview, DesktopSyncPair } from "@filen/shared/desktop"
+import type {
+	DesktopSync,
+	DesktopSyncHostState,
+	DesktopSyncImportNote,
+	DesktopSyncMode,
+	DesktopSyncOverview,
+	DesktopSyncPair
+} from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
 import { aggregateSyncState, type SyncAggregate } from "@/features/sync/lib/syncStatus.logic"
@@ -11,11 +18,21 @@ interface SyncState {
 	overview: DesktopSyncOverview | null
 	// The add-pair dialog, opened from the sidebar or the empty index.
 	addPairOpen: boolean
+	// The pair the add-pair dialog moves to another cloud directory; null for a plain add.
+	replaceTarget: ReplaceRemoteTarget | null
+}
+
+// A pair whose cloud directory was deleted, as the dialog that moves it to another one needs it.
+export interface ReplaceRemoteTarget {
+	pairId: string
+	localPath: string
+	mode: DesktopSyncMode
+	name: string
 }
 
 // This page's mirror of the shell's sync overview. Each push is structurally shared with the one before it, so
 // an unchanged pair (or host) keeps its object and a selector on it re-renders nothing while another pair syncs.
-export const useSyncStore = create<SyncState>(() => ({ overview: null, addPairOpen: false }))
+export const useSyncStore = create<SyncState>(() => ({ overview: null, addPairOpen: false, replaceTarget: null }))
 
 function apply(overview: DesktopSyncOverview): void {
 	useSyncStore.setState(state => ({ overview: replaceEqualDeep(state.overview, overview) }))
@@ -59,11 +76,15 @@ export function syncApi(): DesktopSync {
 }
 
 export function openAddPair(): void {
-	useSyncStore.setState({ addPairOpen: true })
+	useSyncStore.setState({ addPairOpen: true, replaceTarget: null })
+}
+
+export function openReplaceRemoteRoot(target: ReplaceRemoteTarget): void {
+	useSyncStore.setState({ addPairOpen: true, replaceTarget: target })
 }
 
 export function closeAddPair(): void {
-	useSyncStore.setState({ addPairOpen: false })
+	useSyncStore.setState({ addPairOpen: false, replaceTarget: null })
 }
 
 export function useSyncHost(): DesktopSyncHostState | null {

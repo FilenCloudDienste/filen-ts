@@ -8,24 +8,31 @@ import "@/lib/i18n"
 // Leaving the Sync section while addPair is still answering: the pair it answers with is removed (its plan released),
 // not left behind paused, and the dialog is closed so returning does not reopen it.
 
-const { api, closeAddPair } = vi.hoisted(() => ({
+const { api, closeAddPair, navigate, toast, forgetLastOpened } = vi.hoisted(() => ({
 	api: {
 		chooseLocalDirectory: vi.fn(),
 		addPair: vi.fn(),
+		replaceRemoteRoot: vi.fn(),
 		removePair: vi.fn(),
 		releasePlan: vi.fn(),
 		startPair: vi.fn()
 	},
-	closeAddPair: vi.fn()
+	closeAddPair: vi.fn(),
+	navigate: vi.fn(),
+	toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
+	forgetLastOpened: vi.fn()
 }))
 
 vi.mock("@/features/sync/lib/syncStore", () => ({
 	syncApi: () => api,
 	closeAddPair,
-	useSyncStore: (select: (state: { addPairOpen: boolean }) => unknown) => select({ addPairOpen: false })
+	useSyncStore: (select: (state: { addPairOpen: boolean; replaceTarget: null }) => unknown) =>
+		select({ addPairOpen: false, replaceTarget: null })
 }))
+vi.mock("sonner", () => ({ toast }))
+vi.mock("@/features/shell/lib/lastOpened", () => ({ forgetLastOpened }))
 vi.mock("@tanstack/react-router", () => ({
-	useNavigate: () => vi.fn(),
+	useNavigate: () => navigate,
 	Outlet: () => null,
 	redirect: vi.fn(),
 	createFileRoute: () => (options: { component: ComponentType }) => ({ options })
@@ -108,6 +115,171 @@ describe("AddPairDialog new directory", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Next" }))
 
 		expect(screen.queryByRole("button", { name: "New directory" })).toBeNull()
+	})
+})
+
+describe("AddPairDialog replacing a cloud directory", () => {
+	const REPLACE = { pairId: "3", localPath: "/Users/a/Work", mode: "twoWay" as const, name: "Work" }
+	const CANCELLED = "The sync pair was removed. The files on this device are kept, and you can set up the sync again anytime."
+
+	it("replaces the cloud directory of a pair from the remote step, never choosing a local directory", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={vi.fn()}
+			/>
+		)
+
+		expect(screen.getByText("Choose another cloud directory")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Choose directory" })).toBeNull()
+		expect(screen.queryByRole("button", { name: "Back" })).toBeNull()
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+
+		await screen.findByText(/The old sync pair is already removed/)
+		expect(api.replaceRemoteRoot).toHaveBeenCalledWith("3", "remote-uuid")
+		expect(api.addPair).not.toHaveBeenCalled()
+		expect(api.chooseLocalDirectory).not.toHaveBeenCalled()
+	})
+
+	it("stays on the remote step when the replace is refused", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: false, error: { code: "rootRefused", message: "notDirectory" } })
+
+		const onClose = vi.fn()
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+
+		await screen.findByRole("alert")
+		expect(screen.getByRole("button", { name: "Use this directory" })).toBeTruthy()
+		expect(onClose).not.toHaveBeenCalled()
+		expect(toast.info).not.toHaveBeenCalled()
+		expect(forgetLastOpened).not.toHaveBeenCalled()
+	})
+
+	it("cancelling the review of a replace discards the new pair once and says the local files are kept", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.removePair.mockResolvedValue({ ok: true, value: null })
+
+		const onClose = vi.fn()
+		const { unmount } = render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+		await screen.findByText(/The old sync pair is already removed/)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Close" }))
+			await Promise.resolve()
+		})
+
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync" })
+
+		// The route unmounts the dialog once it closed; the cleanup must not discard or tell it again.
+		unmount()
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(api.removePair).toHaveBeenCalledTimes(1)
+		expect(api.removePair).toHaveBeenCalledWith("7")
+		expect(toast.info).toHaveBeenCalledTimes(1)
+		expect(toast.info).toHaveBeenCalledWith(CANCELLED)
+		expect(forgetLastOpened).toHaveBeenCalledWith("sync", "3")
+	})
+
+	it("says so once when the Sync section is left during the review of a replace", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.removePair.mockResolvedValue({ ok: true, value: null })
+
+		const { unmount } = render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={vi.fn()}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+		await screen.findByText(/The old sync pair is already removed/)
+
+		unmount()
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(api.removePair).toHaveBeenCalledTimes(1)
+		expect(toast.info).toHaveBeenCalledTimes(1)
+		expect(toast.info).toHaveBeenCalledWith(CANCELLED)
+	})
+
+	it("a started replace closes without discarding or the cancel notice", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.startPair.mockResolvedValue({ ok: true, value: null })
+
+		const onClose = vi.fn()
+		const { unmount } = render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+		await screen.findByText(/The old sync pair is already removed/)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+			await Promise.resolve()
+		})
+
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync/$pairId", params: { pairId: "7" } })
+
+		unmount()
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(api.removePair).not.toHaveBeenCalled()
+		expect(toast.info).not.toHaveBeenCalled()
+	})
+
+	it("closes and says so when the old pair was removed but the new one was refused", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "removed", error: { code: "unknown" } } })
+
+		const onClose = vi.fn()
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+			await Promise.resolve()
+		})
+
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(toast.error).toHaveBeenCalledTimes(1)
+		expect(toast.error.mock.calls[0]?.[0]).toMatch(/^The sync pair was removed but couldn't be added on the new directory: /)
+		expect(forgetLastOpened).toHaveBeenCalledWith("sync", "3")
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync" })
+		expect(toast.info).not.toHaveBeenCalled()
 	})
 })
 
