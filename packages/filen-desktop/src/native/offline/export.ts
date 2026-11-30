@@ -1,19 +1,23 @@
-import { constants } from "node:fs"
 import { randomUUID } from "node:crypto"
+import { constants } from "node:fs"
 import path from "node:path"
 import type * as Napi from "@filen/sdk-rs"
 import { localName } from "@filen/shared/localName"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared/offlineRules"
 import { stagingName } from "../../shared/nativeProtocol.ts"
 import { classifyTransferItem, errorKindName, isCancelled, type TransferErrorSdk } from "../transferErrors.ts"
-import type { OfflineEntryRow } from "./db.ts"
+import type { OfflineEntryRow, OfflineScope } from "./db.ts"
+import { listedDir } from "./entries.ts"
+import { decodedDirMeta, decodedFileMeta } from "./events.ts"
 import type { OfflineDownloadClient, OfflineListClient } from "./sdk.ts"
 
 // A directory download served from the offline store: every file the store holds at its listed size is copied, the
-// rest downloaded. The store is trusted as the file list only while it is verifiably current; otherwise the directory is
-// listed once first. Store files are never quarantined; the copies are, through `place`.
+// rest downloaded. The store is trusted as the file list only while it is verifiably current (an own tree whose last
+// pass succeeded, nothing queued for it, and every drive event delivered); otherwise the directory is listed once
+// first. A shared tree is always listed: drive events do not follow changes inside shared-in directories. Store files
+// are never quarantined; the copies are, through `place`.
 
-// A directory download's progress, as the registry counts it.
+// A directory download's progress, as the registry counts it. `scanned` may be called again with corrected totals.
 export interface OfflineExportSink {
 	scanned(files: number, bytes: number): void
 	bytes(delta: number): void
@@ -29,9 +33,11 @@ export interface OfflineExportRequest {
 	future: Napi.ManagedFuture
 	signal: AbortSignal
 	sink: OfflineExportSink
+	// Settles at once unless the row is paused, else when it is resumed or cancelled.
+	unpaused(): Promise<void>
 	// The registry's commit-and-quarantine step for one finished file: `staging` (beside `target`) becomes `target`.
 	place(staging: string, target: string): Promise<void>
-	// The registry's quarantine of the directories the export created.
+	// The registry's quarantine of directories the export created, called right after they were made.
 	placeDirectories(directories: readonly string[]): void
 }
 
@@ -45,8 +51,8 @@ export interface OfflineExporter {
 export interface OfflineExportStore {
 	// Settles once the store opened (or did not).
 	ready(): Promise<void>
-	// The stored directory's tree root and its path in that tree; null when the store holds no such directory.
-	directory(uuid: string): { root: string; path: string } | null
+	// The stored directory's tree root, its scope and its path in that tree; null when the store holds no such directory.
+	directory(uuid: string): { root: string; scope: OfflineScope; path: string } | null
 	// The tree's last pass succeeded and no job for it is queued or debounced since.
 	passOk(root: string): boolean
 	// The last drive message id the store followed.
@@ -77,20 +83,31 @@ export interface OfflineExporterDeps {
 	log: { warn(message: string): void }
 }
 
-// One file of the export: its path below the directory, split into names, and its listed size.
-interface ExportFile {
-	uuid: string
+// One entry of the export: its path below the directory, split at "/", and its own name (null when not decrypted, so
+// only the path is checked).
+interface ExportDir {
 	segments: string[]
+	name: string | null
+}
+
+interface ExportFile extends ExportDir {
+	uuid: string
 	size: number
 	// The SDK value, when the directory was listed.
 	file: Napi.File | null
 }
 
+interface ExportList {
+	files: ExportFile[]
+	directories: ExportDir[]
+}
+
 // Node's default; the umask applies.
 const DIRECTORY_MODE = 0o777
 
-// A name the SDK's directory download skips: not one safe path component, or (win32) one Windows cannot hold as it is.
-function unsafeName(name: string, platform: NodeJS.Platform): boolean {
+// A name the SDK's directory download skips: not one safe path component (a legacy name holding "/" included), or
+// (win32) one Windows cannot hold as it is ("\", reserved device names, `: * ? " < > |`, a trailing dot or space).
+export function unsafeName(name: string, platform: NodeJS.Platform): boolean {
 	if (name === "" || name === "." || name === ".." || name.includes("/") || name.includes("\0")) {
 		return true
 	}
@@ -113,12 +130,58 @@ class ExportStopped extends Error {
 	}
 }
 
+function listOf(listed: Napi.DirsAndFilesWithPaths): ExportList {
+	const directories: ExportDir[] = []
+	const files: ExportFile[] = []
+
+	for (const entry of listed.dirs) {
+		if (entry.path !== "") {
+			directories.push({ segments: splitPath(entry.path), name: decodedDirMeta(listedDir(entry.dir).meta)?.name ?? null })
+		}
+	}
+
+	for (const entry of listed.files) {
+		files.push({
+			uuid: entry.file.uuid,
+			segments: splitPath(entry.path),
+			name: decodedFileMeta(entry.file.meta)?.name ?? null,
+			size: Number(entry.file.size),
+			file: entry.file
+		})
+	}
+
+	return { files, directories }
+}
+
+function storeList(rows: readonly OfflineEntryRow[], base: string): ExportList {
+	const prefix = base === "" ? 0 : base.length + 1
+	const directories: ExportDir[] = []
+	const files: ExportFile[] = []
+
+	for (const row of rows) {
+		if (row.path === base) {
+			continue
+		}
+
+		const segments = splitPath(row.path.slice(prefix))
+		const name = row.name === "" ? null : row.name
+
+		if (row.kind === "directory") {
+			directories.push({ segments, name })
+		} else {
+			files.push({ uuid: row.uuid, segments, name, size: row.size, file: null })
+		}
+	}
+
+	return { files, directories }
+}
+
 export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporter {
 	const { sdk, sync, transfers, store, fs, platform, log } = deps
 
 	// Rethrows what ends the export (a cancel, the network, a full disk or drive, the session); anything else fails
-	// only this file.
-	function itemFailure(error: unknown, uuid: string): void {
+	// only its item.
+	function itemFailure(error: unknown, what: string): void {
 		const kind = errorKindName(sdk, error)
 
 		if (kind === "Cancelled" || isCancelled(sdk, error) || isNetworkClassErrorKind(kind) || isTlsVerificationErrorKind(kind)) {
@@ -131,55 +194,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 			throw new ExportStopped(error)
 		}
 
-		log.warn(`offline export: ${uuid} failed: ${classified.code}`)
-	}
-
-	async function listing(
-		request: OfflineExportRequest,
-		scanFailed: () => void
-	): Promise<{ files: Map<string, ExportFile>; directories: string[][] }> {
-		const listed = await sync.listDirRecursiveWithPaths(
-			request.dir,
-			undefined,
-			{
-				onErrors: errors => {
-					for (let i = 0; i < errors.length; i++) {
-						scanFailed()
-					}
-				}
-			},
-			{ signal: request.signal }
-		)
-		const files = new Map<string, ExportFile>()
-		const directories: string[][] = []
-
-		for (const entry of listed.dirs) {
-			if (entry.path !== "") {
-				directories.push(splitPath(entry.path))
-			}
-		}
-
-		for (const entry of listed.files) {
-			files.set(entry.file.uuid, {
-				uuid: entry.file.uuid,
-				segments: splitPath(entry.path),
-				size: Number(entry.file.size),
-				file: entry.file
-			})
-		}
-
-		return { files, directories }
-	}
-
-	// Whether every drive event reached the store: one getLastEventIds, compared once it answered.
-	async function current(request: OfflineExportRequest, root: string): Promise<boolean> {
-		if (!store.passOk(root)) {
-			return false
-		}
-
-		const drive = (await sync.getLastEventIds({ signal: request.signal })).drive
-
-		return store.passOk(root) && store.lastId() === drive
+		log.warn(`offline export: ${what} failed: ${classified.code}`)
 	}
 
 	return {
@@ -193,23 +208,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 			}
 
 			const { root, path: base } = stored
-			const prefix = base === "" ? 0 : base.length + 1
-			const rows = store.subtree(root, base)
-			const byUuid = new Map<string, OfflineEntryRow>()
-			let directories: string[][] = []
-			let files = new Map<string, ExportFile>()
-			let listed = false
 			let failures = 0
-			const scanFailed = (): void => {
-				failures += 1
-				request.sink.fileFailed(0)
-			}
-
-			for (const row of rows) {
-				if (row.kind === "file") {
-					byUuid.set(row.uuid, row)
-				}
-			}
 
 			const stopIfCancelled = (): void => {
 				if (request.signal.aborted) {
@@ -217,55 +216,131 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 				}
 			}
 
+			const waitTurn = async (): Promise<void> => {
+				await request.unpaused()
+				stopIfCancelled()
+			}
+
+			const scanFailed = (): void => {
+				failures += 1
+				request.sink.fileFailed(0)
+			}
+
+			async function listing(): Promise<ExportList> {
+				await waitTurn()
+
+				return listOf(
+					await sync.listDirRecursiveWithPaths(
+						request.dir,
+						undefined,
+						{
+							onErrors: errors => {
+								for (let i = 0; i < errors.length; i++) {
+									scanFailed()
+								}
+							}
+						},
+						{ signal: request.signal }
+					)
+				)
+			}
+
+			// Whether every drive event reached the store. A shared tree never is (drive events do not follow it). A
+			// failed id read that does not end the export lists instead.
+			async function current(): Promise<boolean> {
+				if (stored?.scope !== "own" || !store.passOk(root)) {
+					return false
+				}
+
+				let drive: bigint
+
+				try {
+					drive = (await sync.getLastEventIds({ signal: request.signal })).drive
+				} catch (error) {
+					itemFailure(error, "event ids")
+
+					return false
+				}
+
+				return store.passOk(root) && store.lastId() === drive
+			}
+
 			try {
-				const fromStore = (await current(request, root)) && [...byUuid.values()].every(row => row.present)
+				request.placeDirectories([request.target])
+
+				const rows = store.subtree(root, base)
+				const byUuid = new Map<string, OfflineEntryRow>()
+
+				for (const row of rows) {
+					if (row.kind === "file") {
+						byUuid.set(row.uuid, row)
+					}
+				}
+
+				const allPresent = [...byUuid.values()].every(row => row.present)
+				let list: ExportList
+				let listed = false
+
+				if (allPresent && (await current())) {
+					list = storeList(rows, base)
+				} else {
+					list = await listing()
+					listed = true
+					store.touch(root)
+				}
 
 				stopIfCancelled()
 
-				if (fromStore) {
-					for (const row of rows) {
-						if (row.path === base) {
-							continue
-						}
+				let totalFiles = list.files.length
+				let totalBytes = 0
 
-						const segments = splitPath(row.path.slice(prefix))
-
-						if (row.kind === "directory") {
-							directories.push(segments)
-						} else {
-							files.set(row.uuid, { uuid: row.uuid, segments, size: row.size, file: null })
-						}
-					}
-				} else {
-					;({ files, directories } = await listing(request, scanFailed))
-					listed = true
-					store.touch(root)
-					stopIfCancelled()
+				for (const file of list.files) {
+					totalBytes += file.size
 				}
 
-				let total = 0
+				request.sink.scanned(totalFiles, totalBytes)
 
-				for (const file of files.values()) {
-					total += file.size
+				// Directories the SDK would skip: everything below one is skipped with it.
+				const blocked = new Set<string>()
+
+				for (const dir of list.directories) {
+					if (dir.name !== null && unsafeName(dir.name, platform)) {
+						blocked.add(dir.segments.join("/"))
+					}
 				}
 
-				request.sink.scanned(files.size, total)
-
-				const made = new Set<string>()
-				const created: string[] = []
-
-				async function ensureDirectory(segments: readonly string[]): Promise<boolean> {
-					if (segments.some(name => unsafeName(name, platform))) {
-						return false
-					}
-
-					const absolute = path.join(request.target, ...segments)
-
-					if (segments.length === 0 || made.has(absolute)) {
+				const skipped = (entry: ExportDir): boolean => {
+					if (
+						(entry.name !== null && unsafeName(entry.name, platform)) ||
+						entry.segments.some(name => unsafeName(name, platform))
+					) {
 						return true
 					}
 
+					if (blocked.size > 0) {
+						for (let i = 1; i < entry.segments.length; i++) {
+							if (blocked.has(entry.segments.slice(0, i).join("/"))) {
+								return true
+							}
+						}
+					}
+
+					return false
+				}
+
+				const made = new Set<string>()
+
+				// Creates a directory and its missing parents, each marked right after it was made.
+				async function ensureDirectory(segments: readonly string[]): Promise<void> {
+					const absolute = path.join(request.target, ...segments)
+
+					if (segments.length === 0 || made.has(absolute)) {
+						return
+					}
+
 					await fs.mkdir(absolute, { recursive: true, mode: DIRECTORY_MODE })
+
+					const created: string[] = []
 
 					for (let i = 1; i <= segments.length; i++) {
 						const at = path.join(request.target, ...segments.slice(0, i))
@@ -276,51 +351,63 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 						}
 					}
 
-					return true
+					request.placeDirectories(created)
 				}
 
-				for (const segments of directories) {
+				for (const dir of list.directories) {
 					stopIfCancelled()
 
+					if (skipped(dir)) {
+						failures += 1
+
+						continue
+					}
+
 					try {
-						if (!(await ensureDirectory(segments))) {
-							failures += 1
-						}
+						await ensureDirectory(dir.segments)
 					} catch (error) {
-						itemFailure(error, segments.join("/"))
+						itemFailure(error, dir.segments.join("/"))
 						failures += 1
 					}
 				}
 
-				// The listing behind a stored copy found wrong mid-way, read at most once.
-				let lookup: Map<string, ExportFile> | null = listed ? files : null
+				// The listing behind a stored copy found wrong mid-way, read at most once (a failed one is not read
+				// again).
+				let lookup: Map<string, Napi.File> | null = null
 
 				async function remote(uuid: string): Promise<Napi.File | null> {
 					if (lookup === null) {
-						// A listing that failed is not read again for the next file.
 						lookup = new Map()
-						lookup = (await listing(request, scanFailed)).files
+
+						const fresh = await listing()
+
+						for (const file of fresh.files) {
+							if (file.file !== null) {
+								lookup.set(file.uuid, file.file)
+							}
+						}
+
 						store.touch(root)
 					}
 
-					return lookup.get(uuid)?.file ?? null
+					return lookup.get(uuid) ?? null
 				}
 
-				for (const file of files.values()) {
-					stopIfCancelled()
+				for (const file of list.files) {
+					await waitTurn()
 
-					const name = file.segments.at(-1)
-					const parent = file.segments.slice(0, -1)
-
-					if (name === undefined || unsafeName(name, platform) || parent.some(segment => unsafeName(segment, platform))) {
+					if (skipped(file)) {
 						failures += 1
 						request.sink.fileFailed(file.size)
 
 						continue
 					}
 
+					// Bytes this file streamed, taken back when it fails (its size then counts as failed).
+					let streamed = 0
+
 					try {
-						await ensureDirectory(parent)
+						await ensureDirectory(file.segments.slice(0, -1))
 
 						const target = path.join(request.target, ...file.segments)
 
@@ -330,11 +417,18 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 							continue
 						}
 
-						const value = file.file ?? (await remote(file.uuid))
+						const value = file.file ?? (listed ? null : await remote(file.uuid))
 
+						// Deleted remotely since the store listed it: no longer part of the directory.
 						if (value === null) {
-							throw new Error("not listed")
+							totalFiles -= 1
+							totalBytes -= file.size
+							request.sink.scanned(totalFiles, totalBytes)
+
+							continue
 						}
+
+						await waitTurn()
 
 						const staging = path.join(path.dirname(target), stagingName(randomUUID()))
 
@@ -342,7 +436,12 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 							await transfers.downloadFileToPath(
 								{ tag: "File", inner: [value] },
 								staging,
-								{ onUpdate: delta => request.sink.bytes(Number(delta)) },
+								{
+									onUpdate: delta => {
+										streamed += Number(delta)
+										request.sink.bytes(Number(delta))
+									}
+								},
 								request.future
 							)
 							await request.place(staging, target)
@@ -354,6 +453,10 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 						request.sink.fileDone()
 					} catch (error) {
+						if (streamed > 0) {
+							request.sink.bytes(-streamed)
+						}
+
 						if (error instanceof ExportStopped) {
 							throw error
 						}
@@ -363,10 +466,6 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 						failures += 1
 						request.sink.fileFailed(file.size)
 					}
-				}
-
-				if (created.length > 0) {
-					request.placeDirectories(created)
 				}
 			} catch (error) {
 				throw error instanceof ExportStopped ? error.cause : error

@@ -1842,9 +1842,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				try {
 					const entry = store.entry(uuid)
 
-					return entry?.kind === "directory" && store.item(entry.root) !== undefined
-						? { root: entry.root, path: entry.path }
-						: null
+					const item = entry?.kind === "directory" ? store.item(entry.root) : undefined
+
+					return entry === undefined || item === undefined ? null : { root: entry.root, scope: item.scope, path: entry.path }
 				} catch (error) {
 					if (!isCorruptError(error)) {
 						throw error

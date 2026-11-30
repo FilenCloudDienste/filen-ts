@@ -4,7 +4,8 @@ import os from "node:os"
 import path from "node:path"
 import type { AnyDirWithContext, File, ManagedFuture } from "@filen/sdk-rs"
 import { afterEach, beforeEach, expect, test } from "vitest"
-import { type OfflineEntryRow, openOfflineDb } from "../native/offline/db.ts"
+import { type OfflineEntryRow, type OfflineScope, openOfflineDb } from "../native/offline/db.ts"
+import { commitDownload } from "../native/commitDownload.ts"
 import { createOfflineEngine } from "../native/offline/engine.ts"
 import { listingRows, rootDirRow } from "../native/offline/entries.ts"
 import { createOfflineExporter, type OfflineExportRequest, type OfflineExportStore } from "../native/offline/export.ts"
@@ -73,6 +74,7 @@ interface FakeStore extends OfflineExportStore {
 	touched: string[]
 	missed: string[]
 	held: boolean
+	scope: OfflineScope
 }
 
 // The store holds the tree ROOT: a.txt and sub/b.txt, both stored.
@@ -81,12 +83,15 @@ function fakeStore(): FakeStore {
 		ok: true,
 		id: 0n,
 		held: true,
+		scope: "own",
 		rows: [row(ROOT, "directory", ""), row(SUB, "directory", "sub"), row(A, "file", "a.txt", 3), row(B, "file", "sub/b.txt", 5)],
 		touched: [],
 		missed: [],
 		ready: () => Promise.resolve(),
 		directory: uuid =>
-			store.held && store.rows.some(entry => entry.uuid === uuid && entry.kind === "directory") ? { root: ROOT, path: "" } : null,
+			store.held && store.rows.some(entry => entry.uuid === uuid && entry.kind === "directory")
+				? { root: ROOT, scope: store.scope, path: "" }
+				: null,
 		passOk: () => store.ok,
 		lastId: () => store.id,
 		subtree: () => store.rows,
@@ -102,20 +107,22 @@ function fakeStore(): FakeStore {
 	return store
 }
 
-function exporter(store: OfflineExportStore) {
-	return createOfflineExporter({ sdk: offlineSdk, sync, transfers, store, fs: fsp, platform: "darwin", log: { warn: () => undefined } })
+function exporter(store: OfflineExportStore, platform: NodeJS.Platform = "darwin") {
+	return createOfflineExporter({ sdk: offlineSdk, sync, transfers, store, fs: fsp, platform, log: { warn: () => undefined } })
 }
 
 function request() {
 	const placed: { staging: string; target: string }[] = []
 	const quarantined: string[] = []
 	const progress = { total: -1, bytes: -1, transferred: 0, done: 0, failed: 0 }
+	const controller = new AbortController()
+	const pause = { paused: false, waiting: [] as (() => void)[] }
 	const value: OfflineExportRequest = {
 		uuid: ROOT,
 		dir: DIR,
 		target,
 		future: { abortSignal: undefined, pauseSignal: undefined } as unknown as ManagedFuture,
-		signal: new AbortController().signal,
+		signal: controller.signal,
 		sink: {
 			scanned: (files, bytes) => {
 				progress.total = files
@@ -131,6 +138,12 @@ function request() {
 				progress.failed += 1
 			}
 		},
+		unpaused: () =>
+			pause.paused
+				? new Promise<void>(resolve => {
+						pause.waiting.push(resolve)
+					})
+				: Promise.resolve(),
 		place: async (staging, final) => {
 			placed.push({ staging, target: final })
 			await fsp.rename(staging, final)
@@ -141,7 +154,15 @@ function request() {
 		}
 	}
 
-	return { value, placed, quarantined, progress }
+	const resume = () => {
+		pause.paused = false
+
+		for (const wake of pause.waiting.splice(0)) {
+			wake()
+		}
+	}
+
+	return { value, placed, quarantined, progress, controller, pause, resume }
 }
 
 async function until(check: () => boolean): Promise<void> {
@@ -327,8 +348,10 @@ test("a file the store does not hold is downloaded on the transfers client", asy
 
 	const { value } = request()
 
+	// The all-rows-present gate: a stored row that is not present lists first, with no id read, though passOk and the
+	// ids hold.
 	expect(await exporter(store).exportTree(value)).toBe("done")
-	expect(sync.calls.map(call => call.method)).toEqual(["getLastEventIds", "listDirRecursiveWithPaths"])
+	expect(sync.calls.map(call => call.method)).toEqual(["listDirRecursiveWithPaths"])
 	expect(sync.of("downloadFileToPath")).toEqual([])
 	expect(transfers.calls.map(call => call.method)).toEqual(["downloadFileToPath"])
 	expect(read("sub", "b.txt")).toBe("xxxxx")
@@ -392,4 +415,210 @@ test("an unmarked directory answers notOffline", async () => {
 	} finally {
 		await engine.close()
 	}
+})
+
+test("a shared tree lists once even when its pass and the drive ids say current", async () => {
+	const store = fakeStore()
+
+	store.scope = "shared"
+	sync.listings.set(ROOT, listingOf([fileA, { file: fileB, path: "sub/b.txt" }, fileC], [{ dir: subDir, path: "sub" }]))
+
+	const { value } = request()
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	// No id read: drive events do not follow shared-in directories.
+	expect(sync.calls.map(call => call.method)).toEqual(["listDirRecursiveWithPaths"])
+	expect(transfers.calls.map(call => (call.args[0] as { inner: File[] }).inner[0]?.uuid)).toEqual([C])
+	expect(read("a.txt")).toBe("aaa")
+	expect(read("c.txt")).toBe("xx")
+	expect(store.touched).toEqual([ROOT])
+})
+
+test("unsafe names are skipped and counted failed; nothing is written outside the target", async () => {
+	const store = fakeStore()
+	const legacy = napiDir("0a1b2c3d-0000-4000-8000-0000000000d1", { name: "a/b", parent: ROOT })
+	const file = (n: number, name: string, at = name) => ({
+		file: napiFile(`0a1b2c3d-0000-4000-8000-0000000001${String(n).padStart(2, "0")}`, { name, size: 1, parent: ROOT }),
+		path: at
+	})
+
+	store.ok = false
+	sync.listings.set(
+		ROOT,
+		listingOf(
+			[
+				fileA,
+				file(1, "..", ".."),
+				file(2, "etc.txt", "/etc.txt"),
+				file(3, "CON"),
+				file(4, "a:b"),
+				file(5, "trail."),
+				// A legacy name holding "/" and what is below it: skipped as the SDK does, never nested.
+				file(6, "x.txt", "a/b/x.txt"),
+				file(7, "y/z.txt", "y/z.txt")
+			],
+			[{ dir: legacy, path: "a/b" }]
+		)
+	)
+
+	const outside = fs.readdirSync(tmp).sort()
+	const darwin = request()
+
+	expect(await exporter(store).exportTree(darwin.value)).toBe("completedWithErrors")
+	// darwin holds CON, a:b and trail.; the rest are refused.
+	expect(fs.readdirSync(target).sort()).toEqual(["CON", "a.txt", "a:b", "trail."])
+	expect(darwin.progress).toMatchObject({ total: 8, done: 4, failed: 4 })
+	expect(fs.readdirSync(tmp).sort()).toEqual(outside)
+
+	fs.rmSync(target, { recursive: true, force: true })
+	fs.mkdirSync(target)
+
+	const win32 = request()
+
+	expect(await exporter(store, "win32").exportTree(win32.value)).toBe("completedWithErrors")
+	expect(fs.readdirSync(target).sort()).toEqual(["a.txt"])
+	expect(win32.progress).toMatchObject({ total: 8, done: 1, failed: 7 })
+	expect(fs.readdirSync(tmp).sort()).toEqual(outside)
+})
+
+test("a network failure stops the export with its error and keeps the made directories quarantined", async () => {
+	const store = fakeStore()
+	const other = napiDir("0a1b2c3d-0000-4000-8000-0000000000d2", { name: "other", parent: ROOT })
+	const failure = sdkError(fakeSdk.ErrorKind.Reqwest, "offline")
+
+	store.ok = false
+	sync.listings.set(
+		ROOT,
+		listingOf(
+			[fileA, { file: fileC, path: "other/c.txt" }, { file: fileB, path: "sub/b.txt" }],
+			[
+				{ dir: subDir, path: "sub" },
+				{ dir: other, path: "other" }
+			]
+		)
+	)
+	transfers.fail("downloadFileToPath", failure)
+
+	const { value, quarantined } = request()
+
+	await expect(exporter(store).exportTree(value)).rejects.toBe(failure)
+	expect(quarantined).toEqual(expect.arrayContaining([target, path.join(target, "sub"), path.join(target, "other")]))
+	expect(leftovers()).toEqual([])
+})
+
+test("a full drive stops the export with its error", async () => {
+	const store = fakeStore()
+	const failure = sdkError(fakeSdk.ErrorKind.MaxStorageReached, "full")
+
+	store.ok = false
+	sync.listings.set(ROOT, listingOf([fileC, fileA]))
+	transfers.fail("downloadFileToPath", failure)
+
+	const { value, placed } = request()
+
+	await expect(exporter(store).exportTree(value)).rejects.toBe(failure)
+	// It stopped at the first download: the copy after it never ran.
+	expect(placed).toEqual([])
+})
+
+test("a cancel mid-export leaves no staging file", async () => {
+	const store = fakeStore()
+	const { value, controller } = request()
+	const reason = new Error("cancelled")
+
+	value.place = () => {
+		controller.abort(reason)
+
+		return Promise.reject(reason)
+	}
+
+	await expect(exporter(store).exportTree(value)).rejects.toBe(reason)
+	expect(leftovers()).toEqual([])
+	expect(fs.readdirSync(target)).not.toContain("a.txt")
+})
+
+test("names differing only in case both land (keep both)", async () => {
+	const store = fakeStore()
+	const upper = napiFile("0a1b2c3d-0000-4000-8000-0000000000e1", { name: "A.txt", size: 1, parent: ROOT })
+	const lower = napiFile("0a1b2c3d-0000-4000-8000-0000000000e2", { name: "a.txt", size: 2, parent: ROOT })
+
+	store.ok = false
+	store.rows = [row(ROOT, "directory", "")]
+	sync.listings.set(ROOT, listingOf([upper, lower]))
+	transfers.contents.set(upper.uuid, "U")
+	transfers.contents.set(lower.uuid, "ll")
+
+	const { value } = request()
+
+	value.place = async (staging, final) => {
+		await commitDownload(fsp, staging, final, "keepBoth")
+	}
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	expect(
+		fs
+			.readdirSync(target)
+			.map(name => read(name))
+			.sort()
+	).toEqual(["U", "ll"])
+})
+
+test("a paused export copies nothing until it is resumed", async () => {
+	const store = fakeStore()
+	const { value, placed, pause, resume } = request()
+
+	pause.paused = true
+
+	const done = exporter(store).exportTree(value)
+
+	await until(() => pause.waiting.length > 0)
+
+	// Copies are local I/O: give them every chance to run while paused.
+	for (let i = 0; i < 50; i++) {
+		await new Promise<void>(resolve => setImmediate(resolve))
+	}
+
+	expect(placed).toEqual([])
+	expect(fs.existsSync(path.join(target, "a.txt"))).toBe(false)
+	resume()
+	expect(await done).toBe("done")
+	expect(placed).toHaveLength(2)
+})
+
+test("a stored file deleted remotely during the export is dropped, not failed", async () => {
+	const store = fakeStore()
+
+	fs.writeFileSync(path.join(storeDir, B), "bb")
+	sync.listings.set(ROOT, listingOf([fileA], [{ dir: subDir, path: "sub" }]))
+
+	const { value, progress } = request()
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	expect(transfers.calls).toEqual([])
+	expect(progress).toMatchObject({ total: 1, bytes: 3, done: 1, failed: 0 })
+})
+
+test("an id read that fails without ending the export lists instead", async () => {
+	const store = fakeStore()
+
+	sync.fail("getLastEventIds", sdkError(fakeSdk.ErrorKind.Server, "refused"))
+
+	const { value } = request()
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	expect(sync.calls.map(call => call.method)).toEqual(["getLastEventIds", "listDirRecursiveWithPaths"])
+})
+
+test("a failed partial download takes back its streamed bytes", async () => {
+	const store = fakeStore()
+
+	store.ok = false
+	sync.listings.set(ROOT, listingOf([fileA, fileC]))
+	transfers.failAfterWrite.set(C, sdkError(fakeSdk.ErrorKind.Server, "broken"))
+
+	const { value, progress } = request()
+
+	expect(await exporter(store).exportTree(value)).toBe("completedWithErrors")
+	expect(progress).toMatchObject({ transferred: 3, done: 1, failed: 1 })
+	expect(leftovers()).toEqual([])
 })

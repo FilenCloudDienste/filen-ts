@@ -372,7 +372,7 @@ describe("transfer registry", () => {
 		expect(state.files.has(at("Projects", `${FILE_UUID}.filendl`))).toBe(false)
 		expect(quarantine.mark.mock.calls).toEqual([
 			[[at("Projects", "a.txt")], []],
-			[[], [at("Projects"), at("Projects", "sub")]]
+			[[], [at("Projects", "sub")]]
 		])
 		expect(
 			events()
@@ -386,6 +386,48 @@ describe("transfer registry", () => {
 			files: { total: 3, done: 2, failed: 1, failedBytes: 10 }
 		})
 		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "completedWithErrors", savedPath: at("Projects") })
+	})
+
+	it("downloadOfflineDirectory settles error when the export stops on the network", async () => {
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(() => Promise.reject(sdkError(fakeSdk.ErrorKind.Reqwest, "offline")))
+		const { registry, settled } = setup({ offline: { exportTree } })
+
+		registry.start([{ id: ID, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Projects") }])
+		await round()
+
+		expect(settled()).toMatchObject({ outcome: "error", error: { kind: "Reqwest" } })
+	})
+
+	it("downloadOfflineDirectory waits while paused; a resume or a cancel ends the wait", async () => {
+		let waited = 0
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(async request => {
+			await request.unpaused()
+			waited += 1
+
+			// As the exporter does once it may go on: a cancel aborted its signal.
+			if (request.signal.aborted) {
+				throw request.signal.reason
+			}
+
+			return "done"
+		})
+		const { registry, settled } = setup({ offline: { exportTree } })
+
+		registry.start([
+			{ id: ID, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Projects") },
+			{ id: ID2, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Other") }
+		])
+		registry.setPaused([ID, ID2], true)
+		await round()
+		expect(waited).toBe(0)
+		expect(settled()).toBeUndefined()
+
+		registry.setPaused([ID], false)
+		registry.cancel([ID2])
+		await round()
+		expect(waited).toBe(2)
+		expect(settled()).toMatchObject({ outcome: "done" })
+		expect(settled(ID2)).toMatchObject({ outcome: "cancelled" })
 	})
 
 	it("a directory download whose scan total exceeds done plus failed settles completedWithErrors", async () => {

@@ -95,6 +95,8 @@ interface Entry {
 	// entry leaves the queue at once.
 	waiting: (() => void) | null
 	logged: number
+	// Waiting for a resume (an offline directory export between files); a resume or a cancel calls them.
+	readonly resumed: Set<() => void>
 	// The quarantine marks in flight, which the transfer waits for before it settles.
 	marking: Promise<void>
 	// Paths that arrived while a mark was in flight, marked together next; null while none is.
@@ -368,12 +370,21 @@ export function createTransferRegistry(
 		}
 	}
 
+	function wake(entry: Entry): void {
+		for (const resume of entry.resumed) {
+			resume()
+		}
+
+		entry.resumed.clear()
+	}
+
 	// A paused call waits on its PauseSignal and would never see the abort.
 	function stop(entry: Entry): void {
 		entry.cancelled = true
 		entry.pause.resume()
 		entry.controller.abort()
 		entry.abort.abort()
+		wake(entry)
 		entry.waiting?.()
 	}
 
@@ -632,12 +643,20 @@ export function createTransferRegistry(
 										touch(entry)
 									}
 								},
+								unpaused: () =>
+									entry.pause.isPaused() && !entry.cancelled
+										? new Promise<void>(resolve => {
+												entry.resumed.add(resolve)
+											})
+										: Promise.resolve(),
+								// keepBoth, unlike the SDK's directory download (which replaces unless the same file): two
+								// remote names that differ only in case both land on a case-insensitive disk.
 								place: async (staging, final) => {
 									ensureRunning(entry)
 									mark(entry, [await commitDownload(fs, staging, final, "keepBoth", platform)], [])
 								},
 								placeDirectories: directories => {
-									mark(entry, [], [created, ...directories])
+									mark(entry, [], [...directories])
 								}
 							})
 
@@ -793,6 +812,7 @@ export function createTransferRegistry(
 					pause,
 					future: { abortSignal: controller.signal(), pauseSignal: pause },
 					abort: new AbortController(),
+					resumed: new Set(),
 					size: 0,
 					bytes: 0,
 					files: null,
@@ -827,6 +847,12 @@ export function createTransferRegistry(
 					pause?.pause()
 				} else {
 					pause?.resume()
+
+					const entry = entries.get(id)
+
+					if (entry !== undefined) {
+						wake(entry)
+					}
 				}
 			}
 		},

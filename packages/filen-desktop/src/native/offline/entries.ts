@@ -231,7 +231,7 @@ export function itemRowOf(target: MarkTarget, markedAt: number): OfflineItemRow 
 	}
 }
 
-function listedDir(dir: Napi.NonRootDir): Napi.Dir {
+export function listedDir(dir: Napi.NonRootDir): Napi.Dir {
 	return dir.tag === "Normal" ? dir.inner[0] : dir.inner[0].inner
 }
 
