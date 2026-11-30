@@ -34,6 +34,8 @@ interface UseListboxNavParams<T> {
 	// an item in a grid, and PageUp/PageDown a screenful of rows.
 	columns: number
 	rowHeight: number
+	// The height a page of rows fills: the listbox's own by default, which is wrong where the listbox does not scroll itself.
+	viewportHeight?: () => number
 }
 
 export interface ListboxNav {
@@ -63,7 +65,8 @@ export function useListboxNav<T>({
 	onOpen,
 	initialKey,
 	columns,
-	rowHeight
+	rowHeight,
+	viewportHeight
 }: UseListboxNavParams<T>): ListboxNav {
 	// By uuid, not position: a sort or a filter keystroke reorders the rows under the cursor.
 	const [activeKey, setActiveKey] = useState<string | null>(initialKey)
@@ -175,7 +178,7 @@ export function useListboxNav<T>({
 					items.length,
 					columns,
 					columns > 1,
-					listboxPageStep(event.currentTarget.clientHeight, rowHeight, columns)
+					listboxPageStep(viewportHeight?.() ?? event.currentTarget.clientHeight, rowHeight, columns)
 				)
 
 		if (target === null) {

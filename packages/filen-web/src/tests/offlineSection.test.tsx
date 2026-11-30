@@ -416,6 +416,80 @@ describe("OfflineEntryList", () => {
 		)
 		expect(screen.getByText("This directory is empty")).toBeTruthy()
 	})
+
+	function fileRows(count: number) {
+		return offlineRowsOfEntries(
+			Array.from({ length: count }, (_, index) => ({
+				uuid: `f${String(index)}`,
+				root: "r",
+				parentUuid: "r",
+				kind: "file" as const,
+				name: `file ${String(index).padStart(3, "0")}.txt`,
+				path: `file ${String(index).padStart(3, "0")}.txt`,
+				size: 1,
+				mime: null,
+				lastModified: null,
+				created: null,
+				timestamp: 0,
+				color: null,
+				stableUuid: null,
+				stored: true
+			})),
+			new Set(),
+			new Map([["r", "own"]])
+		)
+	}
+
+	it("merged, PageDown moves a screenful of the shared scroller, not of every row", () => {
+		const scroller = document.createElement("div")
+
+		Object.defineProperty(scroller, "clientHeight", { value: 32 + 5 * 40 })
+		render(
+			<OfflineEntryList
+				rows={fileRows(100)}
+				emptyTitle=""
+				onOpenDirectory={vi.fn()}
+				scrollElement={scroller}
+				scrollMargin={0}
+				scrollPadding={0}
+			/>
+		)
+		fireEvent.click(rowOf("file 000.txt"))
+		rowOf("file 000.txt").focus()
+		fireEvent.keyDown(rowOf("file 000.txt"), { key: "PageDown", code: "PageDown" })
+
+		expect(rowOf("file 005.txt").tabIndex).toBe(0)
+	})
+
+	it("rows gone from the list leave the selection, so Escape is the page's again", () => {
+		const rows = fileRows(3)
+		const { rerender } = render(
+			<OfflineEntryList
+				rows={rows}
+				emptyTitle=""
+				onOpenDirectory={vi.fn()}
+			/>
+		)
+
+		fireEvent.click(rowOf("file 001.txt"))
+		fireEvent.click(rowOf("file 002.txt"), { ctrlKey: true })
+		rerender(
+			<OfflineEntryList
+				rows={rows.slice(0, 1)}
+				emptyTitle=""
+				onOpenDirectory={vi.fn()}
+			/>
+		)
+
+		const outside = vi.fn()
+
+		document.addEventListener("keydown", outside)
+		rowOf("file 000.txt").focus()
+		fireEvent.keyDown(rowOf("file 000.txt"), { key: "Escape", code: "Escape" })
+		document.removeEventListener("keydown", outside)
+
+		expect(outside).toHaveBeenCalledTimes(1)
+	})
 })
 
 describe("/offline", () => {

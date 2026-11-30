@@ -112,6 +112,21 @@ function OfflineListbox({ rows, onOpenDirectory, scrollElement: sharedScroller, 
 	// the scroller's content space for the marquee (less its padding).
 	const rowsMargin = merged ? (scrollMargin ?? 0) + HEADER_HEIGHT : 0
 	const rowsTop = merged ? rowsMargin - (scrollPadding ?? 0) : 0
+	// Rows gone from the list leave the selection, so its keys (Escape included) act only on rows still shown.
+	const [selectionRows, setSelectionRows] = useState(rows)
+
+	if (selectionRows !== rows) {
+		setSelectionRows(rows)
+
+		if (selection.size > 0) {
+			const shown = new Set(rows.map(rowUuid))
+
+			if ([...selection].some(uuid => !shown.has(uuid))) {
+				setSelection(new Set([...selection].filter(uuid => shown.has(uuid))))
+			}
+		}
+	}
+
 	const nav = useListboxNav({
 		items: rows,
 		keyOf: rowUuid,
@@ -129,7 +144,9 @@ function OfflineListbox({ rows, onOpenDirectory, scrollElement: sharedScroller, 
 		},
 		initialKey: null,
 		columns: 1,
-		rowHeight: ROW_HEIGHT
+		rowHeight: ROW_HEIGHT,
+		// Merged, the listbox does not scroll: a page is what the shared scroller shows below the sticky header.
+		viewportHeight: () => Math.max(0, (scrollElement?.clientHeight ?? 0) - (merged ? HEADER_HEIGHT : 0))
 	})
 	// A press-drag selects, from a row too: the rows are no drag sources.
 	const marquee = useMarqueeSelection<ListboxSelection>({
