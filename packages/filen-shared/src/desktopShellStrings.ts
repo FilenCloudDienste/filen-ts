@@ -264,6 +264,21 @@ export const DESKTOP_SHELL_STRINGS = {
 	 * saved beside them as copies; shellOpenInAppAttentionBody follows when other edits could not be saved. */
 	shellOpenInAppEditedCopiesBody_other:
 		"{{count}} edited files changed in Filen while they were open, so your changes were saved as copies.",
+	/** Notification body for one edited file whose file was removed from Filen while it was open; as the page's Needs
+	 * attention entry says it. */
+	shellOpenInAppFileGoneBody: "{{name}} was removed from Filen. Your edits are kept on this device.",
+	/** Notification body for one edited file whose directory was removed from Filen; as the page's Needs attention entry. */
+	shellOpenInAppParentGoneBody: "The directory of {{name}} was removed from Filen. Your edits are kept on this device.",
+	/** Notification body for one edited file not saved because the storage is full; as the page's Needs attention entry. */
+	shellOpenInAppStorageFullBody: "{{name}} could not be saved: your storage is full.",
+	/** Notification body for one edited file Filen refused to save; as the page's Needs attention entry. */
+	shellOpenInAppRefusedBody: "{{name}} could not be saved to Filen.",
+	/** Notification body for one edited file whose file in Filen could not be read; as the page's Needs attention entry. */
+	shellOpenInAppUnreadableBody: "{{name}} could not be read in Filen. Your edits are kept on this device.",
+	/** Notification body for one edited file whose copy on this device can no longer be found; as the page's Needs
+	 * attention entry. */
+	shellOpenInAppCopyMissingBody:
+		"The copy of {{name}} on this device can no longer be found, so edits not yet saved to Filen can't be saved.",
 	/** Dialog title when signing out while edits of files opened from Filen in another app are not saved to Filen yet. */
 	shellOpenInAppSignOutTitle: "Edited files haven't been saved to Filen yet",
 	/** Dialog body under shellOpenInAppSignOutTitle for one edited file; the directory is shellOpenInAppUnsavedDirectory. */
