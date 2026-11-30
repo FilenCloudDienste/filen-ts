@@ -202,8 +202,9 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellBusyTitle: "Filen is still working",
 	/** Dialog body under shellBusyTitle. */
 	shellBusyDetail: "Transfers are running or changes are not saved yet. They stop if you continue.",
-	/** Dialog body under shellBusyTitle when only edits of files opened from Filen in another app are not saved yet. */
-	shellBusyOpenCopiesDetail: "Edits of files opened in other apps are not saved to Filen yet. Filen saves them when it starts again.",
+	/** Dialog body under shellBusyTitle when only edits of files opened from Filen in another app are not saved yet (some
+	 * wait to be saved, some wait for the user in Needs attention). */
+	shellBusyOpenCopiesDetail: "Edits of files opened in other apps are not saved to Filen yet. They are kept on this device.",
 	/** Dialog button that quits the app anyway. */
 	shellBusyQuit: "Quit",
 	/** Dialog button that leaves the page anyway (the window closes or navigates). */
