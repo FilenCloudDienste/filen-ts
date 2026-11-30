@@ -498,14 +498,14 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 			// Re-checked before the commit: an item gone meanwhile keeps no copy.
 			if (!alive(run)) {
-				await removePart(uuid)
+				await files.removePart(uuid)
 
 				return false
 			}
 
 			await files.commit(uuid, size)
 		} catch (error) {
-			await removePart(uuid)
+			await files.removePart(uuid)
 
 			if (!alive(run)) {
 				return false
@@ -541,10 +541,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		storedOne(run)
 
 		return true
-	}
-
-	async function removePart(uuid: string): Promise<void> {
-		await fs.rm(offlinePartPath(dir, uuid), { recursive: false, force: true }).catch(() => undefined)
 	}
 
 	interface Pending {

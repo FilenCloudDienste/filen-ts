@@ -206,7 +206,7 @@ async function download(pass: Pass, file: Napi.AnyFile, uuid: string, size: numb
 		await deps.transfers.downloadFileToPath(file, deps.files.partPath(uuid), undefined, pass.future)
 
 		if (deps.signal.aborted) {
-			await deps.files.remove([uuid])
+			await deps.files.removePart(uuid)
 
 			return { kind: "cancelled" }
 		}
@@ -215,7 +215,7 @@ async function download(pass: Pass, file: Napi.AnyFile, uuid: string, size: numb
 
 		return null
 	} catch (error) {
-		await deps.files.remove([uuid]).catch(() => undefined)
+		await deps.files.removePart(uuid)
 
 		return judge(deps, error, false)
 	}

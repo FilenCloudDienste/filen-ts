@@ -21,7 +21,10 @@ export interface OfflineFiles {
 	sweep(known: ReadonlySet<string>): Promise<void>
 	// files/<uuid>.part → files/<uuid> once its size is `size`; a wrong size removes it and throws.
 	commit(uuid: string, size: number): Promise<void>
+	// One rm per copy: a part file is its download's to remove (removePart), and the start sweep takes a crash's.
 	remove(uuids: readonly string[]): Promise<void>
+	// files/<uuid>.part of a download that failed or is no longer wanted; never throws.
+	removePart(uuid: string): Promise<void>
 	// Creates staging/<rowId>/ and returns it.
 	staging(rowId: string): Promise<string>
 	dropStaging(rowId: string): Promise<void>
@@ -80,8 +83,10 @@ export function createOfflineFiles(dir: string, fs: OfflineFs): OfflineFiles {
 		remove: async uuids => {
 			for (const uuid of uuids) {
 				await fs.rm(offlineFilePath(dir, uuid), { recursive: false, force: true })
-				await fs.rm(offlinePartPath(dir, uuid), { recursive: false, force: true })
 			}
+		},
+		removePart: async uuid => {
+			await fs.rm(offlinePartPath(dir, uuid), { recursive: false, force: true }).catch(() => undefined)
 		},
 		staging: async rowId => {
 			const target = path.join(stagingDir, rowId)

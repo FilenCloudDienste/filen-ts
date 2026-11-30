@@ -693,6 +693,31 @@ describe("cancel and unmark", () => {
 		expect(removed?.removed.directories.sort()).toEqual([root, sub.uuid].sort())
 	})
 
+	test("unmark removes each copy with one rm", async () => {
+		const removals: string[] = []
+		const offline = engine({
+			...fsp,
+			rm: (target, options) => {
+				removals.push(String(target))
+
+				return fsp.rm(target, options)
+			}
+		})
+
+		await offline.start()
+
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt"), remoteFile(root, "b.txt"), remoteFile(root, "c.txt")]
+		const item = markDir(offline, files, root)
+
+		await settled(item.id)
+		removals.length = 0
+		await offline.unmark([root])
+
+		expect(removals.sort()).toEqual(files.map(file => offlineFilePath(dir, file.uuid)).sort())
+		expect(filesOnDisk()).toEqual([])
+	})
+
 	test("removeAll empties the store", async () => {
 		const offline = await started()
 		const root = randomUUID()
