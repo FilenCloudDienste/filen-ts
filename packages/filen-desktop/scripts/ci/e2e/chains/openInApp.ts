@@ -9,7 +9,7 @@ import { openCopiesRoot } from "../../../../src/main/openInApp/open.ts"
 import { TEMP_SESSION_NAME } from "../../../../src/shared/tempLayout.ts"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import type { Arch, Target } from "../../targets.ts"
-import { APP_ORIGIN, clearDialogs, desktop, putOffKeysReminder, signOut, within } from "../app.ts"
+import { APP_ORIGIN, clearDialogs, desktop, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
 import type { CloudEntry } from "../cloud.ts"
 import { appPids, offlineBlockFor, relaunchThrough, startThrough } from "../offlineBlock.ts"
 import { seedSession } from "../seed.ts"
@@ -205,16 +205,18 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 	const mainPids = () => target.mainProcesses().map(item => item.pid)
 
-	const answer = async (button: string, label: string): Promise<string> => {
+	const answer = async (button: string, label: string, timeoutMs = BOX_TIMEOUT_MS): Promise<string> => {
 		const answerBox = os.answerMessageBox ?? fail(`no message box driver on ${target.platform}`)
 
-		return answerBox(button, mainPids(), BOX_TIMEOUT_MS, path.join(artifacts, `${NAME}-${label}`))
+		return answerBox(button, mainPids(), timeoutMs, path.join(artifacts, `${NAME}-${label}`))
 	}
 
 	// The account menu's sign-out; main's confirm for unsaved edits answered Sign out anyway. `required`: the confirm must
 	// come; otherwise it is answered only if it comes.
 	const signOutAnswering = async (required: boolean): Promise<string> => {
-		const box = answer(SIGN_OUT_ANYWAY, "sign-out")
+		// Started with the sign-out, the wait covers what comes before main's confirm can appear (dialogs over the shell
+		// closed, the account menu, the page's own confirm), each bounded by SIGN_OUT_TIMEOUT_MS, then the box itself.
+		const box = answer(SIGN_OUT_ANYWAY, "sign-out", SIGN_OUT_TIMEOUT_MS + BOX_TIMEOUT_MS)
 
 		if (!required) {
 			// No unsaved edit, no confirm: its wait ends on its own bound.

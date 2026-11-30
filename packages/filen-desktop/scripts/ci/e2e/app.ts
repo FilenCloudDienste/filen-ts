@@ -10,7 +10,7 @@ import { resolveThroughIssues } from "./syncUi.ts"
 
 export const APP_ORIGIN = "filen://app"
 export const SIGN_IN_TIMEOUT_MS = 2 * 60 * 1000
-const SIGN_OUT_TIMEOUT_MS = 2 * 60 * 1000
+export const SIGN_OUT_TIMEOUT_MS = 2 * 60 * 1000
 
 // How long a contract call may take unless the caller says otherwise: every one answers in seconds, a plan included.
 export const CONTRACT_TIMEOUT_MS = 2 * 60 * 1000

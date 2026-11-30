@@ -204,18 +204,27 @@ $deadline = (Get-Date).AddSeconds(${String(seconds)})
 while ((Get-Date) -lt $deadline) {
 	$dialogs = @()
 	foreach ($top in $A::RootElement.FindAll($scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
-		if ($pids -notcontains $top.Current.ProcessId) { continue }
-		if ($top.Current.ClassName -eq '#32770') { $dialogs += $top }
-		foreach ($owned in $top.FindAll($scope::Children, $dialogClass)) { $dialogs += $owned }
+		try {
+			if ($pids -notcontains $top.Current.ProcessId) { continue }
+			if ($top.Current.ClassName -eq '#32770') { $dialogs += $top }
+			foreach ($owned in $top.FindAll($scope::Children, $dialogClass)) { $dialogs += $owned }
+		} catch [System.Windows.Automation.ElementNotAvailableException] {
+			"a window closed while it was read"
+		}
 	}
 	foreach ($dialog in $dialogs) {
-		foreach ($candidate in $dialog.FindAll($scope::Descendants, $buttonType)) {
-			$name = $candidate.Current.Name.Replace('&', '').Trim()
-			if ($name -eq $label -or $name.StartsWith($label + [char]10) -or $name.StartsWith($label + [char]13)) {
-				$candidate.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-				"clicked '$label' on '$($dialog.Current.Name)' (#32770 of process $($dialog.Current.ProcessId))"
-				exit 0
+		# A window that closes meanwhile (ElementNotAvailable) is passed over; the next round looks again.
+		try {
+			foreach ($candidate in $dialog.FindAll($scope::Descendants, $buttonType)) {
+				$name = $candidate.Current.Name.Replace('&', '').Trim()
+				if ($name -eq $label -or $name.StartsWith($label + [char]10) -or $name.StartsWith($label + [char]13)) {
+					$candidate.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+					"clicked '$label' on '$($dialog.Current.Name)' (#32770 of process $($dialog.Current.ProcessId))"
+					exit 0
+				}
 			}
+		} catch [System.Windows.Automation.ElementNotAvailableException] {
+			"a window closed while it was read"
 		}
 	}
 	Start-Sleep -Milliseconds 500
