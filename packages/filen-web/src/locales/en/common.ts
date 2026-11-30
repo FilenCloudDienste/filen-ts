@@ -146,8 +146,8 @@ export const common = {
 	offlineActionDisabled: "Unavailable while offline",
 	/** Empty state title — a list or view that has nothing cached and cannot load until the connection returns */
 	unavailableOffline: "Unavailable offline",
-	/** Empty state description under "Unavailable offline" */
-	unavailableOfflineDescription: "Connect to the internet to load this.",
+	/** Empty state description under "Unavailable offline" — fits both no connection and Filen unreachable or unverified */
+	unavailableOfflineDescription: "Can't reach Filen right now.",
 	// Undecryptable-item explainer — shown in place of the normal content wherever an item whose
 	// metadata never decrypted can still be reached (note editor pane, drive info dialog)
 	/** Cannot-decrypt explainer — heading */

@@ -41,7 +41,7 @@ describe("PendingState", () => {
 		)
 
 		expect(screen.getByText("Unavailable offline")).toBeTruthy()
-		expect(screen.getByText("Connect to the internet to load this.")).toBeTruthy()
+		expect(screen.getByText("Can't reach Filen right now.")).toBeTruthy()
 		expect(screen.queryByRole("status")).toBeNull()
 	})
 
