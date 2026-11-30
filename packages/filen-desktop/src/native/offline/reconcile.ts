@@ -1188,32 +1188,58 @@ export function reconcileShared(deps: ReconcileDeps): Promise<ReconcileOutcome> 
 	})
 }
 
-// Stats every stored file, a page of 1000 at a time; a missing or wrong-sized copy becomes absent.
+// Stats every stored file, a page of 1000 at a time; a missing or wrong-sized copy becomes absent, one transaction per
+// page.
 export async function verifyDisk(deps: ReconcileDeps): Promise<void> {
 	const { db, files, feed, signal } = deps
 	const roots = new Set<string>()
 	const gone: string[] = []
 	let after = ""
 
-	try {
-		pages: for (;;) {
-			const page = db.presentFilesPage(after, 1000)
+	// The page's missing copies as absent, together.
+	function absent(missing: readonly string[]): void {
+		if (missing.length === 0) {
+			return
+		}
 
-			for (const copy of page) {
-				if (signal.aborted) {
-					break pages
+		db.transaction(() => {
+			for (const uuid of missing) {
+				const root = db.rootOf(uuid)
+
+				db.setPresent(uuid, false)
+
+				if (root !== undefined) {
+					roots.add(root)
 				}
+			}
+		})
+		gone.push(...missing)
+	}
 
-				if (!(await files.holds(copy.uuid, copy.size))) {
-					const root = db.rootOf(copy.uuid)
+	try {
+		for (;;) {
+			const page = db.presentFilesPage(after, 1000)
+			const missing: string[] = []
+			let aborted = false
 
-					db.setPresent(copy.uuid, false)
-					gone.push(copy.uuid)
+			try {
+				for (const copy of page) {
+					if (signal.aborted) {
+						aborted = true
 
-					if (root !== undefined) {
-						roots.add(root)
+						break
+					}
+
+					if (!(await files.holds(copy.uuid, copy.size))) {
+						missing.push(copy.uuid)
 					}
 				}
+			} finally {
+				absent(missing)
+			}
+
+			if (aborted) {
+				break
 			}
 
 			const last = page.at(-1)

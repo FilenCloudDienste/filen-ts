@@ -12,6 +12,7 @@ import { createOfflineEngine, type OfflineEngine } from "../native/offline/engin
 import { listingRows, rootDirRow, standaloneRow } from "../native/offline/entries.ts"
 import { parentUuidOf } from "../native/offline/events.ts"
 import type { OfflineFs } from "../native/offline/files.ts"
+import { type ReconcileDeps, verifyDisk } from "../native/offline/reconcile.ts"
 import { OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
@@ -1185,6 +1186,48 @@ describe("change detection", () => {
 
 		expect(transfers.calls.map(call => (call.args[0] as { inner: [{ uuid: string }] }).inner[0].uuid)).toEqual([a.uuid])
 		expect(stored(b.uuid)).toBe(content(b))
+	})
+
+	test("Sync now marks a page's missing copies absent in one transaction", async () => {
+		const copies = Array.from({ length: 2_500 }, (_, index) => ({ uuid: `u${String(index).padStart(5, "0")}`, size: 1 }))
+		const missing = new Set(["u00001", "u00002", "u00999", "u02400"])
+		let open = false
+		let transactions = 0
+		const absent: string[] = []
+		const db = {
+			presentFilesPage: (after: string, limit: number) => copies.filter(copy => copy.uuid > after).slice(0, limit),
+			rootOf: () => "root",
+			setPresent: (uuid: string, present: boolean) => {
+				expect(open).toBe(true)
+				expect(present).toBe(false)
+				absent.push(uuid)
+			},
+			refreshItemTotals: () => undefined,
+			transaction: (work: () => void) => {
+				transactions += 1
+				open = true
+
+				try {
+					work()
+				} finally {
+					open = false
+				}
+			}
+		}
+		const removed: unknown[] = []
+
+		await verifyDisk({
+			db,
+			files: { holds: (uuid: string) => Promise.resolve(!missing.has(uuid)) },
+			feed: { removed: (uuids: unknown) => removed.push(uuids) },
+			signal: new AbortController().signal,
+			log: { info: () => undefined, warn: () => undefined }
+		} as unknown as ReconcileDeps)
+
+		expect(absent).toEqual([...missing])
+		// One per page with a missing copy, then the totals.
+		expect(transactions).toBe(3)
+		expect(removed).toEqual([{ files: [...missing] }])
 	})
 
 	test("missing() marks a copy absent and re-lists its tree", async () => {
