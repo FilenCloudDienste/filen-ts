@@ -504,17 +504,16 @@ describe("native transfers", () => {
 	})
 
 	it("cancel all covers native rows and leaves native runs to the host", () => {
-		const ref = { id: "run", parentUuid: null, directoryName: "Photos", native: true as const }
+		const ref = { id: "run", parentUuid: null, native: true as const }
 
 		useTransfersStore.setState({
-			transfers: [makeTransfer({ id: "run", status: "uploading", native: true, batch: ref })],
+			transfers: [makeTransfer({ id: "f1", status: "uploading", native: true, batch: ref })],
 			uploadBatches: {
 				run: {
 					ref,
 					running: true,
 					cancelled: false,
-					scanning: true,
-					files: 0,
+					files: 1,
 					bytes: 0,
 					settledFiles: 0,
 					transferred: 0,
@@ -526,7 +525,7 @@ describe("native transfers", () => {
 
 		cancelActiveTransfers()
 
-		expect(desktopTransfers.cancel.mock.calls).toEqual([[["run"]]])
+		expect(desktopTransfers.cancel.mock.calls).toEqual([[["f1"]]])
 		expect(useTransfersStore.getState().uploadBatches["run"]?.cancelled).toBe(false)
 		expect(useTransfersStore.getState().transfers).toHaveLength(1)
 		expect(sdkCancel).not.toHaveBeenCalled()

@@ -12,7 +12,6 @@ import { installOfflineQueryInvalidation } from "@/features/offline/queries/offl
 import { queryClient } from "@/queries/client"
 import { loadOpenInApp, NEEDS_ATTENTION_ID } from "@/features/openInApp/lib/openInAppStore"
 import { startNativeTransfersFeed } from "@/features/transfers/lib/nativeTransfers"
-import { useHeicUploadConvertPreferenceQuery } from "@/features/drive/queries/drive"
 import { installDragOut } from "@/features/drive/lib/dragOut"
 import { i18n } from "@/lib/i18n"
 
@@ -25,9 +24,6 @@ const UPDATE_TOAST_ID = "desktop-update"
 // desktop bridge. Renders nothing.
 export function DesktopHost(): null {
 	const navigate = useNavigate()
-
-	// Kept loaded: the upload pickers choose between the native dialog and the page's input from it, within the click.
-	useHeicUploadConvertPreferenceQuery()
 
 	useEffect(() => {
 		void loadDesktopPrefs()

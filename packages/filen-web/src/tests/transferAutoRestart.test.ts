@@ -44,15 +44,14 @@ vi.mock("@/features/transfers/lib/nativeHost", async importOriginal => ({
 	nativeTransfersAvailable: nativeAvailable
 }))
 
-const { bridgeRetry, bridgeUpload, bridgeDownload } = vi.hoisted(() => ({
+const { bridgeRetry, bridgeDownload } = vi.hoisted(() => ({
 	bridgeRetry: vi.fn<(ids: string[]) => Promise<unknown>>(),
-	bridgeUpload: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 	bridgeDownload: vi.fn<(...args: unknown[]) => Promise<unknown>>()
 }))
 
 vi.mock("@/lib/desktop", () => ({
 	desktopBridge: () => ({
-		transfers: { onEvents: () => () => undefined, retry: bridgeRetry, upload: bridgeUpload, download: bridgeDownload }
+		transfers: { onEvents: () => () => undefined, retry: bridgeRetry, download: bridgeDownload }
 	})
 }))
 vi.mock("@/features/drive/lib/quota", async importOriginal => ({

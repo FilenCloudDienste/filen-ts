@@ -1590,12 +1590,6 @@ export function useHeicUploadConvertPreferenceQuery(): UseQueryResult<boolean> {
 	})
 }
 
-// The toggle as last read, for a picker that must decide inside its click (a storage read would end the user's
-// gesture); undefined until a mounted query read it (the desktop shell keeps one mounted).
-export function heicUploadConvertPreferenceCached(): boolean | undefined {
-	return queryClient.getQueryData<boolean>(HEIC_UPLOAD_CONVERT_PREFERENCE_KEY)
-}
-
 // Same convention again — the hide-dot-prefixed-items display filter, surfaced from the drive
 // toolbar's Display menu.
 const HIDE_HIDDEN_ITEMS_PREFERENCE_KEY = ["drive", "hideHiddenItemsPreference"] as const

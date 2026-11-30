@@ -33,7 +33,7 @@ vi.mock("@/features/drive/queries/drive", () => ({
 	destinationDirectoryName,
 	directoryNameScope: (variant: string) => (variant === "sharedIn" || variant === "sharedOut" ? variant : "drive")
 }))
-// Its routing (native host, directory walk, flat upload) is uploadDropNative.test.ts's.
+// Its routing (directory walk, flat upload) is uploadDrop.test.ts's.
 vi.mock("@/features/drive/lib/uploadDrop", () => ({ uploadFileSet }))
 vi.mock("@/lib/storage/adapter", () => ({ kvGetJson: () => Promise.resolve(null), kvSetJson: () => Promise.resolve() }))
 

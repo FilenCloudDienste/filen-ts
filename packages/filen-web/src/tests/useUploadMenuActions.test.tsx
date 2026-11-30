@@ -3,15 +3,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 
-const { native, startUploads, startDirectoryUpload } = vi.hoisted(() => ({
-	native: {
-		available: vi.fn(() => true)
-	},
+const { startUploads, startDirectoryUpload } = vi.hoisted(() => ({
 	startUploads: vi.fn(),
 	startDirectoryUpload: vi.fn()
 }))
 
-vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: native.available }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))
 vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
 vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload }))
@@ -47,7 +43,6 @@ let click: MockInstance<() => void>
 
 beforeEach(() => {
 	vi.clearAllMocks()
-	native.available.mockReturnValue(true)
 	click = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => undefined)
 })
 
@@ -56,7 +51,7 @@ afterEach(() => {
 	cleanup()
 })
 
-describe("upload menu pickers on desktop", () => {
+describe("upload menu pickers", () => {
 	it("opens the page's file input and stays busy until the pick arrives", () => {
 		render(<Harness />)
 		fireEvent.click(screen.getByRole("button", { name: "files" }))
@@ -69,7 +64,7 @@ describe("upload menu pickers on desktop", () => {
 		expect(screen.getByText("idle")).toBeTruthy()
 	})
 
-	it("uploads picked files on desktop through startUploads", () => {
+	it("uploads picked files through startUploads", () => {
 		const a = new File(["x"], "a.txt")
 		const b = new File(["y"], "b.heic")
 		render(<Harness />)
@@ -79,7 +74,7 @@ describe("upload menu pickers on desktop", () => {
 		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a, b], "parent")
 	})
 
-	it("uploads a picked directory on desktop through the page's walk", () => {
+	it("uploads a picked directory through the page's walk", () => {
 		const a = new File(["x"], "a.txt")
 		render(<Harness />)
 		fireEvent.click(screen.getByRole("button", { name: "directory" }))
@@ -89,18 +84,5 @@ describe("upload menu pickers on desktop", () => {
 		fireEvent.change(screen.getByTestId("drive-upload-directory-input"), { target: { files: [a] } })
 
 		expect(startDirectoryUpload).toHaveBeenCalledExactlyOnceWith({ kind: "files", files: [a] }, "parent")
-	})
-
-	it("in a browser the inputs upload through the same path", () => {
-		native.available.mockReturnValue(false)
-		render(<Harness />)
-		fireEvent.click(screen.getByRole("button", { name: "files" }))
-
-		const file = new File(["x"], "a.txt")
-
-		fireEvent.change(screen.getByTestId("drive-upload-files-input"), { target: { files: [file] } })
-
-		expect(click).toHaveBeenCalledOnce()
-		expect(startUploads).toHaveBeenCalledWith([file], "parent")
 	})
 })

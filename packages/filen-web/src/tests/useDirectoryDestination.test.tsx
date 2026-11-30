@@ -8,7 +8,6 @@ const { startUploads, startDirectoryUpload } = vi.hoisted(() => ({
 	startDirectoryUpload: vi.fn()
 }))
 
-vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: () => true }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))
 vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
 vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload }))

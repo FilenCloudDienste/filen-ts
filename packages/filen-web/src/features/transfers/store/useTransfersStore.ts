@@ -107,7 +107,7 @@ export interface UploadBatchRef {
 	// The directory whose listing shows the run, null for the root however the upload named it.
 	parentUuid: string | null
 	directoryName?: string
-	// The desktop app's native host runs it: no walk of the page's to cancel, its rows end through the host's events.
+	// The desktop app's native host runs its files: nothing of the page's to cancel, its rows end through the host's events.
 	native?: true
 }
 
@@ -565,19 +565,12 @@ export interface RunFileFailure {
 }
 
 // One event of the desktop app's native transfers (nativeTransfers.ts), applied in one update: rows main no longer lists
-// dropped, runs started (a directory run with its row), rows added, figures and pause flags moved, one row settled
+// dropped, runs started, rows added, figures and pause flags moved, one row settled
 // (`item`: what a landed upload made), and runs ended.
 export interface NativeTransfersChange {
 	drop?: ReadonlySet<string>
 	// `transferred`: what a run's rows already moved (a snapshot's).
-	runs?: readonly {
-		ref: UploadBatchRef
-		totals: UploadBatchTotals
-		scanning: boolean
-		startedAt: number
-		paused: boolean
-		transferred?: number
-	}[]
+	runs?: readonly { ref: UploadBatchRef; totals: UploadBatchTotals; transferred?: number }[]
 	add?: readonly Transfer[]
 	progress?: readonly DesktopTransferProgress[]
 	// Row id → paused.
@@ -655,8 +648,8 @@ export interface TransfersStore {
 	// Drops every finished (non-active) row; active transfers are left untouched. Backs the
 	// transfers panel's "clear finished" control.
 	clearFinished: () => void
-	// One progress event of the desktop app's native host, in one update: each row's bytes and size, and a directory
-	// run's totals from its files (its scan is over once they are known).
+	// One progress event of the desktop app's native host, in one update: each row's bytes and size, and its run's
+	// totals.
 	applyNativeProgress: (updates: readonly DesktopTransferProgress[]) => void
 	applyNativeChange: (change: NativeTransfersChange) => void
 	// Drops every sample that has left the window (useSpeedSampleAging's tick). Writes nothing when
@@ -869,13 +862,11 @@ function setPausedManyState(state: TransfersData, ids: ReadonlySet<string>, paus
 	return draft.changed ? draft.result() : state
 }
 
-// `row`: a directory run's row fields beyond the defaults (a native run's start time and pause flag).
 function startUploadBatchState(
 	state: TransfersData,
 	ref: UploadBatchRef,
 	totals: UploadBatchTotals,
-	scanning: boolean,
-	row?: Pick<Transfer, "startedAt" | "paused">
+	scanning: boolean
 ): Partial<TransfersData> {
 	const prev = state.uploadBatches[ref.id]
 	const batch: UploadBatch = {
@@ -907,11 +898,10 @@ function startUploadBatchState(
 			size: batch.bytes,
 			bytesTransferred: 0,
 			status: "uploading",
-			paused: row?.paused ?? false,
+			paused: false,
 			parentUuid: ref.parentUuid,
-			startedAt: row?.startedAt ?? Date.now(),
-			batch: ref,
-			...(ref.native === true ? { native: true as const } : {})
+			startedAt: Date.now(),
+			batch: ref
 		})
 	} else {
 		syncRunRow(draft, batch)
@@ -965,22 +955,6 @@ function endUploadBatchState(state: TransfersData, id: string): Partial<Transfer
 	return { uploadBatches, ...draft.result(), rowSpeedSamples: withoutKeys(state.rowSpeedSamples, [id, ...evicted]) }
 }
 
-// A native directory run's totals from the host's figures: `bytes` moved of `size`, and its files once known (its scan
-// is over then).
-function nativeRunTotals(batch: UploadBatch, update: DesktopTransferProgress): UploadBatch {
-	const next: UploadBatch = { ...batch, bytes: update.size, transferred: update.bytes }
-
-	if (update.files !== null) {
-		next.files = update.files.total
-		next.settledFiles = update.files.done + update.files.failed
-		next.failed = update.files.failed
-		next.failedBytes = update.files.failedBytes
-		delete next.scanning
-	}
-
-	return next
-}
-
 function applyNativeProgressState(state: TransfersData, updates: readonly DesktopTransferProgress[]): Partial<TransfersData> {
 	const draft = new RowsDraft(state.transfers)
 	const now = Date.now()
@@ -989,15 +963,6 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 	let batchSpeedSamples: Record<string, SpeedSample[]> | undefined
 	let moved = 0
 	let reported = false
-
-	function sampleBatch(batchId: string, batchMoved: number): void {
-		batchSpeedSamples ??= { ...state.batchSpeedSamples }
-		batchSpeedSamples[batchId] = appendSample(
-			batchSpeedSamples[batchId],
-			now,
-			(batchSpeedSamples[batchId]?.at(-1)?.totalBytes ?? 0) + batchMoved
-		)
-	}
 
 	for (const update of updates) {
 		const position = draft.position(update.id)
@@ -1013,20 +978,6 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 
 		reported = true
 		rowSpeedSamples ??= { ...state.rowSpeedSamples }
-
-		if (batch !== undefined && batchId !== undefined && isDirectoryRunRow(target)) {
-			const next = nativeRunTotals(batch, update)
-			const runMoved = Math.max(0, next.transferred - batch.transferred)
-
-			uploadBatches ??= { ...state.uploadBatches }
-			uploadBatches[batchId] = next
-			syncRunRow(draft, next)
-			moved += runMoved
-			sampleBatch(batchId, runMoved)
-			rowSpeedSamples[batchId] = appendSample(rowSpeedSamples[batchId], now, next.transferred)
-
-			continue
-		}
 
 		const rowMoved = Math.max(0, update.bytes - target.bytesTransferred)
 
@@ -1044,7 +995,12 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 				bytes: batch.bytes + update.size - target.size,
 				transferred: batch.transferred + update.bytes - target.bytesTransferred
 			}
-			sampleBatch(batchId, rowMoved)
+			batchSpeedSamples ??= { ...state.batchSpeedSamples }
+			batchSpeedSamples[batchId] = appendSample(
+				batchSpeedSamples[batchId],
+				now,
+				(batchSpeedSamples[batchId]?.at(-1)?.totalBytes ?? 0) + rowMoved
+			)
 		}
 	}
 
@@ -1059,57 +1015,6 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 		...(uploadBatches === undefined ? {} : { uploadBatches }),
 		...(batchSpeedSamples === undefined ? {} : { batchSpeedSamples })
 	}
-}
-
-// A native directory run's row ends with its run: a cancel removes both; a failed transfer keeps its run (the listing
-// shows the failure) and reads as failed; one that finished with errors counts what the host skipped as failed.
-function settleNativeRunState(
-	state: TransfersData,
-	id: string,
-	status: TerminalStatus,
-	error: ErrorDTO | undefined
-): Partial<TransfersData> {
-	const batch = state.uploadBatches[id]
-
-	if (batch === undefined) {
-		return state
-	}
-
-	if (status === "cancelled") {
-		return endUploadBatchState({ ...state, uploadBatches: { ...state.uploadBatches, [id]: { ...batch, cancelled: true } } }, id)
-	}
-
-	const failed = status === "done" ? batch.failed : Math.max(batch.failed, 1, batch.files - batch.settledFiles)
-	const ended = endUploadBatchState(
-		{
-			...state,
-			uploadBatches: {
-				...state.uploadBatches,
-				[id]: { ...batch, failed, ...(batch.error === undefined && error !== undefined ? { error } : {}) }
-			}
-		},
-		id
-	)
-
-	if (status !== "error") {
-		return ended
-	}
-
-	const rows = ended.transfers ?? state.transfers
-	const draft = new RowsDraft(rows)
-	const position = draft.position(id)
-	const row = draft.rows[position]
-
-	if (row === undefined) {
-		return ended
-	}
-
-	const failure: Transfer = { ...row, status: "error", ...(error === undefined ? {} : { error }) }
-
-	delete failure.failedItems
-	draft.replace(position, failure)
-
-	return { ...ended, ...draft.result() }
 }
 
 function setRetryState(state: TransfersData, id: string, retry: TransferRetry, networkFailedAt?: number): Partial<TransfersData> {
@@ -1137,23 +1042,19 @@ function applyNativeChangeState(state: TransfersData, change: NativeTransfersCha
 
 	if (change.drop !== undefined && change.drop.size > 0) {
 		const dropped = change.drop
-		const runs = Object.keys(next.uploadBatches).filter(id => dropped.has(id))
 
 		// A file of a run leaves its run's totals, as a cancelled one does.
 		for (const id of dropped) {
-			const row = transferById(next.transfers, id)
-
-			if (row?.batch !== undefined && !isDirectoryRunRow(row)) {
+			if (transferById(next.transfers, id)?.batch !== undefined) {
 				apply(settleState(next, id, "cancelled"))
 			}
 		}
 
 		apply(removeManyState(next, dropped))
-		apply({ uploadBatches: withoutKeys(next.uploadBatches, runs), batchSpeedSamples: withoutKeys(next.batchSpeedSamples, runs) })
 	}
 
 	for (const run of change.runs ?? []) {
-		apply(startUploadBatchState(next, run.ref, run.totals, run.scanning, { startedAt: run.startedAt, paused: run.paused }))
+		apply(startUploadBatchState(next, run.ref, run.totals, false))
 
 		const moved = run.transferred ?? 0
 
@@ -1187,16 +1088,10 @@ function applyNativeChangeState(state: TransfersData, change: NativeTransfersCha
 	const settled = change.settle
 
 	if (settled !== undefined) {
-		const row = transferById(next.transfers, settled.id)
+		apply(settleState(next, settled.id, settled.status, settled.error))
 
-		if (row !== undefined && isDirectoryRunRow(row)) {
-			apply(settleNativeRunState(next, settled.id, settled.status, settled.error))
-		} else {
-			apply(settleState(next, settled.id, settled.status, settled.error))
-
-			if (settled.status === "cancelled") {
-				apply(removeManyState(next, new Set([settled.id])))
-			}
+		if (settled.status === "cancelled") {
+			apply(removeManyState(next, new Set([settled.id])))
 		}
 
 		if (settled.item !== undefined) {

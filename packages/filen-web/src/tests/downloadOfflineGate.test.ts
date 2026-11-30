@@ -17,7 +17,6 @@ const mocks = vi.hoisted(() => ({
 	pickFsaFile: vi.fn(),
 	startZipDownload: vi.fn(() => Promise.resolve()),
 	startNativeDownloads: vi.fn(() => Promise.resolve()),
-	pickUpload: vi.fn(),
 	toastTransferStarted: vi.fn(),
 	downloadBlob: vi.fn<(name: string, blob: Blob) => void>(),
 	docxConvert: { convert: vi.fn() }
@@ -65,14 +64,12 @@ vi.mock("@/features/preview/lib/docxEngine", () => ({
 	docxConvert: mocks.docxConvert,
 	DOCX_FONT_URLS: {}
 }))
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ transfers: { pickUpload: mocks.pickUpload } }) }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { startDownloads } from "@/features/drive/lib/download"
 import { startDownloadAs } from "@/features/drive/lib/downloadAs"
 import { startUploads } from "@/features/drive/lib/upload"
 import { startDirectoryUpload } from "@/features/drive/lib/uploadDirectory"
-import { pickNativeUpload, startNativeDrop, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
 import { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload } from "@/features/publicLinks/lib/download"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { runEntryDownload } from "@/features/archive/lib/entryDownload"
@@ -220,7 +217,7 @@ describe("downloads offline", () => {
 })
 
 describe("uploads and public-link downloads offline", () => {
-	it("startUploads, startDirectoryUpload, pickNativeUpload and the public-link downloads refuse offline", async () => {
+	it("startUploads, startDirectoryUpload and the public-link downloads refuse offline", async () => {
 		const picked = new File(["x"], "a.txt")
 
 		await startUploads([picked], null)
@@ -230,19 +227,6 @@ describe("uploads and public-link downloads offline", () => {
 		await startDirectoryUpload({ kind: "files", files: [picked] }, null)
 		expectRefused()
 		expect(mocks.toast.loading).not.toHaveBeenCalled()
-
-		vi.clearAllMocks()
-		await startNativeUploads([picked], null)
-		expectRefused()
-
-		vi.clearAllMocks()
-		await startNativeDrop([picked], [], null)
-		expectRefused()
-
-		vi.clearAllMocks()
-		expect(await pickNativeUpload("file", null)).toBe(false)
-		expectRefused()
-		expect(mocks.pickUpload).not.toHaveBeenCalled()
 
 		const anonFile = {} as AnyFile
 		const outcomes = []

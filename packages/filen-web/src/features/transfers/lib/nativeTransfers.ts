@@ -1,40 +1,17 @@
-import type { Dir, File as SdkFile } from "@filen/sdk-rs"
-import { refuseOffline } from "@/lib/refuseOffline"
+import type { File as SdkFile } from "@filen/sdk-rs"
 import { toast } from "sonner"
-import type {
-	DesktopTransfer,
-	DesktopTransferEvent,
-	DesktopTransferKind,
-	DesktopTransferProgress,
-	DesktopUploadParent
-} from "@filen/shared/desktop"
+import type { DesktopTransfer, DesktopTransferEvent, DesktopUploadParent } from "@filen/shared/desktop"
 import { parseEnvelope } from "@filen/shared/session"
-import { isNetworkClassErrorKind, sumBytes } from "@filen/shared"
+import { isNetworkClassErrorKind } from "@filen/shared"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
 import { noteConnectivityEvidence } from "@/lib/sdk/sessionHealth"
 import { i18n } from "@/lib/i18n"
 import { errorLabel } from "@/lib/i18n/errorLabel"
-import { toastSummary } from "@/lib/actions/bulkToast"
 import { accountQueryGet } from "@/queries/account"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { findCachedListingItem } from "@/features/drive/queries/drive"
-import {
-	defaultHeicUploadDeps,
-	heicUploadConversionEnabled,
-	isHeicUploadCandidate,
-	isHeicUploadName
-} from "@/features/drive/lib/heicUpload"
-import { ensureUploadQuota } from "@/features/drive/lib/quota"
-import {
-	defaultUploadDeps,
-	invalidateUploadedDirectorySizes,
-	landUpload,
-	newUploadBatchRef,
-	reactToStorageRefusal,
-	startUploads
-} from "@/features/drive/lib/upload"
-import { isDirectoryEntry, readEntriesBatch, startDirectoryUpload } from "@/features/drive/lib/uploadDirectory"
+import { defaultUploadDeps, invalidateUploadedDirectorySizes, landUpload, newUploadBatchRef } from "@/features/drive/lib/upload"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { errorDtoOf, rowOf, uploadParentOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import {
@@ -56,9 +33,8 @@ import {
 } from "@/features/transfers/store/useTransfersStore"
 
 // The desktop app's native transfers in the page's transfers store: main runs them in its native host and reports
-// every change as an event (snapshot first), which lands in the store in one update. Uploads of one call form one
-// group: its files one upload run, each directory a run of its own, and the group's end reads as the page's own
-// uploads do (sizes, storage, the summary toast).
+// every change as an event (snapshot first), which lands in the store in one update. Native uploads are open-in-app
+// saves, plain files; manual uploads run on the page. One call's uploads form one group and one upload run.
 
 interface Group {
 	direction: DesktopTransfer["direction"]
@@ -69,10 +45,8 @@ interface Group {
 	// The plain run of the group's files.
 	run: UploadBatchRef | undefined
 	pending: Set<string>
-	directories: boolean
 	succeeded: number
 	failed: number
-	created: string[]
 	storageFull: boolean
 }
 
@@ -118,10 +92,8 @@ function joinGroup(transfer: DesktopTransfer): Group {
 			listingParent: newUploadBatchRef(transfer.parentUuid).parentUuid,
 			run: undefined,
 			pending: new Set(),
-			directories: false,
 			succeeded: 0,
 			failed: 0,
-			created: [],
 			storageFull: false
 		}
 		groups.set(transfer.group, group)
@@ -133,12 +105,11 @@ function joinGroup(transfer: DesktopTransfer): Group {
 	return group
 }
 
-// The runs, rows and figures `transfers` add to the store, and their groups registered.
-function planAdded(transfers: readonly DesktopTransfer[]): Pick<NativeTransfersChange, "runs" | "add" | "progress"> {
+// The runs and rows `transfers` add to the store, and their groups registered.
+function planAdded(transfers: readonly DesktopTransfer[]): Pick<NativeTransfersChange, "runs" | "add"> {
 	const runs: NonNullable<NativeTransfersChange["runs"]>[number][] = []
 	const add: Transfer[] = []
-	const progress: DesktopTransferProgress[] = []
-	const plain = new Map<string, { group: Group; files: number; bytes: number; transferred: number; startedAt: number }>()
+	const plain = new Map<string, { group: Group; files: number; bytes: number; transferred: number }>()
 
 	for (const transfer of transfers) {
 		const group = joinGroup(transfer)
@@ -149,23 +120,9 @@ function planAdded(transfers: readonly DesktopTransfer[]): Pick<NativeTransfersC
 			continue
 		}
 
-		if (transfer.kind === "directory") {
-			group.directories = true
-			runs.push({
-				ref: { ...newUploadBatchRef(transfer.parentUuid, transfer.name, transfer.id), native: true },
-				totals: { files: 0, bytes: transfer.size },
-				scanning: true,
-				startedAt: transfer.startedAt,
-				paused: transfer.paused
-			})
-			progress.push({ id: transfer.id, size: transfer.size, bytes: transfer.bytes, files: transfer.files })
-
-			continue
-		}
-
 		group.run ??= { ...newUploadBatchRef(transfer.parentUuid, undefined, transfer.group), native: true }
 
-		const sized = plain.get(transfer.group) ?? { group, files: 0, bytes: 0, transferred: 0, startedAt: transfer.startedAt }
+		const sized = plain.get(transfer.group) ?? { group, files: 0, bytes: 0, transferred: 0 }
 
 		sized.files++
 		sized.bytes += transfer.size
@@ -174,13 +131,13 @@ function planAdded(transfers: readonly DesktopTransfer[]): Pick<NativeTransfersC
 		add.push({ ...rowOf(transfer, group.run), paused: transfer.paused })
 	}
 
-	for (const { group, files, bytes, transferred, startedAt } of plain.values()) {
+	for (const { group, files, bytes, transferred } of plain.values()) {
 		if (group.run !== undefined) {
-			runs.push({ ref: group.run, totals: { files, bytes }, scanning: false, startedAt, paused: false, transferred })
+			runs.push({ ref: group.run, totals: { files, bytes }, transferred })
 		}
 	}
 
-	return { runs, add, progress }
+	return { runs, add }
 }
 
 function toastDragStarts(transfers: readonly DesktopTransfer[]): void {
@@ -200,14 +157,12 @@ function toastDragStarts(transfers: readonly DesktopTransfer[]): void {
 	}
 }
 
-// The group's end, after the store update: its sizes, storage and summary, as the page's own uploads end. Downloads
-// say only that some failed. An open-in-app copy's transfers (its download, its saves) toast nothing: its open and
-// Needs attention answer for them; a refused save marks the account stale instead of the storage-full dialog.
+// The group's end, after the store update. Downloads say only that some failed; an open-in-app copy's download toasts
+// nothing. Only open-in-app saves upload natively, and their open and Needs attention answer for them: the group ends
+// quietly, its listing's sizes refreshed and a refused save marking the account stale.
 function endGroup(group: Group): void {
-	const quiet = group.origin === "open"
-
 	if (group.direction === "download") {
-		if (group.failed > 0 && !quiet) {
+		if (group.failed > 0 && group.origin !== "open") {
 			toast.error(
 				i18n.t("transfers:transfersDownloadSummaryCompleteWithFailures", { count: group.succeeded, failed: group.failed }),
 				{ id: NATIVE_FAILURE_TOAST_ID }
@@ -217,35 +172,12 @@ function endGroup(group: Group): void {
 		return
 	}
 
-	if (group.succeeded > 0 || group.created.length > 0) {
-		invalidateUploadedDirectorySizes(group.listingParent, group.created)
+	if (group.succeeded > 0) {
+		invalidateUploadedDirectorySizes(group.listingParent)
 	}
-
-	if (quiet) {
-		if (group.storageFull) {
-			defaultUploadDeps.markAccountStale?.()
-		}
-
-		return
-	}
-
-	toastSummary(
-		group.succeeded,
-		group.failed,
-		group.directories
-			? {
-					complete: "transfers:transfersDirectoryUploadSummaryComplete",
-					withFailures: "transfers:transfersDirectoryUploadSummaryCompleteWithFailures"
-				}
-			: {
-					complete: "transfers:transfersUploadSummaryComplete",
-					withFailures: "transfers:transfersUploadSummaryCompleteWithFailures"
-				},
-		{ failureId: NATIVE_FAILURE_TOAST_ID }
-	)
 
 	if (group.storageFull) {
-		reactToStorageRefusal()
+		defaultUploadDeps.markAccountStale?.()
 	}
 }
 
@@ -319,9 +251,7 @@ function applySnapshot(transfers: readonly DesktopTransfer[]): void {
 		if (!groupOf.has(transfer.id) && isActiveTransfer(row.status)) {
 			const group = joinGroup(transfer)
 
-			if (transfer.direction === "upload" && transfer.kind === "directory") {
-				group.directories = true
-			} else if (transfer.direction === "upload") {
+			if (transfer.direction === "upload") {
 				group.run ??= row.batch
 			}
 		}
@@ -333,10 +263,7 @@ function applySnapshot(transfers: readonly DesktopTransfer[]): void {
 	useTransfersStore.getState().applyNativeChange({
 		drop,
 		...planned,
-		progress: [
-			...(planned.progress ?? []),
-			...known.map(transfer => ({ id: transfer.id, size: transfer.size, bytes: transfer.bytes, files: transfer.files }))
-		],
+		progress: known.map(transfer => ({ id: transfer.id, size: transfer.size, bytes: transfer.bytes, files: transfer.files })),
 		paused: new Map(known.map(transfer => [transfer.id, transfer.paused])),
 		end: runs
 	})
@@ -372,23 +299,11 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const error = event.error === undefined ? undefined : errorDtoOf(event.error)
 	const landed = event.outcome === "done" || event.outcome === "completedWithErrors"
 	const uploaded = row.direction === "upload" && landed ? decoded(event.uploaded) : undefined
-	const item: DriveItem | undefined = uploaded === undefined ? undefined : narrowItem(uploaded as SdkFile | Dir)
-	const directory = row.batch?.id === row.id
+	const item: DriveItem | undefined = uploaded === undefined ? undefined : narrowItem(uploaded as SdkFile)
 	const listingParent = row.batch?.parentUuid ?? null
 
 	if (group !== undefined) {
-		if (directory) {
-			const run = useTransfersStore.getState().uploadBatches[row.id]
-			const files = run?.files ?? 0
-			const done = Math.max(0, (run?.settledFiles ?? 0) - (run?.failed ?? 0))
-
-			group.succeeded += landed ? done : 0
-			group.failed += event.outcome === "cancelled" ? 0 : Math.max(run?.failed ?? 0, files - done, landed ? 0 : 1)
-
-			if (item !== undefined) {
-				group.created.push(item.data.uuid)
-			}
-		} else if (event.outcome === "done") {
+		if (event.outcome === "done") {
 			group.succeeded++
 		} else if (event.outcome !== "cancelled") {
 			group.failed++
@@ -412,12 +327,7 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	})
 
 	if (item !== undefined) {
-		if (directory) {
-			defaultUploadDeps.patchCreated(listingParent, item)
-			defaultUploadDeps.markAccountStale?.()
-		} else {
-			landUpload(defaultUploadDeps, listingParent, uploaded as SdkFile)
-		}
+		landUpload(defaultUploadDeps, listingParent, uploaded as SdkFile)
 	}
 
 	for (const endedGroup of ended) {
@@ -484,9 +394,8 @@ export async function retryNativeTransfers(rows: readonly Transfer[], origin?: R
 	const retried = new Set(ids.filter(id => !skipped.has(id)))
 	const store = useTransfersStore.getState()
 
-	// A directory upload's row goes with its run.
 	if (retried.size > 0) {
-		store.discardUploadBatches(retried)
+		store.removeMany(retried)
 	}
 
 	if (skipped.size > 0) {
@@ -535,12 +444,8 @@ export async function retryOfflineRows(rows: readonly Transfer[]): Promise<void>
 	useTransfersStore.getState().removeMany(ids)
 }
 
-// ---------------------------------------------------------------------------
-// Entry points: uploads, the upload menu's pickers and drops (downloads: nativeHost.ts). What stays on the page's own
-// path: HEIC files, and picked or dropped directories holding one, while they convert on upload.
-// ---------------------------------------------------------------------------
-
-// The directory uploads land in, null for the root (the account's root directory); null, said, while that is unknown.
+// "Upload to Filen…" (Needs attention): the directory an open-in-app copy uploads natively into, null for the root
+// (the account's root directory); null, said, while that is unknown.
 export function uploadParent(parentUuid: string | null): DesktopUploadParent | null {
 	const uuid = parentUuid ?? accountQueryGet()?.rootDirUuid
 
@@ -551,234 +456,4 @@ export function uploadParent(parentUuid: string | null): DesktopUploadParent | n
 	}
 
 	return uploadParentOf(uuid, findCachedListingItem(uuid))
-}
-
-// `pendingToastId`: a toast already showing for this work (a drop's scan), turned into the started toast or dismissed.
-// `origin`: an auto-restart's re-run (lib/autoRestart.ts), whose rows are not restarted again.
-async function uploadNatively(
-	files: File[],
-	parentUuid: string | null,
-	noun: "files" | "items",
-	pendingToastId?: string | number,
-	origin?: RetryOrigin
-): Promise<void> {
-	const bridge = desktopBridge()
-	const parent = bridge === undefined || files.length === 0 ? null : uploadParent(parentUuid)
-	let pendingToastReplaced = false
-
-	if (bridge === undefined || parent === null) {
-		if (pendingToastId !== undefined) {
-			toast.dismiss(pendingToastId)
-		}
-
-		return
-	}
-
-	const convertHeic = await heicUploadConversionEnabled(defaultHeicUploadDeps, files)
-	const web = convertHeic ? files.filter(isHeicUploadCandidate) : []
-	const native = convertHeic ? files.filter(file => !isHeicUploadCandidate(file)) : files
-	const pageUploads = (pageFiles: File[]): Promise<void> =>
-		origin === undefined ? startUploads(pageFiles, parentUuid) : startUploads(pageFiles, parentUuid, origin)
-	const uploads: Promise<void>[] = web.length === 0 ? [] : [pageUploads(web)]
-
-	// Plain files keep the page's quota check; a directory's size the host learns only as it reads it.
-	if (native.length > 0 && (await ensureUploadQuota(sumBytes(native.map(file => file.size))))) {
-		try {
-			const result = await bridge.transfers.upload(native, parent)
-
-			if (!result.ok) {
-				toastNativeFailure(result.error)
-			} else if (result.value.status === "started") {
-				// Files without a path the host can read upload from the page.
-				const skipped = result.value.skipped.flatMap(index => native[index] ?? [])
-				const [first] = native
-
-				if (origin?.autoRestarted === true) {
-					markAutoRestartedNative(result.value.ids)
-				}
-
-				if (skipped.length > 0) {
-					uploads.push(pageUploads(skipped))
-				}
-
-				if (first !== undefined && result.value.ids.length > 0) {
-					toastTransferStarted({ direction: "upload", name: first.name, count: result.value.ids.length, noun }, pendingToastId)
-
-					pendingToastReplaced = true
-				}
-			}
-		} catch (e) {
-			toast.error(errorLabel(e))
-		}
-	}
-
-	if (pendingToastId !== undefined && !pendingToastReplaced) {
-		toast.dismiss(pendingToastId)
-	}
-
-	await Promise.all(uploads)
-}
-
-// Picked files, or (`asDirectory`) one webkitdirectory input's contents, which upload as one directory. `origin`: an
-// auto-restart's re-run of files (lib/autoRestart.ts).
-export async function startNativeUploads(
-	files: File[],
-	parentUuid: string | null,
-	options?: { asDirectory?: boolean; origin?: RetryOrigin | undefined }
-): Promise<void> {
-	if (refuseOffline()) {
-		return
-	}
-
-	if (options?.asDirectory !== true) {
-		await uploadNatively(files, parentUuid, "files", undefined, options?.origin)
-
-		return
-	}
-
-	const bridge = desktopBridge()
-	const parent = bridge === undefined || files.length === 0 ? null : uploadParent(parentUuid)
-
-	if (bridge === undefined || parent === null) {
-		return
-	}
-
-	// A directory holding a HEIC file that converts takes the page's walk, whole.
-	if (await heicUploadConversionEnabled(defaultHeicUploadDeps, files)) {
-		await startDirectoryUpload({ kind: "files", files }, parentUuid)
-
-		return
-	}
-
-	try {
-		const result = await bridge.transfers.upload(files, parent, { asDirectory: true })
-
-		if (!result.ok) {
-			toastNativeFailure(result.error)
-		} else if (result.value.status === "started" && result.value.skipped.length > 0) {
-			// Main could not read the picked directory: the page's walk uploads it.
-			await startDirectoryUpload({ kind: "files", files }, parentUuid)
-		} else if (result.value.status === "started" && result.value.ids.length > 0) {
-			toastTransferStarted({ direction: "upload", name: storeRow(result.value.ids[0] ?? "")?.name ?? "", count: 1, noun: "items" })
-		}
-	} catch (e) {
-		toast.error(errorLabel(e))
-	}
-}
-
-// The upload menu's pickers with HEIC conversion off: main's own open dialog, its paths straight to the host. Never
-// rejects; settles once the dialog closed and the upload started.
-// True once something started uploading.
-export async function pickNativeUpload(kind: DesktopTransferKind, parentUuid: string | null): Promise<boolean> {
-	if (refuseOffline()) {
-		return false
-	}
-
-	const bridge = desktopBridge()
-	const parent = bridge === undefined ? null : uploadParent(parentUuid)
-
-	if (bridge === undefined || parent === null) {
-		return false
-	}
-
-	try {
-		const result = await bridge.transfers.pickUpload(kind, parent)
-
-		if (!result.ok) {
-			toastNativeFailure(result.error)
-		} else if (result.value.status === "started" && result.value.ids.length > 0) {
-			const ids = result.value.ids
-
-			toastTransferStarted({ direction: "upload", name: storeRow(ids[0] ?? "")?.name ?? "", count: ids.length, noun: "items" })
-
-			return true
-		}
-	} catch (e) {
-		toast.error(errorLabel(e))
-	}
-
-	return false
-}
-
-// Whether a dropped directory's tree holds a HEIC file, by its entries' names, stopping at the first. One it cannot
-// read counts as holding one: the page's walk then reports what it could not read.
-async function holdsHeic(root: FileSystemDirectoryEntry): Promise<boolean> {
-	const stack = [root]
-
-	try {
-		for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
-			const reader = dir.createReader()
-
-			for (let batch = await readEntriesBatch(reader); batch.length > 0; batch = await readEntriesBatch(reader)) {
-				for (const child of batch) {
-					if (isDirectoryEntry(child)) {
-						stack.push(child)
-					} else if (isHeicUploadName(child.name)) {
-						return true
-					}
-				}
-			}
-		}
-	} catch {
-		return true
-	}
-
-	return false
-}
-
-// A drop: its top-level Files (a directory among them uploads whole, main stats its path) and their entries, read
-// while the drop event held them. With HEIC conversion on, a directory holding a HEIC file takes the page's walk; the
-// rest go to the host by their top-level File (its path, never an entry-walked File's).
-export async function startNativeDrop(files: File[], entries: readonly FileSystemEntry[], parentUuid: string | null): Promise<void> {
-	if (refuseOffline()) {
-		return
-	}
-
-	const directories = entries.filter(isDirectoryEntry)
-
-	if (directories.length === 0 || !(await convertsHeic())) {
-		await uploadNatively(files, parentUuid, "items")
-
-		return
-	}
-
-	const byName = new Map<string, File[]>()
-
-	for (const file of files) {
-		byName.set(file.name, [...(byName.get(file.name) ?? []), file])
-	}
-
-	// The trees are read at once; the scanning toast shows until the host's upload starts. Classified in drop order,
-	// which the by-name pairing relies on.
-	const scanningToastId = toast.loading(i18n.t("transfers:transfersScanningDirectory"))
-	const heic = await Promise.all(entries.map(entry => (isDirectoryEntry(entry) ? holdsHeic(entry) : Promise.resolve(false))))
-	const walked: FileSystemEntry[] = []
-	const native: File[] = []
-
-	for (const [index, entry] of entries.entries()) {
-		const file = byName.get(entry.name)?.shift()
-
-		if (heic[index]) {
-			walked.push(entry)
-		} else if (file !== undefined) {
-			native.push(file)
-		}
-	}
-
-	if (native.length === 0) {
-		toast.dismiss(scanningToastId)
-	}
-
-	await Promise.all([
-		walked.length === 0 ? undefined : startDirectoryUpload({ kind: "entries", entries: walked }, parentUuid),
-		native.length === 0 ? undefined : uploadNatively(native, parentUuid, "items", scanningToastId)
-	])
-}
-
-async function convertsHeic(): Promise<boolean> {
-	try {
-		return await defaultHeicUploadDeps.readPreference()
-	} catch {
-		return false
-	}
 }

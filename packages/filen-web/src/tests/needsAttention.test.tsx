@@ -77,7 +77,6 @@ vi.mock("@/features/shell/lib/performLogout", () => ({ performLogout: vi.fn() })
 vi.mock("@/features/sync/lib/syncStore", () => ({ loadSync: () => undefined }))
 vi.mock("@/features/mounts/lib/mountsStore", () => ({ loadMounts: () => undefined }))
 vi.mock("@/features/offline/lib/offlineStore", () => ({ loadOffline: () => undefined, onOfflineChanged: () => () => undefined }))
-vi.mock("@/features/drive/queries/drive", () => ({ useHeicUploadConvertPreferenceQuery: () => undefined }))
 vi.mock("@/features/drive/lib/dragOut", () => ({ installDragOut: () => () => undefined }))
 
 import "@/lib/i18n"
