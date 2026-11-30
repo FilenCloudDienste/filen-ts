@@ -66,7 +66,7 @@ vi.mock("@/queries/account", async importOriginal => ({
 
 import { useTransfersStore, type Transfer, type TransferRetry } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
-import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
+import { autoRestartCandidate, startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
 import { narrowItem } from "@/features/drive/lib/item"
 import { mockSharedFile } from "@/tests/fixtures/sdk"
 
@@ -169,6 +169,24 @@ describe("flagging a network failure", () => {
 		store.settleRunFile("f", "error", NETWORK, { name: "dir/a", parentUuid: null, file: UPLOAD.file, networkFailedAt: Date.now() })
 
 		expect(row("f")?.networkFailedAt).toBe(Date.now())
+	})
+})
+
+describe("autoRestartCandidate", () => {
+	it("autoRestartCandidate takes only retryable rows flagged within the outage's window", () => {
+		const since = Date.now() - 1_000
+
+		function flagged(at: number): Transfer {
+			return makeTransfer({ id: "f", status: "error", retry: UPLOAD, networkFailedAt: at })
+		}
+
+		function unflagged(): Transfer {
+			return makeTransfer({ id: "u", status: "error", retry: UPLOAD })
+		}
+
+		expect(autoRestartCandidate(flagged(since), since)).toBe(true)
+		expect(autoRestartCandidate(flagged(since - 1), since)).toBe(false)
+		expect(autoRestartCandidate(unflagged(), since)).toBe(false)
 	})
 })
 

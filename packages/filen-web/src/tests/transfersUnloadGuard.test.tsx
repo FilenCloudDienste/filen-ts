@@ -1,8 +1,43 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, render } from "@testing-library/react"
+import { REACHABILITY_PROBE } from "@filen/shared/reachability"
+
+const { reachabilityMock, listeners, confirmedListeners, net } = vi.hoisted(() => {
+	const listeners: ((online: boolean) => void)[] = []
+	const confirmedListeners: (() => void)[] = []
+	const net = { online: true }
+
+	return {
+		listeners,
+		confirmedListeners,
+		net,
+		reachabilityMock: {
+			isOnline: () => net.online,
+			subscribe: (listener: (online: boolean) => void) => {
+				listeners.push(listener)
+
+				return () => {
+					listeners.splice(listeners.indexOf(listener), 1)
+				}
+			},
+			subscribeConfirmed: (listener: () => void) => {
+				confirmedListeners.push(listener)
+
+				return () => {
+					confirmedListeners.splice(confirmedListeners.indexOf(listener), 1)
+				}
+			}
+		}
+	}
+})
+
+vi.mock("@/lib/reachability", () => ({ reachability: reachabilityMock }))
+vi.mock("@/features/transfers/lib/retryActions", () => ({ retryTransfers: vi.fn() }))
+
 import { TransfersUnloadGuard } from "@/features/shell/components/transfersUnloadGuard"
+import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { consumeUnloadAllowance } from "@/lib/unloadGuard"
 
@@ -37,7 +72,36 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	stopAutoRestart?.()
+	stopAutoRestart = null
+	net.online = true
+	Reflect.deleteProperty(window, "showSaveFilePicker")
 })
+
+let stopAutoRestart: (() => void) | null = null
+
+const file = new File(["x"], "a.txt")
+
+function goOffline(): void {
+	net.online = false
+
+	for (const listener of [...listeners]) {
+		listener(false)
+	}
+}
+
+// Back online with the probe's reachable answer.
+function confirmOnline(): void {
+	net.online = true
+
+	for (const listener of [...listeners]) {
+		listener(true)
+	}
+
+	for (const listener of [...confirmedListeners]) {
+		listener()
+	}
+}
 
 describe("TransfersUnloadGuard", () => {
 	it("leaves the tab free to close while nothing is running", () => {
@@ -86,6 +150,110 @@ describe("TransfersUnloadGuard", () => {
 		})
 
 		expect(unloadIsBlocked()).toBe(true)
+	})
+
+	describe("during an outage", () => {
+		beforeEach(() => {
+			stopAutoRestart = startTransferAutoRestart()
+		})
+
+		function waitingUpload(): Transfer {
+			return transfer({ status: "error", retry: { kind: "upload", file }, networkFailedAt: Date.now() })
+		}
+
+		it("holds during an outage while a page upload waits for its restart", () => {
+			render(<TransfersUnloadGuard />)
+
+			act(() => {
+				goOffline()
+			})
+			act(() => {
+				useTransfersStore.setState({ transfers: [waitingUpload()] })
+			})
+
+			expect(unloadIsBlocked()).toBe(true)
+		})
+
+		it("holds when the outage begins after the upload failed", () => {
+			useTransfersStore.setState({ transfers: [waitingUpload()] })
+			render(<TransfersUnloadGuard />)
+
+			expect(unloadIsBlocked()).toBe(false)
+
+			act(() => {
+				goOffline()
+			})
+
+			expect(unloadIsBlocked()).toBe(true)
+		})
+
+		it("releases that hold once Filen is confirmed reachable again", () => {
+			render(<TransfersUnloadGuard />)
+
+			act(() => {
+				goOffline()
+			})
+			act(() => {
+				useTransfersStore.setState({ transfers: [waitingUpload()] })
+			})
+			act(() => {
+				confirmOnline()
+			})
+
+			expect(unloadIsBlocked()).toBe(false)
+		})
+
+		it("an unconfirmed online flip keeps the hold", () => {
+			render(<TransfersUnloadGuard />)
+
+			act(() => {
+				goOffline()
+				useTransfersStore.setState({ transfers: [waitingUpload()] })
+			})
+			act(() => {
+				net.online = true
+
+				for (const listener of [...listeners]) {
+					listener(true)
+				}
+			})
+
+			expect(unloadIsBlocked()).toBe(true)
+		})
+
+		it("a stale or gesture-bound failure does not hold", () => {
+			const failureWindowMs = REACHABILITY_PROBE.timeoutMs + REACHABILITY_PROBE.minGapMs
+
+			Object.defineProperty(window, "showSaveFilePicker", { value: () => undefined, configurable: true })
+			render(<TransfersUnloadGuard />)
+
+			act(() => {
+				goOffline()
+			})
+			act(() => {
+				useTransfersStore.setState({
+					transfers: [
+						transfer({
+							id: "stale",
+							status: "error",
+							retry: { kind: "upload", file },
+							networkFailedAt: Date.now() - failureWindowMs - 1_000
+						}),
+						transfer({
+							id: "picker",
+							direction: "download",
+							status: "error",
+							retry: { kind: "download", items: [] },
+							networkFailedAt: Date.now()
+						}),
+						transfer({ id: "n1", status: "error", native: true, retry: { kind: "native", id: "n1" } }),
+						transfer({ id: "unflagged", status: "error", retry: { kind: "upload", file } })
+					]
+				})
+			})
+
+			expect(unloadIsBlocked()).toBe(false)
+		})
 	})
 
 	it("stops listening when unmounted", () => {

@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react"
 import { REACHABILITY_PROBE } from "@filen/shared/reachability"
 import { reachability } from "@/lib/reachability"
 import { isFsaAvailable } from "@/features/drive/lib/saveDownload"
@@ -18,6 +19,12 @@ function needsUserGesture(row: Transfer): boolean {
 	return row.retry?.kind === "download" && isFsaAvailable() && !nativeTransfersAvailable()
 }
 
+// Whether the end of an outage whose failure window opens at `since` restarts `row`: the one rule for the restart and
+// for the page hold that waits for it.
+export function autoRestartCandidate(row: Transfer, since: number): boolean {
+	return row.networkFailedAt !== undefined && row.networkFailedAt >= since && canRetry(row) && !needsUserGesture(row)
+}
+
 // Restarts the flagged rows that failed around the outage that began at `outageStartedAt`, in one Retry. Every other
 // flagged row loses its flag, so a failure the probe found reachable is never restarted at a later outage's end.
 export function restartNetworkFailedTransfers(outageStartedAt: number): void {
@@ -30,7 +37,7 @@ export function restartNetworkFailedTransfers(outageStartedAt: number): void {
 			continue
 		}
 
-		if (row.networkFailedAt >= since && canRetry(row) && !needsUserGesture(row)) {
+		if (autoRestartCandidate(row, since)) {
 			restart.push(row)
 		} else {
 			stale.add(row.id)
@@ -48,6 +55,46 @@ export function restartNetworkFailedTransfers(outageStartedAt: number): void {
 
 let stop: (() => void) | null = null
 
+// When the current outage began (its first offline), until Filen is confirmed reachable again; null outside one.
+let outageStartedAt: number | null = null
+const outageListeners = new Set<() => void>()
+
+function setOutageStartedAt(value: number | null): void {
+	if (outageStartedAt === value) {
+		return
+	}
+
+	outageStartedAt = value
+
+	for (const listener of outageListeners) {
+		listener()
+	}
+}
+
+function subscribeOutage(listener: () => void): () => void {
+	outageListeners.add(listener)
+
+	return () => {
+		outageListeners.delete(listener)
+	}
+}
+
+function outageSnapshot(): number | null {
+	return outageStartedAt
+}
+
+function noOutage(): null {
+	return null
+}
+
+// Whether the current outage's end will restart some row. Scans the rows only during an outage.
+export function useAutoRestartPending(): boolean {
+	const started = useSyncExternalStore(subscribeOutage, outageSnapshot, noOutage)
+	const since = started === null ? null : started - FAILURE_WINDOW_MS
+
+	return useTransfersStore(state => since !== null && state.transfers.some(row => autoRestartCandidate(row, since)))
+}
+
 // Follows reachability: an outage's start, then Filen confirmed reachable again (a probe's answer or the socket) restarts
 // what failed with it. An online flip alone is not enough: an interface reported up before it routes would fail the
 // restarted rows again, and they restart only once. Idempotent; returns the stop.
@@ -56,12 +103,10 @@ export function startTransferAutoRestart(): () => void {
 		return stop
 	}
 
-	let outageStartedAt: number | null = null
-
 	// The outage lasts until a confirmation, through any unconfirmed online flip: it began at the first offline.
 	const unsubscribeOnline = reachability.subscribe(online => {
 		if (!online && outageStartedAt === null) {
-			outageStartedAt = Date.now()
+			setOutageStartedAt(Date.now())
 		}
 	})
 
@@ -72,7 +117,7 @@ export function startTransferAutoRestart(): () => void {
 
 		const started = outageStartedAt
 
-		outageStartedAt = null
+		setOutageStartedAt(null)
 
 		// After every reachability listener saw the flip, onlineManager's included: the restart's offline gate reads it.
 		queueMicrotask(() => {
@@ -83,6 +128,7 @@ export function startTransferAutoRestart(): () => void {
 	stop = () => {
 		unsubscribeOnline()
 		unsubscribeConfirmed()
+		setOutageStartedAt(null)
 		stop = null
 	}
 
