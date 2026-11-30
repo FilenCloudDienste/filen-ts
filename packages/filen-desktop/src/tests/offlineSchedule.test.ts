@@ -333,6 +333,81 @@ describe("offline scheduler", () => {
 		expect(keys().slice(1)).toEqual([expect.stringMatching(/^unmark:/), "tree:A"])
 	})
 
+	test("an unmark queued behind a running mark of another item runs when that mark goes offline", async () => {
+		scheduler.now({ t: "mark", rowId: "m" })
+		scheduler.first({ t: "unmark", uuids: ["a"] })
+		scheduler.now({ t: "tree", root: "A", full: false })
+
+		expect(runs[0]?.signal.aborted).toBe(false)
+
+		await settle(0, "offline")
+
+		expect(keys()).toEqual(["mark:m", expect.stringMatching(/^unmark:/)])
+
+		await settle(1)
+		await vi.advanceTimersByTimeAsync(60 * 60_000)
+
+		expect(runs).toHaveLength(2)
+
+		scheduler.resume()
+		await settle(2)
+		await settle(3)
+
+		expect(keys().slice(2)).toEqual(["mark:m", "tree:A"])
+	})
+
+	test("dropping a job brings back the jobs it covered", async () => {
+		scheduler.now({ t: "verify" })
+		scheduler.now({ t: "tree", root: "A", full: false })
+		scheduler.now({ t: "own" })
+		scheduler.touch({ t: "parent", parent: "p" })
+		scheduler.touch({ t: "tree", root: "B", full: true })
+
+		expect(vi.getTimerCount()).toBe(0)
+		expect(scheduler.drop(job => job.t === "own" || (job.t === "tree" && job.root === "B"))).toEqual([
+			{ t: "own" },
+			{ t: "tree", root: "B", full: true }
+		])
+
+		await settle(0)
+		await settle(1)
+		await settle(2)
+
+		expect(keys()).toEqual(["verify", "tree:A", "parent:p"])
+	})
+
+	test("a job that goes offline keeps the jobs it covered", async () => {
+		scheduler.now({ t: "verify" })
+		scheduler.now({ t: "own" })
+		scheduler.touch({ t: "tree", root: "A", full: false })
+		await settle(0)
+
+		expect(keys()).toEqual(["verify", "own"])
+
+		await settle(1, "offline")
+
+		expect(scheduler.drop(job => job.t === "own")).toEqual([{ t: "own" }])
+
+		scheduler.resume()
+		await settle(2)
+
+		expect(keys()).toEqual(["verify", "own", "tree:A"])
+	})
+
+	test("a last check in the future arms no later than one interval", async () => {
+		auto = "done"
+
+		scheduler.armOwn(Date.now() + 10 * OFFLINE_SAFETY_MS)
+		scheduler.armShared(Date.now() + 10 * OFFLINE_SAFETY_MS)
+		await vi.advanceTimersByTimeAsync(OFFLINE_SHARED_MS)
+
+		expect(keys()).toEqual(["shared"])
+
+		await vi.advanceTimersByTimeAsync(OFFLINE_SAFETY_MS - OFFLINE_SHARED_MS)
+
+		expect(keys()).toEqual(["shared", "own"])
+	})
+
 	test("armOwn fires 6 h after the last check; armShared 60 min", async () => {
 		auto = "done"
 		vi.setSystemTime(10 * 60 * 60_000)

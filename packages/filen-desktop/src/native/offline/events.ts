@@ -30,8 +30,9 @@ export const OFFLINE_EVENT_TYPES: readonly string[] = [
 export type DriveMetaPatch = { name?: string; mime?: string; lastModified?: number; created?: number; color?: string }
 
 // What a drive event asks of the offline store.
-// items: directories whose children changed (`parents`, handled first: a move's destination before its source) and
-// items that changed themselves (`uuids`). `newName`: the decoded name of a file the event puts into `parents`.
+// items: directories whose children changed (`parents`, a move's destination; meant to be handled before `uuids`) and
+// items that changed themselves (`uuids`; a move's source directory is reached through the item's stored parent).
+// `newName`: the decoded name of a file the event puts into `parents`.
 // meta: a decoded metadata change applied in place, no request.
 export type DriveTouch =
 	| { kind: "none" }
