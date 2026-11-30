@@ -36,7 +36,7 @@ describe("listener set in the preload", () => {
 	it("a listener joining a subscribed set asks for a fresh start", () => {
 		const subscribe = vi.fn()
 		const rejoin = vi.fn()
-		const listeners = createListenerSet<number>(subscribe, rejoin)
+		const listeners = createListenerSet<number>(subscribe, { request: rejoin, is: event => event === 0 })
 
 		listeners.add(vi.fn())
 		expect(rejoin).not.toHaveBeenCalled()
@@ -67,5 +67,30 @@ describe("listener set in the preload", () => {
 
 		second()
 		expect(subscribe.mock.calls).toEqual([[true], [false]])
+	})
+
+	it("every listener sees its snapshot before any change", () => {
+		const subscribe = vi.fn()
+		const request = vi.fn()
+		// 0 is a snapshot, anything else a change.
+		const listeners = createListenerSet<number>(subscribe, { request, is: event => event === 0 })
+		const first = vi.fn()
+		const second = vi.fn()
+
+		listeners.add(first)
+		// A change left over from before the subscribe reached main.
+		listeners.emit(1)
+		listeners.emit(0)
+		listeners.emit(2)
+
+		listeners.add(second)
+		expect(request).toHaveBeenCalledOnce()
+		// A change main sent before it handled the request.
+		listeners.emit(3)
+		listeners.emit(0)
+		listeners.emit(4)
+
+		expect(first.mock.calls).toEqual([[0], [2], [3], [0], [4]])
+		expect(second.mock.calls).toEqual([[0], [4]])
 	})
 })

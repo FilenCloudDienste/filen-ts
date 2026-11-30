@@ -248,13 +248,16 @@ function transfersInvoke(call: TransfersCall, ...args: unknown[]): Promise<never
 }
 
 // Main streams offline events while the page listens and answers each subscribe with a snapshot of the signed-in
-// user's store; a listener that joins later asks again, so it gets one too.
+// user's store; a listener that joins later asks again, so it gets one too, and sees no change before it.
 const offlineListeners = createListenerSet<DesktopOfflineEvent>(
 	on => {
 		ipcRenderer.send(CHANNELS.offlineSubscribe, on)
 	},
-	() => {
-		ipcRenderer.send(CHANNELS.offlineSubscribe, true)
+	{
+		request: () => {
+			ipcRenderer.send(CHANNELS.offlineSubscribe, true)
+		},
+		is: event => event.t === "snapshot"
 	}
 )
 
