@@ -23,6 +23,8 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 		<OfflineItemsLevel />
 	) : (
 		<OfflineDirectoryLevel
+			// A level's selection and cursor are its own.
+			key={uuid}
 			uuid={uuid}
 			name={name}
 		/>

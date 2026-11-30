@@ -10,6 +10,7 @@ import {
 	type Ref
 } from "react"
 import { useTranslation } from "react-i18next"
+import { driveItemName } from "@filen/shared"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { type DriveSortBy } from "@/features/drive/lib/sort"
@@ -24,7 +25,6 @@ import { ListColumnHeader } from "@/features/drive/components/listColumnHeader"
 import { MarqueeRect } from "@/features/drive/components/marqueeRect"
 import { useMarqueeSelection } from "@/features/drive/hooks/useMarqueeSelection"
 import { useRovingItemRefs } from "@/features/drive/hooks/useRovingItemRefs"
-import { usePublicListboxNav } from "@/features/publicLinks/hooks/usePublicListboxNav"
 import { BrowseRow, SelectionBox } from "@/features/publicLinks/components/browseRow"
 import { BrowseTile } from "@/features/publicLinks/components/browseTile"
 import { linkThumbnailSource } from "@/features/publicLinks/lib/thumbnails"
@@ -42,8 +42,13 @@ import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { useElementSize } from "@/lib/useElementSize"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
+import { useListboxNav } from "@/lib/useListboxNav"
 
 const LIST_OVERSCAN = 8
+
+function itemUuid(item: DriveItem): string {
+	return item.data.uuid
+}
 const GRID_OVERSCAN = 3
 // The grid's inset between the tiles and the pane's edges, as the drive's grid has it.
 const GRID_LISTBOX_STYLE: CSSProperties = { padding: GRID_INSET }
@@ -135,8 +140,10 @@ export function BrowseList({
 	// Stable while scrolling: the range is read as a generation slot frees.
 	const rankThumbnail = useCallback((index: number) => rowRank(Math.floor(index / columns), virtualizer.range), [columns, virtualizer])
 
-	const nav = usePublicListboxNav({
+	const nav = useListboxNav({
 		items,
+		keyOf: itemUuid,
+		nameOf: driveItemName,
 		selection,
 		onSelectionChange,
 		virtualizer,

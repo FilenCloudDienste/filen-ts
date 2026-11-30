@@ -56,6 +56,8 @@ export function OfflineDirectoryFallback({
 
 	return (
 		<OfflineEntryList
+			// Its selection is this directory's.
+			key={uuid}
 			rows={rows}
 			emptyTitle={t("driveOfflineDirectoryEmpty")}
 			onOpenDirectory={onOpenDirectory}
@@ -74,15 +76,16 @@ interface OfflineSearchHitsProps {
 	within: string | null
 	hideHidden: boolean
 	onOpenDirectory: () => void
-	scrollElement?: HTMLElement | null
+	scrollElement?: HTMLDivElement | null
 	scrollMargin?: number
+	scrollPadding?: number
 	fallback: ReactNode
 }
 
 // Offline search's second section: the store's entries whose name holds `query`, less the SDK's hits (`hits`); only
 // those below the stored directory `within` when there is one (the searched directory inside a marked tree), else the
 // whole store's. Merged below the hits, it scrolls in their container: `scrollElement` given (even while still null)
-// means merged, starting `scrollMargin` below its top; without it, the section scrolls on its own. With no such entry it
+// means merged, starting `scrollMargin` below its top (`scrollPadding` of it the container's padding); without it, the section scrolls on its own. With no such entry it
 // shows `fallback` (null when merged). `onOpenDirectory`: a directory hit is about to open (the search ends).
 export function OfflineSearchHits(props: OfflineSearchHitsProps) {
 	const settledQuery = useDebouncedValue(props.query.trim(), SETCONFIG_DEBOUNCE_MS)
@@ -148,6 +151,7 @@ function OfflineSearchSection({
 	onOpenDirectory,
 	scrollElement,
 	scrollMargin,
+	scrollPadding,
 	fallback
 }: Omit<OfflineSearchHitsProps, "query" | "within"> & { entries: readonly DesktopOfflineEntry[] | undefined; path: string }) {
 	const { t } = useTranslation("drive")
@@ -193,7 +197,9 @@ function OfflineSearchSection({
 				rows={extra}
 				emptyTitle=""
 				onOpenDirectory={openDirectory}
-				{...(merged ? { scrollElement, scrollMargin: (scrollMargin ?? 0) + SECTION_HEADING_HEIGHT } : {})}
+				{...(merged
+					? { scrollElement, scrollMargin: (scrollMargin ?? 0) + SECTION_HEADING_HEIGHT, scrollPadding: scrollPadding ?? 0 }
+					: {})}
 			/>
 		</section>
 	)

@@ -11,19 +11,24 @@ import {
 	resolveCursorIndex,
 	touchTapIntent
 } from "@/features/drive/lib/listbox"
-import { type DriveItem } from "@/features/drive/lib/item"
 import { useListboxTypeAhead } from "@/features/drive/hooks/useListboxTypeAhead"
-import { toggleSelection, type BrowseSelection } from "@/features/publicLinks/lib/browse.logic"
+import { toggleSelection } from "@/features/publicLinks/lib/browse.logic"
 import { hasCommandModifier, isActivationKey } from "@/lib/rowKeys"
 
-interface UsePublicListboxNavParams {
-	items: readonly DriveItem[]
-	selection: BrowseSelection
-	onSelectionChange: (next: BrowseSelection) => void
+// The selection as the keys of its items.
+export type ListboxSelection = ReadonlySet<string>
+
+interface UseListboxNavParams<T> {
+	items: readonly T[]
+	// An item's identity (the selection's keys, what the cursor follows) and the name type-ahead reads.
+	keyOf: (item: T) => string
+	nameOf: (item: T) => string
+	selection: ListboxSelection
+	onSelectionChange: (next: ListboxSelection) => void
 	virtualizer: Pick<Virtualizer<HTMLDivElement, Element>, "scrollToIndex">
 	focusItem: (index: number) => void
 	onOpen: (index: number) => void
-	// The row the cursor and the range anchor start on, by uuid; null for none yet.
+	// The row the cursor and the range anchor start on, by key; null for none yet.
 	initialKey: string | null
 	// Items per virtual row (1 in the list, the grid's column count) and that row's height: Up/Down move a row, Left/Right
 	// an item in a grid, and PageUp/PageDown a screenful of rows.
@@ -31,7 +36,7 @@ interface UsePublicListboxNavParams {
 	rowHeight: number
 }
 
-export interface PublicListboxNav {
+export interface ListboxNav {
 	safeActiveIndex: number
 	handleKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void
 	handlePointerSelect: (index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
@@ -41,18 +46,16 @@ export interface PublicListboxNav {
 	focusCursor: () => void
 }
 
-function keysOf(items: readonly DriveItem[]): BrowseSelection {
-	return new Set(items.map(item => item.data.uuid))
-}
-
-// A public directory's listbox, drive's model (useDriveListboxNav) over a selection the page holds instead of
-// drive's store: plain arrows, Home/End and PageUp/PageDown move the cursor, Shift extends a range from the anchor,
-// Space toggles, type-ahead jumps by name; a click selects, Ctrl/Cmd toggles, Shift selects a range, and a touch
-// tap opens or, once something is selected, toggles. Open, select-all and clear-selection are the drive.* keymap
-// actions the browser registers. In a grid, Up/Down move a row of tiles and Left/Right one tile. One level per mount: the
-// browser remounts the list on navigation.
-export function usePublicListboxNav({
+// A listbox with drive's model (useDriveListboxNav) over a selection its host holds instead of drive's store (a public
+// directory, the Offline section): plain arrows, Home/End and PageUp/PageDown move the cursor, Shift extends a range
+// from the anchor, Space toggles, type-ahead jumps by name; a click selects, Ctrl/Cmd toggles, Shift selects a range,
+// and a touch tap opens or, once something is selected, toggles. Open, select-all and clear-selection are the drive.*
+// keymap actions the host registers. In a grid, Up/Down move a row of tiles and Left/Right one tile. One level per
+// mount: the host remounts the list on navigation.
+export function useListboxNav<T>({
 	items,
+	keyOf,
+	nameOf,
 	selection,
 	onSelectionChange,
 	virtualizer,
@@ -61,16 +64,16 @@ export function usePublicListboxNav({
 	initialKey,
 	columns,
 	rowHeight
-}: UsePublicListboxNavParams): PublicListboxNav {
+}: UseListboxNavParams<T>): ListboxNav {
 	// By uuid, not position: a sort or a filter keystroke reorders the rows under the cursor.
 	const [activeKey, setActiveKey] = useState<string | null>(initialKey)
 	const [anchorKey, setAnchorKey] = useState<string | null>(initialKey)
 	// Where each last resolved, for when its row leaves the list (React's adjust-during-render pattern).
 	const [activeFallback, setActiveFallback] = useState(0)
 	const [anchorFallback, setAnchorFallback] = useState(0)
-	const typeAhead = useListboxTypeAhead()
+	const typeAhead = useListboxTypeAhead(nameOf)
 
-	const keys = items.map(item => item.data.uuid)
+	const keys = items.map(keyOf)
 	const safeActiveIndex = clampListboxIndex(resolveCursorIndex(activeKey, keys, activeFallback), items.length)
 	const safeAnchorIndex = clampListboxIndex(resolveCursorIndex(anchorKey, keys, anchorFallback), items.length)
 
@@ -111,7 +114,7 @@ export function usePublicListboxNav({
 		}
 
 		if (event.shiftKey) {
-			onSelectionChange(keysOf(listboxRangeItems(items, safeAnchorIndex, index)))
+			onSelectionChange(new Set(listboxRangeItems(keys, safeAnchorIndex, index)))
 			setActiveKey(key)
 
 			return
@@ -184,7 +187,7 @@ export function usePublicListboxNav({
 		const next = moveActive(target)
 
 		if (event.shiftKey) {
-			onSelectionChange(keysOf(listboxRangeItems(items, safeAnchorIndex, next)))
+			onSelectionChange(new Set(listboxRangeItems(keys, safeAnchorIndex, next)))
 		} else {
 			setAnchorKey(keys[next] ?? null)
 		}

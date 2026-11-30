@@ -250,7 +250,7 @@ async function settle(): Promise<void> {
 
 function offlineRowUuids(): (string | undefined)[] {
 	return screen
-		.queryAllByRole("row")
+		.queryAllByRole("option")
 		.map(row => row.dataset["uuid"])
 		.filter(uuid => uuid !== undefined)
 }
@@ -290,7 +290,7 @@ describe("DirectoryListing offline", () => {
 		expect(screen.queryByText("Unavailable offline")).toBeNull()
 
 		// A file opens through Open in default app.
-		fireEvent.click(screen.getByText("Doc.txt"))
+		fireEvent.doubleClick(screen.getByText("Doc.txt"))
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "doc" }))
 	})
 
@@ -299,7 +299,7 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["inner", "doc"])
 		})
-		fireEvent.click(screen.getByText("Inner"))
+		fireEvent.doubleClick(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/drive/$", params: { _splat: "a/marked/inner" } })
 		// The level opened names itself (breadcrumb, search box) from the row, with no request.
 		expect(appQueryClient.getQueryData(driveNamesQueryKey("drive", "inner"))).toBe("Inner")
@@ -310,7 +310,7 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["inner", "doc"])
 		})
-		fireEvent.click(screen.getByText("Inner"))
+		fireEvent.doubleClick(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/shared-in/$", params: { _splat: "marked/inner" } })
 		expect(appQueryClient.getQueryData(driveNamesQueryKey("sharedIn", "inner"))).toBe("Inner")
 
@@ -322,7 +322,7 @@ describe("DirectoryListing offline", () => {
 			expect(offlineRowUuids()).toEqual(["inner", "doc"])
 		})
 		expect(screen.queryByText("Unavailable offline")).toBeNull()
-		fireEvent.click(screen.getByText("Inner"))
+		fireEvent.doubleClick(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/shared-out/$", params: { _splat: "marked/inner" } })
 		expect(appQueryClient.getQueryData(driveNamesQueryKey("sharedOut", "inner"))).toBe("Inner")
 	})
@@ -411,11 +411,27 @@ describe("DirectoryListing offline", () => {
 		// The second section follows the listbox in its scroller, its rows below the hits (40), its heading (40) and its
 		// column header (32).
 		const section = screen.getByRole("region", { name: "Also available offline" })
-		const listbox = screen.getByRole("listbox")
+		const listbox = screen.getByRole("listbox", { name: "Directory contents" })
 		expect(listbox.contains(section)).toBe(false)
 		expect(listbox.parentElement?.contains(section)).toBe(true)
 		expect(within(section).getByText("extra.txt")).toBeTruthy()
 		expect(offlineMargins.at(-1)).toBe(112)
+
+		// A press on the scroller's own space below the section keeps the keys in the listbox, scrolling nothing.
+		const scroller = listbox.parentElement
+
+		if (scroller === null) {
+			throw new Error("no scroller")
+		}
+
+		const focus = vi.spyOn(listbox, "focus")
+
+		expect(fireEvent.mouseDown(scroller)).toBe(false)
+		expect(document.activeElement).toBe(listbox)
+		expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+		// A press inside the section is its own.
+		fireEvent.mouseDown(section)
+		expect(focus).toHaveBeenCalledOnce()
 
 		// With no cache hits, the store's hits stand in for No results.
 		cleanup()
@@ -424,10 +440,10 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual([testUuid("hit"), "extra"])
 		})
-		expect(screen.queryByRole("listbox")).toBeNull()
+		expect(screen.queryByRole("listbox", { name: "Directory contents" })).toBeNull()
 
 		// A directory hit opens in the Offline section and ends the search, as Drive's own hits do.
-		fireEvent.click(screen.getByText("hit"))
+		fireEvent.doubleClick(screen.getByText("hit"))
 		expect(searchState.current.clear).toHaveBeenCalled()
 		expect(navigate).toHaveBeenCalledWith({ to: "/offline/$uuid", params: { uuid: testUuid("hit") }, search: { name: "hit" } })
 	})

@@ -1005,8 +1005,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 	// The listbox element is where the scoped actions listen. Stable, or every render of the listing would detach and
 	// re-attach all of them.
+	const listboxElementRef = useRef<HTMLDivElement | null>(null)
 	const listboxRef = useCallback(
 		(element: HTMLDivElement | null) => {
+			listboxElementRef.current = element
 			openRef(element)
 			itemMenuRef(element)
 			containingDirectoryRef(element)
@@ -1288,6 +1290,14 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 						<div
 							ref={setScrollElement}
 							onPointerDown={marquee.onPointerDown}
+							// A press on the scroller's own space (the grid's inset, below the store's search hits) keeps the
+							// keys in the listbox, as a press on its blank space does.
+							onMouseDown={event => {
+								if (event.button === 0 && event.target === event.currentTarget) {
+									event.preventDefault()
+									listboxElementRef.current?.focus({ preventScroll: true })
+								}
+							}}
 							// A drag of drive items resting near its edge scrolls the listing (pointerDrag.ts).
 							data-filen-drag-scroll=""
 							className="flex min-h-0 flex-1 scrollbar-gutter-stable flex-col overflow-y-auto"
@@ -1424,6 +1434,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 									scrollElement={scrollElement}
 									// Below the hits (and, in the grid, the scroller's top inset).
 									scrollMargin={activeVirtualizer.getTotalSize() + (effectiveViewMode === "grid" ? GRID_INSET : 0)}
+									scrollPadding={effectiveViewMode === "grid" ? GRID_INSET : 0}
 									fallback={null}
 								/>
 							) : null}

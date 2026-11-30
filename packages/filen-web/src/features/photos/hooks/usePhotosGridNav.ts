@@ -1,5 +1,6 @@
 import { useState, type KeyboardEvent } from "react"
 import { type Virtualizer } from "@tanstack/react-virtual"
+import { driveItemName } from "@filen/shared"
 import { useRovingItemRefs } from "@/features/drive/hooks/useRovingItemRefs"
 import { useListboxTypeAhead } from "@/features/drive/hooks/useListboxTypeAhead"
 import { clampListboxIndex, listboxKeyTargetIsInteractive, resolveCursorIndex } from "@/features/drive/lib/listbox"
@@ -44,7 +45,7 @@ export function usePhotosGridNav({ items, timeline, virtualizer, anchorUuid, set
 	// effect), never in an effect body.
 	const [activeFallback, setActiveFallback] = useState(0)
 	const { registerRef, focusItem } = useRovingItemRefs()
-	const typeAhead = useListboxTypeAhead()
+	const typeAhead = useListboxTypeAhead(driveItemName)
 
 	const uuids = items.map(item => item.data.uuid)
 	const safeActiveIndex = clampListboxIndex(resolveCursorIndex(activeUuid, uuids, activeFallback), items.length)

@@ -322,6 +322,19 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
+	it("compiles the Offline section's listbox and rows, leaving only its rows layer to the virtualizer", () => {
+		const events = compile("src/features/offline/components/offlineEntryList.tsx")
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+
+		for (const fnName of ["OfflineEntryList", "OfflineListbox", "OfflineRow", "OfflineRowMenuItems", "OfflineStatus"]) {
+			expect(
+				events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0),
+				fnName
+			).toBe(true)
+		}
+	})
+
 	it("compiles a public directory's browser, rows and listbox, leaving only BrowseList to the virtualizer", () => {
 		const list = compile("src/features/publicLinks/components/browseList.tsx")
 
@@ -332,7 +345,7 @@ describe("React Compiler coverage", () => {
 			["src/features/publicLinks/components/browseRow.tsx", "BrowseRow"],
 			["src/features/publicLinks/components/browseRow.tsx", "SelectionBox"],
 			["src/features/publicLinks/components/browseTile.tsx", "BrowseTile"],
-			["src/features/publicLinks/hooks/usePublicListboxNav.ts", "usePublicListboxNav"]
+			["src/lib/useListboxNav.ts", "useListboxNav"]
 		] as const) {
 			const events = compile(file)
 

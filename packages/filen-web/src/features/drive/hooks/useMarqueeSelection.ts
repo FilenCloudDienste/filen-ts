@@ -518,12 +518,15 @@ export function useMarqueeSelection<T extends MarqueeItem, S>(params: MarqueePar
 
 		// Any element: an icon's SVG inside a row is a press on the row.
 		const target = event.target instanceof Element ? event.target : null
-		const el = event.currentTarget
+		const surface = event.currentTarget
 
 		// A press in a menu portalled out of the list still bubbles to it through the React tree.
-		if (target === null || !el.contains(target)) {
+		if (target === null || !surface.contains(target)) {
 			return
 		}
+
+		// Measured on the scroller, which the drag moves in: a list sharing another's scroller is pressed on itself.
+		const el = scrollElement ?? surface
 
 		// Starting on a row/tile (or its menu chrome) leaves click-selection untouched, unless the list
 		// marquees from its items too (never from their controls).

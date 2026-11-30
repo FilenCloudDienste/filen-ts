@@ -37,7 +37,8 @@ vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: o
 vi.mock("@tanstack/react-virtual", () => ({
 	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin: number }) => ({
 		getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: scrollMargin + index * 40 })),
-		getTotalSize: () => count * 40
+		getTotalSize: () => count * 40,
+		scrollToIndex: () => undefined
 	})
 }))
 vi.mock("@tanstack/react-router", () => ({
@@ -47,6 +48,10 @@ vi.mock("@tanstack/react-router", () => ({
 	Link: ({ children }: { children: ReactNode }) => <a href="/offline">{children}</a>,
 	useNavigate: () => navigate
 }))
+
+const { registerAllActions } = await import("@/lib/keymap/actions")
+
+registerAllActions()
 
 const { OfflineSection } = await import("@/features/offline/screens/offlineSection")
 const { OfflineEntryList } = await import("@/features/offline/components/offlineEntryList")
@@ -76,7 +81,7 @@ const ITEMS: DesktopOfflineItem[] = [
 ]
 
 function rowOf(name: string): HTMLElement {
-	const row = screen.getByText(name).closest<HTMLElement>('[role="row"]')
+	const row = screen.getByText(name).closest<HTMLElement>('[role="option"]')
 
 	if (row === null) {
 		throw new Error(`no row for ${name}`)
@@ -131,12 +136,7 @@ describe("OfflineSection", () => {
 		await renderSection()
 
 		// Directories first, then by name.
-		expect(
-			screen
-				.getAllByRole("row")
-				.slice(1)
-				.map(row => row.dataset["uuid"])
-		).toEqual(["contracts", "photos", "lease", "notes"])
+		expect(screen.getAllByRole("option").map(row => row.dataset["uuid"])).toEqual(["contracts", "photos", "lease", "notes"])
 		expect(within(rowOf("Contracts")).getByText("240 / 240")).toBeTruthy()
 		expect(within(rowOf("Contracts")).getByText("Up to date")).toBeTruthy()
 		expect(within(rowOf("Photos 2026")).getByText("1180 / 1204")).toBeTruthy()
@@ -158,13 +158,97 @@ describe("OfflineSection", () => {
 	it("a file opens in its default app; a directory opens its level", async () => {
 		await renderSection()
 
-		fireEvent.click(screen.getByRole("button", { name: "notes 10.txt" }))
+		fireEvent.doubleClick(screen.getByText("notes 10.txt"))
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "notes", stableUuid: "stable", scope: "own" }))
 
-		fireEvent.click(screen.getByRole("button", { name: "Contracts" }))
+		fireEvent.doubleClick(screen.getByText("Contracts"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/offline/$uuid", params: { uuid: "contracts" }, search: { name: "Contracts" } })
 		// A file the store has yet to keep has nothing to open.
-		expect(screen.getByRole("button", { name: "Lease.pdf" }).hasAttribute("disabled")).toBe(true)
+		openStored.mockClear()
+		fireEvent.doubleClick(screen.getByText("Lease.pdf"))
+		expect(openStored).not.toHaveBeenCalled()
+	})
+
+	it("rows select as Drive's do: a click, Ctrl/Cmd toggles, Shift a range", async () => {
+		await renderSection()
+
+		const selected = () =>
+			screen
+				.getAllByRole("option")
+				.filter(row => row.getAttribute("aria-selected") === "true")
+				.map(row => row.dataset["uuid"])
+
+		expect(screen.getByRole("listbox", { name: "Offline" }).getAttribute("aria-multiselectable")).toBe("true")
+		fireEvent.click(rowOf("Contracts"))
+		expect(selected()).toEqual(["contracts"])
+		fireEvent.click(rowOf("Lease.pdf"), { ctrlKey: true })
+		expect(selected()).toEqual(["contracts", "lease"])
+		fireEvent.click(rowOf("notes 10.txt"), { shiftKey: true })
+		expect(selected()).toEqual(["lease", "notes"])
+		// A click does not open.
+		expect(navigate).not.toHaveBeenCalled()
+		expect(openStored).not.toHaveBeenCalled()
+
+		// Select all and clear are the listbox's own, never the page's.
+		const outside = vi.fn()
+
+		document.addEventListener("keydown", outside)
+		rowOf("notes 10.txt").focus()
+		fireEvent.keyDown(rowOf("notes 10.txt"), { key: "a", code: "KeyA", ctrlKey: true, metaKey: true })
+		expect(selected()).toEqual(["contracts", "photos", "lease", "notes"])
+		fireEvent.keyDown(rowOf("notes 10.txt"), { key: "Escape", code: "Escape" })
+		expect(selected()).toEqual([])
+		expect(outside).not.toHaveBeenCalled()
+		document.removeEventListener("keydown", outside)
+	})
+
+	it("arrows move the cursor, type-ahead jumps and Enter opens it", async () => {
+		await renderSection()
+
+		const listbox = screen.getByRole("listbox", { name: "Offline" })
+
+		// Keys reach the listbox from its focused row, as they do from a real keyboard.
+		function press(name: string, key: string, code?: string): void {
+			rowOf(name).focus()
+			fireEvent.keyDown(rowOf(name), { key, code })
+		}
+
+		fireEvent.click(rowOf("Contracts"))
+		press("Contracts", "ArrowDown")
+		expect(rowOf("Photos 2026").getAttribute("tabindex")).toBe("0")
+		press("Photos 2026", "n")
+		expect(rowOf("notes 10.txt").getAttribute("tabindex")).toBe("0")
+		press("notes 10.txt", "Enter", "Enter")
+		await waitFor(() => {
+			expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "notes" }))
+		})
+		expect(listbox.contains(document.activeElement)).toBe(true)
+	})
+
+	it("Remove and Retry act on the selection in one store call each", async () => {
+		await renderSection()
+
+		fireEvent.click(rowOf("Contracts"))
+		fireEvent.click(rowOf("Lease.pdf"), { ctrlKey: true })
+		fireEvent.contextMenu(rowOf("Lease.pdf"))
+
+		const menu = await screen.findByRole("menu")
+
+		// Open is one row's; several rows have none.
+		expect(within(menu).queryByRole("menuitem", { name: "Open" })).toBeNull()
+		fireEvent.click(within(menu).getByRole("menuitem", { name: "Retry" }))
+		expect(actions.retryOffline).toHaveBeenCalledExactlyOnceWith(["lease"])
+
+		fireEvent.contextMenu(rowOf("Contracts"))
+		fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Remove offline copy" }))
+		expect(actions.unmarkOffline).toHaveBeenCalledExactlyOnceWith(["contracts", "lease"])
+
+		// A right-click outside the selection acts on that row alone.
+		fireEvent.contextMenu(rowOf("notes 10.txt"))
+		await waitFor(() => {
+			expect(rowOf("notes 10.txt").getAttribute("aria-selected")).toBe("true")
+		})
+		expect(rowOf("Contracts").getAttribute("aria-selected")).toBe("false")
 	})
 
 	it("Sync now is disabled offline and while syncing", async () => {
@@ -221,17 +305,13 @@ describe("OfflineSection", () => {
 		await renderSection("contracts")
 
 		expect(offline.listDirectory).toHaveBeenCalledWith("contracts")
-		expect(
-			screen
-				.getAllByRole("row")
-				.slice(1)
-				.map(row => row.dataset["uuid"])
-		).toEqual(["sub", "a", "b"])
+		expect(screen.getAllByRole("option").map(row => row.dataset["uuid"])).toEqual(["sub", "a", "b"])
 		// A file the store has yet to keep says why it cannot open.
 		expect(within(rowOf("b.txt")).getByText("Downloading")).toBeTruthy()
-		expect(screen.getByRole("button", { name: "b.txt" }).hasAttribute("disabled")).toBe(true)
+		fireEvent.doubleClick(screen.getByText("b.txt"))
+		expect(openStored).not.toHaveBeenCalled()
 		expect(within(rowOf("a.txt")).queryByText("Downloading")).toBeNull()
-		fireEvent.click(screen.getByRole("button", { name: "a.txt" }))
+		fireEvent.doubleClick(screen.getByText("a.txt"))
 		// The entry's scope comes from its marked item.
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "a", scope: "own", stableUuid: "a-stable" }))
 	})
@@ -323,7 +403,7 @@ describe("OfflineEntryList", () => {
 				onOpenDirectory={onOpenDirectory}
 			/>
 		)
-		fireEvent.click(screen.getByRole("button", { name: "Docs" }))
+		fireEvent.doubleClick(screen.getByText("Docs"))
 		expect(onOpenDirectory).toHaveBeenCalledWith(rows[0])
 
 		cleanup()

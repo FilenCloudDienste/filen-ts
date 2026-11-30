@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useState, type KeyboardEvent, type MouseEvent } from "react"
+import { driveItemName } from "@filen/shared"
 import {
 	clampListboxIndex,
 	isPlainClickDeselect,
@@ -76,7 +77,7 @@ export function useDriveListboxNav({
 	const [activeFallback, setActiveFallback] = useState(0)
 	const [anchorFallback, setAnchorFallback] = useState(0)
 	const pendingReveal = useDriveStore(state => state.pendingReveal)
-	const typeAhead = useListboxTypeAhead()
+	const typeAhead = useListboxTypeAhead(driveItemName)
 
 	const keys = items.map(driveRowKey)
 	const safeActiveIndex = clampListboxIndex(resolveCursorIndex(activeKey, keys, activeFallback), items.length)
