@@ -1,6 +1,7 @@
+// @vitest-environment jsdom
 // A failed transfer runs again from what its row kept: only the failed rows, each into the directory it went to (or as
 // the download it was), its old row replaced by the new run's.
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import type { ExternalToast } from "sonner"
 import { onlineManager } from "@tanstack/react-query"
 import type { File as SdkFile, UuidStr } from "@filen/sdk-rs"
@@ -9,21 +10,19 @@ import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
 import "@/lib/i18n"
 
-const { startUploads, startDownloads, startNativeUploads, pickNativeUpload, nativeAvailable, toast } = vi.hoisted(() => ({
+const { startUploads, startDownloads, nativeAvailable, toast } = vi.hoisted(() => ({
 	startUploads: vi.fn(() => Promise.resolve()),
 	startDownloads: vi.fn(() => Promise.resolve()),
-	startNativeUploads: vi.fn(() => Promise.resolve()),
-	pickNativeUpload: vi.fn(() => Promise.resolve(false)),
 	nativeAvailable: vi.fn(() => false),
 	toast: { success: vi.fn(), error: vi.fn<(title: string, options?: ExternalToast) => void>() }
 }))
 
 vi.mock("sonner", () => ({ toast }))
 vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
+// The real nativeTransfers loads this; its module scope reads the upload module's deps, which the mock above leaves out.
+vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload: vi.fn() }))
 vi.mock("@/features/drive/lib/download", () => ({ startDownloads }))
-vi.mock("@/features/drive/queries/drive", () => ({ heicUploadConvertPreferenceCached: () => undefined }))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
-vi.mock("@/features/transfers/lib/nativeTransfers", () => ({ startNativeUploads, pickNativeUpload }))
 
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { canRetry, canUploadAgain, retryFailedRuns } from "@/features/transfers/lib/retry"
@@ -68,11 +67,19 @@ function ids(): string[] {
 	return useTransfersStore.getState().transfers.map(transfer => transfer.id)
 }
 
+let inputClick: MockInstance<() => void>
+
 beforeEach(() => {
 	vi.clearAllMocks()
 	nativeAvailable.mockReturnValue(false)
 	onlineManager.setOnline(true)
 	useTransfersStore.setState({ transfers: [] })
+	inputClick = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => undefined)
+})
+
+afterEach(() => {
+	inputClick.mockRestore()
+	document.body.replaceChildren()
 })
 
 describe("retryTransfers", () => {
@@ -123,16 +130,24 @@ describe("retryTransfers", () => {
 		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { autoRestarted: true })
 	})
 
-	it("uploads through the desktop app's host where it runs", () => {
-		const a = file("a")
-		const row = failedUpload("a", PARENT, a)
+	it("retries a failed upload on desktop through startUploads, carrying the auto-restart origin", () => {
 		nativeAvailable.mockReturnValue(true)
-		useTransfersStore.setState({ transfers: [row] })
+		const a = file("a.txt")
+		useTransfersStore.setState({ transfers: [failedUpload("a", PARENT, a)] })
 
-		retryTransfers([row])
+		retryTransfers(useTransfersStore.getState().transfers, { autoRestarted: true })
 
-		expect(startNativeUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT)
-		expect(startUploads).not.toHaveBeenCalled()
+		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
+	})
+})
+
+describe("uploadAgain", () => {
+	it("Upload again on desktop opens the page's file input", () => {
+		nativeAvailable.mockReturnValue(true)
+
+		uploadAgain(failedUpload("a", PARENT, undefined))
+
+		expect(inputClick).toHaveBeenCalledTimes(1)
 	})
 })
 
@@ -235,7 +250,6 @@ describe("offline", () => {
 
 		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
 		expect(startUploads).not.toHaveBeenCalled()
-		expect(startNativeUploads).not.toHaveBeenCalled()
 		expect(startDownloads).not.toHaveBeenCalled()
 		expect(ids()).toEqual(["a", "dl"])
 	})
@@ -249,7 +263,7 @@ describe("offline", () => {
 		uploadAgain(row)
 
 		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
-		expect(pickNativeUpload).not.toHaveBeenCalled()
+		expect(inputClick).not.toHaveBeenCalled()
 		expect(ids()).toEqual(["gone"])
 	})
 

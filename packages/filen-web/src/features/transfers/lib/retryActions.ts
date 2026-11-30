@@ -1,21 +1,15 @@
 import { refuseOffline } from "@/lib/refuseOffline"
 import { startUploads } from "@/features/drive/lib/upload"
 import { startDownloads } from "@/features/drive/lib/download"
-import { heicUploadConvertPreferenceCached } from "@/features/drive/queries/drive"
-import { nativeTransfersAvailable } from "@/features/transfers/lib/nativeHost"
-import { pickNativeUpload, retryNativeTransfers, retryOfflineRows, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
+import { retryNativeTransfers, retryOfflineRows } from "@/features/transfers/lib/nativeTransfers"
 import { retryUploadRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
-// A transfer row's Retry and Upload again (transferRow.tsx), starting uploads as the upload menu does: through the
-// desktop app's host where it runs. `origin` is how the re-run started (lib/autoRestart.ts).
+// A transfer row's Retry and Upload again (transferRow.tsx), starting uploads as the upload menu does: from the page.
+// `origin` is how the re-run started (lib/autoRestart.ts).
 
 function startFileUploads(files: File[], parentUuid: string | null, origin?: RetryOrigin): void {
-	if (origin === undefined) {
-		void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid))
-	} else {
-		void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid, { origin }) : startUploads(files, parentUuid, origin))
-	}
+	void (origin === undefined ? startUploads(files, parentUuid) : startUploads(files, parentUuid, origin))
 }
 
 // Re-runs the rows that can be: their uploads into the directory each went to, each download as it was asked for, and
@@ -50,24 +44,13 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 	}
 }
 
-// "Upload again": the file picker, aimed at the failed row's directory; a pick replaces the row. On the desktop app
-// without HEIC conversion its own open dialog, as the upload menu does (useUploadMenuActions.tsx).
+// "Upload again": the file picker, aimed at the failed row's directory; a pick replaces the row.
 export function uploadAgain(row: Transfer): void {
 	if (refuseOffline()) {
 		return
 	}
 
 	const parentUuid = row.parentUuid
-
-	if (nativeTransfersAvailable() && heicUploadConvertPreferenceCached() === false) {
-		void pickNativeUpload("file", parentUuid).then(started => {
-			if (started) {
-				useTransfersStore.getState().remove(row.id)
-			}
-		})
-
-		return
-	}
 
 	const input = document.createElement("input")
 

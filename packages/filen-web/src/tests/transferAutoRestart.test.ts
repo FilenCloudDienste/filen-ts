@@ -396,61 +396,34 @@ describe("restarting once Filen is reachable again", () => {
 			applyNativeEvent({ t: "settled", id, outcome: "error", error: { code: "unknown", kind: "Reqwest" } })
 		}
 
-		it("marks the rows a restarted page upload became, so a second outage restarts nothing", async () => {
-			const { applyNativeEvent } = await nativeFeed()
-
-			bridgeUpload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["u1"], skipped: [] } })
-			stop = startTransferAutoRestart()
-			fail("u0")
-
-			flip(false)
-			flip(true)
-			await vi.waitFor(() => {
-				expect(bridgeUpload).toHaveBeenCalledOnce()
-			})
-
-			expect(row("u0")).toBeUndefined()
-
-			nativeNetworkFailure(applyNativeEvent, "u1", "upload")
-			flip(false)
-			flip(true)
-			await Promise.resolve()
-			await Promise.resolve()
-
-			expect(row("u1")).toMatchObject({ status: "error", retry: { kind: "native", id: "u1", autoRestarted: true } })
-			expect(row("u1")?.networkFailedAt).toBeUndefined()
-			expect(bridgeUpload).toHaveBeenCalledOnce()
-			expect(bridgeRetry).not.toHaveBeenCalled()
-		})
-
-		it("marks a restarted page upload's row that failed before main answered", async () => {
+		it("marks a restarted page download's row that failed before main answered", async () => {
 			const { applyNativeEvent } = await nativeFeed()
 			let answer: (value: unknown) => void = () => undefined
 
-			bridgeUpload.mockReturnValue(
+			bridgeDownload.mockReturnValue(
 				new Promise(resolve => {
 					answer = resolve
 				})
 			)
 			stop = startTransferAutoRestart()
-			fail("u0")
+			fail("d0", NETWORK, { kind: "download", items: [narrowItem(mockSharedFile())] })
 
 			flip(false)
 			flip(true)
 			await vi.waitFor(() => {
-				expect(bridgeUpload).toHaveBeenCalledOnce()
+				expect(bridgeDownload).toHaveBeenCalledOnce()
 			})
 
-			nativeNetworkFailure(applyNativeEvent, "u1", "upload")
+			nativeNetworkFailure(applyNativeEvent, "d1", "download")
 
-			expect(row("u1")?.networkFailedAt).toBe(Date.now())
+			expect(row("d1")?.networkFailedAt).toBe(Date.now())
 
-			answer({ ok: true, value: { status: "started", ids: ["u1"], skipped: [] } })
+			answer({ ok: true, value: { status: "started", ids: ["d1"] } })
 			await vi.waitFor(() => {
-				expect(row("u1")?.retry).toMatchObject({ autoRestarted: true })
+				expect(row("d1")?.retry).toMatchObject({ autoRestarted: true })
 			})
 
-			expect(row("u1")?.networkFailedAt).toBeUndefined()
+			expect(row("d1")?.networkFailedAt).toBeUndefined()
 		})
 
 		it("marks the rows a restarted page download became, so a second outage restarts nothing", async () => {
@@ -478,17 +451,17 @@ describe("restarting once Filen is reachable again", () => {
 			expect(bridgeRetry).not.toHaveBeenCalled()
 		})
 
-		it("a manual Retry's page upload on the host is flagged again", async () => {
+		it("a manual Retry's page download on the host is flagged again", async () => {
 			const { applyNativeEvent } = await nativeFeed()
 
-			bridgeUpload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["m1"], skipped: [] } })
-			fail("m0")
+			bridgeDownload.mockResolvedValue({ ok: true, value: { status: "started", ids: ["m1"] } })
+			fail("m0", NETWORK, { kind: "download", items: [narrowItem(mockSharedFile())] })
 			retryTransfers([row("m0")].flatMap(transfer => transfer ?? []))
 			await vi.waitFor(() => {
-				expect(bridgeUpload).toHaveBeenCalledOnce()
+				expect(bridgeDownload).toHaveBeenCalledOnce()
 			})
 
-			nativeNetworkFailure(applyNativeEvent, "m1", "upload")
+			nativeNetworkFailure(applyNativeEvent, "m1", "download")
 
 			expect(row("m1")?.networkFailedAt).toBe(Date.now())
 			expect(row("m1")?.retry).not.toHaveProperty("autoRestarted")

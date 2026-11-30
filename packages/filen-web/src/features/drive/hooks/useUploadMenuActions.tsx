@@ -3,14 +3,12 @@ import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { startUploads } from "@/features/drive/lib/upload"
 import { startDirectoryUpload } from "@/features/drive/lib/uploadDirectory"
-import { nativeTransfersAvailable } from "@/features/transfers/lib/nativeHost"
-import { pickNativeUpload, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
 import { normalizeTextFileName, runCreateTextFile } from "@/features/drive/lib/createTextFile"
 import { nameTakenInDirectory } from "@/features/drive/lib/nameTaken"
 import { type NewOfficeKind } from "@/features/drive/lib/createOfficeFile"
 import { useNewOfficeFile } from "@/features/drive/hooks/useNewOfficeFile"
 import { notifyIfNameIsHidden } from "@/features/drive/lib/hiddenNameNotice"
-import { driveListingQueryUpdate, heicUploadConvertPreferenceCached } from "@/features/drive/queries/drive"
+import { driveListingQueryUpdate } from "@/features/drive/queries/drive"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
@@ -30,9 +28,6 @@ export interface UseUploadMenuActionsParams {
 export interface UploadMenuActions {
 	pickFiles: () => void
 	pickDirectory: () => void
-	// A picker for an explicit directory, for a host retargeted in the same click: the native dialog reads its
-	// destination before that retarget renders.
-	pickInto: (kind: "file" | "directory", parent: string | null) => void
 	newTextFile: () => void
 	newOffice: (kind: NewOfficeKind) => void
 	// A picker or a name dialog is in use, so the host has to stay mounted until it settles.
@@ -106,34 +101,23 @@ export function useUploadMenuActions({
 		}
 	}
 
-	// On desktop with HEIC conversion off, the desktop app's own open dialog: the picked paths go straight to its
-	// native host. Otherwise the hidden input, whose click must stay inside the user's gesture, so the preference is
-	// read from what is already loaded.
-	function pick(kind: "file" | "directory", input: HTMLInputElement | null, parent: string | null): void {
+	// The hidden input, on desktop as in a browser. Its click must stay inside the user's gesture.
+	function pick(input: HTMLInputElement | null): void {
 		setPickerOpen(true)
-
-		if (nativeTransfersAvailable() && heicUploadConvertPreferenceCached() === false) {
-			void pickNativeUpload(kind, parent).then(settlePicker)
-
-			return
-		}
-
 		input?.click()
 	}
 
-	// On desktop the native host uploads what it can (startNativeUploads routes HEIC files when they convert).
+	// The page uploads the pick, as for a drop or a paste, so the thumbnails are warmed as they land.
 	function handleFilesChosen(e: ChangeEvent<HTMLInputElement>): void {
 		const files = Array.from(e.target.files ?? [])
-		void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid))
+		void startUploads(files, parentUuid)
 		e.target.value = ""
 		settlePicker()
 	}
 
 	function handleDirectoryChosen(e: ChangeEvent<HTMLInputElement>): void {
 		const files = Array.from(e.target.files ?? [])
-		void (nativeTransfersAvailable()
-			? startNativeUploads(files, parentUuid, { asDirectory: true })
-			: startDirectoryUpload({ kind: "files", files }, parentUuid))
+		void startDirectoryUpload({ kind: "files", files }, parentUuid)
 		e.target.value = ""
 		settlePicker()
 	}
@@ -182,13 +166,10 @@ export function useUploadMenuActions({
 
 	return {
 		pickFiles: () => {
-			pick("file", inputRef.current, parentUuid)
+			pick(inputRef.current)
 		},
 		pickDirectory: () => {
-			pick("directory", directoryInputRef.current, parentUuid)
-		},
-		pickInto: (kind, parent) => {
-			pick(kind, kind === "file" ? inputRef.current : directoryInputRef.current, parent)
+			pick(directoryInputRef.current)
 		},
 		newTextFile: () => {
 			setTakenTextFileName(null)
