@@ -51,7 +51,9 @@
 		"./session": "./src/session.ts",
 		"./legacySession": "./src/legacySession.ts",
 		"./reachability": "./src/reachability/index.ts",
-		"./offlineRules": "./src/offlineRules.ts"
+		"./offlineRules": "./src/offlineRules.ts",
+		"./byteRange": "./src/byteRange.ts",
+		"./inlineContentType": "./src/inlineContentType.ts"
 	},
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.dom.json && tsc -p tsconfig.tooling.json",

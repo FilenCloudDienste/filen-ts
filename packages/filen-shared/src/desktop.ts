@@ -1449,6 +1449,22 @@ export interface DesktopOffline {
 	onEvents(callback: (event: DesktopOfflineEvent) => void): () => void
 }
 
+// The app protocol's route to a stored file's bytes: one lowercase uuid segment and an optional `type` query.
+export const DESKTOP_OFFLINE_ROUTE = "/__offline/"
+
+const DESKTOP_OFFLINE_PATH_RE = /^\/__offline\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
+
+export function desktopOfflineUrl(uuid: string, contentType?: string): string {
+	const url = DESKTOP_OFFLINE_ROUTE + uuid
+
+	return contentType === undefined ? url : `${url}?type=${encodeURIComponent(contentType)}`
+}
+
+// The uuid of a route pathname, or null for anything but the route followed by exactly one lowercase uuid.
+export function desktopOfflineUuidOf(pathname: string): string | null {
+	return DESKTOP_OFFLINE_PATH_RE.exec(pathname)?.[1] ?? null
+}
+
 // The drag image: a PNG of at most 640×160 CSS px, `scale` (at most 3) device pixels per CSS px.
 export const DESKTOP_DRAG_IMAGE_LIMITS = { bytes: 2 * 1024 ** 2, width: 640, height: 160, scale: 3 } as const
 
