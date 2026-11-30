@@ -1,7 +1,7 @@
 import { isJobRunning } from "@filen/shared"
 import { jobRevealItem, type DriveJob } from "@/features/drive/lib/driveJobs.logic"
 import type { DriveItem } from "@/features/drive/lib/item"
-import { isActiveTransfer, isDriveJobDirection, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import { isActiveTransfer, isDriveJobDirection, isUnpausable, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { hasClosest } from "@/lib/domTarget"
 
 // A transfer row's marker: its transfer's id (transferRow.tsx).
@@ -19,8 +19,8 @@ export function focusedTransferId(target: EventTarget | null): string | null {
 }
 
 // What a row's keys may do, the same gates its buttons show under (transferRow.tsx): an active row pauses and
-// cancels unless its job already ended (what it made is moving to the trash), a browser-managed download never
-// pauses; a finished row is removed, and opens where it landed when that is known.
+// cancels unless its job already ended (what it made is moving to the trash), a browser-managed or offline-store
+// download never pauses; a finished row is removed, and opens where it landed when that is known.
 export type TransferRowCommand = "pause" | "cancel" | "remove" | "reveal" | "details"
 
 export function transferRowCommands(transfer: Transfer, job: DriveJob | undefined): ReadonlySet<TransferRowCommand> {
@@ -36,7 +36,7 @@ export function transferRowCommands(transfer: Transfer, job: DriveJob | undefine
 			return commands
 		}
 
-		if (transfer.browserManaged !== true) {
+		if (!isUnpausable(transfer)) {
 			commands.add("pause")
 		}
 

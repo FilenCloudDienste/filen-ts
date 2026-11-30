@@ -96,6 +96,14 @@ describe("native rows' retry payload", () => {
 		expect(row("local")?.retry).toEqual({ kind: "native", id: "local" })
 	})
 
+	it("gives an offline-store row no retry and no network flag: the Offline section retries it", () => {
+		failed("kept", NETWORK, { direction: "download", origin: "offline", parentUuid: null })
+
+		expect(row("kept")).toMatchObject({ status: "error", offline: true })
+		expect(row("kept")?.retry).toBeUndefined()
+		expect(row("kept")?.networkFailedAt).toBeUndefined()
+	})
+
 	it("gives a drag-out row no retry", () => {
 		failed("drag", NETWORK, { direction: "download", origin: "drag", parentUuid: null })
 

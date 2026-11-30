@@ -85,6 +85,7 @@ import {
 	type LockEvent,
 	type LockId
 } from "@filen/sdk-rs"
+import { offlineFilesApi } from "@/workers/offlineFiles"
 import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import {
@@ -1466,6 +1467,8 @@ const videoIndex = new VideoIndexEngine({
 let videoIndexUnsubscribe: (() => void) | null = null
 
 const api = {
+	// The desktop offline store's stored file uuids (workers/offlineFiles.ts).
+	...offlineFilesApi,
 	async boot({ threads }: { threads: number }): Promise<BootResult> {
 		// The wasm download overlaps the preflight; the preflight verdict still wins over an init failure.
 		const initializing = initSdk(null) // same base as the runtime spawn — no double download

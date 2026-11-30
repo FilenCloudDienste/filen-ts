@@ -1,5 +1,5 @@
 import { clampedRatio, isJobRunning } from "@filen/shared"
-import { isActiveTransfer, transfersIndexOf, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import { isActiveTransfer, isUnpausable, transfersIndexOf, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import type { DriveJob } from "@/features/drive/lib/driveJobs.logic"
 import { NO_SYNC_ACTIVITY, type ExternalTransferRow, type SyncActivity } from "@/features/transfers/lib/externalTransfers.logic"
 import {
@@ -85,7 +85,7 @@ export function cancelAllLeavesBrowserPartial(transfers: Transfer[], endedJobs: 
 // Pause-all's targets: active AND not yet paused — an already-paused row has nothing left to pause.
 export function pausableTransferIds(transfers: Transfer[], endedJobs: ReadonlySet<string>): string[] {
 	return transfers
-		.filter(transfer => isControllableTransfer(transfer, endedJobs) && !transfer.paused && transfer.browserManaged !== true)
+		.filter(transfer => isControllableTransfer(transfer, endedJobs) && !transfer.paused && !isUnpausable(transfer))
 		.map(transfer => transfer.id)
 }
 

@@ -25,6 +25,7 @@ import {
 	isActiveTransfer,
 	isDirectoryRunRow,
 	isDriveJobDirection,
+	isUnpausable,
 	useTransfersStore,
 	type Transfer,
 	type TransferDirection
@@ -448,7 +449,7 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 					</>
 				) : trashing ? null : (
 					<>
-						{transfer.browserManaged === true ? null : (
+						{isUnpausable(transfer) ? null : (
 							<TooltipIconButton
 								label={t(transfer.paused ? "transfersRowResume" : "transfersRowPause")}
 								className={ROW_ACTION_CLASS}

@@ -111,6 +111,12 @@ describe("transferRowCommands", () => {
 		]).toEqual(["cancel"])
 	})
 
+	it("never pauses a download keeping an item offline", () => {
+		expect([...transferRowCommands(transfer({ direction: "download", status: "downloading", offline: true }), undefined)]).toEqual([
+			"cancel"
+		])
+	})
+
 	it("removes a finished transfer, and opens where it landed when that is known", () => {
 		expect([...transferRowCommands(transfer({ status: "done", item: ITEM }), undefined)].sort()).toEqual(["remove", "reveal"])
 		expect([...transferRowCommands(transfer({ status: "error" }), undefined)]).toEqual(["remove"])

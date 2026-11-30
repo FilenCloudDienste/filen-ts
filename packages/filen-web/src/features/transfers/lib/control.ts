@@ -6,6 +6,7 @@ import {
 	isActiveTransfer,
 	isDirectoryRunRow,
 	isDriveJobDirection,
+	isUnpausable,
 	transferById,
 	useTransfersStore,
 	type Transfer
@@ -157,7 +158,7 @@ export function setTransfersPaused(ids: readonly string[], paused: boolean): voi
 	for (const id of ids) {
 		const transfer = activeIn(transfers, id)
 
-		if (transfer === undefined || isSettledJob(transfer) || transfer.browserManaged === true) {
+		if (transfer === undefined || isSettledJob(transfer) || isUnpausable(transfer)) {
 			continue
 		}
 

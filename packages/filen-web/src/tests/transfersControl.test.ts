@@ -490,6 +490,19 @@ describe("native transfers", () => {
 		expect(useTransfersStore.getState().transfers.every(transfer => transfer.paused)).toBe(true)
 	})
 
+	it("an offline-store row cancels through the bridge but never pauses", () => {
+		useTransfersStore.setState({
+			transfers: [makeTransfer({ id: "o1", direction: "download", status: "downloading", native: true, offline: true })]
+		})
+
+		setTransfersPaused(["o1"], true)
+		cancelTransfers(["o1"])
+
+		expect(desktopTransfers.setPaused).not.toHaveBeenCalled()
+		expect(useTransfersStore.getState().transfers[0]?.paused).toBe(false)
+		expect(desktopTransfers.cancel.mock.calls).toEqual([[["o1"]]])
+	})
+
 	it("cancel all covers native rows and leaves native runs to the host", () => {
 		const ref = { id: "run", parentUuid: null, directoryName: "Photos", native: true as const }
 

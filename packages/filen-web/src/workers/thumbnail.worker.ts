@@ -3,6 +3,7 @@ import { UnauthClient, type AnyFile, type Client, type JsClientConfig, type Stri
 import { asByteStream, imageSniffStream } from "@/lib/media/imageSniff"
 import { toErrorDTO } from "@/lib/sdk/errors"
 import { EarlyCancels } from "@/workers/earlyCancels"
+import { offlineFilesApi } from "@/workers/offlineFiles"
 import {
 	asThumbnailResult,
 	clientFromStringified,
@@ -28,6 +29,8 @@ let anon: UnauthClient | null = null
 // Art decodes in flight by the page's token, and the tokens cancelled before their decode registered.
 const aborts = new Map<string, AbortController>()
 const earlyCancels = new EarlyCancels()
+// The page is offline (its onlineManager), as the page last posted it.
+const offline = { mode: false }
 
 function requireClient(): Client {
 	if (client === null) {
@@ -68,6 +71,11 @@ async function fromBlob(
 }
 
 const api = {
+	// The desktop offline store's stored file uuids (workers/offlineFiles.ts), and whether the page is offline.
+	...offlineFilesApi,
+	setOfflineMode(mode: boolean): void {
+		offline.mode = mode
+	},
 	// Instantiates the SDK, from the SDK worker's compiled module when the page has it, with a small rayon pool: it
 	// only decrypts and hashes the chunks the decodes read, and the SDK spawns its decode workers itself.
 	async start(module: WebAssembly.Module | null, threads: number, clientConfig: JsClientConfig): Promise<void> {

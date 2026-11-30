@@ -147,6 +147,19 @@ describe("pausableTransferIds", () => {
 		expect(ids).toEqual(["a"])
 	})
 
+	it("leaves out browser-managed and offline-store downloads", () => {
+		const ids = pausableTransferIds(
+			[
+				transfer({ id: "a", status: "downloading" }),
+				transfer({ id: "b", status: "downloading", browserManaged: true }),
+				transfer({ id: "c", status: "downloading", offline: true })
+			],
+			NONE
+		)
+
+		expect(ids).toEqual(["a"])
+	})
+
 	it("empty when every active transfer is already paused", () => {
 		expect(pausableTransferIds([transfer({ status: "uploading", paused: true })], NONE)).toEqual([])
 	})

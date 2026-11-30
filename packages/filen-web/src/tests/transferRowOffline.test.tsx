@@ -44,6 +44,21 @@ afterEach(() => {
 })
 
 describe("TransferRow offline", () => {
+	it("an offline-origin row is flagged and shows cancel but no pause", () => {
+		render(
+			<TransferRow
+				transfer={makeTransfer({ id: "o", direction: "download", status: "downloading", native: true, offline: true })}
+				group={TRANSFER_GROUP.active}
+				onRequestCancel={vi.fn()}
+				onShowInDirectory={vi.fn()}
+				tabStop={false}
+			/>
+		)
+
+		expect(screen.getByRole("button", { name: "Cancel" })).toBeDefined()
+		expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
+	})
+
 	it("disables Retry and Upload again offline with the offline reason", () => {
 		onlineManager.setOnline(false)
 		renderRow(retryable)

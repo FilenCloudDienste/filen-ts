@@ -19,6 +19,11 @@ export const JOB_ACTIVE_STATUS: Readonly<Record<DriveJobKind, ActiveTransferStat
 	extract: "extracting"
 }
 
+// The browser's download manager or the desktop app's offline store runs it: no pause, wherever pause is offered.
+export function isUnpausable(transfer: Pick<Transfer, "browserManaged" | "offline">): boolean {
+	return transfer.browserManaged === true || transfer.offline === true
+}
+
 export function isDriveJobDirection(direction: TransferDirection): direction is DriveJobKind {
 	return direction === "copy" || direction === "compress" || direction === "extract"
 }
@@ -66,6 +71,9 @@ export interface Transfer {
 	native?: true
 	// A native download the desktop app can show in its directory and open once it finished.
 	revealable?: true
+	// A native download keeping a drive item offline (the desktop app's offline store): it can be cancelled, never
+	// paused, and fails without a retry payload (the Offline section retries it through the store).
+	offline?: true
 	// A failed row's way to run again (features/transfers/lib/retry.ts), gone with the row.
 	retry?: TransferRetry
 	// When it failed on the network with a source to run again from; lib/autoRestart.ts restarts it once Filen is

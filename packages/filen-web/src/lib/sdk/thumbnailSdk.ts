@@ -38,6 +38,16 @@ interface Prepared {
 	readonly ready: Promise<void>
 	// The session this worker holds or is taking, and the epoch it was copied at.
 	session: { epoch: number; adopted: Promise<void> } | null
+	// It holds the offline source's mode and files: deltas reach it from now on.
+	synced: boolean
+}
+
+// The desktop offline store's stored files and the page's online state, as the offline store hands them over
+// (features/offline/lib/offlineStore.ts); null in a browser.
+export interface ThumbnailOfflineSource {
+	files(): Iterable<string>
+	size(): number
+	offline(): boolean
 }
 
 const prepared = new WeakMap<WorkerHandle<ThumbnailWorkerApi>, Prepared>()
@@ -45,6 +55,7 @@ const prepared = new WeakMap<WorkerHandle<ThumbnailWorkerApi>, Prepared>()
 let live: WorkerHandle<ThumbnailWorkerApi> | null = null
 // Art cancels that reached no worker: the call they name has not been sent yet.
 const earlyCancels = new EarlyCancels()
+let offlineSource: ThumbnailOfflineSource | null = null
 
 function clientConfig(): JsClientConfig {
 	return { ...getAppliedTransferConfig(), thumbnailDecodeConcurrency: SDK_THUMBNAIL_DECODES }
@@ -84,6 +95,7 @@ function prepare(handle: WorkerHandle<ThumbnailWorkerApi>): Prepared {
 		})
 
 		await remote.start(module, THUMBNAIL_SDK_THREADS, clientConfig())
+		syncOffline(handle)
 		log.debug(
 			LABEL,
 			`worker started in ${String(Math.round(performance.now() - startedAt))} ms (${module === null ? "compiled" : "shared module"}, ${String(THUMBNAIL_SDK_THREADS)} threads)`
@@ -95,11 +107,74 @@ function prepare(handle: WorkerHandle<ThumbnailWorkerApi>): Prepared {
 		pool.invalidate(handle)
 	})
 
-	const state: Prepared = { remote, ready, session: null }
+	const state: Prepared = { remote, ready, session: null, synced: false }
 
 	prepared.set(handle, state)
 
 	return state
+}
+
+function posted(call: Promise<void>): void {
+	call.catch((e: unknown) => {
+		log.debug(LABEL, "offline state not posted", e)
+	})
+}
+
+// A started worker gets the offline mode, and the stored files when there are any, then every delta: Comlink keeps the
+// order, so a delta is neither lost nor applied twice. A 100 000-file set is about 3.7 MB of strings per start.
+function syncOffline(handle: WorkerHandle<ThumbnailWorkerApi>): void {
+	const state = prepared.get(handle)
+	const source = offlineSource
+
+	if (state === undefined) {
+		return
+	}
+
+	if (source !== null) {
+		posted(state.remote.setOfflineMode(source.offline()))
+
+		if (source.size() > 0) {
+			posted(state.remote.setOfflineFiles([...source.files()]))
+		}
+	}
+
+	state.synced = true
+}
+
+// The running worker, once it holds the offline state.
+function syncedWorker(): Prepared | undefined {
+	const state = live === null ? undefined : prepared.get(live)
+
+	return state?.synced === true ? state : undefined
+}
+
+export function setThumbnailOfflineSource(source: ThumbnailOfflineSource): void {
+	offlineSource = source
+}
+
+// A snapshot of the store: its whole file list replaces the running worker's.
+export function thumbnailOfflineReplaced(files: string[]): void {
+	const state = syncedWorker()
+
+	if (state !== undefined) {
+		posted(state.remote.setOfflineFiles(files))
+	}
+}
+
+export function thumbnailOfflineChanged(added: string[], removed: string[]): void {
+	const state = syncedWorker()
+
+	if (state !== undefined) {
+		posted(state.remote.changeOfflineFiles(added, removed))
+	}
+}
+
+export function thumbnailOfflineModeChanged(offline: boolean): void {
+	const state = syncedWorker()
+
+	if (state !== undefined) {
+		posted(state.remote.setOfflineMode(offline))
+	}
 }
 
 // The session, copied into the worker once. Never one older than the current epoch: a change while it is copied

@@ -7,6 +7,7 @@ import { reportAssistantHidden, reportMediaTransport, reportSmoothTransitions } 
 import { performLogout } from "@/features/shell/lib/performLogout"
 import { loadSync } from "@/features/sync/lib/syncStore"
 import { loadMounts } from "@/features/mounts/lib/mountsStore"
+import { loadOffline } from "@/features/offline/lib/offlineStore"
 import { startNativeTransfersFeed } from "@/features/transfers/lib/nativeTransfers"
 import { useHeicUploadConvertPreferenceQuery } from "@/features/drive/queries/drive"
 import { installDragOut } from "@/features/drive/lib/dragOut"
@@ -45,8 +46,8 @@ export function DesktopHost(): null {
 	}, [])
 
 	// The shell removed a session the server rejected while syncing with it: a forced sign-out, like the
-	// socket's after a password change (an unsaved preview may delay it, never veto it). Sync and mounts follow the
-	// shell's overviews for this page's whole life (the rail's dots read them); a clicked sync notification opens that pair's issues.
+	// socket's after a password change (an unsaved preview may delay it, never veto it). Sync, mounts and the offline store
+	// follow the shell's overviews for this page's whole life (the rail's dots read them); a clicked sync notification opens that pair's issues.
 	useEffect(() => {
 		const bridge = desktopBridge()
 
@@ -56,6 +57,7 @@ export function DesktopHost(): null {
 
 		loadSync()
 		loadMounts()
+		loadOffline()
 
 		const unsubscribeRevoked = bridge.session.onRevoked(() => {
 			void performLogout({ forced: true })
