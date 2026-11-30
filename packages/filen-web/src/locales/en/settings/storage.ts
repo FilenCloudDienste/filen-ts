@@ -50,7 +50,7 @@ export const settingsStorage = {
 	storageNetworkDriveDescription: "Files the network drive keeps on this device",
 	/** Settings > Advanced, local data group — button that clears one cache row */
 	storageClear: "Clear",
-	/** Settings > Advanced, local data group — button that deletes the downloaded AI model */
+	/** Settings > Advanced — removes something from this device: the downloaded AI model's button, and the confirm button of the offline items' Remove all dialog */
 	storageRemove: "Remove",
 	/** Settings > Advanced, local data group — button under the rows that clears every cache except the AI model */
 	storageClearAll: "Clear all caches",
@@ -117,7 +117,5 @@ export const settingsStorage = {
 	/** Settings > Advanced, offline items group — confirm dialog title before removing every offline item */
 	storageOfflineRemoveAllTitle: "Remove all offline items?",
 	/** Settings > Advanced, offline items group — confirm dialog body: only the copies on this device go, the drive keeps the files */
-	storageOfflineRemoveAllBody: "The copies on this device are deleted. Nothing is removed from your drive.",
-	/** Settings > Advanced, offline items group — confirm button of the Remove all dialog */
-	storageOfflineRemove: "Remove"
+	storageOfflineRemoveAllBody: "The copies on this device are deleted. Nothing is removed from your drive."
 } as const

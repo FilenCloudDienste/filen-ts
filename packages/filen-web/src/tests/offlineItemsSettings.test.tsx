@@ -103,6 +103,15 @@ describe("Settings Offline items group", () => {
 		expect(mocks.removeAll).toHaveBeenCalledTimes(1)
 	})
 
+	it("after Remove all, focus lands on the total, as the trigger has nothing left to remove", async () => {
+		render(<OfflineItems />)
+
+		await confirmRemoveAll()
+		await waitFor(() => {
+			expect(document.activeElement?.textContent).toBe(`4 items · ${formatBytes(BYTES)}`)
+		})
+	})
+
 	it("works offline", async () => {
 		onlineManager.setOnline(false)
 		render(<OfflineItems />)
