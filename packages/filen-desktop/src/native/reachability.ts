@@ -5,7 +5,8 @@ export interface Reachability {
 	// onReturn runs on the first returned() after a lost(); further returns of the same outage do nothing.
 	returned(): void
 	// Main's nudge (poll flip, page online, resume): counts as a return even with no lost() before it, since a
-	// mounts-only host has no socket or pair to report the outage. Always runs onReturn, clears the outage.
+	// mounts-only host has no socket or pair to report the outage. Always runs onReturn and leaves the outage armed:
+	// a nudge can come before the server is reachable (a resume while Wi-Fi associates), so the real return still runs it.
 	nudged(): void
 }
 
@@ -23,7 +24,6 @@ export function createReachability(onReturn: () => void): Reachability {
 			}
 		},
 		nudged: () => {
-			outage = false
 			onReturn()
 		}
 	}

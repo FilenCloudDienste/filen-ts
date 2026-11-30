@@ -30,6 +30,25 @@ describe("createReachability", () => {
 		r.lost()
 		r.nudged()
 		r.returned()
+		expect(onReturn).toHaveBeenCalledTimes(3)
+
+		r.returned()
+		expect(onReturn).toHaveBeenCalledTimes(3)
+	})
+
+	it("a nudge before the server is reachable leaves the outage for the real return", () => {
+		const onReturn = vi.fn()
+		const r = createReachability(onReturn)
+
+		r.lost()
+		r.nudged()
+		r.nudged()
 		expect(onReturn).toHaveBeenCalledTimes(2)
+
+		r.returned()
+		expect(onReturn).toHaveBeenCalledTimes(3)
+
+		r.returned()
+		expect(onReturn).toHaveBeenCalledTimes(3)
 	})
 })
