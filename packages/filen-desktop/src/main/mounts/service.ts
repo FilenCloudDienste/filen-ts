@@ -124,6 +124,8 @@ export interface MountsService {
 	subscribe(page: Page, subscription: MountsSubscription): void
 	pageGone(pageId: number): void
 	trayView(): MountsTrayView
+	// Uploads the drive's cache still holds, from the last status the host sent (no rclone call).
+	pendingUploads(): number
 	overview(): Promise<DesktopMountsOverview>
 	stats(): Promise<DesktopMountsStats>
 	chooseMountPoint(): Promise<DesktopMountPointChoice>
@@ -723,6 +725,7 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 
 			return { aggregate: mountsAggregate(run.status), mountPoint: driveNow() }
 		},
+		pendingUploads: () => (hostUser === null ? 0 : (run.status?.uploads?.pending ?? 0)),
 		overview,
 		stats: async () => {
 			const userId = await signedInUser()

@@ -165,7 +165,15 @@ import { isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { registerAppProtocol, registerDevProxy } from "./serve.ts"
-import { busyDetailKey, createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
+import {
+	type BusyState,
+	busyDetailKey,
+	createSessionEnd,
+	shouldConfirmQuit,
+	shouldConfirmRestart,
+	stopBeforeQuit,
+	unloadGuardAsks
+} from "./quitConfirm.ts"
 import { redact } from "./redact.ts"
 import { registerSessionRecoveryIpc, sessionDiscarder, type VaultDependent } from "./sessionRecovery.ts"
 import { registerBrowserCacheIpc, sessionBrowserCache } from "./browserCache.ts"
@@ -2131,6 +2139,17 @@ const trayDirectory = app.isPackaged ? path.join(process.resourcesPath, "tray") 
 let syncAggregate: NativeAggregate = "idle"
 let syncHeld = false
 let trayView: TrayView = INITIAL_TRAY_VIEW
+
+// What a quit or a restart would interrupt now, from state already held.
+function busyNow(): BusyState {
+	return {
+		unloadHolds,
+		nativeTransfers: transfersService.active(),
+		openCopies: openInAppService.unsynced(),
+		syncing: syncAggregate === "syncing",
+		mountUploads: mountsService.pendingUploads()
+	}
+}
 // Held so it is not collected before it is clicked.
 let notification: Notification | null = null
 // A pair to open once the page has loaded.
@@ -2485,17 +2504,17 @@ if (!instanceLock.held) {
 			return
 		}
 
-		const busy = { unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }
+		const busy = busyNow()
 
 		if (shouldConfirmQuit({ ...busy, installingUpdate, confirmed: quitting, sessionEnding: sessionEnd.ending() })) {
 			if (!confirmUnload(mainWindow, shellText("shellBusyQuit"), shellText(busyDetailKey(busy)))) {
 				event.preventDefault()
-				info("quit: canceled while native transfers run")
+				info("quit: canceled while busy")
 
 				return
 			}
 
-			info("quit: stopping native transfers")
+			info("quit: confirmed while busy")
 		}
 
 		if (!quitting) {
@@ -2826,7 +2845,7 @@ if (!instanceLock.held) {
 
 		// Asked here, before the installer starts (Windows and Linux launch it before quitting, so the page's own
 		// unload confirm would come too late). A cancel installs nothing; the update still installs on the next quit.
-		const busy = { unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }
+		const busy = busyNow()
 
 		if (shouldConfirmRestart(busy) && !confirmUnload(window, shellText("shellBusyRestart"), shellText(busyDetailKey(busy)))) {
 			return

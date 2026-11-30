@@ -12,7 +12,8 @@ import {
 } from "../main/quitConfirm.ts"
 import { FakeHelperProcess } from "./cloudFilesFakes.ts"
 
-const idle = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, installingUpdate: false, confirmed: false, sessionEnding: false }
+const none = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, syncing: false, mountUploads: 0 }
+const idle = { ...none, installingUpdate: false, confirmed: false, sessionEnding: false }
 
 describe("shouldConfirmQuit", () => {
 	it("confirms with native transfers and no page holds", () => {
@@ -39,18 +40,33 @@ describe("shouldConfirmQuit", () => {
 	it("quit and update restart ask while edits are unsynced", () => {
 		expect(shouldConfirmQuit({ ...idle, openCopies: 1 })).toBe(true)
 		expect(shouldConfirmQuit({ ...idle, openCopies: 1, sessionEnding: true })).toBe(false)
-		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 1 })).toBe(true)
-		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 0 })).toBe(false)
-		expect(shouldConfirmRestart({ unloadHolds: 1, nativeTransfers: 0, openCopies: 0 })).toBe(true)
+		expect(shouldConfirmRestart({ ...none, openCopies: 1 })).toBe(true)
+		expect(shouldConfirmRestart(none)).toBe(false)
+		expect(shouldConfirmRestart({ ...none, unloadHolds: 1 })).toBe(true)
+	})
+
+	it("quit and update restart ask while sync runs or the drive still uploads", () => {
+		expect(shouldConfirmRestart({ ...none, syncing: true })).toBe(true)
+		expect(shouldConfirmRestart({ ...none, mountUploads: 2 })).toBe(true)
+		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: false })).toBe(true)
+		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: true })).toBe(false)
 	})
 })
 
 describe("busyDetailKey", () => {
 	it("names the open copies' edits when they are all that is pending, else speaks of transfers", () => {
-		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 0, openCopies: 2 })).toBe("shellBusyOpenCopiesDetail")
-		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 1, openCopies: 2 })).toBe("shellBusyDetail")
-		expect(busyDetailKey({ unloadHolds: 1, nativeTransfers: 0, openCopies: 2 })).toBe("shellBusyDetail")
-		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 3, openCopies: 0 })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ ...none, openCopies: 2 })).toBe("shellBusyOpenCopiesDetail")
+		expect(busyDetailKey({ ...none, nativeTransfers: 1, openCopies: 2 })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ ...none, unloadHolds: 1, openCopies: 2 })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ ...none, nativeTransfers: 3 })).toBe("shellBusyDetail")
+	})
+
+	it("the body names sync when it is all that is busy", () => {
+		expect(busyDetailKey({ ...none, syncing: true })).toBe("shellBusySyncDetail")
+		expect(busyDetailKey({ ...none, mountUploads: 1 })).toBe("shellBusySyncDetail")
+		expect(busyDetailKey({ ...none, openCopies: 1 })).toBe("shellBusyOpenCopiesDetail")
+		expect(busyDetailKey({ ...none, openCopies: 1, syncing: true })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ ...none, nativeTransfers: 1, syncing: true })).toBe("shellBusyDetail")
 	})
 })
 

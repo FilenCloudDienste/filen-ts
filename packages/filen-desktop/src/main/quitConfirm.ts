@@ -1,37 +1,43 @@
-// Quitting asks first while the native host runs transfers, which the quit stops, or edits of files open in another
-// app are not saved to Filen yet (`openCopies`: they go up at the next start). Not while the page holds something (its
-// unload guard asks), an update installs (its confirm was answered), the user agreed to this quit already or the OS
-// ends the session (log out, restart, shut down), which a confirm would hold up or cancel.
-export function shouldConfirmQuit(state: {
+// What counts as work a quit or a restart would interrupt: the page's unload holds, native transfers, edits of files
+// open in another app not saved to Filen yet (`openCopies`: they go up at the next start), a sync pass running
+// (`syncing`: the aggregate, not offline or attention) and uploads the network drive's cache still holds
+// (`mountUploads`). Sync and the drive pick up where they stopped at the next start.
+export interface BusyState {
 	unloadHolds: number
 	nativeTransfers: number
 	openCopies: number
-	installingUpdate: boolean
-	confirmed: boolean
-	sessionEnding: boolean
-}): boolean {
-	return (
-		state.nativeTransfers + state.openCopies > 0 &&
-		state.unloadHolds === 0 &&
-		!state.installingUpdate &&
-		!state.confirmed &&
-		!state.sessionEnding
-	)
+	syncing: boolean
+	mountUploads: number
 }
 
-// Restarting into an update asks first while the page holds something, native transfers run or edits of open copies
-// are not saved to Filen yet.
-export function shouldConfirmRestart(state: { unloadHolds: number; nativeTransfers: number; openCopies: number }): boolean {
-	return state.unloadHolds + state.nativeTransfers + state.openCopies > 0
+function busyBeyondPage(state: BusyState): boolean {
+	return state.nativeTransfers + state.openCopies + state.mountUploads > 0 || state.syncing
 }
 
-// The confirm's body: the open copies' edits by name when they are all that is pending, else the general one.
-export function busyDetailKey(state: {
-	unloadHolds: number
-	nativeTransfers: number
-	openCopies: number
-}): "shellBusyDetail" | "shellBusyOpenCopiesDetail" {
-	return state.unloadHolds + state.nativeTransfers === 0 && state.openCopies > 0 ? "shellBusyOpenCopiesDetail" : "shellBusyDetail"
+// Quitting asks first while anything in BusyState beyond the page runs. Not while the page holds something (its unload
+// guard asks), an update installs (its confirm was answered), the user agreed to this quit already or the OS ends the
+// session (log out, restart, shut down), which a confirm would hold up or cancel.
+export function shouldConfirmQuit(state: BusyState & { installingUpdate: boolean; confirmed: boolean; sessionEnding: boolean }): boolean {
+	return busyBeyondPage(state) && state.unloadHolds === 0 && !state.installingUpdate && !state.confirmed && !state.sessionEnding
+}
+
+// Restarting into an update asks first while anything in BusyState runs, the page's holds included.
+export function shouldConfirmRestart(state: BusyState): boolean {
+	return state.unloadHolds > 0 || busyBeyondPage(state)
+}
+
+// The confirm's body: sync and the drive by name when they are all that runs, the open copies' edits by name when they
+// are all that is pending, else the general one.
+export function busyDetailKey(state: BusyState): "shellBusyDetail" | "shellBusyOpenCopiesDetail" | "shellBusySyncDetail" {
+	if (state.unloadHolds + state.nativeTransfers + state.openCopies === 0) {
+		return "shellBusySyncDetail"
+	}
+
+	if (state.unloadHolds + state.nativeTransfers === 0 && !state.syncing && state.mountUploads === 0) {
+		return "shellBusyOpenCopiesDetail"
+	}
+
+	return "shellBusyDetail"
 }
 
 // The page's unload guard asks the user, except where shouldConfirmQuit would not either.
