@@ -152,6 +152,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 	)
 	const rm = vi.fn<OpenInAppDeps["rm"]>(() => Promise.resolve())
 	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(() => Promise.resolve())
+	const failWatch = { value: 0 }
 	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(paths =>
 		Promise.resolve({ dir: "/Downloads/Filen unsaved edits", moved: [...paths] })
 	)
@@ -183,6 +184,12 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		resolve,
 		freeName,
 		watch: (dir, listener, onError) => {
+			if (failWatch.value > 0) {
+				failWatch.value--
+
+				throw codedError("EMFILE")
+			}
+
 			const watcher = { dir, listener, onError, closed: false }
 
 			watchers.push(watcher)
@@ -195,6 +202,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		},
 		rm,
 		rmdir,
+		listDir: dir => Promise.resolve([...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))),
 		moveToDownloads,
 		user: () => Promise.resolve(user.value),
 		shell: { showItemInFolder },
@@ -294,7 +302,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		advance,
 		write,
 		live,
-		watchError
+		watchError,
+		failWatch
 	}
 }
 
@@ -444,7 +453,7 @@ describe("open in app: saving copies back", () => {
 		// The head of our lineage, of the size we uploaded: ours.
 		context.resolveResults.push({
 			ok: true,
-			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, parent: ROOT_PARENT }
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, modified: 0, parent: ROOT_PARENT }
 		})
 		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
 		await context.flush()
@@ -499,7 +508,7 @@ describe("open in app: saving copies back", () => {
 
 		context.resolveResults.push({
 			ok: true,
-			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, parent: ROOT_PARENT }
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, modified: 0, parent: ROOT_PARENT }
 		})
 		context.write(file, V2)
 		await context.advance(SAVE_DEBOUNCE_MS)
@@ -527,6 +536,90 @@ describe("open in app: saving copies back", () => {
 		expect(context.entries.has("e1")).toBe(true)
 		expect(context.startUpload).toHaveBeenCalledTimes(1)
 		expect(context.rmdir).not.toHaveBeenCalled()
+	})
+
+	test("an adopted head must match our upload's modification time too", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		// Same lineage and size, but stamped by another device.
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, modified: 5, parent: ROOT_PARENT }
+		})
+		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uuid: UUID, state: "stale" })
+	})
+
+	test("a copy gone while its session directory holds files keeps its entry, watched and counted; it comes back as a change", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.files.set(path.join(path.dirname(file), "~$report.docx"), V1)
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS * 3)
+
+		expect(context.entries.get("e1")?.state).toBe("idle")
+		expect(context.live()).toHaveLength(1)
+		expect(context.rmdir).not.toHaveBeenCalled()
+		expect(context.service.unsynced()).toBe(1)
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+
+		// Back with the very bytes it had: still a save.
+		context.write(file, OPENED)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+	})
+
+	test("a gone copy's directory that holds files is never swept; sign-out moves what is left", async () => {
+		const entry = entryOf({ state: "idle", openedAt: NOW - 3 * DAY })
+		const temp = path.join(path.dirname(entry.path), "report.docx.tmp")
+		const context = await resumed(setup({ entries: [entry], files: [[temp, V1]] }))
+
+		expect(context.entries.has("e1")).toBe(true)
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.rmdir).not.toHaveBeenCalled()
+
+		await context.service.signedOut(USER)()
+		expect(context.moveToDownloads).toHaveBeenCalledWith([temp])
+		expect(context.entries.size).toBe(0)
+	})
+
+	test("a watch that cannot be set up again leaves the entry idle, its expiry kept and its changes counted", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.failWatch.value = 1
+		context.watchError()
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.live()).toHaveLength(0)
+		expect(context.entries.get("e1")?.state).toBe("idle")
+		expect(context.service.unsynced()).toBe(1)
+
+		// An edit nothing reported is saved when the expiry comes.
+		context.files.set(file, V1)
+		await context.advance(DAY)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+	})
+
+	test("a save waiting after a timeout retries when the app is activated", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.service.activated()
+		await context.flush()
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		context.resolveResults.push({ ok: false, error: { code: "timeout" } })
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+
+		context.service.activated()
+		await context.flush()
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
 	})
 
 	test("a watch that failed is set up again once", async () => {

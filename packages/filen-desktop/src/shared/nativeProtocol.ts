@@ -845,8 +845,8 @@ export const TRANSFER_OPS = {
 		)
 	},
 	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done },
-	// Where an open copy's file is now, by its lineage: the head (same as opened, or newer) with its current name, size
-	// and parent, or gone. A gone head is fileGone; parentGone is a live head whose directory is gone or trashed.
+	// Where an open copy's file is now, by its lineage: the head (same as opened, or newer) with its current name, size,
+	// modification time (ms) and parent, or gone. A gone head is fileGone; parentGone is a live head whose directory is gone or trashed.
 	transfersOpenResolve: {
 		args: type({ stableUuid: stableUuidSchema, openedUuid: type(DESKTOP_OFFLINE_UUID_RE), "+": "reject" }),
 		result: type.or(
@@ -855,6 +855,7 @@ export const TRANSFER_OPS = {
 				uuid: type(DESKTOP_OFFLINE_UUID_RE),
 				name: "0 < string <= 1024",
 				size: countSchema,
+				modified: countSchema,
 				parent: type({ uuid: type(DESKTOP_OFFLINE_UUID_RE), ref: normalDirRefSchema, "+": "reject" }),
 				"+": "reject"
 			},

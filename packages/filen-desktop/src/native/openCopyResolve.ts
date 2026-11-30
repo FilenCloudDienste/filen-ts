@@ -39,7 +39,8 @@ export async function resolveOpenCopy(
 	}
 
 	const parentUuid = parentUuidOf(head.parent)
-	const name = decodedFileMeta(head.meta)?.name
+	const meta = decodedFileMeta(head.meta)
+	const name = meta?.name
 
 	if (parentUuid === null) {
 		throw new SdkShapeError("file: expected a parent directory")
@@ -51,6 +52,8 @@ export async function resolveOpenCopy(
 
 	const verdict = head.uuid === args.openedUuid ? "same" : "newer"
 	const size = Number(head.size)
+	// The modification time the upload stamped (the local file's mtime), in ms.
+	const modified = meta === null ? 0 : Number(meta.modified)
 	const rootUuid = client.root().uuid
 
 	if (parentUuid === rootUuid) {
@@ -59,6 +62,7 @@ export async function resolveOpenCopy(
 			uuid: head.uuid,
 			name,
 			size,
+			modified,
 			parent: { uuid: rootUuid, ref: { variant: "AnyNormalDir.Root", value: stringifyEnvelope({ uuid: rootUuid }) } }
 		}
 	}
@@ -74,6 +78,7 @@ export async function resolveOpenCopy(
 		uuid: head.uuid,
 		name,
 		size,
+		modified,
 		parent: { uuid: dir.uuid, ref: { variant: "AnyNormalDir.Dir", value: stringifyEnvelope(wasmOf("Dir", dir)) } }
 	}
 }

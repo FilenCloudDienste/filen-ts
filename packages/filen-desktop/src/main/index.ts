@@ -955,6 +955,7 @@ const openInAppService = createOpenInAppService({
 				throw error
 			}
 		}),
+	listDir: target => readdir(target),
 	moveToDownloads: paths =>
 		moveIntoDirectory(
 			path.join(app.getPath("downloads"), localName(shellText("shellOpenInAppUnsavedDirectory"), localPlatformOf(PLATFORM))),
@@ -995,6 +996,13 @@ const openInAppService = createOpenInAppService({
 // Any transfer that finished is evidence the network works: saves waiting for it go now.
 transfersService.onSettledDone(() => {
 	openInAppService.networkBack()
+})
+// The user is back at the app: saves that waited (a timeout, a host that did not answer) go again. Free while none wait.
+app.on("browser-window-focus", () => {
+	openInAppService.activated()
+})
+app.on("activate", () => {
+	openInAppService.activated()
 })
 
 function dragOutNative(): DragOutNative {

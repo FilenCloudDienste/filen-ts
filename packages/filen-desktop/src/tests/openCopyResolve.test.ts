@@ -36,7 +36,7 @@ describe("resolveOpenCopy", () => {
 
 		expect(sdk.getFileByStableUuidOptional).toHaveBeenCalledWith(STABLE)
 		expect(sdk.getDirOptional).toHaveBeenCalledTimes(1)
-		expect(result).toMatchObject({ verdict: "same", uuid: OPENED, name: "a.txt", size: 42, parent: { uuid: PARENT } })
+		expect(result).toMatchObject({ verdict: "same", uuid: OPENED, name: "a.txt", size: 42, modified: 2, parent: { uuid: PARENT } })
 	})
 
 	test("a renamed or moved head is same under its new name and parent", async () => {

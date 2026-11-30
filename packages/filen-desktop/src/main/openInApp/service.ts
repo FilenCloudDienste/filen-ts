@@ -50,6 +50,8 @@ export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" |
 	rm(path: string): Promise<void>
 	// A session directory only when it is empty; one that is not stays (for the orphan sweep).
 	rmdir(path: string): Promise<void>
+	// The names in a session directory.
+	listDir(path: string): Promise<string[]>
 	// Into <Downloads>/<shellOpenInAppUnsavedDirectory>/ under keep-both names: that directory and the paths moved (a
 	// file that could not be moved is left where it is).
 	moveToDownloads(paths: readonly string[]): Promise<{ dir: string; moved: string[] }>
@@ -72,6 +74,8 @@ export interface OpenInAppService {
 	networkBack(): void
 	// The native host reached running: saves that waited on it (or on the network) go now.
 	hostRunning(): void
+	// A window got the focus or the app was activated: waiting saves go again (a timeout, a host that did not answer).
+	activated(): void
 	// Entries waiting for the network (of `userId` when given).
 	waiting(userId?: string): number
 	// Copies being saved now (of `userId` when given): the host stays up meanwhile.
@@ -123,11 +127,15 @@ interface Live {
 	gone: boolean
 	// The last lstat failed: tried once more after the next debounce.
 	retried: boolean
-	// Our last version's uuid is not known (not reported, or not written): the size it had. The next save adopts the
-	// head only when it is provably ours (our lineage, that size); otherwise the head moved on.
-	follow: number | null
+	// Our last version's uuid is not known (not reported, or not written): the copy as uploaded. The next save adopts
+	// the head only when it is provably ours (our lineage, that size and modification time); otherwise it moved on.
+	follow: CopySnapshot | null
 	// A failed watch was set up again once.
 	rearmed: boolean
+	// The watch failed for good: changes are found at the expiry, by the sweep or at sign-out, and quit counts it.
+	unwatched: boolean
+	// The copy is gone but its directory holds files (an app's replacement in progress): the entry stays.
+	absent: boolean
 	closed: boolean
 }
 
@@ -179,6 +187,16 @@ function cloudOf(result: Awaited<ReturnType<OpenInAppDeps["resolve"]>>): CloudSt
 	}
 
 	return result.error.code === "invalidItem" ? { verdict: "invalid" } : { verdict: "offline" }
+}
+
+// The head is the version we uploaded as `copy`: our lineage (the resolve follows it), our size and the modification
+// time the upload stamped from the copy's mtime (ms).
+function provablyOurs(cloud: CloudState, copy: CopySnapshot): boolean {
+	return (
+		(cloud.verdict === "same" || cloud.verdict === "newer") &&
+		cloud.size === copy.size &&
+		cloud.modified === Number(BigInt(copy.mtimeNs) / 1_000_000n)
+	)
 }
 
 function askKindOf(cloud: CloudState): DesktopOpenAttentionKind {
@@ -334,6 +352,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				retried: false,
 				follow: null,
 				rearmed: false,
+				unwatched: false,
+				absent: false,
 				closed: false
 			}
 			lives.set(entry.id, live)
@@ -365,15 +385,15 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}, SAVE_DEBOUNCE_MS)
 	}
 
-	// Watches the copy's directory for the rest of its 24 h; whatever the user saves restarts the debounce.
-	function watch(entry: JournalEntry): void {
-		const live = liveOf(entry)
-		const left = WATCH_MS - (deps.now() - entry.openedAt)
+	// The watch is gone for good: the entry rests idle (the sweep and sign-out read it), its expiry still saves the last
+	// change, and quit counts it.
+	async function watchLost(live: Live): Promise<void> {
+		live.unwatched = true
+		await change(live.id, entry => (entry.state === "watching" ? { state: "idle" } : {}))
+	}
 
-		if (live.watcher !== null || live.closed || !syncsBack(entry) || left <= 0) {
-			return
-		}
-
+	// fs.watch on the copy's directory; false when it could not be set up.
+	function attach(entry: JournalEntry, live: Live): boolean {
 		const name = fold(path.basename(entry.path))
 
 		try {
@@ -388,28 +408,52 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				},
 				error => {
 					log.warn(`open-in-app: ${entry.id} watch ended: ${errorCode(error)}`)
-					unwatch(live)
+					live.watcher?.close()
+					live.watcher = null
 					debounce(live)
 
-					if (!live.rearmed) {
-						live.rearmed = true
-						deps.setTimer(() => {
-							const current = entryOf(live.id)
+					if (live.rearmed) {
+						void watchLost(live)
 
-							if (current !== undefined && !live.closed && current.state !== "stale") {
-								watch(current)
-							}
-						}, SAVE_DEBOUNCE_MS)
+						return
 					}
+
+					live.rearmed = true
+					deps.setTimer(() => {
+						const current = entryOf(live.id)
+
+						if (current !== undefined && !live.closed && live.watcher === null && !attach(current, live)) {
+							void watchLost(live)
+						}
+					}, SAVE_DEBOUNCE_MS)
 				}
 			)
 		} catch (error) {
 			log.warn(`open-in-app: ${entry.id} not watched: ${errorCode(error)}`)
 
+			return false
+		}
+
+		live.unwatched = false
+
+		return true
+	}
+
+	// Watches the copy's directory for the rest of its 24 h; whatever the user saves restarts the debounce. The expiry
+	// stands whether or not the watch could be set up.
+	function watch(entry: JournalEntry): void {
+		const live = liveOf(entry)
+		const left = WATCH_MS - (deps.now() - entry.openedAt)
+
+		if (live.closed || !syncsBack(entry) || left <= 0) {
 			return
 		}
 
-		live.expiry = deps.setTimer(() => {
+		if (live.watcher === null && !attach(entry, live)) {
+			void watchLost(live)
+		}
+
+		live.expiry ??= deps.setTimer(() => {
 			void expire(live)
 		}, left)
 	}
@@ -479,6 +523,46 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		if (hadAttention) {
 			emitAttention()
 		}
+	}
+
+	// The files left in the copy's session directory; null when they cannot be listed (kept, as if some were).
+	async function sessionFiles(entry: JournalEntry): Promise<string[] | null> {
+		const dir = path.dirname(entry.path)
+
+		try {
+			return (await deps.listDir(dir)).map(name => path.join(dir, name))
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") {
+				return []
+			}
+
+			log.warn(`open-in-app: ${entry.id} session not listed: ${errorCode(error)}`)
+
+			return null
+		}
+	}
+
+	// The copy is gone. Its entry goes only with an empty session directory; while anything is left there (an app's
+	// replacement or lock file) it stays idle, still watched, counted at quit and sign-out and never swept, and the
+	// copy coming back is a change.
+	async function vanished(entry: JournalEntry): Promise<void> {
+		const files = await sessionFiles(entry)
+
+		if (files !== null && files.length === 0) {
+			log.info(`open-in-app: ${entry.id} deleted; dropped`)
+			await drop(entry, "ifEmpty")
+
+			return
+		}
+
+		const live = liveOf(entry)
+
+		if (!live.absent) {
+			log.info(`open-in-app: ${entry.id} gone, its directory not empty; kept`)
+		}
+
+		live.absent = true
+		await change(entry.id, current => (current.state === "watching" || current.state === "waiting" ? { state: "idle" } : {}))
 	}
 
 	async function ask(entry: JournalEntry, kind: DesktopOpenAttentionKind): Promise<void> {
@@ -588,15 +672,19 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				return
 			}
 
-			log.info(`open-in-app: ${entry.id} deleted; dropped`)
-			await drop(entry, "ifEmpty")
+			await vanished(entry)
 
 			return
 		}
 
 		live.gone = false
 
-		const copy = copyState(entry, snapshot)
+		// Back after it was gone: a change, whatever its bytes.
+		const returned = live.absent
+
+		live.absent = false
+
+		const copy = returned ? "changed" : copyState(entry, snapshot)
 
 		if (copy === "unchanged" && !force) {
 			if (entry.state === "waiting") {
@@ -618,11 +706,11 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		// Our last version's uuid is not known: the head is adopted only when provably ours; otherwise it moved on and
 		// the decision table makes this save an edited copy.
 		if (live.follow !== null && (cloud.verdict === "same" || cloud.verdict === "newer")) {
-			const size = live.follow
+			const ours = provablyOurs(cloud, live.follow)
 
 			live.follow = null
 
-			if (cloud.verdict === "newer" && cloud.size === size) {
+			if (cloud.verdict === "newer" && ours) {
 				const head = cloud.uuid
 				const adopted = await change(current.id, () => ({ uuid: head }))
 
@@ -782,12 +870,12 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		if (cloud.verdict === "offline") {
 			const written = await settled(entry, live, { uploaded: before, name })
 
-			live.follow = before.size
+			live.follow = before
 
 			return written
 		}
 
-		if ((cloud.verdict === "same" || cloud.verdict === "newer") && cloud.size === before.size) {
+		if ((cloud.verdict === "same" || cloud.verdict === "newer") && provablyOurs(cloud, before)) {
 			return settled(entry, live, { uploaded: before, uuid: cloud.uuid, name })
 		}
 
@@ -819,7 +907,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 			// Not written: the next save finds the head by our size instead of reading it as moved on.
 			if (written === null) {
-				live.follow = before.size
+				live.follow = before
 			}
 
 			send({ t: "saved", name })
@@ -903,6 +991,13 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				continue
 			}
 
+			// Gone: never swept while its directory holds files.
+			if (snapshot === null) {
+				await vanished(entry)
+
+				continue
+			}
+
 			await drop(entry)
 		}
 
@@ -951,7 +1046,11 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (snapshot === null) {
-			await drop(entry, "ifEmpty")
+			await vanished(entry)
+
+			if (entryOf(entry.id) !== undefined && deps.now() - entry.openedAt < WATCH_MS) {
+				watch(entry)
+			}
 
 			return
 		}
@@ -998,16 +1097,27 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	// Whether the copy holds an edit not uploaded (what a sign-out moves to Downloads): a read-only copy's local changes
 	// too. An unreadable copy counts as one.
 	async function unsavedEdit(entry: JournalEntry): Promise<boolean> {
-		try {
-			const snapshot = await deps.lstat(entry.path)
+		return (await unsavedFiles(entry)).length > 0
+	}
 
-			return (
-				snapshot !== null &&
-				((syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed")
-			)
+	// What a sign-out moves of the entry: its copy when it holds an edit, or, when the copy is gone, whatever is left in
+	// its session directory (an app's replacement in progress). An unreadable copy counts as an edit.
+	async function unsavedFiles(entry: JournalEntry): Promise<string[]> {
+		let snapshot: CopySnapshot | null
+
+		try {
+			snapshot = await deps.lstat(entry.path)
 		} catch {
-			return true
+			return [entry.path]
 		}
+
+		if (snapshot === null) {
+			return (await sessionFiles(entry)) ?? []
+		}
+
+		return (syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed"
+			? [entry.path]
+			: []
 	}
 
 	async function release(userId: string): Promise<void> {
@@ -1018,19 +1128,21 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		const entries = journal.entries(userId)
-		const unsaved: JournalEntry[] = []
+		const unsaved = new Map<JournalEntry, string[]>()
 
 		for (const entry of entries) {
-			if (isTempSessionFile(deps.root, entry.path) && (await unsavedEdit(entry))) {
-				unsaved.push(entry)
+			const files = isTempSessionFile(deps.root, entry.path) ? await unsavedFiles(entry) : []
+
+			if (files.length > 0) {
+				unsaved.set(entry, files)
 			}
 		}
 
 		const moved = new Set<string>()
 
-		if (unsaved.length > 0) {
+		if (unsaved.size > 0) {
 			try {
-				const result = await deps.moveToDownloads(unsaved.map(entry => entry.path))
+				const result = await deps.moveToDownloads([...unsaved.values()].flat())
 
 				for (const file of result.moved) {
 					moved.add(file)
@@ -1040,7 +1152,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 					deps.notifyMoved(result.dir)
 				}
 
-				log.info(`open-in-app: ${moved.size} of ${unsaved.length} unsaved copies moved to Downloads`)
+				log.info(`open-in-app: ${moved.size} unsaved files of ${unsaved.size} copies moved to Downloads`)
 			} catch (error) {
 				log.warn(`open-in-app: unsaved copies not moved, kept: ${errorCode(error)}`)
 			}
@@ -1048,7 +1160,9 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 		// A copy that could not be moved keeps its entry, for the user's next sign-in.
 		for (const entry of entries) {
-			if (!unsaved.includes(entry) || moved.has(entry.path)) {
+			const files = unsaved.get(entry)
+
+			if (files === undefined || files.every(file => moved.has(file))) {
 				await drop(entry)
 			}
 		}
@@ -1147,6 +1261,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		},
 		networkBack: retryWaiting,
 		hostRunning: retryWaiting,
+		activated: retryWaiting,
 		waiting,
 		saving: userId => [...lives.values()].filter(live => live.saving && (userId === undefined || live.userId === userId)).length,
 		unsynced: () => {
@@ -1154,9 +1269,18 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				return 0
 			}
 
-			return journal
-				.entries(signedIn)
-				.filter(entry => entry.state === "waiting" || isUnsavedAsk(entry) || lives.get(entry.id)?.saving === true).length
+			// A copy whose watch failed or that is gone with files left beside it may hold an edit nothing saw: counted.
+			return journal.entries(signedIn).filter(entry => {
+				const live = lives.get(entry.id)
+
+				return (
+					entry.state === "waiting" ||
+					isUnsavedAsk(entry) ||
+					live?.saving === true ||
+					live?.unwatched === true ||
+					live?.absent === true
+				)
+			}).length
 		},
 		confirmSignOut: async () => {
 			const userId = await currentUser()
