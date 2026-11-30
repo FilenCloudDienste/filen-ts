@@ -694,7 +694,9 @@ const offlineDirRefSchema = type({
 
 // downloadDirectory: the host creates a free name (keep both). downloadOfflineDirectory: the same, copied from the
 // offline store where it holds `uuid` current, else downloadDirectory. downloadListed: a file of a held listing,
-// written over what is there (temp directories only).
+// written over what is there (temp directories only). downloadStored: the offline store's copy of file `uuid`, never
+// downloaded, written over what is there (temp directories only). uploadFile: under `name` when given, else the local
+// one.
 const transferSpecSchema = type.or(
 	{
 		id: transferIdSchema,
@@ -723,7 +725,21 @@ const transferSpecSchema = type.or(
 		path: absolutePathSchema,
 		"+": "reject"
 	},
-	{ id: transferIdSchema, t: "'uploadFile'", path: absolutePathSchema, parent: sdkRefSchema, "+": "reject" },
+	{
+		id: transferIdSchema,
+		t: "'downloadStored'",
+		uuid: type(DESKTOP_OFFLINE_UUID_RE),
+		path: absolutePathSchema,
+		"+": "reject"
+	},
+	{
+		id: transferIdSchema,
+		t: "'uploadFile'",
+		path: absolutePathSchema,
+		parent: sdkRefSchema,
+		"name?": "0 < string <= 1024",
+		"+": "reject"
+	},
 	{
 		id: transferIdSchema,
 		t: "'uploadDirectory'",
@@ -746,6 +762,7 @@ export function specSdkLength(spec: NativeTransferSpec): number {
 		case "downloadOfflineDirectory":
 			return spec.dir.value.length
 		case "downloadListed":
+		case "downloadStored":
 			return 0
 		case "uploadFile":
 		case "uploadDirectory":
@@ -833,7 +850,7 @@ const storeUuidsSchema = storeUuidSchema.array().moreThanLength(0).atMostLength(
 const transferKindSchema = pinned<DesktopTransferKind>()(type("'file' | 'directory'"))
 
 // A file's whole-life id (napi StableUuid).
-const stableUuidSchema = type("0 < string <= 64")
+export const stableUuidSchema = type("0 < string <= 64")
 
 const markItemFields = {
 	kind: transferKindSchema,
@@ -987,6 +1004,9 @@ const transferEventSchema = type({
 	"error?": transferErrorSchema,
 	// The created File or Dir of an upload, wasm-shaped.
 	"uploaded?": sdkWireSchema,
+	// The uploaded file's uuid and whole-life id, also when `uploaded` was left out.
+	"uploadedUuid?": transferIdSchema,
+	"uploadedStableUuid?": stableUuidSchema,
 	// Where a download landed when the host picked the name.
 	"savedPath?": absolutePathSchema,
 	"+": "reject"

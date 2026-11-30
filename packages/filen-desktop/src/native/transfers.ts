@@ -18,7 +18,9 @@ import {
 	type NativeTreeEntry,
 	LISTING_TTL_MS,
 	SDK_VALUE_MAX_LENGTH,
+	stableUuidSchema,
 	TRANSFER_EVENTS_MAX,
+	transferIdSchema,
 	type TransfersOp
 } from "../shared/nativeProtocol.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
@@ -115,7 +117,13 @@ interface Listing {
 	usedAt: number
 }
 
-type Settled = { uploaded?: string | undefined; savedPath?: string | undefined; outcome?: DesktopTransferOutcome }
+type Settled = {
+	uploaded?: string | undefined
+	uploadedUuid?: string
+	uploadedStableUuid?: string
+	savedPath?: string | undefined
+	outcome?: DesktopTransferOutcome
+}
 
 type Obj = Record<string, unknown>
 
@@ -135,7 +143,7 @@ function count(value: unknown): number {
 }
 
 // What the registry reads off a ubrn File (or SharedFile/LinkedFile): never its keys.
-function fileFacts(file: unknown): { uuid: string; size: number; mtimeMs: number | null } {
+function fileFacts(file: unknown): { uuid: string; stableUuid: string | null; size: number; mtimeMs: number | null } {
 	const record = obj(file)
 
 	if (typeof record["uuid"] !== "string") {
@@ -147,6 +155,7 @@ function fileFacts(file: unknown): { uuid: string; size: number; mtimeMs: number
 
 	return {
 		uuid: record["uuid"],
+		stableUuid: typeof record["stableUuid"] === "string" ? record["stableUuid"] : null,
 		size: count(record["size"]),
 		mtimeMs: typeof modified === "bigint" && modified >= 0n ? Number(modified) : null
 	}
@@ -490,23 +499,19 @@ export function createTransferRegistry(
 		return false
 	}
 
-	async function downloadTo(
+	// `write` fills the staging file `<id>.filendl` beside the target; the file is then put at the target and marked. The
+	// staging file goes when a step fails.
+	async function placeFile(
 		entry: Entry,
-		file: Napi.AnyFile,
 		target: string,
 		conflict: "replace" | "keepBoth",
-		stored: { uuid: string; size: number } | null = null
+		write: (staging: string) => Promise<void>
 	): Promise<string> {
 		const staging = stagingPathOf(target, entry.id)
 
 		try {
 			ensureRunning(entry)
-
-			const offlineFile = deps.offlineFile
-
-			if (stored === null || offlineFile === null || !(await copyStored(entry, offlineFile, stored.uuid, stored.size, staging))) {
-				await client.downloadFileToPath(file, staging, { onUpdate: delta => addBytes(entry, delta) }, entry.future)
-			}
+			await write(staging)
 			// A cancel that landed after the SDK finished but before the commit still wins.
 			ensureRunning(entry)
 			entry.committing = true
@@ -524,6 +529,73 @@ export function createTransferRegistry(
 			})
 
 			throw error
+		}
+	}
+
+	function downloadTo(
+		entry: Entry,
+		file: Napi.AnyFile,
+		target: string,
+		conflict: "replace" | "keepBoth",
+		stored: { uuid: string; size: number } | null = null
+	): Promise<string> {
+		return placeFile(entry, target, conflict, async staging => {
+			const offlineFile = deps.offlineFile
+
+			if (stored === null || offlineFile === null || !(await copyStored(entry, offlineFile, stored.uuid, stored.size, staging))) {
+				await client.downloadFileToPath(file, staging, { onUpdate: delta => addBytes(entry, delta) }, entry.future)
+			}
+		})
+	}
+
+	// The store's copy of `uuid`, never downloaded: one gone from disk is reported to the store and fails localMissing.
+	function copyFromStore(
+		entry: Entry,
+		offlineFile: { path(uuid: string): string; missing(uuid: string): void },
+		uuid: string,
+		target: string
+	): Promise<string> {
+		return placeFile(entry, target, "replace", async staging => {
+			const size = await fs.stat(offlineFile.path(uuid)).then(
+				stat => stat.size,
+				(error: unknown) => {
+					if (obj(error)["code"] !== "ENOENT") {
+						throw error
+					}
+
+					return null
+				}
+			)
+
+			if (size === null) {
+				offlineFile.missing(uuid)
+			} else {
+				resize(entry, size)
+
+				if (await copyStored(entry, offlineFile, uuid, size, staging)) {
+					return
+				}
+			}
+
+			throw new TransferCommitError("localMissing", `${uuid} is not in the offline store`)
+		})
+	}
+
+	// The uploaded file's ids for the settle, each only as the protocol takes it.
+	function uploadedIdsOf(entry: Entry, file: unknown): Pick<Settled, "uploadedUuid" | "uploadedStableUuid"> {
+		let facts: ReturnType<typeof fileFacts>
+
+		try {
+			facts = fileFacts(file)
+		} catch (error) {
+			log.warn(`transfer ${entry.id}: the uploaded file has no uuid: ${error instanceof Error ? error.message : String(error)}`)
+
+			return {}
+		}
+
+		return {
+			...(transferIdSchema.allows(facts.uuid) ? { uploadedUuid: facts.uuid } : {}),
+			...(facts.stableUuid !== null && stableUuidSchema.allows(facts.stableUuid) ? { uploadedStableUuid: facts.stableUuid } : {})
 		}
 	}
 
@@ -672,6 +744,15 @@ export function createTransferRegistry(
 					)
 				}
 			}
+			case "downloadStored": {
+				const offlineFile = deps.offlineFile
+
+				if (offlineFile === null) {
+					throw new TransferCommitError("invalidItem", "no offline store")
+				}
+
+				return { savedPath: await copyFromStore(entry, offlineFile, spec.uuid, spec.path) }
+			}
 			case "downloadDirectory": {
 				const target = dirWithContextOf(spec.dir)
 				const files = directoryFiles(entry)
@@ -751,7 +832,7 @@ export function createTransferRegistry(
 				const file = await client.uploadFile(
 					{
 						parent,
-						name: undefined,
+						name: spec.name,
 						created: undefined,
 						modified: undefined,
 						mime: undefined,
@@ -763,7 +844,7 @@ export function createTransferRegistry(
 					entry.future
 				)
 
-				return { uploaded: envelopeOf(entry, "File", file) }
+				return { uploaded: envelopeOf(entry, "File", file), ...uploadedIdsOf(entry, file) }
 			}
 			case "uploadDirectory": {
 				const parent = parentOf(spec.parent)
@@ -857,6 +938,8 @@ export function createTransferRegistry(
 			outcome,
 			...(error === undefined ? {} : { error }),
 			...(settled.uploaded === undefined ? {} : { uploaded: settled.uploaded }),
+			...(settled.uploadedUuid === undefined ? {} : { uploadedUuid: settled.uploadedUuid }),
+			...(settled.uploadedStableUuid === undefined ? {} : { uploadedStableUuid: settled.uploadedStableUuid }),
 			...(settled.savedPath === undefined ? {} : { savedPath: settled.savedPath })
 		})
 		arm()

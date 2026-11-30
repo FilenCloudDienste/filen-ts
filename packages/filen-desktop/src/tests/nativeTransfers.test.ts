@@ -18,7 +18,7 @@ import type {
 	ManagedFuture,
 	NonRootItem
 } from "@filen/sdk-rs"
-import { type CopyRange, type CopyRangeIo, createCopyRange } from "../native/copyRange.ts"
+import { type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
 import {
@@ -308,6 +308,66 @@ describe("transfer registry", () => {
 		await round()
 
 		expect(parseEnvelope((settled() as { uploaded: string }).uploaded)).toEqual(wasmFile(FILE_UUID, 100_000n))
+	})
+
+	it("the host uploads under spec.name", async () => {
+		const { client, state, registry, settled } = setup()
+		const local = path.resolve("b.txt")
+
+		state.files.add(local)
+		registry.start([{ id: ID, t: "uploadFile", path: local, parent: PARENT_REF, name: "b (edited copy).txt" }])
+		await flush()
+
+		const upload = client.last("uploadFile")
+
+		expect(upload.args[0]).toMatchObject({ name: "b (edited copy).txt" })
+		upload.resolve(ubrnFile())
+		await round()
+
+		expect(settled()).toMatchObject({
+			outcome: "done",
+			uploadedUuid: FILE_UUID,
+			uploadedStableUuid: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+		})
+	})
+
+	it("the settle carries uploadedUuid even when the envelope is too large", async () => {
+		const { client, state, registry, settled, warn } = setup()
+		const local = path.resolve("b.txt")
+		const large = innerOf(ubrnOf("AnyFile.File", wasmFile(FILE_UUID, 10n, "x".repeat(9000)))) as File
+
+		state.files.add(local)
+		registry.start([{ id: ID, t: "uploadFile", path: local, parent: PARENT_REF }])
+		await flush()
+		client.last("uploadFile").resolve(large)
+		await round()
+
+		expect(settled()).toEqual({
+			k: "settled",
+			id: ID,
+			outcome: "done",
+			uploadedUuid: FILE_UUID,
+			uploadedStableUuid: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+		})
+		expect(warn).toHaveBeenCalledWith(`transfer ${ID}: the uploaded File is too large to report`)
+	})
+
+	it("an uploaded file without a stable uuid or a valid uuid reports neither and still settles done", async () => {
+		const { client, state, registry, settled } = setup()
+		const local = path.resolve("b.txt")
+		const file = { ...ubrnFile(), uuid: "not-a-uuid", stableUuid: undefined } as File
+
+		state.files.add(local)
+		registry.start([{ id: ID, t: "uploadFile", path: local, parent: PARENT_REF }])
+		await flush()
+		client.last("uploadFile").resolve(file)
+		await round()
+
+		const event = settled()
+
+		expect(event).toMatchObject({ outcome: "done" })
+		expect(event).not.toHaveProperty("uploadedUuid")
+		expect(event).not.toHaveProperty("uploadedStableUuid")
 	})
 
 	it("counts directory files done and failed and settles completedWithErrors", async () => {
@@ -1410,6 +1470,88 @@ describe("transfer registry: offline file downloads", () => {
 		expect(offlineFile.path).not.toHaveBeenCalled()
 		expect(copyRange).not.toHaveBeenCalled()
 		expect(client.last("downloadFileToPath").args[1]).toBe(at(`${ID}.filendl`))
+	})
+
+	it("downloadStored copies the store file, commits it and quarantines it", async () => {
+		const offlineFile = offlineFileOf()
+		const target = path.resolve("open", "s-abc123", "a.txt")
+		const { client, copyRange, state, registry, quarantine, events, settled } = setup({
+			offlineFile,
+			copyRange: (_source, staging, _signal, onBytes) => {
+				state.files.add(staging)
+				void onBytes(100_000)
+
+				return Promise.resolve()
+			}
+		})
+
+		state.files.add(path.join(STORE, FILE_UUID))
+		state.sizes.set(path.join(STORE, FILE_UUID), 100_000)
+		state.files.add(target)
+		registry.start([{ id: ID, t: "downloadStored", uuid: FILE_UUID, path: target }])
+		await round()
+
+		expect(copyRange).toHaveBeenCalledWith(
+			path.join(STORE, FILE_UUID),
+			path.join(path.dirname(target), `${ID}.filendl`),
+			expect.any(AbortSignal),
+			expect.any(Function)
+		)
+		expect(client.calls).toEqual([])
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "done", savedPath: target })
+		expect(state.files).toEqual(new Set([path.join(STORE, FILE_UUID), target]))
+		expect(quarantine.mark).toHaveBeenCalledWith([target], [])
+		expect(events().find(event => event.k === "progress")).toMatchObject({ size: 100_000, bytes: 100_000 })
+		expect(offlineFile.missing).not.toHaveBeenCalled()
+	})
+
+	it("downloadStored of a copy gone from disk fails localMissing", async () => {
+		const offlineFile = offlineFileOf()
+		const target = path.resolve("open", "s-abc123", "a.txt")
+		const { client, copyRange, state, registry, quarantine, settled } = setup({ offlineFile })
+
+		registry.start([{ id: ID, t: "downloadStored", uuid: FILE_UUID, path: target }])
+		await round()
+
+		expect(copyRange).not.toHaveBeenCalled()
+		expect(client.calls).toEqual([])
+		expect(offlineFile.missing).toHaveBeenCalledWith(FILE_UUID)
+		expect(settled()).toMatchObject({ outcome: "error", error: { code: "localMissing" } })
+		expect(state.files).toEqual(new Set())
+		expect(quarantine.mark).not.toHaveBeenCalled()
+	})
+
+	it("downloadStored of a copy that goes during the copy fails localMissing and removes the staging file", async () => {
+		const offlineFile = offlineFileOf()
+		const target = path.resolve("open", "s-abc123", "a.txt")
+		const { state, registry, settled } = setup({
+			offlineFile,
+			copyRange: (_source, staging) => {
+				state.files.add(staging)
+
+				return Promise.reject(new CopySourceUnusable("ENOENT"))
+			}
+		})
+
+		state.files.add(path.join(STORE, FILE_UUID))
+		state.sizes.set(path.join(STORE, FILE_UUID), 10)
+		registry.start([{ id: ID, t: "downloadStored", uuid: FILE_UUID, path: target }])
+		await round()
+
+		expect(offlineFile.missing).toHaveBeenCalledWith(FILE_UUID)
+		expect(settled()).toMatchObject({ outcome: "error", error: { code: "localMissing" } })
+		expect(state.files).toEqual(new Set([path.join(STORE, FILE_UUID)]))
+	})
+
+	it("downloadStored without a store fails invalidItem", async () => {
+		const { client, copyRange, registry, settled } = setup({ offlineFile: null })
+
+		registry.start([{ id: ID, t: "downloadStored", uuid: FILE_UUID, path: path.resolve("open", "a.txt") }])
+		await round()
+
+		expect(copyRange).not.toHaveBeenCalled()
+		expect(client.calls).toEqual([])
+		expect(settled()).toMatchObject({ outcome: "error", error: { code: "invalidItem" } })
 	})
 
 	it("offline is ignored when the host has no store", async () => {

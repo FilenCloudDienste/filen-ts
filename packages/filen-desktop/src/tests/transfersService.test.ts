@@ -1577,3 +1577,197 @@ describe("transfers service: external rows", () => {
 		expect(service.list().map(row => row.id)).toEqual(pending.ids)
 	})
 })
+
+describe("transfers service: open in app", () => {
+	const UPLOADED_UUID = "8e7f6a5b-4c3d-4e2f-9a1b-9c8d7e6f5a4b"
+	const STABLE_UUID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+	const OPEN_TARGET = path.resolve("open-copies", "s-abc123", "a.txt")
+
+	function watchOf() {
+		return { onSettled: vi.fn() }
+	}
+
+	it("the upload watch hears the settle; the row shows the cloud name", async () => {
+		const { service, disk, sizes, specs, page, sent, host } = setup()
+		const file = path.resolve("open-copies", "s-abc123", "a.txt")
+		const uploadWatch = watchOf()
+
+		disk.set(file, "file")
+		sizes.set(file, 42)
+		service.subscribe(page, true)
+
+		const [id = ""] = started(
+			await service.startUpload({ paths: [file], parent: PARENT, origin: "open", name: "a (edited copy).txt", uploadWatch })
+		)
+
+		expect(specs()).toEqual([{ id, t: "uploadFile", path: file, parent: PARENT.ref, name: "a (edited copy).txt" }])
+		expect(sent.at(-1)).toEqual([
+			{
+				t: "added",
+				transfers: [
+					expect.objectContaining({ origin: "open", name: "a (edited copy).txt", size: 42, revealable: false }) as unknown
+				]
+			}
+		])
+
+		host([{ k: "settled", id, outcome: "done", uploadedUuid: UPLOADED_UUID, uploadedStableUuid: STABLE_UUID }])
+
+		expect(uploadWatch.onSettled.mock.calls).toEqual([
+			[{ id, outcome: "done", uploadedUuid: UPLOADED_UUID, uploadedStableUuid: STABLE_UUID }]
+		])
+	})
+
+	it("a failed open upload tells its watch, keeps no retry record and reports no uploaded ids", async () => {
+		const { service, disk, host } = setup()
+		const file = path.resolve("open-copies", "s-abc123", "a.txt")
+		const uploadWatch = watchOf()
+
+		disk.set(file, "file")
+
+		const [id = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "open", name: "a.txt", uploadWatch }))
+
+		host([{ k: "settled", id, outcome: "error", error: { code: "storageFull", kind: "MaxStorageReached" } }])
+
+		expect(uploadWatch.onSettled.mock.calls).toEqual([
+			[
+				{
+					id,
+					outcome: "error",
+					error: { code: "storageFull", kind: "MaxStorageReached" },
+					uploadedUuid: null,
+					uploadedStableUuid: null
+				}
+			]
+		])
+		expect(await service.retry([id])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+	})
+
+	it("a name with more than one path is invalid", async () => {
+		const { service, disk, supervisor } = setup()
+		const a = path.resolve("up", "a.txt")
+		const b = path.resolve("up", "b.txt")
+
+		disk.set(a, "file")
+		disk.set(b, "file")
+
+		expect(await service.startUpload({ paths: [a, b], parent: PARENT, origin: "open", name: "a.txt" })).toEqual({
+			ok: false,
+			error: { code: "invalidItem" }
+		})
+		expect(await service.startUpload({ paths: [], parent: PARENT, origin: "open", name: "a.txt" })).toEqual({
+			ok: false,
+			error: { code: "invalidItem" }
+		})
+		expect(await service.startUpload({ paths: [a], parent: PARENT, origin: "open", name: "" })).toEqual({
+			ok: false,
+			error: { code: "invalidItem" }
+		})
+		expect(await service.startUpload({ paths: [a], parent: PARENT, origin: "open", name: "x".repeat(1025) })).toEqual({
+			ok: false,
+			error: { code: "invalidItem" }
+		})
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+	})
+
+	it("a name for a directory path skips it", async () => {
+		const { service, disk, supervisor } = setup()
+		const dir = path.resolve("up", "Photos")
+
+		disk.set(dir, "directory")
+
+		expect(await service.startUpload({ paths: [dir], parent: PARENT, origin: "open", name: "Other" })).toEqual({
+			ok: true,
+			value: { status: "started", ids: [], skipped: [0] }
+		})
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+	})
+
+	it("startStoredDownload copies the store's file into the target as a non-revealable open row", async () => {
+		const { service, specs, page, sent, journal, host } = setup()
+		const watch = watchOf()
+
+		service.subscribe(page, true)
+
+		const [id = ""] = started(
+			await service.startStoredDownload({ uuid: FILE_UUID, name: "a.txt", size: 10, target: OPEN_TARGET, watch })
+		)
+
+		expect(specs()).toEqual([{ id, t: "downloadStored", uuid: FILE_UUID, path: OPEN_TARGET }])
+		expect(journal.add).toHaveBeenCalledWith([{ id, dir: path.dirname(OPEN_TARGET), names: [`${id}.filendl`], tree: false }])
+		expect(sent.at(-1)).toEqual([
+			{
+				t: "added",
+				transfers: [
+					expect.objectContaining({
+						direction: "download",
+						kind: "file",
+						origin: "open",
+						name: "a.txt",
+						size: 10,
+						revealable: false
+					}) as unknown
+				]
+			}
+		])
+
+		host([{ k: "settled", id, outcome: "error", error: { code: "localMissing" } }])
+
+		expect(watch.onSettled).toHaveBeenCalledWith({ id, outcome: "error", error: { code: "localMissing" }, path: OPEN_TARGET })
+		expect(await service.retry([id])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+		expect(await service.reveal(id)).toEqual({ ok: false, error: { code: "localMissing" } })
+	})
+
+	it("startStoredDownload refuses a non-store uuid, a relative target, a Windows name with a colon, and no user", async () => {
+		const { service, supervisor } = setup()
+		const request = { uuid: FILE_UUID, name: "a.txt", size: 10, target: OPEN_TARGET, watch: watchOf() }
+		const invalid = { ok: false, error: { code: "invalidItem" } }
+
+		expect(await service.startStoredDownload({ ...request, uuid: "../secret" })).toEqual(invalid)
+		expect(await service.startStoredDownload({ ...request, target: "open/a.txt" })).toEqual(invalid)
+
+		const windows = setup({ platform: "win32" })
+
+		expect(await windows.service.startStoredDownload({ ...request, target: "C:\\Users\\u\\open\\a:b.txt" })).toEqual(invalid)
+		expect(windows.supervisor.callTransfers).not.toHaveBeenCalled()
+
+		const signedOut = setup({ userId: null })
+
+		expect(await signedOut.service.startStoredDownload(request)).toEqual({ ok: false, error: { code: "unauthenticated" } })
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+	})
+
+	it("onSettledDone fires for done rows only", async () => {
+		const { service, disk, host } = setup({ downloadDirectory: FIXED })
+		const listener = vi.fn()
+		const stop = service.onSettledDone(listener)
+		const file = path.resolve("up", "b.txt")
+
+		disk.set(file, "file")
+
+		const [up = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+		const [down = "", other = "", cancelled = ""] = started(
+			await service.startDownload({
+				items: [fileItem(), fileItem("b.txt"), fileItem("c.txt")],
+				destination: { kind: "prefs" },
+				origin: "page"
+			})
+		)
+
+		host([
+			{ k: "settled", id: up, outcome: "done" },
+			{ k: "settled", id: down, outcome: "completedWithErrors" },
+			{ k: "settled", id: other, outcome: "error", error: { code: "unknown" } },
+			{ k: "settled", id: cancelled, outcome: "cancelled" }
+		])
+
+		expect(listener).toHaveBeenCalledOnce()
+
+		stop()
+
+		const [again = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+
+		host([{ k: "settled", id: again, outcome: "done" }])
+
+		expect(listener).toHaveBeenCalledOnce()
+	})
+})

@@ -117,6 +117,7 @@ const SPECS = {
 		path: "/Users/u/Downloads/d"
 	},
 	downloadListed: { id: TRANSFER_ID, t: "downloadListed", listingId: LISTING_ID, index: 3, path: "/tmp/drag/a.txt" },
+	downloadStored: { id: TRANSFER_ID, t: "downloadStored", uuid: LISTING_ID, path: "/tmp/open/s-abc123/a.txt" },
 	uploadFile: { id: TRANSFER_ID, t: "uploadFile", path: "/Users/u/a.txt", parent: DIR_REF },
 	uploadDirectory: { id: TRANSFER_ID, t: "uploadDirectory", path: "/Users/u/d", parent: DIR_REF, name: "d" }
 }
@@ -617,6 +618,29 @@ describe("transfers", () => {
 		expect(accepts(toNativeSchema, call("transfersCancel", { ids: [] }))).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersCancel", { ids: ["x"] }))).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersPause", { ids: [TRANSFER_ID] }))).toBe(false)
+	})
+
+	it("uploadFile accepts a name and refuses an empty one; downloadStored takes a uuid and a path only", () => {
+		expect(spec("uploadFile", { name: "a (edited copy).txt" })).toBe(true)
+		expect(spec("uploadFile", { name: "x".repeat(1024) })).toBe(true)
+		expect(spec("uploadFile", { name: "" })).toBe(false)
+		expect(spec("uploadFile", { name: "x".repeat(1025) })).toBe(false)
+		expect(spec("downloadStored", { uuid: "y" })).toBe(false)
+		expect(spec("downloadStored", { path: "open/a.txt" })).toBe(false)
+		expect(spec("downloadStored", { conflict: "replace" })).toBe(false)
+		expect(spec("downloadStored", { file: FILE_REF })).toBe(false)
+		expect(spec("downloadStored", { offline: true })).toBe(false)
+	})
+
+	it("a settled event carries the uploaded file's uuid and stable uuid", () => {
+		const settled = (extra: Record<string, unknown>) => ({
+			t: "transfers",
+			events: [{ k: "settled", id: TRANSFER_ID, outcome: "done", ...extra }]
+		})
+
+		expect(accepts(fromNativeSchema, settled({ uploadedUuid: LISTING_ID, uploadedStableUuid: "stable-1" }))).toBe(true)
+		expect(accepts(fromNativeSchema, settled({ uploadedUuid: "x" }))).toBe(false)
+		expect(accepts(fromNativeSchema, settled({ uploadedStableUuid: "" }))).toBe(false)
 	})
 
 	it("rejects more than 10000 specs", () => {

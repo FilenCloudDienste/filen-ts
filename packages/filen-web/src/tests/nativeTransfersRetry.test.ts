@@ -145,6 +145,17 @@ describe("native rows' retry payload", () => {
 		expect(row("drag")?.networkFailedAt).toBeUndefined()
 	})
 
+	it("gives an open-in-app row no retry payload and no network flag", () => {
+		failed("save", NETWORK, { origin: "open" })
+		failed("copy", NETWORK, { direction: "download", origin: "open", parentUuid: null })
+
+		for (const id of ["save", "copy"]) {
+			expect(row(id)).toMatchObject({ status: "error" })
+			expect(row(id)?.retry).toBeUndefined()
+			expect(row(id)?.networkFailedAt).toBeUndefined()
+		}
+	})
+
 	it("an SDK failure is connectivity evidence, a host-local one is not", () => {
 		failed("net")
 		failed("local", { code: "localMissing" })

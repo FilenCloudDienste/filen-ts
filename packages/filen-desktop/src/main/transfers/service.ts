@@ -24,6 +24,7 @@ import { CHANNELS, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
 import {
 	type FromNative,
 	LISTING_TTL_MS,
+	type NativeTransferEvent,
 	type NativeTransferSpec,
 	type NativeTreeEntry,
 	sdkValuesFit,
@@ -73,6 +74,19 @@ export interface DownloadSettle {
 	outcome: DesktopTransferOutcome
 	error?: DesktopTransferError
 	path: string | null
+}
+
+// uploadedUuid, uploadedStableUuid: the uploaded file's, when the host reported them (a file upload that settled done).
+export interface UploadSettle {
+	id: string
+	outcome: DesktopTransferOutcome
+	error?: DesktopTransferError
+	uploadedUuid: string | null
+	uploadedStableUuid: string | null
+}
+
+export interface UploadWatch {
+	onSettled(settle: UploadSettle): void
 }
 
 // onTemp: once the host acked a file download, the file the SDK grows: join(dirname(target), fileUuid + ".filendl").
@@ -127,11 +141,26 @@ export interface TransfersService {
 		rows: readonly ExternalRowSpec[]
 		cancel(ids: readonly string[]): void
 	}): ExternalRows
+	// `name`: the cloud name of the one file in `paths` (invalidItem with any other count); a directory path with a name
+	// is skipped.
 	startUpload(request: {
 		paths: readonly string[]
 		parent: DesktopUploadParent
 		origin: DesktopTransferOrigin
+		name?: string
+		uploadWatch?: UploadWatch
 	}): Promise<DesktopTransferResult<DesktopUploadStart>>
+	// The offline store's copy of file `uuid` to exactly `target` (a temp path main made), never downloaded: one row with
+	// origin "open", never revealable, never retried.
+	startStoredDownload(request: {
+		uuid: string
+		name: string
+		size: number
+		target: string
+		watch: DownloadWatch
+	}): Promise<DesktopTransferResult<DesktopTransferStart>>
+	// Called once for every row that settles done; returns the unsubscribe.
+	onSettledDone(listener: () => void): () => void
 	pickUpload(kind: DesktopTransferKind, parent: DesktopUploadParent): Promise<DesktopTransferResult<DesktopTransferStart>>
 	// Failed page rows of the signed-in user run again as new rows, each record taken once. One upload per parent, one
 	// download per destination; `skipped`: indexes of ids without a record, or whose path is gone.
@@ -183,6 +212,7 @@ interface Row {
 	// The host generation that acked the start; null until then.
 	generation: number | null
 	watch: DownloadWatch | undefined
+	uploadWatch: UploadWatch | undefined
 	// The SDK temp a file download grows, reported to watch.onTemp on the ack.
 	temp: string | null
 	reservation: string | null
@@ -211,6 +241,11 @@ const UNAUTHENTICATED = { ok: false, error: { code: "unauthenticated" } } as con
 const INVALID = { ok: false, error: { code: "invalidItem" } } as const
 
 const CANCELED = { ok: true, value: { status: "canceled" } } as const
+
+// The longest cloud name an upload takes (the protocol's uploadFile name).
+const UPLOAD_NAME_MAX = 1024
+
+type HostSettle = Pick<Extract<NativeTransferEvent, { k: "settled" }>, "uploaded" | "uploadedUuid" | "uploadedStableUuid" | "savedPath">
 
 function localPlatformOf(platform: NodeJS.Platform): LocalPlatform {
 	return platform === "win32" || platform === "darwin" ? platform : "linux"
@@ -327,6 +362,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	let signOuts = 0
 	let lastDir: string | null = null
 	let listingTimer: NodeJS.Timeout | undefined
+	const settledDone = new Set<() => void>()
 
 	function push(events: readonly DesktopTransferEvent[]): void {
 		if (events.length === 0) {
@@ -401,9 +437,10 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	}
 
 	// Ends a row and returns its settled event; `savedPath` from the host replaces the planned path.
-	function settle(row: Row, outcome: DesktopTransferOutcome, error?: DesktopTransferError, uploaded?: string, savedPath?: string) {
+	function settle(row: Row, outcome: DesktopTransferOutcome, error?: DesktopTransferError, host: HostSettle = {}) {
 		const id = row.transfer.id
-		const target = savedPath ?? row.path
+		const target = host.savedPath ?? row.path
+		const uploaded = host.uploaded
 
 		forget(row)
 
@@ -424,6 +461,19 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 
 		row.watch?.onSettled({ id, outcome, ...(error === undefined ? {} : { error }), path: target })
+		row.uploadWatch?.onSettled({
+			id,
+			outcome,
+			...(error === undefined ? {} : { error }),
+			uploadedUuid: host.uploadedUuid ?? null,
+			uploadedStableUuid: host.uploadedStableUuid ?? null
+		})
+
+		if (outcome === "done") {
+			for (const listener of settledDone) {
+				listener()
+			}
+		}
 
 		return {
 			t: "settled",
@@ -565,6 +615,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			path: string | null
 			reissue: Reissue | null
 			watch?: DownloadWatch | undefined
+			uploadWatch?: UploadWatch | undefined
 			temp?: string | null
 			reservation?: string | null
 			external?: (ids: readonly string[]) => void
@@ -576,6 +627,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			path: extra.path,
 			generation: null,
 			watch: extra.watch,
+			uploadWatch: extra.uploadWatch,
 			temp: extra.temp ?? null,
 			reservation: extra.reservation ?? null,
 			cancelled: false,
@@ -833,10 +885,17 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		return planned
 	}
 
-	// A row per path that is a file or a directory; `skipped`: the indexes of the rest.
+	// A row per path that is a file or a directory; `skipped`: the indexes of the rest. `name` (one file only) is the
+	// cloud name.
 	async function planUpload(
 		userId: string,
-		request: { paths: readonly string[]; parent: DesktopUploadParent; origin: DesktopTransferOrigin }
+		request: {
+			paths: readonly string[]
+			parent: DesktopUploadParent
+			origin: DesktopTransferOrigin
+			name?: string | undefined
+			uploadWatch?: UploadWatch | undefined
+		}
 	): Promise<{ planned: PlannedRow[]; skipped: number[] }> {
 		const group = randomUUID()
 		const stats = await Promise.all(request.paths.map(target => fs.stat(target)))
@@ -855,6 +914,13 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				return
 			}
 
+			if (directory && request.name !== undefined) {
+				log.warn(`transfers: ${local} not uploaded: a name is for a file`)
+				skipped.push(index)
+
+				return
+			}
+
 			const row = newRow(
 				userId,
 				{
@@ -862,19 +928,29 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 					kind: directory ? "directory" : "file",
 					origin: request.origin,
 					group,
-					name,
+					name: request.name ?? name,
 					parentUuid: request.parent.uuid,
 					size: directory ? 0 : stat.size,
 					revealable: false
 				},
-				{ path: local, reissue: request.origin === "page" ? { direction: "upload", path: local, parent: request.parent } : null }
+				{
+					path: local,
+					reissue: request.origin === "page" ? { direction: "upload", path: local, parent: request.parent } : null,
+					uploadWatch: request.uploadWatch
+				}
 			)
 			const id = row.transfer.id
 
 			planned.push({
 				spec: directory
 					? { id, t: "uploadDirectory", path: local, parent: request.parent.ref, name }
-					: { id, t: "uploadFile", path: local, parent: request.parent.ref },
+					: {
+							id,
+							t: "uploadFile",
+							path: local,
+							parent: request.parent.ref,
+							...(request.name === undefined ? {} : { name: request.name })
+						},
 				row,
 				staging: null
 			})
@@ -887,7 +963,16 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		paths: readonly string[]
 		parent: DesktopUploadParent
 		origin: DesktopTransferOrigin
+		name?: string
+		uploadWatch?: UploadWatch
 	}): Promise<DesktopTransferResult<DesktopUploadStart>> {
+		if (
+			request.name !== undefined &&
+			(request.paths.length !== 1 || request.name.length === 0 || request.name.length > UPLOAD_NAME_MAX)
+		) {
+			return INVALID
+		}
+
 		const user = await supervisor.user()
 
 		if (user === null) {
@@ -904,6 +989,15 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		const result = await begin(user.userId, planned, epoch, `directory ${request.parent.uuid}`)
 
 		return result.ok ? { ok: true, value: { status: "started", ids: result.value, skipped } } : result
+	}
+
+	// An absolute target with no `:` below its root on Windows, where one names an NTFS stream.
+	function usableTarget(target: string): boolean {
+		if (deps.platform !== "win32") {
+			return path.isAbsolute(target)
+		}
+
+		return path.win32.isAbsolute(target) && !target.slice(path.win32.parse(target).root.length).includes(":")
 	}
 
 	async function finishedPath(id: string): Promise<string | null> {
@@ -1112,6 +1206,54 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			idle("listing released", listing.userId)
 		},
 		startUpload,
+		startStoredDownload: async request => {
+			if (!DESKTOP_OFFLINE_UUID_RE.test(request.uuid) || !usableTarget(request.target)) {
+				return INVALID
+			}
+
+			const user = await supervisor.user()
+
+			if (user === null) {
+				return UNAUTHENTICATED
+			}
+
+			const row = newRow(
+				user.userId,
+				{
+					direction: "download",
+					kind: "file",
+					origin: "open",
+					group: randomUUID(),
+					name: request.name,
+					parentUuid: null,
+					size: request.size,
+					revealable: false
+				},
+				{ path: request.target, reissue: null, watch: request.watch }
+			)
+			const id = row.transfer.id
+			const result = await begin(
+				user.userId,
+				[
+					{
+						spec: { id, t: "downloadStored", uuid: request.uuid, path: request.target },
+						row,
+						staging: { id, dir: path.dirname(request.target), names: [stagingName(id)], tree: false }
+					}
+				],
+				signOuts,
+				path.dirname(request.target)
+			)
+
+			return result.ok ? { ok: true, value: { status: "started", ids: result.value } } : result
+		},
+		onSettledDone: listener => {
+			settledDone.add(listener)
+
+			return () => {
+				settledDone.delete(listener)
+			}
+		},
 		retry: async ids => {
 			const user = await supervisor.user()
 
@@ -1363,7 +1505,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 					updates.push({ id: event.id, size: event.size, bytes: event.bytes, files: event.files })
 					row.watch?.onProgress?.(event.id, event.bytes, event.size)
 				} else {
-					settled.push(settle(row, event.outcome, event.error, event.uploaded, event.savedPath))
+					settled.push(settle(row, event.outcome, event.error, event))
 				}
 			}
 
