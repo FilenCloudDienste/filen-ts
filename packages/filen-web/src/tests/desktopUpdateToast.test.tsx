@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 // The desktop app's "Update ready" toast: only main's daily reminder raises it, and it goes with the update.
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { DesktopApp, DesktopUpdateState } from "@filen/shared/desktop"
 
 const { toast } = vi.hoisted(() => ({ toast: Object.assign(vi.fn(), { dismiss: vi.fn() }) }))
@@ -44,6 +44,11 @@ function fakeApp() {
 	}
 }
 
+afterEach(() => {
+	toast.mockClear()
+	toast.dismiss.mockClear()
+})
+
 describe("desktop update toast", () => {
 	it("toasts only on a reminder and drops the toast when the update goes away", () => {
 		const main = fakeApp()
@@ -66,5 +71,35 @@ describe("desktop update toast", () => {
 
 		stop()
 		expect(main.subscribed()).toBe(false)
+	})
+
+	it("drops the toast when a newer version replaces the one it names, without toasting the new one", () => {
+		const main = fakeApp()
+		const stop = followUpdateToast(main.app)
+
+		main.state({ ...idle, ready: "4.0.1" })
+		main.remind("4.0.1")
+		expect(toast).toHaveBeenCalledTimes(1)
+
+		main.state({ ...idle, ready: "4.0.2" })
+		expect(toast.dismiss).toHaveBeenCalledWith(UPDATE_TOAST_ID)
+		expect(toast).toHaveBeenCalledTimes(1)
+
+		stop()
+	})
+
+	it("ignores a held reminder whose version no longer waits", () => {
+		const main = fakeApp()
+		const stop = followUpdateToast(main.app)
+
+		// Withdrawn before the page listened.
+		main.state({ ...idle, ready: null })
+		main.remind("4.0.1")
+		// Replaced before the page listened.
+		main.state({ ...idle, ready: "4.0.2" })
+		main.remind("4.0.1")
+		expect(toast).not.toHaveBeenCalled()
+
+		stop()
 	})
 })

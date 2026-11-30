@@ -16,8 +16,8 @@ import { followUpdateToast } from "@/features/desktop/lib/updateState"
 
 // Desktop-only duties of the authed shell: opening what a clicked chat, contact or open-in-app notification names (the
 // native host raises them, with or without this page), the sync overview, the offline store, the open copies and the
-// sign-out after a revoked session, and the daily reminder to restart into a downloaded update. Mounted by appShell only with the
-// desktop bridge. Renders nothing.
+// sign-out after a revoked session, and the daily reminder to restart into a downloaded update. Mounted by appShell
+// only with the desktop bridge. Renders nothing.
 export function DesktopHost(): null {
 	const navigate = useNavigate()
 

@@ -42,17 +42,25 @@ export function showUpdateReminder(version: string, install: () => void): void {
 
 // The toast comes only with main's reminder (at most daily, while the window is in use); the tray and Settings offer
 // the update meanwhile. It goes once the version it names no longer waits (withdrawn, or replaced by a newer one that
-// waits for its own reminder). Returns the unsubscribe.
+// waits for its own reminder). A reminder the preload held while no page listened is dropped once its version no
+// longer waits. Returns the unsubscribe.
 export function followUpdateToast(app: Pick<DesktopApp, "onUpdateState" | "onUpdateReminder" | "installUpdate">): () => void {
+	let ready: string | null = null
 	let shown: string | null = null
 
 	const unsubscribeState = app.onUpdateState(state => {
-		if (shown !== null && state.ready !== shown) {
+		ready = state.ready
+
+		if (shown !== null && ready !== shown) {
 			shown = null
 			toast.dismiss(UPDATE_TOAST_ID)
 		}
 	})
 	const unsubscribeReminder = app.onUpdateReminder(version => {
+		if (version !== ready) {
+			return
+		}
+
 		shown = version
 		showUpdateReminder(version, () => {
 			app.installUpdate()
