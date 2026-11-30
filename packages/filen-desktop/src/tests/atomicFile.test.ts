@@ -1,9 +1,9 @@
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { atomicFile, type AtomicFileDeps, RENAME_RETRY_DELAYS_MS } from "../main/atomicFile.ts"
+import { atomicFile, type AtomicFileDeps, RENAME_RETRY_DELAYS_MS, writeAtomicSync } from "../main/atomicFile.ts"
 
 let directory: string
 
@@ -75,5 +75,21 @@ describe("atomicFile.write", () => {
 		await atomicFile(file).write(Buffer.from("a"))
 
 		expect(await atomicFile(file).read()).toEqual(Buffer.from("a"))
+	})
+})
+
+describe("writeAtomicSync", () => {
+	it("writeAtomicSync replaces the file and leaves no temp", async () => {
+		const file = path.join(directory, "windowState.json")
+
+		writeAtomicSync(file, Buffer.from("old"))
+		writeAtomicSync(file, Buffer.from("new"))
+
+		expect(await readFile(file, "utf8")).toBe("new")
+		expect(existsSync(`${file}.sync.tmp`)).toBe(false)
+
+		if (process.platform !== "win32") {
+			expect(statSync(file).mode & 0o777).toBe(0o600)
+		}
 	})
 })

@@ -1,3 +1,4 @@
+import { renameSync, rmSync, writeFileSync } from "node:fs"
 import { open, readFile, rename, rm } from "node:fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -92,6 +93,22 @@ export function atomicFile(file: string, deps: AtomicFileDeps = DEFAULT_DEPS): A
 		},
 		remove: () => rm(file, { force: true }),
 		setAside: (suffix = "unreadable") => deps.rename(file, `${file}.${suffix}`)
+	}
+}
+
+// The same, synchronously, for a write that must land before the process exits (no fsync). Its own temp sibling, so it
+// never races an async write of the same file still in flight.
+export function writeAtomicSync(file: string, data: Buffer): void {
+	const temp = `${file}.sync.tmp`
+
+	writeFileSync(temp, data, { mode: 0o600 })
+
+	try {
+		renameSync(temp, file)
+	} catch (error) {
+		rmSync(temp, { force: true })
+
+		throw error
 	}
 }
 
