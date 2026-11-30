@@ -67,7 +67,7 @@ const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs:
 
 const attentionSchema = pinned<JournalAttention>()(
 	type({
-		kind: type.enumerated("fileGone", "parentGone", "storageFull", "refused", "unreadable", "editedCopy", "savedAsVersion"),
+		kind: type.enumerated("fileGone", "parentGone", "storageFull", "refused", "unreadable", "copyMissing", "editedCopy", "savedAsVersion"),
 		copyName: type("0 < string <= 1024").or("null"),
 		at: countSchema,
 		"+": "delete"

@@ -140,7 +140,8 @@ describe("Needs attention", () => {
 				entry("gone", "fileGone", 3),
 				entry("unreadable", "unreadable", 2),
 				entry("copy", "editedCopy", 1, "copy (edited copy).docx"),
-				entry("version", "savedAsVersion", 0, "version (edited copy).docx")
+				entry("version", "savedAsVersion", 0, "version (edited copy).docx"),
+				entry("missing", "copyMissing", -1)
 			]
 		})
 
@@ -157,7 +158,8 @@ describe("Needs attention", () => {
 		expect(buttons(/gone\.docx was removed from Filen/)).toEqual(["Upload to Filen…", "Show in Finder", "Discard"])
 		expect(buttons(/unreadable\.docx could not be read in Filen/)).toEqual(["Upload to Filen…", "Show in Finder", "Discard"])
 		expect(buttons(/so your changes were saved as copy \(edited copy\)\.docx/)).toEqual(["Show in Finder", "Dismiss"])
-		expect(buttons(/saved as a new version of version \(edited copy\)\.docx/)).toEqual(["Show in Finder", "Dismiss"])
+		expect(buttons(/A file named version \(edited copy\)\.docx was already there/)).toEqual(["Show in Finder", "Dismiss"])
+		expect(buttons(/The copy of missing\.docx on this device can no longer be found/)).toEqual(["Dismiss"])
 
 		// Discard asks first; cancelling deletes nothing.
 		fireEvent.click(element(screen.getAllByRole("button", { name: "Discard" })[2]))

@@ -24,13 +24,14 @@ const KIND_KEYS = {
 	storageFull: "transfersAttentionStorageFull",
 	refused: "transfersAttentionRefused",
 	unreadable: "transfersAttentionUnreadable",
+	copyMissing: "transfersAttentionCopyMissing",
 	editedCopy: "transfersAttentionEditedCopy",
 	savedAsVersion: "transfersAttentionSavedAsVersion"
 } as const satisfies Record<DesktopOpenAttentionKind, TransfersKey>
 
-// Already in Filen: the notice only goes.
+// Already in Filen, or no copy left to act on: the notice only goes.
 function saved(kind: DesktopOpenAttentionKind): boolean {
-	return kind === "editedCopy" || kind === "savedAsVersion"
+	return kind === "editedCopy" || kind === "savedAsVersion" || kind === "copyMissing"
 }
 
 function showKey(platform: DesktopPlatform | undefined): TransfersKey {
@@ -112,15 +113,17 @@ export function NeedsAttention() {
 									{t("transfersAttentionUploadTo")}
 								</Button>
 							)}
-							<Button
-								variant="outline"
-								size="sm"
-								onClick={() => {
-									void showAttention(entry.id)
-								}}
-							>
-								{t(showKey(desktopPlatform()))}
-							</Button>
+							{entry.kind === "copyMissing" ? null : (
+								<Button
+									variant="outline"
+									size="sm"
+									onClick={() => {
+										void showAttention(entry.id)
+									}}
+								>
+									{t(showKey(desktopPlatform()))}
+								</Button>
+							)}
 							{entry.kind === "storageFull" || entry.kind === "refused" ? (
 								<Button
 									variant="outline"

@@ -510,9 +510,12 @@ export const transfers = {
 	transfersAttentionUnreadable: "{{name}} could not be read in Filen. Your edits are kept on this device.",
 	/** Needs attention entry — the file changed in Filen while it was open, so the edit was uploaded beside it under a new name (copyName) */
 	transfersAttentionEditedCopy: "{{name}} changed in Filen while it was open, so your changes were saved as {{copyName}}.",
-	/** Needs attention entry — the file changed in Filen while it was open and a file named copyName appeared meanwhile, so the edit became a new version of copyName (earlier versions stay in its version history) */
+	/** Needs attention entry — the edit was uploaded under the name copyName (as an edited copy, or by Upload to Filen…), but a file of that name was already in the directory, so the edit became a new version of it (earlier versions stay in its version history) */
 	transfersAttentionSavedAsVersion:
-		"{{name}} changed in Filen while it was open, so your changes were saved as a new version of {{copyName}}.",
+		"A file named {{copyName}} was already there, so your changes to {{name}} were saved as a new version of it.",
+	/** Needs attention entry — the copy of the file on this computer (and its directory) can no longer be found, so edits not yet saved to Filen cannot be saved; Dismiss removes the entry */
+	transfersAttentionCopyMissing:
+		"The copy of {{name}} on this device can no longer be found, so edits not yet saved to Filen can't be saved.",
 	/** Needs attention button — upload the edited copy as a new file into a directory the user picks */
 	transfersAttentionUploadTo: "Upload to Filen…",
 	/** Directory picker title after Upload to Filen… — where the edited copy of name is uploaded to as a new file */
