@@ -397,6 +397,33 @@ describe("DirectoryListing offline", () => {
 		expect(navigate).toHaveBeenCalledWith({ to: "/offline/$uuid", params: { uuid: testUuid("hit") }, search: { name: "hit" } })
 	})
 
+	it("offline search shows the store hits while the SDK search is still warming or searching", async () => {
+		offline.search.mockResolvedValue({ ok: true, value: [entry({ uuid: "extra", name: "extra.txt", kind: "file" })] })
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "ex", active: true, results: [], total: 0n, status: "warming" }
+		renderListing("drive", "")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["extra"])
+		})
+
+		cleanup()
+		searchState.current = { ...searchState.current, status: "searching-empty" }
+		renderListing("drive", "")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["extra"])
+		})
+		expect(screen.queryByText("Still searching…")).toBeNull()
+
+		// With no store hits, the spinner stays.
+		cleanup()
+		offline.search.mockResolvedValue({ ok: true, value: [] })
+		renderListing("drive", "")
+		await settle()
+		await settle()
+		expect(offlineRowUuids()).toEqual([])
+		expect(screen.getByText("Still searching…")).toBeTruthy()
+	})
+
 	it("inside a marked tree, offline search keeps the store hits below the searched directory", async () => {
 		offline.listDirectory.mockImplementation((uuid: string) =>
 			Promise.resolve({

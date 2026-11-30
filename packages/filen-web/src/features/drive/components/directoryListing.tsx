@@ -1177,7 +1177,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		void navigate({ to: driveRouteIdFor(variant), params: { _splat: splat === "" ? row.uuid : `${splat}/${row.uuid}` } })
 	}
 
-	// Offline, the store's hits stand in for an empty or failed search when it has any.
+	// Offline, the store's hits stand in for an empty, failed or still unsettled search when it has any.
 	function withOfflineSearchHits(node: ReactNode): ReactNode {
 		return offlineSearch ? (
 			<OfflineSearchHits
@@ -1550,13 +1550,16 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 					    from the controls above. */}
 					<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-border/70 bg-background">
 						{search.active ? (
+							// Offline the SDK's search may not settle for minutes: the store's hits, a local read, show meanwhile.
 							search.status === "warming" ? (
-								<LoadingState size="lg" />
+								withOfflineSearchHits(<LoadingState size="lg" />)
 							) : search.status === "searching-empty" ? (
-								<div className="flex flex-1 flex-col items-center justify-center gap-2 overflow-y-auto">
-									<Spinner className="size-5 text-muted-foreground" />
-									<p className="text-sm text-muted-foreground">{t("driveSearchStillSearching")}</p>
-								</div>
+								withOfflineSearchHits(
+									<div className="flex flex-1 flex-col items-center justify-center gap-2 overflow-y-auto">
+										<Spinner className="size-5 text-muted-foreground" />
+										<p className="text-sm text-muted-foreground">{t("driveSearchStillSearching")}</p>
+									</div>
+								)
 							) : search.status === "terminal" ? (
 								withOfflineSearchHits(
 									<div className="flex flex-1 overflow-y-auto">
