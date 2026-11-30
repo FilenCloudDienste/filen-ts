@@ -11,35 +11,15 @@ import type { DriveItem } from "@/features/drive/lib/item"
 import { SETCONFIG_DEBOUNCE_MS } from "@/features/drive/lib/searchStatus.logic"
 import { offlineDirectoryQueryOptions, offlineSearchQueryOptions } from "@/features/offline/queries/offline"
 import { useOfflineEntryRows } from "@/features/offline/hooks/useOfflineEntryRows"
-import type { OfflineListRow } from "@/features/offline/lib/offlineRows"
+import { pathBelow, storedDirectoryPath, type OfflineListRow } from "@/features/offline/lib/offlineRows"
 import { OfflineEntryList } from "@/features/offline/components/offlineEntryList"
 
 // The "Also available offline" heading's height, which the merged list's rows start below.
 const SECTION_HEADING_HEIGHT = 40
 
-// Whether the listing's "hide hidden items" leaves an entry out: a dot name, or one below a dot-named directory of its
-// marked item.
-function hiddenEntry(entry: DesktopOfflineEntry): boolean {
-	return isHiddenName(entry.name) || isHiddenSearchPath(entry.path)
-}
-
-function shownEntries(entries: readonly DesktopOfflineEntry[] | null | undefined, hideHidden: boolean) {
-	return hideHidden && entries !== undefined && entries !== null ? entries.filter(entry => !hiddenEntry(entry)) : entries
-}
-
-// The entries below a stored directory, known from its children (`children`): the same marked item, a path under
-// theirs. A directory with no children has nothing below it.
-function entriesBelow(entries: readonly DesktopOfflineEntry[], children: readonly DesktopOfflineEntry[]): DesktopOfflineEntry[] {
-	const child = children[0]
-
-	if (child === undefined) {
-		return []
-	}
-
-	// A child's path is the directory's, "/" and its name; a marked directory's own path is "".
-	const path = child.path.length > child.name.length ? child.path.slice(0, child.path.length - child.name.length - 1) : ""
-
-	return entries.filter(entry => entry.root === child.root && (path === "" ? entry.path !== "" : entry.path.startsWith(`${path}/`)))
+// The entries below the stored directory at `path` of the marked item `root`, the directory itself left out.
+function entriesBelow(entries: readonly DesktopOfflineEntry[], root: string, path: string): DesktopOfflineEntry[] {
+	return entries.filter(entry => entry.root === root && (path === "" ? entry.path !== "" : entry.path.startsWith(`${path}/`)))
 }
 
 // A Drive directory the listing has no rows for while offline, read from the offline store instead (the directory is
@@ -55,7 +35,11 @@ export function OfflineDirectoryFallback({
 }) {
 	const { t } = useTranslation("drive")
 	const directoryQuery = useQuery(offlineDirectoryQueryOptions(uuid))
-	const rows = useOfflineEntryRows(shownEntries(directoryQuery.data, hideHidden))
+	const entries = directoryQuery.data
+	// A directory's children hide by their own name, as the listing's rows do.
+	const rows = useOfflineEntryRows(
+		hideHidden && entries !== undefined && entries !== null ? entries.filter(entry => !isHiddenName(entry.name)) : entries
+	)
 
 	if (directoryQuery.isError || directoryQuery.data === null) {
 		return (
@@ -84,21 +68,7 @@ function stop(event: SyntheticEvent): void {
 	event.stopPropagation()
 }
 
-// Offline search's second section: the store's entries whose name holds `query`, less the SDK's hits (`hits`); only
-// those below the stored directory `within` when there is one (the searched directory inside a marked tree), else the
-// whole store's. Merged below the hits, it scrolls in their container: `scrollElement` given (even while still null)
-// means merged, starting `scrollMargin` below its top; without it, the section scrolls on its own. With no such entry it
-// shows `fallback` (null when merged). `onOpenDirectory`: a directory hit is about to open (the search ends).
-export function OfflineSearchHits({
-	query,
-	hits,
-	within,
-	hideHidden,
-	onOpenDirectory,
-	scrollElement,
-	scrollMargin,
-	fallback
-}: {
+interface OfflineSearchHitsProps {
 	query: string
 	hits: readonly DriveItem[]
 	within: string | null
@@ -107,29 +77,85 @@ export function OfflineSearchHits({
 	scrollElement?: HTMLElement | null
 	scrollMargin?: number
 	fallback: ReactNode
-}) {
-	const { t } = useTranslation("drive")
-	const navigate = useNavigate()
-	const settledQuery = useDebouncedValue(query.trim(), SETCONFIG_DEBOUNCE_MS)
+}
+
+// Offline search's second section: the store's entries whose name holds `query`, less the SDK's hits (`hits`); only
+// those below the stored directory `within` when there is one (the searched directory inside a marked tree), else the
+// whole store's. Merged below the hits, it scrolls in their container: `scrollElement` given (even while still null)
+// means merged, starting `scrollMargin` below its top; without it, the section scrolls on its own. With no such entry it
+// shows `fallback` (null when merged). `onOpenDirectory`: a directory hit is about to open (the search ends).
+export function OfflineSearchHits(props: OfflineSearchHitsProps) {
+	const settledQuery = useDebouncedValue(props.query.trim(), SETCONFIG_DEBOUNCE_MS)
 	const searchQuery = useQuery({
 		...offlineSearchQueryOptions(settledQuery),
 		enabled: settledQuery.length > 0,
 		placeholderData: keepPreviousData
 	})
-	// The searched directory's children: what tells which entries are below it (a local read, no request).
-	const withinQuery = useQuery({ ...offlineDirectoryQueryOptions(within ?? ""), enabled: within !== null })
-	let entries = searchQuery.data
 
-	if (entries !== undefined && within !== null) {
-		if (withinQuery.status === "pending") {
-			entries = undefined
-		} else if (withinQuery.data !== undefined && withinQuery.data !== null) {
-			entries = entriesBelow(entries, withinQuery.data)
-		}
-		// Not held any more (or unreadable): the whole store's, as outside a marked tree.
+	return props.within === null ? (
+		<OfflineSearchSection
+			{...props}
+			entries={searchQuery.data}
+			path=""
+		/>
+	) : (
+		<OfflineSearchWithin
+			{...props}
+			within={props.within}
+			entries={searchQuery.data}
+		/>
+	)
+}
+
+// The store's hits below the searched directory `within`, told by its children (a local read, no request).
+function OfflineSearchWithin({
+	within,
+	entries,
+	...props
+}: Omit<OfflineSearchHitsProps, "within"> & { within: string; entries: readonly DesktopOfflineEntry[] | undefined }) {
+	const withinQuery = useQuery(offlineDirectoryQueryOptions(within))
+	const children = withinQuery.data
+	let below = entries
+	let path = ""
+
+	if (withinQuery.status === "pending") {
+		below = undefined
+	} else if (entries !== undefined && children !== undefined && children !== null) {
+		const child = children[0]
+
+		path = storedDirectoryPath(children) ?? ""
+		// A directory with no children has nothing below it.
+		below = child === undefined ? [] : entriesBelow(entries, child.root, path)
 	}
+	// Not held any more (or unreadable): the whole store's, as outside a marked tree.
 
-	const rows = useOfflineEntryRows(shownEntries(entries, hideHidden))
+	return (
+		<OfflineSearchSection
+			{...props}
+			entries={below}
+			path={path}
+		/>
+	)
+}
+
+// The section itself over the hits in `entries`, all below the stored path `path` ("" for the whole store or a marked
+// item's own).
+function OfflineSearchSection({
+	entries,
+	path,
+	hits,
+	hideHidden,
+	onOpenDirectory,
+	scrollElement,
+	scrollMargin,
+	fallback
+}: Omit<OfflineSearchHitsProps, "query" | "within"> & { entries: readonly DesktopOfflineEntry[] | undefined; path: string }) {
+	const { t } = useTranslation("drive")
+	const navigate = useNavigate()
+	// Hidden as Drive's own hits are: by a dot name on the way down from the searched directory.
+	const rows = useOfflineEntryRows(
+		hideHidden && entries !== undefined ? entries.filter(entry => !isHiddenSearchPath(pathBelow(entry, path))) : entries
+	)
 	const shown = new Set<string>()
 
 	for (const hit of hits) {

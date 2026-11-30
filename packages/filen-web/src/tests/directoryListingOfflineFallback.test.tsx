@@ -337,6 +337,39 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["doc"])
 		})
+
+		// Inside a hidden directory its children show: they hide by their own name, as the listing's rows do.
+		cleanup()
+		offline.listDirectory.mockResolvedValue({
+			ok: true,
+			value: [entry({ uuid: "doc", name: "Doc.txt", kind: "file", parentUuid: "inner", path: ".config/Doc.txt" })]
+		})
+		renderListing("drive", "marked/inner")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["doc"])
+		})
+	})
+
+	it("offline search inside a hidden directory hides only by the path below it", async () => {
+		hiddenPref.current = true
+		offline.listDirectory.mockResolvedValue({
+			ok: true,
+			value: [entry({ uuid: "child", name: "Child", kind: "directory", parentUuid: "inner", path: ".config/Child" })]
+		})
+		offline.search.mockResolvedValue({
+			ok: true,
+			value: [
+				entry({ uuid: "shown", name: "note", kind: "file", path: ".config/Child/note" }),
+				entry({ uuid: "dotted", name: "note", kind: "file", path: ".config/.cache/note" }),
+				entry({ uuid: "dotname", name: ".note", kind: "file", path: ".config/.note" })
+			]
+		})
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "note", active: true, results: [], total: 0n, status: "settled" }
+		renderListing("drive", "marked/inner")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["shown"])
+		})
 	})
 
 	it("offline outside any marked tree shows Unavailable offline", async () => {
@@ -371,6 +404,8 @@ describe("DirectoryListing offline", () => {
 			expect(offlineRowUuids()).toEqual(["extra"])
 		})
 		expect(offline.search).toHaveBeenCalledWith("ex", expect.any(Number))
+		// Outside a marked tree no directory is read for the scope, not even a disabled empty one.
+		expect(client.getQueryCache().findAll({ queryKey: ["offline", "directory"] })).toEqual([])
 		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("hit")])
 
 		// The second section follows the listbox in its scroller, its rows below the hits (40), its heading (40) and its

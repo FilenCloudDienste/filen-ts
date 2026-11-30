@@ -83,3 +83,20 @@ export function offlineRowsOfEntries(
 		}))
 	)
 }
+
+// A stored directory's path in its marked item ("" for the marked directory itself), read off its children (`children`):
+// a child's path is the directory's, "/" and its name. null for a directory with no children, which tell nothing.
+export function storedDirectoryPath(children: readonly DesktopOfflineEntry[]): string | null {
+	const child = children[0]
+
+	if (child === undefined) {
+		return null
+	}
+
+	return child.path.length > child.name.length ? child.path.slice(0, child.path.length - child.name.length - 1) : ""
+}
+
+// An entry's path below the stored directory at `path` in the same marked item ("" for the marked item itself).
+export function pathBelow(entry: DesktopOfflineEntry, path: string): string {
+	return path === "" ? entry.path : entry.path.slice(path.length + 1)
+}
