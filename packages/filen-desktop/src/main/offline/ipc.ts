@@ -1,0 +1,49 @@
+import { type } from "arktype"
+import { DESKTOP_OFFLINE_SEARCH_MAX, type DesktopOfflineMarkItem, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
+import { CHANNELS, type OfflineCall, offlineChannel, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
+import { markItemSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
+import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
+import type { OfflineService } from "./service.ts"
+
+// What one call may carry, as the host's own limits: TRANSFER_ITEMS_MAX items or uuids, SDK values of 16 MiB together.
+// An empty list is answered by the service without the host.
+
+// The value alone, like the host's markItemsFit, so a passing check stays fast.
+function markItemsFit(items: DesktopOfflineMarkItem[]): boolean {
+	return sdkValuesFit(items, item => item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length))
+}
+
+const markItemsSchema = markItemSchema.array().atMostLength(TRANSFER_ITEMS_MAX).narrow(markItemsFit)
+
+const uuidSchema = type("string.uuid")
+
+const uuidsSchema = uuidSchema.array().atMostLength(TRANSFER_ITEMS_MAX)
+
+const querySchema = type.string.moreThanLength(0).atMostLength(OFFLINE_QUERY_MAX)
+
+const limitSchema = type.number.divisibleBy(1).atLeast(1).atMost(DESKTOP_OFFLINE_SEARCH_MAX)
+
+const call = checkedCalls<OfflineService>("offline")
+
+const CALLS: Record<OfflineCall, CheckedCall<OfflineService>> = {
+	mark: call(type([markItemsSchema]), (service, _page, [items]) => service.mark(items)),
+	unmark: call(type([uuidsSchema]), (service, _page, [uuids]) => service.unmark(uuids)),
+	items: call(type([]), service => service.items()),
+	listDirectory: call(type([uuidSchema]), (service, _page, [uuid]) => service.listDirectory(uuid)),
+	search: call(type([querySchema, limitSchema]), (service, _page, [query, limit]) => service.search(query, limit)),
+	syncNow: call(type([]), service => service.syncNow()),
+	retry: call(type([uuidsSchema]), (service, _page, [uuids]) => service.retry(uuids)),
+	removeAll: call(type([]), service => service.removeAll())
+}
+
+// Every offline request answers the app's own top-level document only, with arguments checked before the service sees
+// them.
+export function registerOfflineIpc(ipc: IpcMain, service: OfflineService, trusted: (senderUrl: string | undefined) => boolean): void {
+	registerCalls(ipc, CALLS, offlineChannel, service, trusted)
+
+	ipc.on(CHANNELS.offlineSubscribe, (event, on) => {
+		if (trusted(event.senderFrame?.url) && typeof on === "boolean") {
+			service.subscribe(pageOf(event.sender), on)
+		}
+	})
+}

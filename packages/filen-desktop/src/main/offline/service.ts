@@ -92,6 +92,8 @@ function append(into: DesktopOfflineUuids, from: DesktopOfflineUuids): void {
 export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 	const { supervisor, transfers, log } = deps
 	const pages = new Map<number, Page>()
+	// Pages whose subscribe waits for the signed-in user; they join `pages` with their snapshot, so it comes first.
+	const joining = new Map<number, object>()
 	const writes = serialQueue()
 	// The signed-in user's store as the host last reported it; null before any round or after a sign-out.
 	let mirror: { userId: string; status: DesktopOfflineStatus; sets: Mirror } | null = null
@@ -429,15 +431,33 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		subscribe: (page, on) => {
 			if (!on) {
 				pages.delete(page.id)
+				joining.delete(page.id)
 
 				return
 			}
 
-			pages.set(page.id, page)
-			send({ t: "snapshot", status: mirror?.status ?? IDLE_STATUS, local: local() }, [page])
+			const ticket = {}
+
+			joining.set(page.id, ticket)
+			void signedIn()
+				.catch(() => null)
+				.then(userId => {
+					if (joining.get(page.id) !== ticket) {
+						return
+					}
+
+					joining.delete(page.id)
+					pages.set(page.id, page)
+
+					// Only the signed-in user's store: a mirror another user left is never shown.
+					const own = userId !== null && mirror?.userId === userId ? mirror : null
+
+					send({ t: "snapshot", status: own?.status ?? IDLE_STATUS, local: own === null ? emptyUuids() : local() }, [page])
+				})
 		},
 		pageGone: pageId => {
 			pages.delete(pageId)
+			joining.delete(pageId)
 		},
 		nativeEvent: (message, userId) => {
 			// A host never changes the kind or the user mid-round; one that did is dropped, not mixed in.

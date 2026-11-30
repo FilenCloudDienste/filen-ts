@@ -3,6 +3,7 @@ import type {
 	DesktopDrag,
 	DesktopFileProvider,
 	DesktopMounts,
+	DesktopOffline,
 	DesktopSessionRead,
 	DesktopSync,
 	DesktopTransfers
@@ -64,6 +65,7 @@ export const CHANNELS = {
 	transfersSubscribe: "transfers:subscribe",
 	// Payload: DesktopTransferEvent[], what one host round (or one service step) changed, in order.
 	transfersEvents: "transfers:events",
+	offlineSubscribe: "offline:subscribe",
 	// Payload: one DesktopOfflineEvent.
 	offlineEvents: "offline:events",
 	dragSubscribe: "drag:subscribe",
@@ -166,6 +168,24 @@ export const TRANSFER_ITEMS_MAX = 10_000
 
 export function transfersChannel(call: TransfersCall): string {
 	return `transfers:call:${call}`
+}
+
+// The offline bridge's requests, each answered on its own channel (offlineChannel); `onEvents` is the subscribe channel.
+export const OFFLINE_CALLS = [
+	"mark",
+	"unmark",
+	"items",
+	"listDirectory",
+	"search",
+	"syncNow",
+	"retry",
+	"removeAll"
+] as const satisfies readonly (keyof DesktopOffline)[]
+
+export type OfflineCall = (typeof OFFLINE_CALLS)[number]
+
+export function offlineChannel(call: OfflineCall): string {
+	return `offline:call:${call}`
 }
 
 // The drag-out bridge's requests, each answered on its own channel (dragChannel); `onState` listens on dragState.

@@ -146,6 +146,7 @@ import { createMountsService } from "./mounts/service.ts"
 import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
+import { registerOfflineIpc } from "./offline/ipc.ts"
 import { offlineRoot } from "./offline/paths.ts"
 import { createOfflineService } from "./offline/service.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
@@ -2690,6 +2691,7 @@ if (!instanceLock.held) {
 	registerSyncIpc(ipcMain, syncService, isTrustedUrl)
 	registerMountsIpc(ipcMain, mountsService, isTrustedUrl)
 	registerTransfersIpc(ipcMain, transfersService, isTrustedUrl)
+	registerOfflineIpc(ipcMain, offlineService, isTrustedUrl)
 	registerDragOutIpc(ipcMain, dragOut, isTrustedUrl)
 	registerAssistantIpc(ipcMain, assistantService, isTrustedUrl)
 	registerFileProviderIpc(ipcMain, fileProvider, isTrustedUrl)

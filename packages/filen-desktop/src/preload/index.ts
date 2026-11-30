@@ -11,6 +11,7 @@ import type {
 	DesktopMountsOverview,
 	DesktopMountsStats,
 	DesktopNotificationTarget,
+	DesktopOfflineEvent,
 	DesktopPlatform,
 	DesktopSyncActivity,
 	DesktopSyncOverview,
@@ -33,6 +34,8 @@ import {
 	type MountsCall,
 	mountsChannel,
 	type MountsSubscription,
+	type OfflineCall,
+	offlineChannel,
 	type SessionRead,
 	type SyncCall,
 	syncChannel,
@@ -42,6 +45,7 @@ import {
 } from "../shared/channels.ts"
 import { createDragStates } from "./dragStates.ts"
 import { createExplorerCommandRelay } from "./explorerCommands.ts"
+import { createListenerSet } from "./listenerSet.ts"
 import { skippedFileIndexes } from "./skippedIndexes.ts"
 import { directoryRootOf, uploadInCalls, uploadPaths } from "./uploadPaths.ts"
 
@@ -241,6 +245,25 @@ ipcRenderer.on(CHANNELS.transfersEvents, (_event, events: DesktopTransferEvent[]
 
 function transfersInvoke(call: TransfersCall, ...args: unknown[]): Promise<never> {
 	return ipcRenderer.invoke(transfersChannel(call), ...args) as Promise<never>
+}
+
+// Main streams offline events while the page listens and answers each subscribe with a snapshot of the signed-in
+// user's store; a listener that joins later asks again, so it gets one too.
+const offlineListeners = createListenerSet<DesktopOfflineEvent>(
+	on => {
+		ipcRenderer.send(CHANNELS.offlineSubscribe, on)
+	},
+	() => {
+		ipcRenderer.send(CHANNELS.offlineSubscribe, true)
+	}
+)
+
+ipcRenderer.on(CHANNELS.offlineEvents, (_event, event: DesktopOfflineEvent) => {
+	offlineListeners.emit(event)
+})
+
+function offlineInvoke(call: OfflineCall, ...args: unknown[]): Promise<never> {
+	return ipcRenderer.invoke(offlineChannel(call), ...args) as Promise<never>
 }
 
 // Main sends drag states while the page listens, each to the page that prepared the id; it replays the live ones on
@@ -637,6 +660,17 @@ const bridge: DesktopBridge = {
 		reveal: id => transfersInvoke("reveal", id),
 		open: id => transfersInvoke("open", id),
 		chooseDownloadDirectory: () => transfersInvoke("chooseDownloadDirectory")
+	},
+	offline: {
+		mark: items => offlineInvoke("mark", items),
+		unmark: uuids => offlineInvoke("unmark", uuids),
+		items: () => offlineInvoke("items"),
+		listDirectory: uuid => offlineInvoke("listDirectory", uuid),
+		search: (query, limit) => offlineInvoke("search", query, limit),
+		syncNow: () => offlineInvoke("syncNow"),
+		retry: uuids => offlineInvoke("retry", uuids),
+		removeAll: () => offlineInvoke("removeAll"),
+		onEvents: callback => offlineListeners.add(callback)
 	},
 	drag: {
 		prepare: request => dragInvoke("prepare", { items: request.items }),

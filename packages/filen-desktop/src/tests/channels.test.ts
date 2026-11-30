@@ -1,3 +1,4 @@
+import type { DesktopOffline } from "@filen/shared/desktop"
 import { describe, expect, it } from "vitest"
 import {
 	CHANNELS,
@@ -7,6 +8,8 @@ import {
 	fileProviderChannel,
 	MOUNTS_CALLS,
 	mountsChannel,
+	OFFLINE_CALLS,
+	offlineChannel,
 	SYNC_CALLS,
 	syncChannel,
 	TRANSFERS_CALLS,
@@ -21,11 +24,30 @@ describe("channels", () => {
 			...MOUNTS_CALLS.map(mountsChannel),
 			...FILE_PROVIDER_CALLS.map(fileProviderChannel),
 			...TRANSFERS_CALLS.map(transfersChannel),
-			...DRAG_CALLS.map(dragChannel)
+			...DRAG_CALLS.map(dragChannel),
+			...OFFLINE_CALLS.map(offlineChannel)
 		]
 
 		expect(DRAG_CALLS).toEqual(["prepare", "begin", "release"])
 		expect(CHANNELS.dragState).toBe("drag:state")
 		expect(new Set(names).size).toBe(names.length)
+	})
+
+	it("OFFLINE_CALLS names every DesktopOffline method but onEvents", () => {
+		const methods: Record<Exclude<keyof DesktopOffline, "onEvents">, true> = {
+			mark: true,
+			unmark: true,
+			items: true,
+			listDirectory: true,
+			search: true,
+			syncNow: true,
+			retry: true,
+			removeAll: true
+		}
+
+		expect([...OFFLINE_CALLS].sort()).toEqual(Object.keys(methods).sort())
+		expect(offlineChannel("mark")).toBe("offline:call:mark")
+		expect(CHANNELS.offlineSubscribe).toBe("offline:subscribe")
+		expect(CHANNELS.offlineEvents).toBe("offline:events")
 	})
 })

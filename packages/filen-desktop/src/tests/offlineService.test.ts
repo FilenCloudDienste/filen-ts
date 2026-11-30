@@ -280,6 +280,7 @@ describe("offline service: rounds", () => {
 
 		await service.hasItems("1")
 		service.subscribe(page, true)
+		await flush()
 		expect(events).toEqual([{ t: "snapshot", status: IDLE, local: uuids() }])
 
 		host({ snapshot: true, final: false, status, added: uuids({ files: [FILE] }) })
@@ -311,6 +312,7 @@ describe("offline service: rounds", () => {
 		const late: unknown[] = []
 
 		service.subscribe({ id: 4, send: (_channel, payload) => late.push(payload) }, true)
+		await flush()
 		expect(late).toEqual([{ t: "snapshot", status: next, local: uuids({ files: [OTHER], directories: [DIR], roots: [DIR] }) }])
 
 		service.pageGone(page.id)
@@ -324,6 +326,7 @@ describe("offline service: rounds", () => {
 
 		await service.hasItems("1")
 		service.subscribe(page, true)
+		await flush()
 		host({ status: { ...IDLE, items: 5 }, final: false, added: uuids({ roots: [DIR] }) })
 		host({ status: { ...IDLE, items: 1 } })
 
@@ -335,6 +338,7 @@ describe("offline service: rounds", () => {
 
 		await service.hasItems("1")
 		service.subscribe(page, true)
+		await flush()
 		host({ snapshot: true, final: false, added: uuids({ files: [FILE] }) })
 		service.hostReset()
 		// The new host's first message starts a round of its own.
@@ -349,6 +353,7 @@ describe("offline service: rounds", () => {
 
 		await service.hasItems("1")
 		service.subscribe(page, true)
+		await flush()
 		host({ final: false, added: uuids({ files: [FILE] }) })
 		host({ snapshot: true, added: uuids({ files: [OTHER] }) })
 		expect(events.at(-1)).toEqual({ t: "snapshot", status: IDLE, local: uuids({ files: [OTHER] }) })
@@ -364,6 +369,7 @@ describe("offline service: rounds", () => {
 		const { service, page, events, host } = setup()
 
 		service.subscribe(page, true)
+		await flush()
 		host({ snapshot: true, added: uuids({ files: [FILE] }) })
 		expect(events).toHaveLength(1)
 		host({ added: uuids({ files: [OTHER] }) })
@@ -412,6 +418,47 @@ describe("offline service: rounds", () => {
 		expect(supervisor.callOffline).not.toHaveBeenCalled()
 	})
 
+	it("a subscriber gets only the signed-in user's store, and its snapshot comes first", async () => {
+		const { service, page, events, host, supervisor } = setup()
+
+		await service.hasItems("1")
+		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ roots: [DIR], files: [FILE] }) })
+		await flush()
+
+		// Another user signed in; the mirror is still the first user's.
+		supervisor.user.mockImplementation(() => Promise.resolve({ userId: "2" }))
+		service.subscribe(page, true)
+		// A round before the snapshot was sent reaches the page only through it.
+		host({ status: { ...IDLE, items: 1 }, added: uuids({ files: [OTHER] }) })
+		expect(events).toEqual([])
+		await flush()
+		expect(events).toEqual([{ t: "snapshot", status: IDLE, local: uuids() }])
+
+		// Signed out: nothing either.
+		supervisor.user.mockImplementation(() => Promise.resolve(null))
+		service.subscribe({ id: 4, send: (_channel, payload) => events.push(payload as DesktopOfflineEvent) }, true)
+		await flush()
+		expect(events.at(-1)).toEqual({ t: "snapshot", status: IDLE, local: uuids() })
+	})
+
+	it("an unsubscribe before the snapshot was sent leaves the page out", async () => {
+		const { service, page, events, host } = setup()
+
+		await service.hasItems("1")
+		service.subscribe(page, true)
+		service.subscribe(page, false)
+		await flush()
+		host({ snapshot: true, added: uuids({ files: [FILE] }) })
+		await flush()
+
+		expect(events).toEqual([])
+
+		service.subscribe(page, true)
+		service.pageGone(page.id)
+		await flush()
+		expect(events).toEqual([])
+	})
+
 	it("signedOut clears the mirror and the cached status", async () => {
 		const { service, page, events, host, statusReads } = setup({ status: '{"version":1,"hasItems":true}' })
 
@@ -422,6 +469,7 @@ describe("offline service: rounds", () => {
 
 		expect(service.localPath(FILE)).toBeNull()
 		service.subscribe(page, true)
+		await flush()
 		expect(events).toEqual([{ t: "snapshot", status: IDLE, local: uuids() }])
 		await service.hasItems("1")
 		expect(statusReads).toHaveBeenCalledTimes(2)
