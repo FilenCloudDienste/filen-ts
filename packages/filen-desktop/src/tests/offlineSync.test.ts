@@ -1022,11 +1022,12 @@ describe("change detection", () => {
 
 		offline.syncNow()
 		await until(() => offline.items().some(item => item.uuid === next.uuid), "adopted")
+		// The old copy is removed after the store stops naming it, so the item swap alone does not mean it is gone.
+		await until(() => stored(old.uuid) === null, "old copy removed")
 		await settle()
 
 		expect(methods(sync, base)).toEqual(["listSharedDir"])
 		expect(stored(next.uuid)).toBe(content(next))
-		expect(stored(old.uuid)).toBeNull()
 		expect(offline.items()[0]?.stableUuid).toBeNull()
 	})
 
