@@ -85,7 +85,8 @@ import {
 	type LockEvent,
 	type LockId
 } from "@filen/sdk-rs"
-import { offlineFilesApi } from "@/workers/offlineFiles"
+import { offlineFiles, offlineFilesApi } from "@/workers/offlineFiles"
+import { readLocalRange } from "@/workers/localRead"
 import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import {
@@ -650,9 +651,55 @@ function linkThumbSweeper(tab: string): StoreCapSweeper {
 	return sweeper
 }
 
+// One range of a file's decrypted bytes, read through `c`.
+type FileRangeRead = (
+	c: Pick<Client, "downloadFileToWriter">,
+	file: AnyFile,
+	start: number,
+	end: number,
+	signal: AbortSignal,
+	progress?: PreviewProgress
+) => Promise<Uint8Array>
+
+// readRemoteRange for a session's file, from the desktop offline store's copy when it holds one: the same bytes, with
+// no download or decrypt. A copy the route does not serve, or a read that failed short of an abort, leaves the set and
+// is read through the SDK once. Anonymous reads (public links, linked items) never come here.
+async function readFileRange(
+	c: Pick<Client, "downloadFileToWriter">,
+	file: AnyFile,
+	start: number,
+	end: number,
+	signal: AbortSignal,
+	progress?: PreviewProgress
+): Promise<Uint8Array> {
+	if (offlineFiles.has(file.uuid)) {
+		try {
+			const local = await readLocalRange(fetch, file.uuid, start, end, signal, progress)
+
+			if (local !== null) {
+				return local
+			}
+		} catch (error) {
+			if (signal.aborted) {
+				throw error
+			}
+
+			log.warn("sdk.worker", "stored copy unreadable; reading through the SDK", error)
+		}
+
+		offlineFiles.delete(file.uuid)
+
+		if (progress !== undefined) {
+			progress.received = 0
+		}
+	}
+
+	return await readRemoteRange(c, file, start, end, signal, progress)
+}
+
 // One range of a file's decrypted bytes, written straight into a buffer of the known size. `progress`
 // tracks how much has landed, for a caller that decides on it whether a cancel is still worth it.
-async function readFileRange(
+async function readRemoteRange(
 	c: Pick<Client, "downloadFileToWriter">,
 	file: AnyFile,
 	start: number,
@@ -688,16 +735,17 @@ async function readFileRange(
 	return offset === out.length ? out : out.subarray(0, offset)
 }
 
-// One tier of a video's probe through `c`'s range reads. Its progress counts block downloads against the
+// One tier of a video's probe through `read` on `c`. Its progress counts block downloads against the
 // walk's current budget, which the walk raises as it learns the header's size, for
 // cancelPreviewDownloadUnlessFinishing.
 function probeWith(
+	read: FileRangeRead,
 	c: Pick<Client, "downloadFileToWriter">,
 	file: AnyFile,
 	tier: ProbeTier,
 	previewToken: string
 ): Promise<VideoProbe | null> {
-	return probeRead(Number(file.size), (start, end, signal) => readFileRange(c, file, start, end, signal), tier, previewToken)
+	return probeRead(Number(file.size), (start, end, signal) => read(c, file, start, end, signal), tier, previewToken)
 }
 
 // probeWith over any `size`-byte source's range reads.
@@ -762,9 +810,9 @@ function exposeTrackedRangePort(port: MessagePort, read: AbortableReadRange, lif
 	)
 }
 
-function fileReadClient(c: () => Pick<Client, "downloadFileToWriter">, release?: () => void): FileReadClient {
+function fileReadClient(read: FileRangeRead, c: () => Pick<Client, "downloadFileToWriter">, release?: () => void): FileReadClient {
 	return {
-		readRange: (file, start, end, signal) => readFileRange(c(), file, start, end, signal),
+		readRange: (file, start, end, signal) => read(c(), file, start, end, signal),
 		release: () => {
 			release?.()
 		}
@@ -777,12 +825,13 @@ const originDeps: OriginSourceDeps = {
 		requireClient()
 
 		// Checked again on every read, so one after sign-out fails at once instead of reaching a freed handle.
-		return fileReadClient(requireClient)
+		return fileReadClient(readFileRange, requireClient)
 	},
 	linked: () => {
 		const unauth = linkedUnauthClient()
 
 		return fileReadClient(
+			readRemoteRange,
 			() => unauth,
 			() => {
 				unauth.free()
@@ -2727,7 +2776,7 @@ const api = {
 			registerPreviewAbort(previewToken, controller)
 			previewProgress.set(previewToken, progress)
 			try {
-				const bytes = await readFileRange(unauth, file, 0, progress.total, controller.signal, progress)
+				const bytes = await readRemoteRange(unauth, file, 0, progress.total, controller.signal, progress)
 				return Comlink.transfer(bytes, [bytes.buffer])
 			} finally {
 				previewAborts.delete(previewToken)
@@ -2741,7 +2790,7 @@ const api = {
 			const controller = new AbortController()
 			registerPreviewAbort(previewToken, controller)
 			try {
-				const bytes = await readFileRange(unauth, file, start, end, controller.signal)
+				const bytes = await readRemoteRange(unauth, file, start, end, controller.signal)
 				return Comlink.transfer(bytes, [bytes.buffer])
 			} finally {
 				if (previewAborts.get(previewToken) === controller) {
@@ -2753,7 +2802,7 @@ const api = {
 	// The anon mirror of readVideoProbe below: one tier of a linked video's probe, for the public-link
 	// preview's playback ladder.
 	async readLinkedVideoProbeAnon(file: AnyFile, tier: ProbeTier, previewToken: string): Promise<VideoProbe | null> {
-		return withLinkedUnauth(unauth => probeWith(unauth, file, tier, previewToken))
+		return withLinkedUnauth(unauth => probeWith(readRemoteRange, unauth, file, tier, previewToken))
 	},
 	// The anon mirror of openRangePort below: serves a linked file's ranges to the remux worker, so a
 	// logged-out visitor streams media through MediaSource (the service worker's bundle has no
@@ -3194,7 +3243,7 @@ const api = {
 	// or cancelled download throws. Cancelled through cancelPreviewDownload(previewToken), like the other
 	// preview reads. The uuid keeps the call shape of readAudioMetadata, whose caller keys by it too.
 	readVideoProbe(file: AnyFile, _uuid: string, tier: ProbeTier, previewToken: string): Promise<VideoProbe | null> {
-		return probeWith(requireClient(), file, tier, previewToken)
+		return probeWith(readFileRange, requireClient(), file, tier, previewToken)
 	},
 	// Persists an artwork image (features/videos/lib/artwork.ts) in the Videos art store, under its own cap.
 	async storeArt(key: string, bytes: Uint8Array): Promise<void> {

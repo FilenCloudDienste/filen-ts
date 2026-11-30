@@ -3,6 +3,7 @@ import type { AnyFile, JsClientConfig } from "@filen/sdk-rs"
 import ThumbnailWorker from "@/workers/thumbnail.worker.ts?worker"
 import type { ThumbnailWorkerApi } from "@/workers/thumbnail.worker"
 import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
+import type { RawPreviewResult } from "@/features/preview/lib/rawPreview.logic"
 import { sdkApi } from "@/lib/sdk/client"
 import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
 import { onSessionEpoch, sessionEpoch } from "@/lib/sdk/sessionEpoch"
@@ -271,6 +272,12 @@ export const thumbnailSdk = {
 	): Promise<SdkThumbnailResult | { type: "notImage" }> =>
 		run<SdkThumbnailResult | { type: "notImage" }>(true, remote =>
 			earlyCancels.take(token) ? Promise.reject(cancelled()) : remote.makeArtFromRange(file, range, size, token)
+		),
+	// A stored RAW's embedded preview from its local copy, offline; null when the copy is not served or unreadable (the
+	// caller reads through the SDK then). Needs no session. Cancelled by `token` through cancel().
+	makeLocalRawPreview: (uuid: string, size: number, token: string): Promise<RawPreviewResult | null> =>
+		run<RawPreviewResult | null>(false, remote =>
+			earlyCancels.take(token) ? Promise.reject(cancelled()) : remote.makeLocalRawPreview(uuid, size, token)
 		),
 	cancel: (token: string): void => {
 		const handle = live

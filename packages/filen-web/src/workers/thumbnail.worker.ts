@@ -3,7 +3,11 @@ import { UnauthClient, type AnyFile, type Client, type JsClientConfig, type Stri
 import { asByteStream, imageSniffStream } from "@/lib/media/imageSniff"
 import { toErrorDTO } from "@/lib/sdk/errors"
 import { EarlyCancels } from "@/workers/earlyCancels"
-import { offlineFilesApi } from "@/workers/offlineFiles"
+import { offlineFiles, offlineFilesApi } from "@/workers/offlineFiles"
+import { openLocalStream } from "@/workers/localRead"
+import { log } from "@/lib/log"
+import { THUMB_PDF_READ_MAX } from "@/features/drive/lib/thumbnails.logic"
+import { createMemorySink, toRawPreviewResult, type RawPreviewResult } from "@/features/preview/lib/rawPreview.logic"
 import {
 	asThumbnailResult,
 	clientFromStringified,
@@ -70,6 +74,112 @@ async function fromBlob(
 	)
 }
 
+// A stored file's thumbnail or art reads its local copy only while offline and within the SDK's 64 MiB
+// `max_source_bytes`: the from-stream decode buffers the whole source, where online the SDK reads a chunk or two.
+function readsStoredCopy(file: AnyFile): boolean {
+	return offline.mode && Number(file.size) <= THUMB_PDF_READ_MAX && offlineFiles.has(file.uuid)
+}
+
+// `consume` over the stored copy ([start, end) when given), as `{ value }`. Null when the route does not serve it or the
+// read failed short of an abort: the uuid leaves the set and the caller runs its SDK call once.
+async function fromStoredCopy<T>(
+	uuid: string,
+	range: { start: number; end: number } | null,
+	signal: AbortSignal,
+	consume: (body: ReadableStream<Uint8Array>) => Promise<T>
+): Promise<{ value: T } | null> {
+	try {
+		const body = await openLocalStream(fetch, uuid, range, signal)
+
+		if (body !== null) {
+			return { value: await consume(body) }
+		}
+	} catch (error) {
+		if (signal.aborted) {
+			throw error
+		}
+
+		log.warn("thumbnail.worker", "stored copy unreadable; reading through the SDK", error)
+	}
+
+	offlineFiles.delete(uuid)
+
+	return null
+}
+
+// One art decode: `fill` writes the range into the decoder through a sniff of its first bytes. `signal` is the token's;
+// the attempt's own abort ends a fill the decoder stopped reading.
+async function decodeArt(
+	c: Client,
+	knownSize: number,
+	size: { maxWidth: number; maxHeight: number; lossyQuality: number },
+	signal: AbortSignal,
+	fill: (writer: WritableStream<Uint8Array>, managedFuture: { abortSignal: AbortSignal }) => Promise<void>
+): Promise<SdkThumbnailResult | { type: "notImage" }> {
+	const attempt = new AbortController()
+	const follow = () => {
+		attempt.abort(signal.reason)
+	}
+	const sniff = imageSniffStream()
+	const managedFuture = { abortSignal: attempt.signal }
+	const failure: { download: unknown } = { download: null }
+
+	signal.addEventListener("abort", follow, { once: true })
+
+	if (signal.aborted) {
+		follow()
+	}
+
+	// A failed download stops the decoder, which would otherwise wait on bytes that never come.
+	const download = fill(sniff.stream.writable, managedFuture).catch((error: unknown) => {
+		failure.download = error
+		attempt.abort()
+	})
+
+	try {
+		return asThumbnailResult(
+			await c.makeThumbnailFromStream({
+				reader: asByteStream(sniff.stream.readable),
+				maxWidth: size.maxWidth,
+				maxHeight: size.maxHeight,
+				knownSize,
+				lossyQuality: size.lossyQuality,
+				managedFuture
+			})
+		)
+	} catch (error) {
+		if (sniff.notImage()) {
+			return { type: "notImage" }
+		}
+
+		throw failure.download ?? error
+	} finally {
+		// A decoder that stopped reading early must not leave the download blocked on its writes.
+		attempt.abort()
+		signal.removeEventListener("abort", follow)
+		await download
+	}
+}
+
+// The page's token's controller, registered for cancel(token) and taking a cancel that arrived first.
+function registerAbort(token: string): AbortController {
+	const controller = new AbortController()
+
+	aborts.set(token, controller)
+
+	if (earlyCancels.take(token)) {
+		controller.abort()
+	}
+
+	return controller
+}
+
+function unregisterAbort(token: string, controller: AbortController): void {
+	if (aborts.get(token) === controller) {
+		aborts.delete(token)
+	}
+}
+
 const api = {
 	// The desktop offline store's stored file uuids (workers/offlineFiles.ts), and whether the page is offline.
 	...offlineFilesApi,
@@ -98,8 +208,30 @@ const api = {
 	},
 	// Every STILL image on the drive, for one already-fetched file: the SDK reads the ranges it needs itself and only
 	// the small webp crosses back. `lossyQuality` and the dimensions come from the caller, which persists the result.
+	// Offline, a stored file's copy is decoded instead.
 	async makeThumbnail(file: AnyFile, maxWidth: number, maxHeight: number, lossyQuality: number): Promise<SdkThumbnailResult> {
-		return asThumbnailResult(await requireClient().makeThumbnailInMemory({ file, maxWidth, maxHeight, lossyQuality }))
+		const c = requireClient()
+
+		if (readsStoredCopy(file)) {
+			// Ends the local read if the decoder stops early.
+			const controller = new AbortController()
+
+			try {
+				const local = await fromStoredCopy(file.uuid, null, controller.signal, async reader =>
+					asThumbnailResult(
+						await c.makeThumbnailFromStream({ reader, maxWidth, maxHeight, knownSize: Number(file.size), lossyQuality })
+					)
+				)
+
+				if (local !== null) {
+					return local.value
+				}
+			} finally {
+				controller.abort()
+			}
+		}
+
+		return asThumbnailResult(await c.makeThumbnailInMemory({ file, maxWidth, maxHeight, lossyQuality }))
 	},
 	// The same decode for bytes not on the drive (yet): an upload that just landed, an embedded preview. The File is a
 	// handle onto the page's storage, and `.stream()` is called here, in the realm that reads it.
@@ -130,56 +262,68 @@ const api = {
 		token: string
 	): Promise<SdkThumbnailResult | { type: "notImage" }> {
 		const c = requireClient()
-		const controller = new AbortController()
-		const sniff = imageSniffStream()
-		const managedFuture = { abortSignal: controller.signal }
-		const failure: { download: unknown } = { download: null }
-
-		aborts.set(token, controller)
-
-		if (earlyCancels.take(token)) {
-			controller.abort()
-		}
-
-		// A failed download stops the decoder, which would otherwise wait on bytes that never come.
-		const download = c
-			.downloadFileToWriter({
-				file,
-				writer: sniff.stream.writable,
-				start: BigInt(range.offset),
-				end: BigInt(range.offset + range.size),
-				managedFuture
-			})
-			.catch((error: unknown) => {
-				failure.download = error
-				controller.abort()
-			})
+		const controller = registerAbort(token)
 
 		try {
-			return asThumbnailResult(
-				await c.makeThumbnailFromStream({
-					reader: asByteStream(sniff.stream.readable),
-					maxWidth: size.maxWidth,
-					maxHeight: size.maxHeight,
-					knownSize: range.size,
-					lossyQuality: size.lossyQuality,
+			// Offline, a stored file's range is piped from its copy.
+			if (readsStoredCopy(file)) {
+				const local = await fromStoredCopy(
+					file.uuid,
+					{ start: range.offset, end: range.offset + range.size },
+					controller.signal,
+					body =>
+						decodeArt(c, range.size, size, controller.signal, (writer, managedFuture) =>
+							body.pipeTo(writer, { signal: managedFuture.abortSignal })
+						)
+				)
+
+				if (local !== null) {
+					return local.value
+				}
+			}
+
+			return await decodeArt(c, range.size, size, controller.signal, (writer, managedFuture) =>
+				c.downloadFileToWriter({
+					file,
+					writer,
+					start: BigInt(range.offset),
+					end: BigInt(range.offset + range.size),
 					managedFuture
 				})
 			)
-		} catch (error) {
-			if (sniff.notImage()) {
-				return { type: "notImage" }
-			}
-
-			throw failure.download ?? error
 		} finally {
-			// A decoder that stopped reading early must not leave the download blocked on its writes.
-			controller.abort()
-			await download
+			unregisterAbort(token, controller)
+		}
+	},
+	// A stored RAW's embedded preview, from its whole local copy, for an offline preview (the SDK worker's
+	// fetchRawPreview reads ranges over the network). Here, not in the SDK worker: the from-stream call buffers the whole
+	// container in wasm memory, which this idle-terminated worker gives back. The unauthed handle only runs the local
+	// transform. Null when the copy is not served or the read failed short of an abort; cancelled through cancel(token).
+	async makeLocalRawPreview(uuid: string, size: number, token: string): Promise<RawPreviewResult | null> {
+		const controller = registerAbort(token)
 
-			if (aborts.get(token) === controller) {
-				aborts.delete(token)
-			}
+		try {
+			const local = await fromStoredCopy(uuid, null, controller.signal, reader =>
+				withLinkedUnauth(async unauth => {
+					const { writer, chunks } = createMemorySink()
+
+					return toRawPreviewResult(
+						await unauth.writeEmbeddedPreviewFromStream({
+							reader,
+							writer,
+							knownSize: size,
+							managedFuture: { abortSignal: controller.signal }
+						}),
+						chunks
+					)
+				})
+			)
+
+			return local === null ? null : local.value
+		} finally {
+			// Ends the local read if the SDK stopped early.
+			controller.abort()
+			unregisterAbort(token, controller)
 		}
 	},
 	cancel(token: string): void {

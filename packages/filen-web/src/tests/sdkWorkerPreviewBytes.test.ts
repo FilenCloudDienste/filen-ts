@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Remote } from "comlink"
 import type { AnyFile, StringifiedClient } from "@filen/sdk-rs"
 import type { SdkWorkerApi } from "@/workers/sdk.worker"
@@ -439,5 +439,53 @@ describe("sdk worker public-link streaming", () => {
 		expect(probe).toMatchObject({ container: "mp4", durationSec: 2 })
 		expect(fakeClient.downloadFileToWriter).not.toHaveBeenCalled()
 		expect(fakeUnauth.free).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("sdk worker range reads of stored offline files", () => {
+	const UUID = "0123abcd-0000-4000-8000-00000000beef"
+	const stored = { uuid: UUID, size: 10n } as unknown as AnyFile
+	const fetchMock = vi.fn<typeof fetch>()
+
+	beforeEach(async () => {
+		vi.stubGlobal("fetch", fetchMock)
+		fetchMock.mockReset()
+		fakeClient.downloadFileToWriter.mockReset()
+		fakeUnauth.downloadFileToWriter.mockReset()
+		await api.setOfflineFiles([UUID])
+	})
+
+	afterEach(async () => {
+		vi.unstubAllGlobals()
+		await api.setOfflineFiles([])
+	})
+
+	it("reads a stored file's exact range from the local copy, with no download", async () => {
+		fetchMock.mockResolvedValue(new Response(new Uint8Array([4, 5]), { status: 206 }))
+
+		const bytes = await api.readFileBytesRange(stored, 3, 5, "s1")
+
+		expect(Array.from(bytes)).toEqual([4, 5])
+		expect(fetchMock.mock.calls[0]?.[0]).toBe(`/__offline/${UUID}`)
+		expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("range")).toBe("bytes=3-4")
+		expect(fakeClient.downloadFileToWriter).not.toHaveBeenCalled()
+	})
+
+	it("a 404 drops the uuid and reads through the SDK once", async () => {
+		fetchMock.mockResolvedValue(new Response(null, { status: 404 }))
+		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
+
+		expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s2"))).toEqual([4, 5])
+		expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s3"))).toEqual([4, 5])
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
+	})
+
+	it("a public link's range never reads the local copy", async () => {
+		fakeUnauth.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
+
+		await api.readLinkedFileBytesRangeAnon(stored, 3, 5, "s4")
+
+		expect(fetchMock).not.toHaveBeenCalled()
 	})
 })
