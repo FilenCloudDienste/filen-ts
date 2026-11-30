@@ -19,11 +19,14 @@ import { targetFor, type Arch, type Format, type Platform } from "./targets.ts"
 //   spike-keyring-mac  what safeStorage and the import do with a locked keychain (scripts/ci/e2e/spikes/keyringMac.ts)
 //   dragout    chain D: N installed alone, seeded with the run's session, drive items dragged out onto the OS's file
 //              manager with real OS input (scripts/ci/e2e/chains/dragOut.ts)
+//   openinapp  chain O: N installed alone, seeded with the run's session, a drive file opened in its default app and
+//              its saves followed back to Filen (scripts/ci/e2e/chains/openInApp.ts; Windows and macOS)
 //
 // At --depth deep, both also sign in and drive the apps around the update (scripts/ci/e2e/chains/previous.ts and
 // legacy.ts).
 //
-//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|keyring|dragout|spike-s1|spike-s7|spike-keyring-mac>
+//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|keyring|dragout|openinapp|spike-s1|spike-s7|
+//       spike-keyring-mac>
 //       --platform <win|mac|linux> --arch <x64|arm64> --format <nsis|dmg|deb|rpm|AppImage> --next <dir>
 //       --next-version <v> [--prev <dir> --prev-version <v>] [--signed] [--depth <install|deep>] [--artifacts <dir>]
 //
@@ -85,6 +88,7 @@ const scenario = oneOf("scenario", values.scenario, [
 	"update-kill",
 	"keyring",
 	"dragout",
+	"openinapp",
 	"spike-s1",
 	"spike-s7",
 	"spike-keyring-mac"
@@ -171,6 +175,14 @@ async function main(): Promise<void> {
 			const { runDragOut } = await import("./e2e/chains/dragOut.ts")
 
 			await runDragOut({ target, platform, arch, nextDir, nextVersion, signed, work, artifacts: path.resolve(values.artifacts) })
+
+			return
+		}
+
+		case "openinapp": {
+			const { runOpenInApp } = await import("./e2e/chains/openInApp.ts")
+
+			await runOpenInApp({ target, arch, nextDir, nextVersion, signed, work, artifacts: path.resolve(values.artifacts) })
 
 			return
 		}

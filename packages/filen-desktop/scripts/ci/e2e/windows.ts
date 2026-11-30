@@ -184,6 +184,47 @@ throw 'the dialog was not answered; cancelled'
 `
 }
 
+// A message box main shows (dialog.showMessageBox: a task dialog, a #32770 window, top-level or owned by the app's
+// window), found through UI Automation among the windows of `pids`: its button whose name, without its & accelerator,
+// is `button` (a command link's name may go on with its note on a line of its own) is invoked. Waits up to `seconds`
+// for it; when none came, the visible windows are listed.
+function messageBoxScript(button: string, pids: readonly number[], seconds: number): string {
+	return `
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @'
+${WIN32}
+'@
+$label = ${psQuote(button)}
+$pids = @(${pids.map(String).join(", ")})
+$A = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$dialogClass = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
+$buttonType = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+$deadline = (Get-Date).AddSeconds(${String(seconds)})
+while ((Get-Date) -lt $deadline) {
+	$dialogs = @()
+	foreach ($top in $A::RootElement.FindAll($scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+		if ($pids -notcontains $top.Current.ProcessId) { continue }
+		if ($top.Current.ClassName -eq '#32770') { $dialogs += $top }
+		foreach ($owned in $top.FindAll($scope::Children, $dialogClass)) { $dialogs += $owned }
+	}
+	foreach ($dialog in $dialogs) {
+		foreach ($candidate in $dialog.FindAll($scope::Descendants, $buttonType)) {
+			$name = $candidate.Current.Name.Replace('&', '').Trim()
+			if ($name -eq $label -or $name.StartsWith($label + [char]10) -or $name.StartsWith($label + [char]13)) {
+				$candidate.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+				"clicked '$label' on '$($dialog.Current.Name)' (#32770 of process $($dialog.Current.ProcessId))"
+				exit 0
+			}
+		}
+	}
+	Start-Sleep -Milliseconds 500
+}
+[FilenE2eDialog]::Windows() | ForEach-Object { "window $_" }
+throw ${psQuote(`no message box with a "${button}" button on the app's windows within ${String(seconds)} s`)}
+`
+}
+
 // The NSIS wizard an old release's update leaves open (LegacyPin.winUpdateWizard): its outer #32770 window, titled
 // "<product> Setup" (the window's text is "<product> Setup " on Modern UI pages), whose button 1 reads Finish on its
 // last page. One look, no waiting for the window to appear; when none is there, it lists the windows it saw.
@@ -294,6 +335,18 @@ Set-ItemProperty -Path $key -Name DumpCount -Value 10 -Type DWord
 			await windowsOs.screenDump(`${evidence}-failed.png`)
 			output(result, `the "${title}" dialog`)
 		}
+	},
+
+	async answerMessageBox(button, pids, timeoutMs, evidence) {
+		const result = await powershellBounded(messageBoxScript(button, pids, Math.ceil(timeoutMs / 1000)), timeoutMs + TOOL_TIMEOUT_MS)
+
+		console.log(result.stdout.trim())
+
+		if (result.status !== 0) {
+			await windowsOs.screenDump(`${evidence}-failed.png`)
+		}
+
+		return output(result, `the "${button}" message box`).split(/\r?\n/).at(-1) ?? ""
 	},
 
 	driveRoot: drive => (drive.driveLetter === null ? null : `${drive.driveLetter}:\\`),

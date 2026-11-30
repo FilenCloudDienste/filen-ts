@@ -68,6 +68,13 @@
 # only in a custom deep dispatch naming it in `scenarios` and the entries in `formats` (macOS needs `signed`); nightly
 # and release once DEEP_READY does. Wayland stays a manual release-checklist row.
 #
+# Chain O (scenario openinapp, scripts/ci/e2e/chains/openInApp.ts) on win-x64, win-arm64 and mac-arm64: N installed
+# alone and seeded with the handed session (no login), a file seeded through rclone opened in its default app through
+# the row's menu, then its saves followed back to Filen: an atomic replace, a rename and a newer version in the cloud
+# (rclone), a save while N is cut off (offlineBlock.ts) and quit through the quit prompt, a trashed file listed under
+# Needs attention and uploaded elsewhere, and a sign-out that moves an unsaved edit to Downloads. Linux is left out: the
+# runners have no default app for xdg-open. Planned like chain D, through DEEP_TRIAL until it has passed.
+#
 # Spikes (by hand only, input `spike`) answer one question each, on one entry per OS, instead of the update scenarios;
 # their findings go to the job summary and an artifact:
 #   s1   are the packaged 3.0.55 and N drivable over --remote-debugging-port (3.0.55 also over --inspect), and does
@@ -117,7 +124,7 @@ on:
         type: string
         default: release
       scenarios:
-        description: Comma-separated subset of previous,legacy,update-kill,keyring,dragout (a release runs update-kill always)
+        description: Comma-separated subset of previous,legacy,update-kill,keyring,dragout,openinapp (a release runs update-kill always)
         type: string
         default: previous,legacy
       formats:
@@ -151,7 +158,7 @@ on:
           - release
         default: custom
       scenarios:
-        description: Comma-separated subset of previous,legacy,older,update-kill,keyring,dragout (older is 3.0.47 -> N, by hand only when named; dragout is chain D, in trial with depth deep and its entries in formats; a release runs update-kill always)
+        description: Comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (older is 3.0.47 -> N, by hand only when named; dragout is chain D and openinapp chain O, each in trial with depth deep and its entries in formats; a release runs update-kill always)
         type: string
         default: previous,legacy
       formats:
@@ -889,7 +896,7 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
         run: pnpm install --frozen-lockfile --filter "@filen/desktop..." --ignore-scripts
       - name: Download the sealed session
-        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout
+        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout || matrix.openinapp
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: desktop-e2e-session
@@ -1055,6 +1062,22 @@ jobs:
           E2E_CHAIN_BUDGET_MINUTES: 38
           E2E_STEP_DEADLINE_MINUTES: 43
         run: bash scripts/ci/deepSession.sh --scenario dragout --depth deep ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
+      # Chain O: N alone, seeded with the handed session (never a form sign-in), a drive file opened in its default app
+      # and its saves followed back to Filen (scripts/ci/e2e/chains/openInApp.ts); in the desktop session the deep chains
+      # use.
+      - name: Open-in-app chain O, seeded
+        if: ${{ !cancelled() && matrix.openinapp }}
+        shell: bash
+        timeout-minutes: 45
+        env:
+          FILEN_DESKTOP_E2E_TEST_EMAIL: ${{ secrets.FILEN_DESKTOP_E2E_TEST_EMAIL }}
+          FILEN_DESKTOP_E2E_TEST_PASSWORD: ${{ secrets.FILEN_DESKTOP_E2E_TEST_PASSWORD }}
+          FILEN_DESKTOP_E2E_SESSION_KEY: ${{ secrets.FILEN_DESKTOP_E2E_SESSION_KEY }}
+          FILEN_DESKTOP_E2E_SESSION_DIR: ${{ runner.temp }}/e2e-session
+          E2E_SIGN_IN: seeded
+          E2E_CHAIN_BUDGET_MINUTES: 38
+          E2E_STEP_DEADLINE_MINUTES: 43
+        run: bash scripts/ci/deepSession.sh --scenario openinapp --depth deep ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # The account's credentials reach spike s7 only, and only this step (deep entries: the signed-in and seeded steps above).
       # Bounded so a hang never holds a runner for the job's whole budget.
       - name: Spike ${{ matrix.spike }}

@@ -62,6 +62,10 @@ export interface DesktopOs {
 	legacyDrive(base: string): { setting: string; root: string }
 	// The quarantine attribute on the installed app, or null without one; absent where the OS has no such thing.
 	quarantine?(target: Target): Promise<string | null>
+	// Clicks the button labelled `button` on a message box main shows (dialog.showMessageBox: the quit prompt, the
+	// sign-out confirm) on a window of `pids`, waiting up to `timeoutMs` for it; says what it clicked. Evidence files
+	// start with `evidence`. Absent where no chain needs it (Linux).
+	answerMessageBox?(button: string, pids: readonly number[], timeoutMs: number, evidence: string): Promise<string>
 }
 
 const linuxOs: DesktopOs = {

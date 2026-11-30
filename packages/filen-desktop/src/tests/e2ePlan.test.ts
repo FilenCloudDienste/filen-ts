@@ -215,11 +215,11 @@ describe("e2ePlan depth", () => {
 		expect(deepWith({ ...dispatch, depth: "deep" })).toEqual(["linux-x64-deb@0"])
 		expect(deepWith({ ...dispatch, formats: "win-x64-nsis" })).toEqual([])
 		expect(deepWith({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" })).toEqual(["linux-x64-deb@0"])
-		// Chain D is the only chain being brought up.
+		// Chains D and O are the only chains being brought up.
 		expect(
 			Object.values(DEEP_TRIAL)
 				.flat()
-				.every(chain => chain === "dragout")
+				.every(chain => chain === "dragout" || chain === "openinapp")
 		).toBe(true)
 
 		// The real tables: a custom deep run naming Windows arm64 runs both chains on its own runner.
@@ -474,7 +474,7 @@ describe("e2ePlan chain D (drag-out)", () => {
 		ready: Object.fromEntries(
 			[...new Set([...Object.keys(DEEP_READY), ...Object.keys(DEEP_TRIAL)])].map(id => [
 				id,
-				[...(DEEP_READY[id] ?? []), ...(DEEP_TRIAL[id] ?? [])]
+				[...(DEEP_READY[id] ?? []), ...(DEEP_TRIAL[id] ?? []).filter(chain => chain === "dragout")]
 			])
 		),
 		trial: {}
@@ -566,6 +566,64 @@ describe("e2ePlan chain D (drag-out)", () => {
 	})
 })
 
+describe("e2ePlan chain O (open in default app)", () => {
+	const OPEN_ENTRIES = ["win-x64-nsis", "win-arm64-nsis", "mac-arm64-dmg"]
+	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
+	const openIds = (input: PlanInput) =>
+		plan(input)
+			.tests.filter(entry => entry.openinapp)
+			.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)
+
+	it("is in trial on Windows and macOS, never on Linux, and runs only in a custom deep run naming its entries", () => {
+		expect(Object.keys(DEEP_TRIAL).filter(id => DEEP_TRIAL[id]?.includes("openinapp") === true)).toEqual(OPEN_ENTRIES)
+		expect(Object.values(DEEP_READY).some(chains => chains.includes("openinapp"))).toBe(false)
+
+		const named = plan({ ...dispatch, signed: true, scenarios: "openinapp", depth: "deep", formats: OPEN_ENTRIES.join(",") })
+
+		expect(named.tests.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)).toEqual(OPEN_ENTRIES)
+		expect(named.tests.every(entry => entry.openinapp && entry.deep && !entry.dragout && entry.stagger === 0)).toBe(true)
+		// Seeded with the run's session: the session job, and no form sign-in.
+		expect(named.session).toBe(true)
+		expect(named.logins).toBe(SESSION_SLOTS)
+		expect(named.tests.every(entry => entry.timeout === jobMinutes(entry))).toBe(true)
+		expect(named.notices).toEqual([])
+
+		expect(openIds(nightly)).toEqual([])
+		expect(openIds({ ...dispatch, profile: "release", signed: true })).toEqual([])
+		expect(() => plan({ ...dispatch, signed: true, scenarios: "openinapp", formats: "win-x64-nsis" })).toThrow(/openinapp likewise/)
+		expect(() => plan({ ...dispatch, scenarios: "openinapp", depth: "install" })).toThrow(/nothing to test/)
+		expect(plan({ ...dispatch, signed: true, scenarios: "previous,openinapp", formats: "win-x64-nsis" }).notices).toContain(
+			"Chain O is in trial on win-x64-nsis: it runs there only with depth deep and the entry named in formats."
+		)
+
+		const linux = plan({ ...dispatch, scenarios: "previous,openinapp", depth: "deep", formats: "win-x64-nsis,linux-x64-deb" })
+
+		expect(linux.tests.map(entry => [entry.format, entry.openinapp])).toEqual([
+			["nsis", true],
+			["deb", false]
+		])
+		expect(linux.notices).toContain("Chain O skips Linux: the runners have no default app for xdg-open to open a file with.")
+		// Unsigned, macOS drops out as for every scenario.
+		expect(openIds({ ...dispatch, scenarios: "openinapp", depth: "deep", formats: OPEN_ENTRIES.join(",") })).toEqual(
+			OPEN_ENTRIES.filter(id => !id.startsWith("mac"))
+		)
+	})
+
+	it("joins the second job where an entry's chains overrun six hours", () => {
+		const all = plan({
+			...dispatch,
+			signed: true,
+			scenarios: "previous,legacy,older,update-kill,keyring,dragout,openinapp",
+			depth: "deep",
+			formats: OPEN_ENTRIES.join(",")
+		})
+
+		expect(all.tests.every(entry => entry.timeout <= JOB_MAX_MINUTES && entry.timeout === jobMinutes(entry))).toBe(true)
+		expect(all.tests.filter(entry => entry.openinapp).every(entry => entry.lane.endsWith("openinapp"))).toBe(true)
+		expect(all.tests.filter(entry => entry.openinapp)).toHaveLength(OPEN_ENTRIES.length)
+	})
+})
+
 describe("e2ePlan job timeouts", () => {
 	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
 	const release = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
@@ -585,7 +643,8 @@ describe("e2ePlan job timeouts", () => {
 		{ ...release, depth: "install" },
 		dispatch,
 		{ ...dispatch, signed: true, scenarios: "previous,legacy,older,update-kill,keyring", depth: "deep" },
-		{ ...dispatch, signed: true, scenarios: "older,update-kill,keyring" }
+		{ ...dispatch, signed: true, scenarios: "older,update-kill,keyring" },
+		{ ...release, scenarios: "previous,legacy,older,keyring,dragout,openinapp", profile: "custom", depth: "deep", formats: "" }
 	]
 
 	it("counts each step at the workflow's timeout for it", () => {
@@ -596,6 +655,7 @@ describe("e2ePlan job timeouts", () => {
 		expect(stepTimeout("N-1 -> N, installer killed")).toBe(STEP_MINUTES.updateKill)
 		expect(stepTimeout("Keyring chain K, no sign-in")).toBe(STEP_MINUTES.keyring)
 		expect(stepTimeout("Drag-out chain D, seeded")).toBe(STEP_MINUTES.dragout)
+		expect(stepTimeout("Open-in-app chain O, seeded")).toBe(STEP_MINUTES.openinapp)
 		expect(stepTimeout("Spike ${{ matrix.spike }}")).toBe(STEP_MINUTES.spike)
 		expect(text).toContain("timeout-minutes: ${{ matrix.timeout }}")
 		expect(text).toContain("${{ matrix.lane && format(' {0}', matrix.lane) || '' }}")
@@ -616,11 +676,21 @@ describe("e2ePlan job timeouts", () => {
 						(entry.deepOlder ? STEP_MINUTES.olderDeep : entry.older ? STEP_MINUTES.olderInstall : 0) +
 						(entry.keyring ? STEP_MINUTES.keyring : 0) +
 						(entry.dragout ? STEP_MINUTES.dragout : 0) +
+						(entry.openinapp ? STEP_MINUTES.openinapp : 0) +
 						(entry.updateKill ? STEP_MINUTES.updateKill : 0)
 				)
 			}
 
-			for (const chain of ["deepPrevious", "deepLegacy", "older", "keyring", "dragout", "updateKill", "quota"] as const) {
+			for (const chain of [
+				"deepPrevious",
+				"deepLegacy",
+				"older",
+				"keyring",
+				"dragout",
+				"openinapp",
+				"updateKill",
+				"quota"
+			] as const) {
 				const holders = result.tests.filter(entry => entry[chain]).map(idOf)
 
 				expect(new Set(holders).size).toBe(holders.length)

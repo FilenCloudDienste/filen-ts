@@ -9,14 +9,17 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //   PLATFORMS   comma-separated subset of windows,mac,linux (default all)
 //   PROFILE     release | nightly | custom; empty means nightly for a scheduled run, custom otherwise
 //   SIGNED      true | false: sign every build (release and custom); nightly signs macOS only, never notarized
-//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,keyring,dragout (default previous,legacy);
+//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (default
+//               previous,legacy);
 //               LEGACY=false drops legacy and older. older (3.0.47 -> N, scripts/ci/olderPlan.ts) runs at release and
 //               one night a week with legacy, by hand only when named. update-kill (N-1's installer killed mid-install,
 //               install depth) runs in every release run and when named; never at night, and not for rpm. keyring
 //               (chain K, no sign-in) runs on linux-x64-deb: in every nightly and release run that is not at install
 //               depth, and in a custom one that names it. dragout (chain D, drag-out with real OS input, seeded) runs
 //               where DEEP_READY lists it in every nightly and release run that is not at install depth, by hand when
-//               named; where only DEEP_TRIAL lists it, in a custom deep run that names it and the entry in FORMATS
+//               named; where only DEEP_TRIAL lists it, in a custom deep run that names it and the entry in FORMATS.
+//               openinapp (chain O, files opened in their default app, seeded) is planned the same way, on Windows and
+//               macOS only: Linux runners have no default app for xdg-open to open a file with
 //   FORMATS     custom only: entries such as win-x64-nsis,linux-x64-deb (default all)
 //   DEPTH       auto | install | deep: auto takes the profile's deep entries, deep those of a release (and any
 //               DEEP_TRIAL entry FORMATS names)
@@ -38,7 +41,7 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //
 // Each entry gets one test job, whose `timeout` is its setup plus every step it can run at that step's timeout
 // (jobMinutes). Where that overruns the six hours a hosted runner allows (JOB_MAX_MINUTES), the entry's 3.0.47 chain,
-// chain K and chain D run in a second job (`lane`), listed after every entry's first.
+// chain K, chain D and chain O run in a second job (`lane`), listed after every entry's first.
 //
 //   node scripts/ci/e2ePlan.ts
 
@@ -76,6 +79,8 @@ export interface TestEntry extends Entry {
 	keyring: boolean
 	// Chain D on this entry (scripts/ci/e2e/chains/dragOut.ts): seeded with the run's session, never a form sign-in.
 	dragout: boolean
+	// Chain O on this entry (scripts/ci/e2e/chains/openInApp.ts): seeded with the run's session, never a form sign-in.
+	openinapp: boolean
 	stagger: number
 	spike: Spike | ""
 	// Scenario update-kill (scripts/ci/e2e/updateKill.ts).
@@ -83,7 +88,7 @@ export interface TestEntry extends Entry {
 	// Chain P also runs the cloud-storage-full check, which signs in once through the form on the quota account.
 	quota: boolean
 	// "" for the entry's job; else the second job of an entry whose chains do not fit one (jobMinutes), named by what
-	// it runs ("older", "keyring", "dragout" or a combination such as "older-keyring").
+	// it runs ("older", "keyring", "dragout", "openinapp" or a combination such as "older-keyring").
 	lane: string
 	// The job's timeout-minutes (jobMinutes).
 	timeout: number
@@ -196,8 +201,9 @@ const deepEntries: Record<Profile, readonly string[]> = {
 	custom: ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb"]
 }
 // Which deep chains are built so far, per entry; the rest of a deep request runs at install depth, with a notice.
-// dragout is chain D, which needs no update and runs beside the update scenarios (or alone) on the entries listed.
-export type DeepChain = "previous" | "legacy" | "dragout"
+// dragout and openinapp are chains D and O, which need no update and run beside the update scenarios (or alone) on the
+// entries listed.
+export type DeepChain = "previous" | "legacy" | "dragout" | "openinapp"
 export type DeepScenarios = Readonly<Record<string, readonly DeepChain[]>>
 
 export interface DeepReadiness {
@@ -217,11 +223,16 @@ export const DEEP_READY: DeepScenarios = {
 	"linux-arm64-AppImage": ["previous", "legacy"]
 }
 // Deep chains being brought up: deep only when a custom run names the entry in FORMATS with DEPTH deep, so nightly and
-// release runs stay on what is proven. Chain D moves to DEEP_READY once it has passed on an entry.
+// release runs stay on what is proven. Chains D and O move to DEEP_READY once they have passed on an entry. Chain O is
+// never on Linux: the runners have no default app for xdg-open to open its file with.
 export const DEEP_TRIAL: DeepScenarios = {
-	"win-arm64-nsis": ["dragout"],
-	"mac-arm64-dmg": ["dragout"]
+	"win-x64-nsis": ["openinapp"],
+	"win-arm64-nsis": ["dragout", "openinapp"],
+	"mac-arm64-dmg": ["dragout", "openinapp"]
 }
+// The chains that need no update, seeded with the run's session, by their letter in notices.
+const SIDE_CHAINS = { dragout: "D", openinapp: "O" } as const
+type SideChain = keyof typeof SIDE_CHAINS
 // Seconds between the UI sign-ins of parallel deep jobs.
 const STAGGER_SECONDS = 20
 // The session job's slots, each minted at most once a run (scripts/ci/e2e/session.ts SLOTS; this planner runs with no
@@ -244,6 +255,7 @@ export const STEP_MINUTES = {
 	updateKill: 45,
 	keyring: 45,
 	dragout: 45,
+	openinapp: 45,
 	spike: 20,
 	install: 35
 } as const
@@ -255,7 +267,17 @@ const JOB_MIN_MINUTES = 90
 
 export type JobParts = Pick<
 	TestEntry,
-	"previous" | "legacy" | "deepPrevious" | "deepLegacy" | "older" | "deepOlder" | "keyring" | "dragout" | "updateKill" | "spike"
+	| "previous"
+	| "legacy"
+	| "deepPrevious"
+	| "deepLegacy"
+	| "older"
+	| "deepOlder"
+	| "keyring"
+	| "dragout"
+	| "openinapp"
+	| "updateKill"
+	| "spike"
 >
 
 // A job's timeout: its setup and every step it can run, each at its timeout.
@@ -266,6 +288,7 @@ export function jobMinutes(parts: JobParts): number {
 		parts.deepOlder ? STEP_MINUTES.olderDeep : parts.older ? STEP_MINUTES.olderInstall : 0,
 		parts.keyring ? STEP_MINUTES.keyring : 0,
 		parts.dragout ? STEP_MINUTES.dragout : 0,
+		parts.openinapp ? STEP_MINUTES.openinapp : 0,
 		parts.updateKill ? STEP_MINUTES.updateKill : 0,
 		parts.spike !== "" && !parts.deepPrevious ? STEP_MINUTES.spike : 0
 	]
@@ -273,15 +296,15 @@ export function jobMinutes(parts: JobParts): number {
 	return Math.max(JOB_MIN_MINUTES, SETUP_MINUTES + steps.reduce((sum, minutes) => sum + minutes, 0))
 }
 
-// An entry's jobs: one, or where its chains overrun JOB_MAX_MINUTES, the 3.0.47 chain, chain K and chain D in a second
+// An entry's jobs: one, or where its chains overrun JOB_MAX_MINUTES, the 3.0.47 chain and chains K, D and O in a second
 // job on a runner of their own (they share nothing with chains P and L but the build).
 export function splitJob(parts: JobParts): JobParts[] {
-	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !(parts.older || parts.keyring || parts.dragout)) {
+	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !(parts.older || parts.keyring || parts.dragout || parts.openinapp)) {
 		return [parts]
 	}
 
 	return [
-		{ ...parts, older: false, deepOlder: false, keyring: false, dragout: false },
+		{ ...parts, older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false },
 		{
 			...parts,
 			previous: false,
@@ -294,7 +317,7 @@ export function splitJob(parts: JobParts): JobParts[] {
 }
 
 function laneOf(parts: JobParts): string {
-	return [parts.older ? "older" : "", parts.keyring ? "keyring" : "", parts.dragout ? "dragout" : ""]
+	return [parts.older ? "older" : "", parts.keyring ? "keyring" : "", parts.dragout ? "dragout" : "", parts.openinapp ? "openinapp" : ""]
 		.filter(part => part !== "")
 		.join("-")
 }
@@ -369,10 +392,11 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 				item !== OLDER_SCENARIO &&
 				item !== "update-kill" &&
 				item !== "keyring" &&
-				item !== "dragout"
+				item !== "dragout" &&
+				item !== "openinapp"
 		)
 	) {
-		invalid(`SCENARIOS must list some of previous, legacy, older, update-kill, keyring, dragout (got "${input.scenarios}")`)
+		invalid(`SCENARIOS must list some of previous, legacy, older, update-kill, keyring, dragout, openinapp (got "${input.scenarios}")`)
 	}
 
 	const formats = list(input.formats)
@@ -427,37 +451,47 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 	const keyring = spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes("keyring") : true)
 	const keyringOn = (entry: Entry) => keyring && idOf(entry) === KEYRING_ENTRY
 	const trial = profile === "custom" && depth === "deep"
-	// Chain D: asked for at night and at release (where DEEP_READY lists it), by hand when named; never at install depth.
-	const dragout = spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes("dragout") : true)
-	const dragoutOn = (entry: Entry) => {
+	// Chains D and O: asked for at night and at release (where DEEP_READY lists them), by hand when named; never at
+	// install depth.
+	const asked = (chain: SideChain) => spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes(chain) : true)
+	const sideOn = (chain: SideChain, entry: Entry) => {
 		const id = idOf(entry)
 
 		return (
-			dragout &&
-			(readiness.ready[id]?.includes("dragout") === true ||
-				(trial && formats.includes(id) && readiness.trial[id]?.includes("dragout") === true))
+			asked(chain) &&
+			(readiness.ready[id]?.includes(chain) === true ||
+				(trial && formats.includes(id) && readiness.trial[id]?.includes(chain) === true))
 		)
 	}
+	const side = asked("dragout") || asked("openinapp")
 
-	if (chosen.length === 0 || (spike === "" && !previous && !legacy && !older && !keyring && !dragout && !chosen.some(killed))) {
+	if (chosen.length === 0 || (spike === "" && !previous && !legacy && !older && !keyring && !side && !chosen.some(killed))) {
 		invalid("nothing to test")
 	}
 
 	// update-kill alone: only the entries it runs on (not rpm).
-	if (spike === "" && !previous && !legacy && !older && !keyring && !dragout) {
+	if (spike === "" && !previous && !legacy && !older && !keyring && !side) {
 		chosen.splice(0, chosen.length, ...chosen.filter(killed))
 	}
 
-	// Chain D named by hand on an entry it is only being brought up on.
-	if (profile === "custom" && dragout) {
-		const waiting = chosen
-			.map(idOf)
-			.filter(id => readiness.ready[id]?.includes("dragout") !== true && readiness.trial[id]?.includes("dragout") === true)
-			.filter(id => !(trial && formats.includes(id)))
+	// Chain D or O named by hand on an entry it is only being brought up on.
+	for (const chain of Object.keys(SIDE_CHAINS) as SideChain[]) {
+		if (profile === "custom" && asked(chain)) {
+			const waiting = chosen
+				.map(idOf)
+				.filter(id => readiness.ready[id]?.includes(chain) !== true && readiness.trial[id]?.includes(chain) === true)
+				.filter(id => !(trial && formats.includes(id)))
 
-		if (waiting.length > 0) {
-			notices.push(`Chain D is in trial on ${waiting.join(", ")}: it runs there only with depth deep and the entry named in formats.`)
+			if (waiting.length > 0) {
+				notices.push(
+					`Chain ${SIDE_CHAINS[chain]} is in trial on ${waiting.join(", ")}: it runs there only with depth deep and the entry named in formats.`
+				)
+			}
 		}
+	}
+
+	if (profile === "custom" && asked("openinapp") && chosen.some(entry => entry.os === "linux")) {
+		notices.push("Chain O skips Linux: the runners have no default app for xdg-open to open a file with.")
 	}
 
 	// A trial entry is wanted wherever it is named: it may be a format no profile runs deep yet.
@@ -498,12 +532,20 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 	})
 	// An entry with nothing to run (3.0.47, update-kill or chain K without the update scenarios, elsewhere) gets no job.
 	const running = deepChains.filter(
-		item => spike !== "" || previous || legacy || item.older || killed(item.entry) || keyringOn(item.entry) || dragoutOn(item.entry)
+		item =>
+			spike !== "" ||
+			previous ||
+			legacy ||
+			item.older ||
+			killed(item.entry) ||
+			keyringOn(item.entry) ||
+			sideOn("dragout", item.entry) ||
+			sideOn("openinapp", item.entry)
 	)
 
 	if (running.length === 0) {
 		invalid(
-			`nothing to test: keyring runs on ${KEYRING_ENTRY} only; dragout runs where DEEP_READY lists it, or with depth deep on the DEEP_TRIAL entries named in formats`
+			`nothing to test: keyring runs on ${KEYRING_ENTRY} only; dragout runs where DEEP_READY lists it, or with depth deep on the DEEP_TRIAL entries named in formats, and openinapp likewise (never on Linux)`
 		)
 	}
 
@@ -535,7 +577,8 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			older: olderEntry,
 			deepOlder,
 			keyring: keyringOn(entry),
-			dragout: dragoutOn(entry),
+			dragout: sideOn("dragout", entry),
+			openinapp: sideOn("openinapp", entry),
 			updateKill: killed(entry),
 			spike
 		}
@@ -559,7 +602,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			...entry,
 			signed: sign[entry.os],
 			...job,
-			deep: job.deepPrevious || job.deepLegacy || job.deepOlder || job.keyring || job.dragout,
+			deep: job.deepPrevious || job.deepLegacy || job.deepOlder || job.keyring || job.dragout || job.openinapp,
 			signInPrevious,
 			signInLegacy,
 			signInOlder,
@@ -574,8 +617,8 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 		.filter(os => tests.some(entry => entry.os === os))
 		.map((os): BuildEntry => ({ os, runner: builders[os], sign: sign[os] }))
 
-	// Chain K signs nothing in and reaches no cloud; chain D is seeded with the session and reaches the cloud.
-	const session = tests.some(entry => entry.deepPrevious || entry.deepLegacy || entry.deepOlder || entry.dragout)
+	// Chain K signs nothing in and reaches no cloud; chains D and O are seeded with the session and reach the cloud.
+	const session = tests.some(entry => entry.deepPrevious || entry.deepLegacy || entry.deepOlder || entry.dragout || entry.openinapp)
 	// Spike s7 signs in through the 4.x form on its own.
 	let logins =
 		(session ? SESSION_SLOTS : 0) +

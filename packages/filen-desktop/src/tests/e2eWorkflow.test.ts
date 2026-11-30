@@ -121,7 +121,7 @@ describe("desktop e2e workflow chain K", () => {
 		expect(step("Prepare the keyring chain")).toContain("dbus-bin")
 		// A keyring-only entry is deep (the harness) without a session to download.
 		expect(text).toContain(
-			"- name: Download the sealed session\n        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout\n"
+			"- name: Download the sealed session\n        if: matrix.deepPrevious || matrix.deepLegacy || matrix.deepOlder || matrix.dragout || matrix.openinapp\n"
 		)
 		expect(text).not.toContain("if: matrix.deep\n")
 	})
@@ -141,6 +141,21 @@ describe("desktop e2e workflow chain K", () => {
 		expect(chain).toContain("E2E_STEP_DEADLINE_MINUTES: 43")
 		expect(step("Prepare the Linux desktop")).toContain("DRAG_PACKAGES: ${{ matrix.dragout && 'thunar' || '' }}")
 		expect(text.match(/description: Comma-separated subset of [a-z,-]*\bdragout\b/g)).toHaveLength(2)
+	})
+
+	it("runs chain O seeded in the deep desktop session, with the session but never a form sign-in", () => {
+		const chain = step("Open-in-app chain O, seeded")
+
+		expect(chain).toContain("if: ${{ !cancelled() && matrix.openinapp }}")
+		expect(chain).toContain("E2E_SIGN_IN: seeded")
+		expect(chain).not.toContain("E2E_STAGGER_SECONDS")
+		expect(chain).toContain(
+			"run: bash scripts/ci/deepSession.sh --scenario openinapp --depth deep ${{ env.TEST_ARGS }} --artifacts e2e-artifacts"
+		)
+		expect(chain).toContain("timeout-minutes: 45")
+		expect(chain).toContain("E2E_CHAIN_BUDGET_MINUTES: 38")
+		expect(chain).toContain("E2E_STEP_DEADLINE_MINUTES: 43")
+		expect(text.match(/description: Comma-separated subset of [a-z,-]*\bopeninapp\b/g)).toHaveLength(2)
 	})
 
 	it("offers the keyring-mac spike and the keyring scenario by hand", () => {

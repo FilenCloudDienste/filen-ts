@@ -83,6 +83,52 @@ on run argv
 end run
 `
 
+// Clicks the button labelled with the first argument on a message box of process "Filen": an alert sheet on one of its
+// windows (dialog.showMessageBox with a window), else an alert window of its own. Waits for one up to the second
+// argument's seconds; the label comes in as an argument, never inside the script's text.
+const MESSAGE_BOX = `
+on clockNow()
+	return current date
+end clockNow
+
+on buttonOn(theProcess, theLabel)
+	tell application "System Events"
+		tell theProcess
+			repeat with theWindow in windows
+				if exists sheet 1 of theWindow then
+					if exists button theLabel of sheet 1 of theWindow then return button theLabel of sheet 1 of theWindow
+				end if
+				try
+					if subrole of theWindow is in {"AXDialog", "AXSystemDialog"} and (exists button theLabel of theWindow) then return button theLabel of theWindow
+				end try
+			end repeat
+		end tell
+	end tell
+	return missing value
+end buttonOn
+
+on run argv
+	set theLabel to item 1 of argv
+	set boxWait to (item 2 of argv) as integer
+	with timeout of 60 seconds
+		tell application "System Events"
+			set deadline to (my clockNow()) + boxWait
+			repeat while (my clockNow()) < deadline
+				repeat with theProcess in (processes whose name is "Filen")
+					set theButton to my buttonOn(theProcess, theLabel)
+					if theButton is not missing value then
+						click theButton
+						return "clicked " & theLabel
+					end if
+				end repeat
+				delay 0.5
+			end repeat
+		end tell
+	end timeout
+	error "no message box with a " & theLabel & " button on Filen's windows within " & boxWait & " s"
+end run
+`
+
 // Whether the chooser waits once more, on its first attempt only: when no panel came up at all (the panel lists
 // mounted volumes, and it can take that long while a drive mount just made settles), or when the script itself hung
 // in a System Events call and was killed. The app's call is still waiting either way, so nothing is cancelled first:
@@ -229,6 +275,25 @@ export const macOs: DesktopOs = {
 					: `the open panel: ${why} (see ${path.basename(shot)})`
 			)
 		}
+	},
+
+	async answerMessageBox(button, _pids, timeoutMs, evidence) {
+		const seconds = Math.ceil(timeoutMs / 1000)
+		const result = await runBounded("osascript", ["-", button, String(seconds)], timeoutMs + 60_000, { input: MESSAGE_BOX })
+
+		if (result.status !== 0) {
+			await macOs.screenDump(`${evidence}-failed.png`)
+
+			const why = result.timedOut ? "timed out" : result.stderr.trim()
+
+			fail(
+				deniedAccess(why)
+					? `osascript has no Accessibility for System Events on this runner: ${why}`
+					: `the message box: ${why} (see ${path.basename(evidence)}-failed.png)`
+			)
+		}
+
+		return result.stdout.trim()
 	},
 
 	driveRoot: drive => drive.mountPoint,
