@@ -177,8 +177,10 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	let installing = false
 	// Ready while its check still ran, not announced yet.
 	let announce: string | null = null
-	// Ends the running check, set while one runs.
-	let cancelCheck: (() => void) | null = null
+	// Ends the running check for `reason`, set while one runs.
+	let cancelCheck: ((reason: string) => void) | null = null
+	// An install asked for while a check ran: the installer starts once that check ended.
+	let installAfterCheck: UpdaterEngine | null = null
 	// The running check's outcome, set while one runs.
 	let phase: PromiseWithResolvers<UpdateCheckOutcome> | null = null
 	let downloading: UpdateStatus["downloading"] = null
@@ -187,7 +189,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	let withdrawn = false
 	const stall = stallWatch(UPDATE_STALL_MS, () => {
 		log.warn(`updater: no progress for ${String(UPDATE_STALL_MS / 1000)} s, cancelling the check`)
-		cancelCheck?.()
+		cancelCheck?.("stalled")
 	})
 	const updaterLog = {
 		info: (message?: unknown) => {
@@ -276,6 +278,11 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			stall.disarm()
 			loaded = engine
 
+			if (downloading !== null) {
+				downloading = null
+				deps.onChange()
+			}
+
 			if (deps.native === null) {
 				markReady(info.version)
 			} else {
@@ -283,7 +290,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 				squirrel ??= Promise.withResolvers()
 			}
 		})
-		// Squirrel's errors arrive here too: electron-updater passes them on. One during a check is the check's.
+		// Squirrel's errors arrive here too: electron-updater passes them on. One during a check is the check's: an install
+		// never starts while a check runs.
 		engine.on("error", error => {
 			if (!state.checking) {
 				installFailed(error.message)
@@ -346,9 +354,24 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		}
 	}
 
+	function startInstall(engine: UpdaterEngine): void {
+		try {
+			// Silent on Windows (the NSIS installer runs without its wizard, elevating if needed) and relaunched. A
+			// failure to start the installer comes as an error event, at once or (an elevation) later.
+			engine.quitAndInstall(true, true)
+		} catch (error) {
+			installFailed(errorMessage(error))
+		}
+	}
+
 	function check(): Promise<UpdateCheckOutcome> {
 		if (phase !== null && !shouldCheckForUpdate(state)) {
 			return phase.promise
+		}
+
+		// Its errors would be taken for the installer's.
+		if (installing) {
+			return Promise.resolve(state.ready === null ? "upToDate" : "ready")
 		}
 
 		const current = Promise.withResolvers<UpdateCheckOutcome>()
@@ -365,13 +388,13 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		let settled = false
 
 		// Once the manifest check settled: what it found, and when.
-		function settle(outcome: UpdateCheckOutcome): void {
+		function settle(outcome: UpdateCheckOutcome, ok = outcome !== "failed"): void {
 			if (settled) {
 				return
 			}
 
 			settled = true
-			lastCheck = { at: deps.now(), ok: outcome !== "failed" }
+			lastCheck = { at: deps.now(), ok }
 			current.resolve(outcome)
 			deps.onChange()
 		}
@@ -387,8 +410,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 		// A stall may come once nothing awaits it any more.
 		stalled.promise.catch(() => undefined)
-		cancelCheck = () => {
-			stalled.reject(new Error("stalled"))
+		cancelCheck = reason => {
+			stalled.reject(new Error(reason))
 			// First, so the download fails as cancelled rather than as an error.
 			result?.cancellationToken?.cancel()
 			engine?.abortRequests()
@@ -400,7 +423,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 			const waiting = state.ready
 
-			// A waiting update is only replaced by a newer version, never fetched again.
+			// A waiting update is never fetched again, only replaced by another version (a newer one, or an older one the
+			// feed was rolled back to).
 			engine.autoDownload = waiting === null
 			result = await Promise.race([engine.checkForUpdates(), stalled.promise])
 
@@ -435,7 +459,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 				}
 			}
 
-			settle(result?.downloadPromise ? "downloading" : state.ready === null ? "upToDate" : "ready")
+			// A null result: the updater is inactive (an unpackaged app) and asked no feed.
+			settle(result?.downloadPromise ? "downloading" : state.ready === null ? "upToDate" : "ready", result !== null)
 
 			// Held until the download settles, so the next interval never starts a second one.
 			await Promise.race([result?.downloadPromise, stalled.promise])
@@ -459,11 +484,15 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			deps.onChange()
 
 			const version = announce
+			const pending = installAfterCheck
 
 			announce = null
+			installAfterCheck = null
 
-			// Squirrel may have refused it since.
-			if (version !== null && state.ready === version) {
+			if (pending !== null) {
+				startInstall(pending)
+			} else if (version !== null && state.ready === version) {
+				// Squirrel may have refused it since.
 				deps.onReady(version)
 			}
 		}
@@ -491,12 +520,13 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 			installing = true
 
-			try {
-				// Silent on Windows (the NSIS installer runs without its wizard, elevating if needed) and relaunched. A
-				// failure to start the installer comes as an error event, at once or (an elevation) later.
-				updater.quitAndInstall(true, true)
-			} catch (error) {
-				installFailed(errorMessage(error))
+			// A running check (the hourly one or an on-demand one while the update waits) is ended first, so every error
+			// from here on is the installer's.
+			if (cancelCheck !== null) {
+				installAfterCheck = updater
+				cancelCheck("an install started")
+			} else {
+				startInstall(updater)
 			}
 
 			return true

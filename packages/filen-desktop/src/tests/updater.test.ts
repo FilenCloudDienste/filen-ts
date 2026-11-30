@@ -626,6 +626,62 @@ describe("startUpdater", () => {
 			expect(h.onReady).toHaveBeenCalledExactlyOnceWith("4.0.2")
 		})
 
+		it("a feed rolled back to an older version replaces the waiting one with it", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			const download = downloadingCheck(h.engine, "4.0.0")
+
+			expect(await updater.checkNow()).toBe("downloading")
+			expect(h.engine.downloads).toBe(1)
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBe("4.0.0")
+		})
+
+		it("a failed replacement leaves nothing waiting and install-on-quit back on", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			const download = Promise.withResolvers<string[]>()
+
+			h.engine.nextCheck = () =>
+				Promise.resolve(available("4.0.2", { downloadPromise: download.promise, cancellationToken: new CancellationToken() }))
+			expect(await updater.checkNow()).toBe("downloading")
+			download.reject(new Error("404"))
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBeNull()
+			expect(updater.status().downloading).toBeNull()
+			expect(updater.status().lastCheck).toEqual({ at: 1000, ok: true })
+			// electron-updater deleted the old installer with the failed download: a quit only logs "No update filepath".
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			expect(h.warnings.some(line => line.includes("check failed: 404"))).toBe(true)
+		})
+
+		it("an install during a re-check ends the check first, so the installer's errors are reported", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			// The re-check's manifest never answers.
+			const recheck = updater.checkNow()
+
+			expect(updater.install()).toBe(true)
+			expect(h.engine.installs).toBe(0)
+			expect(await recheck).toBe("failed")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.installs).toBe(1)
+			expect(h.warnings.some(line => line.includes("check failed: an install started"))).toBe(true)
+
+			// No check starts while the install is pending.
+			expect(await updater.checkNow()).toBe("ready")
+			await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
+			expect(h.engine.checks).toBe(2)
+
+			// A declined elevation.
+			h.engine.emit("error", new Error("elevate.exe exited with code 1223"))
+			expect(h.onInstallFailed).toHaveBeenCalledOnce()
+			expect(updater.ready()).toBe("4.0.1")
+			expect(updater.install()).toBe(true)
+			expect(h.engine.installs).toBe(2)
+		})
+
 		it("install is refused while a newer version replaces the waiting one", async () => {
 			const h = harness()
 			const updater = await waiting(h)
@@ -647,6 +703,8 @@ describe("startUpdater", () => {
 			await vi.advanceTimersByTimeAsync(0)
 			expect(h.engine.autoInstallOnAppQuit).toBe(true)
 			expect(updater.ready()).toBeNull()
+			// Squirrel fetches the local file: nothing downloads any more.
+			expect(updater.status().downloading).toBeNull()
 			h.native?.downloaded()
 			expect(updater.ready()).toBe("4.0.2")
 			await vi.advanceTimersByTimeAsync(0)
@@ -742,6 +800,8 @@ describe("startUpdater", () => {
 			expect(await first).toBe("upToDate")
 			expect(await second).toBe("upToDate")
 			expect(h.engine.checks).toBe(1)
+			// An inactive updater (null) asked no feed.
+			expect(updater.status().lastCheck).toEqual({ at: 1000, ok: false })
 
 			await vi.advanceTimersByTimeAsync(0)
 
