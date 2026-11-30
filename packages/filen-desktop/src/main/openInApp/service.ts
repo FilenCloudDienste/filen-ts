@@ -229,7 +229,9 @@ function askKindOf(cloud: CloudState): DesktopOpenAttentionKind {
 // Files an editor or the OS leaves in a directory on its own: Office's owner file (~$name), LibreOffice's lock
 // (.~lock.name#), vim's swap file (.name.swp), Finder's .DS_Store and Explorer's Thumbs.db and desktop.ini. They never
 // count as files the user saved beside a copy: they go with its directory, never moved or kept.
-const EDITOR_LEFTOVERS: readonly RegExp[] = [/^~\$/, /^\.~lock\..*#$/, /^\..+\.swp$/, /^\.DS_Store$/, /^thumbs\.db$/i, /^desktop\.ini$/i]
+// Office's owner file and LibreOffice's lock exist while the document is open in that editor.
+const EDITOR_LOCKS: readonly RegExp[] = [/^~\$/, /^\.~lock\..*#$/]
+const EDITOR_LEFTOVERS: readonly RegExp[] = [...EDITOR_LOCKS, /^\..+\.swp$/, /^\.DS_Store$/, /^thumbs\.db$/i, /^desktop\.ini$/i]
 
 export function isEditorLeftover(name: string): boolean {
 	return EDITOR_LEFTOVERS.some(pattern => pattern.test(name))
@@ -1071,6 +1073,18 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		emitAttention()
 	}
 
+	// Whether the copy's session directory holds an editor's lock (the document is still open there); a directory that
+	// cannot be listed counts as one.
+	async function editorHolds(entry: JournalEntry): Promise<boolean> {
+		try {
+			return (await deps.listDir(path.dirname(entry.path))).some(name => EDITOR_LOCKS.some(pattern => pattern.test(name)))
+		} catch (error) {
+			log.warn(`open-in-app: ${entry.id} session not listed: ${errorCode(error)}`)
+
+			return true
+		}
+	}
+
 	async function sweep(userId: string): Promise<void> {
 		// Never while the journal is corrupt or unreadable: what it lost may name copies with edits.
 		if (!journal.sweepAllowed()) {
@@ -1116,6 +1130,11 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			if (snapshot === null) {
 				await vanished(entry)
 
+				continue
+			}
+
+			// Still open in an editor that left its lock beside it: a later sweep looks again.
+			if (await editorHolds(entry)) {
 				continue
 			}
 
@@ -1194,8 +1213,9 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (!young) {
-			// A notice stays until it is dismissed; the sweep takes the copy after that.
-			await (entry.attention === null ? drop(entry) : change(entry.id, () => ({ state: "idle" })))
+			// A notice stays until it is dismissed, a copy still open in an editor until its lock is gone: the sweep takes the
+			// copy after that.
+			await (entry.attention === null && !(await editorHolds(entry)) ? drop(entry) : change(entry.id, () => ({ state: "idle" })))
 
 			return
 		}

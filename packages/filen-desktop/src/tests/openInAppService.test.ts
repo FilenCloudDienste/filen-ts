@@ -1440,11 +1440,16 @@ describe("open in app: startup, sweeps and sessions", () => {
 
 		const old = entryOf({ state: "idle", openedAt: 0 })
 		const edited = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), state: "waiting" })
-		const leftovers = (entry: JournalEntry) =>
-			["~$report.docx", ".DS_Store"].map(name => [path.join(path.dirname(entry.path), name), V1] as [string, CopySnapshot])
+		const leftovers = (entry: JournalEntry, names: string[]) =>
+			names.map(name => [path.join(path.dirname(entry.path), name), V1] as [string, CopySnapshot])
 		const context = setup({
 			entries: [old, edited],
-			files: [[old.path, OPENED], ...leftovers(old), [edited.path, V1], ...leftovers(edited)]
+			files: [
+				[old.path, OPENED],
+				...leftovers(old, [".DS_Store", ".report.docx.swp"]),
+				[edited.path, V1],
+				...leftovers(edited, ["~$report.docx", ".DS_Store"])
+			]
 		})
 
 		// Swept with its leftovers.
@@ -1457,5 +1462,54 @@ describe("open in app: startup, sweeps and sessions", () => {
 		await context.service.signedOut(USER)()
 		expect(context.moveToDownloads).toHaveBeenCalledWith([edited.path])
 		expect(context.entries.size).toBe(0)
+	})
+
+	test("an unchanged copy still open in an editor that left its lock is kept by the 24 h sweep until the lock goes", async () => {
+		const word = entryOf({ state: "idle", openedAt: 0 })
+		const libre = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), state: "idle", openedAt: 0 })
+		const wordLock = path.join(path.dirname(word.path), "~$port.docx")
+		const context = setup({
+			entries: [word, libre],
+			files: [
+				[word.path, OPENED],
+				[wordLock, V1],
+				[libre.path, OPENED],
+				[path.join(path.dirname(libre.path), ".~lock.report.docx#"), V1]
+			]
+		})
+
+		await resumed(context)
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.entries.size).toBe(2)
+
+		// The editor closed the document: the next sweep (any open) drops it.
+		context.files.delete(wordLock)
+		await context.service.open({
+			uuid: COPY,
+			stableUuid: null,
+			name: "other.docx",
+			size: 5,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${COPY}"}` },
+			writable: false
+		})
+		await context.flush()
+		expect(context.rm).toHaveBeenCalledWith(word.path)
+		expect(context.entries.has(word.id)).toBe(false)
+		expect(context.entries.has(libre.id)).toBe(true)
+	})
+
+	test("a copy older than 24 h found at startup with an editor's lock beside it is kept for a later sweep", async () => {
+		const entry = entryOf({ openedAt: 0 })
+		const context = setup({
+			entries: [entry],
+			files: [
+				[entry.path, OPENED],
+				[path.join(path.dirname(entry.path), "~$report.docx"), V1]
+			]
+		})
+
+		await resumed(context)
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.entries.get(entry.id)?.state).toBe("idle")
 	})
 })
