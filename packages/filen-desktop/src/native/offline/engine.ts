@@ -1939,6 +1939,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 			authReported = false
 
+			let queued = false
+
 			for (const item of items) {
 				if (marks.has(item.id)) {
 					log.warn(`offline: row ${item.id} is already marking`)
@@ -1964,6 +1966,14 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 				marks.set(item.id, { item, uuid, controller: null, inserted: false, staged: false })
 				scheduler.now({ t: "mark", rowId: item.id })
+				queued = true
+			}
+
+			// A mark is the user's attempt: it resumes a queue parked on a failure, like a retry. A pass that fails
+			// again parks it again at once.
+			if (queued) {
+				register()
+				scheduler.resume()
 			}
 		},
 		cancel: ids => {

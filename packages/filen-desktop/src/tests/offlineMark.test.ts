@@ -349,6 +349,25 @@ describe("marking", () => {
 		expect(offline.items()).toMatchObject([{ uuid: root, state: "ready" }])
 	})
 
+	test("a mark resumes a parked queue: the parked pass runs again, then the mark", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt")]
+
+		sync.fail("listDirRecursiveWithPaths", sdkError(fakeSdk.ErrorKind.Reqwest, "offline"))
+
+		const parked = markDir(offline, files, root)
+
+		await until(() => sync.of("listDirRecursiveWithPaths").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(settledOf(parked.id)).toBeUndefined()
+
+		const { item } = markFile(offline, "b.txt")
+
+		expect(await settled(parked.id)).toEqual({ outcome: "done" })
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+	})
+
 	test("marks run one at a time", async () => {
 		const offline = await started()
 
