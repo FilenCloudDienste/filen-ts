@@ -610,6 +610,9 @@ export const MOUNTS_OPS = {
 
 export const transferIdSchema = type("string.uuid")
 
+// A file's whole-life id (napi StableUuid).
+export const stableUuidSchema = type("0 < string <= 64")
+
 // A download is staged as `<stem>.filendl` beside its target: ours under the transfer id, the SDK's own temp under the
 // file's uuid. The SDK picks its temp's suffix, so this is an external contract and not ours to rename.
 export const STAGING_EXT = ".filendl"
@@ -684,6 +687,13 @@ export const transferErrorSchema = pinned<DesktopTransferError>()(
 )
 
 const transferConflictSchema = type("'replace' | 'keepBoth'")
+
+// An upload parent: a directory of the user's drive, or the account root.
+const normalDirRefSchema = type({
+	variant: type.enumerated("AnyNormalDir.Dir", "AnyNormalDir.Root"),
+	value: sdkWireSchema,
+	"+": "reject"
+})
 
 // A directory the offline store can hold: an own directory, or one shared with the user.
 const offlineDirRefSchema = type({
@@ -834,7 +844,27 @@ export const TRANSFER_OPS = {
 			{ tooMany: countSchema, "+": "reject" }
 		)
 	},
-	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done }
+	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done },
+	// Where an open copy's file is now, by its lineage: the head (same as opened, or newer) with its current name and
+	// parent, or gone. A gone head is fileGone; parentGone is a live head whose directory is gone or trashed.
+	transfersOpenResolve: {
+		args: type({ stableUuid: stableUuidSchema, openedUuid: type(DESKTOP_OFFLINE_UUID_RE), "+": "reject" }),
+		result: type.or(
+			{
+				verdict: "'same' | 'newer'",
+				uuid: type(DESKTOP_OFFLINE_UUID_RE),
+				name: "0 < string <= 1024",
+				parent: type({ uuid: type(DESKTOP_OFFLINE_UUID_RE), ref: normalDirRefSchema, "+": "reject" }),
+				"+": "reject"
+			},
+			{ verdict: "'fileGone' | 'parentGone'", "+": "reject" }
+		)
+	},
+	// A free name for `name` in `parent` (one listing): an edited copy's or the drive's keep-both one.
+	transfersFreeName: {
+		args: type({ parent: normalDirRefSchema, name: "0 < string <= 1024", style: "'editedCopy' | 'keepBoth'", "+": "reject" }),
+		result: type({ name: "0 < string <= 1024", "+": "reject" })
+	}
 } as const
 
 // Items kept on this machine for offline use (the host's offline store).
@@ -848,9 +878,6 @@ const storeUuidSchema = type(DESKTOP_OFFLINE_UUID_RE)
 const storeUuidsSchema = storeUuidSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX)
 
 const transferKindSchema = pinned<DesktopTransferKind>()(type("'file' | 'directory'"))
-
-// A file's whole-life id (napi StableUuid).
-export const stableUuidSchema = type("0 < string <= 64")
 
 const markItemFields = {
 	kind: transferKindSchema,

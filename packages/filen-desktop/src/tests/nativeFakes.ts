@@ -16,6 +16,7 @@ import type {
 	JsRcloneDaemon,
 	JsSyncPlan,
 	ManagedFuture,
+	NormalDirsAndFiles,
 	DirContentDownloadErrorCallback,
 	FileBuilderParamsOptionalName,
 	PlannedAction,
@@ -473,6 +474,18 @@ export class FakeTransferClient implements TransferClient {
 		})
 
 		return call
+	}
+
+	getFileByStableUuidOptional(stableUuid: string): Promise<File | undefined> {
+		return this.#call("getFileByStableUuidOptional", [stableUuid])
+	}
+
+	getDirOptional(uuid: string): Promise<Dir | undefined> {
+		return this.#call("getDirOptional", [uuid])
+	}
+
+	listDir(dir: AnyNormalDir): Promise<NormalDirsAndFiles> {
+		return this.#call("listDir", [dir])
 	}
 
 	// The calls of one method, oldest first.

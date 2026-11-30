@@ -305,7 +305,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				log
 			})
 
-			transfers = { registry, ops: transferOps(registry), sdk: bindings.sdk }
+			transfers = { registry, ops: transferOps(registry, bindings.client), sdk: bindings.sdk }
 		}
 
 		mounts = createMountsHost({

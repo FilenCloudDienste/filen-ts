@@ -127,7 +127,9 @@ const TRANSFER_ARGS = {
 	transfersCancel: { ids: [TRANSFER_ID] },
 	transfersPause: { ids: [TRANSFER_ID], paused: true },
 	transfersListTree: { listingId: LISTING_ID, items: [{ ref: DIR_REF, name: "d" }], maxEntries: 2000 },
-	transfersReleaseTree: { listingId: LISTING_ID }
+	transfersReleaseTree: { listingId: LISTING_ID },
+	transfersOpenResolve: { stableUuid: LISTING_ID, openedUuid: TRANSFER_ID },
+	transfersFreeName: { parent: DIR_REF, name: "a.txt", style: "editedCopy" }
 }
 
 const SHARED_DIR_REF = { variant: "AnyDirWithContext.Shared.Dir", value: '{"uuid":"s"}' }
@@ -735,6 +737,41 @@ describe("transfers", () => {
 		expect(accepts(result, { entries: [{ ...TREE_ENTRY, segments: [] }] })).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersListTree", { ...TRANSFER_ARGS.transfersListTree, maxEntries: 10_001 }))).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersListTree", { ...TRANSFER_ARGS.transfersListTree, items: [] }))).toBe(false)
+	})
+
+	it("transfersOpenResolve takes a lineage and answers a located head or a gone verdict", () => {
+		const resolve = (args: Record<string, unknown>) =>
+			accepts(toNativeSchema, call("transfersOpenResolve", { ...TRANSFER_ARGS.transfersOpenResolve, ...args }))
+		const result = opResult("transfersOpenResolve")
+		const located = { verdict: "same", uuid: TRANSFER_ID, name: "a.txt", parent: { uuid: LISTING_ID, ref: DIR_REF } }
+
+		expect(resolve({})).toBe(true)
+		expect(resolve({ openedUuid: "x" })).toBe(false)
+		expect(resolve({ stableUuid: "" })).toBe(false)
+		expect(resolve({ extra: 1 })).toBe(false)
+		expect(accepts(result, located)).toBe(true)
+		expect(accepts(result, { ...located, verdict: "newer" })).toBe(true)
+		expect(accepts(result, { ...located, parent: { uuid: LISTING_ID, ref: { ...DIR_REF, variant: "AnyNormalDir.Root" } } })).toBe(true)
+		expect(accepts(result, { ...located, parent: { uuid: LISTING_ID, ref: FILE_REF } })).toBe(false)
+		expect(accepts(result, { ...located, name: "" })).toBe(false)
+		expect(accepts(result, { verdict: "fileGone" })).toBe(true)
+		expect(accepts(result, { verdict: "parentGone" })).toBe(true)
+		expect(accepts(result, { verdict: "fileGone", uuid: TRANSFER_ID })).toBe(false)
+		expect(accepts(result, { verdict: "offline" })).toBe(false)
+	})
+
+	it("transfersFreeName takes an upload parent and a style", () => {
+		const free = (args: Record<string, unknown>) =>
+			accepts(toNativeSchema, call("transfersFreeName", { ...TRANSFER_ARGS.transfersFreeName, ...args }))
+
+		expect(free({})).toBe(true)
+		expect(free({ style: "keepBoth" })).toBe(true)
+		expect(free({ parent: { ...DIR_REF, variant: "AnyNormalDir.Root" } })).toBe(true)
+		expect(free({ parent: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Dir" } })).toBe(false)
+		expect(free({ style: "replace" })).toBe(false)
+		expect(free({ name: "" })).toBe(false)
+		expect(accepts(opResult("transfersFreeName"), { name: "a (edited copy).txt" })).toBe(true)
+		expect(accepts(opResult("transfersFreeName"), { name: "" })).toBe(false)
 	})
 
 	it("a tree entry needs listIndex", () => {

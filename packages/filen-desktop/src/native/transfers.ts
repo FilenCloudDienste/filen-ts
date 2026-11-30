@@ -26,6 +26,7 @@ import {
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
 import { type CopyRange, CopySourceUnusable } from "./copyRange.ts"
 import type { OfflineExporter } from "./offline/export.ts"
+import { freeCopyName, normalDirOf, type OpenResolveClient, resolveOpenCopy } from "./openCopyResolve.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
 import { classifyTransfer, classifyTransferItem, isCancelled, TransferCommitError, type TransferErrorSdk } from "./transferErrors.ts"
@@ -63,7 +64,10 @@ const TRANSFER_METHODS = [
 	"downloadFileToPath",
 	"uploadDirRecursively",
 	"downloadDirRecursively",
-	"listDirRecursiveWithPaths"
+	"listDirRecursiveWithPaths",
+	"getFileByStableUuidOptional",
+	"getDirOptional",
+	"listDir"
 ] as const satisfies readonly (keyof Napi.JsClient)[]
 
 function hasFunctions(value: object, names: readonly string[]): boolean {
@@ -599,17 +603,6 @@ export function createTransferRegistry(
 		}
 	}
 
-	function parentOf(ref: DesktopSdkRef): Napi.AnyNormalDir {
-		switch (ref.variant) {
-			case "AnyNormalDir.Root":
-				return { tag: "Root", inner: [client.root()] }
-			case "AnyNormalDir.Dir":
-				return ubrnOf(ref.variant, parseEnvelope(ref.value)) as Napi.AnyNormalDir
-			default:
-				throw new SdkShapeError("parent: expected an AnyNormalDir")
-		}
-	}
-
 	// The created item as the capped envelope the page holds; left out (with a warning) when it does not convert.
 	function envelopeOf(entry: Entry, kind: "File" | "Dir", value: unknown): string | undefined {
 		try {
@@ -824,7 +817,7 @@ export function createTransferRegistry(
 				return { savedPath: created, outcome }
 			}
 			case "uploadFile": {
-				const parent = parentOf(spec.parent)
+				const parent = normalDirOf(client, spec.parent)
 
 				resize(entry, (await fs.stat(spec.path)).size)
 				ensureRunning(entry)
@@ -847,7 +840,7 @@ export function createTransferRegistry(
 				return { uploaded: envelopeOf(entry, "File", file), ...uploadedIdsOf(entry, file) }
 			}
 			case "uploadDirectory": {
-				const parent = parentOf(spec.parent)
+				const parent = normalDirOf(client, spec.parent)
 				const files = directoryFiles(entry)
 
 				ensureRunning(entry)
@@ -1155,7 +1148,7 @@ export function createTransferRegistry(
 
 export type TransferOpHandlers = { [K in TransfersOp]: (args: NativeOpArgs<K>) => Promise<NativeOpResult<K>> }
 
-export function transferOps(registry: TransferRegistry): TransferOpHandlers {
+export function transferOps(registry: TransferRegistry, client: OpenResolveClient): TransferOpHandlers {
 	return {
 		transfersStart: args => {
 			registry.start(args.specs)
@@ -1177,6 +1170,8 @@ export function transferOps(registry: TransferRegistry): TransferOpHandlers {
 			registry.releaseTree(args.listingId)
 
 			return Promise.resolve(null)
-		}
+		},
+		transfersOpenResolve: args => resolveOpenCopy(client, args),
+		transfersFreeName: args => freeCopyName(client, args)
 	}
 }

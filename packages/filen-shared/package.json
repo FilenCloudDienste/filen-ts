@@ -54,7 +54,8 @@
 		"./offlineRules": "./src/offlineRules.ts",
 		"./byteRange": "./src/byteRange.ts",
 		"./inlineContentType": "./src/inlineContentType.ts",
-		"./executables": "./src/executables.ts"
+		"./executables": "./src/executables.ts",
+		"./driveKeepBoth": "./src/driveKeepBoth.ts"
 	},
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.dom.json && tsc -p tsconfig.tooling.json",
