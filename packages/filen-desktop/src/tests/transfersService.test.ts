@@ -1313,6 +1313,21 @@ describe("transfers service: retry", () => {
 		})
 	})
 
+	// The page keeps its newest-started 200 finished rows, which may have settled first: their Retry must still run.
+	it("keeps a failure that settled before 250 later ones", async () => {
+		const harness = setup()
+		const first = await failedUpload(harness, path.resolve("a", "first.txt"))
+
+		for (let i = 0; i < 250; i++) {
+			await failedUpload(harness, path.resolve("a", `later-${i}.txt`))
+		}
+
+		const result = await harness.service.retry([first])
+
+		expect(result).toMatchObject({ ok: true, value: { status: "started", skipped: [] } })
+		expect(started(result)).toHaveLength(1)
+	})
+
 	it("re-runs a save dialog's download to the exact path it chose, replacing there", async () => {
 		const harness = setup()
 		const [id = ""] = started(
@@ -1355,12 +1370,12 @@ describe("transfers service: retry", () => {
 		expect(other.startCalls()).toHaveLength(1)
 	})
 
-	it("forgets the oldest record past 200 and every record on sign-out", async () => {
+	it("forgets the oldest record past TRANSFER_ITEMS_MAX and every record on sign-out", async () => {
 		const harness = setup()
 		const first = await failedUpload(harness)
 		const second = await failedUpload(harness)
 
-		for (let n = 0; n < 199; n++) {
+		for (let n = 0; n < TRANSFER_ITEMS_MAX - 1; n++) {
 			await failedUpload(harness)
 		}
 

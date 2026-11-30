@@ -201,8 +201,11 @@ export interface TransfersServiceDeps {
 	log: { info(message: string): void; warn(message: string): void }
 }
 
-// Finished downloads reveal and open can still reach, and failed rows retry can run again; oldest dropped first.
+// Finished downloads reveal and open can still reach; oldest dropped first.
 const FINISHED_KEPT = 200
+// Failed rows retry can run again; oldest settled dropped first. The page keeps its newest-started 200 finished rows,
+// which may have settled in any order, so main keeps far more than that window to answer every Retry it shows.
+const FAILED_KEPT = TRANSFER_ITEMS_MAX
 
 interface Row {
 	transfer: DesktopTransfer
@@ -415,11 +418,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 	}
 
-	// Sets `id`, dropping the oldest entry past FINISHED_KEPT.
-	function keep<T>(map: Map<string, T>, id: string, value: T): void {
+	// Sets `id`, dropping the oldest entry past `limit`.
+	function keep<T>(map: Map<string, T>, id: string, value: T, limit: number): void {
 		map.set(id, value)
 
-		if (map.size > FINISHED_KEPT) {
+		if (map.size > limit) {
 			for (const oldest of map.keys()) {
 				map.delete(oldest)
 
@@ -453,11 +456,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 
 		if (row.transfer.revealable && target !== null && (outcome === "done" || outcome === "completedWithErrors")) {
-			keep(finished, id, target)
+			keep(finished, id, target, FINISHED_KEPT)
 		}
 
 		if (outcome === "error" && row.reissue !== null) {
-			keep(failedRows, id, { userId: row.userId, reissue: row.reissue })
+			keep(failedRows, id, { userId: row.userId, reissue: row.reissue }, FAILED_KEPT)
 		}
 
 		row.watch?.onSettled({ id, outcome, ...(error === undefined ? {} : { error }), path: target })
