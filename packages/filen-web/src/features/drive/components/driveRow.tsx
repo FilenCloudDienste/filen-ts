@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next"
-import { StarIcon } from "lucide-react"
+import { HardDriveDownloadIcon, StarIcon } from "lucide-react"
 import { ItemThumbnail } from "@/features/drive/components/itemThumbnail"
 import { formatItemSize, formatModifiedDate } from "@/features/drive/lib/format"
 import { DriveDropdownMenuContent } from "@/features/drive/components/itemMenu"
@@ -13,6 +13,7 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { ItemLocationLabel } from "@/features/drive/components/itemLocationLabel"
+import { useIsAvailableOffline } from "@/features/offline/hooks/useIsAvailableOffline"
 
 // A muted text column beside the name: a search hit's path, a flat listing row's location, a share's counterparty.
 const LIST_TRAIL_TEXT_CLASS = "hidden max-w-48 min-w-0 shrink truncate text-xs text-muted-foreground sm:block md:hidden lg:block"
@@ -46,6 +47,7 @@ export function DriveRow({
 	registerRef
 }: DriveRowProps) {
 	const { t } = useTranslation("drive")
+	const availableOffline = useIsAvailableOffline(item)
 	const { name, open, dragSource, searchHit, destination, drop, shared, bulkMenu, cut, press } = useDriveItemCell({
 		item,
 		index,
@@ -132,6 +134,19 @@ export function DriveRow({
 							/>
 						)}
 						{shared ? <span className={LIST_TRAIL_TEXT_CLASS}>{t(shared.labelKey, { name: shared.name })}</span> : null}
+						{availableOffline ? (
+							<span
+								data-offline-badge=""
+								title={t("driveAvailableOffline")}
+								className="flex shrink-0"
+							>
+								<HardDriveDownloadIcon
+									aria-hidden="true"
+									className="size-3.5 shrink-0 text-muted-foreground"
+								/>
+								<span className="sr-only">{t("driveAvailableOffline")}</span>
+							</span>
+						) : null}
 						{item.data.favorited ? (
 							<>
 								<StarIcon

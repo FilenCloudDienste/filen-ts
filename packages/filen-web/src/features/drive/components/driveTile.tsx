@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next"
-import { CheckIcon, PlayIcon, StarIcon } from "lucide-react"
+import { CheckIcon, HardDriveDownloadIcon, PlayIcon, StarIcon } from "lucide-react"
 import { ItemThumbnail } from "@/features/drive/components/itemThumbnail"
 import { DriveDropdownMenuContent } from "@/features/drive/components/itemMenu"
 import { DRIVE_ACTION_SHORTCUTS } from "@/features/drive/lib/selectionActions"
@@ -14,6 +14,7 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { ItemLocationLabel } from "@/features/drive/components/itemLocationLabel"
+import { useIsAvailableOffline } from "@/features/offline/hooks/useIsAvailableOffline"
 
 // Grid tiles are plain CSS-grid children of an already-positioned virtual row (see
 // directoryListing.tsx) — unlike DriveRow, no per-tile absolute-positioning style is needed.
@@ -36,6 +37,7 @@ export function DriveTile({
 }: DriveItemCellProps) {
 	const { t } = useTranslation("drive")
 	const verdict = useFileKindVerdict(item.data.uuid)
+	const availableOffline = useIsAvailableOffline(item)
 	const { name, open, dragSource, searchHit, destination, drop, shared, bulkMenu, cut, press } = useDriveItemCell({
 		item,
 		index,
@@ -133,6 +135,20 @@ export function DriveTile({
 										className="size-3.5 fill-amber-500 text-amber-500"
 									/>
 									<span className="sr-only">{t("driveFavorited")}</span>
+								</div>
+							) : null}
+							{availableOffline ? (
+								// Bottom-left, the one corner no other badge or the menu trigger takes.
+								<div
+									data-offline-badge=""
+									title={t("driveAvailableOffline")}
+									className="absolute bottom-1 left-1 flex size-6 items-center justify-center rounded-full bg-background/80 shadow-sm"
+								>
+									<HardDriveDownloadIcon
+										aria-hidden="true"
+										className="size-3.5 text-muted-foreground"
+									/>
+									<span className="sr-only">{t("driveAvailableOffline")}</span>
 								</div>
 							) : null}
 							{showVideoBadge(item, verdict) ? (

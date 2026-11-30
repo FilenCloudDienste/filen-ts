@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { render, cleanup, fireEvent, screen, act } from "@testing-library/react"
-import { createElement } from "react"
+import { render as renderUnwrapped, cleanup, fireEvent, screen, act } from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { createElement, type ReactElement, type ReactNode } from "react"
 import type { Dir, File } from "@filen/sdk-rs"
 import "@/lib/i18n"
 
@@ -44,6 +45,15 @@ import { DriveRow, type DriveRowProps } from "@/features/drive/components/driveR
 import { DriveTile } from "@/features/drive/components/driveTile"
 import { testUuid } from "@/tests/support/uuid"
 import { touchLongPress, touchTap } from "@/tests/support/touch"
+
+// Rows and tiles read the offline badge's query.
+function render(ui: ReactElement) {
+	const client = new QueryClient()
+
+	return renderUnwrapped(ui, {
+		wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children)
+	})
+}
 
 function dirItem(label: string): DriveItem {
 	const dir: Dir = {

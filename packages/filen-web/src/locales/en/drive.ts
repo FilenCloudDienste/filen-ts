@@ -279,6 +279,8 @@ export const drive = {
 	driveLoadError: "Couldn't load this directory",
 	/** Drive listing row — visually-hidden label announcing a favorited item's star indicator */
 	driveFavorited: "Favorited",
+	/** Drive listing row and grid tile — visually-hidden label and tooltip of the badge on an item kept on this device for offline use */
+	driveAvailableOffline: "Available offline",
 	/** Grid tile — visually-hidden label announcing the selection checkmark badge shown on a selected tile, in addition to its selection ring */
 	driveItemSelected: "Selected",
 	/** Grid tile — visually-hidden label announcing the play-glyph badge shown on a video item's tile */

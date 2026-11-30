@@ -270,7 +270,8 @@ describe("sidebar tree menu", () => {
 					pickDirectory: () => undefined
 				}),
 				registerRef: () => undefined
-			})
+			}),
+			{ wrapper }
 		)
 		await openMenuOn(screen.getByRole("option"))
 		const rowEntries = menuLabels()

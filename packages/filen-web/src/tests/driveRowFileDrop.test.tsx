@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { Dir, SharedDir, SharingRole } from "@filen/sdk-rs"
 import "@/lib/i18n"
 
@@ -45,31 +46,36 @@ const SHARED_DIR: SharedDir & { sharingRole: SharingRole } = {
 const SHARED_OUT = narrowItem(SHARED_DIR)
 
 function renderRow(item: DriveItem, variant: DriveVariant) {
+	// The offline badge reads the query client.
 	render(
-		createElement(DriveRow, {
-			item,
-			index: 0,
-			total: 1,
-			selected: false,
-			active: false,
-			variant,
-			start: 0,
-			splat: testUuid("parent"),
-			directorySize: undefined,
-			selectedItems: [],
-			onPointerSelect: () => undefined,
-			onCursorMove: () => undefined,
-			onOpen: () => undefined,
-			onDialogAction: () => undefined,
-			destinationActions: () => ({
-				newDirectory: () => undefined,
-				newTextFile: () => undefined,
-				newOffice: () => undefined,
-				pickFiles: () => undefined,
-				pickDirectory: () => undefined
-			}),
-			registerRef: () => undefined
-		})
+		createElement(
+			QueryClientProvider,
+			{ client: new QueryClient() },
+			createElement(DriveRow, {
+				item,
+				index: 0,
+				total: 1,
+				selected: false,
+				active: false,
+				variant,
+				start: 0,
+				splat: testUuid("parent"),
+				directorySize: undefined,
+				selectedItems: [],
+				onPointerSelect: () => undefined,
+				onCursorMove: () => undefined,
+				onOpen: () => undefined,
+				onDialogAction: () => undefined,
+				destinationActions: () => ({
+					newDirectory: () => undefined,
+					newTextFile: () => undefined,
+					newOffice: () => undefined,
+					pickFiles: () => undefined,
+					pickDirectory: () => undefined
+				}),
+				registerRef: () => undefined
+			})
+		)
 	)
 
 	return screen.getByRole("option")
