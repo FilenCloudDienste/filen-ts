@@ -12,7 +12,7 @@ import { useTransfersStore, type Transfer } from "@/features/transfers/store/use
 
 // How long a failure's confirming probe can take to flip reachability: a failure this long before the outage began
 // belongs to it.
-const FAILURE_WINDOW_MS = REACHABILITY_PROBE.timeoutMs + REACHABILITY_PROBE.minGapMs
+export const FAILURE_WINDOW_MS = REACHABILITY_PROBE.timeoutMs + REACHABILITY_PROBE.minGapMs
 
 // A page download saving through the save picker needs the user's own click to open it.
 function needsUserGesture(row: Transfer): boolean {

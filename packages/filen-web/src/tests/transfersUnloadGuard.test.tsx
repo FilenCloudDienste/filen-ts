@@ -2,7 +2,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, render } from "@testing-library/react"
-import { REACHABILITY_PROBE } from "@filen/shared/reachability"
 
 const { reachabilityMock, listeners, confirmedListeners, net } = vi.hoisted(() => {
 	const listeners: ((online: boolean) => void)[] = []
@@ -37,7 +36,7 @@ vi.mock("@/lib/reachability", () => ({ reachability: reachabilityMock }))
 vi.mock("@/features/transfers/lib/retryActions", () => ({ retryTransfers: vi.fn() }))
 
 import { TransfersUnloadGuard } from "@/features/shell/components/transfersUnloadGuard"
-import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
+import { FAILURE_WINDOW_MS, startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { consumeUnloadAllowance } from "@/lib/unloadGuard"
 
@@ -221,9 +220,30 @@ describe("TransfersUnloadGuard", () => {
 			expect(unloadIsBlocked()).toBe(true)
 		})
 
-		it("a stale or gesture-bound failure does not hold", () => {
-			const failureWindowMs = REACHABILITY_PROBE.timeoutMs + REACHABILITY_PROBE.minGapMs
+		it("holds while a flagged native row waits for the restart the page sends", () => {
+			render(<TransfersUnloadGuard />)
 
+			act(() => {
+				goOffline()
+			})
+			act(() => {
+				useTransfersStore.setState({
+					transfers: [
+						transfer({
+							id: "n1",
+							status: "error",
+							native: true,
+							retry: { kind: "native", id: "n1" },
+							networkFailedAt: Date.now()
+						})
+					]
+				})
+			})
+
+			expect(unloadIsBlocked()).toBe(true)
+		})
+
+		it("a stale or gesture-bound failure does not hold", () => {
 			Object.defineProperty(window, "showSaveFilePicker", { value: () => undefined, configurable: true })
 			render(<TransfersUnloadGuard />)
 
@@ -237,7 +257,7 @@ describe("TransfersUnloadGuard", () => {
 							id: "stale",
 							status: "error",
 							retry: { kind: "upload", file },
-							networkFailedAt: Date.now() - failureWindowMs - 1_000
+							networkFailedAt: Date.now() - FAILURE_WINDOW_MS - 1_000
 						}),
 						transfer({
 							id: "picker",
