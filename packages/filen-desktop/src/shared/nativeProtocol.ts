@@ -1028,6 +1028,8 @@ export interface NativeInit {
 	macAddonPath: string | null
 	// What both clients are built with; later changes come as `speed`.
 	speed: DesktopSpeed
+	// The user's offline store directory, which main created.
+	offlineDir: string
 }
 
 // The text the host's chat and contact notifications need, in the UI language (main's shell strings).
@@ -1072,6 +1074,7 @@ const initSchema = pinned<NativeInit>()(
 		holdRemotes: type("string.uuid").array(),
 		macAddonPath: localPathSchema.or("null"),
 		speed: speedSchema,
+		offlineDir: localPathSchema,
 		"+": "reject"
 	})
 )

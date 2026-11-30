@@ -1047,7 +1047,8 @@ describe("native host", () => {
 			logLevel: "Info",
 			holdRemotes: [],
 			macAddonPath: null,
-			speed: SPEED
+			speed: SPEED,
+			offlineDir: path.resolve("offline")
 		})
 		await flush()
 		send({ t: "call", id: 1, op: "transfersStart", args: { specs: [downloadFile()] } })

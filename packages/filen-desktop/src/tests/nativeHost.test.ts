@@ -1,9 +1,17 @@
+import { randomUUID } from "node:crypto"
+import fs from "node:fs"
+import fsp from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { OpenedEngine } from "../native/engine.ts"
 import { type HostPort, startHost } from "../native/index.ts"
-import type { FromNative } from "../shared/nativeProtocol.ts"
+import { createOfflineEngine } from "../native/offline/engine.ts"
+import type { FromNative, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
+import { offlineDbPath, offlineFilePath } from "../shared/offlineLayout.ts"
 import { FakeTransferClient, fakeEngine, fakeSdk, sdkError, SPEED } from "./nativeFakes.ts"
+import { FakeOfflineClient, listingOf, napiDir, napiFile, offlineSdk, wasmDir, wasmFile, wasmRef } from "./offlineFakes.ts"
 
 // The host's message loop (native/index.ts) on an injected port: its addon, client and engine are controlled here.
 const hoisted = vi.hoisted(() => ({
@@ -44,6 +52,7 @@ function init(overrides: Record<string, unknown> = {}) {
 		holdRemotes: [],
 		macAddonPath: null,
 		speed: SPEED,
+		offlineDir: offlineDir,
 		...overrides
 	}
 }
@@ -77,9 +86,11 @@ function setup() {
 }
 
 let logged: string[]
+let offlineDir = ""
 
 beforeEach(() => {
 	logged = []
+	offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), "native-host-offline-"))
 	hoisted.addonFails = false
 	hoisted.client = new FakeTransferClient()
 	hoisted.transfersClient = new FakeTransferClient()
@@ -94,6 +105,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.restoreAllMocks()
+	fs.rmSync(offlineDir, { recursive: true, force: true })
 })
 
 // A client with the speed setters newer addons have.
@@ -277,5 +289,254 @@ describe("native host", () => {
 		expect(host.exit).toHaveBeenCalledWith(0)
 		expect(fake.engine.close).toHaveBeenCalledOnce()
 		expect(host.replyTo(1)).toEqual({ t: "reply", id: 1, ok: false, error: { code: "hostUnavailable" } })
+	})
+})
+
+type MarkItem = NativeOpArgs<"offlineMark">["items"][number]
+
+// Both clients with the offline store's methods: the host builds its offline engine on them.
+function offlineClients(): { sync: FakeOfflineClient; transfers: FakeOfflineClient } {
+	const sync = new FakeOfflineClient()
+	const transfers = new FakeOfflineClient()
+
+	hoisted.client = sync
+	hoisted.transfersClient = transfers
+
+	return { sync, transfers }
+}
+
+function fileItem(uuid: string, content: string): MarkItem {
+	const size = Buffer.byteLength(content)
+
+	return {
+		id: randomUUID(),
+		kind: "file",
+		ref: wasmRef("AnyFile.File", wasmFile(uuid, { name: "a.txt", size })),
+		name: "a.txt",
+		size,
+		parent: null
+	}
+}
+
+// A directory of one file, listed on `sync` and downloaded on `transfers`.
+function dirItem(sync: FakeOfflineClient, transfers: FakeOfflineClient): MarkItem {
+	const uuid = randomUUID()
+	const content = "content of a.txt"
+	const file = napiFile(randomUUID(), { parent: uuid, name: "a.txt", size: Buffer.byteLength(content) })
+
+	transfers.contents.set(file.uuid, content)
+	sync.listings.set(uuid, listingOf([file]))
+	transfers.listings.set(uuid, listingOf([file]))
+	sync.dirs.set(uuid, napiDir(uuid))
+
+	return {
+		id: randomUUID(),
+		kind: "directory",
+		ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(uuid, { name: "d" })),
+		name: "d",
+		size: 0,
+		parent: null
+	}
+}
+
+function markCall(id: number, item: MarkItem) {
+	return { t: "call", id, op: "offlineMark", args: { items: [item] } }
+}
+
+function settledOf(posts: FromNative[], id: string): Extract<NativeTransferEvent, { k: "settled" }> | undefined {
+	return posts
+		.flatMap(message => (message.t === "transfers" ? message.events : []))
+		.find((event): event is Extract<NativeTransferEvent, { k: "settled" }> => event.k === "settled" && event.id === id)
+}
+
+describe("native host: offline", () => {
+	it("offline calls answer before the engine is ready", async () => {
+		offlineClients()
+
+		const host = setup()
+
+		host.send(init())
+		host.send({ t: "call", id: 1, op: "offlineItems", args: {} })
+		host.send({ t: "call", id: 2, op: "offlineList", args: { uuid: randomUUID() } })
+		host.send({ t: "call", id: 3, op: "listPairs", args: {} })
+
+		await vi.waitFor(() => {
+			expect(host.replyTo(2)).toBeDefined()
+		})
+
+		expect(host.replyTo(1)).toEqual({ t: "reply", id: 1, ok: true, value: { items: [] } })
+		expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: true, value: { missing: true } })
+		expect(host.replyTo(3)).toEqual({ t: "reply", id: 3, ok: false, error: { code: "hostUnavailable" } })
+		expect(host.of("ready")).toEqual([])
+	})
+
+	it("offline calls answer hostUnavailable without the offline exports", async () => {
+		const host = setup()
+
+		host.send(init())
+		host.send({ t: "call", id: 1, op: "offlineItems", args: {} })
+
+		await vi.waitFor(() => {
+			expect(host.replyTo(1)).toEqual({ t: "reply", id: 1, ok: false, error: { code: "hostUnavailable" } })
+		})
+		expect(logged).toContain("the addon has no offline exports: offline is unavailable")
+	})
+
+	it("offline listings go to the sync client and downloads to the transfers client", async () => {
+		const { sync, transfers } = offlineClients()
+		const host = setup()
+		const item = dirItem(sync, transfers)
+
+		host.send(init())
+		host.send(markCall(1, item))
+
+		await vi.waitFor(() => {
+			expect(settledOf(host.posts, item.id)).toMatchObject({ outcome: "done" })
+		})
+
+		expect(host.replyTo(1)).toEqual({ t: "reply", id: 1, ok: true, value: null })
+		expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(1)
+		expect(transfers.of("listDirRecursiveWithPaths")).toHaveLength(0)
+		expect(transfers.of("downloadDirRecursively")).toHaveLength(1)
+		expect(sync.of("downloadDirRecursively")).toHaveLength(0)
+		expect(sync.of("addEventListener")).toHaveLength(1)
+		expect(transfers.of("addEventListener")).toHaveLength(0)
+	})
+
+	it("an existing store posts its snapshot after init; a missing one posts nothing", async () => {
+		const seedSync = new FakeOfflineClient()
+		const seedTransfers = new FakeOfflineClient()
+		const seedPosts: FromNative[] = []
+		const seed = createOfflineEngine({
+			sdk: offlineSdk,
+			sync: seedSync,
+			transfers: seedTransfers,
+			dir: offlineDir,
+			fs: fsp,
+			post: message => seedPosts.push(message),
+			onAuthFailed: () => undefined,
+			now: Date.now,
+			log: { info: () => undefined, warn: () => undefined }
+		})
+		const uuid = randomUUID()
+		const item = fileItem(uuid, "hello")
+
+		seedTransfers.contents.set(uuid, "hello")
+		await seed.start()
+		seed.mark([item])
+		await vi.waitFor(() => {
+			expect(settledOf(seedPosts, item.id)).toMatchObject({ outcome: "done" })
+		})
+		await seed.close()
+		expect(fs.readFileSync(offlineFilePath(offlineDir, uuid), "utf8")).toBe("hello")
+
+		offlineClients()
+
+		const host = setup()
+
+		host.send(init())
+		await vi.waitFor(() => {
+			expect(host.of("offline")).toMatchObject([
+				{ t: "offline", snapshot: true, final: true, added: { files: [uuid], roots: [uuid] } }
+			])
+		})
+
+		offlineClients()
+
+		const empty = fs.mkdtempSync(path.join(os.tmpdir(), "native-host-offline-"))
+		const fresh = setup()
+
+		try {
+			fresh.send(init({ offlineDir: empty }))
+			fresh.send({ t: "call", id: 1, op: "offlineItems", args: {} })
+			await vi.waitFor(() => {
+				expect(fresh.replyTo(1)).toBeDefined()
+			})
+			await new Promise(resolve => setTimeout(resolve, 350))
+
+			expect(fresh.of("offline")).toEqual([])
+			expect(fs.existsSync(offlineDbPath(empty))).toBe(false)
+		} finally {
+			fs.rmSync(empty, { recursive: true, force: true })
+		}
+	})
+
+	it("reconnectSocket resumes a parked offline queue", async () => {
+		const { sync, transfers } = offlineClients()
+		const host = setup()
+		const item = dirItem(sync, transfers)
+
+		sync.fail("listDirRecursiveWithPaths", sdkError(fakeSdk.ErrorKind.Reqwest, "offline"))
+		host.send(init())
+		host.send(markCall(1, item))
+
+		await vi.waitFor(() => {
+			expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(1)
+		})
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(settledOf(host.posts, item.id)).toBeUndefined()
+
+		host.send({ t: "reconnectSocket" })
+
+		await vi.waitFor(() => {
+			expect(settledOf(host.posts, item.id)).toMatchObject({ outcome: "done" })
+		})
+		expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(2)
+	})
+
+	it("shutdown during a mark aborts it and closes the store before stopped", async () => {
+		const { sync, transfers } = offlineClients()
+
+		opensEngine()
+
+		const host = setup()
+		const item = dirItem(sync, transfers)
+
+		sync.held.add("listDirRecursiveWithPaths")
+		host.send(init())
+		host.send(markCall(1, item))
+
+		await vi.waitFor(() => {
+			expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(1)
+		})
+
+		const signal = (sync.of("listDirRecursiveWithPaths")[0]?.args[3] as { signal: AbortSignal }).signal
+
+		host.send({ t: "shutdown" })
+		await vi.waitFor(() => {
+			expect(host.of("stopped")).toHaveLength(1)
+		})
+
+		expect(signal.aborted).toBe(true)
+		expect(transfers.calls).toEqual([])
+		// The store is closed: a second connection can take an exclusive lock.
+		const probe = new DatabaseSync(offlineDbPath(offlineDir))
+
+		probe.exec("BEGIN EXCLUSIVE; COMMIT")
+		probe.close()
+
+		host.send({ t: "call", id: 2, op: "offlineItems", args: {} })
+		expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: false, error: { code: "hostUnavailable" } })
+	})
+
+	it("an Unauthenticated offline failure posts authRevoked", async () => {
+		const { transfers } = offlineClients()
+		const host = setup()
+		const uuid = randomUUID()
+		const item = fileItem(uuid, "hello")
+
+		transfers.fail("downloadFileToPath", sdkError(fakeSdk.ErrorKind.Unauthenticated, "revoked"))
+		host.send(init())
+		host.send(markCall(1, item))
+
+		await vi.waitFor(() => {
+			expect(host.of("authRevoked")).toHaveLength(1)
+		})
+
+		host.send({ t: "call", id: 2, op: "offlineItems", args: {} })
+		await vi.waitFor(() => {
+			expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: false, error: { code: "unauthenticated" } })
+		})
+		expect(logged.join("\n")).not.toContain(SESSION)
 	})
 })

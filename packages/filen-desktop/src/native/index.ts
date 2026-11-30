@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { link, mkdir, open, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { link, mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import {
 	callIdSchema,
@@ -15,6 +15,7 @@ import {
 	type NativeMountsError,
 	type NativeOpArgs,
 	type NativeOpResult,
+	type OfflineOp,
 	type SyncOp,
 	type ToNative,
 	toNativeSchema,
@@ -31,6 +32,9 @@ import { classifyMounts } from "./mounts/errors.ts"
 import { createNotifier } from "./notifications.ts"
 import { createMountsHost, type MountsHost, type MountsOpHandlers } from "./mounts/host.ts"
 import { createHostEngine, type HostEngine, type OpHandlers, toNativePair } from "./ops.ts"
+import { createOfflineEngine, type OfflineEngine } from "./offline/engine.ts"
+import { type OfflineOpHandlers, offlineOps } from "./offline/ops.ts"
+import { offlineBindings, type OfflineSdk } from "./offline/sdk.ts"
 import { createPlanRegistry } from "./plans.ts"
 import { createReachability } from "./reachability.ts"
 import { createRuntimeFeed, type RuntimeFeed } from "./reducer.ts"
@@ -79,13 +83,25 @@ function runTransfers<K extends TransfersOp>(ops: TransferOpHandlers, op: K, arg
 	return ops[op](args)
 }
 
+function runOffline<K extends OfflineOp>(ops: OfflineOpHandlers, op: K, args: NativeOpArgs<K>): Promise<NativeOpResult<K>> {
+	return ops[op](args)
+}
+
 type TransfersCall = Extract<NativeCall, { op: TransfersOp }>
 
 function isTransfersCall(message: NativeCall): message is TransfersCall {
 	return isTransfersOp(message.op)
 }
 
+type OfflineCall = Extract<NativeCall, { op: OfflineOp }>
+
+function isOfflineCall(message: NativeCall): message is OfflineCall {
+	return isOfflineOp(message.op)
+}
+
 const commitFs = { link, mkdir, open, rename, stat, unlink }
+
+const offlineFs = { link, mkdir, readdir, rename, rm, stat }
 
 // The id of a call that failed validation, so it still gets its one reply.
 const malformedCallSchema = type({ t: "'call'", id: callIdSchema })
@@ -128,6 +144,8 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 	let mounts: MountsHost | null = null
 	// Set with the client, before the engine opens: transfers need no engine and start no watches.
 	let transfers: { registry: TransferRegistry; ops: TransferOpHandlers; sdk: TransferSdk } | null = null
+	// Set with the transfers, before the engine opens; null when the addon has no offline exports.
+	let offline: { engine: OfflineEngine; ops: OfflineOpHandlers; sdk: OfflineSdk } | null = null
 	let subscribed = false
 	let mountsSubscribed = false
 	let revoked = false
@@ -191,6 +209,11 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 	// server after an outage, the only sign there is while no window is open; the reachability hub takes both too. The
 	// SDK ignores it while the socket is connected or connecting and before the cache opened one, and never rejects.
 	function reconnectSocket(): void {
+		// A parked offline queue runs again; the store runs before the engine is ready.
+		if (!stopping() && !revoked) {
+			offline?.engine.resume()
+		}
+
 		if (phase === "ready" && !revoked) {
 			client?.reconnectSocket().catch((error: unknown) => {
 				log.warn(`reconnectSocket failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -246,6 +269,29 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			})
 
 			transfers = { registry, ops: transferOps(registry), sdk: bindings.sdk }
+		}
+
+		const offlineClients = offlineBindings(addon, clients.sync, clients.transfers)
+
+		if (offlineClients === null) {
+			log.warn("the addon has no offline exports: offline is unavailable")
+		} else {
+			const store = createOfflineEngine({
+				sdk: offlineClients.sdk,
+				sync: offlineClients.sync,
+				transfers: offlineClients.transfers,
+				dir: message.offlineDir,
+				fs: offlineFs,
+				post,
+				onAuthFailed: authRevoked,
+				now: Date.now,
+				log
+			})
+
+			offline = { engine: store, ops: offlineOps(store), sdk: offlineClients.sdk }
+			// A store that cannot open (a newer schema, a failed migration) answers hostUnavailable for this run, wiping
+			// nothing.
+			void store.start()
 		}
 
 		mounts = createMountsHost({
@@ -387,9 +433,9 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			return
 		}
 
-		// No offline store runs in this host yet.
-		if (isOfflineOp(message.op)) {
-			reply({ code: "hostUnavailable" })
+		// The offline store too.
+		if (isOfflineCall(message)) {
+			await callOffline(message)
 
 			return
 		}
@@ -465,6 +511,34 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 	}
 
+	async function callOffline(message: OfflineCall): Promise<void> {
+		const id = message.id
+
+		if (offline === null || stopping()) {
+			post({ t: "reply", id, ok: false, error: { code: "hostUnavailable" } })
+
+			return
+		}
+
+		if (revoked) {
+			post({ t: "reply", id, ok: false, error: { code: "unauthenticated" } })
+
+			return
+		}
+
+		try {
+			post({ t: "reply", id, ok: true, value: await runOffline(offline.ops, message.op, message.args) })
+		} catch (error) {
+			const failure = classifyTransfer(offline.sdk, error, process.platform)
+
+			if (failure.code === "unauthenticated") {
+				authRevoked()
+			}
+
+			post({ t: "reply", id, ok: false, error: failure })
+		}
+	}
+
 	async function shutdown(): Promise<void> {
 		if (phase === "stopping") {
 			return
@@ -478,10 +552,14 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		feed?.stop()
 		plans.releaseAll()
 
-		await closeWithin({ opening: () => opening, engine: () => engine, mounts: () => mounts }, CLOSE_TIMEOUT_MS, {
-			warn: log.warn,
-			describe: error => (sdk === null ? String(error) : describe(classify(sdk, error)))
-		})
+		await closeWithin(
+			{ opening: () => opening, engine: () => engine, mounts: () => mounts, offline: () => offline?.engine ?? null },
+			CLOSE_TIMEOUT_MS,
+			{
+				warn: log.warn,
+				describe: error => (sdk === null ? String(error) : describe(classify(sdk, error)))
+			}
+		)
 
 		console.log("stopped")
 		post({ t: "stopped" })

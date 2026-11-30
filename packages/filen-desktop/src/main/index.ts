@@ -145,6 +145,7 @@ import { createMountsService } from "./mounts/service.ts"
 import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
+import { offlineRoot } from "./offline/paths.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
@@ -314,6 +315,16 @@ const lockFilePath = path.join(userDataPath, "lock.vault")
 const assistantRoot = path.join(userDataPath, "assistant")
 const signOutMarkerPath = path.join(userDataPath, "signOut.pending")
 
+// Windows: the sync root in the home directory, the helper's state and the users' data in the non-roaming app data.
+const cloudFilesPaths = cloudFilesDirs({
+	home: app.getPath("home"),
+	localAppData: process.env["LOCALAPPDATA"],
+	name: identity.name,
+	userData: identity.userData
+})
+// Offline: one store per user (offline.db and the stored copies), never in the roaming profile on Windows.
+const offlineStoreRoot = offlineRoot({ platform: PLATFORM, userData: userDataPath, localBase: cloudFilesPaths.localBase })
+
 // What a sign-out deletes (signOut.ts). Its steps run only once startup has finished.
 const signOutFlow = createSignOut({
 	steps: {
@@ -416,6 +427,14 @@ const syncStores = new Map<string, Promise<SyncStore>>()
 
 async function engineDir(userId: string): Promise<string> {
 	const dir = path.join(syncEngineRoot, userId)
+
+	await mkdir(dir, { recursive: true, mode: 0o700 })
+
+	return dir
+}
+
+async function offlineDirFor(userId: string): Promise<string> {
+	const dir = path.join(offlineStoreRoot, userId)
 
 	await mkdir(dir, { recursive: true, mode: 0o700 })
 
@@ -627,6 +646,7 @@ const nativeSupervisor = createNativeSupervisor({
 	addonPath: () => addonPath(nativeFiles),
 	macAddonPath: () => macAddonPath(nativeFiles),
 	dirFor: engineDir,
+	offlineDirFor,
 	holdRemotes: async userId => heldRemotes((await syncStoreFor(userId)).get()),
 	demand: userId =>
 		anyDemand([
@@ -1039,13 +1059,6 @@ const fileProviderStore = createFileProviderStore(
 	{ rereadUnreadable: PLATFORM === "win32" }
 )
 
-// Windows: the sync root in the home directory, the helper's state and the users' data in the non-roaming app data.
-const cloudFilesPaths = cloudFilesDirs({
-	home: app.getPath("home"),
-	localAppData: process.env["LOCALAPPDATA"],
-	name: identity.name,
-	userData: identity.userData
-})
 let cloudFiles: CloudFilesAddon | null = null
 
 // The kept notifications shown, held until clicked or closed: one reply may report several, and a notification

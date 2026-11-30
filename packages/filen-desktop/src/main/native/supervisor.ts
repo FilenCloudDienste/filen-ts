@@ -80,6 +80,8 @@ export interface NativeSupervisorDeps {
 	macAddonPath(): string | null
 	// The user's engine directory, created owner-only.
 	dirFor(userId: string): Promise<string>
+	// The user's offline store directory, created owner-only.
+	offlineDirFor(userId: string): Promise<string>
 	// The remote roots of the user's pairs main holds back, paused before the host starts any watch.
 	holdRemotes(userId: string): Promise<string[]>
 	// The user has work for the host: sync pairs or mounts, or old ones waiting to be imported.
@@ -378,11 +380,13 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		}
 
 		let dir: string
+		let offlineDir: string
 		let holdRemotes: string[]
 		let storedSpeed: DesktopSpeed
 
 		try {
 			dir = await deps.dirFor(user.userId)
+			offlineDir = await deps.offlineDirFor(user.userId)
 			holdRemotes = await deps.holdRemotes(user.userId)
 			await deps.forkReady()
 			storedSpeed = await deps.speed()
@@ -437,7 +441,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			logLevel: "Info",
 			holdRemotes,
 			macAddonPath: deps.macAddonPath(),
-			speed: latestSpeed ?? storedSpeed
+			speed: latestSpeed ?? storedSpeed,
+			offlineDir
 		})
 
 		if (notifications !== null) {

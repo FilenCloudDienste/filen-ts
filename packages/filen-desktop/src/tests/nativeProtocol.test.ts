@@ -184,7 +184,8 @@ describe("toNativeSchema", () => {
 				logLevel: "Info",
 				holdRemotes: [UUID],
 				macAddonPath: "/app/native/filen-mac.node",
-				speed: SPEED
+				speed: SPEED,
+				offlineDir: "/data/offline/1"
 			})
 		).toBe(true)
 		expect(
@@ -196,7 +197,8 @@ describe("toNativeSchema", () => {
 				logLevel: "Info",
 				holdRemotes: [],
 				macAddonPath: null,
-				speed: SPEED
+				speed: SPEED,
+				offlineDir: "/data/offline/1"
 			})
 		).toBe(true)
 		expect(accepts(toNativeSchema, { t: "subscribe", overview: true, mounts: false })).toBe(true)
@@ -234,7 +236,8 @@ describe("toNativeSchema", () => {
 				logLevel: "Info",
 				holdRemotes: [],
 				macAddonPath: null,
-				speed: SPEED
+				speed: SPEED,
+				offlineDir: "/data/offline/1"
 			})
 		).toBe(false)
 		expect(
@@ -246,7 +249,8 @@ describe("toNativeSchema", () => {
 				logLevel: "Info",
 				holdRemotes: ["/x"],
 				macAddonPath: null,
-				speed: SPEED
+				speed: SPEED,
+				offlineDir: "/data/offline/1"
 			})
 		).toBe(false)
 		expect(accepts(toNativeSchema, { t: "init", addonPath: "/a", dir: "/d", session: "{}", logLevel: "Trace" })).toBe(false)
@@ -262,7 +266,8 @@ describe("toNativeSchema", () => {
 				logLevel: "Info",
 				holdRemotes: [],
 				macAddonPath: "",
-				speed: SPEED
+				speed: SPEED,
+				offlineDir: "/data/offline/1"
 			})
 		).toBe(false)
 	})
@@ -295,10 +300,32 @@ describe("toNativeSchema", () => {
 			logLevel: "Info",
 			holdRemotes: [],
 			macAddonPath: null,
-			speed: SPEED
+			speed: SPEED,
+			offlineDir: "/data/offline/1"
 		}
 
 		expect(accepts(toNativeSchema, withoutSpeed)).toBe(false)
+	})
+
+	it("init requires the offline directory", () => {
+		const init = {
+			t: "init",
+			addonPath: "/app/native/sdk-rs.node",
+			dir: "/data/sync-engine/1",
+			session: "{}",
+			logLevel: "Info",
+			holdRemotes: [],
+			macAddonPath: null,
+			speed: SPEED,
+			offlineDir: "/data/offline/1"
+		}
+		const { offlineDir: _omitted, ...withoutOfflineDir } = init
+
+		expect(accepts(toNativeSchema, init)).toBe(true)
+		expect(toNativeSchema(withoutOfflineDir)).toBeInstanceOf(type.errors)
+		expect(accepts(toNativeSchema, { ...init, offlineDir: "" })).toBe(false)
+		expect(accepts(toNativeSchema, { ...init, offlineDir: "/data/off\0line" })).toBe(false)
+		expect(accepts(toNativeSchema, { ...init, offlineDir: null })).toBe(false)
 	})
 
 	it("relPath rejects NUL and > 4096", () => {

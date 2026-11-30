@@ -95,6 +95,7 @@ function harness(read: SessionRead = { status: "present", blob: SESSION_OF("1") 
 		addonPath: () => "/app/native/sdk-rs.node",
 		macAddonPath: () => "/app/native/filen-mac.node",
 		dirFor: (userId: string) => Promise.resolve(`/data/sync-engine/${userId}`),
+		offlineDirFor: vi.fn<NativeSupervisorDeps["offlineDirFor"]>((userId: string) => Promise.resolve(`/data/offline/${userId}`)),
 		holdRemotes: () => Promise.resolve(["7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"]),
 		demand: vi.fn<NativeSupervisorDeps["demand"]>(() => Promise.resolve(true)),
 		speed: vi.fn<NativeSupervisorDeps["speed"]>(() => Promise.resolve(SPEED)),
@@ -186,13 +187,30 @@ describe("createNativeSupervisor", () => {
 			logLevel: "Info",
 			holdRemotes: ["7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"],
 			macAddonPath: "/app/native/filen-mac.node",
-			speed: SPEED
+			speed: SPEED,
+			offlineDir: "/data/offline/1"
 		})
 		expect(supervisor.state()).toEqual({ state: "starting" })
 
 		ready(last())
 		expect(states.at(-1)).toEqual({ state: "running" })
 		expect(deps.onMessage).toHaveBeenCalledWith({ t: "ready", pairs: [], reset: false }, "1")
+	})
+
+	it("init carries the user's offline directory", async () => {
+		const { supervisor, forks, deps, vault, last } = harness()
+
+		supervisor.ensure("test")
+		await settle()
+		expect(deps.offlineDirFor).toHaveBeenCalledWith("1")
+		expect(last().sent[0]).toMatchObject({ t: "init", offlineDir: "/data/offline/1" })
+
+		ready(last())
+		vault.read = { status: "present", blob: SESSION_OF("2") }
+		supervisor.sessionChanged(SESSION_OF("2"))
+		await settle(SESSION_DEBOUNCE_MS)
+		expect(forks).toHaveLength(2)
+		expect(last().sent[0]).toMatchObject({ t: "init", offlineDir: "/data/offline/2" })
 	})
 
 	it("a start forks only once its environment is ready", async () => {
