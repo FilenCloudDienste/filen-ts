@@ -598,6 +598,23 @@ test("a stored file deleted remotely during the export is dropped, not failed", 
 	expect(progress).toMatchObject({ total: 1, bytes: 3, done: 1, failed: 0 })
 })
 
+test("a stored copy replaced by a new version mid-export downloads the version now at its path", async () => {
+	const store = fakeStore()
+	const next = napiFile("0a1b2c3d-0000-4000-8000-0000000000aa", { name: "a.txt", size: 4, parent: ROOT })
+
+	// The store adopted the new version: the old copy is gone, the listing holds the new uuid at a.txt.
+	fs.rmSync(path.join(storeDir, A))
+	sync.listings.set(ROOT, listingOf([next, { file: fileB, path: "sub/b.txt" }], [{ dir: subDir, path: "sub" }]))
+	transfers.contents.set(next.uuid, "yyyy")
+
+	const { value, progress } = request()
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	expect(read("a.txt")).toBe("yyyy")
+	expect(read("sub", "b.txt")).toBe("bbbbb")
+	expect(progress).toMatchObject({ total: 2, bytes: 9, done: 2, failed: 0 })
+})
+
 test("an id read that fails without ending the export lists instead", async () => {
 	const store = fakeStore()
 

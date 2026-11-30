@@ -373,24 +373,29 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 				// The listing behind a stored copy found wrong mid-way, read at most once (a failed one is not read
 				// again).
-				let lookup: Map<string, Napi.File> | null = null
+				let lookup: { byUuid: Map<string, Napi.File>; byPath: Map<string, Napi.File> } | null = null
 
-				async function remote(uuid: string): Promise<Napi.File | null> {
+				// The file by its uuid, or else the one now at its path (a new version the store adopted meanwhile,
+				// removing the copy this export expected).
+				async function remote(file: ExportFile): Promise<Napi.File | null> {
 					if (lookup === null) {
-						lookup = new Map()
+						const found = { byUuid: new Map<string, Napi.File>(), byPath: new Map<string, Napi.File>() }
+
+						lookup = found
 
 						const fresh = await listing()
 
-						for (const file of fresh.files) {
-							if (file.file !== null) {
-								lookup.set(file.uuid, file.file)
+						for (const one of fresh.files) {
+							if (one.file !== null) {
+								found.byUuid.set(one.uuid, one.file)
+								found.byPath.set(one.segments.join("/"), one.file)
 							}
 						}
 
 						store.touch(root)
 					}
 
-					return lookup.get(uuid) ?? null
+					return lookup.byUuid.get(file.uuid) ?? lookup.byPath.get(file.segments.join("/")) ?? null
 				}
 
 				for (const file of list.files) {
@@ -405,6 +410,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 					// Bytes this file streamed, taken back when it fails (its size then counts as failed).
 					let streamed = 0
+					let size = file.size
 
 					try {
 						await ensureDirectory(file.segments.slice(0, -1))
@@ -417,7 +423,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 							continue
 						}
 
-						const value = file.file ?? (listed ? null : await remote(file.uuid))
+						const value = file.file ?? (listed ? null : await remote(file))
 
 						// Deleted remotely since the store listed it: no longer part of the directory.
 						if (value === null) {
@@ -426,6 +432,13 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 							request.sink.scanned(totalFiles, totalBytes)
 
 							continue
+						}
+
+						// Another version now at its path: counted at its own size.
+						if (Number(value.size) !== size) {
+							totalBytes += Number(value.size) - size
+							size = Number(value.size)
+							request.sink.scanned(totalFiles, totalBytes)
 						}
 
 						await waitTurn()
@@ -464,7 +477,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 						stopIfCancelled()
 						itemFailure(error, file.uuid)
 						failures += 1
-						request.sink.fileFailed(file.size)
+						request.sink.fileFailed(size)
 					}
 				}
 			} catch (error) {
