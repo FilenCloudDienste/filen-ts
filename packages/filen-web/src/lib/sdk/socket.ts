@@ -113,6 +113,7 @@ class SocketBridge {
 	// The Comlink.proxy handed to the worker. Held so it is not GC'd while the worker's ListenerHandle
 	// still references it; a plain wrapping fn, same idiom as the upload/download onProgress proxies.
 	private proxied: StoredHandler | null = null
+	private readonly startedListeners = new Set<() => void>()
 
 	// Idempotent — a second start() while already subscribed is a no-op (the shell mounts once, but a
 	// StrictMode double-effect must not double-subscribe). `started` flips BEFORE the await so a
@@ -124,6 +125,7 @@ class SocketBridge {
 
 		this.started = true
 		this.proxied = Comlink.proxy(dispatch)
+		this.startedChanged()
 
 		try {
 			await sdkApi.subscribeToSocket(this.proxied)
@@ -132,6 +134,7 @@ class SocketBridge {
 			// subscribe/logout.
 			this.started = false
 			this.proxied = null
+			this.startedChanged()
 
 			log.error("socket", "subscribeToSocket failed", e)
 		}
@@ -147,6 +150,7 @@ class SocketBridge {
 
 		this.started = false
 		this.proxied = null
+		this.startedChanged()
 		socketDropped()
 
 		try {
@@ -159,6 +163,21 @@ class SocketBridge {
 	// The authed shell's subscription is running (or being made): the user is signed in.
 	public isStarted(): boolean {
 		return this.started
+	}
+
+	// Called after every isStarted() change.
+	public onStartedChange(listener: () => void): () => void {
+		this.startedListeners.add(listener)
+
+		return () => {
+			this.startedListeners.delete(listener)
+		}
+	}
+
+	private startedChanged(): void {
+		for (const listener of this.startedListeners) {
+			listener()
+		}
 	}
 }
 

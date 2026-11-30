@@ -12,8 +12,9 @@ import { socketBridge, wakeSocket } from "@/lib/sdk/socket"
 import { currentSocketEpoch, subscribeSocketLive } from "@/lib/sdk/socketSession"
 import { useBootStore } from "@/stores/boot"
 
-// Active is a visible tab; the page's socket survives tab switches. Signed out (the authed shell's socket
-// bridge not started) there is no idle re-check, only the event-driven probes.
+// Active is a visible tab; the page's socket survives tab switches, and a hidden tab sets no timed re-check (becoming
+// visible probes). Signed out (the authed shell's socket bridge not started) there is no idle re-check, only the
+// event-driven probes.
 export const reachability = new Reachability<AbortSignal>({
 	isActive: () => document.visibilityState === "visible",
 	onActiveChange: listener => {
@@ -32,7 +33,9 @@ export const reachability = new Reachability<AbortSignal>({
 	trust: connectionTrust,
 	logger: log,
 	createAbortController: () => new AbortController(),
-	wantsIdleRecheck: () => socketBridge.isStarted()
+	wantsIdleRecheck: () => socketBridge.isStarted(),
+	onIdleRecheckChange: listener => socketBridge.onStartedChange(listener),
+	recheckWhileInactive: () => false
 })
 
 // The page's socket waiting out a backoff tries now; in the desktop app the native host's sync socket is told too.

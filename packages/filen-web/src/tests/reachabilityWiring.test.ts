@@ -244,6 +244,43 @@ describe("web reachability wiring", () => {
 		expect(health).toHaveBeenCalledTimes(2)
 	})
 
+	it("an in-page sign-in after a signed-out reachable answer re-checks every 60 s while the socket stays down", async () => {
+		const { socketBridge } = await start()
+
+		expect(health).toHaveBeenCalledTimes(1)
+
+		await socketBridge.start()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs)
+
+		expect(health).toHaveBeenCalledTimes(2)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs)
+
+		expect(health).toHaveBeenCalledTimes(3)
+	})
+
+	it("a hidden tab sets no timed re-check while offline, and probes again on becoming visible", async () => {
+		health.mockRejectedValue(sdkError("Reqwest"))
+
+		const { onlineManager } = await start()
+
+		expect(onlineManager.isOnline()).toBe(false)
+
+		setVisibility("hidden")
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs * 10)
+
+		expect(health).toHaveBeenCalledTimes(1)
+
+		setVisibility("visible")
+		await vi.advanceTimersByTimeAsync(0)
+
+		expect(health).toHaveBeenCalledTimes(2)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs)
+
+		expect(health).toHaveBeenCalledTimes(3)
+	})
+
 	it("sends no periodic probe while the page's socket is authenticated", async () => {
 		const { socketBridge, socketAuthenticated } = await load()
 
