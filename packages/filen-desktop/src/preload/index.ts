@@ -510,6 +510,7 @@ const bridge: DesktopBridge = {
 		addPair: pair => syncInvoke("addPair", pair),
 		startPair: pairId => syncInvoke("startPair", pairId),
 		removePair: pairId => syncInvoke("removePair", pairId),
+		replaceRemoteRoot: (pairId, remoteRoot) => syncInvoke("replaceRemoteRoot", pairId, remoteRoot),
 		pausePair: pairId => syncInvoke("pausePair", pairId),
 		resumePair: pairId => syncInvoke("resumePair", pairId),
 		setMode: (pairId, mode, backlog) => syncInvoke("setMode", pairId, mode, backlog),

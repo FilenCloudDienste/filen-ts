@@ -16,6 +16,7 @@ import { memoryStore, shellPair as baseShellPair } from "./syncFakes.ts"
 
 const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
 const REMOTE = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+const OTHER_REMOTE = "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 const APP = "filen://app/"
 
 const SUMMARY: DesktopSyncPlanSummary = {
@@ -249,6 +250,74 @@ describe("registerSyncIpc", () => {
 		const { invoke, tokens } = setup({ answers: { evaluatePlan: () => ({ status: "unconverged" }) } })
 
 		expect(await invoke("addPair", newPair(tokens.issue(directory)))).toEqual({ ok: true, value: { pairId: "7", plan: null } })
+	})
+
+	it("replaceRemoteRoot re-adds the pair paused on the new cloud directory with its directory, mode and name", async () => {
+		const { invoke, ops, argsOf, store, supervisor } = setup({
+			pairs: [shellPair({ pairId: "3", localRoot: directory, mode: "localBackup", name: "Work" })]
+		})
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
+			ok: true,
+			value: { status: "added", pairId: "7", plan: { planId: "plan-1", summary: SUMMARY } }
+		})
+		expect(ops()).toEqual(["removePair", "addPair", "pause", "evaluatePlan"])
+		expect(argsOf("removePair")).toEqual([{ pairId: "3" }])
+		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: OTHER_REMOTE, mode: "localBackup" }])
+		expect(store.get().pairs).toEqual([
+			expect.objectContaining({
+				pairId: "7",
+				name: "Work",
+				localRoot: directory,
+				remoteRoot: OTHER_REMOTE,
+				mode: "localBackup",
+				paused: true
+			})
+		])
+		expect(supervisor.ensure).toHaveBeenCalledWith("pair removed")
+	})
+
+	it("replaceRemoteRoot keeps the pair when its local directory is refused", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: path.join(directory, "missing") })
+		const { invoke, ops, store } = setup({ pairs: [pair] })
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
+			ok: false,
+			error: { code: "rootRefused", message: "notDirectory" }
+		})
+		expect(ops()).toEqual([])
+		expect(store.get().pairs).toEqual([pair])
+	})
+
+	it("replaceRemoteRoot says the old pair is gone when the new one is refused after the removal", async () => {
+		const { invoke, ops, store } = setup({
+			pairs: [shellPair({ pairId: "3", localRoot: directory })],
+			answers: { evaluatePlan: undefined }
+		})
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
+			ok: true,
+			value: { status: "removed", error: { code: "unknown" } }
+		})
+		expect(ops()).toEqual(["removePair", "addPair", "pause", "evaluatePlan", "removePair"])
+		expect(store.get().pairs).toEqual([])
+	})
+
+	it("replaceRemoteRoot keeps the pair when the engine refuses to remove it", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: directory })
+		const { invoke, ops, store } = setup({ pairs: [pair], answers: { removePair: undefined } })
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "unknown" } })
+		expect(ops()).toEqual(["removePair"])
+		expect(store.get().pairs).toEqual([pair])
+	})
+
+	it("replaceRemoteRoot refuses an unknown pair and a malformed remote root", async () => {
+		const { invoke, ops } = setup({ pairs: [shellPair({ pairId: "3", localRoot: directory })] })
+
+		expect(await invoke("replaceRemoteRoot", "99", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
+		await expect(invoke("replaceRemoteRoot", "3", "not-a-uuid")).rejects.toThrow("invalid sync payload")
+		expect(ops()).toEqual([])
 	})
 
 	it("setMode from backup requires backlog", async () => {

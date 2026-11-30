@@ -20,6 +20,7 @@ import {
 	type DesktopSyncPlan,
 	type DesktopSyncPlanList,
 	type DesktopSyncPlanPage,
+	type DesktopSyncReplaced,
 	type DesktopSyncResolution,
 	type DesktopSyncResolvedConflicts,
 	type DesktopSyncResult,
@@ -113,6 +114,7 @@ export interface SyncService {
 	addPair(page: Page, pair: DesktopSyncNewPair): Promise<Result<{ pairId: string; plan: DesktopSyncPlan | null }>>
 	startPair(pairId: string): Promise<Result<null>>
 	removePair(pairId: string): Promise<Result<null>>
+	replaceRemoteRoot(page: Page, pairId: string, remoteRoot: string): Promise<Result<DesktopSyncReplaced>>
 	pausePair(pairId: string): Promise<Result<null>>
 	resumePair(pairId: string): Promise<Result<null>>
 	setMode(pairId: string, mode: DesktopSyncMode, backlog: DesktopSyncBacklog | null): Promise<Result<null>>
@@ -452,6 +454,77 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		}
 	}
 
+	// The pair goes from the engine (one it no longer holds is gone already) and the store; its files stay on both sides.
+	async function removeStored(found: { store: SyncStore; pair: ShellPair }): Promise<Result<null>> {
+		if (found.pair.pairId !== null) {
+			const removed = await supervisor.call("removePair", { pairId: found.pair.pairId })
+
+			if (!removed.ok && removed.error.code !== "pairNotFound") {
+				return removed
+			}
+		}
+
+		const pairId = shellPairId(found.pair)
+
+		await updatePairs(found.store, pairs => pairs.filter(pair => shellPairId(pair) !== pairId))
+		activityLog.drop(pairId)
+		supervisor.ensure("pair removed")
+		await releaseFirstPass(found.pair.pairId)
+
+		return DONE
+	}
+
+	// Adds an inspected directory's pair, paused until the page has shown the dry run and the user started it;
+	// unpausable or unplannable is no pair.
+	async function addInspected(
+		page: Page,
+		store: SyncStore,
+		localRoot: string,
+		remoteRoot: string,
+		mode: DesktopSyncMode,
+		name: string
+	): Promise<Result<{ pairId: string; plan: DesktopSyncPlan | null }>> {
+		const added = await supervisor.call("addPair", { localRoot, remoteRoot, mode })
+
+		if (!added.ok) {
+			return added
+		}
+
+		const { pairId } = added.value
+		const paused = await supervisor.call("pause", { pairId })
+		const plan = paused.ok ? await evaluate(page, pairId) : paused
+
+		if (!plan.ok) {
+			await supervisor.call("removePair", { pairId })
+
+			return plan
+		}
+
+		await updatePairs(store, pairs => [
+			...pairs.filter(pair => pair.pairId !== pairId),
+			{
+				pairId,
+				name: name.trim(),
+				localRoot,
+				remoteRoot,
+				mode,
+				paused: true,
+				state: "active",
+				review: null,
+				legacyUuid: null,
+				legacyRules: null,
+				notices: [],
+				rootProblem: null,
+				holds: [],
+				wholeDriveConfirmed: false,
+				info: [],
+				createdAt: deps.now()
+			}
+		])
+
+		return { ok: true, value: { pairId, plan: plan.value } }
+	}
+
 	// After the engine's pairs replaced the mirror's: pairs in review stay paused, the old client's pairs are imported
 	// once, then the first round runs. Each step is retried on the next `ready` when it fails.
 	async function afterReady(userId: string, store: SyncStore, firstPassDone: ReadonlySet<string>): Promise<void> {
@@ -661,70 +734,44 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				return fail("rootRefused", inspected.problem)
 			}
 
-			const added = await supervisor.call("addPair", { localRoot: inspected.path, remoteRoot, mode })
-
-			if (!added.ok) {
-				return added
-			}
-
-			const { pairId } = added.value
-			// Paused until the page has shown the dry run and the user started it; unpausable or unplannable is no pair.
-			const paused = await supervisor.call("pause", { pairId })
-			const plan = paused.ok ? await evaluate(page, pairId) : paused
-
-			if (!plan.ok) {
-				await supervisor.call("removePair", { pairId })
-
-				return plan
-			}
-
-			await updatePairs(store, pairs => [
-				...pairs.filter(pair => pair.pairId !== pairId),
-				{
-					pairId,
-					name: name.trim(),
-					localRoot: inspected.path,
-					remoteRoot,
-					mode,
-					paused: true,
-					state: "active",
-					review: null,
-					legacyUuid: null,
-					legacyRules: null,
-					notices: [],
-					rootProblem: null,
-					holds: [],
-					wholeDriveConfirmed: false,
-					info: [],
-					createdAt: deps.now()
-				}
-			])
-
-			return { ok: true, value: { pairId, plan: plan.value } }
+			return addInspected(page, store, inspected.path, remoteRoot, mode, name)
 		},
 		startPair: resume,
 		resumePair: resume,
 		removePair: async pairId => {
 			const found = await find(pairId)
 
-			if (found === null) {
+			return found === null ? fail("pairNotFound") : removeStored(found)
+		},
+		// No rollback once the old pair is gone: its cloud directory was deleted, so adding it again is refused the same way.
+		replaceRemoteRoot: async (page, pairId, remoteRoot) => {
+			const found = await findHeld(pairId)
+			const user = await supervisor.user()
+
+			if (found === null || user === null) {
 				return fail("pairNotFound")
 			}
 
-			if (found.pair.pairId !== null) {
-				const removed = await supervisor.call("removePair", { pairId: found.pair.pairId })
+			// Checked before anything is removed; the pair's own directory is no other pair's.
+			const context = await rootContext(user.userId, found.store)
+			const inspected = await inspectLocalRoot(found.pair.localRoot, {
+				...context,
+				pairRoots: context.pairRoots.filter(root => root !== found.pair.localRoot)
+			})
 
-				if (!removed.ok && removed.error.code !== "pairNotFound") {
-					return removed
-				}
+			if (inspected.problem !== null) {
+				return fail("rootRefused", inspected.problem)
 			}
 
-			await updatePairs(found.store, pairs => pairs.filter(pair => shellPairId(pair) !== pairId))
-			activityLog.drop(pairId)
-			supervisor.ensure("pair removed")
-			await releaseFirstPass(found.pair.pairId)
+			const removed = await removeStored(found)
 
-			return DONE
+			if (!removed.ok) {
+				return removed
+			}
+
+			const added = await addInspected(page, found.store, inspected.path, remoteRoot, found.pair.mode, found.pair.name)
+
+			return { ok: true, value: added.ok ? { status: "added", ...added.value } : { status: "removed", error: added.error } }
 		},
 		pausePair: async pairId => {
 			const found = await findHeld(pairId)

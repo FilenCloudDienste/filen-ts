@@ -79,6 +79,7 @@ export const SYNC_CALLS = [
 	"addPair",
 	"startPair",
 	"removePair",
+	"replaceRemoteRoot",
 	"pausePair",
 	"resumePair",
 	"setMode",

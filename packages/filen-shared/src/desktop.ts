@@ -716,6 +716,11 @@ export type DesktopSyncLocalRootChoice =
 // A sync call that can fail for a reason the page shows.
 export type DesktopSyncResult<T> = { ok: true; value: T } | { ok: false; error: DesktopSyncError }
 
+// What replaceRemoteRoot did once it removed the old pair: the pair is on the new cloud directory, paused with its dry run,
+// or the new one could not be added (`error`) and the old one is gone all the same; its local files stay.
+export type DesktopSyncReplaced =
+	{ status: "added"; pairId: string; plan: DesktopSyncPlan | null } | { status: "removed"; error: DesktopSyncError }
+
 // A dry run held in the shell for paging; released by the page, on navigation, or after five minutes.
 export interface DesktopSyncPlan {
 	planId: string
@@ -767,6 +772,10 @@ export interface DesktopSync {
 	startPair(pairId: string): Promise<DesktopSyncResult<null>>
 	// The files stay on both sides.
 	removePair(pairId: string): Promise<DesktopSyncResult<null>>
+	// The pair is removed and added again on `remoteRoot` with the same local directory, mode and name, paused and
+	// dry-run as addPair; startPair starts it, removePair cancels. `ok: false` only before anything was removed, with
+	// the pair kept.
+	replaceRemoteRoot(pairId: string, remoteRoot: string): Promise<DesktopSyncResult<DesktopSyncReplaced>>
 	pausePair(pairId: string): Promise<DesktopSyncResult<null>>
 	resumePair(pairId: string): Promise<DesktopSyncResult<null>>
 	// `backlog` is required when leaving a backup mode and ignored otherwise.

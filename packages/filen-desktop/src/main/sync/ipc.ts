@@ -40,6 +40,9 @@ const CALLS: Record<SyncCall, CheckedCall<SyncService>> = {
 	addPair: call(type([newPairSchema]), (service, page, [pair]) => service.addPair(page, pair)),
 	startPair: call(one, (service, _page, [pairId]) => service.startPair(pairId)),
 	removePair: call(one, (service, _page, [pairId]) => service.removePair(pairId)),
+	replaceRemoteRoot: call(type([pairIdSchema, "string.uuid"]), (service, page, [pairId, remoteRoot]) =>
+		service.replaceRemoteRoot(page, pairId, remoteRoot)
+	),
 	pausePair: call(one, (service, _page, [pairId]) => service.pausePair(pairId)),
 	resumePair: call(one, (service, _page, [pairId]) => service.resumePair(pairId)),
 	setMode: call(type([pairIdSchema, syncModeSchema, type("'propagate' | 'adoptDestination' | null")]), (service, _page, args) =>
