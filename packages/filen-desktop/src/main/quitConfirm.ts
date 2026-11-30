@@ -1,6 +1,6 @@
 // What counts as work a quit or a restart would interrupt: the page's unload holds, native transfers, edits of files
 // open in another app not saved to Filen yet (`openCopies`: they go up at the next start), a sync pass running
-// (`syncing`: the aggregate, not offline or attention) and uploads the network drive's cache still holds
+// (`syncing`: in any pair, also while another needs attention; offline and attention alone do not count) and uploads the network drive's cache still holds
 // (`mountUploads`). Sync and the drive pick up where they stopped at the next start.
 export interface BusyState {
 	unloadHolds: number

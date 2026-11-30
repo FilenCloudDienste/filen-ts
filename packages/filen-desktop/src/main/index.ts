@@ -733,6 +733,7 @@ const nativeSupervisor = createNativeSupervisor({
 
 		if (message.t === "aggregate") {
 			syncAggregate = message.state
+			syncRunning = message.syncing
 			applyTray()
 		} else if (message.t === "activity") {
 			trayView = { ...trayView, attentionPair: attentionPair(message.entries, trayView.attentionPair) }
@@ -748,6 +749,7 @@ const nativeSupervisor = createNativeSupervisor({
 	onState: state => {
 		if (state.state !== "running") {
 			syncAggregate = "idle"
+			syncRunning = false
 		}
 
 		syncService.hostChanged(state)
@@ -2137,8 +2139,16 @@ const trayDirectory = app.isPackaged ? path.join(process.resourcesPath, "tray") 
 // What the tray shows: sync's last aggregate while the host runs (or attention while a pair waits for the user), and
 // what the mounts report.
 let syncAggregate: NativeAggregate = "idle"
+// A pass runs in any pair, which the aggregate hides behind attention or offline.
+let syncRunning = false
 let syncHeld = false
 let trayView: TrayView = INITIAL_TRAY_VIEW
+// Held so it is not collected before it is clicked.
+let notification: Notification | null = null
+// A pair to open once the page has loaded.
+let pendingOpenPair: string | null = null
+// Windows: a File Explorer command's dialog to open once the page has loaded.
+let pendingExplorerCommand: DesktopExplorerCommand | null = null
 
 // What a quit or a restart would interrupt now, from state already held.
 function busyNow(): BusyState {
@@ -2146,16 +2156,10 @@ function busyNow(): BusyState {
 		unloadHolds,
 		nativeTransfers: transfersService.active(),
 		openCopies: openInAppService.unsynced(),
-		syncing: syncAggregate === "syncing",
+		syncing: syncRunning,
 		mountUploads: mountsService.pendingUploads()
 	}
 }
-// Held so it is not collected before it is clicked.
-let notification: Notification | null = null
-// A pair to open once the page has loaded.
-let pendingOpenPair: string | null = null
-// Windows: a File Explorer command's dialog to open once the page has loaded.
-let pendingExplorerCommand: DesktopExplorerCommand | null = null
 
 function trayImage(state: TrayState): NativeImage {
 	return nativeImage.createFromPath(path.join(trayDirectory, trayIconFile(PLATFORM, state)))

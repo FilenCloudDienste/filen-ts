@@ -89,7 +89,7 @@ describe("reduceEvents", () => {
 		})
 		// The upload is reported once it is done, not per progress step.
 		expect(of("activity")).toHaveLength(0)
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "syncing" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "syncing", syncing: true }])
 	})
 
 	it("keeps every transfer in flight and only those", () => {
@@ -148,7 +148,7 @@ describe("reduceEvents", () => {
 
 		expect(of("overview")).toHaveLength(0)
 		expect(of("activity")).toEqual([{ t: "activity", entries: [{ pairId: "1", at: 1000, kind: "conflict", relPath: "a.txt" }] }])
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "syncing" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "syncing", syncing: true }])
 	})
 
 	it("PassFailed Unauthenticated sets authFailed", async () => {
@@ -181,12 +181,27 @@ describe("reduceEvents", () => {
 		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ paused: true }) } }, 1n, 2000n)])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { conflicts: 1 } }] })
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "attention" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "attention", syncing: false })
 
 		runtime.conflicts("1", 0)
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { conflicts: 0 } }] })
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
+	})
+
+	it("says a pass runs while another pair needs attention", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo(), pairInfo({ id: 2n })])
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ paused: true }) } })])
+		runtime.conflicts("1", 1)
+		runtime.events([passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }, 2n)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "attention", syncing: true })
+
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } }, 2n, 2000n)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "attention", syncing: false })
 	})
 
 	it("PassCompleted sets issue counts", async () => {
@@ -246,7 +261,7 @@ describe("reduceEvents", () => {
 				{ pairId: "1", at: 2000, kind: "passCompleted" }
 			]
 		})
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 	})
 
 	it("a pass that changed nothing is no activity", () => {
@@ -343,7 +358,7 @@ describe("reduceEvents", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", syncing: false }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 	})
 
 	it("shows why a pass held its work back, an unreachable server without asking for attention", async () => {
@@ -360,21 +375,21 @@ describe("reduceEvents", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 		expect(of("passEnded")).toEqual([{ t: "passEnded", pairId: "1" }])
 		expect(onPassEnded).toHaveBeenCalledWith(1n, expect.objectContaining({ halted: fakeSdk.HaltReason.RemoteUnavailable }))
 
 		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
 		runtime.events([completed(fakeSdk.HaltReason.LocalStorageFull)])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "localStorageFull" }] })
 		expect(of("aggregate")).toEqual([
-			{ t: "aggregate", state: "offline" },
-			{ t: "aggregate", state: "attention" }
+			{ t: "aggregate", state: "offline", syncing: false },
+			{ t: "aggregate", state: "attention", syncing: false }
 		])
 
 		runtime.events([completed(fakeSdk.HaltReason.Unauthenticated)])
@@ -394,7 +409,7 @@ describe("reduceEvents", () => {
 			runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report(fields) } })])
 			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
-			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 		}
 
 		const { runtime, of } = feed()
@@ -452,7 +467,7 @@ describe("reduceEvents", () => {
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { unsyncable: 3, skippedSymlinks: 2497 } }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 	})
 
 	it("an offline pass, halted or failing to lock, raises no attention for the failures it reports", async () => {
@@ -468,7 +483,7 @@ describe("reduceEvents", () => {
 			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", issues: { failed: Number(fields.errorsTotal) } }] })
-			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 		}
 	})
 
@@ -487,7 +502,7 @@ describe("reduceEvents", () => {
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "certificateUnverified", lastError: "certificate" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 
 		const state = new Map([["1", createPairRuntime()]])
 
@@ -534,13 +549,13 @@ describe("reduceEvents", () => {
 		expect(of("overview").at(-1)).toMatchObject({
 			pairs: [{ halted: null, lastError: null, syncing: false, stage: { kind: "waitingForCloud" }, issues: { failed: 0 } }]
 		})
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
 		// Still unreachable: offline again.
 		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 	})
 
 	it("a wait for the cloud listing keeps a halt or error that is not offline", () => {
@@ -624,13 +639,13 @@ describe("offline aggregate", () => {
 		runtime.setPairs([pairInfo(), pairInfo({ id: 2n, paused: true })])
 		runtime.events([offline()])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
 		runtime.events(retry())
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		runtime.events([offline()])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 	})
 
 	it("leaves offline as soon as a retry pass plans work", async () => {
@@ -641,11 +656,11 @@ describe("offline aggregate", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		runtime.events([...retry(), passEvent({ tag: "Planned", inner: { actions: 3n } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "syncing" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "syncing", syncing: true })
 
 		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
 	})
 
 	it("is not offline while another running pair reaches the server, nor with only paused pairs", async () => {
@@ -656,7 +671,7 @@ describe("offline aggregate", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		both.runtime.events(retry())
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(both.of("aggregate")).not.toContainEqual({ t: "aggregate", state: "offline" })
+		expect(both.of("aggregate")).not.toContainEqual({ t: "aggregate", state: "offline", syncing: false })
 
 		const paused = feed()
 
@@ -672,11 +687,11 @@ describe("offline aggregate", () => {
 		runtime.setPairs([pairInfo()])
 		runtime.events([offline(), passEvent({ tag: "AwaitingRemote" })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
 		runtime.watchStatus(1n, { consecutiveFailures: 0, state: 0 })
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
 	})
 })
 
@@ -784,7 +799,7 @@ describe("a deleted cloud directory", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 	})
 
 	it("keeps a deleted root through offline retries until a pass completes", async () => {
@@ -811,7 +826,7 @@ describe("a deleted cloud directory", () => {
 
 		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
 		await shows(null)
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
 	})
 
 	it("ignores deleted roots no pair syncs, and a paused pair's", async () => {

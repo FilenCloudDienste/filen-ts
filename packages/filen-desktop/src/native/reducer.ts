@@ -504,6 +504,7 @@ export function createRuntimeFeed(
 	const state = new Map<string, PairRuntime>()
 	let activity: NativeActivity[] = []
 	let aggregate: NativeAggregate = "idle"
+	let aggregateSyncing = false
 	let subscribed = false
 	let dirty = false
 	let stopped = false
@@ -623,16 +624,14 @@ export function createRuntimeFeed(
 		let offline = 0
 		let syncing = false
 
+		// Every pair is read, past one that needs attention too: `syncing` says whether any pass runs, which the
+		// precedence-ordered state hides (quit and restart ask while one does).
 		for (const [pairId, info] of infos) {
 			const runtime = runtimeFor(pairId)
 
 			if (needsAttention(runtime)) {
 				attention = true
-
-				break
-			}
-
-			if (!info.paused) {
+			} else if (!info.paused) {
 				running++
 
 				if (runtime.halted === "offline" || runtime.retryingOffline) {
@@ -651,9 +650,10 @@ export function createRuntimeFeed(
 					? "syncing"
 					: "idle"
 
-		if (next !== aggregate) {
+		if (next !== aggregate || syncing !== aggregateSyncing) {
 			aggregate = next
-			deps.post({ t: "aggregate", state: next })
+			aggregateSyncing = syncing
+			deps.post({ t: "aggregate", state: next, syncing })
 		}
 
 		if (subscribed && dirty) {

@@ -396,8 +396,8 @@ describe("fromNativeSchema", () => {
 				]
 			},
 			{ t: "overview", pairs: [{ ...runtime, halted: "remoteRootDeleted" }] },
-			{ t: "aggregate", state: "attention" },
-			{ t: "aggregate", state: "offline" },
+			{ t: "aggregate", state: "attention", syncing: false },
+			{ t: "aggregate", state: "offline", syncing: false },
 			{ t: "passEnded", pairId: "1" },
 			{
 				t: "activity",

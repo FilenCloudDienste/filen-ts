@@ -722,7 +722,7 @@ describe("native ops", () => {
 		expect(engine.listConflicts).toHaveBeenCalledTimes(3)
 		await vi.advanceTimersByTimeAsync(300)
 		expect(conflicts()).toMatchObject({ pairs: [{ issues: { conflicts: 0 } }] })
-		expect(posted.findLast(message => message.t === "aggregate")).toEqual({ t: "aggregate", state: "idle" })
+		expect(posted.findLast(message => message.t === "aggregate")).toEqual({ t: "aggregate", state: "idle", syncing: false })
 	})
 
 	it("keeps the latest conflict count when an earlier read resolves after it", async () => {

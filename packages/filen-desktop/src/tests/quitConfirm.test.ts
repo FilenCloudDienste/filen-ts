@@ -41,8 +41,6 @@ describe("shouldConfirmQuit", () => {
 		expect(shouldConfirmQuit({ ...idle, openCopies: 1 })).toBe(true)
 		expect(shouldConfirmQuit({ ...idle, openCopies: 1, sessionEnding: true })).toBe(false)
 		expect(shouldConfirmRestart({ ...none, openCopies: 1 })).toBe(true)
-		expect(shouldConfirmRestart(none)).toBe(false)
-		expect(shouldConfirmRestart({ ...none, unloadHolds: 1 })).toBe(true)
 	})
 
 	it("quit and update restart ask while sync runs or the drive still uploads", () => {
@@ -50,6 +48,14 @@ describe("shouldConfirmQuit", () => {
 		expect(shouldConfirmRestart({ ...none, mountUploads: 2 })).toBe(true)
 		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: false })).toBe(true)
 		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: true })).toBe(false)
+	})
+})
+
+describe("shouldConfirmRestart", () => {
+	it("asks while anything is busy, the page's holds included, and not when idle", () => {
+		expect(shouldConfirmRestart(none)).toBe(false)
+		expect(shouldConfirmRestart({ ...none, unloadHolds: 1 })).toBe(true)
+		expect(shouldConfirmRestart({ ...none, nativeTransfers: 1 })).toBe(true)
 	})
 })
 

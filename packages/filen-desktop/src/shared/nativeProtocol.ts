@@ -1283,7 +1283,8 @@ export type FromNative =
 	| { t: "reply"; id: number; ok: true; value: unknown }
 	| { t: "reply"; id: number; ok: false; error: NativeError | NativeMountsError | DesktopTransferError }
 	| { t: "overview"; pairs: NativePairRuntime[] }
-	| { t: "aggregate"; state: NativeAggregate }
+	// `syncing`: a pass runs in any pair, also while `state` says attention or offline.
+	| { t: "aggregate"; state: NativeAggregate; syncing: boolean }
 	| { t: "activity"; entries: NativeActivity[] }
 	| { t: "passEnded"; pairId: string }
 	| { t: "mounts"; status: NativeMountsStatus }
@@ -1308,7 +1309,7 @@ export const fromNativeSchema = tagged<FromNative>()({
 		}
 	),
 	overview: type({ t: "'overview'", pairs: nativePairRuntimeSchema.array(), "+": "reject" }),
-	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'offline' | 'attention'", "+": "reject" }),
+	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'offline' | 'attention'", syncing: "boolean", "+": "reject" }),
 	activity: type({ t: "'activity'", entries: nativeActivitySchema.array(), "+": "reject" }),
 	passEnded: type({ t: "'passEnded'", pairId: pairIdSchema, "+": "reject" }),
 	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),
