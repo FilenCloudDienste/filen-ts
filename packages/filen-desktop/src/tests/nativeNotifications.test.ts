@@ -15,6 +15,8 @@ import { fromNativeSchema, type NativeNotificationsConfig, toNativeSchema } from
 
 const ME = 1n
 const CHAT = "5b1f6a2e-3c4d-4e5f-8a9b-0c1d2e3f4a5b"
+const OTHER = "6c2a7b3f-4d5e-4f6a-9b0c-1d2e3f4a5b6c"
+const NEW = "7d3b8c4a-5e6f-4a7b-8c1d-2e3f4a5b6c7d"
 const LABELS = {
 	undecryptableChat: "Encrypted conversation",
 	soloFallback: "Just you",
@@ -49,6 +51,10 @@ function message(overrides: Partial<sdk.ChatMessagePartial> = {}, sentTimestamp 
 		editedTimestamp: 0n,
 		sentTimestamp
 	}
+}
+
+function inChat(uuid: string, msg: sdk.ChatMessage): sdk.ChatMessage {
+	return { ...msg, chat: uuid }
 }
 
 function state(chats: sdk.Chat[] = [chat()]): NotifierState {
@@ -188,6 +194,7 @@ describe("createNotifier", () => {
 		expect(fake.client.addEventListener).not.toHaveBeenCalled()
 		n.configure(ON)
 		expect(fake.client.addEventListener).toHaveBeenCalledWith(expect.anything(), NOTIFICATION_EVENT_TYPES, expect.anything())
+		expect(NOTIFICATION_EVENT_TYPES).toContain("reconnecting")
 		await flush()
 
 		n.configure({ ...ON, chat: false, contact: false })
@@ -284,5 +291,177 @@ describe("createNotifier", () => {
 		n.stop()
 		await flush()
 		expect(fake.destroy).toHaveBeenCalledTimes(1)
+	})
+
+	it("reads the chats once the listener authenticates, notifying nothing", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient(() => [chat({ lastMessage: message() })])
+
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(1)
+		expect(post).not.toHaveBeenCalled()
+	})
+
+	it("after a reconnect notifies each unmuted chat's newer last message once", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient()
+
+		fake.client.listChats.mockResolvedValueOnce([
+			chat({ lastMessage: message({}, 200n) }),
+			chat({ uuid: OTHER, muted: true, lastMessage: inChat(OTHER, message({}, 200n)) })
+		])
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(post).not.toHaveBeenCalled()
+
+		const afterOutage = [
+			chat({ lastMessage: message({ message: "missed" }, 400n) }),
+			chat({ uuid: OTHER, muted: true, lastMessage: inChat(OTHER, message({}, 500n)) }),
+			chat({ uuid: NEW, lastFocus: 100n, lastMessage: inChat(NEW, message({ message: "new chat" }, 250n)) })
+		]
+
+		fake.client.listChats.mockResolvedValue(afterOutage)
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(post).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "chat", chat: CHAT }, body: "missed" }))
+		expect(post).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "chat", chat: NEW }, body: "new chat" }))
+		expect(post).toHaveBeenCalledTimes(2)
+
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(post).toHaveBeenCalledTimes(2)
+	})
+
+	it("never repeats a message it notified live before the drop", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient()
+
+		fake.client.listChats.mockResolvedValueOnce([chat({ lastMessage: message({}, 200n) })])
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		fake.emit(messageEvent(message({ message: "live" }, 300n)))
+		await flush()
+		expect(post).toHaveBeenCalledTimes(1)
+
+		fake.client.listChats.mockResolvedValue([chat({ lastMessage: message({ message: "live" }, 300n) })])
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(2)
+		expect(post).toHaveBeenCalledTimes(1)
+	})
+
+	it("owes the catch-up to the next read when the chats cannot be read after a reconnect", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient()
+
+		fake.client.listChats.mockResolvedValueOnce([chat({ lastMessage: message({}, 200n) })])
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+
+		fake.client.listChats.mockRejectedValueOnce(new Error("offline"))
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(post).not.toHaveBeenCalled()
+
+		fake.client.listChats.mockResolvedValue([
+			chat({ lastMessage: message({ message: "missed" }, 400n) }),
+			chat({ uuid: NEW, lastFocus: 100n, lastMessage: inChat(NEW, message({ message: "new chat" }, 250n)) })
+		])
+		fake.emit(messageEvent(message({ message: "latest" }, 450n)))
+		await flush()
+		expect(post).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "chat", chat: CHAT }, body: "latest" }))
+		expect(post).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "chat", chat: NEW }, body: "new chat" }))
+		expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ body: "missed" }))
+		expect(post).toHaveBeenCalledTimes(2)
+	})
+
+	it("catches up on a listing read after the reconnect, not one in flight across it", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient()
+		const before = [chat({ lastMessage: message({}, 200n) })]
+
+		fake.client.listChats.mockResolvedValueOnce(before)
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+
+		let release: (chats: sdk.Chat[]) => void = () => undefined
+
+		fake.client.listChats.mockReturnValueOnce(
+			new Promise<sdk.Chat[]>(resolve => {
+				release = resolve
+			})
+		)
+		fake.emit(messageEvent(inChat(NEW, message({ message: "unknown chat" }, 210n))))
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(2)
+
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		fake.client.listChats.mockResolvedValue([chat({ lastMessage: message({ message: "missed" }, 400n) })])
+		release(before)
+		await flush()
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(3)
+		expect(post).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "chat", chat: CHAT }, body: "missed" }))
+	})
+
+	it("only seeds on a reconnect when the first seed read failed", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient()
+
+		fake.client.listChats.mockRejectedValueOnce(new Error("offline"))
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+
+		fake.client.listChats.mockResolvedValue([chat({ lastMessage: message({ message: "old unread" }, 400n) })])
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(2)
+		expect(post).not.toHaveBeenCalled()
+
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(3)
+		expect(post).not.toHaveBeenCalled()
+	})
+
+	it("reads nothing on a reconnect and catches up on nothing with chat notifications off", async () => {
+		const { notifier: n, post } = notifier()
+		const fake = fakeClient(() => [chat({ lastMessage: message({}, 400n) })])
+
+		n.configure({ ...ON, chat: false })
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(fake.client.listChats).not.toHaveBeenCalled()
+		expect(post).not.toHaveBeenCalled()
 	})
 })

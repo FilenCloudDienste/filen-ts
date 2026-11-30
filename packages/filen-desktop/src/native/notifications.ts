@@ -18,14 +18,17 @@ import {
 
 // The desktop app's chat and contact notifications, raised from the host's socket so no page has to stay alive for
 // them. Main shows them (window focus, the sound pref, the click); the host decides whether a message is worth one and
-// words it, with the rule the page used (@filen/shared/chatNotification). Chats and blocked contacts are read once,
-// lazily before the first message that needs them, and again only after a sign that they may have changed: a
-// reconnect, main's "stale" (the window was focused, where the user mutes and blocks) or a message for an unknown
-// chat. Logs never carry message text, names or ids.
+// words it, with the rule the page used (@filen/shared/chatNotification). Chats and blocked contacts are read once the
+// listener authenticates and again after a reconnect, which is also when messages missed while the socket was down are
+// caught up: one notification per chat whose last message is newer than the newest seen. Otherwise they are read
+// lazily before a message that needs them after a sign that they may have changed: main's "stale" (the window was
+// focused, where the user mutes and blocks) or a message for an unknown chat. Logs never carry message text, names or
+// ids.
 
-// The socket events read: messages and contact requests, and what changes a known chat.
+// The socket events read: messages and contact requests, what changes a known chat, and a drop.
 export const NOTIFICATION_EVENT_TYPES = [
 	"authSuccess",
+	"reconnecting",
 	"chatMessageNew",
 	"chatConversationsNew",
 	"chatConversationDeleted",
@@ -193,10 +196,48 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 	let listening: { abort: AbortController; handle: sdk.ListenerHandle | null } | null = null
 	const state: NotifierState = { userId: undefined, chats: new Map(), blocked: EMPTY_BLOCKED_USERS }
 	let fresh = false
-	let refreshing: Promise<void> | null = null
+	let refreshing: Promise<boolean> | null = null
+	// Per chat, the newest message timestamp seen, live or listed: the catch-up notifies only what is newer.
+	const seen = new Map<string, bigint>()
+	// A read since the listener started filled seen; until then a reconnect only seeds.
+	let seeded = false
+	// A Reconnecting came since the last AuthSuccess.
+	let dropped = false
+	// The next read started after a reconnect notifies what was missed.
+	let catchUpOwed = false
 
-	function refresh(current: NotifierClient): Promise<void> {
+	function see(chat: string, sentTimestamp: bigint): void {
+		const known = seen.get(chat)
+
+		if (known === undefined || sentTimestamp > known) {
+			seen.set(chat, sentTimestamp)
+		}
+	}
+
+	function catchUp(): void {
+		if (config === null || !config.chat) {
+			return
+		}
+
+		for (const [uuid, chat] of state.chats) {
+			const last = chat.lastMessage
+
+			if (last !== undefined && last.sentTimestamp > (seen.get(uuid) ?? 0n)) {
+				const notification = chatNotificationFor(last, state, config)
+
+				if (notification !== null) {
+					deps.post(notification)
+				}
+			}
+		}
+	}
+
+	// Resolves to whether it read.
+	function refresh(current: NotifierClient): Promise<boolean> {
 		refreshing ??= (async () => {
+			// Only a read started after the reconnect judges what was missed.
+			const owed = catchUpOwed
+
 			try {
 				state.userId ??= (await current.toStringified()).userId
 
@@ -205,15 +246,37 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 				state.chats = new Map(chats.map(chat => [chat.uuid, chat]))
 				state.blocked = blocked.length === 0 ? EMPTY_BLOCKED_USERS : deriveBlockedUsers(blocked)
 				fresh = true
+
+				if (listening !== null) {
+					if (owed) {
+						catchUp()
+						catchUpOwed = false
+					}
+
+					for (const [uuid, chat] of state.chats) {
+						see(uuid, chat.lastMessage?.sentTimestamp ?? 0n)
+					}
+
+					seeded = true
+				}
+
+				return true
 			} catch (error) {
-				// The next message tries again; this one is decided on what is known.
+				// The next message tries again, and runs a catch-up still owed; this one is decided on what is known.
 				deps.log.warn(`notifications: chats not read: ${deps.describe(error)}`)
+
+				return false
 			} finally {
 				refreshing = null
 			}
 		})()
 
 		return refreshing
+	}
+
+	// A read that starts after now: one in flight may have listed the chats before the outage ended.
+	function refreshForCatchUp(current: NotifierClient): Promise<boolean> {
+		return refreshing === null ? refresh(current) : refreshing.then(() => refresh(current))
 	}
 
 	async function onMessage(current: NotifierClient, message: sdk.ChatMessage): Promise<void> {
@@ -244,15 +307,36 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 
 		switch (event.tag) {
 			case "AuthSuccess":
-				// A reconnect: what changed while it was down was not heard.
+				// What changed while it was down was not heard.
 				fresh = false
+
+				// Without a seed there is nothing to judge against: this read only seeds, so a seed read that
+				// failed at start never turns into a burst of old unread messages.
+				if (dropped && seeded && config.chat) {
+					catchUpOwed = true
+				}
+
+				dropped = false
+
+				// Contact-only users keep reading nothing here.
+				if (config.chat) {
+					void refreshForCatchUp(current)
+				}
+
+				return
+			case "Reconnecting":
+				dropped = true
 
 				return
 			case "Chat": {
 				const inner = event.inner[0].inner
 
 				if (inner.tag === "MessageNew") {
-					void onMessage(current, inner.inner[0].msg)
+					const msg = inner.inner[0].msg
+
+					// Before deciding: a live message stands in for its chat's owed catch-up.
+					see(msg.chat, msg.sentTimestamp)
+					void onMessage(current, msg)
 				} else {
 					applyChatChange(inner, state)
 				}
@@ -285,8 +369,12 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 		listening.abort.abort()
 		listening.handle?.uniffiDestroy()
 		listening = null
-		// Not heard while off: read again once on.
+		// Not heard while off: read again once on, and nothing is owed.
 		fresh = false
+		seen.clear()
+		seeded = false
+		dropped = false
+		catchUpOwed = false
 		deps.log.info("notifications: listener stopped")
 	}
 
