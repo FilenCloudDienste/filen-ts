@@ -165,6 +165,46 @@ export async function chooseDirectory(title: string, dir: string, evidence: stri
 	fail(`the "${title}" dialog stayed open after the path and its answer (see ${path.basename(evidence)}-*.png)`)
 }
 
+// The visible X windows of process `pid` (_NET_WM_PID, which Chromium's and GTK's toplevels set).
+export async function visibleWindowsOf(pid: number): Promise<string[]> {
+	const result = await runBounded("xdotool", ["search", "--onlyvisible", "--pid", String(pid)], TOOL_TIMEOUT_MS)
+
+	return result.status === 0 ? result.stdout.split("\n").filter(line => line.trim() !== "") : []
+}
+
+// Cancels a message box main shows: GTK's, transient for the app's window, takes keys only on its own window (a key sent
+// to the page never reaches it). The first visible window of `pids` that `before` does not list gets Escape, which GTK
+// answers as the box's cancel. Done when that window is gone; PNGs of the screen are left as `<evidence>-*.png` when not.
+export async function cancelMessageBox(
+	pids: readonly number[],
+	before: ReadonlySet<string>,
+	timeoutMs: number,
+	evidence: string
+): Promise<string> {
+	const listed = async () => (await Promise.all(pids.map(visibleWindowsOf))).flat()
+	const box = await waitFor("main's message box", timeoutMs, async () => (await listed()).find(window => !before.has(window)), 500).catch(
+		async (error: unknown) => {
+			await screenDump(`${evidence}-no-box.png`)
+
+			return fail(`${errorMessage(error)}; windows before: ${[...before].join(", ") || "none"}`)
+		}
+	)
+
+	await xdotool(["windowfocus", "--sync", box])
+	await xdotool(["key", "--clearmodifiers", "Escape"])
+
+	const closed = await waitFor("the message box to close", 10_000, async () => ((await listed()).includes(box) ? null : true), 500).catch(
+		() => false
+	)
+
+	if (!closed) {
+		await screenDump(`${evidence}-open.png`)
+		fail(`Escape left the message box (window ${box}) open (see ${path.basename(evidence)}-open.png)`)
+	}
+
+	return `Escape on the message box (window ${box}); it closed`
+}
+
 // The file system type mounted at `point`, or null.
 export async function mountedType(point: string): Promise<string | null> {
 	const result = await runBounded("findmnt", ["--noheadings", "--output", "FSTYPE", "--mountpoint", point], TOOL_TIMEOUT_MS)

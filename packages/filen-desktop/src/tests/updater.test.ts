@@ -9,6 +9,7 @@ import {
 	stallWatch,
 	startUpdater,
 	TEST_UPDATE_CHECK_INTERVAL_MS,
+	testInstallMode,
 	testUpdateFeed,
 	UPDATE_CHECK_INTERVAL_MS,
 	UPDATE_FIRST_CHECK_DELAY_MS,
@@ -67,6 +68,16 @@ describe("testUpdateFeed", () => {
 		"http://cdn.filen.io:80/"
 	])("refuses %s", value => {
 		expect(testUpdateFeed(value)).toBeNull()
+	})
+})
+
+describe("testInstallMode", () => {
+	it("waits for a restart or a quit only for exactly quit", () => {
+		expect(testInstallMode("quit")).toBe("quit")
+	})
+
+	it.each([undefined, "", "QUIT", "ready"])("installs once ready for %s", value => {
+		expect(testInstallMode(value)).toBe("ready")
 	})
 })
 

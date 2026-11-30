@@ -131,6 +131,12 @@ export function stallWatch(ms: number, onStall: () => void): StallWatch {
 	}
 }
 
+// Under a test feed an update installs as soon as it is ready, unless FILEN_DESKTOP_TEST_UPDATE_INSTALL is exactly
+// "quit": then it waits for Restart or the next quit, as without a test feed.
+export function testInstallMode(value: string | undefined): "ready" | "quit" {
+	return value === "quit" ? "quit" : "ready"
+}
+
 // The e2e tests (scripts/ci) serve a feed on loopback and point a packaged build at it through
 // FILEN_DESKTOP_TEST_UPDATE_FEED. Only an explicit-port http URL on 127.0.0.1 with nothing else in it is taken, so the
 // override can never reach a remote feed; signature checks apply to what it serves as to the real feed.

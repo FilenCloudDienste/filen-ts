@@ -39,7 +39,8 @@ import { installerProcesses, logMark, logSince, runFaultLaunch } from "./updateF
 //
 // The new app's side of the contract (src/main): FILEN_DESKTOP_TEST_UPDATE_FEED, honoured only as plain http on
 // 127.0.0.1, replaces the feed and installs a downloaded update at once, through the same path as the page's restart
-// prompt; it logs TEST_FEED_LOG when it takes effect. Every launch logs "Filen <version> starting" to
+// prompt (with TEST_UPDATE_INSTALL_ENV=quit it waits for Restart or a quit instead); it logs TEST_FEED_LOG when it takes
+// effect. Every launch logs "Filen <version> starting" to
 // <userData>/logs/main.log, which is how the relaunched version is read without touching the app.
 //
 // The updated app must also ship the pinned rclone (build/rclone/versions.json) for its CPU, runnable from the install,
@@ -47,6 +48,7 @@ import { installerProcesses, logMark, logSince, runFaultLaunch } from "./updateF
 
 export const TEST_FEED_ENV = "FILEN_DESKTOP_TEST_UPDATE_FEED"
 export const TEST_FEED_LOG = "updater: test feed"
+export const TEST_UPDATE_INSTALL_ENV = "FILEN_DESKTOP_TEST_UPDATE_INSTALL"
 export const MARKER = "e2e.marker"
 
 export const START_TIMEOUT_MS = 3 * 60 * 1000
@@ -85,9 +87,9 @@ export interface UpdateHooks {
 	afterUpdate(): Promise<void>
 	// Whatever happened, before the machine is reset (evidence that lives in userData).
 	beforeReset(): Promise<void>
-	// Extra arguments for the update launch, and what to do once it is started (before the update is waited for).
-	// `feed` is the loopback feed, which a release without an E2E hook must be pointed at by the hook itself.
-	updateLaunch?(feed: string): Promise<{ args: string[]; started(): Promise<void> }>
+	// Extra arguments and environment for the update launch, and what to do once it is started (before the update is
+	// waited for). `feed` is the loopback feed, which a release without an E2E hook must be pointed at by the hook itself.
+	updateLaunch?(feed: string): Promise<{ args: string[]; env?: NodeJS.ProcessEnv; started(): Promise<void> }>
 	// The fault launch (e2e/updateFaults.ts): where its checks go (a deep chain's findings; else its own, settled after
 	// the update), and how N-1 is ended during its stalled download (a graceful quit; else a hard kill).
 	findings?: Findings
@@ -111,6 +113,11 @@ export function startedVersions(target: Target): string[] {
 		.join("")
 
 	return [...text.matchAll(/ INFO Filen (\S+) starting \(/g)].map(match => match[1] ?? "")
+}
+
+// The update launch's environment: the scenario's, what the chain's hook adds, and Chromium's logging.
+export function updateLaunchEnv(env: NodeJS.ProcessEnv, hookEnv: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+	return { ...env, ...hookEnv, ELECTRON_ENABLE_LOGGING: "1" }
 }
 
 function logHas(file: string, needle: string): boolean {
@@ -462,7 +469,7 @@ export async function runUpdate({
 		}
 
 		// A release without an E2E hook gets one from outside when no chain hooks its launch (the chain does it itself).
-		const updateLaunch =
+		const updateLaunch: Awaited<ReturnType<NonNullable<UpdateHooks["updateLaunch"]>>> | undefined =
 			(await hooks?.updateLaunch?.(feed.url)) ??
 			(pin !== null && !pin.hasE2eHook ? await hookedUpdateLaunch(feed.url, fromVersion, from.executable) : undefined)
 
@@ -477,7 +484,7 @@ export async function runUpdate({
 		const launchEnd: { exit: { code: number | null; signal: string | null; at: number } | null } = { exit: null }
 
 		try {
-			from.launch({ ...env, ELECTRON_ENABLE_LOGGING: "1" }, updateLaunch?.args ?? [], fd).once("exit", (code, signal) => {
+			from.launch(updateLaunchEnv(env, updateLaunch?.env), updateLaunch?.args ?? [], fd).once("exit", (code, signal) => {
 				const exit = { code, signal, at: Date.now() }
 
 				launchEnd.exit = exit

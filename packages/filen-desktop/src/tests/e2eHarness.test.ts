@@ -56,6 +56,9 @@ import { underReminder } from "../../scripts/ci/e2e/app.ts"
 import { chooseThrough } from "../../scripts/ci/e2e/extraPair.ts"
 import { activityTrail, planProblem, quitInstance } from "../../scripts/ci/e2e/chains/common.ts"
 import type { Exit } from "../../scripts/ci/e2e/launch.ts"
+import { TEST_FEED_ENV, TEST_UPDATE_INSTALL_ENV, updateLaunchEnv, type UpdateHooks } from "../../scripts/ci/e2e/update.ts"
+import { taskDialogButtonId } from "../../scripts/ci/e2e/windows.ts"
+import { BUSY_CONFIRM_CANCEL, BUSY_CONFIRM_PROCEED } from "../../src/main/confirmDialogs.ts"
 
 const dirs: string[] = []
 
@@ -987,5 +990,41 @@ describe("e2e master-key reminder handler", () => {
 		} finally {
 			log.mockRestore()
 		}
+	})
+})
+
+describe("e2e update launch", () => {
+	it("updateLaunch env reaches the update launch", async () => {
+		const hooks: Pick<UpdateHooks, "updateLaunch"> = {
+			updateLaunch: () => Promise.resolve({ args: [], env: { [TEST_UPDATE_INSTALL_ENV]: "quit" }, started: () => Promise.resolve() })
+		}
+		const launch = await hooks.updateLaunch?.("http://127.0.0.1:43210/")
+		// An AppImage's launchEnv, which adds what the format needs.
+		const launchEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...env, APPIMAGE_EXTRACT_AND_RUN: "1" })
+		const env = launchEnv(updateLaunchEnv({ PATH: "/usr/bin", [TEST_FEED_ENV]: "http://127.0.0.1:43210/" }, launch?.env))
+
+		expect(env).toEqual({
+			PATH: "/usr/bin",
+			[TEST_FEED_ENV]: "http://127.0.0.1:43210/",
+			FILEN_DESKTOP_TEST_UPDATE_INSTALL: "quit",
+			ELECTRON_ENABLE_LOGGING: "1",
+			APPIMAGE_EXTRACT_AND_RUN: "1"
+		})
+	})
+
+	it("keeps the scenario's env when the hook adds none", () => {
+		expect(updateLaunchEnv({ [TEST_FEED_ENV]: "http://127.0.0.1:1/" }, undefined)).toEqual({
+			[TEST_FEED_ENV]: "http://127.0.0.1:1/",
+			ELECTRON_ENABLE_LOGGING: "1"
+		})
+	})
+})
+
+describe("e2e Windows task dialog button ids", () => {
+	it("gives a label Electron shows as a common button that button's id, any other 100 + its index", () => {
+		expect(taskDialogButtonId({ label: "Cancel", index: BUSY_CONFIRM_CANCEL })).toBe(2)
+		expect(taskDialogButtonId({ label: "OK", index: 0 })).toBe(1)
+		expect(taskDialogButtonId({ label: "Restart", index: BUSY_CONFIRM_PROCEED })).toBe(100)
+		expect(taskDialogButtonId({ label: "Sign out anyway", index: 1 })).toBe(101)
 	})
 })

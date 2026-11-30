@@ -206,9 +206,15 @@ throw 'the dialog was not answered; cancelled'
 }
 
 // Electron's task dialog gives the button at index i of showMessageBox's `buttons` the id 100 + i (kIDStart in
-// shell/browser/ui/message_box_win.cc; a common label such as Cancel is mapped to its IDCANCEL-like id instead, so only
-// a custom label is pressed by id).
+// shell/browser/ui/message_box_win.cc), unless its label, lowercased, is a common button's (MapToCommonID): that one is
+// the common button, with its Win32 id.
 const TASK_DIALOG_FIRST_ID = 100
+const COMMON_BUTTON_IDS: Readonly<Record<string, number>> = { ok: 1, cancel: 2, retry: 4, yes: 6, no: 7, close: 8 }
+
+// The id TDM_CLICK_BUTTON presses `button` by.
+export function taskDialogButtonId(button: MessageBoxButton): number {
+	return COMMON_BUTTON_IDS[button.label.toLowerCase()] ?? TASK_DIALOG_FIRST_ID + button.index
+}
 
 // UI Automation rounds (500 ms apart) a lone box must read as no invokable element at all before it is pressed by id.
 const UNREADABLE_ROUNDS = 4
@@ -219,11 +225,11 @@ const UNREADABLE_ROUNDS = 4
 // its invokable element, of any control type, whose name, without its & accelerator, is the label (a custom label is a
 // command link, whose name may go on with its note on a line of its own) is invoked. On the runners UI Automation reads
 // the task dialog's buttons (DirectUIHWND, no window of their own) as nothing at all; when the only box of `pids` stays
-// so for UNREADABLE_ROUNDS rounds, the button is pressed by its id (TDM_CLICK_BUTTON, 100 + its index in main's
-// `buttons`), once, and counts only once the box is gone. Waits up to `seconds`; when nothing was pressed, what each box
-// of `pids` showed (its invokable elements and its child windows' classes) and the visible windows are listed.
+// so for UNREADABLE_ROUNDS rounds, the button is pressed by its id (TDM_CLICK_BUTTON, taskDialogButtonId), once, and
+// counts only once the box is gone. Waits up to `seconds`; when nothing was pressed, what each box of `pids` showed (its
+// invokable elements and its child windows' classes) and the visible windows are listed.
 function messageBoxScript(button: MessageBoxButton, pids: readonly number[], seconds: number): string {
-	const id = TASK_DIALOG_FIRST_ID + button.index
+	const id = taskDialogButtonId(button)
 
 	return `
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

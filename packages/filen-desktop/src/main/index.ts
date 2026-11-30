@@ -217,7 +217,7 @@ import {
 import { registerTransfersIpc } from "./transfers/ipc.ts"
 import { createStagingJournal } from "./transfers/journal.ts"
 import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
-import { startUpdater, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
+import { startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
 import { drawsOwnBorder, initialColors, titleBarColorsSchema, windowOptions } from "./window.ts"
 
@@ -1585,8 +1585,18 @@ function restartToUpdate(window: BrowserWindow | null): void {
 
 	const busy = busyNow()
 
-	if (shouldConfirmRestart(busy) && !confirmUnload(window, shellText("shellBusyRestart"), shellText(busyDetailKey(busy)))) {
-		return
+	if (shouldConfirmRestart(busy)) {
+		const detailKey = busyDetailKey(busy)
+
+		info(`updater: restart asked while busy (${detailKey})`)
+
+		if (!confirmUnload(window, shellText("shellBusyRestart"), shellText(detailKey))) {
+			info("updater: restart cancelled while busy")
+
+			return
+		}
+
+		info("updater: restart confirmed while busy")
 	}
 
 	installUpdateNow()
@@ -3091,7 +3101,7 @@ if (!instanceLock.held) {
 					onReady: version => {
 						info(`updater: ${version} is ready to install`)
 
-						if (testFeed !== null) {
+						if (testFeed !== null && testInstallMode(process.env["FILEN_DESKTOP_TEST_UPDATE_INSTALL"]) === "ready") {
 							installUpdateNow()
 						}
 					},

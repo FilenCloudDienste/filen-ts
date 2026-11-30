@@ -36,11 +36,13 @@ import { runCloudFullCheck, takeQuotaCredentials } from "./cloudFullCheck.ts"
 import { runDiskFullCheck } from "./diskFullCheck.ts"
 import { runFileLockCheck } from "./fileLockCheck.ts"
 import { runProxyChecks } from "./proxyCheck.ts"
+import { runUpdateRowCheck } from "./updateRowCheck.ts"
 import { realWorldFor } from "./realWorld.ts"
 import { fixtureTree, PREVIOUS_DELTAS, PREVIOUS_PAIRS, treeSnapshot, writeTree } from "../fixtures.ts"
 import { chooseThrough } from "../extraPair.ts"
 import { cloudSnapshot, diffSnapshots, snapshotText, type Snapshot } from "../snapshot.ts"
-import { START_TIMEOUT_MS, tail, type UpdateOptions } from "../update.ts"
+import { START_TIMEOUT_MS, tail, TEST_UPDATE_INSTALL_ENV, type UpdateOptions } from "../update.ts"
+import { logMark } from "../updateFaults.ts"
 import {
 	inventory,
 	json,
@@ -94,6 +96,10 @@ import {
 //                                P13-P16 never run inside the offline spike (spikes/offline.ts, gap5Checks)
 //   P17 cloud storage full       Linux x64 deb, after P8: the quota account halts remoteStorageFull and recovers
 //                                (chains/cloudFullCheck.ts; one sign-in on that account)
+//   P18 update UI and busy Restart  in N-1's update launch, the update waiting for Restart: Settings > Desktop > Updates
+//                                shows N-1's version, N ready and Restart now; while a pass syncs Restart now asks and
+//                                a cancel keeps N-1 running; once idle it asks nothing and starts the install
+//                                (chains/updateRowCheck.ts)
 //
 // Linux deb and AppImage, Windows NSIS and macOS dmg; what differs per OS (the native folder chooser, the drive as the
 // OS sees it, quitting, uninstalling) is behind scripts/ci/e2e/os.ts.
@@ -795,5 +801,33 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 		findings.attach("previous-userdata-after-uninstall.txt", inventory(path.dirname(target.userData)))
 	}
 
-	await chain.run(options, { beforeUpdate: setUp, afterUpdate: verify })
+	// N-1's update launch with its debugging port, the update waiting for Restart: P18 (chains/updateRowCheck.ts), whose
+	// Restart starts the install P1 verifies.
+	const updateLaunch = async () => {
+		const debugPort = await freePort()
+		const mark = logMark(target)
+
+		return {
+			args: [`--remote-debugging-port=${String(debugPort)}`],
+			env: { [TEST_UPDATE_INSTALL_ENV]: "quit" },
+			started: () =>
+				runUpdateRowCheck(chain, {
+					debugPort,
+					pin,
+					prevVersion: options.prevVersion ?? fail("--prev-version is required"),
+					nextVersion: options.nextVersion,
+					mark,
+					busyPair: rootOf("e2e-twoway"),
+					// The busy file synced on both sides: N must hold it untouched too (P4).
+					rebaseline: async () => {
+						state.local?.set("e2e-twoway", await snapshotOf("e2e-twoway"))
+						state.cloud =
+							(await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)
+						findings.attach("previous-baseline-cloud-p18.jsonl", snapshotText(state.cloud))
+					}
+				})
+		}
+	}
+
+	await chain.run(options, { beforeUpdate: setUp, afterUpdate: verify, updateLaunch })
 }
