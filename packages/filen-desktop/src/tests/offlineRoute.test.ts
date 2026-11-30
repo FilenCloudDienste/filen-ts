@@ -217,7 +217,7 @@ describe("serveOffline", () => {
 		const failing: OfflineRouteDeps["open"] = () =>
 			new ReadableStream<Uint8Array>({
 				start: controller => {
-					controller.error(new Error("ENOENT"))
+					controller.error(Object.assign(new Error("gone"), { code: "ENOENT" }))
 				}
 			})
 		const short: OfflineRouteDeps["open"] = () =>
@@ -256,6 +256,65 @@ describe("serveOffline", () => {
 
 		expect(cancel).toHaveBeenCalledExactlyOnceWith("gone")
 		expect(deps.missing).not.toHaveBeenCalled()
+	})
+
+	test("cancelling the body while a read is pending reports nothing missing", async () => {
+		const deps = {
+			...fakeDeps(),
+			open: () => {
+				let sent = false
+
+				// One chunk, then a read that never settles until the stream is cancelled.
+				return new ReadableStream<Uint8Array>(
+					{
+						pull: controller => {
+							if (!sent) {
+								sent = true
+								controller.enqueue(new Uint8Array(1))
+
+								return
+							}
+
+							return new Promise<void>(() => undefined)
+						}
+					},
+					{ highWaterMark: 0 }
+				)
+			}
+		}
+		const response = await serveOffline(request(`/__offline/${UUID}`), deps, false)
+		const reader = response.body?.getReader()
+
+		await reader?.read()
+
+		const pending = reader?.read()
+
+		// Its pull is waiting on the file when the request goes.
+		await new Promise(resolve => setTimeout(resolve, 0))
+		await reader?.cancel("aborted")
+		await pending
+		// The pull the cancel cut short settles after it.
+		await new Promise(resolve => setTimeout(resolve, 10))
+
+		expect(deps.missing).not.toHaveBeenCalled()
+	})
+
+	test("a read error other than a missing file errors the body without reporting it missing", async () => {
+		for (const code of ["EBUSY", "EACCES", "EMFILE", "EIO"]) {
+			const deps = {
+				...fakeDeps(),
+				open: () =>
+					new ReadableStream<Uint8Array>({
+						start: controller => {
+							controller.error(Object.assign(new Error(code), { code }))
+						}
+					})
+			}
+			const response = await serveOffline(request(`/__offline/${UUID}`), deps, false)
+
+			await expect(response.text()).rejects.toThrow(code)
+			expect(deps.missing).not.toHaveBeenCalled()
+		}
 	})
 
 	test("a uuid the store does not hold answers 404 without touching the disk", async () => {

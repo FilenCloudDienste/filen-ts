@@ -1272,15 +1272,30 @@ describe("change detection", () => {
 
 		fs.rmSync(offlineFilePath(dir, a.uuid))
 		offline.missing(a.uuid)
-
-		expect(offline.list(root.uuid)?.[0]?.stored).toBe(false)
-
+		await until(() => offline.list(root.uuid)?.[0]?.stored === false, "absent")
 		await advance(2_000)
 		// The copy is on disk at its rename; the row is marked present right after.
 		await until(() => offline.list(root.uuid)?.[0]?.stored === true, "stored")
 
 		expect(stored(a.uuid)).not.toBeNull()
 		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+	})
+
+	test("missing() for a copy still on disk at its size changes nothing", async () => {
+		const root = newDir("R")
+		const a = newFile(root.uuid, "a.txt")
+
+		seed([{ root, files: [a] }])
+
+		const offline = await running()
+		const from = posts.length
+
+		offline.missing(a.uuid)
+		await advance(FEED_INTERVAL_MS + 5_000)
+
+		expect(offline.list(root.uuid)?.[0]?.stored).toBe(true)
+		expect(offlineMessages(from).some(message => message.removed.files.includes(a.uuid))).toBe(false)
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(0)
 	})
 
 	test("the event id is flushed within 30 s and on close", async () => {

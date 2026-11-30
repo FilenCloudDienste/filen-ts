@@ -1917,8 +1917,30 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	// A stored copy found absent: marked so, and its tree listed again.
-	function missingCopy(uuid: string): void {
+	function reportMissing(uuid: string): void {
+		missingCopy(uuid).catch((error: unknown) => {
+			log.warn(`offline: missing copy not recorded: ${error instanceof Error ? error.message : String(error)}`)
+		})
+	}
+
+	// A stored copy reported absent: checked on disk first (a reader's failure is not a missing copy), then marked so,
+	// and its tree listed again.
+	async function missingCopy(uuid: string): Promise<void> {
+		const size = read(current => {
+			const entry = current.entry(uuid)
+
+			return entry?.kind === "file" && entry.present ? entry.size : null
+		}, null)
+
+		// A stat that fails for another reason says nothing either way: the copy counts as missing.
+		if (size !== null && (await files.holds(uuid, size).catch(() => false))) {
+			return
+		}
+
+		if (closing) {
+			return
+		}
+
 		read(current => {
 			const entry = current.entry(uuid)
 
@@ -1985,7 +2007,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					}
 				}, undefined)
 			},
-			missing: missingCopy,
+			missing: reportMissing,
 			filePath: uuid => offlineFilePath(dir, uuid)
 		}
 	})
@@ -2150,9 +2172,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				queue(jobFor(item, true))
 			}
 		},
-		missing: uuid => {
-			missingCopy(uuid)
-		},
+		missing: reportMissing,
 		resume: () => {
 			register()
 			scheduler.resume()

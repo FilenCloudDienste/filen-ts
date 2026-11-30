@@ -31,7 +31,8 @@ export function isOfflineRequest(pathname: string): boolean {
 }
 
 // The opened range as a stream that reports the copy missing when the file went or shrank after its stat: the answer
-// is already committed by then, so the body errors and the store re-checks the item.
+// is already committed by then, so the body errors and the store re-checks the item. A reader that cancelled (an
+// aborted request) or a read error other than a missing file (EBUSY, EACCES, EMFILE, EIO) errors the body alone.
 function guardedBody(
 	deps: OfflineRouteDeps,
 	uuid: string,
@@ -40,11 +41,7 @@ function guardedBody(
 ): ReadableStream<Uint8Array> {
 	const reader = deps.open(path, range).getReader()
 	let remaining = range.end - range.start + 1
-
-	const fail = (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
-		deps.missing(uuid)
-		controller.error(error)
-	}
+	let cancelled = false
 
 	return new ReadableStream<Uint8Array>(
 		{
@@ -54,14 +51,29 @@ function guardedBody(
 				try {
 					chunk = await reader.read()
 				} catch (error) {
-					fail(controller, error)
+					if (cancelled) {
+						return
+					}
 
+					const code = errorCode(error)
+
+					if (code === "ENOENT" || code === "ENOTDIR") {
+						deps.missing(uuid)
+					}
+
+					controller.error(error)
+
+					return
+				}
+
+				if (cancelled) {
 					return
 				}
 
 				if (chunk.done) {
 					if (remaining > 0) {
-						fail(controller, new Error("offline copy shorter than its stat"))
+						deps.missing(uuid)
+						controller.error(new Error("offline copy shorter than its stat"))
 
 						return
 					}
@@ -74,7 +86,11 @@ function guardedBody(
 				remaining -= chunk.value.byteLength
 				controller.enqueue(chunk.value)
 			},
-			cancel: reason => reader.cancel(reason)
+			cancel: reason => {
+				cancelled = true
+
+				return reader.cancel(reason)
+			}
 		},
 		{ highWaterMark: 0 }
 	)
