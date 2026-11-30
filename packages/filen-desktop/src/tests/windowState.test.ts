@@ -162,6 +162,10 @@ describe("readyToShowActions", () => {
 			readyToShowActions({ x: 0, y: 0, width: 900, height: 600, maximized: false }, { x: 5, y: 5, width: 900, height: 600 }, "darwin")
 				.setBounds
 		).toBeNull()
+		expect(
+			readyToShowActions({ x: 0, y: 0, width: 900, height: 600, maximized: false }, { x: 5, y: 5, width: 900, height: 600 }, "linux")
+				.setBounds
+		).toBeNull()
 	})
 })
 

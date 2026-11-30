@@ -340,12 +340,8 @@ const shellStringsLoading = loadShellStrings(shellStringsFile, warn)
 let prefs: PrefsStore | null = null
 
 const userDataPath = app.getPath("userData")
-// The window's size, position and maximized state: read once, before the first window, and kept in memory after.
-const windowStateLoading = loadWindowState(
-	atomicFile(path.join(userDataPath, WINDOW_STATE_FILE)),
-	atomicFile(path.join(userDataPath, LEGACY_WINDOW_STATE_FILE)),
-	warn
-)
+// The window's size, position and maximized state: read once the lock is held, before the first window, then served
+// from memory.
 let windowStates: WindowStateStore | null = null
 // Sync: one engine directory per user, never under the old client's userData/sync.
 const syncEngineRoot = path.join(userDataPath, "sync-engine")
@@ -1838,8 +1834,9 @@ function captureWindow(window: BrowserWindow): SavedWindowState | null {
 
 // Debounced: a burst of moves costs a timer reset each, the capture runs once when it settles.
 function trackWindowBounds(window: BrowserWindow): void {
+	const capture = () => captureWindow(window)
 	const record = () => {
-		windowStates?.record(() => captureWindow(window))
+		windowStates?.record(capture)
 	}
 
 	for (const event of ["move", "resize", "maximize", "unmaximize"] as const) {
@@ -2633,6 +2630,13 @@ if (!instanceLock.held) {
 	if (instanceLock.attempts > 1) {
 		info(`single-instance lock taken after ${String(instanceLock.waitedMs)} ms (the previous instance was quitting)`)
 	}
+
+	// Past the lock, so a relaunch reads what the previous instance wrote at its exit; a losing instance reads nothing.
+	const windowStateLoading = loadWindowState(
+		atomicFile(path.join(userDataPath, WINDOW_STATE_FILE)),
+		atomicFile(path.join(userDataPath, LEGACY_WINDOW_STATE_FILE)),
+		warn
+	)
 
 	// The main module runs to its end before Electron creates the default session and emits ready, so nothing holds the
 	// profile's storage open yet. Synchronous, so it is done before that.
