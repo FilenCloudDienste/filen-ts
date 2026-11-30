@@ -764,6 +764,29 @@ describe("offline", () => {
 		expect(accepts(fromNativeSchema, { ...offline(UUIDS), status: { ...STATUS, extra: 1 } })).toBe(false)
 	})
 
+	it("a delta over 20 000 uuids spans messages, final on the last", () => {
+		const uuids = (length: number) => Array.from({ length }, () => UUID)
+		const delta = (final: boolean, added: unknown, removed: unknown) => ({ ...offline(added, removed), snapshot: false, final })
+		const round = [
+			delta(false, { files: uuids(20_000), directories: [], roots: [] }, UUIDS),
+			delta(false, UUIDS, { files: uuids(12_000), directories: uuids(8000), roots: [] }),
+			delta(true, { files: uuids(1), directories: [], roots: [] }, { ...UUIDS, roots: uuids(1) })
+		]
+
+		for (const message of round) {
+			expect(accepts(fromNativeSchema, message)).toBe(true)
+		}
+
+		expect(accepts(fromNativeSchema, delta(false, { files: uuids(20_001), directories: [], roots: [] }, UUIDS))).toBe(false)
+	})
+
+	it("a snapshot message never carries removed", () => {
+		expect(accepts(fromNativeSchema, offline(UUIDS, { ...UUIDS, files: [UUID] }))).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS, { ...UUIDS, roots: [UUID] }), final: false })).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline({ ...UUIDS, files: [UUID] }), final: false })).toBe(true)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS, { ...UUIDS, files: [UUID] }), snapshot: false })).toBe(true)
+	})
+
 	it("offlineSearch refuses an empty query and a limit above 500", () => {
 		const search = (args: unknown) => accepts(toNativeSchema, call("offlineSearch", args))
 
@@ -808,6 +831,10 @@ describe("offline", () => {
 
 		expect(accepts(opResult("offlineItems"), { items: [item] })).toBe(true)
 		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "paused" }] })).toBe(false)
+		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "ready", error: null }] })).toBe(true)
+		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "error", error: null }] })).toBe(false)
+		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "ready" }] })).toBe(false)
+		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "downloading" }] })).toBe(false)
 		expect(accepts(opResult("offlineList"), { entries: [entry] })).toBe(true)
 		expect(accepts(opResult("offlineList"), { missing: true })).toBe(true)
 		expect(accepts(opResult("offlineList"), { entries: [], missing: true })).toBe(false)

@@ -42,6 +42,7 @@ import {
 	type DesktopTransferKind,
 	type DesktopVfsTuning,
 	DESKTOP_OFFLINE_SEARCH_MAX,
+	markItemVariantValid,
 	OFFLINE_QUERY_MAX
 } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
@@ -813,27 +814,6 @@ const transferKindSchema = pinned<DesktopTransferKind>()(type("'file' | 'directo
 // A file's whole-life id (napi StableUuid).
 const stableUuidSchema = type("0 < string <= 64")
 
-// What may be marked: an own or shared file (a file listed inside a shared-with-me directory comes as AnyFile.File with
-// that directory as its parent), or an own or shared directory; never a drive root or a linked item. A non-null parent
-// makes the item shared.
-export function markItemVariantValid(item: { kind: DesktopTransferKind; ref: DesktopSdkRef; parent: DesktopSdkRef | null }): boolean {
-	const parent = item.parent?.variant
-
-	if (item.kind === "directory") {
-		return (
-			parent === undefined &&
-			(item.ref.variant === "AnyDirWithContext.Normal.Dir" ||
-				item.ref.variant === "AnyDirWithContext.Shared.Dir" ||
-				item.ref.variant === "AnyDirWithContext.Shared.Root")
-		)
-	}
-
-	return (
-		(item.ref.variant === "AnyFile.File" || item.ref.variant === "AnyFile.Shared") &&
-		(parent === undefined || parent === "AnyDirWithContext.Shared.Dir" || parent === "AnyDirWithContext.Shared.Root")
-	)
-}
-
 const markItemFields = {
 	kind: transferKindSchema,
 	ref: sdkRefSchema,
@@ -851,7 +831,10 @@ function markItemsFit(args: { items: { ref: DesktopSdkRef; parent: DesktopSdkRef
 	return sdkValuesFit(args.items, item => item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length))
 }
 
-const offlineErrorSchema = transferErrorSchema.or("null")
+// Takes the item alone, as specsFit does.
+function itemErrorMatchesState(item: { state: DesktopOfflineItem["state"]; error: DesktopTransferError | null }): boolean {
+	return (item.state === "error") === (item.error !== null)
+}
 
 export const offlineItemSchema = pinned<DesktopOfflineItem>()(
 	type({
@@ -862,13 +845,13 @@ export const offlineItemSchema = pinned<DesktopOfflineItem>()(
 		parentUuid: storeUuidSchema.or("null"),
 		markedAt: countSchema,
 		state: "'downloading' | 'ready' | 'error'",
-		error: offlineErrorSchema,
+		error: transferErrorSchema.or("null"),
 		size: countSchema,
 		files: countSchema,
 		storedFiles: countSchema,
 		stableUuid: stableUuidSchema.or("null"),
 		"+": "reject"
-	})
+	}).narrow(itemErrorMatchesState)
 )
 
 export const offlineEntrySchema = pinned<DesktopOfflineEntry>()(
@@ -922,6 +905,7 @@ export const OFFLINE_OPS = {
 	},
 	offlineCancel: { args: transferIdsArgs, result: done },
 	offlineUnmark: { args: offlineUuidsArgs, result: done },
+	// Neither offlineItems nor offlineList pages: every item, every child of the directory (a trusted host's reply).
 	offlineItems: { args: noArgs, result: type({ items: offlineItemSchema.array(), "+": "reject" }) },
 	offlineList: {
 		args: offlineUuidArgs,
@@ -1149,8 +1133,10 @@ export type NativeAggregate = "idle" | "syncing" | "offline" | "attention"
 // Why the host gave up before it was ready.
 export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "open"
 
-// The offline store's uuids. `snapshot: true` starts a snapshot round (replace everything with `added`), which a large
-// one continues in `snapshot: false` messages; `final: true` ends the round. A delta round is one `final` message.
+// The offline store's uuids, in rounds: a round is one or more messages, the last one `final: true`, and the next
+// message starts the next round. Main applies a round only at its final message, with that message's status, so a
+// round over OFFLINE_UUIDS_MAX spans messages whichever kind it is. `snapshot: true` on every message of a snapshot round
+// (replace everything with the round's `added`; never a `removed`); `snapshot: false` on every message of a delta round.
 export interface NativeOfflineMessage {
 	t: "offline"
 	snapshot: boolean
@@ -1161,18 +1147,15 @@ export interface NativeOfflineMessage {
 }
 
 // Takes the message alone, as specsFit does.
-function offlineUuidsFit(message: { added: DesktopOfflineUuids; removed: DesktopOfflineUuids }): boolean {
+function offlineMessageFits(message: { snapshot: boolean; added: DesktopOfflineUuids; removed: DesktopOfflineUuids }): boolean {
 	const { added, removed } = message
+	const removedCount = removed.files.length + removed.directories.length + removed.roots.length
 
-	return (
-		added.files.length +
-			added.directories.length +
-			added.roots.length +
-			removed.files.length +
-			removed.directories.length +
-			removed.roots.length <=
-		OFFLINE_UUIDS_MAX
-	)
+	if (message.snapshot && removedCount > 0) {
+		return false
+	}
+
+	return added.files.length + added.directories.length + added.roots.length + removedCount <= OFFLINE_UUIDS_MAX
 }
 
 const offlineMessageSchema = pinned<NativeOfflineMessage>()(
@@ -1184,7 +1167,7 @@ const offlineMessageSchema = pinned<NativeOfflineMessage>()(
 		added: offlineUuidsSchema,
 		removed: offlineUuidsSchema,
 		"+": "reject"
-	}).narrow(offlineUuidsFit)
+	}).narrow(offlineMessageFits)
 )
 
 // A reply's `value` is checked against `opResult` of the call it answers.
