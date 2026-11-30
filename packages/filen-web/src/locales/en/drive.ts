@@ -1327,6 +1327,10 @@ export const drive = {
 	driveOfflineDirectoryEmpty: "This directory is empty",
 	/** Drive search while offline — heading over the offline items the search found that its other results leave out */
 	driveOfflineSearchSection: "Also available offline",
+	/** Toast after Make available offline on a Shared by me item that was deleted meanwhile; {{count}} = such items; singular */
+	driveOfflineMarkGone_one: "{{count}} item is no longer in your drive",
+	/** Toast after Make available offline on Shared by me items that were deleted meanwhile; {{count}} = such items; plural */
+	driveOfflineMarkGone_other: "{{count}} items are no longer in your drive",
 	/** Sidebar Offline entry — screen-reader text of the badge counting failed offline items; {{count}} = failed items; singular */
 	driveOfflineFailedCount_one: "{{count}} failed",
 	/** Sidebar Offline entry — screen-reader text of the badge counting failed offline items; {{count}} = failed items; plural */

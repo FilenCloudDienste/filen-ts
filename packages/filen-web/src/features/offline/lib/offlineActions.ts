@@ -8,6 +8,7 @@ import {
 	type DesktopSdkRef
 } from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
+import { i18n } from "@/lib/i18n"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { refuseOffline } from "@/lib/refuseOffline"
 import { sdkApi } from "@/lib/sdk/client"
@@ -40,8 +41,8 @@ export function offlineMarkState(item: DriveItem, marks: OfflineMarks): OfflineM
 
 type SharedDirectoryRow = Extract<DriveItem, { type: "sharedDirectory" | "sharedRootDirectory" }>
 
-// One menu build's or one mark's reads of the cached listings: each index is built on first use by one pass over the
-// cache, however many items ask. Cache reads only, never a fetch.
+// Cache reads only, never a fetch: each cached listing is indexed once per version of its rows (a listing's rows are
+// replaced, never changed in place), so a menu built on every render only looks its items up.
 export interface OfflineMarkLookup {
 	// The share context of the shared-with-me directory `uuid`, as the listing the user browsed through holds it; null
 	// when no cached Shared with me listing holds it, or a nested one without its role.
@@ -58,35 +59,78 @@ function cachedRows(variant?: DriveVariant): (readonly DriveItem[])[] {
 		.flatMap(([, rows]) => (rows === undefined ? [] : [rows]))
 }
 
+// Weakly held: an index goes with its listing's rows.
+const ownIndexes = new WeakMap<readonly DriveItem[], ReadonlyMap<string, DriveItem>>()
+const sharedIndexes = new WeakMap<readonly DriveItem[], ReadonlyMap<string, SharedDirectoryRow>>()
+
+function ownIndexOf(rows: readonly DriveItem[]): ReadonlyMap<string, DriveItem> {
+	let index = ownIndexes.get(rows)
+
+	if (index === undefined) {
+		const built = new Map<string, DriveItem>()
+
+		for (const row of rows) {
+			if (row.type === "directory" || row.type === "file") {
+				built.set(row.data.uuid, row)
+			}
+		}
+
+		index = built
+		ownIndexes.set(rows, index)
+	}
+
+	return index
+}
+
+function sharedIndexOf(rows: readonly DriveItem[]): ReadonlyMap<string, SharedDirectoryRow> {
+	let index = sharedIndexes.get(rows)
+
+	if (index === undefined) {
+		const built = new Map<string, SharedDirectoryRow>()
+
+		for (const row of rows) {
+			if (row.type === "sharedRootDirectory" || (row.type === "sharedDirectory" && row.data.sharingRole !== undefined)) {
+				built.set(row.data.uuid, row)
+			}
+		}
+
+		index = built
+		sharedIndexes.set(rows, index)
+	}
+
+	return index
+}
+
+// One lookup reads the cache's listings once, on first use, however many items ask.
 export function offlineMarkLookup(): OfflineMarkLookup {
-	let sharedDirs: Map<string, SharedDirectoryRow> | undefined
-	let own: Map<string, DriveItem> | undefined
-	// Serialized once per parent, when first asked for.
-	const refs = new Map<string, DesktopSdkRef>()
+	let sharedListings: (readonly DriveItem[])[] | undefined
+	let ownListings: (readonly DriveItem[])[] | undefined
+	// Serialized once per parent, when first asked for; null: no listing holds it.
+	const refs = new Map<string, DesktopSdkRef | null>()
 
 	return {
 		sharedParent(uuid) {
-			if (sharedDirs === undefined) {
-				sharedDirs = new Map()
-
-				for (const rows of cachedRows("sharedIn")) {
-					for (const row of rows) {
-						if (row.type === "sharedRootDirectory" || (row.type === "sharedDirectory" && row.data.sharingRole !== undefined)) {
-							sharedDirs.set(row.data.uuid, row)
-						}
-					}
-				}
-			}
-
 			const held = refs.get(uuid)
 
 			if (held !== undefined) {
 				return held
 			}
 
-			const parent = sharedDirs.get(uuid)
+			sharedListings ??= cachedRows("sharedIn")
+
+			let parent: SharedDirectoryRow | undefined
+
+			for (const rows of sharedListings) {
+				parent = sharedIndexOf(rows).get(uuid)
+
+				if (parent !== undefined) {
+					break
+				}
+			}
 
 			if (parent === undefined) {
+				refs.set(uuid, null)
+
 				return null
 			}
 
@@ -100,19 +144,17 @@ export function offlineMarkLookup(): OfflineMarkLookup {
 			return ref
 		},
 		ownRow(uuid) {
-			if (own === undefined) {
-				own = new Map()
+			ownListings ??= cachedRows()
 
-				for (const rows of cachedRows()) {
-					for (const row of rows) {
-						if (row.type === "directory" || row.type === "file") {
-							own.set(row.data.uuid, row)
-						}
-					}
+			for (const rows of ownListings) {
+				const row = ownIndexOf(rows).get(uuid)
+
+				if (row !== undefined) {
+					return row
 				}
 			}
 
-			return own.get(uuid)
+			return undefined
 		}
 	}
 }
@@ -219,14 +261,24 @@ export async function markOffline(items: readonly DriveItem[], variant: DriveVar
 
 	const lookup = offlineMarkLookup()
 	const marked: DesktopOfflineMarkItem[] = []
+	let gone = 0
 
 	try {
-		for (const item of items) {
-			// A Shared by me root is marked as the own item behind it, which decides whether it is free.
-			const own = isOwnShareRoot(item, variant) ? (lookup.ownRow(item.data.uuid) ?? (await fetchOwnRow(item))) : undefined
+		// A Shared by me root is marked as the own item behind it, which decides whether it is free. Those no listing
+		// holds are asked for together.
+		const owns = await Promise.all(
+			items.map(async item =>
+				isOwnShareRoot(item, variant) ? (lookup.ownRow(item.data.uuid) ?? (await fetchOwnRow(item))) : undefined
+			)
+		)
+
+		items.forEach((item, index) => {
+			const own = owns[index]
 
 			if (isOwnShareRoot(item, variant) && own === undefined) {
-				continue
+				gone++
+
+				return
 			}
 
 			const subject = own ?? item
@@ -238,11 +290,16 @@ export async function markOffline(items: readonly DriveItem[], variant: DriveVar
 			if (mark !== null) {
 				marked.push(mark)
 			}
-		}
+		})
 	} catch (e) {
 		toast.error(errorLabel(e))
 
 		return
+	}
+
+	// Deleted meanwhile: nothing left to keep.
+	if (gone > 0) {
+		toast.error(i18n.t("drive:driveOfflineMarkGone", { count: gone }))
 	}
 
 	if (marked.length === 0) {

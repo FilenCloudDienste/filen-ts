@@ -274,6 +274,42 @@ describe("markOffline / unmarkOffline", () => {
 		expect(mocks.mark).not.toHaveBeenCalled()
 	})
 
+	it("several uncached Shared by me roots are asked for together, and a deleted one is named", async () => {
+		const rootFile = narrowItem(mockSharedFile({ uuid: "c0000000-0000-0000-0000-000000000000" }))
+		const own = mockFile({ uuid: "c0000000-0000-0000-0000-000000000000", parent: NESTED_UUID })
+		let resolveFile: (file: typeof own) => void = () => undefined
+
+		mocks.getFile.mockReturnValue(
+			new Promise(resolve => {
+				resolveFile = resolve
+			})
+		)
+		mocks.getDirectory.mockResolvedValue(undefined)
+
+		const done = markOffline([rootFile, sharedRootDir()], "sharedOut")
+
+		// The directory is asked for before the file's answer came back.
+		await vi.waitFor(() => {
+			expect(mocks.getDirectory).toHaveBeenCalledOnce()
+		})
+		resolveFile(own)
+		await done
+
+		expect((mocks.mark.mock.calls[0]?.[0] as DesktopOfflineMarkItem[]).map(mark => mark.uuid)).toEqual([own.uuid])
+		expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("is no longer in your drive"))
+	})
+
+	it("the own-row lookup follows a listing's new rows", () => {
+		const key = driveListingQueryKey({ variant: "drive", uuid: null })
+		const dir = mockDirItem({ uuid: "f0000000-0000-0000-0000-000000000000" })
+
+		queryClient.setQueryData(key, [])
+		expect(offlineMarkLookup().ownRow(dir.data.uuid)).toBeUndefined()
+		queryClient.setQueryData(key, [dir])
+		expect(offlineMarkLookup().ownRow(dir.data.uuid)).toBe(dir)
+		queryClient.removeQueries({ queryKey: key })
+	})
+
 	it("a failed mark shows its error", async () => {
 		mocks.mark.mockResolvedValue({ ok: false, error: { code: "localFull" } })
 		await markOffline([mockFileItem()], "drive")
