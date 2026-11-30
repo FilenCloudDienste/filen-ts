@@ -68,7 +68,8 @@ export function holdForegroundRendering(): () => void {
 }
 
 // The window chrome's surface while a full-window layer (a preview, an editor) covers the shell: the layer's background
-// token, or plain black, in its own theme (a dark layer stays dark under a light app).
+// token, or plain black. `dark: true` resolves it in the dark tokens (a dark layer stays dark under a light app);
+// `dark: false` follows the app theme, it is not a light override.
 export interface WindowLayerSurface {
 	readonly background: "--background" | "--canvas" | "black"
 	readonly dark: boolean
@@ -127,7 +128,7 @@ export function pushWindowLayer(surface: WindowLayerSurface): WindowLayer {
 
 	return {
 		update: next => {
-			if (!windowLayers.includes(entry)) {
+			if (!windowLayers.includes(entry) || (next.background === entry.surface.background && next.dark === entry.surface.dark)) {
 				return
 			}
 

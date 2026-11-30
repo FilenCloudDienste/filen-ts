@@ -2784,8 +2784,14 @@ if (!instanceLock.held) {
 	// destroy). Quitting is always explicit.
 	app.on("window-all-closed", () => undefined)
 
-	ipcMain.on(CHANNELS.setWindowLayer, (event, open: unknown) => {
-		if (!isTrusted(event.senderFrame) || PLATFORM !== "darwin" || typeof open !== "boolean") {
+	ipcMain.on(CHANNELS.setWindowLayer, (event, payload: unknown) => {
+		if (!isTrusted(event.senderFrame) || PLATFORM !== "darwin") {
+			return
+		}
+
+		const open = booleanSchema(payload)
+
+		if (open instanceof type.errors) {
 			return
 		}
 
