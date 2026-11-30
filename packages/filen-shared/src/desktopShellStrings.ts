@@ -244,7 +244,30 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Windows taskbar button's accessible description when several items are unread. */
 	shellBadgeUnread_other: "{{count}} unread",
 	/** Finder's alert when an item dragged from Filen onto Finder could not be downloaded there. */
-	shellDragOutFailed: "Filen could not download this item."
+	shellDragOutFailed: "Filen could not download this item.",
+	/** Notification title when edited files opened from Filen in another app need the user (Needs attention). */
+	shellOpenInAppAttentionTitle: "Some edits need your attention",
+	/** Notification body when one edited file opened from Filen could not be saved back; it is kept on this device. */
+	shellOpenInAppAttentionBody_one: "{{count}} edited file could not be saved to Filen. Open Filen to choose what to do.",
+	/** Notification body when several edited files opened from Filen could not be saved back; they are kept on this device. */
+	shellOpenInAppAttentionBody_other: "{{count}} edited files could not be saved to Filen. Open Filen to choose what to do.",
+	/** Notification body when the file changed in Filen while it was open in another app, so the edit was saved beside it
+	 * under a new name (`copyName`) instead of replacing it. */
+	shellOpenInAppEditedCopyBody: "{{name}} changed in Filen while it was open, so your changes were saved as {{copyName}}.",
+	/** Dialog title when signing out while edits of files opened from Filen in another app are not saved to Filen yet. */
+	shellOpenInAppSignOutTitle: "Edited files haven't been saved to Filen yet",
+	/** Dialog body under shellOpenInAppSignOutTitle for one edited file; the directory is shellOpenInAppUnsavedDirectory. */
+	shellOpenInAppSignOutDetail_one:
+		"{{count}} edited file hasn't been saved to Filen yet. If you sign out now, it is moved to Filen unsaved edits in your Downloads.",
+	/** Dialog body under shellOpenInAppSignOutTitle for several edited files; the directory is shellOpenInAppUnsavedDirectory. */
+	shellOpenInAppSignOutDetail_other:
+		"{{count}} edited files haven't been saved to Filen yet. If you sign out now, they are moved to Filen unsaved edits in your Downloads.",
+	/** Dialog button under shellOpenInAppSignOutTitle that signs out anyway, moving the edits to Downloads. */
+	shellOpenInAppSignOutAnyway: "Sign out anyway",
+	/** Name of the directory in Downloads that edits not saved to Filen are moved to at sign-out. */
+	shellOpenInAppUnsavedDirectory: "Filen unsaved edits",
+	/** Notification after a sign-out moved edits not saved to Filen to shellOpenInAppUnsavedDirectory in Downloads. */
+	shellOpenInAppMovedToDownloads: "Edited files that weren't saved to Filen were moved to Filen unsaved edits in your Downloads."
 } as const
 
 /**
