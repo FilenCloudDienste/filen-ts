@@ -1334,8 +1334,8 @@ export type DesktopOfflineScope = "own" | "shared"
 export type DesktopOfflineItemState = "downloading" | "ready" | "error"
 
 // ref: AnyFile.File | AnyFile.Shared (file), AnyDirWithContext.Normal.Dir | .Shared.Dir | .Shared.Root (directory).
-// parent: an AnyFile.Shared's listing (AnyDirWithContext.Shared.Dir | .Shared.Root); null for own items and for files
-// at the shared-with-me root.
+// parent: for an AnyFile.File or AnyFile.Shared, the shared-with-me directory it was listed in
+// (AnyDirWithContext.Shared.Dir | .Shared.Root); null for own items, directories and files at the shared-with-me root.
 export interface DesktopOfflineMarkItem {
 	kind: DesktopTransferKind
 	ref: DesktopSdkRef
@@ -1344,8 +1344,29 @@ export interface DesktopOfflineMarkItem {
 	parent: DesktopSdkRef | null
 }
 
+// What may be marked, as DesktopOfflineMarkItem describes it: never a drive root or a linked item. A non-null parent
+// makes the item shared. The page picks items by it and the host checks every item with it.
+export function markItemVariantValid(item: Pick<DesktopOfflineMarkItem, "kind" | "ref" | "parent">): boolean {
+	const parent = item.parent?.variant
+
+	if (item.kind === "directory") {
+		return (
+			parent === undefined &&
+			(item.ref.variant === "AnyDirWithContext.Normal.Dir" ||
+				item.ref.variant === "AnyDirWithContext.Shared.Dir" ||
+				item.ref.variant === "AnyDirWithContext.Shared.Root")
+		)
+	}
+
+	return (
+		(item.ref.variant === "AnyFile.File" || item.ref.variant === "AnyFile.Shared") &&
+		(parent === undefined || parent === "AnyDirWithContext.Shared.Dir" || parent === "AnyDirWithContext.Shared.Root")
+	)
+}
+
 // size: bytes stored; files: files in the item (1 for a file); storedFiles: those on disk.
 // stableUuid: a file item's whole-life id, read from its root entry; null for directories and shared-in files.
+// error: set exactly when state is "error".
 export interface DesktopOfflineItem {
 	uuid: string
 	kind: DesktopTransferKind
@@ -1412,6 +1433,7 @@ export interface DesktopOffline {
 	mark(items: DesktopOfflineMarkItem[]): Promise<DesktopOfflineResult<DesktopTransferStart>>
 	// Local only; works offline.
 	unmark(uuids: string[]): Promise<DesktopOfflineResult<null>>
+	// Not paged, nor is listDirectory: every item, every child of the directory.
 	items(): Promise<DesktopOfflineResult<DesktopOfflineItem[]>>
 	// null: the store holds no such directory.
 	listDirectory(uuid: string): Promise<DesktopOfflineResult<DesktopOfflineEntry[] | null>>
