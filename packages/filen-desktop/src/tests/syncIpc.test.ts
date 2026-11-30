@@ -18,6 +18,8 @@ const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
 const REMOTE = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
 const OTHER_REMOTE = "9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 const APP = "filen://app/"
+// Neither version nor variant nibble of RFC 4122, as the SDK accepts from other clients.
+const NIL_VERSION = "8d3e1a2b-0000-0000-0000-000000000000"
 
 const SUMMARY: DesktopSyncPlanSummary = {
 	actions: 3,
@@ -206,6 +208,20 @@ describe("registerSyncIpc", () => {
 
 		expect(await invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: ACCOUNT_ROOT }))).toMatchObject({ ok: true })
 		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: ACCOUNT_ROOT, mode: "twoWay" }])
+	})
+
+	it("takes a cloud directory uuid the SDK accepts that is not RFC 4122, never a malformed one", async () => {
+		const { invoke, tokens, argsOf, ops } = setup({ pairs: [shellPair({ pairId: "3", localRoot: "/nonexistent-filen-root" })] })
+
+		expect(await invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: NIL_VERSION }))).toMatchObject({ ok: true })
+		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: NIL_VERSION, mode: "twoWay" }])
+		// Past the payload check: refused for its missing local directory, not as malformed.
+		expect(await invoke("replaceRemoteRoot", "3", NIL_VERSION)).toMatchObject({ ok: false })
+		await expect(invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: "8d3e1a2b-0000-0000-0000" }))).rejects.toThrow(
+			"invalid sync payload"
+		)
+		await expect(invoke("replaceRemoteRoot", "3", "8d3e1a2b-0000-0000-0000-00000000000g")).rejects.toThrow("invalid sync payload")
+		expect(ops()).toEqual(["addPair", "pause", "evaluatePlan"])
 	})
 
 	it("re-checks the root when the pair is added", async () => {

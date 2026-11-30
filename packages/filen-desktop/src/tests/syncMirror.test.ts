@@ -297,6 +297,17 @@ describe("sync store", () => {
 		expect(parseSyncState(null, warn)).toEqual(empty)
 	})
 
+	it("keeps a stored pair whose cloud directory uuid is not RFC 4122, in any case", () => {
+		const warn = vi.fn()
+		const pairs = [
+			shellPair({ remoteRoot: "8d3e1a2b-0000-0000-0000-000000000000" }),
+			shellPair({ pairId: "2", remoteRoot: "8D3E1A2B-7111-C111-0000-00000000000A" })
+		]
+
+		expect(parseSyncState(JSON.stringify({ version: 1, pairs, legacyApplied: true, importNote: null }), warn).pairs).toEqual(pairs)
+		expect(warn).not.toHaveBeenCalled()
+	})
+
 	it("writes updates in order and reads them back", async () => {
 		const store = await loadSyncStore(file, vi.fn())
 

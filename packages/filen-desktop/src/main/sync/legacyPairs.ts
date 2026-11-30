@@ -1,6 +1,6 @@
 import { type } from "arktype"
 import type { DesktopSyncMode } from "@filen/shared/desktop"
-import { localPathSchema } from "../../shared/nativeProtocol.ts"
+import { localPathSchema, sdkUuidSchema } from "../../shared/nativeProtocol.ts"
 import { codedError, errorCode } from "../atomicFile.ts"
 import type { FirstRunDeps } from "./firstRun.ts"
 import { basename, rootKey } from "./mirror.ts"
@@ -29,7 +29,7 @@ const pairSchema = type({
 	"name?": "unknown",
 	uuid: "string.uuid",
 	localPath: localPathSchema,
-	remoteParentUUID: "string.uuid",
+	remoteParentUUID: sdkUuidSchema,
 	mode: type.enumerated(...(Object.keys(MODES) as (keyof typeof MODES)[])),
 	"excludeDotFiles?": "unknown",
 	"paused?": "unknown",

@@ -8,6 +8,7 @@ import {
 	planListSchema,
 	relPathArgSchema,
 	resolutionSchema,
+	sdkUuidSchema,
 	syncModeSchema
 } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
@@ -23,7 +24,7 @@ export const rootIdSchema = type(/^[0-9a-f]{32}$/)
 const nameSchema = pairNameSchema.narrow(name => name.trim().length > 0)
 const newPairSchema = type({
 	localRootId: rootIdSchema,
-	remoteRoot: "string.uuid",
+	remoteRoot: sdkUuidSchema,
 	mode: syncModeSchema,
 	name: nameSchema,
 	"+": "reject"
@@ -40,7 +41,7 @@ const CALLS: Record<SyncCall, CheckedCall<SyncService>> = {
 	addPair: call(type([newPairSchema]), (service, page, [pair]) => service.addPair(page, pair)),
 	startPair: call(one, (service, _page, [pairId]) => service.startPair(pairId)),
 	removePair: call(one, (service, _page, [pairId]) => service.removePair(pairId)),
-	replaceRemoteRoot: call(type([pairIdSchema, "string.uuid"]), (service, page, [pairId, remoteRoot]) =>
+	replaceRemoteRoot: call(type([pairIdSchema, sdkUuidSchema]), (service, page, [pairId, remoteRoot]) =>
 		service.replaceRemoteRoot(page, pairId, remoteRoot)
 	),
 	pausePair: call(one, (service, _page, [pairId]) => service.pausePair(pairId)),

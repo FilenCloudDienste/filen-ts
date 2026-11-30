@@ -59,6 +59,10 @@ const noNul = (value: string): boolean => !value.includes("\0")
 // The engine's u64 pair id.
 export const pairIdSchema = type(/^(?:0|[1-9]\d{0,19})$/)
 
+// A sync pair's cloud directory uuid as the SDK accepts it: created by another client, it need not be RFC 4122. In any
+// case, as `string.uuid` accepted it before, so no record stored then is dropped.
+export const sdkUuidSchema = type(new RegExp(DESKTOP_OFFLINE_UUID_RE.source, "i"))
+
 export const countSchema = type("0 <= number.integer <= 9007199254740991")
 
 // A path inside a pair, relative to its root ("" is the root).
@@ -144,7 +148,7 @@ export type NativeError = DesktopSyncError
 const pairFields = {
 	id: pairIdSchema,
 	localRoot: localPathSchema,
-	remoteRoot: "string.uuid",
+	remoteRoot: sdkUuidSchema,
 	mode: syncModeSchema,
 	paused: "boolean"
 } as const
@@ -364,7 +368,7 @@ const evaluationSchema = type({ status: "'unconverged'", "+": "reject" }).or({
 export const SYNC_OPS = {
 	listPairs: { args: noArgs, result: nativePairSchema.array() },
 	addPair: {
-		args: type({ localRoot: localPathSchema, remoteRoot: "string.uuid", mode: syncModeSchema, "+": "reject" }),
+		args: type({ localRoot: localPathSchema, remoteRoot: sdkUuidSchema, mode: syncModeSchema, "+": "reject" }),
 		result: type({ pairId: pairIdSchema, "+": "reject" })
 	},
 	removePair: { args: pairArgs, result: done },
@@ -1147,7 +1151,7 @@ const initSchema = pinned<NativeInit>()(
 		dir: localPathSchema,
 		session: type("string > 0").atMostLength(SESSION_BLOB_MAX_LENGTH),
 		logLevel: "'Info' | 'Debug'",
-		holdRemotes: type("string.uuid").array(),
+		holdRemotes: sdkUuidSchema.array(),
 		macAddonPath: localPathSchema.or("null"),
 		speed: speedSchema,
 		offlineDir: localPathSchema,

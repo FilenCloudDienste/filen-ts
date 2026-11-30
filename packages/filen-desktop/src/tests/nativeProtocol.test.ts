@@ -236,6 +236,13 @@ describe("toNativeSchema", () => {
 		expect(accepts(toNativeSchema, call("pause", { pairId: "-1" }))).toBe(false)
 		expect(accepts(toNativeSchema, call("pause", { pairId: "123456789012345678901" }))).toBe(false)
 		expect(accepts(toNativeSchema, call("addPair", { localRoot: "/x", remoteRoot: "not-a-uuid", mode: "twoWay" }))).toBe(false)
+		// What the SDK accepts as a cloud directory need not be RFC 4122.
+		expect(
+			accepts(
+				toNativeSchema,
+				call("addPair", { localRoot: "/x", remoteRoot: "8d3e1a2b-0000-0000-0000-000000000000", mode: "twoWay" })
+			)
+		).toBe(true)
 		expect(accepts(toNativeSchema, call("addPair", { localRoot: "/x", remoteRoot: UUID, mode: "mirror" }))).toBe(false)
 		expect(accepts(toNativeSchema, call("planPage", { planId: "p1", list: "held", offset: 0, limit: 1001 }))).toBe(false)
 		expect(accepts(toNativeSchema, { ...call("pause", { pairId: "1" }), id: 1.5 })).toBe(false)

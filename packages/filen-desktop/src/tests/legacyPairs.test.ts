@@ -99,6 +99,13 @@ describe("legacySyncImport", () => {
 		expect(legacySyncImport(undefined)).toBeNull()
 	})
 
+	it("imports a pair whose cloud directory uuid the SDK accepts but is not RFC 4122", () => {
+		const remote = "8d3e1a2b-0000-0000-0000-000000000000"
+		const imported = legacySyncImport({ enabled: true, syncPairs: [oldPair({ remoteParentUUID: remote })] })
+
+		expect(imported).toEqual({ enabled: true, pairs: [legacyPair({ remoteRoot: remote })], dropped: 0, merged: 0 })
+	})
+
 	it("reads switches early builds did not store as off, and any other value as the old client did", () => {
 		const { excludeDotFiles: _dot, paused: _paused, localTrashDisabled: _trash, name: _name, ...bare } = oldPair()
 		const imported = legacySyncImport({

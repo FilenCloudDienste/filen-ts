@@ -9,7 +9,7 @@ import type {
 	DesktopSyncReviewFinding,
 	DesktopSyncRootProblem
 } from "@filen/shared/desktop"
-import { localPathSchema, pairIdSchema, planSummarySchema, syncModeSchema } from "../../shared/nativeProtocol.ts"
+import { localPathSchema, pairIdSchema, planSummarySchema, sdkUuidSchema, syncModeSchema } from "../../shared/nativeProtocol.ts"
 import { pinned } from "../../shared/schema.ts"
 import { type AtomicFile, readStoreFile } from "../atomicFile.ts"
 import { serialQueue } from "../../shared/serial.ts"
@@ -106,7 +106,7 @@ const shellPairSchema = pinned<ShellPair>()(
 		pairId: pairIdSchema.or("null"),
 		name: pairNameSchema,
 		localRoot: localPathSchema,
-		remoteRoot: "string.uuid",
+		remoteRoot: sdkUuidSchema,
 		mode: syncModeSchema,
 		paused: "boolean",
 		state: "'active' | 'preparing' | 'review' | 'waitingForRoot' | 'unsupported'",
