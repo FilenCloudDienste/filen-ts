@@ -39,7 +39,8 @@ export interface OfflineScheduler {
 export interface OfflineSchedulerDeps {
 	// Never expected to reject; a rejection counts as done.
 	run(job: OfflineJob, signal: AbortSignal): Promise<"done" | "offline">
-	// Whether running `by` makes `job` redundant.
+	// Whether running `by` makes `job` redundant. Must be acyclic: no job may cover, directly or through others, a job
+	// that covers it, or placing one would requeue the other without end.
 	covers(by: OfflineJob, job: OfflineJob): boolean
 	onBusy(busy: boolean): void
 	now(): number
@@ -93,8 +94,8 @@ interface Queued {
 	key: string
 	// Queued by first(): runs while parked.
 	urgent: boolean
-	// Jobs not queued because this one covers them; they come back if it is dropped instead of run.
-	absorbed: OfflineJob[]
+	// Jobs not queued because this one covers them, by key; they come back if it is dropped instead of run.
+	absorbed: Map<string, OfflineJob>
 }
 
 interface Pending {
@@ -113,6 +114,9 @@ interface Running {
 export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineScheduler {
 	const queue: Queued[] = []
 	const pending = new Map<string, Pending>()
+	// The entry (queued or running) whose `absorbed` holds each key: a key is held by one entry at most, and never while
+	// a job of that key is queued on its own.
+	const holders = new Map<string, Queued>()
 	let pendingSeq = 0
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null
 	let debounceAt = 0
@@ -132,16 +136,55 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 	// The debounce runs on a monotonic clock; deps.now() (wall time) only for the arms, whose lastAt is stored.
 	const clock = (): number => performance.now()
 
+	// Remembers a job queued `entry` covers. A key another queued entry already holds stays there, merged: that entry
+	// covers it too (covers reads the job's key fields only). One the running job holds moves here: that run may have
+	// passed this change already.
 	function absorb(entry: Queued, job: OfflineJob): void {
 		const key = jobKey(job)
-		const index = entry.absorbed.findIndex(other => jobKey(other) === key)
-		const kept = entry.absorbed[index]
+		const holder = holders.get(key)
 
-		if (kept === undefined) {
-			entry.absorbed.push(job)
-		} else {
-			entry.absorbed[index] = mergeJobs(kept, job)
+		if (holder !== undefined && holder !== running?.entry) {
+			const kept = holder.absorbed.get(key)
+
+			holder.absorbed.set(key, kept === undefined ? job : mergeJobs(kept, job))
+
+			return
 		}
+
+		entry.absorbed.set(key, unhold(key, job))
+		holders.set(key, entry)
+	}
+
+	// The jobs `entry` holds, which it no longer covers (dropped, or run, or requeued with them carried).
+	function release(entry: Queued): OfflineJob[] {
+		for (const key of entry.absorbed.keys()) {
+			if (holders.get(key) === entry) {
+				holders.delete(key)
+			}
+		}
+
+		const jobs = [...entry.absorbed.values()]
+
+		entry.absorbed.clear()
+
+		return jobs
+	}
+
+	// A job of `key` queued on its own takes over a held one of that key, so it neither runs twice nor comes back twice.
+	function unhold(key: string, job: OfflineJob): OfflineJob {
+		const holder = holders.get(key)
+
+		if (holder === undefined) {
+			return job
+		}
+
+		holders.delete(key)
+
+		const kept = holder.absorbed.get(key)
+
+		holder.absorbed.delete(key)
+
+		return kept === undefined ? job : mergeJobs(job, kept)
 	}
 
 	function reportBusy(): void {
@@ -159,15 +202,15 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 		const key = jobKey(job)
 		const existing = indexOfKey(key)
 		const held = [...carried]
-		let merged = job
+		let merged = unhold(key, job)
 
 		if (existing !== -1) {
 			const [entry] = queue.splice(existing, 1)
 
 			if (entry !== undefined) {
-				merged = mergeJobs(entry.job, job)
+				merged = mergeJobs(entry.job, merged)
 				urgent = urgent || entry.urgent
-				held.push(...entry.absorbed)
+				held.push(...release(entry))
 			}
 		}
 
@@ -176,7 +219,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 
 			if (entry !== undefined && !entry.urgent && deps.covers(merged, entry.job)) {
 				queue.splice(i, 1)
-				held.push(entry.job, ...entry.absorbed)
+				held.push(entry.job, ...release(entry))
 
 				if (i < index) {
 					index -= 1
@@ -184,11 +227,13 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			}
 		}
 
-		const placed: Queued = { job: merged, key, urgent, absorbed: [] }
+		const placed: Queued = { job: merged, key, urgent, absorbed: new Map() }
 		const orphans: OfflineJob[] = []
 
 		for (const other of held) {
-			if (deps.covers(merged, other)) {
+			if (jobKey(other) === key) {
+				placed.job = mergeJobs(placed.job, other)
+			} else if (deps.covers(merged, other)) {
 				absorb(placed, other)
 			} else {
 				orphans.push(other)
@@ -329,9 +374,12 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 
 		running = null
 
+		// What it held is covered by this run, or (after an abort) was carried on by first().
+		const held = release(current.entry)
+
 		// An aborted job was either requeued by first() or made redundant by it; its outcome says nothing.
 		if (!stopped && !current.controller.signal.aborted && outcome === "offline") {
-			place(current.entry.job, 0, false, current.entry.absorbed)
+			place(current.entry.job, 0, false, held)
 			parked = true
 		}
 
@@ -422,12 +470,14 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 					current.controller.abort()
 
 					// An interrupted pass of other items runs again right after; what it covered comes back either way.
+					const held = release(current.entry)
+
 					if (redundant) {
-						for (const absorbed of current.entry.absorbed) {
+						for (const absorbed of held) {
 							queueBack(absorbed)
 						}
 					} else {
-						place(other, 1, false, current.entry.absorbed)
+						place(other, 1, false, held)
 					}
 				}
 			}
@@ -435,20 +485,28 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			pump()
 		},
 		drop(predicate) {
-			const dropped: OfflineJob[] = []
+			// By key: a debounced job and a held one of the same key come back once.
+			const dropped = new Map<string, OfflineJob>()
 			const orphans: OfflineJob[] = []
+
+			const take = (job: OfflineJob): void => {
+				const key = jobKey(job)
+				const kept = dropped.get(key)
+
+				dropped.set(key, kept === undefined ? job : mergeJobs(kept, job))
+			}
 
 			for (let i = 0; i < queue.length;) {
 				const entry = queue[i]
 
 				if (entry !== undefined && predicate(entry.job)) {
 					queue.splice(i, 1)
-					dropped.push(entry.job)
+					take(entry.job)
 
 					// What it covered no longer runs through it: dropped too when it matches, else queued on its own.
-					for (const absorbed of entry.absorbed) {
+					for (const absorbed of release(entry)) {
 						if (predicate(absorbed)) {
-							dropped.push(absorbed)
+							take(absorbed)
 						} else {
 							orphans.push(absorbed)
 						}
@@ -461,11 +519,11 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			for (const [key, entry] of pending) {
 				if (predicate(entry.job)) {
 					pending.delete(key)
-					dropped.push(entry.job)
+					take(entry.job)
 				}
 			}
 
-			if (dropped.length > 0) {
+			if (dropped.size > 0) {
 				scheduleDebounce()
 			}
 
@@ -475,7 +533,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 
 			pump()
 
-			return dropped
+			return [...dropped.values()]
 		},
 		park() {
 			parked = true
@@ -520,6 +578,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			debounceTimer = clearArm(debounceTimer)
 			pending.clear()
 			queue.length = 0
+			holders.clear()
 
 			const current = running
 

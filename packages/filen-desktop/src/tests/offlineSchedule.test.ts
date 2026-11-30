@@ -394,6 +394,52 @@ describe("offline scheduler", () => {
 		expect(keys()).toEqual(["verify", "own", "tree:A"])
 	})
 
+	test("a covered job queued on its own leaves the job that covered it, so it never runs twice", async () => {
+		scheduler.now({ t: "verify" })
+		scheduler.now({ t: "own" })
+		scheduler.touch({ t: "parent", parent: "p" })
+		scheduler.first({ t: "parent", parent: "p" })
+		await settle(0)
+		await settle(1)
+
+		expect(keys()).toEqual(["verify", "parent:p", "verify"])
+		expect(scheduler.drop(job => job.t === "own")).toEqual([{ t: "own" }])
+
+		await settle(2)
+		await vi.advanceTimersByTimeAsync(OFFLINE_DEBOUNCE_MAX_MS)
+
+		expect(keys()).toEqual(["verify", "parent:p", "verify"])
+	})
+
+	test("drop returns one job per key, merged", async () => {
+		scheduler.now({ t: "verify" })
+		scheduler.touch({ t: "tree", root: "A", full: false })
+		scheduler.now({ t: "own" })
+		scheduler.touch({ t: "tree", root: "A", full: true })
+
+		expect(scheduler.drop(job => job.t === "own" || job.t === "tree")).toEqual([{ t: "own" }, { t: "tree", root: "A", full: true }])
+	})
+
+	test("a change to a job the running pass covered is not left with that pass", async () => {
+		scheduler.now({ t: "verify" })
+		scheduler.now({ t: "own" })
+		scheduler.touch({ t: "parent", parent: "p" })
+		await settle(0)
+
+		expect(keys()).toEqual(["verify", "own"])
+
+		// The running own pass may have listed p already: the new change goes with the queued unmark, and comes back
+		// when that is dropped.
+		scheduler.now({ t: "unmark", uuids: ["p"] })
+		scheduler.touch({ t: "parent", parent: "p" })
+
+		expect(scheduler.drop(job => job.t === "unmark")).toEqual([{ t: "unmark", uuids: ["p"] }])
+
+		await settle(1)
+
+		expect(keys()).toEqual(["verify", "own", "parent:p"])
+	})
+
 	test("a last check in the future arms no later than one interval", async () => {
 		auto = "done"
 
