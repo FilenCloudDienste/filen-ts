@@ -9,8 +9,12 @@ const mocks = vi.hoisted(() => ({
 	mark: vi.fn(),
 	unmark: vi.fn(),
 	toastError: vi.fn(),
-	marks: { files: new Set<string>(), directories: new Set<string>(), roots: new Set<string>() }
+	marks: { files: new Set<string>(), directories: new Set<string>(), roots: new Set<string>() },
+	getFile: vi.fn(),
+	getDirectory: vi.fn()
 }))
+
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { getFile: mocks.getFile, getDirectory: mocks.getDirectory } }))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn(), dismiss: vi.fn() } }))
@@ -21,7 +25,16 @@ import "@/lib/i18n"
 import { queryClient } from "@/queries/client"
 import { narrowItem, toAnyDirWithContext, type DriveItem } from "@/features/drive/lib/item"
 import { driveListingQueryKey } from "@/features/drive/queries/drive"
-import { markOffline, offlineMarkItemOf, offlineMarkState, runOfflineAction, unmarkOffline } from "@/features/offline/lib/offlineActions"
+import {
+	markOffline,
+	offersOfflineMark,
+	offlineMarkItemOf,
+	offlineMarkLookup,
+	offlineMarkState,
+	runOfflineAction,
+	unmarkOffline
+} from "@/features/offline/lib/offlineActions"
+import { sdkDirOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import {
 	linkedFileItem,
 	mockDir,
@@ -67,6 +80,10 @@ function variants(mark: DesktopOfflineMarkItem | null): [string, string | null] 
 	return mark === null ? null : [mark.ref.variant, mark.parent?.variant ?? null]
 }
 
+function EMPTY(): { files: Set<string>; directories: Set<string>; roots: Set<string> } {
+	return { files: new Set(), directories: new Set(), roots: new Set() }
+}
+
 beforeEach(() => {
 	vi.clearAllMocks()
 	queryClient.clear()
@@ -84,20 +101,20 @@ describe("offlineMarkItemOf", () => {
 		const file = mockFileItem()
 		const dir = mockDirItem()
 
-		expect(offlineMarkItemOf(file)).toMatchObject({ uuid: file.data.uuid, kind: "file", name: "report.pdf", parent: null })
-		expect(variants(offlineMarkItemOf(file))).toEqual(["AnyFile.File", null])
-		expect(variants(offlineMarkItemOf(dir))).toEqual(["AnyDirWithContext.Normal.Dir", null])
-		expect(variants(offlineMarkItemOf(narrowItem(mockSharedFile())))).toEqual(["AnyFile.Shared", null])
-		expect(variants(offlineMarkItemOf(sharedDir()))).toEqual(["AnyDirWithContext.Shared.Dir", null])
-		expect(variants(offlineMarkItemOf(sharedRootDir()))).toEqual(["AnyDirWithContext.Shared.Root", null])
-		expect(offlineMarkItemOf(mockFileItem({ meta: { type: "encrypted", data: "ciphertext" } }))).toBeNull()
-		expect(offlineMarkItemOf(mockDirItem({ meta: { type: "encrypted", data: "ciphertext" } }))).toBeNull()
+		expect(offlineMarkItemOf(file, "drive")).toMatchObject({ uuid: file.data.uuid, kind: "file", name: "report.pdf", parent: null })
+		expect(variants(offlineMarkItemOf(file, "drive"))).toEqual(["AnyFile.File", null])
+		expect(variants(offlineMarkItemOf(dir, "links"))).toEqual(["AnyDirWithContext.Normal.Dir", null])
+		expect(variants(offlineMarkItemOf(narrowItem(mockSharedFile()), "sharedIn"))).toEqual(["AnyFile.Shared", null])
+		expect(variants(offlineMarkItemOf(sharedDir(), "sharedIn"))).toEqual(["AnyDirWithContext.Shared.Dir", null])
+		expect(variants(offlineMarkItemOf(sharedRootDir(), "sharedIn"))).toEqual(["AnyDirWithContext.Shared.Root", null])
+		expect(offlineMarkItemOf(mockFileItem({ meta: { type: "encrypted", data: "ciphertext" } }), "drive")).toBeNull()
+		expect(offlineMarkItemOf(mockDirItem({ meta: { type: "encrypted", data: "ciphertext" } }), "drive")).toBeNull()
 		// A linked embed (a chat's file link) and a nested shared directory without its role are never marked.
-		expect(offlineMarkItemOf(linkedFileItem("a.bin"))).toBeNull()
+		expect(offlineMarkItemOf(linkedFileItem("a.bin"), "drive")).toBeNull()
 		const roleless = sharedDir()
 
 		delete roleless.data.sharingRole
-		expect(offlineMarkItemOf(roleless)).toBeNull()
+		expect(offlineMarkItemOf(roleless, "sharedIn")).toBeNull()
 	})
 
 	it("a file inside a shared directory carries its cached parent's share context", () => {
@@ -107,11 +124,11 @@ describe("offlineMarkItemOf", () => {
 		queryClient.setQueryData(driveListingQueryKey({ variant: "sharedIn", uuid: null }), [root])
 		queryClient.setQueryData(driveListingQueryKey({ variant: "sharedIn", uuid: ROOT_UUID }), [nested])
 
-		expect(offlineMarkItemOf(sharedFile(ROOT_UUID))?.parent).toEqual({
+		expect(offlineMarkItemOf(sharedFile(ROOT_UUID), "sharedIn")?.parent).toEqual({
 			variant: "AnyDirWithContext.Shared.Root",
 			value: stringifyEnvelope(toAnyDirWithContext(root))
 		})
-		expect(offlineMarkItemOf(sharedFile(NESTED_UUID))).toMatchObject({
+		expect(offlineMarkItemOf(sharedFile(NESTED_UUID), "sharedIn")).toMatchObject({
 			ref: { variant: "AnyFile.File" },
 			parent: { variant: "AnyDirWithContext.Shared.Dir", value: stringifyEnvelope(toAnyDirWithContext(nested)) }
 		})
@@ -121,8 +138,74 @@ describe("offlineMarkItemOf", () => {
 		// Shared by me holds the same uuid: only a Shared with me listing gives the share context.
 		queryClient.setQueryData(driveListingQueryKey({ variant: "sharedOut", uuid: null }), [sharedRootDir()])
 
-		expect(offlineMarkItemOf(sharedFile(ROOT_UUID))).toBeNull()
-		expect(offlineMarkItemOf(sharedFile(NESTED_UUID))).toBeNull()
+		expect(offlineMarkItemOf(sharedFile(ROOT_UUID), "sharedIn")).toBeNull()
+		expect(offlineMarkItemOf(sharedFile(NESTED_UUID), "sharedIn")).toBeNull()
+	})
+
+	it("a nested Shared by me item is the user's own, marked as such with no parent", () => {
+		const dir = sharedDir()
+		const file = sharedFile(NESTED_UUID)
+
+		expect(offlineMarkItemOf(dir, "sharedOut")).toEqual({
+			uuid: NESTED_UUID,
+			kind: "directory",
+			ref: { variant: "AnyDirWithContext.Normal.Dir", value: stringifyEnvelope(sdkDirOf(dir.data)) },
+			name: "Documents",
+			size: 0,
+			parent: null
+		})
+		expect(variants(offlineMarkItemOf(file, "sharedOut"))).toEqual(["AnyFile.File", null])
+		expect(offersOfflineMark(file, "sharedOut", EMPTY(), offlineMarkLookup())).toBe(true)
+	})
+
+	it("a Shared by me root is marked as the own item a cached listing holds, else offered on its type alone", () => {
+		const root = sharedRootDir()
+		const own = mockDirItem({ uuid: ROOT_UUID })
+
+		expect(offlineMarkItemOf(root, "sharedOut")).toBeNull()
+		expect(offersOfflineMark(root, "sharedOut", EMPTY(), offlineMarkLookup())).toBe(true)
+
+		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: null }), [own])
+
+		expect(offlineMarkItemOf(root, "sharedOut")).toEqual(offlineMarkItemOf(own, "drive"))
+		expect(variants(offlineMarkItemOf(root, "sharedOut"))).toEqual(["AnyDirWithContext.Normal.Dir", null])
+	})
+
+	it("a Shared by me root file inside a marked tree is not offered again", () => {
+		const markedDir = mockDirItem({ uuid: NESTED_UUID })
+		const rootFile = narrowItem(mockSharedFile({ uuid: "c0000000-0000-0000-0000-000000000000" }))
+		const marks = { files: new Set<string>(), directories: new Set([NESTED_UUID]), roots: new Set([NESTED_UUID]) }
+
+		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: NESTED_UUID }), [
+			mockFileItem({ uuid: "c0000000-0000-0000-0000-000000000000", parent: markedDir.data.uuid })
+		])
+
+		expect(offersOfflineMark(rootFile, "sharedOut", marks, offlineMarkLookup())).toBe(false)
+	})
+
+	it("10 000 files of one uncached shared directory read the cache once", () => {
+		const files = Array.from({ length: 10_000 }, (_, index) =>
+			narrowItem({
+				...mockFile({
+					uuid: `c${index.toString(16).padStart(7, "0")}-0000-0000-0000-000000000000` as UuidStr,
+					parent: NESTED_UUID
+				}),
+				sharingRole: sharerRole(42, "sharer@filen.io")
+			})
+		)
+		const read = vi.spyOn(queryClient, "getQueriesData")
+		const lookup = offlineMarkLookup()
+
+		for (let i = 0; i < 20; i++) {
+			queryClient.setQueryData(
+				driveListingQueryKey({ variant: "sharedIn", uuid: `d000000${i.toString(16)}-0000-0000-0000-000000000000` }),
+				[sharedRootDir()]
+			)
+		}
+
+		expect(files.some(item => offersOfflineMark(item, "sharedIn", EMPTY(), lookup))).toBe(false)
+		expect(read).toHaveBeenCalledOnce()
+		read.mockRestore()
 	})
 })
 
@@ -146,7 +229,7 @@ describe("markOffline / unmarkOffline", () => {
 
 		mocks.marks.roots.add(marked.data.uuid)
 		mocks.marks.directories.add(marked.data.uuid)
-		await markOffline([free, marked, inside])
+		await markOffline([free, marked, inside], "drive")
 
 		expect(mocks.mark).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ uuid: free.data.uuid, kind: "file" })])
 	})
@@ -157,8 +240,8 @@ describe("markOffline / unmarkOffline", () => {
 
 		mocks.marks.roots.add(root.data.uuid)
 		mocks.marks.directories.add(root.data.uuid)
-		runOfflineAction("removeOffline", [root, free])
-		runOfflineAction("makeOffline", [root, free])
+		runOfflineAction("removeOffline", [root, free], "drive")
+		runOfflineAction("makeOffline", [root, free], "drive")
 		await vi.waitFor(() => {
 			expect(mocks.mark).toHaveBeenCalledOnce()
 		})
@@ -167,16 +250,40 @@ describe("markOffline / unmarkOffline", () => {
 		expect(mocks.mark).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ uuid: free.data.uuid })])
 	})
 
+	it("a Shared by me root no listing holds is resolved by one request, and skipped when it lies in a marked tree", async () => {
+		const rootFile = narrowItem(mockSharedFile({ uuid: "c0000000-0000-0000-0000-000000000000" }))
+		const own = mockFile({ uuid: "c0000000-0000-0000-0000-000000000000", parent: NESTED_UUID })
+
+		mocks.getFile.mockResolvedValue(own)
+		mocks.getDirectory.mockResolvedValue(mockDir({ uuid: ROOT_UUID }))
+		await markOffline([rootFile, sharedRootDir()], "sharedOut")
+
+		expect(mocks.getFile).toHaveBeenCalledExactlyOnceWith(own.uuid)
+		expect(mocks.getDirectory).toHaveBeenCalledExactlyOnceWith(ROOT_UUID)
+		expect(mocks.mark).toHaveBeenCalledOnce()
+		expect((mocks.mark.mock.calls[0]?.[0] as DesktopOfflineMarkItem[]).map(mark => [mark.uuid, ...(variants(mark) ?? [])])).toEqual([
+			[own.uuid, "AnyFile.File", null],
+			[ROOT_UUID, "AnyDirWithContext.Normal.Dir", null]
+		])
+
+		vi.clearAllMocks()
+		mocks.marks.directories.add(NESTED_UUID)
+		await markOffline([rootFile], "sharedOut")
+
+		expect(mocks.getFile).toHaveBeenCalledOnce()
+		expect(mocks.mark).not.toHaveBeenCalled()
+	})
+
 	it("a failed mark shows its error", async () => {
 		mocks.mark.mockResolvedValue({ ok: false, error: { code: "localFull" } })
-		await markOffline([mockFileItem()])
+		await markOffline([mockFileItem()], "drive")
 
 		expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith("The disk is full.", expect.anything())
 	})
 
 	it("a mark refuses offline and asks nothing of the store", async () => {
 		onlineManager.setOnline(false)
-		await markOffline([mockFileItem()])
+		await markOffline([mockFileItem()], "drive")
 
 		expect(mocks.mark).not.toHaveBeenCalled()
 		expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")

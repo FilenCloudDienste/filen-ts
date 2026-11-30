@@ -545,8 +545,8 @@ describe("driveSelectionActions — offline copies on desktop", () => {
 
 		// Each keeps its own part of the selection (offlineActions.test.ts).
 		expect(runOfflineActionMock.mock.calls).toEqual([
-			["makeOffline", items],
-			["removeOffline", items]
+			["makeOffline", items, "drive"],
+			["removeOffline", items, "drive"]
 		])
 	})
 

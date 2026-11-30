@@ -81,7 +81,7 @@ export function runDriveAction(descriptor: DriveActionDescriptor, items: DriveIt
 			return
 		case "makeOffline":
 		case "removeOffline":
-			runOfflineAction(descriptor.id, items)
+			runOfflineAction(descriptor.id, items, handlers.variant)
 			return
 		case "playNext":
 			queueDriveSongs(items, "next")

@@ -101,7 +101,7 @@ import { dropPreviewBuffer, setPreviewDirty, usePreviewUnsavedGuardStore } from 
 import { clearVideoPlaybackStates } from "@/features/preview/lib/videoContinuity"
 import { clearPreviewCache } from "@/features/preview/lib/previewCache"
 import { usePreviewAccessMode, usePreviewCacheScope } from "@/features/preview/lib/accessMode"
-import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
+import { offlineMarks } from "@/features/offline/lib/offlineStore"
 import { useSlideshow } from "@/features/preview/hooks/useSlideshow"
 import { useSlideshowSubfolders, type ShownSlot } from "@/features/preview/hooks/useSlideshowSubfolders"
 import { SlideshowSlot } from "@/features/preview/components/slideshowSlot"
@@ -238,13 +238,13 @@ export function PreviewOverlay({
 	const videoCommandsRef = useRef<VideoEditorCommands | null>(null)
 	const cacheScope = usePreviewCacheScope()
 	const access = usePreviewAccessMode()
-	const offlineMarks = useOfflineMarks()
 
-	// The header menu's entries for the item, as the menu itself offers them.
+	// The header menu's entries for the item, as the menu itself offers them. The offline marks are read when asked, not
+	// subscribed to: a store event must not re-render the overlay.
 	function offeredMenuActions(item: DriveItem) {
 		const hidden = previewMenuHiddenActionIds(hiddenMenuActionIds, previewDownloadable(downloadable, variant))
 
-		return driveSelectionActions([item], variant, { isOnline, offline: access === "authed" ? offlineMarks : undefined }).filter(
+		return driveSelectionActions([item], variant, { isOnline, offline: access === "authed" ? offlineMarks() : undefined }).filter(
 			descriptor => !hidden.has(descriptor.id)
 		)
 	}

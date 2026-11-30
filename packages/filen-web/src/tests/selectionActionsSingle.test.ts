@@ -1076,6 +1076,9 @@ describe("one item's offline entries on desktop", () => {
 		expect(offered(sharedRootFileItem(), "sharedIn")).toContain("makeOffline")
 		expect(offered(sharedRootDirItem(), "sharedIn")).toContain("makeOffline")
 		expect(offered(sharedDirItem(), "sharedIn")).toContain("makeOffline")
+		// Shared by me holds the user's own items, a nested file included.
+		expect(offered(sharedFileItem(), "sharedOut")).toContain("makeOffline")
+		expect(offered(sharedRootFileItem(), "sharedOut")).toContain("makeOffline")
 	})
 
 	it("a file in a shared directory whose listing is not cached, an undecryptable item and a linked embed offer none", () => {

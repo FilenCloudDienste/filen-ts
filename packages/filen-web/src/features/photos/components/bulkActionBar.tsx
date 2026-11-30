@@ -34,7 +34,7 @@ export function PhotosBulkActionBar({ rootUuids, selectedItems, onDialogAction }
 		}
 
 		if (descriptor.id === "makeOffline" || descriptor.id === "removeOffline") {
-			runOfflineAction(descriptor.id, selectedItems)
+			runOfflineAction(descriptor.id, selectedItems, "drive")
 			return
 		}
 

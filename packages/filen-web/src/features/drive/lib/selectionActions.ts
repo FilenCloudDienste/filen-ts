@@ -5,7 +5,7 @@ import { canShareVariant, isReadOnlySharedVariant } from "@/features/drive/lib/s
 import { resolveDriveNavigationTarget } from "@/features/drive/lib/navigate"
 import { canOpenAsText, canPreview, previewType } from "@/features/drive/lib/preview.logic"
 import { aggregateDriveSelectionFlags } from "@/features/drive/lib/selectionFlags"
-import { offlineMarkItemOf, offlineMarkState } from "@/features/offline/lib/offlineActions"
+import { offersOfflineMark, offlineMarkLookup } from "@/features/offline/lib/offlineActions"
 import { type OfflineMarks } from "@/features/offline/lib/offlineStore"
 import { OFFLINE_REASON_KEY, type ActionDescriptor } from "@/lib/actionDescriptor"
 import { type DriveKey } from "@/lib/i18n"
@@ -274,7 +274,10 @@ function gatedActions(items: readonly DriveItem[], variant: DriveVariant, option
 	const marks = options.offline
 
 	if (marks !== undefined) {
-		if (items.some(item => offlineMarkState(item, marks) === "free" && offlineMarkItemOf(item) !== null)) {
+		// One lookup for the whole selection: each cached listing is read once, however many items share a parent.
+		const lookup = offlineMarkLookup()
+
+		if (items.some(item => offersOfflineMark(item, variant, marks, lookup))) {
 			actions.push(entry("makeOffline", "makeOffline"))
 		}
 

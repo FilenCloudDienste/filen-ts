@@ -84,13 +84,13 @@ export function refOf(variant: DesktopSdkVariant, value: unknown): DesktopSdkRef
 
 // The SDK's own fields of an item's File or Dir, without what the page added to it (its ExtraData and decrypted
 // meta): the host's converter takes exactly these.
-function sdkFileOf(data: SdkFile): SdkFile {
+export function sdkFileOf(data: SdkFile): SdkFile {
 	const { uuid, stableUUID, meta, parent, size, favorited, region, bucket, timestamp, chunks, canMakeThumbnail } = data
 
 	return { uuid, stableUUID, meta, parent, size, favorited, region, bucket, timestamp, chunks, canMakeThumbnail }
 }
 
-function sdkDirOf(data: Dir): Dir {
+export function sdkDirOf(data: Dir): Dir {
 	const { uuid, parent, color, timestamp, favorited, meta } = data
 
 	return { uuid, parent, color, timestamp, favorited, meta }
