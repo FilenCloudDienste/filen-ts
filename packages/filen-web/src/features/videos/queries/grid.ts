@@ -19,6 +19,7 @@ export function useGridPrefsQuery(source: GridSource): UseQueryResult<GridPrefs>
 	return useQuery({
 		queryKey: gridPrefsQueryKey(source),
 		queryFn: async () => (await kvGetJson(gridPrefsKey(source), gridPrefsSchema)) ?? DEFAULT_GRID_PREFS,
+		networkMode: "always",
 		staleTime: Infinity,
 		persister: noDiskPersister
 	})
@@ -43,6 +44,7 @@ export function useVideosGridDensityQuery(): UseQueryResult<number> {
 	return useQuery({
 		queryKey: ["videos", "gridDensity"] as const,
 		queryFn: getVideosGridDensity,
+		networkMode: "always",
 		persister: noDiskPersister
 	})
 }
@@ -52,6 +54,7 @@ export function useVideosGridDensityQuery(): UseQueryResult<number> {
 export function useProbeFactsQuery(enabled: boolean): UseQueryResult<true> {
 	return useQuery({
 		queryKey: ["videos", "probeFacts"] as const,
+		networkMode: "always",
 		queryFn: async () => {
 			await videoLibrary.loadProbeFacts()
 

@@ -80,6 +80,7 @@ export function useLadderBadgesQuery(
 ): UseQueryResult<ReadonlyMap<string, LadderBadge>> {
 	return useQuery({
 		queryKey: ["videos", "ladderBadges", files.map(file => file.uuid).join(","), rememberedLang ?? ""] as const,
+		networkMode: "always",
 		queryFn: async () => {
 			const out = new Map<string, LadderBadge>()
 
@@ -130,6 +131,7 @@ export function useLastSeasonQuery(seriesId: string): UseQueryResult<number | nu
 	return useQuery({
 		queryKey: lastSeasonKey(seriesId),
 		queryFn: async () => (await kvGetJson(`${SEASON_KV_PREFIX}${seriesId}`, seasonSchema).catch(() => null)) ?? null,
+		networkMode: "always",
 		staleTime: Infinity,
 		persister: noDiskPersister
 	})

@@ -6,6 +6,7 @@ import { getTrustedDomains } from "@/lib/trustedLinks/trustedDomains"
 export function useTrustedDomainsQuery(): UseQueryResult<ReadonlySet<string>> {
 	return useQuery({
 		queryKey: ["chats", "trustedLinkDomains"] as const,
-		queryFn: getTrustedDomains
+		queryFn: getTrustedDomains,
+		networkMode: "always"
 	})
 }

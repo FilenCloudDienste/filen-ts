@@ -10,6 +10,7 @@ export type RowSize = number | null | undefined
 // Sizes exist only while the page is mounted: measured once (walks cancelled on unmount), never persisted (they would
 // land in the cache being measured), and measured again only after a clear.
 const SIZE_QUERY_OPTIONS = {
+	networkMode: "always",
 	persister: noDiskPersister,
 	staleTime: Infinity,
 	gcTime: 0,

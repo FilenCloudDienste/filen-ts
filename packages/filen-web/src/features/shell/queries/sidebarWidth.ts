@@ -7,6 +7,7 @@ import { getSidebarWidth, type SidebarModule } from "@/features/shell/lib/sideba
 export function useSidebarWidthQuery(module: SidebarModule): UseQueryResult<number> {
 	return useQuery({
 		queryKey: ["shell", "sidebarWidth", module] as const,
-		queryFn: () => getSidebarWidth(module)
+		queryFn: () => getSidebarWidth(module),
+		networkMode: "always"
 	})
 }

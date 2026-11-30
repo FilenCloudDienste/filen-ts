@@ -48,6 +48,7 @@ function useThirdPartyNotices(open: boolean): ThirdPartyNoticesPayload {
 	const { data } = useQuery({
 		queryKey: ["settings", "thirdPartyNotices", "desktop"],
 		queryFn: () => (app === undefined ? thirdPartyNoticesPayload() : desktopNotices(app)),
+		networkMode: "always",
 		persister: noDiskPersister,
 		enabled: open && app !== undefined,
 		staleTime: Infinity,

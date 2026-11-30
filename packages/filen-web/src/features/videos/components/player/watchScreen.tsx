@@ -183,6 +183,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const detailQuery = useQuery({
 		queryKey: videoTitleDetailQueryKey(titleId),
 		queryFn: () => runOp<VideoTitleDetail | null>(sdkApi.videoTitleDetail(titleId)),
+		networkMode: "always",
 		staleTime: Infinity,
 		persister: noDiskPersister,
 		enabled: library.loaded && known

@@ -66,6 +66,7 @@ function useStoredRuntime(uuid: string | null, enabled: boolean): number | null 
 	const { data } = useQuery({
 		queryKey: ["videos", "storedRuntime", uuid ?? ""] as const,
 		queryFn: async () => (uuid === null ? null : ((await probeRecords.get(uuid))?.probe?.durationSec ?? null)),
+		networkMode: "always",
 		enabled: enabled && uuid !== null,
 		staleTime: 0,
 		persister: noDiskPersister

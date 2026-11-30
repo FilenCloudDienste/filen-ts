@@ -13,6 +13,7 @@ export function useArchiveNameInfo(name: string, enabled = true): UseQueryResult
 	return useQuery({
 		queryKey: ["archive", "nameInfo", name],
 		queryFn: () => archiveNameInfo(name),
+		networkMode: "always",
 		initialData: enabled ? cachedArchiveNameInfo(name) : undefined,
 		placeholderData: keepPreviousData,
 		enabled,

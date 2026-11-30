@@ -6,6 +6,7 @@ import { getStartScreen, type StartScreen } from "@/features/shell/lib/startScre
 export function useStartScreenQuery(): UseQueryResult<StartScreen> {
 	return useQuery({
 		queryKey: ["shell", "startScreen"] as const,
-		queryFn: getStartScreen
+		queryFn: getStartScreen,
+		networkMode: "always"
 	})
 }

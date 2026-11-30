@@ -115,6 +115,7 @@ export function usePublicVisitorSignedIn(): UseQueryResult<boolean> {
 	return useQuery({
 		queryKey: ["publicLinks", "signedIn"],
 		queryFn: () => sdkApi.hasClient(),
+		networkMode: "always",
 		staleTime: Infinity,
 		gcTime: 0,
 		refetchOnWindowFocus: false,
@@ -155,6 +156,7 @@ export function usePublicViewModeQuery(): UseQueryResult<DriveViewMode> {
 	return useQuery({
 		queryKey: ["publicLinks", "viewMode"] as const,
 		queryFn: getPublicViewMode,
+		networkMode: "always",
 		staleTime: Infinity,
 		refetchOnWindowFocus: false,
 		persister: noDiskPersister

@@ -7,13 +7,15 @@ import { getArchivePreferences, type ArchivePreferences } from "@/features/setti
 export function useTransferPreferencesQuery(): UseQueryResult<TransferPreferences> {
 	return useQuery({
 		queryKey: ["settings", "transferPreferences"] as const,
-		queryFn: getTransferPreferences
+		queryFn: getTransferPreferences,
+		networkMode: "always"
 	})
 }
 
 export function useArchivePreferencesQuery(): UseQueryResult<ArchivePreferences> {
 	return useQuery({
 		queryKey: ["settings", "archivePreferences"] as const,
-		queryFn: getArchivePreferences
+		queryFn: getArchivePreferences,
+		networkMode: "always"
 	})
 }

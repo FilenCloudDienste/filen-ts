@@ -1564,14 +1564,16 @@ export function useFileVersionsQuery(file: File): UseQueryResult<FileVersion[]> 
 export function useSortPreferencesQuery(): UseQueryResult<DrivePreferences<DriveSortBy>> {
 	return useQuery({
 		queryKey: ["drive", "sortPreferences"] as const,
-		queryFn: getSortPreferences
+		queryFn: getSortPreferences,
+		networkMode: "always"
 	})
 }
 
 export function useViewModePreferencesQuery(): UseQueryResult<DrivePreferences<DriveViewMode>> {
 	return useQuery({
 		queryKey: ["drive", "viewModePreferences"] as const,
-		queryFn: getViewModePreferences
+		queryFn: getViewModePreferences,
+		networkMode: "always"
 	})
 }
 
@@ -1582,7 +1584,8 @@ const HEIC_UPLOAD_CONVERT_PREFERENCE_KEY = ["drive", "heicUploadConvertPreferenc
 export function useHeicUploadConvertPreferenceQuery(): UseQueryResult<boolean> {
 	return useQuery({
 		queryKey: HEIC_UPLOAD_CONVERT_PREFERENCE_KEY,
-		queryFn: getHeicUploadConvertPreference
+		queryFn: getHeicUploadConvertPreference,
+		networkMode: "always"
 	})
 }
 
@@ -1599,7 +1602,8 @@ const HIDE_HIDDEN_ITEMS_PREFERENCE_KEY = ["drive", "hideHiddenItemsPreference"] 
 export function useHideHiddenItemsPreferenceQuery(): UseQueryResult<boolean> {
 	return useQuery({
 		queryKey: HIDE_HIDDEN_ITEMS_PREFERENCE_KEY,
-		queryFn: getHideHiddenItems
+		queryFn: getHideHiddenItems,
+		networkMode: "always"
 	})
 }
 
@@ -1611,6 +1615,7 @@ export function useShowDotFilenPreferenceQuery(): UseQueryResult<boolean> {
 	return useQuery({
 		queryKey: SHOW_DOT_FILEN_PREFERENCE_KEY,
 		queryFn: getShowDotFilen,
+		networkMode: "always",
 		staleTime: Infinity
 	})
 }

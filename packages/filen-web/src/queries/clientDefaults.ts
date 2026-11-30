@@ -17,6 +17,10 @@ export const QUERY_DEFAULTS = {
 	// Transient recovery = SDK-internal retries + refetchOnWindowFocus/refetchOnReconnect
 	// below (+ socket-driven invalidation).
 	retry: false,
+	// Explicit: TanStack falls back to "offlineFirst" for any query with a persister, which every query here has.
+	// Offline, a network query pauses (no request) and resumes on reconnect; a query whose queryFn makes no request
+	// sets "always" on its own definition.
+	networkMode: "online" as const,
 	refetchOnWindowFocus: true,
 	refetchOnReconnect: true
 }

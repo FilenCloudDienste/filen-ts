@@ -13,6 +13,7 @@ export function useItemNameError(name: string, enabled = true): UseQueryResult<E
 	return useQuery({
 		queryKey: ["archive", "itemNameError", name],
 		queryFn: () => itemNameError(name),
+		networkMode: "always",
 		initialData: enabled ? cachedItemNameError(name) : undefined,
 		placeholderData: keepPreviousData,
 		enabled,

@@ -12,6 +12,7 @@ export function useRailOrderQuery(): UseQueryResult<RailEntryId[]> {
 	return useQuery({
 		queryKey: RAIL_ORDER_QUERY_KEY,
 		queryFn: getRailOrder,
+		networkMode: "always",
 		// The persisted query cache can hand back an order an older build stored, before the read below normalized it.
 		select: normalizeRailOrder
 	})

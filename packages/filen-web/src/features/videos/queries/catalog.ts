@@ -22,6 +22,7 @@ export function useCatalogHomeQuery(query: Omit<HomeQuery, "heroPreviousId">, he
 	return useQuery({
 		queryKey: [...VIDEO_CATALOG_KEY_PREFIX, "home", query.roots.join(","), query.now, query.heroSeed] as const,
 		queryFn: (): Promise<HomeResult> => sdkApi.videoCatalogHome({ ...query, heroPreviousId: heroPreviousId() }),
+		networkMode: "always",
 		enabled,
 		staleTime: Infinity,
 		gcTime: HOME_GC_MS,
@@ -56,6 +57,7 @@ function gridPageOptions(query: GridQuery, page: number, enabled: boolean) {
 	return {
 		queryKey: gridPageKey(query, page),
 		queryFn: ({ signal }: { signal: AbortSignal }): Promise<GridPage> => fetchGridPage(query, page, signal),
+		networkMode: "always" as const,
 		enabled,
 		staleTime: Infinity,
 		gcTime: PAGE_GC_MS,
@@ -123,6 +125,7 @@ export function useCatalogSearchQuery(query: string): UseQueryResult<CatalogSear
 	return useQuery({
 		queryKey: [...VIDEO_CATALOG_KEY_PREFIX, "search", query] as const,
 		queryFn: async (): Promise<CatalogSearchResult> => ({ ...(await sdkApi.videoCatalogSearch(query)), query }),
+		networkMode: "always",
 		enabled: query.trim().length > 0,
 		staleTime: Infinity,
 		gcTime: PAGE_GC_MS,
@@ -152,6 +155,7 @@ export function useCatalogHiddenQuery(enabled: boolean): UseQueryResult<VideoTit
 	return useQuery({
 		queryKey: [...VIDEO_CATALOG_KEY_PREFIX, "hidden"] as const,
 		queryFn: () => sdkApi.videoCatalogHidden(),
+		networkMode: "always",
 		enabled,
 		staleTime: Infinity,
 		gcTime: PAGE_GC_MS,
@@ -164,6 +168,7 @@ export function useCatalogSeriesQuery(enabled: boolean): UseQueryResult<{ id: st
 	return useQuery({
 		queryKey: [...VIDEO_CATALOG_KEY_PREFIX, "series"] as const,
 		queryFn: () => sdkApi.videoCatalogSeries(),
+		networkMode: "always",
 		enabled,
 		staleTime: Infinity,
 		gcTime: PAGE_GC_MS,

@@ -239,6 +239,7 @@ export function useDismissedAnnouncementsQuery(enabled: boolean): UseQueryResult
 	return useQuery({
 		queryKey: DISMISSED_ANNOUNCEMENTS_QUERY_KEY,
 		queryFn: dismissedAnnouncements.get,
+		networkMode: "always",
 		enabled,
 		persister: noDiskPersister
 	})

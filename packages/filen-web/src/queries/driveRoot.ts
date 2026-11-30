@@ -22,6 +22,7 @@ async function fetchDriveRootUuid(): Promise<string> {
 const driveRootUuidQueryOptions = {
 	queryKey: DRIVE_ROOT_UUID_QUERY_KEY,
 	queryFn: fetchDriveRootUuid,
+	networkMode: "always",
 	staleTime: Infinity
 } as const
 

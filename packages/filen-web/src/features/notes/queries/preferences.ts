@@ -15,7 +15,8 @@ import type { NoteTagsSortBy } from "@filen/shared"
 export function useNotesViewModeQuery(): UseQueryResult<NotesViewMode> {
 	return useQuery({
 		queryKey: ["notes", "viewMode"] as const,
-		queryFn: getNotesViewMode
+		queryFn: getNotesViewMode,
+		networkMode: "always"
 	})
 }
 
@@ -24,7 +25,8 @@ export function useNotesViewModeQuery(): UseQueryResult<NotesViewMode> {
 export function useMdSplitRatioQuery(): UseQueryResult<number> {
 	return useQuery({
 		queryKey: ["notes", "mdSplitRatio"] as const,
-		queryFn: getMdSplitRatio
+		queryFn: getMdSplitRatio,
+		networkMode: "always"
 	})
 }
 
@@ -33,7 +35,8 @@ export function useMdSplitRatioQuery(): UseQueryResult<number> {
 export function useNoteTagsSortByQuery(): UseQueryResult<NoteTagsSortBy> {
 	return useQuery({
 		queryKey: ["notes", "tagsSortBy"] as const,
-		queryFn: getNoteTagsSortBy
+		queryFn: getNoteTagsSortBy,
+		networkMode: "always"
 	})
 }
 
@@ -45,6 +48,7 @@ export function useHideCompletedChecklistQuery(noteUuid: string): UseQueryResult
 	return useQuery({
 		queryKey: ["notes", "hideCompletedChecklist", noteUuid] as const,
 		queryFn: () => getHideCompletedChecklist(noteUuid),
+		networkMode: "always",
 		enabled: noteUuid.length > 0
 	})
 }

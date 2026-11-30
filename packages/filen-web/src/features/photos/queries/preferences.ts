@@ -7,6 +7,7 @@ import { getPhotosGridDensity } from "@/features/photos/lib/gridDensity"
 export function usePhotosGridDensityQuery(): UseQueryResult<number> {
 	return useQuery({
 		queryKey: ["photos", "gridDensity"] as const,
-		queryFn: getPhotosGridDensity
+		queryFn: getPhotosGridDensity,
+		networkMode: "always"
 	})
 }
