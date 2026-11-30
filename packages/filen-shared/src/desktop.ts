@@ -338,6 +338,7 @@ export interface DesktopBridge {
 	readonly mounts: DesktopMounts
 	readonly fileProvider: DesktopFileProvider
 	readonly transfers: DesktopTransfers
+	readonly offline: DesktopOffline
 	readonly drag: DesktopDrag
 	readonly window: DesktopWindowControls
 	setTitleBarColors(colors: TitleBarColors): void
