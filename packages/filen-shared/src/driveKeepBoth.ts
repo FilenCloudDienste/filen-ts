@@ -73,10 +73,14 @@ function stripCounter(stem: string): { base: string; next: bigint } | undefined 
 	return n >= MAX_COUNTER ? undefined : { base: stem.slice(0, open), next: n + 1n }
 }
 
-// `base (n)ext` within MAX_NAME_BYTES: the base cut first; an extension that leaves no room for the base's first
-// character is folded into the base and cut with it.
+// `base (n)ext` within MAX_NAME_BYTES.
 function numberedCandidate(base: string, n: bigint, extension: string): string {
-	const suffix = ` (${n.toString()})`
+	return fittedName(base, ` (${n.toString()})`, extension)
+}
+
+// `base + suffix + extension` within MAX_NAME_BYTES: the base cut first; an extension that leaves no room for the base's
+// first character is folded into the base and cut with it.
+function fittedName(base: string, suffix: string, extension: string): string {
 	const budget = MAX_NAME_BYTES - utf8Length(suffix) - utf8Length(extension)
 
 	if (budget > 0 && utf8Prefix(base, budget).length > 0) {
@@ -84,4 +88,28 @@ function numberedCandidate(base: string, n: bigint, extension: string): string {
 	}
 
 	return `${utf8Prefix(base + extension, MAX_NAME_BYTES - utf8Length(suffix))}${suffix}`
+}
+
+// The name an edited copy goes up under next to the file it was opened from, in a directory holding `taken` (collision
+// keys, nameCollisionKey): "a.txt" → "a (edited copy).txt", then "a (edited copy 2).txt"… The last extension stays
+// apart as in driveKeepBothName (no extension or a leading dot: the suffix goes at the end), the base cut to stay within
+// 255 bytes. `random`: for a directory whose names cannot all be read (undecryptable), where collisions are unknowable:
+// "a (edited copy <random>).txt", with no check. NFC, as the SDK stores names.
+export function editedCopyName(name: string, taken: { has(key: string): boolean }, random?: string): string {
+	const normalized = name.normalize("NFC")
+	const dot = normalized.lastIndexOf(".")
+	const base = dot > 0 ? normalized.slice(0, dot) : normalized
+	const extension = dot > 0 ? normalized.slice(dot) : ""
+
+	if (random !== undefined) {
+		return fittedName(base, ` (edited copy ${random})`, extension)
+	}
+
+	for (let n = 1; ; n++) {
+		const candidate = fittedName(base, n === 1 ? " (edited copy)" : ` (edited copy ${n})`, extension)
+
+		if (!taken.has(nameCollisionKey(candidate))) {
+			return candidate
+		}
+	}
 }

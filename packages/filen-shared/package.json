@@ -53,7 +53,8 @@
 		"./reachability": "./src/reachability/index.ts",
 		"./offlineRules": "./src/offlineRules.ts",
 		"./byteRange": "./src/byteRange.ts",
-		"./inlineContentType": "./src/inlineContentType.ts"
+		"./inlineContentType": "./src/inlineContentType.ts",
+		"./executables": "./src/executables.ts"
 	},
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.dom.json && tsc -p tsconfig.tooling.json",

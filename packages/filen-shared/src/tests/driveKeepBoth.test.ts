@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { driveKeepBothName, nameCollisionKey } from "@filen/shared"
+import { driveKeepBothName, editedCopyName, nameCollisionKey } from "@filen/shared"
 
 function keys(...names: string[]): Set<string> {
 	return new Set(names.map(nameCollisionKey))
@@ -68,5 +68,39 @@ describe("driveKeepBothName", () => {
 		const emoji = `\u{1F600}.${"a".repeat(247)}`
 
 		expect(driveKeepBothName({ name: emoji, isDirectory: false, taken: keys(emoji) })).toBe(`\u{1F600}.${"a".repeat(246)} (1)`)
+	})
+})
+
+describe("editedCopyName", () => {
+	it("skips taken names and keeps the extension", () => {
+		expect(editedCopyName("a.txt", new Set())).toBe("a (edited copy).txt")
+		expect(editedCopyName("a.txt", new Set(["a (edited copy).txt"]))).toBe("a (edited copy 2).txt")
+		expect(editedCopyName("a.txt", keys("a (edited copy).txt", "a (edited copy 2).txt"))).toBe("a (edited copy 3).txt")
+		expect(editedCopyName("a.tar.gz", new Set())).toBe("a.tar (edited copy).gz")
+		expect(editedCopyName("Makefile", new Set())).toBe("Makefile (edited copy)")
+		expect(editedCopyName(".env", new Set())).toBe(".env (edited copy)")
+	})
+
+	it("collides case-insensitively and across NFC/NFD", () => {
+		expect(editedCopyName("A.TXT", keys("a (edited copy).txt"))).toBe("A (edited copy 2).TXT")
+		expect(editedCopyName("Cafe\u0301.txt", keys("café (edited copy).txt"))).toBe("Café (edited copy 2).txt")
+	})
+
+	it("stays within 255 bytes by cutting the base", () => {
+		const named = editedCopyName(`${"a".repeat(250)}.txt`, new Set())
+
+		expect(utf8Bytes(named)).toBeLessThanOrEqual(255)
+		expect(named.endsWith(" (edited copy).txt")).toBe(true)
+
+		const wide = editedCopyName(`${"é".repeat(125)}.txt`, keys(`${"é".repeat(118)} (edited copy).txt`))
+
+		expect(utf8Bytes(wide)).toBeLessThanOrEqual(255)
+		expect(wide.endsWith(" (edited copy 2).txt")).toBe(true)
+	})
+
+	it("uses the random suffix when the names are unknowable", () => {
+		expect(editedCopyName("a.txt", new Set(), "k3x9q")).toBe("a (edited copy k3x9q).txt")
+		expect(editedCopyName("Makefile", new Set(), "k3x9q")).toBe("Makefile (edited copy k3x9q)")
+		expect(utf8Bytes(editedCopyName(`${"a".repeat(260)}.txt`, new Set(), "k3x9q"))).toBeLessThanOrEqual(255)
 	})
 })

@@ -135,7 +135,8 @@ export interface DesktopThirdPartyNotices {
 }
 
 // What a clicked notification opens.
-export type DesktopNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequests" }
+// `openInAppAttention`: an open-in-app problem, shown in the Needs attention group.
+export type DesktopNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequests" } | { kind: "openInAppAttention" }
 
 export interface DesktopApp {
 	readonly version: string
@@ -1211,8 +1212,8 @@ export type DesktopTransferDirection = "upload" | "download"
 export type DesktopTransferKind = "file" | "directory"
 
 // "drag": a drag out of the window started it. "offline": a marked item's first download into the offline store;
-// cancelling it unmarks the item. Never paused.
-export type DesktopTransferOrigin = "page" | "drag" | "offline"
+// cancelling it unmarks the item. Never paused. "open": an open-in-app copy's download or a save of it back to Filen.
+export type DesktopTransferOrigin = "page" | "drag" | "offline" | "open"
 
 export type DesktopTransferErrorCode =
 	| "hostUnavailable"
@@ -1455,6 +1456,49 @@ export interface DesktopOffline {
 	removeAll(): Promise<DesktopOfflineResult<null>>
 	// A snapshot first (again whenever the host restarts), then every change. Returns the unsubscribe.
 	onEvents(callback: (event: DesktopOfflineEvent) => void): () => void
+}
+
+// Open in the default app: a temp copy of a file, whose saves go back to Filen.
+
+// `file`: an AnyFile.File or AnyFile.Shared, or null for an entry only the offline store holds. `writable`: saves go back
+// to Filen (own files only; the host finds the current parent itself); requires `stableUuid`, the file's lineage.
+export interface DesktopOpenItem {
+	uuid: string
+	stableUuid: string | null
+	name: string
+	size: number
+	file: DesktopSdkRef | null
+	writable: boolean
+}
+
+// fileGone / parentGone: the cloud file or its directory is gone, the edit is kept locally. storageFull: the account is
+// full. refused: the upload was refused. editedCopy: the cloud file was newer, the edit went up as `copyName`.
+export type DesktopOpenAttentionKind = "fileGone" | "parentGone" | "storageFull" | "refused" | "editedCopy"
+
+// `copyName`: the edited copy's name (editedCopy only). `at` is epoch ms.
+export interface DesktopOpenAttention {
+	id: string
+	kind: DesktopOpenAttentionKind
+	name: string
+	copyName: string | null
+	at: number
+}
+
+// saved: a save reached Filen. attention: the whole Needs attention list, replacing the page's.
+export type DesktopOpenEvent = { t: "saved"; name: string } | { t: "attention"; entries: DesktopOpenAttention[] }
+
+export interface DesktopOpenInApp {
+	// Opens a temp copy in the default app. `watching`: its saves go back to Filen.
+	open(item: DesktopOpenItem): Promise<DesktopTransferResult<{ watching: boolean }>>
+	attention(): Promise<DesktopOpenAttention[]>
+	// Upload to Filen…: the copy as a new file (keep-both name) into `parent`.
+	uploadTo(id: string, parent: DesktopUploadParent): Promise<DesktopTransferResult<null>>
+	retry(id: string): Promise<DesktopTransferResult<null>>
+	show(id: string): Promise<DesktopTransferResult<null>>
+	// Deletes the local copy (the page confirms first) or, for editedCopy, only dismisses the entry.
+	discard(id: string): Promise<DesktopTransferResult<null>>
+	// An `attention` snapshot first, then every change. Returns the unsubscribe.
+	onEvents(callback: (event: DesktopOpenEvent) => void): () => void
 }
 
 // The app protocol's route to a stored file's bytes: one lowercase uuid segment and an optional `type` query.
