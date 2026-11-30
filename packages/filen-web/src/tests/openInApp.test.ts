@@ -33,6 +33,9 @@ const { bridge, emit, toast } = vi.hoisted(() => {
 })
 
 const queryClient = vi.hoisted(() => ({ current: undefined as QueryClient | undefined }))
+const sdkApi = vi.hoisted(() => ({ getFile: vi.fn<(uuid: string) => Promise<unknown>>(), getDirectory: vi.fn() }))
+
+vi.mock("@/lib/sdk/client", () => ({ sdkApi }))
 
 vi.mock("@/queries/client", () => {
 	queryClient.current = new QueryClient()
@@ -147,6 +150,28 @@ describe("opening", () => {
 			{ uuid: UUID, stableUuid: STABLE, name: "a.txt", size: 3, file: null, writable: false },
 			{ uuid: UUID, stableUuid: null, name: "a.txt", size: 3, file: null, writable: false }
 		] satisfies DesktopOpenItem[])
+	})
+
+	it("a Shared by me root no listing holds opens as the own file fetched once; read-only through the share if that fails", async () => {
+		sdkApi.getFile.mockResolvedValueOnce(mockFile())
+		await openInDefaultApp(sharedRoot(), "sharedOut")
+		expect(sdkApi.getFile).toHaveBeenCalledWith(UUID)
+		expect(bridge.openInApp.open.mock.calls[0]?.[0]).toMatchObject({
+			uuid: UUID,
+			stableUuid: STABLE,
+			writable: true,
+			file: { variant: "AnyFile.File" }
+		})
+
+		sdkApi.getFile.mockRejectedValueOnce(new Error("offline"))
+		await openInDefaultApp(sharedRoot(), "sharedOut")
+		expect(bridge.openInApp.open.mock.calls[1]?.[0]).toMatchObject({ writable: false, file: { variant: "AnyFile.Shared" } })
+
+		// A cached own row needs no request.
+		queryClient.current?.setQueryData([...DRIVE_LISTING_KEY_PREFIX, { variant: "drive" }, "x"], [own()])
+		await openInDefaultApp(sharedRoot(), "sharedOut")
+		expect(sdkApi.getFile).toHaveBeenCalledTimes(2)
+		expect(bridge.openInApp.open.mock.calls[2]?.[0]).toMatchObject({ writable: true })
 	})
 
 	it("an executable opens through main's prompt; a declined prompt shows nothing", async () => {

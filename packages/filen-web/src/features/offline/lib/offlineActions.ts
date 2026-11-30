@@ -243,8 +243,8 @@ export function offersOfflineMark(item: DriveItem, variant: DriveVariant, marks:
 	return offlineMarkItemOf(item, variant, lookup) !== null
 }
 
-// A Shared by me root's own Dir/File, by one request: Mark runs only online.
-async function fetchOwnRow(item: SharedRootDriveItem): Promise<DriveItem | undefined> {
+// A Shared by me root's own Dir/File, by one request (Mark and Open in default app run it on a cache miss).
+export async function fetchOwnRow(item: SharedRootDriveItem): Promise<DriveItem | undefined> {
 	const raw = item.type === "sharedRootDirectory" ? await sdkApi.getDirectory(item.data.uuid) : await sdkApi.getFile(item.data.uuid)
 
 	return raw === undefined ? undefined : narrowItem(raw)

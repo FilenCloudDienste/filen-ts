@@ -8,7 +8,7 @@ import { isLinkedEmbedItem, type DriveItem } from "@/features/drive/lib/item"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
 import { refOf, sdkFileOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { toastNativeFailure } from "@/features/transfers/lib/nativeHost"
-import { offlineMarkLookup } from "@/features/offline/lib/offlineActions"
+import { fetchOwnRow, offlineMarkLookup } from "@/features/offline/lib/offlineActions"
 
 // Open in the default app (desktop app): main copies the file to a temp file, opens it in the app the OS picks and saves
 // the edits of an own file back to Filen. Main asks before an executable opens; the page asks nothing.
@@ -28,7 +28,8 @@ const READ_ONLY_TOAST_ID = "open-in-app-read-only"
 // The item as main opens it: an own file writable when it carries its lineage (from any surface: a listing, search,
 // recents, favorites, links, Shared by me), a file shared with the user read-only. null for directories, undecryptable
 // items and linked embeds. No parent is sent: main finds it from the lineage. A Shared by me root opens as the own file
-// behind it when a cached listing holds it, else read-only through the share.
+// behind it when a cached listing holds it, else read-only through the share (openInDefaultApp fetches that own file
+// first).
 export function openItemOf(item: DriveItem, variant: DriveVariant = "drive"): DesktopOpenItem | null {
 	if (!opensInApp(item)) {
 		return null
@@ -113,9 +114,31 @@ async function open(item: DesktopOpenItem): Promise<void> {
 	}
 }
 
+// A Shared by me root no cached listing holds the own file of: that file, by one request, so it opens writable as the
+// user's own; the read-only share item only when the request fails.
+async function ownSharedRootItem(item: DriveItem & { type: "sharedRootFile" }): Promise<DesktopOpenItem | null> {
+	try {
+		const own = await fetchOwnRow(item)
+
+		if (own?.type === "file") {
+			return openItemOf(own, "drive") ?? openItemOf(item, "sharedOut")
+		}
+	} catch {
+		// Opened read-only through the share.
+	}
+
+	return openItemOf(item, "sharedOut")
+}
+
 // The menus' and the preview's entry, on the item it was offered for on `variant`.
 export async function openInDefaultApp(item: DriveItem, variant: DriveVariant = "drive"): Promise<void> {
-	const openItem = openItemOf(item, variant)
+	const openItem =
+		item.type === "sharedRootFile" &&
+		variant === "sharedOut" &&
+		opensInApp(item) &&
+		offlineMarkLookup().ownRow(item.data.uuid) === undefined
+			? await ownSharedRootItem(item)
+			: openItemOf(item, variant)
 
 	if (openItem !== null) {
 		await open(openItem)
