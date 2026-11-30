@@ -12,7 +12,7 @@ import { codedError } from "../main/atomicFile.ts"
 import type { CloudState } from "../main/openInApp/decide.ts"
 import type { CopySnapshot, JournalEntry, JournalStatus, OpenJournal } from "../main/openInApp/journal.ts"
 import { ORPHAN_MAX_AGE_MS } from "../main/openInApp/open.ts"
-import { createOpenInAppService, type OpenInAppDeps, SAVE_DEBOUNCE_MS } from "../main/openInApp/service.ts"
+import { createOpenInAppService, isEditorLeftover, type OpenInAppDeps, SAVE_DEBOUNCE_MS } from "../main/openInApp/service.ts"
 import type { Page } from "../main/pages.ts"
 import type { TransfersService, UploadSettle } from "../main/transfers/service.ts"
 
@@ -618,7 +618,7 @@ describe("open in app: saving copies back", () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")
 
-		context.files.set(path.join(path.dirname(file), "~$report.docx"), V1)
+		context.files.set(path.join(path.dirname(file), "report.docx.sb-1234"), V1)
 		context.write(file, null)
 		await context.advance(SAVE_DEBOUNCE_MS * 2)
 		expect(context.service.unsynced()).toBe(1)
@@ -632,7 +632,7 @@ describe("open in app: saving copies back", () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")
 
-		context.files.set(path.join(path.dirname(file), "~$report.docx"), V1)
+		context.files.set(path.join(path.dirname(file), "report.docx.sb-1234"), V1)
 		context.write(file, null)
 		await context.advance(SAVE_DEBOUNCE_MS * 3)
 
@@ -1325,5 +1325,42 @@ describe("open in app: startup, sweeps and sessions", () => {
 		context.write(file, V2)
 		await context.advance(SAVE_DEBOUNCE_MS)
 		expect(context.freeName).toHaveBeenCalledWith(expect.objectContaining({ style: "editedCopy" }))
+	})
+	test("editor lock and OS metadata files are never kept or moved: they go with the directory", async () => {
+		for (const name of [
+			"~$report.docx",
+			".~lock.report.docx#",
+			".DS_Store",
+			"Thumbs.db",
+			"desktop.ini",
+			"DESKTOP.INI",
+			".report.docx.swp"
+		]) {
+			expect(isEditorLeftover(name), name).toBe(true)
+		}
+
+		for (const name of ["report-final.docx", "~report.docx", "report.swp", ".hidden", "lock.report.docx#"]) {
+			expect(isEditorLeftover(name), name).toBe(false)
+		}
+
+		const old = entryOf({ state: "idle", openedAt: 0 })
+		const edited = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), state: "waiting" })
+		const leftovers = (entry: JournalEntry) =>
+			["~$report.docx", ".DS_Store"].map(name => [path.join(path.dirname(entry.path), name), V1] as [string, CopySnapshot])
+		const context = setup({
+			entries: [old, edited],
+			files: [[old.path, OPENED], ...leftovers(old), [edited.path, V1], ...leftovers(edited)]
+		})
+
+		// Swept with its leftovers.
+		context.resolveResults.push({ ok: false, error: { code: "hostUnavailable" } })
+		await resumed(context)
+		expect(context.entries.has("e1")).toBe(false)
+		expect([...context.files.keys()].some(file => path.dirname(file) === path.dirname(old.path))).toBe(false)
+
+		// Only the edit is moved at sign-out; the directory goes with its leftovers.
+		await context.service.signedOut(USER)()
+		expect(context.moveToDownloads).toHaveBeenCalledWith([edited.path])
+		expect(context.entries.size).toBe(0)
 	})
 })

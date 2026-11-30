@@ -212,6 +212,15 @@ function askKindOf(cloud: CloudState): DesktopOpenAttentionKind {
 	return cloud.verdict === "fileGone" || cloud.verdict === "parentGone" ? cloud.verdict : "unreadable"
 }
 
+// Files an editor or the OS leaves in a directory on its own: Office's owner file (~$name), LibreOffice's lock
+// (.~lock.name#), vim's swap file (.name.swp), Finder's .DS_Store and Explorer's Thumbs.db and desktop.ini. They never
+// count as files the user saved beside a copy: they go with its directory, never moved or kept.
+const EDITOR_LEFTOVERS: readonly RegExp[] = [/^~\$/, /^\.~lock\..*#$/, /^\..+\.swp$/, /^\.DS_Store$/, /^thumbs\.db$/i, /^desktop\.ini$/i]
+
+export function isEditorLeftover(name: string): boolean {
+	return EDITOR_LEFTOVERS.some(pattern => pattern.test(name))
+}
+
 // The files of `paths` into `dir` under keep-both names; a move across volumes copies (never over a file) and deletes.
 export async function moveIntoDirectory(
 	dir: string,
@@ -555,7 +564,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const dir = path.dirname(entry.path)
 
 		try {
-			return (await deps.listDir(dir)).map(name => path.join(dir, name))
+			return (await deps.listDir(dir)).filter(name => !isEditorLeftover(name)).map(name => path.join(dir, name))
 		} catch (error) {
 			if (errorCode(error) === "ENOENT") {
 				return "missing"
@@ -567,14 +576,37 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 	}
 
-	// True once the copy's empty session directory is gone (or never was there).
+	// True once the copy's session directory is gone (or never was there): only when it holds nothing but editor and OS
+	// leftovers, which go with it.
 	async function removeEmptySession(entry: JournalEntry): Promise<boolean> {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			return false
 		}
 
+		const dir = path.dirname(entry.path)
+
 		try {
-			return await deps.rmdir(path.dirname(entry.path))
+			const names = await deps.listDir(dir)
+
+			if (!names.every(isEditorLeftover)) {
+				return false
+			}
+
+			for (const name of names) {
+				await deps.rm(path.join(dir, name))
+			}
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") {
+				return true
+			}
+
+			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
+
+			return false
+		}
+
+		try {
+			return await deps.rmdir(dir)
 		} catch (error) {
 			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
 
