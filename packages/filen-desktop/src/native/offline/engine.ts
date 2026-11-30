@@ -221,6 +221,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	let active = false
 	// The last drive message id followed, persisted at most every OFFLINE_ID_FLUSH_MS while dirty and on close.
 	let lastId: bigint | null = null
+	// A stored id that does not parse: what it stood for is unknown, so the next id read is a gap, not a first.
+	let idUnreadable = false
 	let idDirty = false
 	let flushTimer: ReturnType<typeof setTimeout> | null = null
 	const passOk = new Map<string, boolean>()
@@ -1424,7 +1426,10 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 		if (!active) {
 			active = true
-			lastId = parseId(current.getMeta("driveMessageId"))
+			const storedId = current.getMeta("driveMessageId")
+
+			lastId = parseId(storedId)
+			idUnreadable = storedId !== undefined && lastId === null
 			idDirty = false
 
 			const now = deps.now()
@@ -1498,6 +1503,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		lastId = null
+		idUnreadable = false
 		idDirty = false
 		passOk.clear()
 		touchedCount.clear()
@@ -1600,6 +1606,11 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				}
 
 				if (lastId === null) {
+					if (idUnreadable) {
+						queue({ t: "own" })
+						idUnreadable = false
+					}
+
 					lastId = drive
 					markDirty()
 				} else if (drive > lastId) {
@@ -1630,9 +1641,11 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			return
 		}
 
-		if (verdict === "gap") {
+		if (verdict === "gap" || (verdict === "first" && idUnreadable)) {
 			touch({ t: "own" })
 		}
+
+		idUnreadable = false
 
 		lastId = id
 		markDirty()

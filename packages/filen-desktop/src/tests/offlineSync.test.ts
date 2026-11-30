@@ -925,6 +925,23 @@ describe("change detection", () => {
 		expect(metaOf("driveMessageId")).toBe("12")
 	})
 
+	test("connecting with a stored id that does not parse runs the own pass", async () => {
+		const root = newDir("R")
+
+		seed([{ root, files: [newFile(root.uuid, "a.txt")] }], [], { driveMessageId: "not-a-number" })
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 12n }
+		await running()
+
+		const base = sync.calls.length
+
+		sync.emit(AUTH)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "own pass")
+		await advance(OFFLINE_ID_FLUSH_MS)
+
+		expect(methods(sync, base)).toEqual(["getLastEventIds", "getDirOptional", "listDirRecursiveWithPaths"])
+		expect(metaOf("driveMessageId")).toBe("12")
+	})
+
 	test("the own pass runs 6 h after the last one and the shared pass 60 min after the last one", async () => {
 		const own = newDir("Own")
 		const shared = newDir("Inside")
