@@ -33,6 +33,10 @@ import {
 export const IDLE_STOP_MS = 60_000
 // What a stop gives the host to close the engine before it is killed; also what quitting waits at most.
 export const SHUTDOWN_TIMEOUT_MS = 25_000
+
+// How long a host killed after SHUTDOWN_TIMEOUT_MS is waited for, so what follows (a sign-out's wipe of its store) never
+// runs beside a process still writing.
+export const KILL_WAIT_MS = 2_000
 // A sign-in writes the session more than once in a row; the host restarts once for all of them.
 export const SESSION_DEBOUNCE_MS = 1000
 
@@ -283,20 +287,35 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		}
 	}
 
+	// Whether the child reported stopped or exited within `ms`.
+	async function settles(child: Child, ms: number): Promise<boolean> {
+		let timer: NodeJS.Timeout | undefined
+
+		try {
+			return await Promise.race([
+				child.done.then(() => true),
+				new Promise<boolean>(resolve => {
+					timer = setTimeout(() => resolve(false), ms)
+				})
+			])
+		} finally {
+			clearTimeout(timer)
+		}
+	}
+
 	async function stopChild(child: Child): Promise<void> {
 		child.expected = true
 		send(child, { t: "shutdown" })
 
-		let timer: NodeJS.Timeout | undefined
+		const stopped = await settles(child, SHUTDOWN_TIMEOUT_MS)
 
-		await Promise.race([
-			child.done,
-			new Promise<void>(resolve => {
-				timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS)
-			})
-		])
-		clearTimeout(timer)
 		child.proc.kill()
+
+		// Stopped, it holds nothing open; else the kill's exit is awaited (`done` settles on it).
+		if (!stopped && !(await settles(child, KILL_WAIT_MS))) {
+			deps.log.warn("native: the host did not exit after a kill")
+		}
+
 		child.rpc.failAll()
 
 		if (current === child) {

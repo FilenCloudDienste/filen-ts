@@ -8,6 +8,7 @@ import {
 	IDLE_STOP_MS,
 	notificationsDemand,
 	SESSION_DEBOUNCE_MS,
+	KILL_WAIT_MS,
 	SHUTDOWN_TIMEOUT_MS,
 	type NativeSupervisorDeps,
 	type UtilityProcessLike
@@ -35,6 +36,8 @@ class FakeNative extends EventEmitter implements UtilityProcessLike {
 	readonly sent: ToNative[] = []
 	// Answers a shutdown with `stopped`, as the real host does.
 	cooperative = true
+	// A killed process that has not exited yet: the test emits its exit.
+	lingers = false
 	killed = false
 
 	postMessage(message: ToNative): void {
@@ -51,7 +54,10 @@ class FakeNative extends EventEmitter implements UtilityProcessLike {
 		}
 
 		this.killed = true
-		queueMicrotask(() => this.emit("exit", 0))
+
+		if (!this.lingers) {
+			queueMicrotask(() => this.emit("exit", 0))
+		}
 
 		return true
 	}
@@ -735,6 +741,45 @@ describe("createNativeSupervisor", () => {
 
 		expect(deps.log.info).toHaveBeenCalledWith("native: exited (0)")
 		expect(deps.log.warn).not.toHaveBeenCalled()
+	})
+
+	it("a host killed after the shutdown timeout is waited for until it exits, at most KILL_WAIT_MS", async () => {
+		const { supervisor, deps, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		last().cooperative = false
+		last().lingers = true
+
+		let settled = false
+
+		void supervisor.signedOut().then(() => {
+			settled = true
+		})
+		await settle(SHUTDOWN_TIMEOUT_MS)
+		expect(last().killed).toBe(true)
+		expect(settled).toBe(false)
+
+		last().emit("exit", null)
+		await settle()
+		expect(settled).toBe(true)
+
+		// One that never exits is given up on after KILL_WAIT_MS.
+		supervisor.ensure("again")
+		await settle()
+		ready(last())
+		last().cooperative = false
+		last().lingers = true
+		settled = false
+		void supervisor.signedOut().then(() => {
+			settled = true
+		})
+		await settle(SHUTDOWN_TIMEOUT_MS + KILL_WAIT_MS - 1)
+		expect(settled).toBe(false)
+		await settle(1)
+		expect(settled).toBe(true)
+		expect(deps.log.warn).toHaveBeenCalledWith("native: the host did not exit after a kill")
 	})
 
 	it("quit kills a host that never stops", async () => {
