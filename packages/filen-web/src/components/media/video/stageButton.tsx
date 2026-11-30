@@ -5,18 +5,31 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Kbd } from "@/lib/keymap/kbd"
 import { useVideoStageContainer } from "@/components/media/video/stageContext"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 type ButtonProps = ComponentProps<typeof Button>
+
+// Rendered inside the Portal, so only an open tooltip follows the padding.
+function StageTooltipPositioner({ children }: { children: ReactNode }) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<TooltipPrimitive.Positioner
+			side="top"
+			sideOffset={6}
+			collisionPadding={padding}
+			className="isolate z-50"
+		>
+			{children}
+		</TooltipPrimitive.Positioner>
+	)
+}
 
 // The stage tone's tooltip popup: the label, then the keys of `action` in effect.
 function StageTooltipPopup({ container, label, action }: { container: HTMLElement | null; label: string; action: string | undefined }) {
 	return (
 		<TooltipPrimitive.Portal container={container}>
-			<TooltipPrimitive.Positioner
-				side="top"
-				sideOffset={6}
-				className="isolate z-50"
-			>
+			<StageTooltipPositioner>
 				<TooltipPrimitive.Popup className="dark inline-flex w-fit items-center gap-1.5 rounded-xl bg-neutral-950/90 px-2.5 py-1 text-xs text-foreground ring-1 ring-white/15 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0">
 					{label}
 					{action === undefined ? null : (
@@ -25,7 +38,7 @@ function StageTooltipPopup({ container, label, action }: { container: HTMLElemen
 						</span>
 					)}
 				</TooltipPrimitive.Popup>
-			</TooltipPrimitive.Positioner>
+			</StageTooltipPositioner>
 		</TooltipPrimitive.Portal>
 	)
 }

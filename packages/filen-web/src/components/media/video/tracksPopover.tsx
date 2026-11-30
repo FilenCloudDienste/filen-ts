@@ -8,6 +8,7 @@ import { SuspendDragRegions } from "@/components/ui/suspendDragRegions"
 import { StageTooltip } from "@/components/media/video/stageButton"
 import { useRovingRadioGroup } from "@/components/media/video/useRovingRadioGroup"
 import { STAGE_POPUP_TONE_CLASS, useStagePopupOpen, useVideoStageContainer } from "@/components/media/video/stageContext"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 // Audio and subtitles side by side in one popover over the picture. Each column is a radio list
 // (arrows within it, Tab to the other column); built from what is already in memory, so opening it reads
@@ -97,6 +98,23 @@ function RadioColumn({
 	)
 }
 
+// Rendered inside the Portal, so only an open popover follows the padding.
+function TracksPositioner({ children }: { children: ReactNode }) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<PopoverPrimitive.Positioner
+			side="top"
+			align="end"
+			sideOffset={10}
+			collisionPadding={padding}
+			className="isolate z-50"
+		>
+			{children}
+		</PopoverPrimitive.Positioner>
+	)
+}
+
 export function TracksPopover({
 	label,
 	audio,
@@ -152,12 +170,7 @@ export function TracksPopover({
 			</StageTooltip>
 			<PopoverPrimitive.Portal container={container}>
 				<SuspendDragRegions />
-				<PopoverPrimitive.Positioner
-					side="top"
-					align="end"
-					sideOffset={10}
-					className="isolate z-50"
-				>
+				<TracksPositioner>
 					<PopoverPrimitive.Popup
 						data-stage-popup=""
 						aria-label={t("playerTracks")}
@@ -192,7 +205,7 @@ export function TracksPopover({
 							<div className="flex flex-wrap items-center justify-end gap-1 border-t border-white/10 pt-2">{footer}</div>
 						)}
 					</PopoverPrimitive.Popup>
-				</PopoverPrimitive.Positioner>
+				</TracksPositioner>
 			</PopoverPrimitive.Portal>
 		</PopoverPrimitive.Root>
 	)

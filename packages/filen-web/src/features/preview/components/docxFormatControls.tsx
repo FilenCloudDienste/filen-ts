@@ -72,6 +72,7 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -376,13 +377,7 @@ function DocxComboBox({
 				</Combobox.Trigger>
 			</div>
 			<Combobox.Portal>
-				<Combobox.Positioner
-					anchor={anchor}
-					side="bottom"
-					align="start"
-					sideOffset={4}
-					className="isolate z-50"
-				>
+				<ComboPositioner anchor={anchor}>
 					<Combobox.Popup
 						data-preview-surface
 						className={cn(MENU_POPUP_CLASS, "max-h-80 min-w-(--anchor-width) data-empty:hidden")}
@@ -418,9 +413,27 @@ function DocxComboBox({
 							}
 						</Combobox.List>
 					</Combobox.Popup>
-				</Combobox.Positioner>
+				</ComboPositioner>
 			</Combobox.Portal>
 		</Combobox.Root>
+	)
+}
+
+// Rendered inside the Portal, so only an open list follows the padding.
+function ComboPositioner({ anchor, children }: Pick<Combobox.Positioner.Props, "anchor" | "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<Combobox.Positioner
+			anchor={anchor}
+			side="bottom"
+			align="start"
+			sideOffset={4}
+			collisionPadding={padding}
+			className="isolate z-50"
+		>
+			{children}
+		</Combobox.Positioner>
 	)
 }
 

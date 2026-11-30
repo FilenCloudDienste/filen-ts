@@ -4,6 +4,7 @@ import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 
 import { cn } from "@filen/shared"
 import { SuspendDragRegions } from "@/components/ui/suspendDragRegions"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const Popover = PopoverPrimitive.Root
 
@@ -13,6 +14,30 @@ function PopoverTrigger({ ...props }: PopoverPrimitive.Trigger.Props) {
 			data-slot="popover-trigger"
 			{...props}
 		/>
+	)
+}
+
+// Rendered inside the Portal, so only an open popover follows the padding.
+function PopoverPositioner({
+	align,
+	side,
+	anchor,
+	children
+}: Pick<PopoverPrimitive.Positioner.Props, "align" | "side" | "anchor" | "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<PopoverPrimitive.Positioner
+			align={align}
+			alignOffset={0}
+			side={side}
+			sideOffset={4}
+			anchor={anchor}
+			collisionPadding={padding}
+			className="isolate z-50"
+		>
+			{children}
+		</PopoverPrimitive.Positioner>
 	)
 }
 
@@ -32,13 +57,10 @@ function PopoverContent({
 	return (
 		<PopoverPrimitive.Portal>
 			<SuspendDragRegions />
-			<PopoverPrimitive.Positioner
+			<PopoverPositioner
 				align={align}
-				alignOffset={0}
 				side={side}
-				sideOffset={4}
 				anchor={anchor}
-				className="isolate z-50"
 			>
 				<PopoverPrimitive.Popup
 					data-slot="popover-content"
@@ -48,7 +70,7 @@ function PopoverContent({
 					)}
 					{...props}
 				/>
-			</PopoverPrimitive.Positioner>
+			</PopoverPositioner>
 		</PopoverPrimitive.Portal>
 	)
 }

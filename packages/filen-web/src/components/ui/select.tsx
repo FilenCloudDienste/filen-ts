@@ -5,8 +5,17 @@ import { cn } from "@filen/shared"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
+import { selectTopMargin, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const Select = SelectPrimitive.Root
+
+// The top of the trigger that last opened a select (only one is open at a time): an item-aligned list near the top
+// keeps the window buttons' strip clear.
+let lastTriggerTop = Number.POSITIVE_INFINITY
+
+function recordTriggerTop(element: HTMLElement): void {
+	lastTriggerTop = element.getBoundingClientRect().top
+}
 
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
 	return (
@@ -42,6 +51,8 @@ function SelectTrigger({
 	className,
 	size: sizeProp,
 	children,
+	onPointerDown,
+	onKeyDown,
 	...props
 }: SelectPrimitive.Trigger.Props & {
 	size?: "sm" | "default"
@@ -59,6 +70,14 @@ function SelectTrigger({
 				INVALID_RING_CLASS,
 				className
 			)}
+			onPointerDown={event => {
+				recordTriggerTop(event.currentTarget)
+				onPointerDown?.(event)
+			}}
+			onKeyDown={event => {
+				recordTriggerTop(event.currentTarget)
+				onKeyDown?.(event)
+			}}
 			{...props}
 		>
 			{children}
@@ -67,18 +86,39 @@ function SelectTrigger({
 	)
 }
 
+// Rendered inside the Portal, so only a mounted list follows the padding. Item-aligned, the list sits over the
+// trigger (side "none") and ignores the vertical collision padding; a trigger near the top gets a top margin instead.
+// Resolved per render from the trigger that opened it: the Portal stays mounted once the trigger was focused.
+function SelectPositioner({ children }: Pick<SelectPrimitive.Positioner.Props, "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<SelectPrimitive.Positioner
+			side="bottom"
+			sideOffset={4}
+			align="center"
+			alignOffset={0}
+			alignItemWithTrigger
+			collisionPadding={padding}
+			className={() =>
+				selectTopMargin(lastTriggerTop, padding) > 0 ? "isolate z-50 data-[side=none]:mt-(--popup-collision-top)" : "isolate z-50"
+			}
+			style={() => {
+				const margin = selectTopMargin(lastTriggerTop, padding)
+
+				return margin > 0 ? ({ "--popup-collision-top": `${String(margin)}px` } as React.CSSProperties) : undefined
+			}}
+		>
+			{children}
+		</SelectPrimitive.Positioner>
+	)
+}
+
 // The list inside the popup is the listbox (the popup is presentational): a name given here is the list's.
 function SelectContent({ className, children, "aria-label": label, "aria-labelledby": labelledBy, ...props }: SelectPrimitive.Popup.Props) {
 	return (
 		<SelectPrimitive.Portal>
-			<SelectPrimitive.Positioner
-				side="bottom"
-				sideOffset={4}
-				align="center"
-				alignOffset={0}
-				alignItemWithTrigger
-				className="isolate z-50"
-			>
+			<SelectPositioner>
 				<SelectPrimitive.Popup
 					data-slot="select-content"
 					className={cn(MENU_POPUP_CLASS, "isolate w-(--anchor-width) min-w-36", className)}
@@ -93,7 +133,7 @@ function SelectContent({ className, children, "aria-label": label, "aria-labelle
 					</SelectPrimitive.List>
 					<SelectScrollDownButton />
 				</SelectPrimitive.Popup>
-			</SelectPrimitive.Positioner>
+			</SelectPositioner>
 		</SelectPrimitive.Portal>
 	)
 }

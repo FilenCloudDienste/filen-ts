@@ -31,6 +31,7 @@ import {
 	tabKeyTips
 } from "@/features/office/components/ribbon/ribbonKeyTips"
 import { desktopPlatform } from "@/lib/desktop"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 import { Kbd } from "@/lib/keymap/kbd"
 import { IN_EDITORS_AND_FIELDS, useAction } from "@/lib/keymap/useAction"
 import { useElementSize } from "@/lib/useElementSize"
@@ -677,6 +678,24 @@ function keyTipsAllowed(root: HTMLElement | null, target: EventTarget | null): b
 	return dialog === null || dialog.contains(root)
 }
 
+// The collapsed ribbon's peek, under the tab row. Rendered inside the Portal, so only an open peek follows the padding.
+function RibbonPeekPositioner({ anchor, children }: Pick<PopoverPrimitive.Positioner.Props, "anchor" | "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<PopoverPrimitive.Positioner
+			anchor={anchor}
+			side="bottom"
+			align="start"
+			sideOffset={0}
+			collisionPadding={padding}
+			className="isolate z-40 w-(--anchor-width)"
+		>
+			{children}
+		</PopoverPrimitive.Positioner>
+	)
+}
+
 export function OfficeRibbon(props: OfficeRibbonProps) {
 	const { t } = useTranslation("preview")
 	const collapsed = useRibbonCollapsed()
@@ -850,13 +869,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 				>
 					<PopoverPrimitive.Portal>
 						<SuspendDragRegions />
-						<PopoverPrimitive.Positioner
-							anchor={tabRow}
-							side="bottom"
-							align="start"
-							sideOffset={0}
-							className="isolate z-40 w-(--anchor-width)"
-						>
+						<RibbonPeekPositioner anchor={tabRow}>
 							<PopoverPrimitive.Popup
 								data-preview-surface
 								data-ribbon-popup
@@ -867,7 +880,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 							>
 								{row}
 							</PopoverPrimitive.Popup>
-						</PopoverPrimitive.Positioner>
+						</RibbonPeekPositioner>
 					</PopoverPrimitive.Portal>
 				</PopoverPrimitive.Root>
 			) : (

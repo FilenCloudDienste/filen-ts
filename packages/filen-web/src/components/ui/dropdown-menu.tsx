@@ -6,6 +6,7 @@ import { cn } from "@filen/shared"
 import { stopRowPropagation } from "@/lib/domEvents"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const ITEM_CLASS =
 	"relative flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[variant=destructive]:*:[svg]:text-destructive"
@@ -23,6 +24,32 @@ function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
 			data-slot="dropdown-menu-trigger"
 			{...props}
 		/>
+	)
+}
+
+// Rendered inside the Portal, so only an open menu follows the padding.
+function DropdownMenuPositioner({
+	align,
+	alignOffset,
+	side,
+	sideOffset,
+	anchor,
+	children
+}: Pick<MenuPrimitive.Positioner.Props, "align" | "alignOffset" | "side" | "sideOffset" | "anchor" | "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<MenuPrimitive.Positioner
+			className="isolate z-50 outline-none"
+			align={align}
+			alignOffset={alignOffset}
+			side={side}
+			sideOffset={sideOffset}
+			anchor={anchor}
+			collisionPadding={padding}
+		>
+			{children}
+		</MenuPrimitive.Positioner>
 	)
 }
 
@@ -48,8 +75,7 @@ function DropdownMenuContent({
 
 	return (
 		<MenuPrimitive.Portal container={container}>
-			<MenuPrimitive.Positioner
-				className="isolate z-50 outline-none"
+			<DropdownMenuPositioner
 				align={align}
 				alignOffset={alignOffset}
 				side={side}
@@ -70,7 +96,7 @@ function DropdownMenuContent({
 					onDoubleClick={stopRowPropagation}
 					{...props}
 				/>
-			</MenuPrimitive.Positioner>
+			</DropdownMenuPositioner>
 		</MenuPrimitive.Portal>
 	)
 }

@@ -5,6 +5,7 @@ import { cn } from "@filen/shared"
 import { stopRowPropagation } from "@/lib/domEvents"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
+import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const ContextMenu = ContextMenuPrimitive.Root
 
@@ -18,16 +19,28 @@ function ContextMenuTrigger({ className, ...props }: ContextMenuPrimitive.Trigge
 	)
 }
 
+// Rendered inside the Portal, so only an open menu follows the padding.
+function ContextMenuPositioner({ children }: Pick<ContextMenuPrimitive.Positioner.Props, "children">) {
+	const padding = usePopupCollisionPadding()
+
+	return (
+		<ContextMenuPrimitive.Positioner
+			className="isolate z-50 outline-none"
+			align="start"
+			alignOffset={4}
+			side="right"
+			sideOffset={0}
+			collisionPadding={padding}
+		>
+			{children}
+		</ContextMenuPrimitive.Positioner>
+	)
+}
+
 function ContextMenuContent({ className, ...props }: ContextMenuPrimitive.Popup.Props) {
 	return (
 		<ContextMenuPrimitive.Portal>
-			<ContextMenuPrimitive.Positioner
-				className="isolate z-50 outline-none"
-				align="start"
-				alignOffset={4}
-				side="right"
-				sideOffset={0}
-			>
+			<ContextMenuPositioner>
 				<ContextMenuPrimitive.Popup
 					data-slot="context-menu-content"
 					className={cn(MENU_POPUP_CLASS, "min-w-36 p-1 outline-none", className)}
@@ -36,7 +49,7 @@ function ContextMenuContent({ className, ...props }: ContextMenuPrimitive.Popup.
 					onDoubleClick={stopRowPropagation}
 					{...props}
 				/>
-			</ContextMenuPrimitive.Positioner>
+			</ContextMenuPositioner>
 		</ContextMenuPrimitive.Portal>
 	)
 }
