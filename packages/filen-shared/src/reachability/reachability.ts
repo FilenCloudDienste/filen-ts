@@ -22,6 +22,10 @@ export interface ReachabilityHost<Signal extends { readonly aborted: boolean }> 
 	createAbortController(): { readonly signal: Signal; abort(): void }
 	/** False: no idle re-check while reachable (web: signed out). Read at each schedule. */
 	wantsIdleRecheck(): boolean
+	/** Called when wantsIdleRecheck() may have changed (web: sign-in), so the schedule is read again. */
+	onIdleRecheckChange(listener: () => void): () => void
+	/** False: no timed re-check at all while inactive (web: a hidden tab); becoming active probes. Read at each schedule. */
+	recheckWhileInactive(): boolean
 }
 
 /**
@@ -33,7 +37,7 @@ export interface ReachabilityHost<Signal extends { readonly aborted: boolean }> 
  * connection, so while it is up there is no probe; a probe is asked for by evidence (a request failing
  * on the network or on the certificate, the socket dropping, the network changing, becoming active
  * without a socket) and re-checked on an interval only while the answer can change unseen: offline or
- * unverified, or online while active without a socket. Never more than one in flight, and probes
+ * unverified (while inactive only where the host wants it), or online while active without a socket. Never more than one in flight, and probes
  * asked for by evidence are spaced by REACHABILITY_PROBE.minGapMs.
  *
  * Also owns the host's `trust` for the probe's own answers: marks it on "unverified", clears it on
@@ -128,6 +132,13 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 			}
 
 			this.schedule()
+		})
+
+		// Only the reachable answer's re-check depends on it.
+		this.host.onIdleRecheckChange(() => {
+			if (this.reachable === true) {
+				this.schedule()
+			}
 		})
 
 		this.host.onSocketConnectedChange(connected => {
@@ -286,6 +297,12 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	// The periodic re-check, only while the answer can change unseen.
 	private schedule(): void {
 		if (this.inFlight || this.interfaceConnected === false) {
+			return
+		}
+
+		if (!this.active && !this.host.recheckWhileInactive()) {
+			this.cancelTimer()
+
 			return
 		}
 

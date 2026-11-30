@@ -1,9 +1,16 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import { ConnectionTrust, REACHABILITY_PROBE, Reachability, type ProbeOutcome, type ReachabilityHost } from "@filen/shared/reachability"
 
-function fakeHost(options: { active?: boolean; idle?: boolean } = {}) {
+interface HostOptions {
+	active?: boolean
+	idle?: boolean
+	recheckWhileInactive?: boolean
+}
+
+function fakeHost(options: HostOptions = {}) {
 	const activeListeners = new Set<(active: boolean) => void>()
 	const socketListeners = new Set<(connected: boolean) => void>()
+	const idleListeners = new Set<() => void>()
 	let active = options.active ?? true
 	let socket = false
 	let idle = options.idle ?? true
@@ -27,7 +34,15 @@ function fakeHost(options: { active?: boolean; idle?: boolean } = {}) {
 		trust: new ConnectionTrust(),
 		logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 		createAbortController: () => new AbortController(),
-		wantsIdleRecheck: () => idle
+		wantsIdleRecheck: () => idle,
+		onIdleRecheckChange: l => {
+			idleListeners.add(l)
+
+			return () => {
+				idleListeners.delete(l)
+			}
+		},
+		recheckWhileInactive: () => options.recheckWhileInactive ?? true
 	}
 
 	return {
@@ -48,11 +63,15 @@ function fakeHost(options: { active?: boolean; idle?: boolean } = {}) {
 		},
 		setIdle(next: boolean) {
 			idle = next
+
+			for (const l of idleListeners) {
+				l()
+			}
 		}
 	}
 }
 
-function setup(options: { active?: boolean; idle?: boolean } = {}) {
+function setup(options: HostOptions = {}) {
 	const fake = fakeHost(options)
 	const reachability = new Reachability(fake.host)
 	const flips: boolean[] = []
@@ -545,6 +564,77 @@ describe("reachability: host", () => {
 		expect(reachability.isOnline()).toBe(false)
 
 		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs)
+
+		expect(probe).toHaveBeenCalledTimes(3)
+	})
+
+	it("reads the idle re-check again when the host says it changed (a sign-in after a reachable answer)", async () => {
+		const { reachability, probe, setIdle } = setup({ idle: false })
+
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 2)
+
+		expect(probe).toHaveBeenCalledTimes(1)
+
+		setIdle(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs)
+
+		expect(probe).toHaveBeenCalledTimes(2)
+
+		setIdle(false)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(probe).toHaveBeenCalledTimes(2)
+	})
+
+	it("an idle re-check change before any answer sets no timer", async () => {
+		const { reachability, probe, setIdle } = setup({ active: false, idle: false })
+
+		reachability.setProbe(probe)
+		reachability.start()
+		setIdle(true)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 10)
+
+		expect(probe).not.toHaveBeenCalled()
+	})
+
+	it("without inactive re-checks, an inactive host sets no timer while offline; becoming active probes", async () => {
+		const { reachability, probe, outcomes, setActive } = setup({ recheckWhileInactive: false })
+
+		outcomes.push("unreachable", "unreachable", "unreachable")
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+
+		expect(reachability.isOnline()).toBe(false)
+
+		setActive(false)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs * 10)
+
+		expect(probe).toHaveBeenCalledTimes(1)
+
+		setActive(true)
+		await settle()
+
+		expect(probe).toHaveBeenCalledTimes(2)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs)
+
+		expect(probe).toHaveBeenCalledTimes(3)
+	})
+
+	it("with inactive re-checks (mobile), an inactive host keeps re-checking every 15 s while offline", async () => {
+		const { reachability, probe, outcomes, setActive } = setup()
+
+		outcomes.push("unreachable", "unreachable", "unreachable")
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+
+		setActive(false)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs * 2)
 
 		expect(probe).toHaveBeenCalledTimes(3)
 	})

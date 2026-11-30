@@ -32,7 +32,9 @@ const mobileHost: ReachabilityHost<AbortSignal> = {
 	trust: connectionTrust,
 	logger,
 	createAbortController: () => new AbortController(),
-	wantsIdleRecheck: () => true
+	wantsIdleRecheck: () => true,
+	onIdleRecheckChange: () => () => undefined,
+	recheckWhileInactive: () => true
 }
 
 /** The shared reachability core on the app state, the socket store and the app's connection trust. */
