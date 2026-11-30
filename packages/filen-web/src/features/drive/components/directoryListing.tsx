@@ -1162,7 +1162,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	const heldDirectory = useOfflineHas("directories", uuid ?? "")
 	const offlineFallback =
 		offlineStore &&
-		(variant === "drive" || variant === "sharedIn") &&
+		(variant === "drive" || variant === "sharedIn" || variant === "sharedOut") &&
 		uuid !== null &&
 		listingQuery.fetchStatus === "paused" &&
 		listingQuery.data === undefined &&

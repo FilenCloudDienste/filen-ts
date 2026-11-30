@@ -313,6 +313,18 @@ describe("DirectoryListing offline", () => {
 		fireEvent.click(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/shared-in/$", params: { _splat: "marked/inner" } })
 		expect(appQueryClient.getQueryData(driveNamesQueryKey("sharedIn", "inner"))).toBe("Inner")
+
+		// Shared by me lists the user's own items: a marked one falls back as in Drive.
+		cleanup()
+		navigate.mockClear()
+		renderListing("sharedOut", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["inner", "doc"])
+		})
+		expect(screen.queryByText("Unavailable offline")).toBeNull()
+		fireEvent.click(screen.getByText("Inner"))
+		expect(navigate).toHaveBeenCalledWith({ to: "/shared-out/$", params: { _splat: "marked/inner" } })
+		expect(appQueryClient.getQueryData(driveNamesQueryKey("sharedOut", "inner"))).toBe("Inner")
 	})
 
 	it("the fallback leaves out hidden entries when hidden items are hidden", async () => {
@@ -329,13 +341,6 @@ describe("DirectoryListing offline", () => {
 
 	it("offline outside any marked tree shows Unavailable offline", async () => {
 		renderListing("drive", "elsewhere")
-		await settle()
-		expect(screen.getByText("Unavailable offline")).toBeTruthy()
-		expect(offline.listDirectory).not.toHaveBeenCalled()
-
-		// Other variants never fall back, not even for a held directory.
-		cleanup()
-		renderListing("sharedOut", "marked")
 		await settle()
 		expect(screen.getByText("Unavailable offline")).toBeTruthy()
 		expect(offline.listDirectory).not.toHaveBeenCalled()
