@@ -1,8 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { formatBytes, mimeForExtension } from "@filen/shared"
-import { onlineManager } from "@tanstack/react-query"
-import { toast } from "sonner"
 import { InfoIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { fileIconKey } from "@/features/drive/lib/icon.logic"
@@ -167,16 +165,8 @@ function SaveToDrive({ attachment }: { attachment: EmailAttachment }) {
 					initialPath={access === "authed" && root !== null && root !== undefined ? cachedOwnChain(root.parent) : undefined}
 					pickLabels={{ title: t("previewEmailSaveTitle", { name: attachment.name }), confirm: t("previewEmailSaveConfirm") }}
 					onPick={destination => {
-						void attachmentFile(attachment).then(file => {
-							// Checked again where the upload starts: the device may have gone offline since.
-							if (!onlineManager.isOnline()) {
-								toast.error(t("common:offlineActionDisabled"))
-
-								return
-							}
-
-							return startUploads([file], destination.uuid)
-						})
+						// startUploads refuses offline itself: the device may have gone offline since.
+						void attachmentFile(attachment).then(file => startUploads([file], destination.uuid))
 					}}
 					onClose={() => {
 						setOpen(false)

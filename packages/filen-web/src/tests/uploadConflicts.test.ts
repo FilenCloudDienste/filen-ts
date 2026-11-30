@@ -139,12 +139,12 @@ describe("startUploads name conflicts", () => {
 		await first
 	})
 
-	it("uploads everything as picked, asking nothing, when offline with no listing held", async () => {
-		onlineManager.setOnline(false)
+	it("uploads everything as picked, asking nothing, when no listing is held or readable", async () => {
+		listDirectory.mockRejectedValue(new Error("unreadable"))
 
 		await startUploads([browserFile("a.txt")], nextDir())
 
-		expect(listDirectory).not.toHaveBeenCalled()
+		expect(listDirectory).toHaveBeenCalled()
 		expect(ask).not.toHaveBeenCalled()
 		expect(uploadedNames()).toEqual(["a.txt"])
 	})

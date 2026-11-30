@@ -1,4 +1,5 @@
 import * as Comlink from "comlink"
+import { refuseOffline } from "@/lib/refuseOffline"
 import type { AnyFile, AnyLinkedDirWithContext, DirPublicLink, NonRootLinkedItem } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
@@ -17,7 +18,7 @@ import {
 import { streamProducerToSw } from "@/features/drive/lib/swStreamProducer"
 import { chooseDownloadStrategy, createCollectingSink, type CollectingSink } from "@/features/publicLinks/lib/download.logic"
 import { previewCacheScope } from "@/features/preview/lib/accessMode"
-import { joinPreviewBytes, loadPreviewBytes } from "@/features/preview/lib/previewCache"
+import { getPreviewBytes, joinPreviewBytes, loadPreviewBytes } from "@/features/preview/lib/previewCache"
 
 // Effectful anon-download wiring for the public-link routes. NO authed transfers store (session-scoped
 // machinery) and no session in the service worker (its wasm bundle is authed-only): FSA streams straight to a
@@ -68,6 +69,13 @@ export async function startAnonFileDownload(args: {
 	onProgress: AnonDownloadProgress
 }): Promise<AnonDownloadOutcome> {
 	const { file, name, size, linkScope, onProgress } = args
+	const scope = previewCacheScope("anon", linkScope)
+
+	// Offline, only a file the preview holds whole can still save (from those bytes).
+	if (getPreviewBytes(scope, file.uuid) === undefined && refuseOffline()) {
+		return { status: "cancelled" }
+	}
+
 	const fsaAvailable = isFsaAvailable()
 
 	let target: FsaSaveTarget | null = null
@@ -91,7 +99,6 @@ export async function startAnonFileDownload(args: {
 	}
 
 	const transferId = crypto.randomUUID()
-	const scope = previewCacheScope("anon", linkScope)
 	const reportProgress = Comlink.proxy((bytes: bigint) => {
 		onProgress(Number(bytes), Number(size))
 	})
@@ -151,6 +158,10 @@ export function startAnonDirZipDownload(args: {
 }): Promise<AnonDownloadOutcome> {
 	const { dir, name, onProgress } = args
 
+	if (refuseOffline()) {
+		return Promise.resolve({ status: "cancelled" })
+	}
+
 	return startAnonZipDownload(`${name}.zip`, onProgress, (transferId, writable, progress) =>
 		sdkApi.downloadLinkedDirToZipAnon(dir, transferId, writable, progress)
 	)
@@ -164,6 +175,10 @@ export function startAnonItemsZipDownload(args: {
 	onProgress: AnonDownloadProgress
 }): Promise<AnonDownloadOutcome> {
 	const { items, link, name, onProgress } = args
+
+	if (refuseOffline()) {
+		return Promise.resolve({ status: "cancelled" })
+	}
 
 	return startAnonZipDownload(`${name}.zip`, onProgress, (transferId, writable, progress) =>
 		sdkApi.downloadLinkedItemsToZipAnon(items, link, transferId, writable, progress)

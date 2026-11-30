@@ -1,3 +1,4 @@
+import { refuseOffline } from "@/lib/refuseOffline"
 import { isDirectoryRunRow, useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 // Running a failed transfer again, from what its row kept (Transfer.retry): the user's own request, so no retry
@@ -70,6 +71,10 @@ export function retryFailedRuns(batchIds: ReadonlySet<string>, start: StartFileU
 	}
 
 	return () => {
+		if (refuseOffline()) {
+			return
+		}
+
 		retryUploadRows(failedRows(), start)
 	}
 }

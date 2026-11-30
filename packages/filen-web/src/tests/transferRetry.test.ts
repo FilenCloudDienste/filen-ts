@@ -2,16 +2,18 @@
 // the download it was), its old row replaced by the new run's.
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ExternalToast } from "sonner"
+import { onlineManager } from "@tanstack/react-query"
 import type { File as SdkFile, UuidStr } from "@filen/sdk-rs"
 import { narrowItem } from "@/features/drive/lib/item"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
 import "@/lib/i18n"
 
-const { startUploads, startDownloads, startNativeUploads, nativeAvailable, toast } = vi.hoisted(() => ({
+const { startUploads, startDownloads, startNativeUploads, pickNativeUpload, nativeAvailable, toast } = vi.hoisted(() => ({
 	startUploads: vi.fn(() => Promise.resolve()),
 	startDownloads: vi.fn(() => Promise.resolve()),
 	startNativeUploads: vi.fn(() => Promise.resolve()),
+	pickNativeUpload: vi.fn(() => Promise.resolve(false)),
 	nativeAvailable: vi.fn(() => false),
 	toast: { success: vi.fn(), error: vi.fn<(title: string, options?: ExternalToast) => void>() }
 }))
@@ -21,11 +23,11 @@ vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
 vi.mock("@/features/drive/lib/download", () => ({ startDownloads }))
 vi.mock("@/features/drive/queries/drive", () => ({ heicUploadConvertPreferenceCached: () => undefined }))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
-vi.mock("@/features/transfers/lib/nativeTransfers", () => ({ startNativeUploads, pickNativeUpload: vi.fn() }))
+vi.mock("@/features/transfers/lib/nativeTransfers", () => ({ startNativeUploads, pickNativeUpload }))
 
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { canRetry, canUploadAgain, retryFailedRuns } from "@/features/transfers/lib/retry"
-import { retryTransfers } from "@/features/transfers/lib/retryActions"
+import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
 import { toastSummary } from "@/lib/actions/bulkToast"
 
@@ -69,6 +71,7 @@ function ids(): string[] {
 beforeEach(() => {
 	vi.clearAllMocks()
 	nativeAvailable.mockReturnValue(false)
+	onlineManager.setOnline(true)
 	useTransfersStore.setState({ transfers: [] })
 })
 
@@ -204,5 +207,50 @@ describe("the summary toast", () => {
 		toastSummary(3, 0, keys, { retry })
 
 		expect(toast.success).toHaveBeenCalledExactlyOnceWith("3 files uploaded")
+	})
+})
+
+describe("offline", () => {
+	it("Retry refuses offline with the offline toast and starts nothing, keeping the row", () => {
+		const row = failedUpload("a", PARENT, file("a"))
+		const download = makeTransfer({ id: "dl", direction: "download", status: "error", retry: { kind: "download", items: [ITEM] } })
+		useTransfersStore.setState({ transfers: [row, download] })
+		onlineManager.setOnline(false)
+
+		retryTransfers([row, download])
+
+		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
+		expect(startUploads).not.toHaveBeenCalled()
+		expect(startNativeUploads).not.toHaveBeenCalled()
+		expect(startDownloads).not.toHaveBeenCalled()
+		expect(ids()).toEqual(["a", "dl"])
+	})
+
+	it("Upload again refuses offline before opening any picker", () => {
+		const row = failedUpload("gone", PARENT, undefined)
+		nativeAvailable.mockReturnValue(true)
+		useTransfersStore.setState({ transfers: [row] })
+		onlineManager.setOnline(false)
+
+		uploadAgain(row)
+
+		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
+		expect(pickNativeUpload).not.toHaveBeenCalled()
+		expect(ids()).toEqual(["gone"])
+	})
+
+	it("the summary toast's Retry failed refuses offline", () => {
+		useTransfersStore.setState({ transfers: [failedUpload("a", PARENT, file("a"))] })
+
+		const start = vi.fn()
+		const retry = retryFailedRuns(new Set([RUN.id]), start)
+
+		onlineManager.setOnline(false)
+		retry?.()
+
+		expect(retry).toBeDefined()
+		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
+		expect(start).not.toHaveBeenCalled()
+		expect(ids()).toEqual(["a"])
 	})
 })

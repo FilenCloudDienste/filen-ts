@@ -1,4 +1,5 @@
 import type { Dir, File as SdkFile } from "@filen/sdk-rs"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { toast } from "sonner"
 import type {
 	DesktopTransfer,
@@ -484,6 +485,10 @@ async function uploadNatively(
 
 // Picked files, or (`asDirectory`) one webkitdirectory input's contents, which upload as one directory.
 export async function startNativeUploads(files: File[], parentUuid: string | null, options?: { asDirectory?: boolean }): Promise<void> {
+	if (refuseOffline()) {
+		return
+	}
+
 	if (options?.asDirectory !== true) {
 		await uploadNatively(files, parentUuid, "files")
 
@@ -524,6 +529,10 @@ export async function startNativeUploads(files: File[], parentUuid: string | nul
 // rejects; settles once the dialog closed and the upload started.
 // True once something started uploading.
 export async function pickNativeUpload(kind: DesktopTransferKind, parentUuid: string | null): Promise<boolean> {
+	if (refuseOffline()) {
+		return false
+	}
+
 	const bridge = desktopBridge()
 	const parent = bridge === undefined ? null : uploadParent(parentUuid)
 
@@ -580,6 +589,10 @@ async function holdsHeic(root: FileSystemDirectoryEntry): Promise<boolean> {
 // while the drop event held them. With HEIC conversion on, a directory holding a HEIC file takes the page's walk; the
 // rest go to the host by their top-level File (its path, never an entry-walked File's).
 export async function startNativeDrop(files: File[], entries: readonly FileSystemEntry[], parentUuid: string | null): Promise<void> {
+	if (refuseOffline()) {
+		return
+	}
+
 	const directories = entries.filter(isDirectoryEntry)
 
 	if (directories.length === 0 || !(await convertsHeic())) {

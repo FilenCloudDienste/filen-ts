@@ -1,7 +1,7 @@
 import { toast } from "sonner"
-import { onlineManager } from "@tanstack/react-query"
 import { driveItemName, type JobDestination } from "@filen/shared"
 import { i18n } from "@/lib/i18n"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
@@ -34,17 +34,6 @@ import { fullExtractRequest } from "@/features/archive/lib/extractSelection"
 
 // The Compress and Extract submenus' one-click entries: the only path from a menu to a job. Nothing
 // here runs before the click; preferences and format answers are memoised for the page.
-
-// The menus gate their entries offline too; a job is never started without the network.
-function refuseOffline(): boolean {
-	if (onlineManager.isOnline()) {
-		return false
-	}
-
-	toast.error(i18n.t("common:offlineActionDisabled"))
-
-	return true
-}
 
 function presetMethod(
 	preset: PresetFormat,

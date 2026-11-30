@@ -44,7 +44,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("sonner", () => ({ toast: mocks.toast }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: mocks.sdk }))
-vi.mock("@/features/preview/lib/previewCache", () => ({ joinPreviewBytes: mocks.joinPreviewBytes }))
+vi.mock("@/features/preview/lib/previewCache", () => ({ joinPreviewBytes: mocks.joinPreviewBytes, getPreviewBytes: () => undefined }))
 vi.mock("@/features/preview/lib/docxEngine", () => ({
 	docxProtection: mocks.docxProtection,
 	docxLegacy: mocks.docxLegacy,

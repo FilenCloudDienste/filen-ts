@@ -1,4 +1,5 @@
 import type { File as SdkFile } from "@filen/sdk-rs"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { hashKey } from "@tanstack/react-query"
 import { sumBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
@@ -477,9 +478,9 @@ interface PlannedUpload {
 // (its listing from the cache, read once when none is current) and what other uploads of this tab are about to create
 // there, and against each other: the files clashing with nothing start at once, the others once the user answered the
 // conflict prompt for them (Replace makes a new version, Keep both a numbered name, Skip leaves one out). Without a
-// listing to check against (offline, none held) every file starts as picked.
+// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts.
 export async function startUploads(files: File[], parentUuid: string | null): Promise<void> {
-	if (files.length === 0) {
+	if (files.length === 0 || refuseOffline()) {
 		return
 	}
 

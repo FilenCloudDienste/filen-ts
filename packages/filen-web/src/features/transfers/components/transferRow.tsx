@@ -38,6 +38,7 @@ import {
 } from "@/features/transfers/components/transferRow.logic"
 import { errorDtoOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { desktopBridge } from "@/lib/desktop"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { setTransferPaused } from "@/features/transfers/lib/control"
 import { canRetry, canUploadAgain } from "@/features/transfers/lib/retry"
 import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
@@ -248,7 +249,8 @@ function revealNative(action: "reveal" | "open", id: string): void {
 // screen confirms the cancel, see onRequestCancel); finished rows can open where the item landed and
 // be removed from the list, which touches nothing but the list.
 export function TransferRow({ transfer, group, onRequestCancel, onShowInDirectory, tabStop }: TransferRowProps) {
-	const { t } = useTranslation("transfers")
+	const { t } = useTranslation(["transfers", "common"])
+	const isOnline = useIsOnline()
 	const progress = transferProgress(transfer)
 	const active = isActiveTransfer(transfer.status)
 	const isJob = isDriveJobDirection(transfer.direction)
@@ -377,6 +379,8 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 							<TooltipIconButton
 								label={t("transfersRowRetry")}
 								className={ROW_ACTION_CLASS}
+								disabled={!isOnline}
+								title={isOnline ? undefined : t("common:offlineActionDisabled")}
 								onClick={() => {
 									retryTransfers([transfer])
 								}}
@@ -387,6 +391,8 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 							<TooltipIconButton
 								label={t("transfersRowUploadAgain")}
 								className={ROW_ACTION_CLASS}
+								disabled={!isOnline}
+								title={isOnline ? undefined : t("common:offlineActionDisabled")}
 								onClick={() => {
 									uploadAgain(transfer)
 								}}

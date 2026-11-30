@@ -1,3 +1,4 @@
+import { refuseOffline } from "@/lib/refuseOffline"
 import { startUploads } from "@/features/drive/lib/upload"
 import { startDownloads } from "@/features/drive/lib/download"
 import { heicUploadConvertPreferenceCached } from "@/features/drive/queries/drive"
@@ -15,6 +16,10 @@ function startFileUploads(files: File[], parentUuid: string | null): void {
 
 // Re-runs the rows that can be: their uploads into the directory each went to, and each download as it was asked for.
 export function retryTransfers(rows: readonly Transfer[]): void {
+	if (refuseOffline()) {
+		return
+	}
+
 	for (const row of retryUploadRows(rows, startFileUploads)) {
 		if (row.retry?.kind === "download") {
 			void startDownloads(row.retry.items)
@@ -25,6 +30,10 @@ export function retryTransfers(rows: readonly Transfer[]): void {
 // "Upload again": the file picker, aimed at the failed row's directory; a pick replaces the row. On the desktop app
 // without HEIC conversion its own open dialog, as the upload menu does (useUploadMenuActions.tsx).
 export function uploadAgain(row: Transfer): void {
+	if (refuseOffline()) {
+		return
+	}
+
 	const parentUuid = row.parentUuid
 
 	if (nativeTransfersAvailable() && heicUploadConvertPreferenceCached() === false) {

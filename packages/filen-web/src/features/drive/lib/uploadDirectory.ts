@@ -1,4 +1,5 @@
 import { toast } from "sonner"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { dirnameOf, nameCollisionKey, pathSegmentDepth, sumBytes } from "@filen/shared"
 import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
 import { errorLabel } from "@/lib/i18n/errorLabel"
@@ -712,6 +713,10 @@ function scanningRuns(input: DirectoryUploadInput, rootParentUuid: string | null
 // success/failure summary toast takes over from there. Nothing is created before the walk is done and the
 // quota passed; a run that cannot go on leaves with its row.
 export async function startDirectoryUpload(input: DirectoryUploadInput, rootParentUuid: string | null): Promise<void> {
+	if (refuseOffline()) {
+		return
+	}
+
 	const scanningToastId = toast.loading(i18n.t("transfers:transfersScanningDirectory"))
 	const scanning = scanningRuns(input, rootParentUuid)
 	// The top-level names are checked (and any conflict asked about) while the tree is walked.

@@ -35,7 +35,7 @@ import { docxPdfFailure, makeDocxPdf, reportDocxPdf, type DocxPdfSource } from "
 import { pdfProgressText, pdfReportKey } from "@/features/preview/lib/docxPdf.logic"
 import type { EditedFile } from "@/features/preview/lib/docxLiveFile"
 import type { PreviewAccessMode } from "@/features/preview/lib/accessMode"
-import { joinPreviewBytes } from "@/features/preview/lib/previewCache"
+import { getPreviewBytes, joinPreviewBytes } from "@/features/preview/lib/previewCache"
 import { isTextSheetKind, openSheet, textToXlsx } from "@/features/spreadsheet/lib/sheetHosts"
 import { SheetEventRelay } from "@/features/spreadsheet/lib/sheetEvents"
 import { withWorkbookDigit } from "@/features/spreadsheet/lib/sheetDigitWidth"
@@ -51,6 +51,7 @@ import { downloadBlob } from "@/lib/downloadBlob"
 import { i18n, type DriveKey, type PreviewKey } from "@/lib/i18n"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { log } from "@/lib/log"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { rangePortReader } from "@/lib/media/rangePort"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import {
@@ -1420,6 +1421,11 @@ async function* exportFiles(
 // them, saved as the drive's Download saves several files. Call it synchronously off the click (the save picker
 // needs the gesture). Resolves once done, failed or cancelled; never rejects.
 export async function startDownloadAs(items: readonly DriveItem[], target: DownloadAsTarget, context: DownloadAsContext): Promise<void> {
+	// Offline, only files whose bytes are held whole export (an open document needs no network).
+	if (!items.every(item => getPreviewBytes(context.cacheScope, item.data.uuid) !== undefined) && refuseOffline()) {
+		return
+	}
+
 	const controller = new AbortController()
 	const cancel = (): void => {
 		controller.abort()
