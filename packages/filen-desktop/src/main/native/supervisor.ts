@@ -51,7 +51,19 @@ export interface SyncUser {
 // What the host reports that the supervisor passes on.
 export type NativeEvent = Extract<
 	FromNative,
-	{ t: "ready" | "overview" | "aggregate" | "activity" | "passEnded" | "mounts" | "mountsStats" | "transfers" | "notification" }
+	{
+		t:
+			| "ready"
+			| "overview"
+			| "aggregate"
+			| "activity"
+			| "passEnded"
+			| "mounts"
+			| "mountsStats"
+			| "transfers"
+			| "offline"
+			| "notification"
+	}
 >
 
 // What a page listens to: the sync runtime, or the mounts stats.

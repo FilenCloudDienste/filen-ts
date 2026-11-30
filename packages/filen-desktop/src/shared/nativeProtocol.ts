@@ -7,6 +7,11 @@ import {
 	type DesktopMountsRole,
 	type DesktopMountsRoleState,
 	type DesktopMountsStats,
+	type DesktopOfflineEntry,
+	type DesktopOfflineItem,
+	type DesktopOfflineMarkItem,
+	type DesktopOfflineStatus,
+	type DesktopOfflineUuids,
 	type DesktopSdkRef,
 	type DesktopServeProtocol,
 	type DesktopSyncActivity,
@@ -34,7 +39,10 @@ import {
 	type DesktopClientSpeed,
 	type DesktopSpeed,
 	type DesktopTransferError,
-	type DesktopVfsTuning
+	type DesktopTransferKind,
+	type DesktopVfsTuning,
+	DESKTOP_OFFLINE_SEARCH_MAX,
+	OFFLINE_QUERY_MAX
 } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
 import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
@@ -791,13 +799,157 @@ export const TRANSFER_OPS = {
 	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done }
 } as const
 
-export const NATIVE_OPS = { ...SYNC_OPS, ...MOUNTS_OPS, ...TRANSFER_OPS } as const
+// Items kept on this machine for offline use (the host's offline store).
+
+// All uuids of one `offline` message together.
+export const OFFLINE_UUIDS_MAX = 20_000
+
+const storeUuidSchema = type("string.uuid")
+
+const storeUuidsSchema = storeUuidSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX)
+
+const transferKindSchema = pinned<DesktopTransferKind>()(type("'file' | 'directory'"))
+
+// A file's whole-life id (napi StableUuid).
+const stableUuidSchema = type("0 < string <= 64")
+
+// What may be marked: an own or shared file (a file listed inside a shared-with-me directory comes as AnyFile.File with
+// that directory as its parent), or an own or shared directory; never a drive root or a linked item. A non-null parent
+// makes the item shared.
+export function markItemVariantValid(item: { kind: DesktopTransferKind; ref: DesktopSdkRef; parent: DesktopSdkRef | null }): boolean {
+	const parent = item.parent?.variant
+
+	if (item.kind === "directory") {
+		return (
+			parent === undefined &&
+			(item.ref.variant === "AnyDirWithContext.Normal.Dir" ||
+				item.ref.variant === "AnyDirWithContext.Shared.Dir" ||
+				item.ref.variant === "AnyDirWithContext.Shared.Root")
+		)
+	}
+
+	return (
+		(item.ref.variant === "AnyFile.File" || item.ref.variant === "AnyFile.Shared") &&
+		(parent === undefined || parent === "AnyDirWithContext.Shared.Dir" || parent === "AnyDirWithContext.Shared.Root")
+	)
+}
+
+const markItemFields = {
+	kind: transferKindSchema,
+	ref: sdkRefSchema,
+	name: "0 < string <= 1024",
+	size: countSchema,
+	parent: sdkRefSchema.or("null"),
+	"+": "reject"
+} as const
+
+// One item to mark, checked by the op and by the bridge IPC.
+export const markItemSchema = pinned<DesktopOfflineMarkItem>()(type(markItemFields).narrow(markItemVariantValid))
+
+// Takes the value alone, as specsFit does.
+function markItemsFit(args: { items: { ref: DesktopSdkRef; parent: DesktopSdkRef | null }[] }): boolean {
+	return sdkValuesFit(args.items, item => item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length))
+}
+
+const offlineErrorSchema = transferErrorSchema.or("null")
+
+export const offlineItemSchema = pinned<DesktopOfflineItem>()(
+	type({
+		uuid: storeUuidSchema,
+		kind: transferKindSchema,
+		scope: "'own' | 'shared'",
+		name: textSchema,
+		parentUuid: storeUuidSchema.or("null"),
+		markedAt: countSchema,
+		state: "'downloading' | 'ready' | 'error'",
+		error: offlineErrorSchema,
+		size: countSchema,
+		files: countSchema,
+		storedFiles: countSchema,
+		stableUuid: stableUuidSchema.or("null"),
+		"+": "reject"
+	})
+)
+
+export const offlineEntrySchema = pinned<DesktopOfflineEntry>()(
+	type({
+		uuid: storeUuidSchema,
+		root: storeUuidSchema,
+		parentUuid: storeUuidSchema.or("null"),
+		kind: transferKindSchema,
+		name: textSchema,
+		path: "string <= 32767",
+		size: countSchema,
+		mime: textSchema.or("null"),
+		lastModified: countSchema.or("null"),
+		created: countSchema.or("null"),
+		timestamp: countSchema,
+		color: textSchema.or("null"),
+		stableUuid: stableUuidSchema.or("null"),
+		stored: "boolean",
+		"+": "reject"
+	})
+)
+
+export const offlineStatusSchema = pinned<DesktopOfflineStatus>()(
+	type({ items: countSchema, errors: countSchema, totalBytes: countSchema, syncing: "boolean", "+": "reject" })
+)
+
+const offlineUuidListSchema = storeUuidSchema.array().atMostLength(OFFLINE_UUIDS_MAX)
+
+export const offlineUuidsSchema = pinned<DesktopOfflineUuids>()(
+	type({ files: offlineUuidListSchema, directories: offlineUuidListSchema, roots: offlineUuidListSchema, "+": "reject" })
+)
+
+const offlineUuidArgs = type({ uuid: storeUuidSchema, "+": "reject" })
+
+const offlineUuidsArgs = type({ uuids: storeUuidsSchema, "+": "reject" })
+
+// The calls on the offline store. offlineMark starts one transfers row per item (`id`); offlineCancel cancels such rows,
+// which unmarks their items. offlineMissing: main found a stored copy gone from disk.
+export const OFFLINE_OPS = {
+	offlineMark: {
+		args: type({
+			// Built from the fields, not markItemSchema.merge: merge drops the narrow.
+			items: type({ ...markItemFields, id: transferIdSchema })
+				.narrow(markItemVariantValid)
+				.array()
+				.moreThanLength(0)
+				.atMostLength(TRANSFER_ITEMS_MAX),
+			"+": "reject"
+		}).narrow(markItemsFit),
+		result: done
+	},
+	offlineCancel: { args: transferIdsArgs, result: done },
+	offlineUnmark: { args: offlineUuidsArgs, result: done },
+	offlineItems: { args: noArgs, result: type({ items: offlineItemSchema.array(), "+": "reject" }) },
+	offlineList: {
+		args: offlineUuidArgs,
+		result: type.or({ entries: offlineEntrySchema.array(), "+": "reject" }, { missing: "true", "+": "reject" })
+	},
+	offlineSearch: {
+		args: type({
+			query: type.string.moreThanLength(0).atMostLength(OFFLINE_QUERY_MAX),
+			limit: type.number.divisibleBy(1).atLeast(1).atMost(DESKTOP_OFFLINE_SEARCH_MAX),
+			"+": "reject"
+		}),
+		result: type({ entries: offlineEntrySchema.array().atMostLength(DESKTOP_OFFLINE_SEARCH_MAX), "+": "reject" })
+	},
+	offlineSyncNow: { args: noArgs, result: done },
+	offlineRetry: { args: offlineUuidsArgs, result: done },
+	offlineRemoveAll: { args: noArgs, result: done },
+	offlineMissing: { args: offlineUuidArgs, result: done }
+} as const
+
+export const NATIVE_OPS = { ...SYNC_OPS, ...MOUNTS_OPS, ...TRANSFER_OPS, ...OFFLINE_OPS } as const
 
 export type SyncOp = keyof typeof SYNC_OPS
 
 export type MountsOp = keyof typeof MOUNTS_OPS
 
 export type TransfersOp = keyof typeof TRANSFER_OPS
+
+export type OfflineOp = keyof typeof OFFLINE_OPS
 
 export type NativeOp = keyof typeof NATIVE_OPS
 
@@ -807,6 +959,10 @@ export function isMountsOp(op: NativeOp): op is MountsOp {
 
 export function isTransfersOp(op: NativeOp): op is TransfersOp {
 	return Object.hasOwn(TRANSFER_OPS, op)
+}
+
+export function isOfflineOp(op: NativeOp): op is OfflineOp {
+	return Object.hasOwn(OFFLINE_OPS, op)
 }
 
 const transferEventSchema = type({
@@ -845,13 +1001,14 @@ export function opResult<K extends NativeOp>(op: K): (typeof NATIVE_OPS)[K]["res
 	return NATIVE_OPS[op].result
 }
 
-// What a failed call may report: a mounts or transfers call its own codes, an engine call the sync ones.
+// What a failed call may report: a mounts call its own codes, a transfers or offline call the transfer ones, an engine
+// call the sync ones.
 export function opError(op: NativeOp): Type<DesktopSyncError> | Type<DesktopMountsError> | Type<DesktopTransferError> {
 	if (isMountsOp(op)) {
 		return mountsErrorSchema
 	}
 
-	return isTransfersOp(op) ? transferErrorSchema : nativeErrorSchema
+	return isTransfersOp(op) || isOfflineOp(op) ? transferErrorSchema : nativeErrorSchema
 }
 
 const opSchema = type.enumerated(...(Object.keys(NATIVE_OPS) as NativeOp[]))
@@ -992,6 +1149,44 @@ export type NativeAggregate = "idle" | "syncing" | "offline" | "attention"
 // Why the host gave up before it was ready.
 export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "open"
 
+// The offline store's uuids. `snapshot: true` starts a snapshot round (replace everything with `added`), which a large
+// one continues in `snapshot: false` messages; `final: true` ends the round. A delta round is one `final` message.
+export interface NativeOfflineMessage {
+	t: "offline"
+	snapshot: boolean
+	final: boolean
+	status: DesktopOfflineStatus
+	added: DesktopOfflineUuids
+	removed: DesktopOfflineUuids
+}
+
+// Takes the message alone, as specsFit does.
+function offlineUuidsFit(message: { added: DesktopOfflineUuids; removed: DesktopOfflineUuids }): boolean {
+	const { added, removed } = message
+
+	return (
+		added.files.length +
+			added.directories.length +
+			added.roots.length +
+			removed.files.length +
+			removed.directories.length +
+			removed.roots.length <=
+		OFFLINE_UUIDS_MAX
+	)
+}
+
+const offlineMessageSchema = pinned<NativeOfflineMessage>()(
+	type({
+		t: "'offline'",
+		snapshot: "boolean",
+		final: "boolean",
+		status: offlineStatusSchema,
+		added: offlineUuidsSchema,
+		removed: offlineUuidsSchema,
+		"+": "reject"
+	}).narrow(offlineUuidsFit)
+)
+
 // A reply's `value` is checked against `opResult` of the call it answers.
 export type FromNative =
 	| { t: "ready"; pairs: NativePair[]; reset: boolean }
@@ -1004,6 +1199,7 @@ export type FromNative =
 	| { t: "mounts"; status: NativeMountsStatus }
 	| { t: "mountsStats"; stats: DesktopMountsStats }
 	| { t: "transfers"; events: NativeTransferEvent[] }
+	| NativeOfflineMessage
 	| { t: "notification"; target: NativeNotificationTarget; title: string; body: string }
 	| { t: "authRevoked" }
 	| { t: "fatal"; reason: NativeFatalReason }
@@ -1028,6 +1224,7 @@ export const fromNativeSchema = tagged<FromNative>()({
 	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),
 	mountsStats: type({ t: "'mountsStats'", stats: mountsStatsSchema, "+": "reject" }),
 	transfers: type({ t: "'transfers'", events: transferEventSchema.array().atMostLength(TRANSFER_EVENTS_MAX), "+": "reject" }),
+	offline: offlineMessageSchema,
 	notification: type({
 		t: "'notification'",
 		target: notificationTargetSchema,

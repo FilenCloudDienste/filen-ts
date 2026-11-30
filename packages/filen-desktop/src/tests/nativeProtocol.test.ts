@@ -10,7 +10,9 @@ import {
 import { SPEED } from "./nativeFakes.ts"
 import {
 	fromNativeSchema,
+	isOfflineOp,
 	isTransfersOp,
+	markItemSchema,
 	mountsErrorSchema,
 	NATIVE_OPS,
 	type NativeMountsDesired,
@@ -120,6 +122,22 @@ const TRANSFER_ARGS = {
 	transfersReleaseTree: { listingId: LISTING_ID }
 }
 
+const SHARED_DIR_REF = { variant: "AnyDirWithContext.Shared.Dir", value: '{"uuid":"s"}' }
+const MARK_ITEM = { kind: "file", ref: FILE_REF, name: "a.txt", size: 10, parent: null }
+
+const OFFLINE_ARGS = {
+	offlineMark: { items: [{ ...MARK_ITEM, id: TRANSFER_ID }] },
+	offlineCancel: { ids: [TRANSFER_ID] },
+	offlineUnmark: { uuids: [UUID] },
+	offlineItems: {},
+	offlineList: { uuid: UUID },
+	offlineSearch: { query: "a", limit: 500 },
+	offlineSyncNow: {},
+	offlineRetry: { uuids: [UUID] },
+	offlineRemoveAll: {},
+	offlineMissing: { uuid: UUID }
+}
+
 // One valid call per op.
 const ARGS: { [K in NativeOp]: unknown } = {
 	listPairs: {},
@@ -149,7 +167,8 @@ const ARGS: { [K in NativeOp]: unknown } = {
 	setUserIgnore: { text: ".*\n!/.filenignore\n" },
 	defaultIgnore: {},
 	...MOUNTS_ARGS,
-	...TRANSFER_ARGS
+	...TRANSFER_ARGS,
+	...OFFLINE_ARGS
 }
 
 const call = (op: string, args: unknown) => ({ t: "call", id: 7, op, args })
@@ -633,5 +652,167 @@ describe("transfers", () => {
 		const { listIndex: _listIndex, ...entry } = TREE_ENTRY
 
 		expect(accepts(opResult("transfersListTree"), { entries: [entry] })).toBe(false)
+	})
+})
+
+describe("offline", () => {
+	const mark = (items: Record<string, unknown>[]) =>
+		accepts(toNativeSchema, call("offlineMark", { items: items.map(item => ({ id: TRANSFER_ID, ...item })) }))
+	const UUIDS = { files: [], directories: [], roots: [] }
+	const STATUS = { items: 1, errors: 0, totalBytes: 10, syncing: false }
+	const offline = (added: unknown, removed: unknown = UUIDS) => ({
+		t: "offline",
+		snapshot: true,
+		final: true,
+		status: STATUS,
+		added,
+		removed
+	})
+
+	it("accepts one call per offline op", () => {
+		for (const [op, args] of Object.entries(OFFLINE_ARGS)) {
+			expect(accepts(toNativeSchema, call(op, args)), op).toBe(true)
+		}
+	})
+
+	it("offlineMark takes own files, own directories and shared items", () => {
+		expect(mark([MARK_ITEM])).toBe(true)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Dir" } }])).toBe(true)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: SHARED_DIR_REF }])).toBe(true)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: { ...SHARED_DIR_REF, variant: "AnyDirWithContext.Shared.Root" } }])).toBe(true)
+		expect(mark([{ ...MARK_ITEM, ref: { ...FILE_REF, variant: "AnyFile.Shared" }, parent: SHARED_DIR_REF }])).toBe(true)
+		expect(
+			mark([
+				{
+					...MARK_ITEM,
+					ref: { ...FILE_REF, variant: "AnyFile.Shared" },
+					parent: { ...SHARED_DIR_REF, variant: "AnyDirWithContext.Shared.Root" }
+				}
+			])
+		).toBe(true)
+		expect(mark([{ ...MARK_ITEM, ref: { ...FILE_REF, variant: "AnyFile.Shared" } }])).toBe(true)
+	})
+
+	it("offlineMark takes a file inside a shared-with-me directory", () => {
+		expect(mark([{ ...MARK_ITEM, parent: SHARED_DIR_REF }])).toBe(true)
+	})
+
+	it("offlineMark refuses the drive root, linked items and a non-shared parent", () => {
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Root" } }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: { ...DIR_REF, variant: "AnyNormalDir.Root" } }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: DIR_REF }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: { ...DIR_REF, variant: "AnyDirWithContext.Linked.Dir" } }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, ref: { ...FILE_REF, variant: "AnyFile.Linked" } }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, parent: { ...DIR_REF, variant: "AnyDirWithContext.Normal.Dir" } }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, kind: "directory", ref: SHARED_DIR_REF, parent: SHARED_DIR_REF }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, kind: "directory" }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, ref: SHARED_DIR_REF }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, name: "" }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, extra: 1 }])).toBe(false)
+		expect(mark([{ ...MARK_ITEM, id: "1" }])).toBe(false)
+		expect(accepts(toNativeSchema, call("offlineMark", { items: [] }))).toBe(false)
+	})
+
+	it("offlineMark refuses SDK values past 16 MiB, refs and parents together", () => {
+		const big = { variant: "AnyFile.File", value: "x".repeat(8192) }
+		const fits = Array.from({ length: 1024 }, () => ({
+			...MARK_ITEM,
+			ref: big,
+			parent: { ...SHARED_DIR_REF, value: "x".repeat(8192) }
+		}))
+
+		expect(mark(fits)).toBe(true)
+		expect(mark([...fits, MARK_ITEM])).toBe(false)
+	})
+
+	it("markItemSchema checks one bridge item without a row id", () => {
+		expect(accepts(markItemSchema, MARK_ITEM)).toBe(true)
+		expect(accepts(markItemSchema, { ...MARK_ITEM, parent: SHARED_DIR_REF })).toBe(true)
+		expect(accepts(markItemSchema, { ...MARK_ITEM, id: TRANSFER_ID })).toBe(false)
+		expect(accepts(markItemSchema, { ...MARK_ITEM, ref: { ...FILE_REF, variant: "AnyFile.Linked" } })).toBe(false)
+	})
+
+	it("offline ops report transfer errors", () => {
+		expect(opError("offlineMark")).toBe(transferErrorSchema)
+		expect(opError("offlineSearch")).toBe(transferErrorSchema)
+	})
+
+	it("isOfflineOp tells offline ops apart", () => {
+		for (const op of Object.keys(OFFLINE_ARGS) as (keyof typeof OFFLINE_ARGS)[]) {
+			expect(isOfflineOp(op), op).toBe(true)
+			expect(isTransfersOp(op), op).toBe(false)
+		}
+
+		expect(isOfflineOp("offlineItems")).toBe(true)
+		expect(isOfflineOp("transfersStart")).toBe(false)
+		expect(isOfflineOp("listPairs")).toBe(false)
+	})
+
+	it("an offline message holds at most 20 000 uuids", () => {
+		const uuids = (length: number) => Array.from({ length }, () => UUID)
+
+		expect(accepts(fromNativeSchema, offline({ files: uuids(15_000), directories: [], roots: uuids(5000) }))).toBe(true)
+		expect(accepts(fromNativeSchema, offline({ files: uuids(15_000), directories: [], roots: uuids(5001) }))).toBe(false)
+		expect(
+			accepts(
+				fromNativeSchema,
+				offline({ files: uuids(10_000), directories: [], roots: [] }, { files: [], directories: uuids(10_001), roots: [] })
+			)
+		).toBe(false)
+		expect(accepts(fromNativeSchema, offline({ ...UUIDS, files: ["x"] }))).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS), final: undefined })).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS), status: { ...STATUS, extra: 1 } })).toBe(false)
+	})
+
+	it("offlineSearch refuses an empty query and a limit above 500", () => {
+		const search = (args: unknown) => accepts(toNativeSchema, call("offlineSearch", args))
+
+		expect(search({ query: "x".repeat(255), limit: 1 })).toBe(true)
+		expect(search({ query: "", limit: 10 })).toBe(false)
+		expect(search({ query: "x".repeat(256), limit: 10 })).toBe(false)
+		expect(search({ query: "a", limit: 501 })).toBe(false)
+		expect(search({ query: "a", limit: 0 })).toBe(false)
+	})
+
+	it("offline results carry items, entries or missing", () => {
+		const entry = {
+			uuid: UUID,
+			root: UUID,
+			parentUuid: null,
+			kind: "file",
+			name: "a.txt",
+			path: "",
+			size: 10,
+			mime: "text/plain",
+			lastModified: 1762819200000,
+			created: null,
+			timestamp: 1762819200000,
+			color: null,
+			stableUuid: UUID,
+			stored: true
+		}
+		const item = {
+			uuid: UUID,
+			kind: "directory",
+			scope: "shared",
+			name: "d",
+			parentUuid: UUID,
+			markedAt: 1762819200000,
+			state: "error",
+			error: { code: "localFull" },
+			size: 10,
+			files: 2,
+			storedFiles: 1,
+			stableUuid: null
+		}
+
+		expect(accepts(opResult("offlineItems"), { items: [item] })).toBe(true)
+		expect(accepts(opResult("offlineItems"), { items: [{ ...item, state: "paused" }] })).toBe(false)
+		expect(accepts(opResult("offlineList"), { entries: [entry] })).toBe(true)
+		expect(accepts(opResult("offlineList"), { missing: true })).toBe(true)
+		expect(accepts(opResult("offlineList"), { entries: [], missing: true })).toBe(false)
+		expect(accepts(opResult("offlineList"), { entries: [{ ...entry, stored: undefined }] })).toBe(false)
+		expect(accepts(opResult("offlineSearch"), { entries: Array.from({ length: 500 }, () => entry) })).toBe(true)
+		expect(accepts(opResult("offlineSearch"), { entries: Array.from({ length: 501 }, () => entry) })).toBe(false)
 	})
 })

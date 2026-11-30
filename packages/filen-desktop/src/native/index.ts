@@ -5,6 +5,7 @@ import {
 	callIdSchema,
 	type FromNative,
 	isMountsOp,
+	isOfflineOp,
 	isTransfersOp,
 	type MountsOp,
 	type NativeError,
@@ -382,6 +383,13 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		// Transfers run as soon as the client exists, whether or not the engine opened.
 		if (isTransfersCall(message)) {
 			await callTransfers(message)
+
+			return
+		}
+
+		// No offline store runs in this host yet.
+		if (isOfflineOp(message.op)) {
+			reply({ code: "hostUnavailable" })
 
 			return
 		}
