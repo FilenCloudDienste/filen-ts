@@ -101,5 +101,23 @@ export const settingsStorage = {
 	/** Toast in the tab that cleared caches when it is busy and will not reload by itself; paired with a Reload button */
 	storageReloadThisTab: "Caches cleared. Reload to finish.",
 	/** Toast in another open tab after caches were cleared elsewhere, when it is busy; paired with a Reload button */
-	storageReloadOtherTab: "Caches were cleared in another tab. Reload this tab to finish."
+	storageReloadOtherTab: "Caches were cleared in another tab. Reload this tab to finish.",
+	/** Settings > Advanced — desktop app only: title of the group for the files and directories kept on this device to open without a connection (Make available offline) */
+	storageOfflineTitle: "Offline items",
+	/** Settings > Advanced, offline items group — description under the group title */
+	storageOfflineDescription: "Files and directories kept on this device so they open without a connection.",
+	/** Settings > Advanced, offline items group — row title for what the offline items take on this device */
+	storageOfflineStored: "Stored on this device",
+	/** Settings > Advanced, offline items group — the marked items' count and their size on disk; {{size}} is e.g. "2.1 GB" */
+	storageOfflineTotal_one: "{{count}} item · {{size}}",
+	/** Settings > Advanced, offline items group — the marked items' count and their size on disk; {{size}} is e.g. "2.1 GB" */
+	storageOfflineTotal_other: "{{count}} items · {{size}}",
+	/** Settings > Advanced, offline items group — button that removes every offline item and its copy on this device */
+	storageOfflineRemoveAll: "Remove all offline items",
+	/** Settings > Advanced, offline items group — confirm dialog title before removing every offline item */
+	storageOfflineRemoveAllTitle: "Remove all offline items?",
+	/** Settings > Advanced, offline items group — confirm dialog body: only the copies on this device go, the drive keeps the files */
+	storageOfflineRemoveAllBody: "The copies on this device are deleted. Nothing is removed from your drive.",
+	/** Settings > Advanced, offline items group — confirm button of the Remove all dialog */
+	storageOfflineRemove: "Remove"
 } as const

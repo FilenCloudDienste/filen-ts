@@ -287,6 +287,11 @@ export async function unmarkOffline(uuids: readonly string[]): Promise<void> {
 	}
 }
 
+// Removes every marked item and its copy (Settings' Remove all). Local only, so it runs offline too.
+export async function removeAllOffline(): Promise<void> {
+	await runStoreCall(offline => offline.removeAll(), false)
+}
+
 // Re-checks the marked items `uuids` (the Offline section's Retry). Needs the network.
 export async function retryOffline(uuids: readonly string[]): Promise<void> {
 	if (uuids.length > 0) {

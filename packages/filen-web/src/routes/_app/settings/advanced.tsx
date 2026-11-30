@@ -10,6 +10,7 @@ import { VersionRow } from "@/features/settings/components/advanced/versionRow"
 import { ThirdPartyNoticesRow } from "@/features/settings/components/advanced/thirdPartyNoticesRow"
 import { DotFilenRow } from "@/features/settings/components/advanced/dotFilenRow"
 import { StorageCaches } from "@/features/settings/components/storage/storageCaches"
+import { OfflineItems } from "@/features/settings/components/storage/offlineItems"
 import { SettingsGroup, SettingsPage } from "@/features/settings/components/settingsLayout"
 import { routeHead } from "@/lib/head/routeHead"
 import { LOG_RING_MAX } from "@/lib/log"
@@ -54,6 +55,7 @@ function AdvancedPage() {
 				<DotFilenRow />
 			</SettingsGroup>
 			<StorageCaches />
+			<OfflineItems />
 			<SettingsGroup
 				title={t("settingsLogsTitle")}
 				helpId="logs"

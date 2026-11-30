@@ -348,6 +348,13 @@ const APP_HELP_ROWS = [
 		platform: "desktop"
 	},
 	{ id: "cacheOther", section: "advanced", titleKey: "settings:storageOther", descriptionKey: "settings:storageOtherDescription" },
+	{
+		id: "offlineItems",
+		section: "advanced",
+		titleKey: "settings:storageOfflineTitle",
+		descriptionKey: "settings:storageOfflineDescription",
+		platform: "desktop"
+	},
 	{ id: "logs", section: "advanced", titleKey: "settings:settingsLogsTitle", descriptionKey: "settings:settingsLogsDescription" },
 	{
 		id: "thirdPartyNotices",
