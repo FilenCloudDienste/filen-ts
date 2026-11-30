@@ -31,8 +31,9 @@ function memoryJournal(initial: JournalEntry[] = []) {
 	let status: JournalStatus = "ok"
 	let readable = true
 	const journal: OpenJournal = {
-		entries: userId => [...entries.values()].filter(entry => entry.userId === userId),
-		all: () => [...entries.values()],
+		// As the real journal: nothing is known while it is unreadable.
+		entries: userId => (status === "unreadable" ? [] : [...entries.values()].filter(entry => entry.userId === userId)),
+		all: () => (status === "unreadable" ? [] : [...entries.values()]),
 		put: entry => {
 			if (status === "unreadable") {
 				return Promise.reject(codedError("journalUnreadable"))
@@ -81,6 +82,7 @@ function setup(
 	let sessions = 0
 	const dirs = new Map<string, string>()
 	const deleted: string[] = []
+	const warnings: string[] = []
 	const { journal, entries, unreadable } = memoryJournal(options.entries)
 	const settle = (watch: DownloadWatch, target: string) => {
 		const outcome = options.outcome ?? "done"
@@ -150,10 +152,11 @@ function setup(
 		openPath,
 		lstat: file => Promise.resolve(files.get(file) ?? null),
 		platform: options.platform ?? "darwin",
-		now: () => 1_000
+		now: () => 1_000,
+		log: { warn: message => warnings.push(message) }
 	}
 
-	return { deps, startDownload, startStoredDownload, openPath, entries, deleted, files, unreadable }
+	return { deps, startDownload, startStoredDownload, openPath, entries, deleted, files, unreadable, warnings }
 }
 
 function entryOf(overrides: Partial<JournalEntry> = {}): JournalEntry {
@@ -363,6 +366,7 @@ describe("open in app: opening a copy", () => {
 		expect(result).toMatchObject({ ok: false, error: { code: "unknown" } })
 		expect(startDownload).not.toHaveBeenCalled()
 		expect(openPath).not.toHaveBeenCalled()
+		// Refused before any session directory was made: nothing to delete.
 		expect(deleted).toEqual([])
 
 		// A put that rejects after the download.
@@ -374,6 +378,45 @@ describe("open in app: opening a copy", () => {
 		expect(later.openPath).not.toHaveBeenCalled()
 		expect(later.deleted).toHaveLength(1)
 		expect(later.files.size).toBe(0)
+	})
+
+	test("an unreadable journal is read again before a live copy is looked for", async () => {
+		const live = entryOf({ state: "waiting" })
+		const { deps, unreadable, startDownload, openPath } = setup({ entries: [live], existing: [live.path] })
+
+		unreadable(false)
+
+		expect(valueOf(await openCopy(deps, USER, item()))).toEqual(live)
+		expect(startDownload).not.toHaveBeenCalled()
+		expect(openPath).toHaveBeenCalledWith(live.path)
+	})
+
+	test("a reused copy that cannot be read, or lies outside the root, is refused and kept", async () => {
+		const live = entryOf()
+		const denied = setup({ entries: [live], existing: [live.path] })
+
+		denied.deps.lstat = () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }))
+
+		expect(await openCopy(denied.deps, USER, item())).toEqual({ ok: false, error: { code: "localDenied", message: "EACCES" } })
+		expect(denied.entries.get(live.id)).toEqual(live)
+		expect(denied.startDownload).not.toHaveBeenCalled()
+
+		const outside = entryOf({ path: path.resolve("elsewhere", "s-old000", "report.docx") })
+		const moved = setup({ entries: [outside], existing: [outside.path] })
+
+		expect(await openCopy(moved.deps, USER, item())).toMatchObject({ ok: false, error: { code: "invalidItem" } })
+		expect(moved.openPath).not.toHaveBeenCalled()
+		expect(moved.startDownload).not.toHaveBeenCalled()
+	})
+
+	test("a journal remove that fails is logged by id only", async () => {
+		const gone = entryOf()
+		const { deps, warnings } = setup({ entries: [gone] })
+
+		deps.journal.remove = () => Promise.reject(Object.assign(new Error("/secret/path"), { code: "EIO" }))
+
+		expect((await openCopy(deps, USER, item())).ok).toBe(true)
+		expect(warnings).toEqual([`open-in-app: entry ${gone.id} not removed: EIO`])
 	})
 
 	test("an unreadable journal that reads again opens as usual", async () => {

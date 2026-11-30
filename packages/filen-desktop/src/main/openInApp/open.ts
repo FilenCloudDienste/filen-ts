@@ -67,6 +67,8 @@ export interface OpenCopyDeps {
 	lstat(path: string): Promise<CopySnapshot | null>
 	platform: LocalPlatform
 	now(): number
+	// Ids and codes only.
+	log: { warn(message: string): void }
 }
 
 // confirmedExecutable: set by main's IPC handler only once the user confirmed opening an executable.
@@ -134,15 +136,36 @@ export async function openCopy(
 	options: OpenCopyOptions = {}
 ): Promise<DesktopTransferResult<JournalEntry>> {
 	const { journal } = deps
+	const remove = (id: string) =>
+		journal.remove(id).catch((error: unknown) => {
+			deps.log.warn(`open-in-app: entry ${id} not removed: ${errorCode(error)}`)
+		})
+
+	// First: an unreadable journal lists no entries, and a live copy must be found before a second one is made.
+	if (journal.status() === "unreadable" && !(await journal.reload())) {
+		return failed("unknown", "journalUnreadable")
+	}
 
 	for (const entry of journal.entries(userId)) {
 		if (entry.uuid !== item.uuid || entry.state === "stale") {
 			continue
 		}
 
-		if ((await deps.lstat(entry.path)) === null) {
+		if (!isTempSessionFile(deps.root, entry.path)) {
+			return failed("invalidItem", "not an open copy path")
+		}
+
+		let snapshot: CopySnapshot | null
+
+		try {
+			snapshot = await deps.lstat(entry.path)
+		} catch (error) {
+			return failed("localDenied", errorCode(error))
+		}
+
+		if (snapshot === null) {
 			// Deleted on disk: dropped, as a save would.
-			await journal.remove(entry.id).catch(() => undefined)
+			await remove(entry.id)
 
 			continue
 		}
@@ -159,10 +182,6 @@ export async function openCopy(
 
 	if (executable([item.name], options)) {
 		return NOT_CONFIRMED
-	}
-
-	if (journal.status() === "unreadable" && !(await journal.reload())) {
-		return failed("unknown", "journalUnreadable")
 	}
 
 	const id = randomUUID()
@@ -225,7 +244,7 @@ export async function openCopy(
 	const refused = await deps.openPath(target)
 
 	if (refused !== "") {
-		await journal.remove(id).catch(() => undefined)
+		await remove(id)
 		await deps.temp.deleteNow(id)
 
 		return failed("unknown", refused)
