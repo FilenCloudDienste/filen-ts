@@ -20,6 +20,7 @@ import { PhotoGrid } from "@/features/photos/components/photoGrid"
 import { PhotosDensityControls } from "@/features/photos/components/densityControls"
 import { EmptyState } from "@/features/drive/components/emptyState"
 import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -48,7 +49,7 @@ export function PhotosScreen() {
 	const [singleRoot] = roots.length === 1 ? roots : []
 	const isWholeDrive = singleRoot !== undefined && singleRoot === driveRootUuid
 	const namesQuery = useDirectoryNamesQuery(singleRoot !== undefined && !isWholeDrive ? [singleRoot] : [])
-	const { timeline, listedRoots, failures, loadingMore, retry } = usePhotosTimeline(roots)
+	const { timeline, listedRoots, failures, loadingMore, fetchStatus, retry } = usePhotosTimeline(roots)
 	const rootViews = usePhotosRootViews(roots, dialog !== null)
 	// Roots that failed with nothing held while others listed: their photos are missing from what shows.
 	const unreadCount = timeline.status === "success" ? unreadPhotosRootCount(failures, isOnline) : 0
@@ -228,7 +229,10 @@ export function PhotosScreen() {
 			) : null}
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
 				{timeline.status === "pending" || (timeline.status === "success" && timeline.listing.photos.length === 0 && loadingMore) ? (
-					<LoadingState size="lg" />
+					<PendingState
+						fetchStatus={fetchStatus}
+						size="lg"
+					/>
 				) : timeline.status === "error" ? (
 					<EmptyState
 						variant="error"

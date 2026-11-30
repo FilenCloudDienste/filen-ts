@@ -133,8 +133,9 @@ export interface CompressDialogState {
 
 // For the format questions: asked once a page and never refetched. The answers depend on the codec
 // budget this page loaded with, so each query passes `noDiskPersister` itself (its data type is then
-// still inferred from its queryFn).
+// still inferred from its queryFn). Each answers locally (kv, the archive worker), so none waits for the network.
 export const PAGE_QUERY_OPTIONS = {
+	networkMode: "always",
 	staleTime: Infinity,
 	gcTime: Infinity,
 	refetchOnWindowFocus: false,

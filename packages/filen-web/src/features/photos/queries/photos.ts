@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react"
-import { useQueries } from "@tanstack/react-query"
+import { useQueries, type FetchStatus } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
@@ -239,6 +239,8 @@ export interface PhotosTimelineResult {
 	failures: readonly PhotosRootFailure[]
 	// A root's first listing is still being walked while others already show.
 	loadingMore: boolean
+	// "paused" while the timeline is pending only because roots with nothing held wait for the network.
+	fetchStatus: FetchStatus
 	retry: () => void
 }
 
@@ -263,9 +265,10 @@ export function unreadPhotosRootCount(failures: readonly PhotosRootFailure[], is
 }
 
 // Every root's listing (one recursive walk each), merged into the one timeline the grid shows. Pending only until the
-// first root has a listing (or every root failed, or waits for the network: offline, what is held shows at once); a
-// slow root never holds the others back. A late root's photos merge in at their capture positions: the merge orders
-// by capture time with a fixed tie-break (mergePhotosByCaptureDesc), so what already shows keeps its order.
+// first root has a listing (or every root failed); offline, what is held shows at once, and with nothing held the
+// timeline stays pending with fetchStatus "paused" rather than reading as empty. A slow root never holds the others
+// back. A late root's photos merge in at their capture positions: the merge orders by capture time with a fixed
+// tie-break (mergePhotosByCaptureDesc), so what already shows keeps its order.
 export function usePhotosTimeline(roots: readonly string[]): PhotosTimelineResult {
 	const chains = useDirectoryRootChains(roots, roots.length > 1)
 	// A chain not resolved yet (or waiting for the network) keeps its root: walking a nested root once costs less
@@ -290,6 +293,8 @@ export function usePhotosTimeline(roots: readonly string[]): PhotosTimelineResul
 	const listings: PhotosListing[] = []
 	const failures: PhotosRootFailure[] = []
 	let pending = false
+	// A root with nothing held that waits for the network.
+	let waiting = false
 
 	for (let index = 0; index < results.length; index++) {
 		const result = results[index]
@@ -305,14 +310,18 @@ export function usePhotosTimeline(roots: readonly string[]): PhotosTimelineResul
 
 		if (result.status === "error") {
 			failures.push({ rootUuid, error: result.error, held: result.data !== undefined })
-		} else if (result.data === undefined && result.fetchStatus !== "paused") {
-			pending = true
+		} else if (result.data === undefined) {
+			if (result.fetchStatus === "paused") {
+				waiting = true
+			} else {
+				pending = true
+			}
 		}
 	}
 
 	const [firstFailure] = failures
 	const timeline: PhotosTimeline =
-		pending && listings.length === 0
+		listings.length === 0 && (pending || (waiting && firstFailure === undefined))
 			? { status: "pending" }
 			: listings.length === 0 && firstFailure !== undefined
 				? { status: "error", error: firstFailure.error }
@@ -323,6 +332,7 @@ export function usePhotosTimeline(roots: readonly string[]): PhotosTimelineResul
 		listedRoots,
 		failures,
 		loadingMore: pending && listings.length > 0,
+		fetchStatus: pending ? "fetching" : waiting ? "paused" : "idle",
 		retry: () => {
 			for (const result of results) {
 				if (result.status === "error") {

@@ -140,6 +140,8 @@ export function useCatalogTitleQuery(id: string): UseQueryResult<VideoTitleView 
 	return useQuery({
 		queryKey: catalogTitleQueryKey(id),
 		queryFn: () => sdkApi.videoCatalogTitle(id),
+		// The worker's catalog: no request, so it never waits for the network.
+		networkMode: "always",
 		staleTime: Infinity,
 		gcTime: HOME_GC_MS,
 		persister: noDiskPersister

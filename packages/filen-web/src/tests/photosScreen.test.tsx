@@ -71,6 +71,7 @@ function timeline(failures: PhotosTimelineResult["failures"], retry = vi.fn()): 
 		listedRoots: ["a", "b"],
 		failures,
 		loadingMore: false,
+		fetchStatus: "idle",
 		retry
 	}
 }
@@ -133,6 +134,17 @@ describe("the photos screen", () => {
 
 		expect(screen.getByTestId("photo-grid")).toBeTruthy()
 		expect(screen.getByRole("status", { name: "Loading more photos…" })).toBeTruthy()
+	})
+
+	it("a timeline waiting for the network with nothing held says Unavailable offline, not that there are no photos", () => {
+		state.library = { roots: ["a", "b"], loaded: true, readOnly: false, loadFailure: null }
+		state.timeline = { ...timeline([]), timeline: { status: "pending" }, fetchStatus: "paused" }
+
+		render(<PhotosScreen />)
+
+		expect(screen.getByText("Unavailable offline")).toBeTruthy()
+		expect(screen.queryByText("No photos yet")).toBeNull()
+		expect(screen.queryByTestId("photo-grid")).toBeNull()
 	})
 
 	it("no notice when the failed directory still shows what was read earlier", () => {

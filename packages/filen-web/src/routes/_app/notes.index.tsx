@@ -28,5 +28,11 @@ function NotesIndexPage() {
 		}
 	}, [target, navigate])
 
-	return <NoteEditorPane loading={target !== null} />
+	return (
+		<NoteEditorPane
+			loading={target !== null}
+			// Only the list's own wait is offline; a redirect to a held note is not.
+			loadingFetchStatus={notesQuery.isPending ? notesQuery.fetchStatus : "idle"}
+		/>
+	)
 }

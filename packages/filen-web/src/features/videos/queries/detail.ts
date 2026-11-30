@@ -65,6 +65,7 @@ export function useStoredProbesQuery(uuids: readonly string[]): UseQueryResult<R
 			return out
 		},
 		enabled: uuids.length > 0,
+		networkMode: "always",
 		staleTime: 0,
 		persister: noDiskPersister
 	})

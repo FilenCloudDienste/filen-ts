@@ -285,6 +285,17 @@ describe("the photos timeline over several directories", () => {
 		expect(directoryRootChain).not.toHaveBeenCalled()
 	})
 
+	it("offline with nothing held, stays pending and paused instead of reading as an empty timeline", () => {
+		onlineManager.setOnline(false)
+
+		const view = renderHook(() => usePhotosTimeline([PICS, OTHER]), { wrapper })
+
+		expect(view.result.current.timeline.status).toBe("pending")
+		expect(view.result.current.fetchStatus).toBe("paused")
+		expect(view.result.current.loadingMore).toBe(false)
+		expect(listPhotosRecursive).not.toHaveBeenCalled()
+	})
+
 	it("resolves a chain restored from disk again once per session, then reuses it", async () => {
 		// Never resolved this session (chains are page-session state).
 		const restored = testUuid("restored")

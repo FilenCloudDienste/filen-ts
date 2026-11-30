@@ -35,7 +35,7 @@ export interface NoteEditorPaneProps {
 	// True while the note list (which the selected note is resolved from) is still loading.
 	loading?: boolean | undefined
 	// The note list query's, so a list that waits for the connection says so instead of spinning.
-	loadingFetchStatus?: FetchStatus | undefined
+	loadingFetchStatus: FetchStatus
 }
 
 // Focus moves from the editor to the note's own row in the sidebar; with the row filtered out of the
@@ -125,7 +125,7 @@ export function NoteEditorPane({ note, loading, loadingFetchStatus }: NoteEditor
 		if (loading === true) {
 			return (
 				<PendingState
-					fetchStatus={loadingFetchStatus ?? "idle"}
+					fetchStatus={loadingFetchStatus}
 					size="lg"
 				/>
 			)

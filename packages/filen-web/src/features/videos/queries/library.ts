@@ -72,6 +72,7 @@ export function useVideoTitleDetailQuery(id: string, enabled = true): UseQueryRe
 	return useQuery({
 		queryKey: videoTitleDetailQueryKey(id),
 		queryFn: () => runOp<VideoTitleDetail | null>(sdkApi.videoTitleDetail(id)),
+		networkMode: "always",
 		enabled,
 		staleTime: Infinity,
 		persister: noDiskPersister
