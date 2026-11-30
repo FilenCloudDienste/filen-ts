@@ -267,7 +267,13 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Name of the directory in Downloads that edits not saved to Filen are moved to at sign-out. */
 	shellOpenInAppUnsavedDirectory: "Filen unsaved edits",
 	/** Notification after a sign-out moved edits not saved to Filen to shellOpenInAppUnsavedDirectory in Downloads. */
-	shellOpenInAppMovedToDownloads: "Edited files that weren't saved to Filen were moved to Filen unsaved edits in your Downloads."
+	shellOpenInAppMovedToDownloads: "Edited files that weren't saved to Filen were moved to Filen unsaved edits in your Downloads.",
+	/** Dialog title before a file that can run programs (an app, a script, an installer) is opened from Filen. */
+	shellOpenInAppExecutableTitle: "Open {{name}}?",
+	/** Dialog body under shellOpenInAppExecutableTitle. */
+	shellOpenInAppExecutableDetail: "This file can run programs on your computer. Open it only if you trust where it came from.",
+	/** Dialog button under shellOpenInAppExecutableTitle that opens the file. */
+	shellOpenInAppExecutableOpen: "Open"
 } as const
 
 /**
