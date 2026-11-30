@@ -1,0 +1,235 @@
+import { randomUUID } from "node:crypto"
+import path from "node:path"
+import type { DesktopOpenItem, DesktopTransferError, DesktopTransferResult, DesktopTransferStart } from "@filen/shared/desktop"
+import { isExecutableName } from "@filen/shared/executables"
+import { extensionStart } from "@filen/shared/fileExtensions"
+import { localName, type LocalPlatform } from "@filen/shared/localName"
+import { isTempSessionFile } from "../../shared/tempLayout.ts"
+import { errorCode, errorMessage } from "../atomicFile.ts"
+import type { DragTemp } from "../dragOut/temp.ts"
+import type { DownloadSettle, TransfersService } from "../transfers/service.ts"
+import { WATCH_MS } from "./decide.ts"
+import type { CopySnapshot, JournalEntry, OpenJournal } from "./journal.ts"
+
+// Opens a drive file in the default app from a quarantined temp copy the host wrote: one session directory per copy
+// under the open-copies root, the file under its local name, recorded in the journal before the app sees it.
+
+export const OPEN_COPY_WATCH_MS = WATCH_MS
+export const ORPHAN_MAX_AGE_MS = 7 * 86_400_000
+
+// MAX_PATH less its terminating NUL.
+const WIN32_MAX_PATH = 259
+
+// macOS and Linux: beside the journal in userData; Windows: under LOCALAPPDATA, never the roaming userData.
+export function openCopiesRoot(options: { platform: NodeJS.Platform; userData: string; localBase: string }): string {
+	return options.platform === "win32"
+		? path.win32.join(options.localBase, "open-copies")
+		: path.posix.join(options.userData, "open-copies")
+}
+
+function isHighSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff
+}
+
+// localName; on win32 the stem is cut (extension kept while any stem is left) so `dir\name` stays within MAX_PATH.
+export function localCopyName(name: string, dir: string, platform: LocalPlatform): string {
+	const local = localName(name, platform)
+	const budget = WIN32_MAX_PATH - dir.length - 1
+
+	if (platform !== "win32" || local.length <= budget) {
+		return local
+	}
+
+	const extension = extensionStart(local)
+	const tail = extension === -1 || local.length - extension >= budget ? "" : local.slice(extension)
+	const base = tail === "" ? local : local.slice(0, extension)
+
+	for (let end = budget - tail.length; ; end--) {
+		const cut = end > 0 && isHighSurrogate(base.charCodeAt(end - 1)) ? end - 1 : end
+		// Again through localName: a cut can end in a dot or space, or leave a device stem.
+		const result = localName(base.slice(0, Math.max(cut, 0)) + tail, "win32")
+
+		if (result.length <= budget || cut <= 0) {
+			return result
+		}
+	}
+}
+
+export interface OpenCopyDeps {
+	// The open-copies root every session directory of `temp` lives in.
+	root: string
+	temp: Pick<DragTemp, "sessionDir" | "deleteNow">
+	transfers: Pick<TransfersService, "startDownload" | "startStoredDownload">
+	journal: OpenJournal
+	// Electron's shell.openPath: "" once opened, else why not.
+	openPath(path: string): Promise<string>
+	// null only when gone; regular files only (readSnapshot).
+	lstat(path: string): Promise<CopySnapshot | null>
+	platform: LocalPlatform
+	now(): number
+}
+
+// confirmedExecutable: set by main's IPC handler only once the user confirmed opening an executable.
+export interface OpenCopyOptions {
+	confirmedExecutable?: boolean
+}
+
+function failed(code: DesktopTransferError["code"], message: string): { ok: false; error: DesktopTransferError } {
+	return { ok: false, error: { code, message } }
+}
+
+const NOT_CONFIRMED = failed("invalidItem", "executable not confirmed")
+
+// Asked before every open, whatever the page said: by the cloud name and by the name the OS opens.
+function executable(names: readonly string[], options: OpenCopyOptions): boolean {
+	return options.confirmedExecutable !== true && names.some(isExecutableName)
+}
+
+// Resolves with the row's settle; a refused start answers at once.
+async function download(deps: OpenCopyDeps, item: DesktopOpenItem, target: string): Promise<DesktopTransferResult<null>> {
+	let settled: (settle: DownloadSettle) => void = () => undefined
+	const settle = new Promise<DownloadSettle>(resolve => {
+		settled = resolve
+	})
+	const watch = {
+		onSettled: (row: DownloadSettle) => {
+			settled(row)
+		}
+	}
+	const started: DesktopTransferResult<DesktopTransferStart> =
+		item.file === null
+			? await deps.transfers.startStoredDownload({ uuid: item.uuid, name: item.name, size: item.size, target, watch })
+			: await deps.transfers.startDownload({
+					items: [{ kind: "file", ref: item.file, name: item.name, size: item.size }],
+					destination: { kind: "exact", path: target, conflict: "replace" },
+					origin: "open",
+					revealable: false,
+					watch
+				})
+
+	if (!started.ok) {
+		return started
+	}
+
+	if (started.value.status !== "started") {
+		return failed("interrupted", "cancelled")
+	}
+
+	const row = await settle
+
+	if (row.outcome === "done") {
+		return { ok: true, value: null }
+	}
+
+	return row.outcome === "cancelled" ? failed("interrupted", "cancelled") : { ok: false, error: row.error ?? { code: "unknown" } }
+}
+
+// Reopens the user's live copy of `item.uuid` (an unsynced change included), else downloads a fresh one, records it
+// (watching when it can be saved back) and opens it. The journal must take the entry first: a copy whose saves could
+// not be followed is never opened.
+export async function openCopy(
+	deps: OpenCopyDeps,
+	userId: string,
+	item: DesktopOpenItem,
+	options: OpenCopyOptions = {}
+): Promise<DesktopTransferResult<JournalEntry>> {
+	const { journal } = deps
+
+	for (const entry of journal.entries(userId)) {
+		if (entry.uuid !== item.uuid || entry.state === "stale") {
+			continue
+		}
+
+		if ((await deps.lstat(entry.path)) === null) {
+			// Deleted on disk: dropped, as a save would.
+			await journal.remove(entry.id).catch(() => undefined)
+
+			continue
+		}
+
+		if (executable([item.name, path.basename(entry.path)], options)) {
+			return NOT_CONFIRMED
+		}
+
+		// A refusal keeps the copy: it may hold an edit not uploaded yet.
+		const refused = await deps.openPath(entry.path)
+
+		return refused === "" ? { ok: true, value: entry } : failed("unknown", refused)
+	}
+
+	if (executable([item.name], options)) {
+		return NOT_CONFIRMED
+	}
+
+	if (journal.status() === "unreadable" && !(await journal.reload())) {
+		return failed("unknown", "journalUnreadable")
+	}
+
+	const id = randomUUID()
+	let dir: string
+
+	try {
+		dir = await deps.temp.sessionDir(id)
+	} catch (error) {
+		return failed("localDenied", errorMessage(error))
+	}
+
+	const target = path.join(dir, localCopyName(item.name, dir, deps.platform))
+
+	if (!isTempSessionFile(deps.root, target) || executable([path.basename(target)], options)) {
+		await deps.temp.deleteNow(id)
+
+		return failed("invalidItem", "not an open copy path")
+	}
+
+	const downloaded = await download(deps, item, target)
+
+	if (!downloaded.ok) {
+		await deps.temp.deleteNow(id)
+
+		return downloaded
+	}
+
+	const opened = await deps.lstat(target).catch(() => null)
+
+	if (opened === null) {
+		await deps.temp.deleteNow(id)
+
+		return failed("localMissing", "the copy is gone")
+	}
+
+	const entry: JournalEntry = {
+		id,
+		userId,
+		path: target,
+		sessionId: id,
+		uuid: item.uuid,
+		stableUuid: item.stableUuid,
+		name: item.name,
+		writable: item.writable,
+		openedAt: deps.now(),
+		opened,
+		uploaded: null,
+		state: item.writable && item.stableUuid !== null ? "watching" : "idle",
+		attention: null
+	}
+
+	try {
+		await journal.put(entry)
+	} catch (error) {
+		await deps.temp.deleteNow(id)
+
+		return failed("unknown", errorCode(error))
+	}
+
+	const refused = await deps.openPath(target)
+
+	if (refused !== "") {
+		await journal.remove(id).catch(() => undefined)
+		await deps.temp.deleteNow(id)
+
+		return failed("unknown", refused)
+	}
+
+	return { ok: true, value: entry }
+}

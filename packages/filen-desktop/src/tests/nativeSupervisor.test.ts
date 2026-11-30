@@ -103,6 +103,7 @@ function harness(read: SessionRead = { status: "present", blob: SESSION_OF("1") 
 		macAddonPath: () => "/app/native/filen-mac.node",
 		dirFor: (userId: string) => Promise.resolve(`/data/sync-engine/${userId}`),
 		offlineDirFor: vi.fn<NativeSupervisorDeps["offlineDirFor"]>((userId: string) => Promise.resolve(`/data/offline/${userId}`)),
+		openCopiesDir: "/data/open-copies",
 		holdRemotes: () => Promise.resolve(["7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"]),
 		demand: vi.fn<NativeSupervisorDeps["demand"]>(() => Promise.resolve(true)),
 		speed: vi.fn<NativeSupervisorDeps["speed"]>(() => Promise.resolve(SPEED)),
@@ -196,7 +197,8 @@ describe("createNativeSupervisor", () => {
 			holdRemotes: ["7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"],
 			macAddonPath: "/app/native/filen-mac.node",
 			speed: SPEED,
-			offlineDir: "/data/offline/1"
+			offlineDir: "/data/offline/1",
+			openCopiesDir: "/data/open-copies"
 		})
 		expect(supervisor.state()).toEqual({ state: "starting" })
 

@@ -53,6 +53,7 @@ function init(overrides: Record<string, unknown> = {}) {
 		macAddonPath: null,
 		speed: SPEED,
 		offlineDir: offlineDir,
+		openCopiesDir: path.resolve("open-copies"),
 		...overrides
 	}
 }

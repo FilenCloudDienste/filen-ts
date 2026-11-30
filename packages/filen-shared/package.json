@@ -55,6 +55,7 @@
 		"./byteRange": "./src/byteRange.ts",
 		"./inlineContentType": "./src/inlineContentType.ts",
 		"./executables": "./src/executables.ts",
+		"./fileExtensions": "./src/fileExtensions.ts",
 		"./driveKeepBoth": "./src/driveKeepBoth.ts"
 	},
 	"scripts": {

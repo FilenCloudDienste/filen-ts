@@ -290,6 +290,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				fs: commitFs,
 				quarantine: quarantineFor(message.macAddonPath),
 				offline: offline?.engine.exporter() ?? null,
+				openCopiesDir: message.openCopiesDir,
 				offlineFile:
 					offline === null
 						? null

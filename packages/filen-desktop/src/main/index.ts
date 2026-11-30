@@ -150,6 +150,7 @@ import { registerOfflineIpc } from "./offline/ipc.ts"
 import { offlineRoot } from "./offline/paths.ts"
 import { nodeOfflineFs, type OfflineRouteDeps } from "./offline/route.ts"
 import { createOfflineService } from "./offline/service.ts"
+import { openCopiesRoot } from "./openInApp/open.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
@@ -328,6 +329,8 @@ const cloudFilesPaths = cloudFilesDirs({
 })
 // Offline: one store per user (offline.db and the stored copies), never in the roaming profile on Windows.
 const offlineStoreRoot = offlineRoot({ platform: PLATFORM, userData: userDataPath, localBase: cloudFilesPaths.localBase })
+// Open in default app: one session directory per temp copy, never in the roaming profile on Windows.
+const openCopiesDir = openCopiesRoot({ platform: PLATFORM, userData: userDataPath, localBase: cloudFilesPaths.localBase })
 
 // What a sign-out deletes (signOut.ts). Its steps run only once startup has finished.
 const signOutFlow = createSignOut({
@@ -668,6 +671,7 @@ const nativeSupervisor = createNativeSupervisor({
 	macAddonPath: () => macAddonPath(nativeFiles),
 	dirFor: engineDir,
 	offlineDirFor,
+	openCopiesDir,
 	holdRemotes: async userId => heldRemotes((await syncStoreFor(userId)).get()),
 	demand: userId =>
 		anyDemand([
@@ -825,6 +829,7 @@ const offlineService = createOfflineService({
 // per app identity.
 const dragTemp = createDragTemp({
 	root: path.join(userDataPath, "drag-out"),
+	label: "drag-out",
 	uid: process.getuid?.() ?? null,
 	now: Date.now,
 	setTimer: (run, ms) => startTimer(run, ms, { unref: true }),

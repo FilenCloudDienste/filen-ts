@@ -90,6 +90,8 @@ export interface NativeSupervisorDeps {
 	dirFor(userId: string): Promise<string>
 	// The user's offline store directory, created owner-only.
 	offlineDirFor(userId: string): Promise<string>
+	// The open-copies root (every user's; main confines each copy to a session directory of it).
+	openCopiesDir: string
 	// The remote roots of the user's pairs main holds back, paused before the host starts any watch.
 	holdRemotes(userId: string): Promise<string[]>
 	// The user has work for the host: sync pairs or mounts, or old ones waiting to be imported.
@@ -476,7 +478,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			holdRemotes,
 			macAddonPath: deps.macAddonPath(),
 			speed: latestSpeed ?? storedSpeed,
-			offlineDir
+			offlineDir,
+			openCopiesDir: deps.openCopiesDir
 		})
 
 		if (notifications !== null) {

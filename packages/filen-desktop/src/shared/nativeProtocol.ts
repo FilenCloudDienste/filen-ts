@@ -1101,6 +1101,8 @@ export interface NativeInit {
 	speed: DesktopSpeed
 	// The user's offline store directory, which main created.
 	offlineDir: string
+	// The open-copies root: downloadStored writes only into its session directories.
+	openCopiesDir: string
 }
 
 // The text the host's chat and contact notifications need, in the UI language (main's shell strings).
@@ -1146,6 +1148,7 @@ const initSchema = pinned<NativeInit>()(
 		macAddonPath: localPathSchema.or("null"),
 		speed: speedSchema,
 		offlineDir: localPathSchema,
+		openCopiesDir: localPathSchema,
 		"+": "reject"
 	})
 )

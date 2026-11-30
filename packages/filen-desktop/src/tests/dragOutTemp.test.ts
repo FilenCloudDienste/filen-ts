@@ -25,6 +25,7 @@ function deps(overrides: Partial<DragTempDeps> = {}): DragTempDeps & { warnings:
 
 	return {
 		root,
+		label: "drag-out",
 		uid: process.getuid?.() ?? null,
 		now: () => Date.now(),
 		setTimer: (run, ms) => {
@@ -51,6 +52,26 @@ async function aged(dir: string, ms: number): Promise<void> {
 }
 
 describe("drag temp", () => {
+	it("temp errors carry the root's label", async () => {
+		const temp = createDragTemp(deps({ label: "open-in-app" }))
+
+		await expect(temp.makeDirectories("one", ["a"])).rejects.toThrow(/^open-in-app: /)
+
+		temp.removeAllSync()
+		await expect(temp.sessionDir("one")).rejects.toThrow(/^open-in-app: quitting/)
+
+		await writeFile(root, "")
+		await expect(createDragTemp(deps({ label: "open-in-app" })).sessionDir("one")).rejects.toThrow(/^open-in-app: /)
+	})
+
+	it("a missing parent of the root is made", async () => {
+		root = path.join(base, "local", "open-copies")
+
+		const dir = await createDragTemp(deps()).sessionDir("one")
+
+		expect(path.dirname(dir)).toBe(root)
+	})
+
 	it.skipIf(!posix)("session directories are 0700, under a 0700 root", async () => {
 		const temp = createDragTemp(deps())
 		const dir = await temp.sessionDir("one")

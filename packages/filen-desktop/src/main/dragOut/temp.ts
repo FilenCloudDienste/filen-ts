@@ -1,10 +1,12 @@
 import { lstatSync, rmSync, type Stats } from "node:fs"
 import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises"
 import path from "node:path"
+import { TEMP_SESSION_NAME, TEMP_SESSION_PREFIX } from "../../shared/tempLayout.ts"
 import { errorCode, errorMessage } from "../atomicFile.ts"
 
 // Where drag-out copies live until the OS has them: one directory per session under a root in userData (per app
 // identity, so "Filen Dev" and "Filen" never share one), never in a shared temp directory another user can write.
+// Open-in-app copies use the same, under their own root and label.
 // The root is lstat-checked before each use, and only `s-` session directories, lstat-checked themselves, are removed.
 
 export interface DragTemp {
@@ -25,8 +27,10 @@ export interface DragTemp {
 }
 
 export interface DragTempDeps {
-	// join(app.getPath("userData"), "drag-out")
+	// join(app.getPath("userData"), "drag-out"), or the open-copies root
 	root: string
+	// What every error and log line starts with: "drag-out", "open-in-app".
+	label: string
 	// Our uid (POSIX); null on Windows, where owner and mode are not checked.
 	uid: number | null
 	now(): number
@@ -34,13 +38,8 @@ export interface DragTempDeps {
 	log: { warn(message: string): void }
 }
 
-const SESSION_PREFIX = "s-"
-
-// mkdtemp appends six characters.
-const SESSION_NAME = /^s-[A-Za-z0-9]{6}$/
-
 export function createDragTemp(deps: DragTempDeps): DragTemp {
-	const { root, uid, log } = deps
+	const { root, uid, label, log } = deps
 	// This run's session directories by session id: being made, and made (what the synchronous quit removes).
 	const dirs = new Map<string, Promise<string>>()
 	const made = new Map<string, string>()
@@ -67,12 +66,13 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 				return false
 			}
 
-			await mkdir(root, { mode: 0o700 })
+			// Its parent too: the Windows open-copies root sits under LOCALAPPDATA, made by whoever writes there first.
+			await mkdir(root, { recursive: true, mode: 0o700 })
 			stats = await lstat(root)
 		}
 
 		if (!ours(stats)) {
-			throw new Error(`drag-out: ${root} is not a private directory of ours`)
+			throw new Error(`${label}: ${root} is not a private directory of ours`)
 		}
 
 		return true
@@ -94,7 +94,7 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 			}
 		} catch (error) {
 			// Kept for removeAllSync (a file the OS still holds open).
-			log.warn(`drag-out: session temp not removed: ${errorMessage(error)}`)
+			log.warn(`${label}: session temp not removed: ${errorMessage(error)}`)
 		}
 	}
 
@@ -120,19 +120,19 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 	return {
 		sessionDir: id => {
 			if (stopped) {
-				return Promise.reject(new Error("drag-out: quitting"))
+				return Promise.reject(new Error(`${label}: quitting`))
 			}
 
 			let pending = dirs.get(id)
 
 			if (pending === undefined) {
 				const created = checkedRoot(true)
-					.then(() => mkdtemp(path.join(root, SESSION_PREFIX)))
+					.then(() => mkdtemp(path.join(root, TEMP_SESSION_PREFIX)))
 					.then(dir => {
 						if (stopped) {
 							rmSync(dir, { recursive: true, force: true })
 
-							throw new Error("drag-out: quitting")
+							throw new Error(`${label}: quitting`)
 						}
 
 						if (dirs.get(id) === created) {
@@ -157,7 +157,7 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 			const dir = made.get(id)
 
 			if (dir === undefined) {
-				throw new Error("drag-out: no session directory")
+				throw new Error(`${label}: no session directory`)
 			}
 
 			for (const relativePath of relativePaths) {
@@ -189,7 +189,7 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 					const dir = path.join(root, entry.name)
 
 					// A symlink is not a directory here.
-					if (!entry.isDirectory() || !SESSION_NAME.test(entry.name) || own.has(dir)) {
+					if (!entry.isDirectory() || !TEMP_SESSION_NAME.test(entry.name) || own.has(dir)) {
 						continue
 					}
 
@@ -200,11 +200,11 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 							await rm(dir, { recursive: true, force: true })
 						}
 					} catch (error) {
-						log.warn(`drag-out: ${dir} not swept: ${errorMessage(error)}`)
+						log.warn(`${label}: ${dir} not swept: ${errorMessage(error)}`)
 					}
 				}
 			} catch (error) {
-				log.warn(`drag-out: temp not swept: ${errorMessage(error)}`)
+				log.warn(`${label}: temp not swept: ${errorMessage(error)}`)
 			}
 		},
 		removeAll: async () => {
@@ -220,10 +220,10 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 					if (ours(lstatSync(dir))) {
 						rmSync(dir, { recursive: true, force: true })
 					} else {
-						log.warn(`drag-out: ${dir} is not ours; not removed`)
+						log.warn(`${label}: ${dir} is not ours; not removed`)
 					}
 				} catch (error) {
-					log.warn(`drag-out: ${dir} not removed: ${errorMessage(error)}`)
+					log.warn(`${label}: ${dir} not removed: ${errorMessage(error)}`)
 				}
 			}
 

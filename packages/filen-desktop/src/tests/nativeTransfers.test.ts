@@ -114,6 +114,7 @@ function setup(
 		quarantine,
 		offline: options.offline ?? null,
 		offlineFile: options.offlineFile ?? null,
+		openCopiesDir: path.resolve("open"),
 		platform: options.platform ?? "darwin",
 		post: message => {
 			posts.push(message)
@@ -1543,6 +1544,32 @@ describe("transfer registry: offline file downloads", () => {
 		expect(state.files).toEqual(new Set([path.join(STORE, FILE_UUID)]))
 	})
 
+	it("downloadStored outside an open-copies session directory fails invalidItem", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, copyRange, state, registry, settled, quarantine } = setup({ offlineFile })
+
+		state.files.add(path.join(STORE, FILE_UUID))
+		state.sizes.set(path.join(STORE, FILE_UUID), 10)
+
+		for (const target of [
+			path.resolve("open", "a.txt"),
+			path.resolve("open", "s-abc123", "deeper", "a.txt"),
+			path.resolve("elsewhere", "s-abc123", "a.txt"),
+			path.resolve("open", "s-abc123", "..", "..", "a.txt"),
+			path.resolve("open", "x-abc123", "a.txt")
+		]) {
+			registry.start([{ id: ID, t: "downloadStored", uuid: FILE_UUID, path: target }])
+			await round()
+
+			expect(settled(), target).toMatchObject({ outcome: "error", error: { code: "invalidItem" } })
+		}
+
+		expect(copyRange).not.toHaveBeenCalled()
+		expect(client.calls).toEqual([])
+		expect(offlineFile.path).not.toHaveBeenCalled()
+		expect(quarantine.mark).not.toHaveBeenCalled()
+	})
+
 	it("downloadStored without a store fails invalidItem", async () => {
 		const { client, copyRange, registry, settled } = setup({ offlineFile: null })
 
@@ -1652,7 +1679,8 @@ describe("native host", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
-			offlineDir
+			offlineDir,
+			openCopiesDir: path.join(offlineDir, "open-copies")
 		})
 		await flush()
 		send({ t: "call", id: 1, op: "transfersStart", args: { specs: [downloadFile()] } })

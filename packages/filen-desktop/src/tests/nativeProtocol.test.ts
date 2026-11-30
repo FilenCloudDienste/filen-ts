@@ -195,7 +195,8 @@ describe("toNativeSchema", () => {
 				holdRemotes: [UUID],
 				macAddonPath: "/app/native/filen-mac.node",
 				speed: SPEED,
-				offlineDir: "/data/offline/1"
+				offlineDir: "/data/offline/1",
+				openCopiesDir: "/data/open-copies"
 			})
 		).toBe(true)
 		expect(
@@ -208,7 +209,8 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: null,
 				speed: SPEED,
-				offlineDir: "/data/offline/1"
+				offlineDir: "/data/offline/1",
+				openCopiesDir: "/data/open-copies"
 			})
 		).toBe(true)
 		expect(accepts(toNativeSchema, { t: "subscribe", overview: true, mounts: false })).toBe(true)
@@ -247,7 +249,8 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: null,
 				speed: SPEED,
-				offlineDir: "/data/offline/1"
+				offlineDir: "/data/offline/1",
+				openCopiesDir: "/data/open-copies"
 			})
 		).toBe(false)
 		expect(
@@ -260,7 +263,8 @@ describe("toNativeSchema", () => {
 				holdRemotes: ["/x"],
 				macAddonPath: null,
 				speed: SPEED,
-				offlineDir: "/data/offline/1"
+				offlineDir: "/data/offline/1",
+				openCopiesDir: "/data/open-copies"
 			})
 		).toBe(false)
 		expect(accepts(toNativeSchema, { t: "init", addonPath: "/a", dir: "/d", session: "{}", logLevel: "Trace" })).toBe(false)
@@ -277,7 +281,8 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: "",
 				speed: SPEED,
-				offlineDir: "/data/offline/1"
+				offlineDir: "/data/offline/1",
+				openCopiesDir: "/data/open-copies"
 			})
 		).toBe(false)
 	})
@@ -311,13 +316,14 @@ describe("toNativeSchema", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
-			offlineDir: "/data/offline/1"
+			offlineDir: "/data/offline/1",
+			openCopiesDir: "/data/open-copies"
 		}
 
 		expect(accepts(toNativeSchema, withoutSpeed)).toBe(false)
 	})
 
-	it("init requires the offline directory", () => {
+	it("init requires the offline and open-copies directories", () => {
 		const init = {
 			t: "init",
 			addonPath: "/app/native/sdk-rs.node",
@@ -327,7 +333,8 @@ describe("toNativeSchema", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
-			offlineDir: "/data/offline/1"
+			offlineDir: "/data/offline/1",
+			openCopiesDir: "/data/open-copies"
 		}
 		const { offlineDir: _omitted, ...withoutOfflineDir } = init
 
@@ -336,6 +343,11 @@ describe("toNativeSchema", () => {
 		expect(accepts(toNativeSchema, { ...init, offlineDir: "" })).toBe(false)
 		expect(accepts(toNativeSchema, { ...init, offlineDir: "/data/off\0line" })).toBe(false)
 		expect(accepts(toNativeSchema, { ...init, offlineDir: null })).toBe(false)
+
+		const { openCopiesDir: _dropped, ...withoutOpenCopies } = init
+
+		expect(toNativeSchema(withoutOpenCopies)).toBeInstanceOf(type.errors)
+		expect(accepts(toNativeSchema, { ...init, openCopiesDir: "" })).toBe(false)
 	})
 
 	it("relPath rejects NUL and > 4096", () => {

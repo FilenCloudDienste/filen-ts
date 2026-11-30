@@ -23,6 +23,7 @@ import {
 	transferIdSchema,
 	type TransfersOp
 } from "../shared/nativeProtocol.ts"
+import { isTempSessionFile } from "../shared/tempLayout.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
 import { type CopyRange, CopySourceUnusable } from "./copyRange.ts"
 import type { OfflineExporter } from "./offline/export.ts"
@@ -196,6 +197,8 @@ export function createTransferRegistry(
 		offlineFile: { path(uuid: string): string; missing(uuid: string): void } | null
 		// Serves downloadOfflineDirectory from the offline store; null without one (then it is a downloadDirectory).
 		offline: OfflineExporter | null
+		// downloadStored writes only to <openCopiesDir>/s-XXXXXX/<name>.
+		openCopiesDir: string
 		platform: NodeJS.Platform
 		post(message: FromNative): void
 		onAuthFailed(): void
@@ -739,6 +742,10 @@ export function createTransferRegistry(
 			}
 			case "downloadStored": {
 				const offlineFile = deps.offlineFile
+
+				if (!isTempSessionFile(deps.openCopiesDir, spec.path)) {
+					throw new TransferCommitError("invalidItem", "not an open copy path")
+				}
 
 				if (offlineFile === null) {
 					throw new TransferCommitError("invalidItem", "no offline store")
