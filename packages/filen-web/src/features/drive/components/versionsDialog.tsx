@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Badge } from "@/components/ui/badge"
 import { Spinner } from "@/components/ui/spinner"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { cn } from "@filen/shared"
 import { EmptyMessage } from "@/components/emptyMessage"
 import { LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
@@ -222,7 +222,8 @@ export function VersionsDialog({ file, onClose }: VersionsDialogProps) {
 					</div>
 				) : null}
 				{versionsQuery.status === "pending" ? (
-					<LoadingState
+					<PendingState
+						fetchStatus={versionsQuery.fetchStatus}
 						size="md"
 						className="min-h-20"
 					/>

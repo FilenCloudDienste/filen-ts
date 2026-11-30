@@ -14,7 +14,7 @@ import { useNowMinute } from "@/lib/useNowMinute"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { ResizableSidebarPanel } from "@/features/shell/components/sidebarPanel"
@@ -54,7 +54,8 @@ export function PlaylistsSidebar() {
 					</TooltipIconButton>
 				</div>
 				{playlistsQuery.status === "pending" ? (
-					<LoadingState
+					<PendingState
+						fetchStatus={playlistsQuery.fetchStatus}
 						size="sm"
 						className="py-4"
 					/>

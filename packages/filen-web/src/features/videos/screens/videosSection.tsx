@@ -5,7 +5,7 @@ import { videosSection } from "@/features/videos/lib/libraryView.logic"
 import type { GridSource } from "@/features/videos/lib/videoGrid.logic"
 import { VideoGrid } from "@/features/videos/components/videoGrid"
 import { VideosLoadError } from "@/features/videos/screens/videosHome"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 
 // A library view (Movies, Shows, Other, one directory) under the shared header: its grid.
 export function VideosSectionScreen() {
@@ -16,7 +16,12 @@ export function VideosSectionScreen() {
 	const section = videosSection(pathname)
 
 	if (configQuery.status === "pending") {
-		return <LoadingState size="lg" />
+		return (
+			<PendingState
+				fetchStatus={configQuery.fetchStatus}
+				size="lg"
+			/>
+		)
 	}
 
 	if (configQuery.status === "error") {

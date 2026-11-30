@@ -11,7 +11,7 @@ const SIZE_CLASS: Record<"sm" | "md" | "lg", string> = {
 // and the label, so the wrapper stays role-less (a second live region announces twice). `className`
 // reserves a minimum height where the parent sizes to its content, or overrides the color the spinner
 // inherits.
-export function LoadingState({ size, className }: { size: "sm" | "md" | "lg"; className?: string }) {
+export function LoadingState({ size, className }: { size: "sm" | "md" | "lg"; className?: string | undefined }) {
 	return (
 		<div className={cn("flex h-full min-h-0 w-full flex-1 items-center justify-center self-stretch text-muted-foreground", className)}>
 			<Spinner className={SIZE_CLASS[size]} />

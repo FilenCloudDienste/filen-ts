@@ -29,6 +29,7 @@ export function FileLinkView({ uuid, linkKey }: { uuid: string; linkKey: string 
 		return (
 			<LinkAccessGate
 				access={access}
+				fetchStatus={query.fetchStatus}
 				onRetry={() => {
 					void query.refetch()
 				}}
@@ -49,7 +50,7 @@ export function FileLinkView({ uuid, linkKey }: { uuid: string; linkKey: string 
 	}
 
 	if (query.data === undefined) {
-		return <PublicLinkLoading />
+		return <PublicLinkLoading fetchStatus={query.fetchStatus} />
 	}
 
 	const item = linkedFileIntoDriveItem(query.data)

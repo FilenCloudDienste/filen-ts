@@ -76,7 +76,7 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Kbd } from "@/lib/keymap/kbd"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { ListFilterInput } from "@/components/listFilterInput"
 import { SidebarNotice } from "@/components/sidebarNotice"
 import { BULK_BAR_MIN_SELECTION } from "@/components/selectionActionBar"
@@ -678,7 +678,12 @@ export function NotesSidebar() {
 	// Null while listing; NotesSidebarList renders the rows then.
 	function renderFallback(): ReactNode {
 		if (activeQuery.isPending) {
-			return <LoadingState size="md" />
+			return (
+				<PendingState
+					fetchStatus={activeQuery.fetchStatus}
+					size="md"
+				/>
+			)
 		}
 
 		if (activeQuery.isError) {

@@ -26,6 +26,7 @@ function NoteDetailPage() {
 		<NoteEditorPane
 			note={note}
 			loading={notesQuery.isPending}
+			loadingFetchStatus={notesQuery.fetchStatus}
 		/>
 	)
 }

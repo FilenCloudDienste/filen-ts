@@ -48,6 +48,9 @@ export function StorageMeter() {
 					className={BLOCK_HEIGHT}
 					aria-hidden="true"
 				/>
+			) : accountQuery.fetchStatus === "paused" ? (
+				// The meter's own height: the full offline state would not fit the sidebar footer.
+				<p className={`${BLOCK_HEIGHT} flex items-center text-xs text-muted-foreground`}>{t("unavailableOffline")}</p>
 			) : (
 				<LoadingState
 					size="sm"

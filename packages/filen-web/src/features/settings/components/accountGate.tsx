@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { useAccountQuery, type AccountQuerySuccess } from "@/queries/account"
 import { SettingsPage } from "@/features/settings/components/settingsLayout"
 import { Button } from "@/components/ui/button"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage } from "@/components/emptyMessage"
 
 // A settings page whose rows all read the account. Each row still reads useAccountQuery (the shared
@@ -48,7 +48,10 @@ export function AccountGate({
 					</Button>
 				</EmptyMessage>
 			) : (
-				<LoadingState size="lg" />
+				<PendingState
+					fetchStatus={accountQuery.fetchStatus}
+					size="lg"
+				/>
 			)}
 		</SettingsPage>
 	)

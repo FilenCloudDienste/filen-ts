@@ -19,14 +19,16 @@ export interface AddToPlaylistEntriesProps {
 }
 
 export function AddToPlaylistEntries({ family, items, onNewPlaylist }: AddToPlaylistEntriesProps) {
-	const { t } = useTranslation("drive")
+	const { t } = useTranslation(["drive", "common"])
 	const query = usePlaylistsQuery()
 	const { Item, Separator } = family
 	const playlists = query.data?.flatMap(entry => (entry.status === "ok" ? [entry.playlist] : [])) ?? []
 
 	return (
 		<>
-			{query.status === "pending" ? (
+			{query.status === "pending" && query.fetchStatus === "paused" ? (
+				<Item disabled>{t("common:unavailableOffline")}</Item>
+			) : query.status === "pending" ? (
 				<div className="flex h-7 items-center justify-center text-muted-foreground">
 					<Spinner className="size-3.5" />
 				</div>

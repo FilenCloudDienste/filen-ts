@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next"
 import { singleOrCountKey } from "@/lib/i18n"
 import { toast } from "sonner"
 import { defaultRangeExtractor, elementScroll, useVirtualizer, type Range, type VirtualizerOptions } from "@tanstack/react-virtual"
+import type { FetchStatus } from "@tanstack/react-query"
 import { MoreHorizontalIcon, ArrowDownIcon, AlertCircleIcon, MessagesSquareIcon } from "lucide-react"
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
 import type { BlockedUsers } from "@filen/shared"
@@ -82,7 +83,7 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Kbd } from "@/lib/keymap/kbd"
 import { Spinner } from "@/components/ui/spinner"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage } from "@/components/emptyMessage"
 import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
@@ -301,6 +302,8 @@ interface ThreadListProps {
 	messageKeys: ReadonlySet<string>
 	newestMessageKey: string | null
 	isPending: boolean
+	// The messages query's, so a pending thread that waits for the connection says so.
+	fetchStatus: FetchStatus
 	// Only an error with nothing to show: a failed background refetch keeps the cached rows up.
 	isError: boolean
 	onRetry: () => void
@@ -328,6 +331,7 @@ function ThreadList({
 	messageKeys,
 	newestMessageKey,
 	isPending,
+	fetchStatus,
 	isError,
 	onRetry,
 	currentUserId,
@@ -974,7 +978,12 @@ function ThreadList({
 
 	function renderList(): ReactNode {
 		if (isPending) {
-			return <LoadingState size="lg" />
+			return (
+				<PendingState
+					fetchStatus={fetchStatus}
+					size="lg"
+				/>
+			)
 		}
 
 		if (isError) {
@@ -1303,6 +1312,7 @@ export function MessageThread({ chat }: { chat: Chat }) {
 					messageKeys={messageKeys}
 					newestMessageKey={newestMessageKey}
 					isPending={messagesQuery.isPending}
+					fetchStatus={messagesQuery.fetchStatus}
 					isError={blockingQueryError(messagesQuery) !== null}
 					onRetry={() => {
 						void messagesQuery.refetch()

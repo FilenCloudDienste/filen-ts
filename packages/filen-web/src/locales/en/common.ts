@@ -144,6 +144,10 @@ export const common = {
 	connectionUnverified: "Connection not verified",
 	/** Disabled-control tooltip/title suffix — appended wherever a mutating action is disabled purely because the app is offline */
 	offlineActionDisabled: "Unavailable while offline",
+	/** Empty state title — a list or view that has nothing cached and cannot load until the connection returns */
+	unavailableOffline: "Unavailable offline",
+	/** Empty state description under "Unavailable offline" */
+	unavailableOfflineDescription: "Connect to the internet to load this.",
 	// Undecryptable-item explainer — shown in place of the normal content wherever an item whose
 	// metadata never decrypted can still be reached (note editor pane, drive info dialog)
 	/** Cannot-decrypt explainer — heading */

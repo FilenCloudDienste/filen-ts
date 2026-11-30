@@ -54,7 +54,7 @@ import { ContactsBulkBar } from "@/features/contacts/components/contactsBulkBar"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { BULK_BAR_MIN_SELECTION } from "@/components/selectionActionBar"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { contactDisplayName, type ContactLike } from "@filen/shared"
@@ -700,7 +700,12 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 					</div>
 				) : null}
 				{isPending ? (
-					<LoadingState size="md" />
+					<PendingState
+						fetchStatus={
+							contactsQuery.fetchStatus === "paused" || requestsQuery.fetchStatus === "paused" ? "paused" : "fetching"
+						}
+						size="md"
+					/>
 				) : queryError !== null ? (
 					<div className="flex flex-1 overflow-y-auto">
 						{/* Assertive: this replaces the spinner the reader was waiting on, and it carries the

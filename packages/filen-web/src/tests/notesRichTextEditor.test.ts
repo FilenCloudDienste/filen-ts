@@ -154,6 +154,7 @@ describe("toolbar format-value helpers", () => {
 function mountEditor(seed: string): Quill {
 	const controller: NoteEditorController = {
 		status: "ready",
+		fetchStatus: "idle",
 		errorDto: undefined,
 		seed,
 		remountKey: "note",

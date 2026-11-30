@@ -150,7 +150,7 @@ function ManageButton({ onClick }: { onClick: () => void }) {
 // whose role never got spread on — toAnyDirWithContext throws) omits the rows, same as any absent data.
 // `enabled` false holds the read back: a cached size still shows.
 function DirectorySizeRows({ item, enabled }: { item: DirectorySizeItem; enabled: boolean }) {
-	const { t } = useTranslation("drive")
+	const { t } = useTranslation(["drive", "common"])
 	const sizeQuery = useDirectorySizeQuery(item, { enabled })
 
 	if (sizeQuery.status === "success") {
@@ -165,7 +165,11 @@ function DirectorySizeRows({ item, enabled }: { item: DirectorySizeItem; enabled
 
 	return sizeQuery.status === "pending" ? (
 		<InfoRow label={t("driveInfoSize")}>
-			<Spinner className="ml-auto size-4 text-muted-foreground" />
+			{sizeQuery.fetchStatus === "paused" ? (
+				<span className="text-muted-foreground">{t("common:unavailableOffline")}</span>
+			) : (
+				<Spinner className="ml-auto size-4 text-muted-foreground" />
+			)}
 		</InfoRow>
 	) : null
 }

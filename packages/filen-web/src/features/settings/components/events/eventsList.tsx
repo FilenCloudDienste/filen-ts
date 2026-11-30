@@ -40,6 +40,7 @@ import { log } from "@/lib/log"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { EmptyMessage } from "@/components/emptyMessage"
 import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
 
 // One identity for the not-yet-loaded case, so a pending render can't churn the derivations below.
@@ -207,7 +208,10 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 	if (eventsQuery.status === "pending") {
 		return (
 			<>
-				<LoadingState size="md" />
+				<PendingState
+					fetchStatus={eventsQuery.fetchStatus}
+					size="md"
+				/>
 				{dialog}
 			</>
 		)

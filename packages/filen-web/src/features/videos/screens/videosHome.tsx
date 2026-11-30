@@ -11,7 +11,7 @@ import { openVideosChooser, setVideosLibrariesOpen } from "@/features/videos/sto
 import { VIDEOS_FIRST_RUN_ACTION_ID } from "@/features/videos/lib/focusTargets"
 import { VideosHomeRows } from "@/features/videos/components/homeRows"
 import { EmptyState } from "@/features/drive/components/emptyState"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 
@@ -197,7 +197,12 @@ export function VideosHomeScreen() {
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 
 	if (configQuery.status === "pending") {
-		return <LoadingState size="lg" />
+		return (
+			<PendingState
+				fetchStatus={configQuery.fetchStatus}
+				size="lg"
+			/>
+		)
 	}
 
 	if (configQuery.status === "error") {

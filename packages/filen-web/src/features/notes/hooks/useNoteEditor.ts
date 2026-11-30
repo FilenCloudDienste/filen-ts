@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import type { Note } from "@filen/sdk-rs"
+import type { FetchStatus } from "@tanstack/react-query"
 import { useNoteContentQuery, isUndecryptableContentError, noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import {
 	useNotesInflightStore,
@@ -31,6 +32,8 @@ import {
 
 export interface NoteEditorController {
 	status: EditorLoadState
+	// The content query's, so a pending editor that waits for the connection says so.
+	fetchStatus: FetchStatus
 	errorDto: ErrorDTO | undefined
 	// The frozen mount seed (inflight-first). The editor freezes this at mount; consume it keyed on
 	// `remountKey` so a re-render can never re-paste it into a live editor and revert typed text.
@@ -175,5 +178,5 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 		})
 	}
 
-	return { status, errorDto, seed, remountKey, readOnly, sizeReached, onChange }
+	return { status, fetchStatus: query.fetchStatus, errorDto, seed, remountKey, readOnly, sizeReached, onChange }
 }

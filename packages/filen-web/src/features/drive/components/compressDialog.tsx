@@ -61,7 +61,7 @@ import { DestinationField } from "@/features/drive/components/destinationField"
 import { ArchivePasswordInput } from "@/features/drive/components/archivePasswordInput"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { PreviewErrorState } from "@/features/preview/components/previewErrorState"
 import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
@@ -182,7 +182,10 @@ export function CompressDialog({ subject, onClose, onSourcesDisposing }: Compres
 			}}
 		>
 			{failed === undefined ? (
-				<LoadingState
+				<PendingState
+					fetchStatus={
+						[prefsQuery, catalogueQuery, budgetQuery].some(query => query.fetchStatus === "paused") ? "paused" : "fetching"
+					}
 					size="md"
 					className="min-h-40"
 				/>

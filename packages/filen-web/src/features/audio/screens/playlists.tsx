@@ -14,7 +14,7 @@ import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { Button } from "@/components/ui/button"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription, EmptyContent } from "@/components/ui/empty"
 import type { Options } from "react-hotkeys-hook"
 
@@ -114,7 +114,10 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 	return (
 		<>
 			{playlistsQuery.status === "pending" || selection.deciding ? (
-				<LoadingState size="lg" />
+				<PendingState
+					fetchStatus={playlistsQuery.status === "pending" ? playlistsQuery.fetchStatus : "idle"}
+					size="lg"
+				/>
 			) : playlistsQuery.status === "error" ? (
 				<div className="flex flex-col items-center gap-3 px-4 py-10">
 					<p className="text-center text-sm text-destructive">{errorLabel(playlistsQuery.error)}</p>

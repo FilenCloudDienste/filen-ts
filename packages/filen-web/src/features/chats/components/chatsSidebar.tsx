@@ -43,7 +43,7 @@ import type { ListPointerSelection } from "@/lib/useListPointerSelection"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Kbd } from "@/lib/keymap/kbd"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { ListFilterInput } from "@/components/listFilterInput"
 import { SidebarNotice } from "@/components/sidebarNotice"
 import { BULK_BAR_MIN_SELECTION } from "@/components/selectionActionBar"
@@ -360,7 +360,12 @@ export function ChatsSidebar() {
 	// Null while listing; ChatsVirtualList renders the rows then.
 	function renderFallback(): ReactNode {
 		if (chatsQuery.isPending) {
-			return <LoadingState size="md" />
+			return (
+				<PendingState
+					fetchStatus={chatsQuery.fetchStatus}
+					size="md"
+				/>
+			)
 		}
 
 		if (chatsQuery.isError) {

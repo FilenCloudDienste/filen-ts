@@ -17,7 +17,7 @@ import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage } from "@/components/emptyMessage"
 import { SURFACE_RING } from "@/components/ui/surface"
 import { LIST_DIALOG_BODY_CLASS, LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
@@ -117,7 +117,8 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 	function renderList() {
 		if (historyQuery.status === "pending") {
 			return (
-				<LoadingState
+				<PendingState
+					fetchStatus={historyQuery.fetchStatus}
 					size="md"
 					className="min-h-20"
 				/>

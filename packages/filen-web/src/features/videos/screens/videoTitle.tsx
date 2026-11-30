@@ -21,7 +21,7 @@ import { SeriesDetail } from "@/features/videos/components/detail/seriesDetail"
 import { CorrectionsDialog } from "@/features/videos/components/detail/correctionsDialog"
 import { SetAsShowDialog } from "@/features/videos/components/setAsShowDialog"
 import { VideosLoadError } from "@/features/videos/screens/videosHome"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Button } from "@/components/ui/button"
 import type { VideoTitleDetail } from "@/workers/videoIndex/view.logic"
@@ -118,7 +118,20 @@ export function VideoTitleScreen({ titleId }: { titleId: string }) {
 		(title !== null && detailQuery.isPending) ||
 		(coverCheck !== null && storedCover.isPending)
 	) {
-		return <LoadingState size="lg" />
+		// Offline only once the library is open and nothing is scanning: a scan may still find the title.
+		const paused =
+			library.loaded &&
+			!scanning &&
+			((titleQuery.isPending && titleQuery.fetchStatus === "paused") ||
+				(title !== null && detailQuery.isPending && detailQuery.fetchStatus === "paused") ||
+				(coverCheck !== null && storedCover.isPending && storedCover.fetchStatus === "paused"))
+
+		return (
+			<PendingState
+				fetchStatus={paused ? "paused" : "fetching"}
+				size="lg"
+			/>
+		)
 	}
 
 	if (title === null || detail === null) {

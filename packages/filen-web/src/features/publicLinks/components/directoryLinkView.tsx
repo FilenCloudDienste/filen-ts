@@ -66,6 +66,7 @@ export function DirectoryLinkView({ uuid, linkKey }: { uuid: string; linkKey: st
 		return (
 			<LinkAccessGate
 				access={access}
+				fetchStatus={info.fetchStatus}
 				onRetry={() => {
 					// An info failure refetches the info. A failed verify returns to the prompt rather than
 					// re-running with the last candidate, so the typed password is not kept in state.
@@ -83,7 +84,7 @@ export function DirectoryLinkView({ uuid, linkKey }: { uuid: string; linkKey: st
 	}
 
 	if (info.data === undefined) {
-		return <PublicLinkLoading />
+		return <PublicLinkLoading fetchStatus={info.fetchStatus} />
 	}
 
 	return (

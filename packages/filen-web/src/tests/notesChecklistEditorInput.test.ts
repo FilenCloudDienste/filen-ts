@@ -18,6 +18,7 @@ registerAllActions()
 function controllerFor(seed: string, onChange: (value: string) => void): NoteEditorController {
 	return {
 		status: "ready",
+		fetchStatus: "idle",
 		errorDto: undefined,
 		seed,
 		remountKey: "key",

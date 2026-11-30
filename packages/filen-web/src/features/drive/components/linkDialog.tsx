@@ -34,7 +34,7 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Spinner } from "@/components/ui/spinner"
 import { Progress } from "@/components/ui/progress"
 import { directoryProgressFraction, type DirectoryProgress } from "@/features/drive/lib/directoryProgress"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Switch } from "@/components/ui/switch"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -220,7 +220,8 @@ export function LinkDialog({ item, onClose }: LinkDialogProps) {
 						<DialogTitle>{t("driveLinkDialogTitle")}</DialogTitle>
 					</DialogHeader>
 					{premiumGate === "loading" ? (
-						<LoadingState
+						<PendingState
+							fetchStatus={accountQuery.fetchStatus}
 							size="md"
 							className="min-h-20"
 						/>
@@ -266,7 +267,8 @@ export function LinkDialog({ item, onClose }: LinkDialogProps) {
 						<>
 							<LinkItemHero item={item} />
 							{linkStatusQuery.status === "pending" ? (
-								<LoadingState
+								<PendingState
+									fetchStatus={linkStatusQuery.fetchStatus}
 									size="md"
 									className="min-h-20"
 								/>

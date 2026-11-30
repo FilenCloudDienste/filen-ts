@@ -65,7 +65,7 @@ import { BrowseList, type BrowseListHandle, type BrowseResume } from "@/features
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { BulkActionButton, SelectionActionBar } from "@/components/selectionActionBar"
 import { DownloadTooLargeNote, PublicLinkError } from "@/features/publicLinks/components/publicLinkStates"
 import { useIsOnline } from "@/lib/useIsOnline"
@@ -546,7 +546,10 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 			    floor is all the list asks of it. */}
 			<div className="flex min-h-60 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background contain-size">
 				{pane === "loading" ? (
-					<LoadingState size="md" />
+					<PendingState
+						fetchStatus={searching ? "fetching" : listing.fetchStatus}
+						size="md"
+					/>
 				) : pane === "error" ? (
 					<div className="flex flex-1 overflow-y-auto">
 						<PublicLinkError

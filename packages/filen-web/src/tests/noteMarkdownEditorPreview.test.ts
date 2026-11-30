@@ -84,6 +84,7 @@ const onChange = vi.fn<(value: string) => void>()
 
 const controller: NoteEditorController = {
 	status: "ready",
+	fetchStatus: "idle",
 	errorDto: undefined,
 	seed: "# seed",
 	remountKey: "key",

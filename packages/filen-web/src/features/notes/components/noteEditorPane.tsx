@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
+import type { FetchStatus } from "@tanstack/react-query"
 import { StickyNoteIcon, MoreHorizontalIcon, EyeIcon, TriangleAlertIcon } from "lucide-react"
 import type { Note } from "@filen/sdk-rs"
 import { noteIcon } from "@/features/notes/lib/icon.logic"
@@ -23,7 +24,7 @@ import { IN_EDITORS_AND_FIELDS, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap
 import { useAccountQuery } from "@/queries/account"
 import { Separator } from "@/components/ui/separator"
 import { Spinner } from "@/components/ui/spinner"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { DropdownMenu, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -33,6 +34,8 @@ export interface NoteEditorPaneProps {
 	note?: Note | undefined
 	// True while the note list (which the selected note is resolved from) is still loading.
 	loading?: boolean | undefined
+	// The note list query's, so a list that waits for the connection says so instead of spinning.
+	loadingFetchStatus?: FetchStatus | undefined
 }
 
 // Focus moves from the editor to the note's own row in the sidebar; with the row filtered out of the
@@ -59,7 +62,7 @@ const SAVE_NOW_OPTIONS = { ...IN_EDITORS_AND_FIELDS, ...OUTSIDE_OVERLAYS }
 // sync spinner + the ⋮ menu, sharing noteMenu.logic.ts's descriptor list with the sidebar row's menu)
 // plus the per-type content body (NoteContentBody): a live editor for every note type, wired to the
 // fault-tolerant outbox, or the read-only reader for a trashed or non-writable note.
-export function NoteEditorPane({ note, loading }: NoteEditorPaneProps) {
+export function NoteEditorPane({ note, loading, loadingFetchStatus }: NoteEditorPaneProps) {
 	// ["notes", "common"] so the header can reach the shared cannot-decrypt label; notes stays the
 	// default namespace, so every bare t("notes…") key below is unaffected.
 	const { t } = useTranslation(["notes", "common"])
@@ -120,7 +123,12 @@ export function NoteEditorPane({ note, loading }: NoteEditorPaneProps) {
 
 	if (note === undefined) {
 		if (loading === true) {
-			return <LoadingState size="lg" />
+			return (
+				<PendingState
+					fetchStatus={loadingFetchStatus ?? "idle"}
+					size="lg"
+				/>
+			)
 		}
 
 		return (

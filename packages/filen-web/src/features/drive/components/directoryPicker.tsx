@@ -8,7 +8,7 @@ import { asErrorDTO } from "@/lib/sdk/errors"
 import { cn, driveItemName } from "@filen/shared"
 import { DirectoryGlyph } from "@/features/drive/components/itemIcon"
 import { EmptyState } from "@/features/drive/components/emptyState"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage, NoResultsMessage } from "@/components/emptyMessage"
 import { SURFACE_RING } from "@/components/ui/surface"
 import { LIST_DIALOG_BODY_CLASS } from "@/components/dialogs/listDialog"
@@ -112,7 +112,10 @@ export function PickerListShell({ listingQuery, noResults, filteredOutMessage, c
 			className={`flex scrollbar-gutter-stable flex-col overflow-y-auto rounded-xl ${SURFACE_RING} ${LIST_DIALOG_BODY_CLASS}`}
 		>
 			{listingQuery.status === "pending" ? (
-				<LoadingState size="md" />
+				<PendingState
+					fetchStatus={listingQuery.fetchStatus}
+					size="md"
+				/>
 			) : listingQuery.status === "error" ? (
 				<EmptyState
 					variant="error"

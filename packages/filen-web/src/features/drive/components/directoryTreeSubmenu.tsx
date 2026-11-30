@@ -136,7 +136,7 @@ export function DirectoryTreeEntries({ leading, ...actions }: DirectoryTreeActio
 }
 
 function DirectoryTreeSubmenuLevel({ target, ...actions }: DirectoryTreeActions & { target: DirectoryTreeTarget }) {
-	const { t } = useTranslation("drive")
+	const { t } = useTranslation(["drive", "common"])
 	const query = useDirectoryTreeChildrenQuery(target.uuid)
 	const { Item, Separator, Sub, SubTrigger, SubContent } = actions.family
 	const ActionIcon = actions.actionIcon
@@ -157,7 +157,9 @@ function DirectoryTreeSubmenuLevel({ target, ...actions }: DirectoryTreeActions 
 				{actions.actionLabel}
 			</Item>
 			<Separator />
-			{query.status === "pending" ? (
+			{query.status === "pending" && query.fetchStatus === "paused" ? (
+				<Item disabled>{t("common:unavailableOffline")}</Item>
+			) : query.status === "pending" ? (
 				<div className="flex h-7 items-center justify-center text-muted-foreground">
 					<Spinner className="size-3.5" />
 				</div>

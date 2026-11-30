@@ -1,8 +1,9 @@
 import { type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { useTranslation } from "react-i18next"
+import type { FetchStatus } from "@tanstack/react-query"
 import { FileWarningIcon, RotateCwIcon } from "lucide-react"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
 import { desktopPlatform } from "@/lib/desktop"
 
@@ -13,9 +14,15 @@ export function CenteredSurface({ children }: { children: ReactNode }) {
 	return <div className="flex flex-1 items-center justify-center p-6">{children}</div>
 }
 
-// Resolving spinner — the brief window before a link's metadata lands.
-export function PublicLinkLoading() {
-	return <LoadingState size="lg" />
+// Resolving spinner — the brief window before a link's metadata lands; the offline state while its query waits
+// for the connection.
+export function PublicLinkLoading({ fetchStatus }: { fetchStatus: FetchStatus }) {
+	return (
+		<PendingState
+			fetchStatus={fetchStatus}
+			size="lg"
+		/>
+	)
 }
 
 // The "link is unavailable" card; each terminal state supplies only its trailing action.

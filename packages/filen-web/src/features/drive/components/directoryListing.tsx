@@ -102,6 +102,7 @@ import { driveDetailsPanel } from "@/features/drive/store/useDriveDetailsPanel"
 import { useWindowBarSlot } from "@/features/shell/lib/windowBarSlot"
 import { EmptyState } from "@/features/drive/components/emptyState"
 import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { DriveRow } from "@/features/drive/components/driveRow"
 import { DriveTile } from "@/features/drive/components/driveTile"
 import { SearchInput } from "@/features/drive/components/searchInput"
@@ -1486,7 +1487,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 								renderListboxContent()
 							)
 						) : listingQuery.status === "pending" ? (
-							<LoadingState size="lg" />
+							<PendingState
+								fetchStatus={listingQuery.fetchStatus}
+								size="lg"
+							/>
 						) : listingQuery.status === "error" &&
 						  isBlockingListingError(listingQuery.isRefetchError, listingQuery.data !== undefined) ? (
 							<div className="flex flex-1 overflow-y-auto">

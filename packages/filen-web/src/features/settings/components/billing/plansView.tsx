@@ -22,7 +22,7 @@ import { PlanCard, type PlanPurchase } from "@/features/settings/components/bill
 import { PersonalInfoDialog } from "@/features/settings/components/account/personalInfoRow"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage } from "@/components/emptyMessage"
 
 const TAB_KEYS: Record<PlanTab, SettingsKey> = {
@@ -100,7 +100,12 @@ function PlansView({ accountQuery, planId }: PlansViewProps) {
 	}
 
 	if (pricing === undefined) {
-		return <LoadingState size="lg" />
+		return (
+			<PendingState
+				fetchStatus={pricingQuery.fetchStatus}
+				size="lg"
+			/>
+		)
 	}
 
 	if (pricing === null) {

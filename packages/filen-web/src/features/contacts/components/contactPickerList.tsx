@@ -10,7 +10,7 @@ import { errorLabel } from "@/lib/i18n/errorLabel"
 import { blockingQueryError } from "@/queries/blockingError"
 import { Button } from "@/components/ui/button"
 import { ListFilterInput } from "@/components/listFilterInput"
-import { LoadingState } from "@/components/loadingState"
+import { PendingState } from "@/components/pendingState"
 import { EmptyMessage, NoResultsMessage } from "@/components/emptyMessage"
 import { SURFACE_RING } from "@/components/ui/surface"
 import { LIST_DIALOG_BODY_CLASS } from "@/components/dialogs/listDialog"
@@ -48,7 +48,12 @@ export function ContactPickerList({
 
 	function renderBody(): ReactNode {
 		if (contactsQuery.status === "pending") {
-			return <LoadingState size="md" />
+			return (
+				<PendingState
+					fetchStatus={contactsQuery.fetchStatus}
+					size="md"
+				/>
+			)
 		}
 
 		// A failed background refetch keeps the already loaded contacts up.
