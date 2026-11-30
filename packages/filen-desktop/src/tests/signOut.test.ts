@@ -59,7 +59,16 @@ function busy(): Error {
 	return Object.assign(new Error("resource busy or locked"), { code: "EBUSY" })
 }
 
-function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: ProfileOutcome; fileProviderWaitMs?: number } = {}) {
+function setup(
+	options: {
+		mountsGo?: boolean
+		failing?: Set<string>
+		profile?: ProfileOutcome
+		fileProviderWaitMs?: number
+		// The user the vault holds; "unreadable" rejects.
+		signedIn?: string | null | "unreadable"
+	} = {}
+) {
 	const order: string[] = []
 	const failing = options.failing ?? new Set<string>()
 	const lockFile = at("lock.vault")
@@ -137,6 +146,8 @@ function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: P
 		syncRoot: at("sync-engine"),
 		mountsRoot: at("mounts"),
 		offlineRoot: at("offline"),
+		signedInUser: () =>
+			options.signedIn === "unreadable" ? Promise.reject(new Error("unreadable")) : Promise.resolve(options.signedIn ?? null),
 		lockFile,
 		marker: atomicFile(at("signOut.pending")),
 		remove,
@@ -536,7 +547,7 @@ describe("sign-out", () => {
 		expect(order.indexOf("remove offline")).toBeGreaterThan(order.indexOf("host exited"))
 		expect(existsSync(at("sync-engine", USER, "baseline.db"))).toBe(true)
 		expect(await marker()).toEqual(pendingOf({ profile: true }))
-		expect(log.info).toHaveBeenCalledWith("sign-out: every user's offline items deleted")
+		expect(log.info).toHaveBeenCalledWith("sign-out: an unknown user's offline items deleted")
 	})
 
 	it("an offline directory not deleted is retried on the next start", async () => {
@@ -557,7 +568,7 @@ describe("sign-out", () => {
 		expect(await marker()).toBeNull()
 	})
 
-	it("an unknown user's offline root not deleted is retried on the next start, and before a sign-in", async () => {
+	it("an unknown user's offline stores not deleted are retried before a sign-in, never the signed-in user's", async () => {
 		const first = setup({ failing: new Set([at("offline")]) })
 
 		await first.signOut.signOut(null)
@@ -566,19 +577,50 @@ describe("sign-out", () => {
 		expect(first.log.warn).toHaveBeenCalledWith("sign-out: offline items not deleted on sign-out, tried again next start: EBUSY")
 		expect(await marker()).toEqual(pendingOf({ profile: true, offline: true }))
 
-		const next = setup({ profile: { result: "deleted" }, failing: new Set([at("offline")]) })
+		// The next start, USER signed in meanwhile: their store is never touched, the other one cannot go yet.
+		const next = setup({ profile: { result: "deleted" }, signedIn: USER, failing: new Set([at("offline", OTHER)]) })
 
 		await next.signOut.resume()
 		expect(await marker()).toEqual(pendingOf({ offline: true }))
 
-		// Still failing at the sign-in: kept listed, as no copy of an unknown user stays.
+		// Still failing at USER's sign-in: kept listed, USER's own store untouched.
 		await next.signOut.signedIn(USER)
+		expect(next.remove).not.toHaveBeenCalledWith(at("offline", USER))
+		expect(next.remove).not.toHaveBeenCalledWith(at("offline"))
 		expect(await marker()).toEqual(pendingOf({ offline: true }))
 
-		next.failing.delete(at("offline"))
+		next.failing.delete(at("offline", OTHER))
 		await next.signOut.signedIn(USER)
-		expect(existsSync(at("offline"))).toBe(false)
+		expect(existsSync(at("offline", OTHER))).toBe(false)
+		expect(existsSync(at("offline", USER, "files", "uuid"))).toBe(true)
 		expect(await marker()).toBeNull()
+	})
+
+	it("a start keeps the signed-in user's offline store while it deletes an unknown user's", async () => {
+		await writeFile(at("signOut.pending"), JSON.stringify(pendingOf({ offline: true })))
+
+		const { signOut, remove } = setup({ signedIn: USER })
+
+		await signOut.resume()
+
+		expect(existsSync(at("offline", USER, "files", "uuid"))).toBe(true)
+		expect(existsSync(at("offline", OTHER))).toBe(false)
+		expect(remove).toHaveBeenCalledExactlyOnceWith(at("offline", OTHER))
+		expect(await marker()).toBeNull()
+	})
+
+	it("a start with an unreadable vault keeps every offline store and the wipe listed", async () => {
+		await writeFile(at("signOut.pending"), JSON.stringify(pendingOf({ offline: true })))
+
+		const { signOut, remove, log } = setup({ signedIn: "unreadable" })
+
+		await signOut.resume()
+
+		expect(remove).not.toHaveBeenCalled()
+		expect(existsSync(at("offline", USER, "files", "uuid"))).toBe(true)
+		expect(existsSync(at("offline", OTHER, "files", "uuid"))).toBe(true)
+		expect(log.warn).toHaveBeenCalledWith("sign-out: offline items not deleted after a sign-out, tried again next start: Error")
+		expect(await marker()).toEqual(pendingOf({ offline: true }))
 	})
 
 	it("the marker accepts the offline part", async () => {

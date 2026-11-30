@@ -544,4 +544,29 @@ describe("offline service: rounds", () => {
 		expect(calls).toContain('write {"version":1,"hasItems":true}')
 		await marking
 	})
+
+	it("a mark racing a sign-out writes no status and creates no directory for the signed-out user", async () => {
+		const { service, calls, dirFor, external } = setup()
+
+		const marking = service.mark(ITEMS)
+		const out = service.signedOut()
+
+		expect(await marking).toEqual({ ok: false, error: { code: "unauthenticated" } })
+		await out
+		expect(calls.filter(call => call.startsWith("write"))).toEqual([])
+		expect(dirFor).not.toHaveBeenCalled()
+		expect(external).toEqual([])
+	})
+
+	it("a read racing a sign-out creates no directory for the signed-out user", async () => {
+		const { service, dirFor, supervisor } = setup({ status: '{"version":1,"hasItems":true}' })
+
+		const reading = service.items()
+		const out = service.signedOut()
+
+		expect(await reading).toEqual({ ok: false, error: { code: "unauthenticated" } })
+		await out
+		expect(dirFor).not.toHaveBeenCalled()
+		expect(supervisor.callOffline).not.toHaveBeenCalled()
+	})
 })

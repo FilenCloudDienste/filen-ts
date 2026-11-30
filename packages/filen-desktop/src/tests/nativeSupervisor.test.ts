@@ -90,6 +90,7 @@ function harness(read: SessionRead = { status: "present", blob: SESSION_OF("1") 
 
 			return native
 		},
+		cleared: vi.fn<NativeSupervisorDeps["cleared"]>(() => Promise.resolve()),
 		forkReady: vi.fn<NativeSupervisorDeps["forkReady"]>(() => Promise.resolve()),
 		vault,
 		addonPath: () => "/app/native/sdk-rs.node",
@@ -241,6 +242,22 @@ describe("createNativeSupervisor", () => {
 		expect(supervisor.state()).toEqual({ state: "off" })
 
 		env.resolve()
+		await settle()
+		expect(forks).toHaveLength(1)
+	})
+
+	it("no host starts and no demand is read before an earlier sign-out's leftovers are deleted", async () => {
+		const { supervisor, forks, deps } = harness()
+		const cleared = Promise.withResolvers<void>()
+
+		deps.cleared.mockReturnValue(cleared.promise)
+		supervisor.ensure("launch")
+		await settle()
+		expect(deps.demand).not.toHaveBeenCalled()
+		expect(deps.offlineDirFor).not.toHaveBeenCalled()
+		expect(forks).toHaveLength(0)
+
+		cleared.resolve()
 		await settle()
 		expect(forks).toHaveLength(1)
 	})

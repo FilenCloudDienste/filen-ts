@@ -342,11 +342,15 @@ const signOutFlow = createSignOut({
 
 			syncService.signedOut()
 			mountsService.signedOut()
-			await stopped
-			// Once the host exited, so no round of the user follows; before their offline directory is deleted.
-			await offlineService.signedOut()
-			await discardStaging()
-			await discardDragTemp()
+
+			try {
+				await stopped
+			} finally {
+				// Once the host exited, so no round of the user follows; before their offline directory is deleted.
+				await offlineService.signedOut()
+				await discardStaging()
+				await discardDragTemp()
+			}
 		},
 		forget: (userId, parts) => {
 			if (parts.includes("sync")) {
@@ -372,6 +376,15 @@ const signOutFlow = createSignOut({
 	syncRoot: syncEngineRoot,
 	mountsRoot,
 	offlineRoot: offlineStoreRoot,
+	signedInUser: async () => {
+		const read = await sessionVault.get()
+
+		if (read.status === "unreadable") {
+			throw codedError("session unreadable")
+		}
+
+		return read.status === "present" ? ((await nativeSupervisor.user())?.userId ?? null) : null
+	},
 	lockFile: lockFilePath,
 	marker: atomicFile(signOutMarkerPath),
 	remove: removeTree,
@@ -641,6 +654,7 @@ function watchNetwork(): void {
 }
 
 const nativeSupervisor = createNativeSupervisor({
+	cleared: () => signOutResumed.promise,
 	fork: () =>
 		utilityProcess.fork(path.join(import.meta.dirname, "native.js"), [], {
 			serviceName: "Filen Helper",

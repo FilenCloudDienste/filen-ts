@@ -14,7 +14,7 @@ import { CHANNELS } from "../../shared/channels.ts"
 import type { FromNative, NativeOpArgs, NativeOpResult, OfflineOp } from "../../shared/nativeProtocol.ts"
 import { offlineFilePath } from "../../shared/offlineLayout.ts"
 import { serialQueue } from "../../shared/serial.ts"
-import { type AtomicFile, errorCode } from "../atomicFile.ts"
+import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 import type { NativeSupervisor } from "../native/supervisor.ts"
 import type { Page } from "../pages.ts"
 import type { TransfersService } from "../transfers/service.ts"
@@ -113,7 +113,13 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 	// Bumped by each sign-out: work begun before one leaves nothing behind.
 	let signOuts = 0
 
-	function dirPath(userId: string): Promise<string> {
+	// `epoch`: the sign-outs when the caller learned `userId`; a user signed out since never gets a directory again, so
+	// nothing re-creates one the sign-out deleted.
+	function dirPath(userId: string, epoch: number): Promise<string> {
+		if (epoch !== signOuts) {
+			return Promise.reject(codedError("signedOut"))
+		}
+
 		if (dir?.userId !== userId) {
 			const entry: { userId: string; promise: Promise<string>; path: string | null } = {
 				userId,
@@ -138,9 +144,9 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		return dir.promise
 	}
 
-	async function readStatus(userId: string): Promise<boolean> {
+	async function readStatus(userId: string, epoch: number): Promise<boolean> {
 		try {
-			const data = await deps.statusFile(await dirPath(userId)).read()
+			const data = await deps.statusFile(await dirPath(userId, epoch)).read()
 
 			if (data === null) {
 				return false
@@ -161,14 +167,19 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		return true
 	}
 
-	function hasItems(userId: string): Promise<boolean> {
+	function hasItems(userId: string, since = signOuts): Promise<boolean> {
+		// A user signed out since has nothing here.
+		if (since !== signOuts) {
+			return Promise.resolve(false)
+		}
+
 		if (stored?.userId === userId) {
 			return Promise.resolve(stored.value)
 		}
 
 		if (reading?.userId !== userId) {
 			const epoch = signOuts
-			const entry = { userId, promise: readStatus(userId) }
+			const entry = { userId, promise: readStatus(userId, epoch) }
 
 			entry.promise = entry.promise.then(value => {
 				if (reading === entry) {
@@ -192,15 +203,14 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		return reading.promise
 	}
 
-	// Writes the status file when `value` differs from what it holds; settles once it is written.
-	function store(userId: string, value: boolean): Promise<void> {
-		if (stored?.userId === userId && stored.value === value) {
+	// Writes the status file when `value` differs from what it holds; settles once it is written. Refused for a user
+	// signed out since `epoch`.
+	function store(userId: string, value: boolean, epoch = signOuts): Promise<void> {
+		if (epoch !== signOuts || (stored?.userId === userId && stored.value === value)) {
 			return lastWrite
 		}
 
 		stored = { userId, value }
-
-		const epoch = signOuts
 
 		lastWrite = writes(async () => {
 			// A newer value queued behind this one, or a sign-out, supersedes it.
@@ -210,7 +220,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 
 			const data = Buffer.from(JSON.stringify({ version: STATUS_VERSION, hasItems: value }))
 
-			await deps.statusFile(await dirPath(userId)).write(data)
+			await deps.statusFile(await dirPath(userId, epoch)).write(data)
 		}).catch((error: unknown) => {
 			log.warn(`offline: status not written: ${errorCode(error)}`)
 		})
@@ -301,7 +311,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 				}
 
 				try {
-					await dirPath(done.userId)
+					await dirPath(done.userId, epoch)
 				} catch (error) {
 					log.warn(`offline: directory unavailable: ${errorCode(error)}`)
 				}
@@ -326,13 +336,20 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		local: T,
 		pick: (value: NativeOpResult<K>) => T
 	): Promise<DesktopOfflineResult<T>> {
+		const epoch = signOuts
 		const userId = await signedIn()
 
 		if (userId === null) {
 			return UNAUTHENTICATED
 		}
 
-		if (!(await hasItems(userId))) {
+		const items = await hasItems(userId, epoch)
+
+		if (epoch !== signOuts) {
+			return UNAUTHENTICATED
+		}
+
+		if (!items) {
 			return { ok: true, value: local }
 		}
 
@@ -354,6 +371,8 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 	}
 
 	async function mark(items: readonly DesktopOfflineMarkItem[]): Promise<DesktopOfflineResult<DesktopTransferStart>> {
+		// Before the user is read: a sign-out during the read counts too.
+		const epoch = signOuts
 		const userId = await signedIn()
 
 		if (userId === null) {
@@ -364,8 +383,6 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 			return { ok: true, value: { status: "started", ids: [] } }
 		}
 
-		const epoch = signOuts
-
 		pendingMarks++
 
 		let result: DesktopOfflineResult<null>
@@ -373,9 +390,9 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		let error: DesktopTransferError
 
 		try {
-			before = await hasItems(userId)
+			before = await hasItems(userId, epoch)
 			// Stored before the host hears of the mark: a crash never hides a marked item from demand.
-			await store(userId, true)
+			await store(userId, true, epoch)
 
 			if (epoch !== signOuts) {
 				return UNAUTHENTICATED
@@ -493,7 +510,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		hostReset: () => {
 			round = null
 		},
-		hasItems,
+		hasItems: userId => hasItems(userId),
 		localPath: uuid =>
 			mirror !== null && dir?.userId === mirror.userId && dir.path !== null && mirror.sets.files.has(uuid)
 				? offlineFilePath(dir.path, uuid)

@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs"
-import { rm } from "node:fs/promises"
+import { readdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { type } from "arktype"
 import { type AtomicFile, errorCode } from "./atomicFile.ts"
@@ -10,8 +10,8 @@ import { serialQueue } from "../shared/serial.ts"
 // (`mounts/<userId>`: their config and credentials, rclone's cache and state), the old client's stash (its pairs and
 // mounts not imported yet), the offline store (`offline/<userId>`: plaintext copies of the items kept offline), the app
 // lock's PIN record, the assistant's downloaded model (as the page's copy goes with the browser profile) and, last, the
-// shell's logs. Without a known user the whole offline root goes: no plaintext copy of an unknown user stays. The files go once the native host
-// has exited, so nothing holds them open. A drive cache that may still hold files not uploaded yet keeps its whole
+// shell's logs. Without a known user every user's offline store goes but the signed-in one's: no plaintext copy of an
+// unknown user stays. The files go once the native host has exited, so nothing holds them open. A drive cache that may still hold files not uploaded yet keeps its whole
 // directory: they upload at the user's next sign-in. The browser profile (the page's storage, cookies and caches) is
 // deleted on the next launch, before ready, when Chromium holds none of it open and the page cannot race it. Whatever
 // cannot be deleted (a file Windows keeps open past the retries) is listed in a marker and deleted on the next start,
@@ -20,7 +20,7 @@ import { serialQueue } from "../shared/serial.ts"
 export type WipePart = "sync" | "mounts" | "offline"
 
 // What a sign-out deletes once, whoever signed out: the stash, the PIN record, the assistant's model, the logs and the
-// browser profile; and every user's offline store when the user is not known.
+// browser profile; and, when the user is not known, every offline store but the signed-in user's.
 type Global = "stash" | "lock" | "assistant" | "logs" | "profile" | "offline"
 
 const GLOBALS: readonly Global[] = ["stash", "lock", "assistant", "logs", "profile", "offline"]
@@ -61,6 +61,9 @@ export interface SignOutDeps {
 	syncRoot: string
 	mountsRoot: string
 	offlineRoot: string
+	// The user the vault holds now (null: none); rejects when that cannot be known (an unreadable vault), and the wipe of
+	// an unknown user's offline stores then waits for the next start.
+	signedInUser(): Promise<string | null>
 	// The PIN record, removed directly on a start (before the app lock reads it).
 	lockFile: string
 	marker: AtomicFile
@@ -285,6 +288,53 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 		}
 	}
 
+	// An unknown user's offline stores: every user's below the root but `keep`'s (the signed-in user's, whose host may
+	// have it open), or the whole root when no one is signed in. Throws the first failure once all were tried.
+	async function removeOffline(keep: string | null): Promise<void> {
+		if (keep === null) {
+			await deps.remove(deps.offlineRoot)
+
+			return
+		}
+
+		let entries: string[]
+
+		try {
+			entries = await readdir(deps.offlineRoot)
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") {
+				return
+			}
+
+			throw error
+		}
+
+		let failure: unknown = null
+
+		for (const entry of entries) {
+			if (entry === keep) {
+				continue
+			}
+
+			try {
+				await deps.remove(path.join(deps.offlineRoot, entry))
+			} catch (error) {
+				failure ??= error
+			}
+		}
+
+		if (failure !== null) {
+			throw failure
+		}
+	}
+
+	// The signed-in user is read only now, when the wipe is due.
+	async function removeOfflineButSignedIn(): Promise<void> {
+		const keep = await deps.signedInUser()
+
+		await removeOffline(keep !== null && !(userIdSchema(keep) instanceof type.errors) ? keep : null)
+	}
+
 	// Deletes the user's `part`; true once it is gone.
 	async function removePart(userId: string, part: WipePart, when: string): Promise<boolean> {
 		try {
@@ -404,8 +454,8 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 			if (!mountsCleared) {
 				log.info(`sign-out: ${LABELS.mounts} kept for the uploads its cache may hold`)
 			}
-		} else if (await clear("offline", when, () => deps.remove(deps.offlineRoot))) {
-			log.info(`sign-out: every user's ${LABELS.offline} deleted`)
+		} else if (await clear("offline", when, removeOfflineButSignedIn)) {
+			log.info(`sign-out: an unknown user's ${LABELS.offline} deleted`)
 		}
 
 		if (await clear("stash", when, steps.discardStash)) {
@@ -489,8 +539,8 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 			}
 		}
 
-		if (pending.globals.has("offline") && (await clear("offline", when, () => deps.remove(deps.offlineRoot)))) {
-			log.info(`sign-out: every user's ${LABELS.offline} left by a sign-out deleted`)
+		if (pending.globals.has("offline") && (await clear("offline", when, removeOfflineButSignedIn))) {
+			log.info(`sign-out: an unknown user's ${LABELS.offline} left by a sign-out deleted`)
 		}
 
 		if (pending.globals.has("stash") && (await clear("stash", when, steps.discardStash))) {
@@ -535,10 +585,10 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 			pending.users.delete(userId)
 		}
 
-		// Before the new session writes its own store below it; one still there is deleted later all the same, as an
-		// unknown user's copies never stay.
+		// Every store but the new session's own; one still there is deleted later all the same, as an unknown user's copies
+		// never stay.
 		if (pending.globals.has("offline")) {
-			await clear("offline", "before a sign-in, tried again next start", () => deps.remove(deps.offlineRoot))
+			await clear("offline", "before a sign-in, tried again next start", () => removeOffline(userId))
 		}
 
 		// The stash is never written again, so one still there is deleted later all the same.

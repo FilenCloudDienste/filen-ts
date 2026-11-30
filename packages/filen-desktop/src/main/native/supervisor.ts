@@ -72,6 +72,8 @@ export type NativeEvent = Extract<
 export type NativeTopic = "overview" | "mounts"
 
 export interface NativeSupervisorDeps {
+	// Settles once what an earlier sign-out left is deleted: no user's data is read and no host starts before.
+	cleared(): Promise<void>
 	fork(): UtilityProcessLike
 	// Settles once what `fork` passes on is complete; a start waits for it.
 	forkReady(): Promise<void>
@@ -305,6 +307,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	}
 
 	async function evaluate(reason: string): Promise<void> {
+		await deps.cleared()
+
 		if (quitting) {
 			return
 		}
