@@ -54,6 +54,7 @@ describe("desktop transfers contract", () => {
 			download: () => unavailable(),
 			upload: () => unavailable(),
 			pickUpload: () => unavailable(),
+			retry: () => unavailable(),
 			cancel: () => undefined,
 			setPaused: () => undefined,
 			onEvents: () => () => undefined,

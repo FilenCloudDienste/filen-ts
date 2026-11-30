@@ -1148,3 +1148,183 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		expect(dialogs.open).toHaveBeenLastCalledWith({ properties: ["openDirectory", "createDirectory"], defaultPath: FIXED })
 	})
 })
+
+describe("transfers service: retry", () => {
+	const ERROR = { code: "unknown", kind: "Reqwest" } as const
+
+	function fail(host: ReturnType<typeof setup>["host"], id: string, userId?: string) {
+		host([{ k: "settled", id, outcome: "error", error: ERROR }], userId)
+	}
+
+	async function failedUpload(harness: ReturnType<typeof setup>, file = path.resolve("a", "x.txt")) {
+		harness.disk.set(file, "file")
+
+		const [id = ""] = started(await harness.service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+
+		fail(harness.host, id)
+
+		return id
+	}
+
+	it("re-runs a failed upload from the path and parent it kept, as a new row", async () => {
+		const harness = setup()
+		const file = path.resolve("a", "x.txt")
+		const id = await failedUpload(harness, file)
+
+		const result = await harness.service.retry([id])
+		const ids = started(result)
+
+		expect(result).toEqual({ ok: true, value: { status: "started", ids, skipped: [] } })
+		expect(ids).toHaveLength(1)
+		expect(ids[0]).not.toBe(id)
+		expect(harness.specs().at(-1)).toEqual({ id: ids[0], t: "uploadFile", path: file, parent: PARENT.ref })
+	})
+
+	it("re-runs a failed download into the destination it resolved, without asking again", async () => {
+		const harness = setup()
+		const [id = ""] = started(
+			await harness.service.startDownload({ items: [fileItem(), fileItem("b.txt")], destination: { kind: "prefs" }, origin: "page" })
+		)
+
+		expect(harness.dialogs.open).toHaveBeenCalledOnce()
+		fail(harness.host, id)
+
+		const ids = started(await harness.service.retry([id]))
+
+		expect(harness.dialogs.open).toHaveBeenCalledOnce()
+		expect(harness.dialogs.save).not.toHaveBeenCalled()
+		expect(harness.specs().at(-1)).toEqual({
+			id: ids[0],
+			t: "downloadFile",
+			file: fileItem().ref,
+			path: at(PICKED, "a.txt"),
+			conflict: "keepBoth"
+		})
+	})
+
+	it("re-runs a save dialog's download to the exact path it chose, replacing there", async () => {
+		const harness = setup()
+		const [id = ""] = started(
+			await harness.service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" })
+		)
+
+		fail(harness.host, id)
+		started(await harness.service.retry([id]))
+
+		expect(harness.dialogs.save).toHaveBeenCalledOnce()
+		expect(harness.specs().at(-1)).toMatchObject({ t: "downloadFile", path: at(PICKED, "chosen.txt"), conflict: "replace" })
+	})
+
+	it("keeps no record for a drag-out row, a finished row or another user's row", async () => {
+		const drag = setup({ downloadDirectory: FIXED })
+		const [dragId = ""] = started(
+			await drag.service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "drag" })
+		)
+
+		fail(drag.host, dragId)
+		expect(await drag.service.retry([dragId])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+
+		const done = setup()
+		const file = path.resolve("a", "x.txt")
+
+		done.disk.set(file, "file")
+
+		const [doneId = ""] = started(await done.service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+
+		done.host([{ k: "settled", id: doneId, outcome: "done" }])
+		expect(await done.service.retry([doneId])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+
+		const other = setup()
+		const otherId = await failedUpload(other)
+
+		other.supervisor.user.mockResolvedValue({ userId: "2" })
+		expect(await other.service.retry([otherId])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+		expect(drag.startCalls()).toHaveLength(1)
+		expect(done.startCalls()).toHaveLength(1)
+		expect(other.startCalls()).toHaveLength(1)
+	})
+
+	it("forgets the oldest record past 200 and every record on sign-out", async () => {
+		const harness = setup()
+		const first = await failedUpload(harness)
+		const second = await failedUpload(harness)
+
+		for (let n = 0; n < 199; n++) {
+			await failedUpload(harness)
+		}
+
+		const result = await harness.service.retry([first, second])
+
+		expect(result).toMatchObject({ ok: true, value: { status: "started", skipped: [0] } })
+		expect(started(result)).toHaveLength(1)
+
+		const kept = await failedUpload(harness)
+
+		harness.service.signedOut()
+		expect(await harness.service.retry([kept])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+	})
+
+	it("takes a record once: a second retry of the same id skips it", async () => {
+		const harness = setup()
+		const id = await failedUpload(harness)
+
+		expect(started(await harness.service.retry([id]))).toHaveLength(1)
+		expect(await harness.service.retry([id])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+	})
+
+	it("re-issues uploads one start per parent and downloads one per destination; a path now gone is skipped by its index", async () => {
+		const harness = setup({ downloadDirectory: FIXED })
+		const gone = path.resolve("a", "gone.txt")
+		const kept = await failedUpload(harness, path.resolve("a", "y.txt"))
+		const lost = await failedUpload(harness, gone)
+		const downloads = started(
+			await harness.service.startDownload({ items: [fileItem(), fileItem("b.txt")], destination: { kind: "prefs" }, origin: "page" })
+		)
+
+		for (const id of downloads) {
+			fail(harness.host, id)
+		}
+
+		harness.disk.delete(gone)
+
+		const before = harness.startCalls().length
+		const result = await harness.service.retry([lost, ...downloads, kept])
+
+		expect(result).toMatchObject({ ok: true, value: { status: "started", skipped: [0] } })
+		expect(started(result)).toHaveLength(3)
+		expect(
+			harness
+				.startCalls()
+				.slice(before)
+				.map(call => call.specs.map(spec => spec.t))
+		).toEqual([["uploadFile"], ["downloadFile", "downloadFile"]])
+	})
+
+	it("a re-issue the host refuses replaces the retried rows with failed ones that can be retried again", async () => {
+		const harness = setup()
+		const id = await failedUpload(harness)
+
+		harness.answers.transfersStart = () => Promise.resolve({ ok: false, error: { code: "hostUnavailable" } })
+
+		const [next = ""] = started(await harness.service.retry([id]))
+
+		expect(next).not.toBe(id)
+
+		delete harness.answers.transfersStart
+
+		expect(started(await harness.service.retry([next]))).toHaveLength(1)
+	})
+
+	it("an interrupted row can be retried", async () => {
+		const harness = setup()
+		const file = path.resolve("a", "x.txt")
+
+		harness.disk.set(file, "file")
+		harness.service.hostChanged({ state: "running" }, 1)
+
+		const [id = ""] = started(await harness.service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+
+		harness.service.hostChanged({ state: "off" }, 1)
+		expect(started(await harness.service.retry([id]))).toHaveLength(1)
+	})
+})

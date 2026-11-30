@@ -43,6 +43,7 @@ const CALLS: Record<TransfersCall, CheckedCall<TransfersService>> = {
 		(service, _page, [paths, parent]) => service.startUpload({ paths, parent, origin: "page" })
 	),
 	pickUpload: call(type([kindSchema, parentSchema]), (service, _page, [kind, parent]) => service.pickUpload(kind, parent)),
+	retry: call(type([idsSchema]), (service, _page, [ids]) => service.retry(ids)),
 	cancel: call(type([idsSchema]), (service, _page, [ids]) => {
 		service.cancel(ids)
 	}),

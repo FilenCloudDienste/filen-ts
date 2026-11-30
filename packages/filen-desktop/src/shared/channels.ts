@@ -148,6 +148,7 @@ export const TRANSFERS_CALLS = [
 	"download",
 	"upload",
 	"pickUpload",
+	"retry",
 	"cancel",
 	"setPaused",
 	"reveal",

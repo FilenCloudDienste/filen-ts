@@ -21,6 +21,7 @@ function setup(senderUrl = APP) {
 		startDownload: vi.fn(ok),
 		startUpload: vi.fn(ok),
 		pickUpload: vi.fn(ok),
+		retry: vi.fn(ok),
 		cancel: vi.fn(),
 		setPaused: vi.fn(),
 		reveal: vi.fn(ok),
@@ -132,6 +133,18 @@ describe("transfers ipc", () => {
 		expect(service.setPaused).toHaveBeenCalledWith([ID], true)
 		await expect(invoke("cancel", ["not-a-uuid"])).rejects.toThrow("invalid transfers payload")
 		await expect(invoke("setPaused", [ID], "yes")).rejects.toThrow("invalid transfers payload")
+	})
+
+	it("checks retry's ids and hands them to the service", async () => {
+		const { invoke, service } = setup()
+
+		await invoke("retry", [ID])
+
+		expect(service.retry).toHaveBeenCalledExactlyOnceWith([ID])
+		await expect(invoke("retry", [ID, "not-a-uuid"])).rejects.toThrow("invalid transfers payload")
+		await expect(invoke("retry", [])).rejects.toThrow("invalid transfers payload")
+		await expect(invoke("retry", ID)).rejects.toThrow("invalid transfers payload")
+		expect(service.retry).toHaveBeenCalledOnce()
 	})
 
 	it("pickUpload, reveal, open and chooseDownloadDirectory reach the service", async () => {

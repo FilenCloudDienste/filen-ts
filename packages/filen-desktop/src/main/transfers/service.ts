@@ -61,6 +61,12 @@ export interface NativeDownloadItem {
 	size: number
 }
 
+// What a page row runs again from once it failed: an upload's local source and parent, a download's item and the
+// destination its dialog resolved to (no dialog again).
+type Reissue =
+	| { direction: "upload"; path: string; parent: DesktopUploadParent }
+	| { direction: "download"; item: NativeDownloadItem; destination: ResolvedDestination }
+
 export interface DownloadSettle {
 	id: string
 	outcome: DesktopTransferOutcome
@@ -101,6 +107,9 @@ export interface TransfersService {
 		origin: DesktopTransferOrigin
 	}): Promise<DesktopTransferResult<DesktopUploadStart>>
 	pickUpload(kind: DesktopTransferKind, parent: DesktopUploadParent): Promise<DesktopTransferResult<DesktopTransferStart>>
+	// Failed page rows of the signed-in user run again as new rows, each record taken once. One upload per parent, one
+	// download per destination; `skipped`: indexes of ids without a record, or whose path is gone.
+	retry(ids: readonly string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
 	cancel(ids: readonly string[]): void
 	setPaused(ids: readonly string[], paused: boolean): void
 	list(): DesktopTransfer[]
@@ -135,7 +144,7 @@ export interface TransfersServiceDeps {
 	log: { info(message: string): void; warn(message: string): void }
 }
 
-// Finished downloads reveal and open can still reach, oldest dropped first.
+// Finished downloads reveal and open can still reach, and failed rows retry can run again; oldest dropped first.
 const FINISHED_KEPT = 200
 
 interface Row {
@@ -151,6 +160,8 @@ interface Row {
 	reservation: string | null
 	// A cancel asked for before the ack; sent with it.
 	cancelled: boolean
+	// What retry re-runs it from once it failed; null for rows not started by the page (drag-outs).
+	reissue: Reissue | null
 }
 
 interface Listing {
@@ -231,6 +242,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	const rows = new Map<string, Row>()
 	// Finished, revealable downloads: id → path, insertion order = age.
 	const finished = new Map<string, string>()
+	// Failed rows retry can run again: id → their user and source, insertion order = age.
+	const failedRows = new Map<string, { userId: string; reissue: Reissue }>()
 	const listings = new Map<string, Listing>()
 	// listTree calls the host has not answered yet: listingId → their user, and whether main released them meanwhile.
 	const listingsPending = new Map<string, { userId: string; released: boolean }>()
@@ -294,6 +307,19 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 	}
 
+	// Sets `id`, dropping the oldest entry past FINISHED_KEPT.
+	function keep<T>(map: Map<string, T>, id: string, value: T): void {
+		map.set(id, value)
+
+		if (map.size > FINISHED_KEPT) {
+			for (const oldest of map.keys()) {
+				map.delete(oldest)
+
+				break
+			}
+		}
+	}
+
 	function forget(row: Row): void {
 		rows.delete(row.transfer.id)
 
@@ -318,15 +344,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 
 		if (row.transfer.revealable && target !== null && (outcome === "done" || outcome === "completedWithErrors")) {
-			finished.set(id, target)
+			keep(finished, id, target)
+		}
 
-			if (finished.size > FINISHED_KEPT) {
-				for (const oldest of finished.keys()) {
-					finished.delete(oldest)
-
-					break
-				}
-			}
+		if (outcome === "error" && row.reissue !== null) {
+			keep(failedRows, id, { userId: row.userId, reissue: row.reissue })
 		}
 
 		row.watch?.onSettled({ id, outcome, ...(error === undefined ? {} : { error }), path: target })
@@ -464,7 +486,13 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	function newRow(
 		userId: string,
 		fields: Pick<DesktopTransfer, "direction" | "kind" | "origin" | "group" | "name" | "parentUuid" | "size" | "revealable">,
-		extra: { path: string | null; watch?: DownloadWatch | undefined; temp?: string | null; reservation?: string | null }
+		extra: {
+			path: string | null
+			reissue: Reissue | null
+			watch?: DownloadWatch | undefined
+			temp?: string | null
+			reservation?: string | null
+		}
 	): Row {
 		return {
 			transfer: { id: randomUUID(), ...fields, bytes: 0, files: null, paused: false, startedAt: deps.now() },
@@ -474,7 +502,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			watch: extra.watch,
 			temp: extra.temp ?? null,
 			reservation: extra.reservation ?? null,
-			cancelled: false
+			cancelled: false,
+			reissue: extra.reissue
 		}
 	}
 
@@ -666,6 +695,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			},
 			{
 				path: target,
+				reissue: common.origin === "page" ? { direction: "download", item, destination } : null,
 				watch: common.watch,
 				temp: uuid === null ? null : path.join(path.dirname(target), stagingName(uuid)),
 				reservation
@@ -694,18 +724,32 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 	}
 
-	async function startUpload(request: {
-		paths: readonly string[]
-		parent: DesktopUploadParent
-		origin: DesktopTransferOrigin
-	}): Promise<DesktopTransferResult<DesktopUploadStart>> {
-		const user = await supervisor.user()
+	// Every item's row in one destination; reservations made are released when one fails.
+	async function planDownloads(
+		items: readonly NativeDownloadItem[],
+		destination: ResolvedDestination,
+		common: Parameters<typeof planDownload>[2]
+	): Promise<PlannedRow[]> {
+		const planned: PlannedRow[] = []
 
-		if (user === null) {
-			return UNAUTHENTICATED
+		try {
+			for (const item of items) {
+				planned.push(await planDownload(item, destination, common))
+			}
+		} catch (error) {
+			release(planned)
+
+			throw error
 		}
 
-		const epoch = signOuts
+		return planned
+	}
+
+	// A row per path that is a file or a directory; `skipped`: the indexes of the rest.
+	async function planUpload(
+		userId: string,
+		request: { paths: readonly string[]; parent: DesktopUploadParent; origin: DesktopTransferOrigin }
+	): Promise<{ planned: PlannedRow[]; skipped: number[] }> {
 		const group = randomUUID()
 		const stats = await Promise.all(request.paths.map(target => fs.stat(target)))
 		const planned: PlannedRow[] = []
@@ -724,7 +768,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			}
 
 			const row = newRow(
-				user.userId,
+				userId,
 				{
 					direction: "upload",
 					kind: directory ? "directory" : "file",
@@ -735,7 +779,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 					size: directory ? 0 : stat.size,
 					revealable: false
 				},
-				{ path: local }
+				{ path: local, reissue: request.origin === "page" ? { direction: "upload", path: local, parent: request.parent } : null }
 			)
 			const id = row.transfer.id
 
@@ -747,6 +791,23 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				staging: null
 			})
 		})
+
+		return { planned, skipped }
+	}
+
+	async function startUpload(request: {
+		paths: readonly string[]
+		parent: DesktopUploadParent
+		origin: DesktopTransferOrigin
+	}): Promise<DesktopTransferResult<DesktopUploadStart>> {
+		const user = await supervisor.user()
+
+		if (user === null) {
+			return UNAUTHENTICATED
+		}
+
+		const epoch = signOuts
+		const { planned, skipped } = await planUpload(user.userId, request)
 
 		if (planned.length === 0) {
 			return { ok: true, value: { status: "started", ids: [], skipped } }
@@ -792,18 +853,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				revealable: request.revealable ?? request.origin === "page",
 				watch: request.watch
 			}
-			const planned: PlannedRow[] = []
-
-			try {
-				for (const item of request.items) {
-					planned.push(await planDownload(item, destination, common))
-				}
-			} catch (error) {
-				release(planned)
-
-				throw error
-			}
-
+			const planned = await planDownloads(request.items, destination, common)
 			const into = destination.kind === "directory" ? destination.path : path.dirname(destination.path)
 			const result = await begin(user.userId, planned, epoch, into)
 
@@ -878,7 +928,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 						size: entry.size,
 						revealable: false
 					},
-					{ path: entry.path, watch: request.watch }
+					{ path: entry.path, reissue: null, watch: request.watch }
 				)
 				const id = row.transfer.id
 
@@ -918,6 +968,111 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			idle("listing released", listing.userId)
 		},
 		startUpload,
+		retry: async ids => {
+			const user = await supervisor.user()
+
+			if (user === null) {
+				return UNAUTHENTICATED
+			}
+
+			const epoch = signOuts
+			const skipped: number[] = []
+			const taken: [string, { userId: string; reissue: Reissue }][] = []
+			const uploads = new Map<string, { parent: DesktopUploadParent; paths: string[]; indexes: number[] }>()
+			// A directory's downloads share one start; an exact path (a save dialog's) is one item's alone.
+			const downloads = new Map<string, { destination: ResolvedDestination; items: NativeDownloadItem[] }>()
+
+			ids.forEach((id, index) => {
+				const record = failedRows.get(id)
+
+				if (record?.userId !== user.userId) {
+					skipped.push(index)
+
+					return
+				}
+
+				failedRows.delete(id)
+				taken.push([id, record])
+
+				const { reissue } = record
+
+				if (reissue.direction === "upload") {
+					const upload = uploads.get(reissue.parent.uuid) ?? { parent: reissue.parent, paths: [], indexes: [] }
+
+					upload.paths.push(reissue.path)
+					upload.indexes.push(index)
+					uploads.set(reissue.parent.uuid, upload)
+
+					return
+				}
+
+				const key = reissue.destination.kind === "directory" ? `directory\0${reissue.destination.path}` : `exact\0${id}`
+				const download = downloads.get(key) ?? { destination: reissue.destination, items: [] }
+
+				download.items.push(reissue.item)
+				downloads.set(key, download)
+			})
+
+			const starts: { planned: PlannedRow[]; into: string }[] = []
+
+			try {
+				for (const upload of uploads.values()) {
+					const plan = await planUpload(user.userId, { paths: upload.paths, parent: upload.parent, origin: "page" })
+
+					for (const at of plan.skipped) {
+						const index = upload.indexes[at]
+
+						if (index !== undefined) {
+							skipped.push(index)
+						}
+					}
+
+					starts.push({ planned: plan.planned, into: `directory ${upload.parent.uuid}` })
+				}
+
+				for (const { destination, items } of downloads.values()) {
+					const common = { userId: user.userId, group: randomUUID(), origin: "page" as const, revealable: true, watch: undefined }
+
+					starts.push({
+						planned: await planDownloads(items, destination, common),
+						into: destination.kind === "directory" ? destination.path : path.dirname(destination.path)
+					})
+				}
+			} catch (error) {
+				for (const start of starts) {
+					release(start.planned)
+				}
+
+				// Nothing started: the records stay for the next retry, unless a sign-out dropped them meanwhile.
+				if (epoch === signOuts) {
+					for (const [id, record] of taken) {
+						failedRows.set(id, record)
+					}
+				}
+
+				throw error
+			}
+
+			const started: string[] = []
+
+			for (const { planned, into } of starts) {
+				if (planned.length === 0) {
+					continue
+				}
+
+				const result = await begin(user.userId, planned, epoch, into)
+
+				if (!result.ok && epoch !== signOuts) {
+					return UNAUTHENTICATED
+				}
+
+				// A start the host refused showed its rows and ended them as errors, each with a record of its own: they
+				// replace the retried rows as the started ones do.
+				started.push(...planned.map(item => item.row.transfer.id))
+			}
+
+			return { ok: true, value: { status: "started", ids: started, skipped: skipped.sort((a, b) => a - b) } }
+		},
 		pickUpload: async (kind, parent) => {
 			if ((await supervisor.user()) === null) {
 				return UNAUTHENTICATED
@@ -1082,6 +1237,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			listings.clear()
 			armListings()
 			finished.clear()
+			failedRows.clear()
 			lastDir = null
 
 			const ids = endLocally(all, "cancelled")

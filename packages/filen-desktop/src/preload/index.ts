@@ -615,6 +615,7 @@ const bridge: DesktopBridge = {
 			options === undefined ? transfersInvoke("download", items) : transfersInvoke("download", items, options),
 		upload,
 		pickUpload: (kind, parent) => transfersInvoke("pickUpload", kind, parent),
+		retry: ids => transfersInvoke("retry", ids),
 		// Fire and forget: the page learns the outcome from the events.
 		cancel: ids => {
 			transfersInvoke("cancel", ids).catch(() => undefined)

@@ -1299,6 +1299,10 @@ export interface DesktopTransfers {
 	): Promise<DesktopTransferResult<DesktopUploadStart>>
 	// Main's own open dialog, the picked paths straight to the host.
 	pickUpload(kind: DesktopTransferKind, parent: DesktopUploadParent): Promise<DesktopTransferResult<DesktopTransferStart>>
+	// Runs failed transfers again from what main kept of them (paths, parent, item, destination); a failed row's
+	// record is kept until it is retried, the user signs out or 200 newer ones push it out. `skipped`: indexes of
+	// ids main holds no record for.
+	retry(ids: string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
 	cancel(ids: string[]): void
 	setPaused(ids: string[], paused: boolean): void
 	// Calls back with a snapshot first, then with every change. Returns the unsubscribe.
