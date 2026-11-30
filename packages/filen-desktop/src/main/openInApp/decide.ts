@@ -6,11 +6,12 @@ import type { CopySnapshot, JournalEntry } from "./journal.ts"
 // What a save of an open copy does, from the copy's state and where its file is in the cloud now. Runs at startup for
 // each journal entry and before every upload. Never overwrites a cloud file that moved on, never drops an edit.
 
-// offline: the resolve could not reach the cloud. invalid: the resolve answered an item it cannot use (a head that did
+// same / newer: the head, its current name and parent; `size` (the head's) when the host reported it. offline: the
+// resolve could not reach the cloud. invalid: the resolve answered an item it cannot use (a head that did
 // not decrypt, a parent that is not a directory): the edit is kept and the user asked, never treated as offline.
 export type CloudState =
 	| { verdict: "offline" }
-	| { verdict: "same" | "newer"; uuid: string; name: string; parent: DesktopUploadParent }
+	| { verdict: "same" | "newer"; uuid: string; name: string; size?: number; parent: DesktopUploadParent }
 	| { verdict: "fileGone" | "parentGone" | "invalid" }
 
 export type CopyAction = "drop" | "watch" | "wait" | "stale" | "upload" | "uploadEditedCopy" | "ask"

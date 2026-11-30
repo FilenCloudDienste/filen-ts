@@ -31,12 +31,12 @@ const ARGS = { stableUuid: STABLE, openedUuid: OPENED }
 
 describe("resolveOpenCopy", () => {
 	test("the same head uuid is same, with its current name and parent", async () => {
-		const sdk = client(napiFile(OPENED, { parent: PARENT, name: "a.txt", stableUuid: STABLE }), { [PARENT]: napiDir(PARENT) })
+		const sdk = client(napiFile(OPENED, { parent: PARENT, name: "a.txt", stableUuid: STABLE, size: 42 }), { [PARENT]: napiDir(PARENT) })
 		const result = await resolveOpenCopy(sdk, ARGS)
 
 		expect(sdk.getFileByStableUuidOptional).toHaveBeenCalledWith(STABLE)
 		expect(sdk.getDirOptional).toHaveBeenCalledTimes(1)
-		expect(result).toMatchObject({ verdict: "same", uuid: OPENED, name: "a.txt", parent: { uuid: PARENT } })
+		expect(result).toMatchObject({ verdict: "same", uuid: OPENED, name: "a.txt", size: 42, parent: { uuid: PARENT } })
 	})
 
 	test("a renamed or moved head is same under its new name and parent", async () => {

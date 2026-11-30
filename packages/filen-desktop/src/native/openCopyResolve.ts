@@ -50,6 +50,7 @@ export async function resolveOpenCopy(
 	}
 
 	const verdict = head.uuid === args.openedUuid ? "same" : "newer"
+	const size = Number(head.size)
 	const rootUuid = client.root().uuid
 
 	if (parentUuid === rootUuid) {
@@ -57,6 +58,7 @@ export async function resolveOpenCopy(
 			verdict,
 			uuid: head.uuid,
 			name,
+			size,
 			parent: { uuid: rootUuid, ref: { variant: "AnyNormalDir.Root", value: stringifyEnvelope({ uuid: rootUuid }) } }
 		}
 	}
@@ -71,6 +73,7 @@ export async function resolveOpenCopy(
 		verdict,
 		uuid: head.uuid,
 		name,
+		size,
 		parent: { uuid: dir.uuid, ref: { variant: "AnyNormalDir.Dir", value: stringifyEnvelope(wasmOf("Dir", dir)) } }
 	}
 }

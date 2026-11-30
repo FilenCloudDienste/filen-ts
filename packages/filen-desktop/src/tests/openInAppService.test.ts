@@ -101,7 +101,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 	const files = new Map<string, CopySnapshot>(options.files ?? (options.entries ?? []).map(entry => [entry.path, OPENED]))
 	const lstatErrors: string[] = []
 	const { journal, entries, state } = memoryJournal(options.entries ?? [])
-	const watchers: { dir: string; listener: (filename: string | null) => void; closed: boolean }[] = []
+	const watchers: { dir: string; listener: (filename: string | null) => void; onError: (error: unknown) => void; closed: boolean }[] = []
 	const uploads: Upload[] = []
 	const startResults: DesktopTransferResult<DesktopUploadStart>[] = []
 	const resolveResults: DesktopTransferResult<CloudState>[] = []
@@ -151,7 +151,10 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		})
 	)
 	const rm = vi.fn<OpenInAppDeps["rm"]>(() => Promise.resolve())
-	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(() => Promise.resolve("/Downloads/Filen unsaved edits"))
+	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(() => Promise.resolve())
+	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(paths =>
+		Promise.resolve({ dir: "/Downloads/Filen unsaved edits", moved: [...paths] })
+	)
 	const confirmSignOut = vi.fn(() => Promise.resolve(true))
 	const raise = vi.fn()
 	const notifyMoved = vi.fn()
@@ -179,8 +182,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		log: { info: vi.fn(), warn: vi.fn() },
 		resolve,
 		freeName,
-		watch: (dir, listener) => {
-			const watcher = { dir, listener, closed: false }
+		watch: (dir, listener, onError) => {
+			const watcher = { dir, listener, onError, closed: false }
 
 			watchers.push(watcher)
 
@@ -191,6 +194,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 			}
 		},
 		rm,
+		rmdir,
 		moveToDownloads,
 		user: () => Promise.resolve(user.value),
 		shell: { showItemInFolder },
@@ -254,6 +258,11 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		}
 	}
 	const live = () => watchers.filter(watcher => !watcher.closed)
+	const watchError = () => {
+		for (const watcher of live()) {
+			watcher.onError(codedError("EMFILE"))
+		}
+	}
 
 	return {
 		service,
@@ -273,6 +282,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		resolve,
 		freeName,
 		rm,
+		rmdir,
 		moveToDownloads,
 		confirmSignOut,
 		raise,
@@ -283,7 +293,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		flush,
 		advance,
 		write,
-		live
+		live,
+		watchError
 	}
 }
 
@@ -377,7 +388,9 @@ describe("open in app: saving copies back", () => {
 		expect(context.entries.has("e1")).toBe(true)
 		await context.advance(SAVE_DEBOUNCE_MS)
 		expect(context.entries.has("e1")).toBe(false)
-		expect(context.rm).toHaveBeenCalledWith(path.dirname(file))
+		// Only an empty session directory goes; anything an app left there waits for the orphan sweep.
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.rmdir).toHaveBeenCalledWith(path.dirname(file))
 		expect(context.live()).toHaveLength(0)
 	})
 
@@ -422,24 +435,107 @@ describe("open in app: saving copies back", () => {
 		expect(context.entries.get("e1")).toMatchObject({ uploaded: V2, uuid: COPY })
 	})
 
-	test("a missing uploadedUuid re-resolves before the next save", async () => {
+	test("a missing uploadedUuid re-resolves and adopts the head only when it is provably ours", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")
 
 		context.write(file, V1)
 		await context.advance(SAVE_DEBOUNCE_MS)
+		// The head of our lineage, of the size we uploaded: ours.
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, parent: ROOT_PARENT }
+		})
 		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
 		await context.flush()
-		expect(context.entries.get("e1")).toMatchObject({ uuid: UUID, uploaded: V1 })
+		expect(context.resolve).toHaveBeenCalledTimes(2)
+		expect(context.entries.get("e1")).toMatchObject({ uuid: HEAD, uploaded: V1, state: "watching" })
 
-		// The head is the version this save made, not someone else's.
-		context.resolveResults.push({ ok: true, value: { verdict: "newer", uuid: HEAD, name: "report.docx", parent: ROOT_PARENT } })
+		context.resolveResults.push(same({ uuid: HEAD }))
 		context.write(file, V2)
 		await context.advance(SAVE_DEBOUNCE_MS)
-
 		expect(context.freeName).not.toHaveBeenCalled()
 		expect(context.uploads[1]?.request.name).toBe("report.docx")
+	})
+
+	test("a missing uploadedUuid whose head is not provably ours marks the copy stale; its next save is an edited copy", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: 999, parent: ROOT_PARENT }
+		})
+		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uuid: UUID, uploaded: V1, state: "stale" })
+
+		// Stale copies are no longer watched; a later save (here a Retry) never goes over the head.
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: 999, parent: ROOT_PARENT }
+		})
+		context.files.set(file, V2)
+		await context.service.retry("e1")
+		await context.flush()
+		expect(context.freeName).toHaveBeenCalledWith(expect.objectContaining({ style: "editedCopy" }))
+	})
+
+	test("a journal write that fails after a saved version re-resolves the head before the next save", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		const put = context.deps.journal.put
+
+		context.deps.journal.put = () => Promise.reject(codedError("EIO"))
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		context.deps.journal.put = put
+		expect(context.entries.get("e1")?.uuid).toBe(UUID)
+
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: V1.size, parent: ROOT_PARENT }
+		})
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.freeName).not.toHaveBeenCalled()
 		expect(context.entries.get("e1")?.uuid).toBe(HEAD)
+	})
+
+	test("a confirmed absence waits while other files in the session directory change", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+		const temp = path.join(path.dirname(file), "report.docx.tmp")
+
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		// The app writes its replacement under another name for longer than a debounce.
+		for (let i = 0; i < 3; i++) {
+			await context.advance(SAVE_DEBOUNCE_MS - 500)
+			context.write(temp, V1)
+		}
+
+		expect(context.entries.has("e1")).toBe(true)
+		context.files.delete(temp)
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.has("e1")).toBe(true)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		expect(context.rmdir).not.toHaveBeenCalled()
+	})
+
+	test("a watch that failed is set up again once", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.watchError()
+		expect(context.live()).toHaveLength(0)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.live()).toHaveLength(1)
 	})
 
 	test("a refused or empty start, or a cancel, returns to idle without an alert", async () => {
@@ -596,6 +692,54 @@ describe("open in app: saving copies back", () => {
 		expect(context.startUpload).toHaveBeenCalledTimes(2)
 	})
 
+	test("a save waiting on the host retries once the host runs, at no cost while nothing waits", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.service.hostRunning()
+		await context.flush()
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ outcome: "error", error: { code: "interrupted" } })
+		await context.flush()
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+
+		context.service.hostRunning()
+		await context.flush()
+		expect(context.startUpload).toHaveBeenCalledTimes(2)
+	})
+
+	test("an open of a copy being saved waits for the save, then reuses the copy; a save in flight keeps the host demanded", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.service.saving(USER)).toBe(1)
+		expect(context.service.saving(OTHER)).toBe(0)
+
+		// The page already lists the version this save makes.
+		const opening = context.service.open({
+			uuid: HEAD,
+			stableUuid: STABLE,
+			name: "report.docx",
+			size: 6,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${HEAD}"}` },
+			writable: true
+		})
+
+		await context.flush()
+		expect(context.deps.openPath).not.toHaveBeenCalled()
+
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		expect(await opening).toEqual({ ok: true, value: { watching: true } })
+		expect(context.startDownload).not.toHaveBeenCalled()
+		expect(context.deps.openPath).toHaveBeenCalledWith(file)
+		expect(context.service.saving(USER)).toBe(0)
+	})
+
 	test("an invalid cloud file keeps the copy and asks, never waits", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 
@@ -716,6 +860,29 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(context.entries.get("edited")?.state).toBe("waiting")
 	})
 
+	test("a read-only copy with local changes is never swept and moves to Downloads at sign-out", async () => {
+		const old = NOW - 3 * DAY
+		const edited = entryOf({ writable: false, stableUuid: null, state: "idle", openedAt: old })
+		const clean = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), writable: false, state: "idle", openedAt: old })
+		const context = await resumed(
+			setup({
+				entries: [edited, clean],
+				files: [
+					[edited.path, V1],
+					[clean.path, OPENED]
+				]
+			})
+		)
+
+		expect([...context.entries.keys()]).toEqual(["e1"])
+		expect(context.resolve).not.toHaveBeenCalled()
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+
+		await context.service.signedOut(USER)()
+		expect(context.moveToDownloads).toHaveBeenCalledWith([edited.path])
+	})
+
 	test("success reaches an open window as saved and is silent without one", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")
@@ -807,15 +974,28 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(context.rm.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-abc000", "s-abc001"])
 	})
 
-	test("sign-out keeps copies whose move to Downloads failed", async () => {
+	test("sign-out keeps copies whose move to Downloads failed and tells where the others went", async () => {
 		const unsaved = entryOf({ state: "waiting" })
-		const context = setup({ entries: [unsaved], files: [[unsaved.path, V1]] })
+		const second = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), state: "waiting" })
+		const context = setup({
+			entries: [unsaved, second],
+			files: [
+				[unsaved.path, V1],
+				[second.path, V1]
+			]
+		})
+
+		context.moveToDownloads.mockResolvedValueOnce({ dir: "/Downloads/Filen unsaved edits", moved: [unsaved.path] })
+		await context.service.signedOut(USER)()
+
+		expect(context.notifyMoved).toHaveBeenCalledWith("/Downloads/Filen unsaved edits")
+		expect([...context.entries.keys()]).toEqual(["e2"])
+		expect(context.rm).toHaveBeenCalledTimes(1)
 
 		context.moveToDownloads.mockRejectedValueOnce(codedError("EACCES"))
 		await context.service.signedOut(USER)()
-
-		expect(context.entries.has("e1")).toBe(true)
-		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.entries.has("e2")).toBe(true)
+		expect(context.rm).toHaveBeenCalledTimes(1)
 	})
 
 	test("sign-out removes only the signed-out user's other copies, earlier runs' included", async () => {
@@ -858,5 +1038,12 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(context.entries.has("e1")).toBe(false)
 		expect(context.rm).toHaveBeenCalledWith(path.dirname(gone.path))
 		expect(await context.service.attention()).toEqual([])
+
+		// Only what Needs attention lists can be discarded.
+		const watching = entryOf({ id: "e3", sessionId: "e3", path: copyPath("s-abc002") })
+
+		context.entries.set("e3", watching)
+		expect(await context.service.discard("e3")).toMatchObject({ ok: false, error: { code: "invalidItem" } })
+		expect(context.entries.has("e3")).toBe(true)
 	})
 })

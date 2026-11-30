@@ -755,7 +755,7 @@ describe("transfers", () => {
 		const resolve = (args: Record<string, unknown>) =>
 			accepts(toNativeSchema, call("transfersOpenResolve", { ...TRANSFER_ARGS.transfersOpenResolve, ...args }))
 		const result = opResult("transfersOpenResolve")
-		const located = { verdict: "same", uuid: TRANSFER_ID, name: "a.txt", parent: { uuid: LISTING_ID, ref: DIR_REF } }
+		const located = { verdict: "same", uuid: TRANSFER_ID, name: "a.txt", size: 3, parent: { uuid: LISTING_ID, ref: DIR_REF } }
 
 		expect(resolve({})).toBe(true)
 		expect(resolve({ openedUuid: "x" })).toBe(false)
@@ -766,6 +766,7 @@ describe("transfers", () => {
 		expect(accepts(result, { ...located, parent: { uuid: LISTING_ID, ref: { ...DIR_REF, variant: "AnyNormalDir.Root" } } })).toBe(true)
 		expect(accepts(result, { ...located, parent: { uuid: LISTING_ID, ref: FILE_REF } })).toBe(false)
 		expect(accepts(result, { ...located, name: "" })).toBe(false)
+		expect(accepts(result, { ...located, size: -1 })).toBe(false)
 		expect(accepts(result, { verdict: "fileGone" })).toBe(true)
 		expect(accepts(result, { verdict: "parentGone" })).toBe(true)
 		expect(accepts(result, { verdict: "fileGone", uuid: TRANSFER_ID })).toBe(false)

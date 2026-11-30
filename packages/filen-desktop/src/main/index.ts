@@ -27,7 +27,7 @@ import {
 	type WebFrameMain
 } from "electron"
 import { existsSync, readFileSync, watch as watchFs } from "node:fs"
-import { copyFile, lstat, mkdir, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises"
 import { lookup } from "node:dns/promises"
 import { createRequire } from "node:module"
 import os from "node:os"
@@ -684,7 +684,7 @@ const nativeSupervisor = createNativeSupervisor({
 	demand: userId =>
 		anyDemand([
 			() => transfersService.active(userId) > 0,
-			() => openInAppService.waiting(userId) > 0,
+			() => openInAppService.waiting(userId) + openInAppService.saving(userId) > 0,
 			() => dragOut.live() > 0,
 			() => offlineService.hasItems(userId),
 			async () => (await syncStoreFor(userId)).hasPairs(),
@@ -744,6 +744,12 @@ const nativeSupervisor = createNativeSupervisor({
 		syncService.hostChanged(state)
 		mountsService.hostChanged(state)
 		transfersService.hostChanged(state, nativeSupervisor.generation())
+
+		// Saves that waited on the host (a crash, a restart) go once it runs again, the network up or not.
+		if (state.state === "running") {
+			openInAppService.hostRunning()
+		}
+
 		applyTray()
 		watchNetwork()
 	},
@@ -941,6 +947,14 @@ const openInAppService = createOpenInAppService({
 		return watcher
 	},
 	rm: target => rm(target, { recursive: true, force: true }),
+	rmdir: target =>
+		rmdir(target).catch((error: unknown) => {
+			const code = errorCode(error)
+
+			if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
+				throw error
+			}
+		}),
 	moveToDownloads: paths =>
 		moveIntoDirectory(
 			path.join(app.getPath("downloads"), localName(shellText("shellOpenInAppUnsavedDirectory"), localPlatformOf(PLATFORM))),

@@ -48,8 +48,11 @@ export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" |
 	watch(dir: string, listener: (filename: string | null) => void, onError: (error: unknown) => void): { close(): void }
 	// A session directory, recursively.
 	rm(path: string): Promise<void>
-	// Into <Downloads>/<shellOpenInAppUnsavedDirectory>/ under keep-both names; returns that directory.
-	moveToDownloads(paths: readonly string[]): Promise<string>
+	// A session directory only when it is empty; one that is not stays (for the orphan sweep).
+	rmdir(path: string): Promise<void>
+	// Into <Downloads>/<shellOpenInAppUnsavedDirectory>/ under keep-both names: that directory and the paths moved (a
+	// file that could not be moved is left where it is).
+	moveToDownloads(paths: readonly string[]): Promise<{ dir: string; moved: string[] }>
 	// The signed-in user, null without a session.
 	user(): Promise<string | null>
 	shell: { showItemInFolder(path: string): void }
@@ -67,8 +70,12 @@ export interface OpenInAppService {
 	open(item: DesktopOpenItem, options?: OpenCopyOptions): Promise<DesktopTransferResult<{ watching: boolean }>>
 	resume(userId: string | null): Promise<void>
 	networkBack(): void
+	// The native host reached running: saves that waited on it (or on the network) go now.
+	hostRunning(): void
 	// Entries waiting for the network (of `userId` when given).
 	waiting(userId?: string): number
+	// Copies being saved now (of `userId` when given): the host stays up meanwhile.
+	saving(userId?: string): number
 	// The signed-in user's copies with a change not uploaded: waiting, saving or asking.
 	unsynced(): number
 	confirmSignOut(): Promise<boolean>
@@ -116,8 +123,11 @@ interface Live {
 	gone: boolean
 	// The last lstat failed: tried once more after the next debounce.
 	retried: boolean
-	// The last upload's uuid was not reported: the next save adopts the head it resolves.
-	follow: boolean
+	// Our last version's uuid is not known (not reported, or not written): the size it had. The next save adopts the
+	// head only when it is provably ours (our lineage, that size); otherwise the head moved on.
+	follow: number | null
+	// A failed watch was set up again once.
+	rearmed: boolean
 	closed: boolean
 }
 
@@ -186,32 +196,40 @@ export async function moveIntoDirectory(
 		unlink(path: string): Promise<void>
 		exists(path: string): Promise<boolean>
 	}
-): Promise<string> {
+): Promise<{ dir: string; moved: string[] }> {
 	await fs.mkdir(dir)
 
-	for (const source of paths) {
-		const target = await freeTarget(dir, path.basename(source), "file", fs.exists)
+	const moved: string[] = []
 
+	for (const source of paths) {
 		try {
-			await fs.rename(source, target)
-		} catch (error) {
-			if (errorCode(error) !== "EXDEV") {
-				throw error
+			const target = await freeTarget(dir, path.basename(source), "file", fs.exists)
+
+			try {
+				await fs.rename(source, target)
+			} catch (error) {
+				if (errorCode(error) !== "EXDEV") {
+					throw error
+				}
+
+				await fs.copyFile(source, target, constants.COPYFILE_EXCL)
+				await fs.unlink(source)
 			}
 
-			await fs.copyFile(source, target, constants.COPYFILE_EXCL)
-			await fs.unlink(source)
+			moved.push(source)
+		} catch {
+			// Left where it is: its entry and copy are kept.
 		}
 	}
 
-	return dir
+	return { dir, moved }
 }
 
 export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	const { journal, log } = deps
 	const lives = new Map<string, Live>()
 	const pages = new Map<number, Page>()
-	// Opens per user and uuid, one at a time: two never download twice.
+	// Opens per user and lineage (uuid without one), one at a time: two never download twice.
 	const opening = new Map<string, Promise<unknown>>()
 	// The user the last user() read named: the synchronous counts answer for them.
 	let signedIn: string | null = null
@@ -314,7 +332,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				saving: false,
 				gone: false,
 				retried: false,
-				follow: false,
+				follow: null,
+				rearmed: false,
 				closed: false
 			}
 			lives.set(entry.id, live)
@@ -361,15 +380,27 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			live.watcher = deps.watch(
 				path.dirname(entry.path),
 				filename => {
-					if (filename === null || fold(filename) === name) {
+					// While the copy is missing, any activity in its directory (an app writing its replacement under another
+					// name) extends the wait before it counts as deleted.
+					if (filename === null || live.gone || fold(filename) === name) {
 						debounce(live)
 					}
 				},
 				error => {
 					log.warn(`open-in-app: ${entry.id} watch ended: ${errorCode(error)}`)
-					live.watcher?.close()
-					live.watcher = null
+					unwatch(live)
 					debounce(live)
+
+					if (!live.rearmed) {
+						live.rearmed = true
+						deps.setTimer(() => {
+							const current = entryOf(live.id)
+
+							if (current !== undefined && !live.closed && current.state !== "stale") {
+								watch(current)
+							}
+						}, SAVE_DEBOUNCE_MS)
+					}
 				}
 			)
 		} catch (error) {
@@ -395,21 +426,33 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		return live.watcher !== null ? "watching" : "idle"
 	}
 
-	async function deleteSession(entry: JournalEntry): Promise<void> {
+	// "all": the session directory and what is in it; "ifEmpty": only an empty one (the copy vanished: whatever an app
+	// left beside it may be its replacement, kept for the 7-day orphan sweep).
+	async function deleteSession(entry: JournalEntry, session: "all" | "ifEmpty"): Promise<void> {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			log.warn(`open-in-app: ${entry.id} is not in a session directory; not deleted`)
 
 			return
 		}
 
+		const dir = path.dirname(entry.path)
+
+		if (session === "ifEmpty") {
+			await deps.rmdir(dir).catch((error: unknown) => {
+				log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
+			})
+
+			return
+		}
+
 		await deps.temp.deleteNow(entry.sessionId)
-		await deps.rm(path.dirname(entry.path)).catch((error: unknown) => {
+		await deps.rm(dir).catch((error: unknown) => {
 			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
 		})
 	}
 
-	// The entry goes, with its session directory.
-	async function drop(entry: JournalEntry): Promise<void> {
+	// The entry goes, with its session directory as `session` says.
+	async function drop(entry: JournalEntry, session: "all" | "ifEmpty" = "all"): Promise<void> {
 		const live = lives.get(entry.id)
 		const hadAttention = entry.attention !== null
 
@@ -431,7 +474,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			deps.demandChanged()
 		}
 
-		await deleteSession(entry)
+		await deleteSession(entry, session)
 
 		if (hadAttention) {
 			emitAttention()
@@ -546,7 +589,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			}
 
 			log.info(`open-in-app: ${entry.id} deleted; dropped`)
-			await drop(entry)
+			await drop(entry, "ifEmpty")
 
 			return
 		}
@@ -572,11 +615,14 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			return
 		}
 
-		// The last upload did not report its uuid: the head it left is ours.
-		if (live.follow && (cloud.verdict === "same" || cloud.verdict === "newer")) {
-			live.follow = false
+		// Our last version's uuid is not known: the head is adopted only when provably ours; otherwise it moved on and
+		// the decision table makes this save an edited copy.
+		if (live.follow !== null && (cloud.verdict === "same" || cloud.verdict === "newer")) {
+			const size = live.follow
 
-			if (cloud.verdict === "newer") {
+			live.follow = null
+
+			if (cloud.verdict === "newer" && cloud.size === size) {
 				const head = cloud.uuid
 				const adopted = await change(current.id, () => ({ uuid: head }))
 
@@ -727,6 +773,30 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		await uploaded(live, current, before, name, mode, row)
 	}
 
+	// A version went up without its uuid: the head is looked up once now and adopted only when provably ours (our
+	// lineage at the size we uploaded). One that is not goes stale (its next save an edited copy, never over it); an
+	// unanswered lookup is tried again by the next save.
+	async function adoptHead(live: Live, entry: JournalEntry & { stableUuid: string }, before: CopySnapshot, name: string) {
+		const cloud = cloudOf(await deps.resolve({ stableUuid: entry.stableUuid, openedUuid: entry.uuid }))
+
+		if (cloud.verdict === "offline") {
+			const written = await settled(entry, live, { uploaded: before, name })
+
+			live.follow = before.size
+
+			return written
+		}
+
+		if ((cloud.verdict === "same" || cloud.verdict === "newer") && cloud.size === before.size) {
+			return settled(entry, live, { uploaded: before, uuid: cloud.uuid, name })
+		}
+
+		log.warn(`open-in-app: ${entry.id} uploaded version not reported and not provably the head; stale`)
+		unwatch(live)
+
+		return change(entry.id, () => ({ uploaded: before, state: "stale" }))
+	}
+
 	async function uploaded(
 		live: Live,
 		entry: JournalEntry,
@@ -738,17 +808,21 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const { uploadedUuid, uploadedStableUuid } = row
 
 		if (mode === "version") {
-			if (uploadedUuid === null) {
-				live.follow = true
-			}
-
 			if (uploadedStableUuid !== null && uploadedStableUuid !== entry.stableUuid) {
 				log.warn(`open-in-app: ${entry.id} saved into another lineage than it follows`)
 			}
 
-			if ((await settled(entry, live, { uploaded: before, uuid: uploadedUuid ?? entry.uuid, name })) !== null) {
-				send({ t: "saved", name })
+			const written =
+				uploadedUuid === null && syncsBack(entry)
+					? await adoptHead(live, entry, before, name)
+					: await settled(entry, live, { uploaded: before, uuid: uploadedUuid ?? entry.uuid, name })
+
+			// Not written: the next save finds the head by our size instead of reading it as moved on.
+			if (written === null) {
+				live.follow = before.size
 			}
+
+			send({ t: "saved", name })
 
 			return
 		}
@@ -768,7 +842,15 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			await change(entry.id, () => ({ uploaded: before, state: "stale", attention }))
 			unwatch(live)
 		} else {
-			await settled(entry, live, { uploaded: before, uuid: uploadedUuid, stableUuid: uploadedStableUuid, writable: true, attention })
+			await settled(entry, live, {
+				uploaded: before,
+				uuid: uploadedUuid,
+				stableUuid: uploadedStableUuid,
+				writable: true,
+				attention,
+				// A new file the user placed is followed under its own name; an edited copy's row keeps the original's.
+				...(mode === "keepBoth" ? { name } : {})
+			})
 		}
 
 		if (asVersion) {
@@ -801,23 +883,24 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				continue
 			}
 
-			if (syncsBack(entry)) {
-				let snapshot: CopySnapshot | null
+			let snapshot: CopySnapshot | null
 
-				try {
-					snapshot = await deps.lstat(entry.path)
-				} catch (error) {
-					log.warn(`open-in-app: ${entry.id} not swept: ${errorCode(error)}`)
+			try {
+				snapshot = await deps.lstat(entry.path)
+			} catch (error) {
+				log.warn(`open-in-app: ${entry.id} not swept: ${errorCode(error)}`)
 
-					continue
-				}
+				continue
+			}
 
-				// Changed while unwatched: saved, never swept.
-				if (snapshot !== null && copyState(entry, snapshot) === "changed") {
+			// Changed while unwatched: never swept. A copy that syncs back is saved; a read-only one stays (sign-out moves
+			// it to Downloads).
+			if (snapshot !== null && copyState(entry, snapshot) === "changed") {
+				if (syncsBack(entry)) {
 					void check(liveOf(entry))
-
-					continue
 				}
+
+				continue
 			}
 
 			await drop(entry)
@@ -868,7 +951,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (snapshot === null) {
-			await drop(entry)
+			await drop(entry, "ifEmpty")
 
 			return
 		}
@@ -912,16 +995,16 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		return entry !== undefined && entry.userId === userId && isTempSessionFile(deps.root, entry.path) ? entry : null
 	}
 
-	// Whether the copy holds an edit not uploaded (what a sign-out moves to Downloads); unreadable counts as one.
+	// Whether the copy holds an edit not uploaded (what a sign-out moves to Downloads): a read-only copy's local changes
+	// too. An unreadable copy counts as one.
 	async function unsavedEdit(entry: JournalEntry): Promise<boolean> {
-		if (!syncsBack(entry)) {
-			return false
-		}
-
 		try {
 			const snapshot = await deps.lstat(entry.path)
 
-			return snapshot !== null && (entry.state === "waiting" || isUnsavedAsk(entry) || copyState(entry, snapshot) === "changed")
+			return (
+				snapshot !== null &&
+				((syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed")
+			)
 		} catch {
 			return true
 		}
@@ -943,30 +1026,70 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			}
 		}
 
-		let moved = unsaved.length === 0
+		const moved = new Set<string>()
 
-		if (!moved) {
+		if (unsaved.length > 0) {
 			try {
-				deps.notifyMoved(await deps.moveToDownloads(unsaved.map(entry => entry.path)))
-				log.info(`open-in-app: ${unsaved.length} unsaved copies moved to Downloads`)
-				moved = true
+				const result = await deps.moveToDownloads(unsaved.map(entry => entry.path))
+
+				for (const file of result.moved) {
+					moved.add(file)
+				}
+
+				if (moved.size > 0) {
+					deps.notifyMoved(result.dir)
+				}
+
+				log.info(`open-in-app: ${moved.size} of ${unsaved.length} unsaved copies moved to Downloads`)
 			} catch (error) {
 				log.warn(`open-in-app: unsaved copies not moved, kept: ${errorCode(error)}`)
 			}
 		}
 
+		// A copy that could not be moved keeps its entry, for the user's next sign-in.
 		for (const entry of entries) {
-			if (moved || !unsaved.includes(entry)) {
+			if (!unsaved.includes(entry) || moved.has(entry.path)) {
 				await drop(entry)
 			}
 		}
 	}
 
+	// Evidence the network or the host works: every waiting save of the signed-in user is checked once. Nothing is read
+	// while nothing waits.
+	function retryWaiting(): void {
+		if (waiting() === 0) {
+			return
+		}
+
+		void currentUser().then(userId => {
+			if (userId === null) {
+				return
+			}
+
+			for (const entry of journal.entries(userId)) {
+				if (entry.state === "waiting") {
+					void check(liveOf(entry))
+				}
+			}
+		})
+	}
+
 	return {
 		open: (item, options = {}) =>
 			forUser(async userId => {
-				const key = `${userId}\n${item.uuid}`
-				const run = (opening.get(key) ?? Promise.resolve()).then(() => openCopy(deps, userId, item, options))
+				// By lineage: an open of the version a save just made and one of the version before it never race.
+				const key = `${userId}\n${item.stableUuid ?? item.uuid}`
+				const run = (opening.get(key) ?? Promise.resolve()).then(async () => {
+					// A save of this copy in flight settles first: the reuse decision reads the uuid it leaves.
+					await Promise.all(
+						journal
+							.entries(userId)
+							.filter(entry => entry.uuid === item.uuid || (item.stableUuid !== null && entry.stableUuid === item.stableUuid))
+							.map(entry => lives.get(entry.id)?.queue(() => Promise.resolve()))
+					)
+
+					return openCopy(deps, userId, item, options)
+				})
 				const tail = run.then(
 					() => undefined,
 					() => undefined
@@ -1022,24 +1145,10 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			await sweepOnce(userId)
 			emitAttention()
 		},
-		networkBack: () => {
-			if (waiting() === 0) {
-				return
-			}
-
-			void currentUser().then(userId => {
-				if (userId === null) {
-					return
-				}
-
-				for (const entry of journal.entries(userId)) {
-					if (entry.state === "waiting") {
-						void check(liveOf(entry))
-					}
-				}
-			})
-		},
+		networkBack: retryWaiting,
+		hostRunning: retryWaiting,
 		waiting,
+		saving: userId => [...lives.values()].filter(live => live.saving && (userId === undefined || live.userId === userId)).length,
 		unsynced: () => {
 			if (signedIn === null) {
 				return 0
@@ -1154,7 +1263,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			forUser(async userId => {
 				const entry = ownEntry(userId, id)
 
-				if (entry === null) {
+				// Only what Needs attention lists.
+				if (entry === null || entry.attention === null) {
 					return NOT_FOUND
 				}
 
