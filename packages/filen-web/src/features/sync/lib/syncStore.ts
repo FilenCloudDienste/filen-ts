@@ -1,14 +1,7 @@
 import { create } from "zustand"
 import { useShallow } from "zustand/shallow"
 import { replaceEqualDeep } from "@tanstack/react-query"
-import type {
-	DesktopSync,
-	DesktopSyncHostState,
-	DesktopSyncImportNote,
-	DesktopSyncMode,
-	DesktopSyncOverview,
-	DesktopSyncPair
-} from "@filen/shared/desktop"
+import type { DesktopSync, DesktopSyncHostState, DesktopSyncImportNote, DesktopSyncOverview, DesktopSyncPair } from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
 import { aggregateSyncState, type SyncAggregate } from "@/features/sync/lib/syncStatus.logic"
@@ -22,12 +15,10 @@ interface SyncState {
 	replaceTarget: ReplaceRemoteTarget | null
 }
 
-// A pair whose cloud directory was deleted, as the dialog that moves it to another one needs it.
+// A pair whose cloud directory was deleted, as the dialog that moves it to another one needs it: main keeps its local
+// directory, mode and name.
 export interface ReplaceRemoteTarget {
 	pairId: string
-	localPath: string
-	mode: DesktopSyncMode
-	name: string
 }
 
 // This page's mirror of the shell's sync overview. Each push is structurally shared with the one before it, so

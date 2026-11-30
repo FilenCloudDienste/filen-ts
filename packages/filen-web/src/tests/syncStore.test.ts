@@ -69,7 +69,7 @@ describe("sync store", () => {
 	})
 
 	it("opening the add dialog plainly clears a replace target", () => {
-		const target = { pairId: "3", localPath: "/Users/a/Work", mode: "twoWay" as const, name: "Work" }
+		const target = { pairId: "3" }
 
 		openReplaceRemoteRoot(target)
 		expect(useSyncStore.getState()).toMatchObject({ addPairOpen: true, replaceTarget: target })

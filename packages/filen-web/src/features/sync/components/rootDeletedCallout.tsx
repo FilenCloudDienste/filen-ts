@@ -8,7 +8,7 @@ import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
 
 // A pair whose cloud directory was deleted or moved to the trash. It resumes by itself once the directory is restored;
 // until then it can be removed, or moved to another cloud directory with the same local directory, mode and name.
-export function RootDeletedCallout({ pair }: { pair: Pick<DesktopSyncPair, "id" | "name" | "localRoot" | "mode"> }) {
+export function RootDeletedCallout({ pair }: { pair: Pick<DesktopSyncPair, "id" | "name"> }) {
 	const { t } = useTranslation("sync")
 	const [removing, setRemoving] = useState(false)
 
@@ -31,7 +31,7 @@ export function RootDeletedCallout({ pair }: { pair: Pick<DesktopSyncPair, "id" 
 							variant="outline"
 							size="xs"
 							onClick={() => {
-								openReplaceRemoteRoot({ pairId: pair.id, localPath: pair.localRoot, mode: pair.mode, name: pair.name })
+								openReplaceRemoteRoot({ pairId: pair.id })
 							}}
 						>
 							{t("detailRootDeletedChoose")}

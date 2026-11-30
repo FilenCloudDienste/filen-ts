@@ -753,7 +753,7 @@ export const sync = {
 	/** Add — confirm the cloud directory a pair moves to */
 	replaceRemoteConfirm: "Use this directory",
 	/** Add — toast: the pair was removed but could not be added on the new cloud directory; {{reason}} is the error */
-	replaceRemoteRemoved: "The sync pair was removed but couldn't be added on the new directory: {{reason}}",
+	replaceRemoteRemoved: "The sync pair was removed but couldn't be added on the new cloud directory: {{reason}}",
 	/** Add — under the review when moving a pair to another cloud directory */
 	replaceRemoteReviewNote:
 		"The old sync pair is already removed. Closing without starting leaves no sync pair; the files on this device stay.",

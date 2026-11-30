@@ -92,11 +92,12 @@ async function discardPair(added: AddedPair, replaced: ReplaceRemoteTarget | nul
 		}
 
 		if (replaced !== null) {
-			forgetLastOpened("sync", replaced.pairId)
 			toast.info(i18n.t("sync:replaceRemoteCancelled"))
 		}
 	} catch (error) {
+		// The pair stays, paused and listed, where the user can remove it.
 		log.warn("sync", "unstarted pair could not be removed", error)
+		toast.error(i18n.t("sync:errorUnknown"))
 	}
 }
 
@@ -259,14 +260,12 @@ export function AddPairDialog({ onClose, replace }: { onClose: () => void; repla
 
 			const replacedPair = result.value
 
-			if (replacedPair.status === "removed") {
-				forgetLastOpened("sync", target.pairId)
-				toast.error(t("replaceRemoteRemoved", { reason: syncErrorLabel(replacedPair.error) }))
+			// The old pair is gone whichever way it went on.
+			forgetLastOpened("sync", target.pairId)
 
-				if (!unmountedRef.current) {
-					onClose()
-					void navigate({ to: "/sync" })
-				}
+			if (replacedPair.status === "removed") {
+				toast.error(t("replaceRemoteRemoved", { reason: syncErrorLabel(replacedPair.error) }))
+				leaveRemovedPair()
 
 				return
 			}
@@ -283,10 +282,38 @@ export function AddPairDialog({ onClose, replace }: { onClose: () => void; repla
 			setAdded(addedPair)
 		} catch (error) {
 			log.warn("sync", "pair could not be moved to another cloud directory", error)
-			setAddError(t("errorUnknown"))
+			await recoverFailedReplace(target)
 		} finally {
 			setBusy(null)
 		}
+	}
+
+	// The old pair's page is gone: close onto the Sync index.
+	function leaveRemovedPair(): void {
+		if (!unmountedRef.current) {
+			onClose()
+			void navigate({ to: "/sync" })
+		}
+	}
+
+	// The bridge failed without an answer, so whether main removed the old pair is unknown: the shell's overview says.
+	// Still there, the step stays to try again; gone, a retry could only be refused, so the dialog leaves its page.
+	async function recoverFailedReplace(target: ReplaceRemoteTarget): Promise<void> {
+		try {
+			const overview = await syncApi().overview()
+
+			if (!overview.pairs.some(pair => pair.id === target.pairId)) {
+				forgetLastOpened("sync", target.pairId)
+				toast.error(t("errorUnknown"))
+				leaveRemovedPair()
+
+				return
+			}
+		} catch (error) {
+			log.warn("sync", "overview could not be read", error)
+		}
+
+		setAddError(t("errorUnknown"))
 	}
 
 	async function create(): Promise<void> {

@@ -22,13 +22,13 @@ afterEach(() => {
 
 describe("RootDeletedCallout", () => {
 	it("offers Remove sync and Choose another cloud directory for a deleted cloud directory", async () => {
-		render(<RootDeletedCallout pair={{ id: "3", name: "Work", localRoot: "/Users/a/Work", mode: "twoWay" }} />)
+		render(<RootDeletedCallout pair={{ id: "3", name: "Work" }} />)
 
 		expect(screen.getByText(/^The cloud directory of this sync was deleted\./)).toBeTruthy()
 
 		fireEvent.click(screen.getByRole("button", { name: "Choose another cloud directory" }))
 
-		expect(openReplaceRemoteRoot).toHaveBeenCalledWith({ pairId: "3", localPath: "/Users/a/Work", mode: "twoWay", name: "Work" })
+		expect(openReplaceRemoteRoot).toHaveBeenCalledWith({ pairId: "3" })
 
 		fireEvent.click(screen.getByRole("button", { name: "Remove sync" }))
 

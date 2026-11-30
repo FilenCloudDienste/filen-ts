@@ -15,7 +15,8 @@ const { api, closeAddPair, navigate, toast, forgetLastOpened } = vi.hoisted(() =
 		replaceRemoteRoot: vi.fn(),
 		removePair: vi.fn(),
 		releasePlan: vi.fn(),
-		startPair: vi.fn()
+		startPair: vi.fn(),
+		overview: vi.fn()
 	},
 	closeAddPair: vi.fn(),
 	navigate: vi.fn(),
@@ -119,7 +120,7 @@ describe("AddPairDialog new directory", () => {
 })
 
 describe("AddPairDialog replacing a cloud directory", () => {
-	const REPLACE = { pairId: "3", localPath: "/Users/a/Work", mode: "twoWay" as const, name: "Work" }
+	const REPLACE = { pairId: "3" }
 	const CANCELLED = "The sync pair was removed. The files on this device are kept, and you can set up the sync again anytime."
 
 	it("replaces the cloud directory of a pair from the remote step, never choosing a local directory", async () => {
@@ -223,6 +224,82 @@ describe("AddPairDialog replacing a cloud directory", () => {
 		expect(api.removePair).toHaveBeenCalledTimes(1)
 		expect(toast.info).toHaveBeenCalledTimes(1)
 		expect(toast.info).toHaveBeenCalledWith(CANCELLED)
+		// Leaving the section goes where the user went.
+		expect(navigate).not.toHaveBeenCalled()
+	})
+
+	it("says it failed when the new pair of a cancelled replace cannot be removed", async () => {
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.removePair.mockRejectedValue(new Error("bridge gone"))
+
+		const onClose = vi.fn()
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+		await screen.findByText(/The old sync pair is already removed/)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Close" }))
+			await Promise.resolve()
+		})
+
+		expect(toast.info).not.toHaveBeenCalled()
+		expect(toast.error).toHaveBeenCalledTimes(1)
+		expect(toast.error).toHaveBeenCalledWith("Something went wrong with sync.")
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync" })
+	})
+
+	it("leaves the old pair's page when the bridge failed after main removed it", async () => {
+		api.replaceRemoteRoot.mockRejectedValue(new Error("bridge gone"))
+		api.overview.mockResolvedValue({ pairs: [{ id: "8" }] })
+
+		const onClose = vi.fn()
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+			await Promise.resolve()
+		})
+
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync" })
+		expect(forgetLastOpened).toHaveBeenCalledWith("sync", "3")
+		expect(toast.error).toHaveBeenCalledTimes(1)
+	})
+
+	it("stays on the remote step when the bridge failed and the old pair is still there", async () => {
+		api.replaceRemoteRoot.mockRejectedValue(new Error("bridge gone"))
+		api.overview.mockResolvedValue({ pairs: [{ id: "3" }] })
+
+		const onClose = vi.fn()
+
+		render(
+			<AddPairDialog
+				replace={REPLACE}
+				onClose={onClose}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Use this directory" }))
+
+		await screen.findByRole("alert")
+		expect(screen.getByRole("button", { name: "Use this directory" })).toBeTruthy()
+		expect(onClose).not.toHaveBeenCalled()
+		expect(navigate).not.toHaveBeenCalled()
+		expect(forgetLastOpened).not.toHaveBeenCalled()
 	})
 
 	it("a started replace closes without discarding or the cancel notice", async () => {
@@ -255,6 +332,8 @@ describe("AddPairDialog replacing a cloud directory", () => {
 
 		expect(api.removePair).not.toHaveBeenCalled()
 		expect(toast.info).not.toHaveBeenCalled()
+		// The old pair went with the replace.
+		expect(forgetLastOpened).toHaveBeenCalledWith("sync", "3")
 	})
 
 	it("closes and says so when the old pair was removed but the new one was refused", async () => {
@@ -276,7 +355,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 
 		expect(onClose).toHaveBeenCalledTimes(1)
 		expect(toast.error).toHaveBeenCalledTimes(1)
-		expect(toast.error.mock.calls[0]?.[0]).toMatch(/^The sync pair was removed but couldn't be added on the new directory: /)
+		expect(toast.error.mock.calls[0]?.[0]).toMatch(/^The sync pair was removed but couldn't be added on the new cloud directory: /)
 		expect(forgetLastOpened).toHaveBeenCalledWith("sync", "3")
 		expect(navigate).toHaveBeenCalledWith({ to: "/sync" })
 		expect(toast.info).not.toHaveBeenCalled()
