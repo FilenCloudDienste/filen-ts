@@ -57,6 +57,7 @@ const { queryClient } = await import("@/queries/client")
 const { QueryClientProvider } = await import("@tanstack/react-query")
 const { registerAllActions } = await import("@/lib/keymap/actions")
 const { setUserCombo } = await import("@/lib/keymap/registry")
+const { liveActionIds } = await import("@/lib/keymap/liveActions")
 
 registerAllActions()
 
@@ -185,4 +186,52 @@ describe("Export all", () => {
 			expect(exportAllNotes).toHaveBeenCalledTimes(2)
 		}
 	)
+})
+
+describe("NotesSidebar write keys offline", () => {
+	it("are not offered by the palette while offline, and are again once online; local ones stay", () => {
+		const writes = [
+			"notes.newNote",
+			"notes.import",
+			"notes.newTag",
+			"notes.trash",
+			"notes.deletePermanently",
+			"notes.rename",
+			"notes.duplicate"
+		]
+		const view = render(
+			<QueryClientProvider client={queryClient}>
+				<NotesSidebar />
+			</QueryClientProvider>
+		)
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).toContain(id)
+		}
+
+		online.current = false
+		view.rerender(
+			<QueryClientProvider client={queryClient}>
+				<NotesSidebar />
+			</QueryClientProvider>
+		)
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).not.toContain(id)
+		}
+
+		expect(liveActionIds(null)).toContain("notes.exportAll")
+		expect(liveActionIds(null)).toContain("notes.history")
+
+		online.current = true
+		view.rerender(
+			<QueryClientProvider client={queryClient}>
+				<NotesSidebar />
+			</QueryClientProvider>
+		)
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).toContain(id)
+		}
+	})
 })

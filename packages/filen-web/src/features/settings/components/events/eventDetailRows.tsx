@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { CopyIcon, FolderOpenIcon, TriangleAlertIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { copyText } from "@/lib/copyText"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { DirectoryGlyph, FileTypeIcon } from "@/features/drive/components/itemIcon"
 import { EVENT_ICONS, EVENT_TONE_CLASS } from "@/features/settings/lib/eventIcons"
 import type { EventIconKey, EventTone } from "@/features/settings/lib/eventModel"
@@ -248,7 +249,9 @@ export function EventDetailRowView({
 	locationPending: boolean
 	onOpenLocation: (uuid: string) => void
 }) {
-	const { t } = useTranslation("events")
+	const { t } = useTranslation(["events", "common"])
+	// Opening the location reads it from the server: off offline, as Show in Cloud Drive is.
+	const isOnline = useIsOnline()
 
 	if (row.collapsible === true) {
 		return <UserAgentRow row={row} />
@@ -260,7 +263,8 @@ export function EventDetailRowView({
 			<TooltipIconButton
 				label={t("eventsActionOpenLocation")}
 				className="-my-1 shrink-0 text-muted-foreground"
-				disabled={locationPending}
+				disabled={locationPending || !isOnline}
+				title={isOnline ? undefined : t("common:offlineActionDisabled")}
 				onClick={() => {
 					onOpenLocation(location)
 				}}

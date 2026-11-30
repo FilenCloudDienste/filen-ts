@@ -24,6 +24,7 @@ import { EventDetailDialog } from "@/features/settings/components/events/eventDe
 import { testUuid } from "@/tests/support/uuid"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { liveActionIds } from "@/lib/keymap/liveActions"
+import { EventDetailRowView } from "@/features/settings/components/events/eventDetailRows"
 import type { EventEntry } from "@/features/settings/lib/eventsPagination"
 
 // The dialog binds the event keys.
@@ -162,5 +163,25 @@ describe("EventDetailDialog offline", () => {
 		online.value = true
 		rerender(view())
 		expect(liveActionIds(null)).toContain("settings.showEventInDrive")
+	})
+})
+
+describe("EventDetailRowView offline", () => {
+	it("disables Open location offline, which reads the directory from the server", () => {
+		const row = { key: "location", label: "Location", value: "Documents", location: testUuid("docs") }
+		const view = (onOpenLocation: (uuid: string) => void) => (
+			<EventDetailRowView
+				row={row}
+				locationPending={false}
+				onOpenLocation={onOpenLocation}
+			/>
+		)
+		const { rerender } = render(view(() => undefined))
+
+		expect(screen.getByRole("button", { name: "Open location" }).getAttribute("aria-disabled")).not.toBe("true")
+
+		online.value = false
+		rerender(view(() => undefined))
+		expect(screen.getByRole("button", { name: "Open location" }).getAttribute("aria-disabled")).toBe("true")
 	})
 })

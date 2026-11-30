@@ -31,7 +31,13 @@ import { useChatsSelectionStore } from "@/features/chats/store/useChatsSelection
 import { useChatsListSelection } from "@/features/chats/hooks/useChatsListSelection"
 import { ChatRow, type ChatRowProps } from "@/features/chats/components/chatRow"
 import { ChatsBulkActionBar } from "@/features/chats/components/chatsBulkActionBar"
-import { applyOfflineGate, chatMenuActions, type ChatActionDialogKind, type ChatActionId } from "@/features/chats/components/chatMenu.logic"
+import {
+	applyOfflineGate,
+	CHAT_OFFLINE_GATED_IDS,
+	chatMenuActions,
+	type ChatActionDialogKind,
+	type ChatActionId
+} from "@/features/chats/components/chatMenu.logic"
 import { chatBulkActions, isChatBulkActionOfflineDisabled } from "@/features/chats/components/chatsBulkActionBar.logic"
 import { useChatDialogHost } from "@/features/chats/hooks/useChatDialogHost"
 import { useIsSidebarPanelVisible } from "@/features/shell/lib/sidebarPanelVisibility"
@@ -183,6 +189,11 @@ export function ChatsSidebar() {
 	// The targets: the selection, only while the panel showing it is in sight, else the open conversation (from the full
 	// list: a 1:1 with a blocked participant is open by URL but not listed). Resolved at the key press, so no render
 	// hands the query's chats to a call between this component's hooks.
+	// Off offline when every entry the key could run is one offline disables.
+	function chatKeyOptions(ids: readonly ChatActionId[], options: Options): Options {
+		return { ...options, enabled: options.enabled !== false && (isOnline || !ids.every(id => CHAT_OFFLINE_GATED_IDS.has(id))) }
+	}
+
 	function runChatCommand(ids: readonly ChatActionId[]): void {
 		const chats = chatCommandTargets(
 			panelVisible ? liveSelectedChats : [],
@@ -244,15 +255,14 @@ export function ChatsSidebar() {
 		return chatHasUnread(chat, currentUserId, blocked, chatMessagesQueryGet)
 	}
 
-	// Defs in features/chats/lib/keymap.ts. New chat is gated on the connectivity flag its button is disabled by.
+	// Defs in features/chats/lib/keymap.ts. New chat is off on the connectivity flag its button is disabled by, as is
+	// every key whose entries offline disables (CHAT_OFFLINE_GATED_IDS), so the palette leaves them out too.
 	useAction(
 		"chats.newChat",
 		() => {
-			if (isOnline) {
-				dialogHost.openCreateChatDialog()
-			}
+			dialogHost.openCreateChatDialog()
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 
@@ -314,7 +324,7 @@ export function ChatsSidebar() {
 			event.preventDefault()
 			runChatCommand(["rename"])
 		},
-		OUTSIDE_OVERLAYS,
+		chatKeyOptions(["rename"], OUTSIDE_OVERLAYS),
 		[liveSelectedChats, allChats, selectedUuid, panelVisible, isOnline, currentUserId, blocked]
 	)
 
@@ -341,7 +351,7 @@ export function ChatsSidebar() {
 		() => {
 			runChatCommand(["mute"])
 		},
-		OUTSIDE_OVERLAYS,
+		chatKeyOptions(["mute"], OUTSIDE_OVERLAYS),
 		[liveSelectedChats, allChats, selectedUuid, panelVisible, isOnline, currentUserId, blocked]
 	)
 
@@ -353,7 +363,7 @@ export function ChatsSidebar() {
 			event.preventDefault()
 			runChatCommand(["delete", "leave"])
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: panelVisible },
+		chatKeyOptions(["delete", "leave"], { ...OUTSIDE_OVERLAYS, enabled: panelVisible }),
 		[liveSelectedChats, allChats, selectedUuid, panelVisible, isOnline, currentUserId, blocked]
 	)
 

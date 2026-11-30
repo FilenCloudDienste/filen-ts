@@ -8,7 +8,8 @@ import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { useElementSize } from "@/lib/useElementSize"
 import { selectableForSelectAll } from "@/features/drive/lib/selectionFlags"
-import { type DriveActionId } from "@/features/drive/lib/selectionActions"
+import { isDriveActionOfflineGated, type DriveActionId } from "@/features/drive/lib/selectionActions"
+import type { Options } from "react-hotkeys-hook"
 import { reconcileSelectedItems } from "@/features/drive/components/directoryListing.logic"
 import { listboxKeyTargetIsInteractive, openOptionContextMenu } from "@/features/drive/lib/listbox"
 import { startDownloads } from "@/features/drive/lib/download"
@@ -229,6 +230,12 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 		OUTSIDE_OVERLAYS
 	)
 
+	// A key whose action offline disables is off with it (drive's set), so the palette does not offer it either. Download
+	// stays on: its handler keeps Mod+S from the browser's Save Page As.
+	function onlineGated(id: DriveActionId): Options {
+		return { ...OUTSIDE_OVERLAYS, enabled: isOnline || !isDriveActionOfflineGated(id) }
+	}
+
 	// One selected photo or more, as drive's own trash key; under the offline rule the bulk bar's Trash
 	// button uses (bulkActionBar.tsx) — a trash has nothing to reach without a connection. preventDefault:
 	// Backspace still has a "go back" default in some engines.
@@ -237,13 +244,13 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 		keyboardEvent => {
 			keyboardEvent.preventDefault()
 
-			if (!isOnline || selectedItems.length === 0) {
+			if (selectedItems.length === 0) {
 				return
 			}
 
 			handleBulkDialogAction("trash")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("trash"),
 		[isOnline, selectedItems]
 	)
 
@@ -295,7 +302,7 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 				void runPhotosBulkFavorite(rootUuids, selectedItems)
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("favorite"),
 		[rootUuids, selectedItems, isOnline]
 	)
 
@@ -307,7 +314,7 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 				handleBulkDialogAction("share")
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("share"),
 		[selectedItems, isOnline]
 	)
 
@@ -322,7 +329,7 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 				handleItemAction("rename", item)
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("rename"),
 		[items, safeActiveIndex, isOnline]
 	)
 

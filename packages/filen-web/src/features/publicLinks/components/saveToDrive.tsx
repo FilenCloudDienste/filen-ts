@@ -33,18 +33,15 @@ export function SaveToDriveButton({ item, name, glyph, compact: compactProp, key
 	const [open, setOpen] = useState(false)
 	const Icon = ACTION_DEFS.copy.icon
 
-	// Def in features/publicLinks/lib/keymap.ts: the button, under its own gate. Only one of these shows at a time (the
+	// Def in features/publicLinks/lib/keymap.ts: the button, under its own gate (off offline, as the button is). Only one of these shows at a time (the
 	// directory on screen, or the file opened from it).
 	useAction(
 		"links.saveToDrive",
 		event => {
 			event.preventDefault()
-
-			if (isOnline) {
-				setOpen(true)
-			}
+			setOpen(true)
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: keyEnabled !== false },
+		{ ...OUTSIDE_OVERLAYS, enabled: keyEnabled !== false && isOnline },
 		[isOnline]
 	)
 

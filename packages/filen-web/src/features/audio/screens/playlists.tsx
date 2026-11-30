@@ -39,15 +39,13 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 	const shown = selection.deciding ? null : playlist
 
 	// Defs in features/audio/lib/playlistKeymap.ts. The page's commands stand down under any dialog or menu, and take the
-	// buttons' and the ⋯ menu's gates: a write needs a connection, playing needs a track.
+	// buttons' and the ⋯ menu's gates: a write is off offline (the palette leaves it out too), playing needs a track.
 	useAction(
 		"playlists.newPlaylist",
 		() => {
-			if (isOnline) {
-				openPlaylistDialog({ kind: "create" })
-			}
+			openPlaylistDialog({ kind: "create" })
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 
@@ -56,12 +54,12 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 		event => {
 			const target = playlistForKeyTarget(entries, shown, event.target)
 
-			if (isOnline && target !== null) {
+			if (target !== null) {
 				event.preventDefault()
 				openPlaylistDialog({ kind: "rename", playlist: target })
 			}
 		},
-		PLAYLIST_WRITE_KEYS,
+		{ ...PLAYLIST_WRITE_KEYS, enabled: isOnline },
 		[isOnline, entries, shown]
 	)
 
@@ -70,12 +68,12 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 		event => {
 			const target = playlistForKeyTarget(entries, shown, event.target)
 
-			if (isOnline && target !== null) {
+			if (target !== null) {
 				event.preventDefault()
 				openPlaylistDialog({ kind: "delete", playlist: target })
 			}
 		},
-		PLAYLIST_WRITE_KEYS,
+		{ ...PLAYLIST_WRITE_KEYS, enabled: isOnline },
 		[isOnline, entries, shown]
 	)
 

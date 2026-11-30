@@ -1634,6 +1634,7 @@ export function PreviewOverlay({
 										<PreviewDownloadableProvider
 											downloadable={previewDownloadable(downloadable, variant)}
 											onDownload={download}
+											runsOffline
 										>
 											<PreviewErrorBoundary
 												key={slotKey}

@@ -333,7 +333,7 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 			event.preventDefault()
 			runOnSelection("saveToDrive")
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: selected === null && picked.length > 0 && saveable },
+		{ ...OUTSIDE_OVERLAYS, enabled: selected === null && picked.length > 0 && saveable && isOnline },
 		[picked, selectedPicks, selectionActions]
 	)
 

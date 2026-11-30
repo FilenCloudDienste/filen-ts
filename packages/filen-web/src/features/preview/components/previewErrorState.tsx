@@ -6,8 +6,9 @@ import { Button } from "@/components/ui/button"
 import { LoadingState } from "@/components/loadingState"
 import { CARD_SURFACE_CLASS } from "@/components/ui/surface"
 import { errorLabel } from "@/lib/i18n/errorLabel"
+import { useIsOnline } from "@/lib/useIsOnline"
 import type { ErrorDTO } from "@/lib/sdk/errors"
-import { usePreviewDownload } from "@/features/preview/lib/accessMode"
+import { usePreviewDownload, usePreviewDownloadRunsOffline } from "@/features/preview/lib/accessMode"
 import { ImagePlaceholderContext } from "@/features/preview/lib/imageDisplay"
 import { ItemIcon } from "@/features/drive/components/itemIcon"
 import { formatItemSize } from "@/features/drive/lib/format"
@@ -36,20 +37,26 @@ export function PreviewErrorState({ message, onRetry, action }: { message: strin
 }
 
 // The host's Download (see PreviewDownloadableProvider), offered where the preview cannot show the file;
-// nothing where the host offers none. Offline too, like the header's own: the host's download saves bytes already held
-// and refuses what needs the network.
+// nothing where the host offers none. Offline it agrees with the host's own: enabled where its download runs offline
+// (saving bytes already held), disabled where it always needs the network.
 export function PreviewDownloadButton({ variant, size }: Pick<ComponentProps<typeof Button>, "variant" | "size">) {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
 	const download = usePreviewDownload()
+	const runsOffline = usePreviewDownloadRunsOffline()
+	const isOnline = useIsOnline()
 
 	if (download === null) {
 		return null
 	}
 
+	const offline = !isOnline && !runsOffline
+
 	return (
 		<Button
 			variant={variant ?? "outline"}
 			size={size}
+			disabled={offline}
+			title={offline ? t("common:offlineActionDisabled") : undefined}
 			onClick={download}
 		>
 			<DownloadIcon data-icon="inline-start" />

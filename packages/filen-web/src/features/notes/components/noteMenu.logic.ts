@@ -161,6 +161,11 @@ const OFFLINE_GATED_IDS: ReadonlySet<NoteActionId> = new Set<NoteActionId>([
 	"leave"
 ])
 
+// Whether offline leaves `id` disabled, for a key bound to it: its `enabled` flag, so the palette leaves it out too.
+export function isNoteActionOfflineGated(id: NoteActionId): boolean {
+	return OFFLINE_GATED_IDS.has(id)
+}
+
 export function applyNoteOfflineGate(actions: NoteActionDescriptor[], isOnline: boolean): NoteActionDescriptor[] {
 	if (isOnline) {
 		return actions

@@ -86,16 +86,14 @@ export function NewMenu({
 		}
 	}
 
-	// Guards on `disabled` itself, since a keyboard command's live handler must stay a plain hook call, and
-	// stands down under an open dialog or menu. A copy without the shortcut attaches no listener at all.
+	// Off while the menu is disabled (offline, a listing still loading, a location that takes no writes), so the palette
+	// leaves them out too, and under an open dialog or menu. A copy without the shortcut attaches no listener at all.
 	useAction(
 		"drive.newDirectory",
 		() => {
-			if (!disabled) {
-				setNewDirectoryOpen(true)
-			}
+			setNewDirectoryOpen(true)
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: shortcut !== false },
+		{ ...OUTSIDE_OVERLAYS, enabled: !disabled && shortcut !== false },
 		[disabled]
 	)
 
@@ -103,33 +101,27 @@ export function NewMenu({
 	useAction(
 		"drive.upload",
 		() => {
-			if (!disabled) {
-				upload.pickFiles()
-			}
+			upload.pickFiles()
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: shortcut !== false },
+		{ ...OUTSIDE_OVERLAYS, enabled: !disabled && shortcut !== false },
 		[disabled, upload.pickFiles]
 	)
 
 	useAction(
 		"drive.uploadDirectory",
 		() => {
-			if (!disabled) {
-				upload.pickDirectory()
-			}
+			upload.pickDirectory()
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: shortcut !== false },
+		{ ...OUTSIDE_OVERLAYS, enabled: !disabled && shortcut !== false },
 		[disabled, upload.pickDirectory]
 	)
 
 	useAction(
 		"drive.newTextFile",
 		() => {
-			if (!disabled) {
-				upload.newTextFile()
-			}
+			upload.newTextFile()
 		},
-		{ ...OUTSIDE_OVERLAYS, enabled: shortcut !== false },
+		{ ...OUTSIDE_OVERLAYS, enabled: !disabled && shortcut !== false },
 		[disabled, upload.newTextFile]
 	)
 

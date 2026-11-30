@@ -33,6 +33,7 @@ vi.mock("@/components/dialogs/inputDialog", () => ({
 
 import "@/lib/i18n"
 import { NewMenu } from "@/features/drive/components/uploadMenu"
+import { liveActionIds } from "@/lib/keymap/liveActions"
 
 function pressN(): void {
 	act(() => {
@@ -103,5 +104,34 @@ describe("NewMenu new-directory shortcut", () => {
 		dialog.remove()
 
 		expect(screen.queryByTestId("new-directory-dialog")).toBeNull()
+	})
+})
+
+describe("NewMenu keys offline", () => {
+	it("drive.newDirectory, upload, uploadDirectory and newTextFile are not offered by the palette while the menu is disabled offline", () => {
+		const keys = ["drive.newDirectory", "drive.upload", "drive.uploadDirectory", "drive.newTextFile"]
+		const view = render(
+			<NewMenu
+				parentUuid={null}
+				openPreview={vi.fn()}
+			/>
+		)
+
+		for (const id of keys) {
+			expect(liveActionIds(null)).toContain(id)
+		}
+
+		view.rerender(
+			<NewMenu
+				parentUuid={null}
+				openPreview={vi.fn()}
+				disabled
+				offline
+			/>
+		)
+
+		for (const id of keys) {
+			expect(liveActionIds(null)).not.toContain(id)
+		}
 	})
 })

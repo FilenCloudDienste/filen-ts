@@ -157,6 +157,11 @@ export function messageMenuActions(
 // offline-gated; remove only drops a local optimistic entry.
 const OFFLINE_GATED_IDS: ReadonlySet<MessageActionId> = new Set(["edit", "delete", "disableEmbed", "block"])
 
+// Whether offline leaves `id` disabled, for a key bound to it: its `enabled` flag, so the palette leaves it out too.
+export function isMessageActionOfflineGated(id: MessageActionId): boolean {
+	return OFFLINE_GATED_IDS.has(id)
+}
+
 export function applyMessageOfflineGate(actions: MessageActionDescriptor[], isOnline: boolean): MessageActionDescriptor[] {
 	if (isOnline) {
 		return actions

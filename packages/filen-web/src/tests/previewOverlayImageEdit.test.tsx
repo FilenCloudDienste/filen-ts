@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, useEffect } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { QueryClient } from "@tanstack/react-query"
+import { QueryClient, onlineManager } from "@tanstack/react-query"
 import type { File as SdkFile } from "@filen/sdk-rs"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { SaveTarget } from "@/features/preview/imageEdit/types"
@@ -209,6 +209,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	onlineManager.setOnline(true)
 	usePreviewUnsavedGuardStore.setState({ dirty: false, logoutRequest: null })
 })
 
@@ -232,6 +233,21 @@ describe("PreviewOverlay — image editing", () => {
 		expect(harness.splices).toEqual([["11111111-1111-1111-1111-111111111111", expect.anything(), "replace"]])
 		expect(harness.released).toBe(1)
 		expect(usePreviewUnsavedGuardStore.getState().dirty).toBe(false)
+	})
+
+	it("offline, refuses a save with the offline toast, keeping the editor and its edits", async () => {
+		await openEditor("photo.jpg", "image/jpeg")
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+		expect(harness.toastError).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
+		expect(harness.exports).toEqual([])
+		expect(harness.saves).toEqual([])
+		expect(screen.getByTestId("image-editor")).toBeTruthy()
+		expect(usePreviewUnsavedGuardStore.getState().dirty).toBe(true)
 	})
 
 	it("saves on Mod+S typed into a markup text draft that is the only edit", async () => {

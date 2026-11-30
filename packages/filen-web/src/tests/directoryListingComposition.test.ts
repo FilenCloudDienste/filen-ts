@@ -325,6 +325,56 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
+// The last options each key was registered with.
+function keyEnabled(id: string): unknown {
+	const call = useAction.mock.calls.findLast(args => args[0] === id)
+	const options = call?.[2]
+
+	return typeof options === "object" && options !== null && "enabled" in options ? options.enabled : undefined
+}
+
+// The keys whose entries offline disables are off with them, so the palette leaves them out; the rest stay.
+describe("DirectoryListing — keys offline", () => {
+	it("turns the network keys off offline and back on online, leaving local ones and Mod+S alone", () => {
+		const gated = [
+			"drive.rename",
+			"drive.color",
+			"drive.copyLink",
+			"drive.copyTo",
+			"drive.share",
+			"drive.trash",
+			"drive.restore",
+			"drive.deletePermanently",
+			"drive.toggleFavorite",
+			"drive.move",
+			"drive.openContainingDirectory"
+		]
+		const view = renderListing({ items: [narrowItem(mockDir("Documents"))] })
+
+		for (const id of gated) {
+			expect(keyEnabled(id), id).toBe(true)
+		}
+
+		useIsOnline.mockReturnValue(false)
+		view.refresh()
+
+		for (const id of gated) {
+			expect(keyEnabled(id), id).toBe(false)
+		}
+
+		expect(keyEnabled("drive.versions")).not.toBe(false)
+		expect(keyEnabled("drive.info")).not.toBe(false)
+		expect(keyEnabled("drive.download")).not.toBe(false)
+
+		useIsOnline.mockReturnValue(true)
+		view.refresh()
+
+		for (const id of gated) {
+			expect(keyEnabled(id), id).toBe(true)
+		}
+	})
+})
+
 // One gate feeds New directory, Upload, the drop target and the empty-space upload menu — a listing with
 // no confirmed write target (or no connection) must offer none of them.
 describe("DirectoryListing — write gate", () => {

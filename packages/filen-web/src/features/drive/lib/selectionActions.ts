@@ -137,6 +137,11 @@ const OFFLINE_GATED_IDS: ReadonlySet<DriveActionId> = new Set([
 	"addToPlaylist"
 ])
 
+// Whether offline leaves `id` disabled, for a key bound to it: its `enabled` flag, so the palette leaves it out too.
+export function isDriveActionOfflineGated(id: DriveActionId): boolean {
+	return OFFLINE_GATED_IDS.has(id)
+}
+
 export interface DriveSelectionOptions {
 	isOnline: boolean
 	// One item only: a search hit whose parent is not the directory on screen, the only case "Open containing directory"

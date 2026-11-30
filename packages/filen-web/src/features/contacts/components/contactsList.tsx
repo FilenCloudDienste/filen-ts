@@ -159,8 +159,9 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 	)
 
 	// Defs in features/contacts/lib/keymap.ts. Every one stands down under an open dialog or menu (OUTSIDE_OVERLAYS),
-	// and the row commands are gated like the row controls they stand for: offline (and an accept already in flight)
-	// does nothing.
+	// and the row commands are gated like the row controls they stand for: off offline (so the palette leaves them out),
+	// and an accept already in flight does nothing.
+	const onlineKeys = { ...OUTSIDE_OVERLAYS, enabled: isOnline }
 	useAction(
 		"contacts.selectAll",
 		event => {
@@ -191,14 +192,14 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				selected.contacts
 			)
 
-			if (contact === undefined || rest.length > 0 || !isOnline) {
+			if (contact === undefined || rest.length > 0) {
 				return
 			}
 
 			event.preventDefault()
 			void handleMessage(contact)
 		},
-		OUTSIDE_OVERLAYS,
+		onlineKeys,
 		[selected, contactsData, isOnline, selection]
 	)
 
@@ -210,11 +211,11 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 
 			const items = contactCommandTargets("contacts", selected.total, selection.focusedRow(), contactsData, selected.contacts)
 
-			if (items.length > 0 && isOnline) {
+			if (items.length > 0) {
 				setActiveDialog({ kind: "remove", bulk: items.length > 1, items })
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineKeys,
 		[selected, contactsData, isOnline, selection]
 	)
 
@@ -223,11 +224,11 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 		() => {
 			const items = contactCommandTargets("contacts", selected.total, selection.focusedRow(), contactsData, selected.contacts)
 
-			if (items.length > 0 && isOnline) {
+			if (items.length > 0) {
 				setActiveDialog({ kind: "block", bulk: items.length > 1, items })
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineKeys,
 		[selected, contactsData, isOnline, selection]
 	)
 
@@ -236,11 +237,11 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 		() => {
 			const items = contactCommandTargets("requests", selected.total, selection.focusedRow(), incomingData, selected.requests)
 
-			if (items.length > 0 && isOnline) {
+			if (items.length > 0) {
 				handleAccept(items)
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineKeys,
 		[selected, incomingData, isOnline, selection]
 	)
 
@@ -249,11 +250,11 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 		() => {
 			const items = contactCommandTargets("requests", selected.total, selection.focusedRow(), incomingData, selected.requests)
 
-			if (items.length > 0 && isOnline) {
+			if (items.length > 0) {
 				setActiveDialog({ kind: "deny", bulk: items.length > 1, items })
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineKeys,
 		[selected, incomingData, isOnline, selection]
 	)
 

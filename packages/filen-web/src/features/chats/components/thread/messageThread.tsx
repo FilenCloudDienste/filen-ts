@@ -60,7 +60,8 @@ import {
 	type MessageActionsHandle
 } from "@/features/chats/components/thread/useMessageActions"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
-import type { MessageActionId } from "@/features/chats/components/thread/messageMenu.logic"
+import { isMessageActionOfflineGated, type MessageActionId } from "@/features/chats/components/thread/messageMenu.logic"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { adjacentMessageIndex, edgeMessageIndex, inChatPane, MESSAGE_FOCUS_SELECTOR } from "@/features/chats/lib/keyboard.logic"
 import {
 	newestMatchInPage,
@@ -339,6 +340,7 @@ function ThreadList({
 	blocked
 }: ThreadListProps) {
 	const { t } = useTranslation(["chats", "common"])
+	const isOnline = useIsOnline()
 	// The roving message: the last one focused while it is still in the thread, else the newest.
 	const [focusKey, setFocusKey] = useState<string | null>(null)
 	const activeKey = focusKey !== null && messageKeys.has(focusKey) ? focusKey : newestMessageKey
@@ -671,6 +673,11 @@ function ThreadList({
 		[rows]
 	)
 
+	// A key whose entry offline disables is off with it, so the palette does not offer it either.
+	function messageKeyOptions(id: MessageActionId): Options {
+		return { ...ON_FOCUSED_MESSAGE, enabled: isOnline || !isMessageActionOfflineGated(id) }
+	}
+
 	// Runs one of the focused message's actions through its own action model, so a key is gated exactly like the menu
 	// entry: absent or offline-disabled means nothing happens.
 	function runMessageAction(id: MessageActionId, event: globalThis.KeyboardEvent): void {
@@ -698,7 +705,7 @@ function ThreadList({
 		event => {
 			runMessageAction("edit", event)
 		},
-		ON_FOCUSED_MESSAGE
+		messageKeyOptions("edit")
 	)
 
 	// A text selection keeps the browser's own copy.
@@ -719,7 +726,7 @@ function ThreadList({
 		event => {
 			runMessageAction("delete", event)
 		},
-		ON_FOCUSED_MESSAGE
+		messageKeyOptions("delete")
 	)
 
 	useAction(

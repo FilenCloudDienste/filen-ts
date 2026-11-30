@@ -58,8 +58,7 @@ export async function runOpenContainingDirectory(
 	item: DriveItem,
 	navigate: (target: DriveNavigationTarget) => void
 ): Promise<DriveNavigationTarget | null> {
-	// The walk reads the path from the server (no held chain offline, above): refused with the offline toast instead of
-	// the network error it would end in.
+	// The path is read from the server (never answered from a held chain): offline, refuse with the offline toast.
 	if (refuseOffline()) {
 		return null
 	}

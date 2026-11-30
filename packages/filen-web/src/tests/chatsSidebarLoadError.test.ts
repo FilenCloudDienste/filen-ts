@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement, type ReactNode } from "react"
-import { QueryClient } from "@tanstack/react-query"
+import { QueryClient, onlineManager } from "@tanstack/react-query"
 import { EMPTY_BLOCKED_USERS } from "@filen/shared"
 
 // A failed chats read says why and offers a retry, as the contacts list does.
@@ -29,12 +29,14 @@ import "@/lib/i18n"
 import { ChatsSidebar } from "@/features/chats/components/chatsSidebar"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { liveActionIds } from "@/lib/keymap/liveActions"
 
 registerAllActions()
 
 afterEach(() => {
 	cleanup()
 	vi.clearAllMocks()
+	onlineManager.setOnline(true)
 })
 
 describe("ChatsSidebar load error", () => {
@@ -58,5 +60,37 @@ describe("ChatsSidebar load error", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
 
 		expect(refetch).toHaveBeenCalledOnce()
+	})
+})
+
+describe("ChatsSidebar write keys offline", () => {
+	it("are not offered by the palette while offline, and are again once online; participants and mark read stay", () => {
+		const writes = ["chats.newChat", "chats.rename", "chats.mute"]
+
+		useChats.mockReturnValue({ data: [], isPending: false, isError: false, error: null, refetch: vi.fn() })
+		render(createElement(ChatsSidebar))
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).toContain(id)
+		}
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).not.toContain(id)
+		}
+
+		expect(liveActionIds(null)).toContain("chats.participants")
+		expect(liveActionIds(null)).toContain("chats.markRead")
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+
+		for (const id of writes) {
+			expect(liveActionIds(null)).toContain(id)
+		}
 	})
 })

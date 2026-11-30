@@ -24,6 +24,9 @@ const PreviewDownloadableContext = createContext(true)
 // The host's own way to save the open file, for a viewer that cannot show it to offer instead. Null where
 // the host offers none of its own (a public link's page carries its own button beside the preview).
 const PreviewDownloadContext = createContext<(() => void) | null>(null)
+// Whether that save can run offline: the drive overlay's saves bytes the preview holds (and refuses the rest itself);
+// a nested viewer's (an archive entry, an attachment) always needs the network.
+const PreviewDownloadOfflineContext = createContext(false)
 
 // The preview cache's key scope (previewCache.ts). Authed items share one. A public link's is a
 // fingerprint of its key and password, so bytes read under one password are never served under
@@ -65,15 +68,19 @@ export function usePreviewCacheScope(): string | null {
 export function PreviewDownloadableProvider({
 	downloadable,
 	onDownload,
+	runsOffline,
 	children
 }: {
 	downloadable: boolean
 	onDownload?: (() => void) | null
+	runsOffline?: boolean | undefined
 	children: ReactNode
 }) {
 	return (
 		<PreviewDownloadableContext value={downloadable}>
-			<PreviewDownloadContext value={downloadable ? (onDownload ?? null) : null}>{children}</PreviewDownloadContext>
+			<PreviewDownloadContext value={downloadable ? (onDownload ?? null) : null}>
+				<PreviewDownloadOfflineContext value={runsOffline === true}>{children}</PreviewDownloadOfflineContext>
+			</PreviewDownloadContext>
 		</PreviewDownloadableContext>
 	)
 }
@@ -84,6 +91,10 @@ export function usePreviewDownloadable(): boolean {
 
 export function usePreviewDownload(): (() => void) | null {
 	return useContext(PreviewDownloadContext)
+}
+
+export function usePreviewDownloadRunsOffline(): boolean {
+	return useContext(PreviewDownloadOfflineContext)
 }
 
 // Takes a native <video>/<audio> control bar's own download entry away when the file may not be saved.

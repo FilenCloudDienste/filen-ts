@@ -62,7 +62,8 @@ import { ON_FOCUSED_ROW, rowNoteUuid } from "@/features/notes/lib/rowKeys"
 import { hasCommandModifier } from "@/lib/rowKeys"
 import { isNoteInflight, useFailedNoteUuids, useInflightNoteUuids } from "@/features/notes/store/useNotesInflight"
 import { runNoteDirectAction } from "@/features/notes/lib/noteDirectAction"
-import { availableNoteAction, type NoteActionId } from "@/features/notes/components/noteMenu.logic"
+import { availableNoteAction, isNoteActionOfflineGated, type NoteActionId } from "@/features/notes/components/noteMenu.logic"
+import type { Options } from "react-hotkeys-hook"
 import { canBulkDeleteNotes } from "@/features/notes/components/notesBulkActionBar.logic"
 import type { ListPointerSelection } from "@/lib/useListPointerSelection"
 import { useIsSidebarPanelVisible } from "@/features/shell/lib/sidebarPanelVisibility"
@@ -440,16 +441,14 @@ export function NotesSidebar() {
 	// Def in features/notes/lib/keymap.ts. Every notes action stands down under any open dialog or menu
 	// (OUTSIDE_OVERLAYS): a note dialog (rename/delete/leave/createTag) or History, or a
 	// row's menu, whose own Escape closes it without also clearing the selection. A new note is also
-	// gated on the same connectivity flag the button is disabled by, so the two can never disagree —
-	// drive.newDirectory guards its own hotkey identically.
+	// off on the same connectivity flag the button is disabled by, so the two (and the palette) can never disagree —
+	// drive.newDirectory is gated identically.
 	useAction(
 		"notes.newNote",
 		() => {
-			if (isOnline) {
-				void handleNewNote()
-			}
+			void handleNewNote()
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 
@@ -493,6 +492,11 @@ export function NotesSidebar() {
 		return noteWithUuid(rowNoteUuid(event.target) ?? selectedUuid)
 	}
 
+	// A key whose entry offline disables is off with it, so the palette does not offer it either.
+	function noteKeyOptions(id: NoteActionId, options: Options): Options {
+		return { ...options, enabled: options.enabled !== false && (isOnline || !isNoteActionOfflineGated(id)) }
+	}
+
 	// Runs what the note's own menu would for `id`, through the menu's gate (offered for this note, online, its edits
 	// not still queued). True when it ran, so the caller cancels the key's default only then.
 	function runNoteKey(note: Note | undefined, id: NoteActionId): boolean {
@@ -525,7 +529,7 @@ export function NotesSidebar() {
 		"notes.trash",
 		keyboardEvent => {
 			if (panelVisible && liveSelectedNotes.length > 0) {
-				if (!isOnline || !canBulkTrashNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
+				if (!canBulkTrashNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
 					return
 				}
 
@@ -539,7 +543,7 @@ export function NotesSidebar() {
 				keyboardEvent.preventDefault()
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		noteKeyOptions("trash", OUTSIDE_OVERLAYS),
 		[isOnline, liveSelectedNotes, currentUserId, panelVisible, selectedUuid, allNotes]
 	)
 
@@ -549,7 +553,7 @@ export function NotesSidebar() {
 		"notes.deletePermanently",
 		keyboardEvent => {
 			if (panelVisible && liveSelectedNotes.length > 0) {
-				if (!isOnline || !canBulkDeleteNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
+				if (!canBulkDeleteNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
 					return
 				}
 
@@ -563,7 +567,7 @@ export function NotesSidebar() {
 				keyboardEvent.preventDefault()
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		noteKeyOptions("deletePermanently", OUTSIDE_OVERLAYS),
 		[isOnline, liveSelectedNotes, currentUserId, panelVisible, selectedUuid, allNotes]
 	)
 
@@ -586,18 +590,18 @@ export function NotesSidebar() {
 	const noteKeyDeps = [isOnline, currentUserId, selectedUuid, allNotes]
 
 	// Defs in features/notes/lib/keymap.ts: the focused or open note's menu entries, through its menu's gate.
-	useAction("notes.rename", onNoteKey("rename"), OUTSIDE_OVERLAYS, noteKeyDeps)
-	useAction("notes.duplicate", onNoteKey("duplicate"), OUTSIDE_OVERLAYS, noteKeyDeps)
-	useAction("notes.restore", onNoteKey("restore"), OUTSIDE_OVERLAYS, noteKeyDeps)
-	useAction("notes.export", onNoteKey("export"), OUTSIDE_OVERLAYS, noteKeyDeps)
-	useAction("notes.history", onNoteKey("history"), OUTSIDE_OVERLAYS, noteKeyDeps)
-	useAction("notes.participants", onNoteKey("participants"), OUTSIDE_OVERLAYS, noteKeyDeps)
+	useAction("notes.rename", onNoteKey("rename"), noteKeyOptions("rename", OUTSIDE_OVERLAYS), noteKeyDeps)
+	useAction("notes.duplicate", onNoteKey("duplicate"), noteKeyOptions("duplicate", OUTSIDE_OVERLAYS), noteKeyDeps)
+	useAction("notes.restore", onNoteKey("restore"), noteKeyOptions("restore", OUTSIDE_OVERLAYS), noteKeyDeps)
+	useAction("notes.export", onNoteKey("export"), noteKeyOptions("export", OUTSIDE_OVERLAYS), noteKeyDeps)
+	useAction("notes.history", onNoteKey("history"), noteKeyOptions("history", OUTSIDE_OVERLAYS), noteKeyDeps)
+	useAction("notes.participants", onNoteKey("participants"), noteKeyOptions("participants", OUTSIDE_OVERLAYS), noteKeyDeps)
 
 	// Single keys, on the focused row only: useAction cancels a matched printable key's default itself, and
 	// ON_FOCUSED_ROW stands down before that anywhere else.
-	useAction("notes.archive", onRowKey("archive"), { ...ON_FOCUSED_ROW, enabled: panelVisible }, noteKeyDeps)
-	useAction("notes.pin", onRowKey("pin"), { ...ON_FOCUSED_ROW, enabled: panelVisible }, noteKeyDeps)
-	useAction("notes.favorite", onRowKey("favorite"), { ...ON_FOCUSED_ROW, enabled: panelVisible }, noteKeyDeps)
+	useAction("notes.archive", onRowKey("archive"), noteKeyOptions("archive", { ...ON_FOCUSED_ROW, enabled: panelVisible }), noteKeyDeps)
+	useAction("notes.pin", onRowKey("pin"), noteKeyOptions("pin", { ...ON_FOCUSED_ROW, enabled: panelVisible }), noteKeyDeps)
+	useAction("notes.favorite", onRowKey("favorite"), noteKeyOptions("favorite", { ...ON_FOCUSED_ROW, enabled: panelVisible }), noteKeyDeps)
 
 	// Def in features/notes/lib/keymap.ts. Into the sidebar's filter, in sight only; outside the editors, whose
 	// find keeps the key (useAction skips editable targets).
@@ -623,28 +627,24 @@ export function NotesSidebar() {
 		keyboardEvent => {
 			const input = importInputRef.current
 
-			if (!isOnline || input === null) {
+			if (input === null) {
 				return
 			}
 
 			keyboardEvent.preventDefault()
 			input.click()
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 
 	useAction(
 		"notes.newTag",
 		keyboardEvent => {
-			if (!isOnline) {
-				return
-			}
-
 			keyboardEvent.preventDefault()
 			dialogHost.openCreateTagDialog()
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 

@@ -66,11 +66,13 @@ import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import { GRID_INSET, ROW_HEIGHT, TILE_ROW_HEIGHT, TILE_WIDTH } from "@/features/drive/lib/gridLayout"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
+import type { Options } from "react-hotkeys-hook"
 import { useBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
 import {
 	canOpenItem,
 	driveDeleteKeyTarget,
 	driveSelectionActions,
+	isDriveActionOfflineGated,
 	offersAction,
 	type DriveActionDescriptor,
 	type DriveActionId
@@ -780,6 +782,12 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		}
 	}
 
+	// A key whose action offline disables is off with it (enabled), so the palette does not offer it either. Download
+	// stays on: its handler keeps Mod+S from the browser's Save Page As.
+	function onlineGated(id: DriveActionId): Options {
+		return { ...OUTSIDE_OVERLAYS, enabled: isOnline || !isDriveActionOfflineGated(id) }
+	}
+
 	const cursorDeps = [sortedItems, safeActiveIndex, variant, isOnline, search.active, search.parentPaths]
 	const selectionDeps = [reconciledSelectedItems, variant, isOnline]
 
@@ -789,7 +797,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnCursor(keyboardEvent, "rename")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("rename"),
 		cursorDeps
 	)
 
@@ -807,7 +815,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnCursor(keyboardEvent, "color")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("color"),
 		cursorDeps
 	)
 
@@ -826,7 +834,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnCursor(keyboardEvent, "copyLink")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("copyLink"),
 		cursorDeps
 	)
 
@@ -845,7 +853,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "copy")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("copy"),
 		selectionDeps
 	)
 
@@ -854,7 +862,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "share")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("share"),
 		selectionDeps
 	)
 
@@ -874,7 +882,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 				runDriveAction(descriptor, reconciledSelectedItems, actionHandlers())
 			}
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("trash"),
 		selectionDeps
 	)
 
@@ -884,7 +892,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "restore")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("restore"),
 		selectionDeps
 	)
 
@@ -893,7 +901,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "deletePermanently")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("deletePermanently"),
 		selectionDeps
 	)
 
@@ -902,7 +910,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "favorite")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("favorite"),
 		selectionDeps
 	)
 
@@ -911,7 +919,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			runOnSelection(keyboardEvent, "move")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("move"),
 		selectionDeps
 	)
 
@@ -975,7 +983,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 			runOnCursor(keyboardEvent, "openContainingDirectory")
 		},
-		OUTSIDE_OVERLAYS,
+		onlineGated("openContainingDirectory"),
 		cursorDeps
 	)
 

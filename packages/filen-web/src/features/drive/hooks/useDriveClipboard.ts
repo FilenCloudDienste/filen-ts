@@ -221,7 +221,8 @@ export function useDriveClipboard({
 
 	useAction("drive.copy", onCopy, undefined, [onCopy])
 	useAction("drive.cut", onCut, undefined, [onCut])
-	useAction("drive.paste", onPaste, undefined, [onPaste])
+	// Offline nothing can be pasted or uploaded here: off, so the palette leaves it out.
+	useAction("drive.paste", onPaste, { enabled: isOnline }, [onPaste])
 
 	return {
 		enabled: pasteEnabled,

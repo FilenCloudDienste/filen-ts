@@ -124,6 +124,28 @@ describe("the spreadsheet's idle autosave", () => {
 		expect(offline.onAutosave).not.toHaveBeenCalled()
 	})
 
+	it("waits silently offline, then saves once the connection is back", () => {
+		hooks.online = false
+
+		const { onAutosave, view } = setup({})
+
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS * 3)
+		})
+		expect(onAutosave).not.toHaveBeenCalled()
+
+		hooks.online = true
+		view.rerender({ version: 1, dirty: true, editing: false, canSave: true, onAutosave })
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS)
+		})
+		expect(onAutosave).toHaveBeenCalledTimes(1)
+		act(() => {
+			vi.advanceTimersByTime(AUTOSAVE_IDLE_MS * 2)
+		})
+		expect(onAutosave).toHaveBeenCalledTimes(1)
+	})
+
 	it("follows the setting, and waits until it was read", () => {
 		hooks.settings = { authorName: null, autosave: false, loaded: true }
 

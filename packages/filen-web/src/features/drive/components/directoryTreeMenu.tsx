@@ -211,7 +211,7 @@ export function DirectoryTreeMenu({ render, onNavigate }: DirectoryTreeMenuProps
 	}
 	const copyRef = useAction("drive.copy", onCopy, undefined, [onCopy])
 	const cutRef = useAction("drive.cut", onCut, undefined, [onCut])
-	const pasteRef = useAction("drive.paste", onPaste, undefined, [onPaste])
+	const pasteRef = useAction("drive.paste", onPaste, { enabled: isOnline }, [onPaste])
 
 	return (
 		<>

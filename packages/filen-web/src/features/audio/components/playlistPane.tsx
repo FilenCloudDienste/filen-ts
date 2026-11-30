@@ -109,11 +109,9 @@ export function PlaylistPane({ playlist }: { playlist: Playlist }) {
 	useAction(
 		"playlists.addTracks",
 		() => {
-			if (isOnline) {
-				setAddOpen(true)
-			}
+			setAddOpen(true)
 		},
-		OUTSIDE_OVERLAYS,
+		{ ...OUTSIDE_OVERLAYS, enabled: isOnline },
 		[isOnline]
 	)
 	const hasTracks = playlist.files.length > 0
@@ -346,7 +344,7 @@ function TrackTableBody({
 		event => {
 			handleMoveKey(event, -1)
 		},
-		TRACK_ROW_KEYS,
+		{ ...TRACK_ROW_KEYS, enabled: !disabled },
 		[playlist, disabled]
 	)
 	const moveDownRef = useAction(
@@ -354,7 +352,7 @@ function TrackTableBody({
 		event => {
 			handleMoveKey(event, 1)
 		},
-		TRACK_ROW_KEYS,
+		{ ...TRACK_ROW_KEYS, enabled: !disabled },
 		[playlist, disabled]
 	)
 	// One ref for the body: the layout measure below reads it, and both moves listen on it.
