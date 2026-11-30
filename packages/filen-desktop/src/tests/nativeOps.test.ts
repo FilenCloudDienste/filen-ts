@@ -1,6 +1,6 @@
 import { type } from "arktype"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { CacheStatusMessage, PlannedAction, UnsyncablePath } from "@filen/sdk-rs"
+import type { CacheStatusMessage, Dir, PlannedAction, UnsyncablePath } from "@filen/sdk-rs"
 import { createConvergence } from "../native/convergence.ts"
 import { classify } from "../native/errors.ts"
 import { createHostEngine } from "../native/ops.ts"
@@ -31,9 +31,17 @@ function setup(pairs = [pairInfo()]) {
 		onPassEnded: () => undefined,
 		onReachable: () => undefined
 	})
+	// Every directory the host asks for sits at the top of the drive.
+	const client = {
+		root: () => ({ uuid: ACCOUNT_ROOT }),
+		getDirOptional: vi.fn((uuid: string) =>
+			Promise.resolve(uuid === GONE ? undefined : ({ uuid, parent: { tag: "Uuid", inner: [ACCOUNT_ROOT] } } as Dir))
+		)
+	}
 	const host = createHostEngine({
 		sdk: fakeSdk,
 		engine: fake.handle,
+		client,
 		feed,
 		plans,
 		convergence,
@@ -42,8 +50,12 @@ function setup(pairs = [pairInfo()]) {
 		log
 	})
 
-	return { ...fake, convergence, plans, host, log, feed, posted }
+	return { ...fake, convergence, plans, host, log, feed, posted, client }
 }
+
+const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
+const GONE = "0d0d0d0d-0000-0000-0000-000000000000"
+const FREE = "8d3e1a2b-0000-0000-0000-000000000000"
 
 function sized(planned: PlannedAction, size: bigint): PlannedAction {
 	return { ...planned, size }
@@ -65,6 +77,24 @@ async function failure(promise: Promise<unknown>) {
 }
 
 describe("native ops", () => {
+	it("checkReplacement checks the new cloud directory against every pair but the one it replaces", async () => {
+		const { host } = setup([pairInfo({ id: 1n }), pairInfo({ id: 2n, localRoot: "/b", remoteRoot: FREE.replace("8d", "9d") })])
+
+		await host.refreshPairs()
+		expect(await host.ops.checkReplacement({ pairId: "1", remoteRoot: FREE })).toBeNull()
+		// The replaced pair is left out; the other is not.
+		expect(await host.ops.checkReplacement({ pairId: "1", remoteRoot: REMOTE_ROOT })).toBeNull()
+		expect(await failure(host.ops.checkReplacement({ pairId: "2", remoteRoot: REMOTE_ROOT }))).toEqual({ code: "remoteRootInUse" })
+		expect(await failure(host.ops.checkReplacement({ pairId: "1", remoteRoot: GONE }))).toEqual({ code: "remoteRootMissing" })
+		expect(await failure(host.ops.checkReplacement({ pairId: "1", remoteRoot: FREE.replace("8d", "9d") }))).toEqual({
+			code: "remoteRootInUse"
+		})
+		expect(await failure(host.ops.checkReplacement({ pairId: "1", remoteRoot: ACCOUNT_ROOT }))).toEqual({
+			code: "remoteRootContains"
+		})
+		expect(await failure(host.ops.checkReplacement({ pairId: "9", remoteRoot: FREE }))).toEqual({ code: "pairNotFound", pairId: "9" })
+	})
+
 	it("resume watches a pair paused at open", async () => {
 		const { engine, host } = setup([pairInfo({ id: 1n, paused: true }), pairInfo({ id: 2n, localRoot: "/b" })])
 

@@ -244,7 +244,8 @@ export function AddPairDialog({ onClose, replace }: { onClose: () => void; repla
 		}
 	}
 
-	// The old pair goes only once the new cloud directory is known to work, so a refusal keeps it and the step.
+	// The shell checks the local directory and the new cloud directory before the old pair goes, so those refusals keep
+	// it and the step; one the engine makes after the removal leaves no pair ("removed").
 	async function replaceRemote(target: ReplaceRemoteTarget, remoteRoot: string): Promise<void> {
 		setBusy("adding")
 		setAddError(null)

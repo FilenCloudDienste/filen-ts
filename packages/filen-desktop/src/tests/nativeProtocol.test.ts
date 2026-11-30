@@ -153,6 +153,7 @@ const ARGS: { [K in NativeOp]: unknown } = {
 	listPairs: {},
 	addPair: { localRoot: "/Users/u/Documents", remoteRoot: UUID, mode: "localBackup" },
 	removePair: { pairId: "1" },
+	checkReplacement: { pairId: "1", remoteRoot: UUID },
 	pause: { pairId: "1" },
 	resume: { pairId: "1" },
 	setMode: { pairId: "1", mode: "twoWay", backlog: "adoptDestination" },

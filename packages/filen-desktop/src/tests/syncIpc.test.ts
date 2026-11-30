@@ -4,7 +4,7 @@ import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesktopSyncHostState, DesktopSyncPlanSummary } from "@filen/shared/desktop"
 import { CHANNELS, syncChannel, type SyncCall } from "../shared/channels.ts"
-import type { NativeOp, NativeOpArgs, NativePlanSummary } from "../shared/nativeProtocol.ts"
+import type { NativeOp, NativeOpArgs, NativePairRuntime, NativePlanSummary } from "../shared/nativeProtocol.ts"
 import { createActivityLog } from "../main/sync/activity.ts"
 import type { IpcEvent } from "../main/pages.ts"
 import { fakeIpc } from "./ipcFakes.ts"
@@ -12,7 +12,7 @@ import { registerSyncIpc } from "../main/sync/ipc.ts"
 import { createRootTokens, ROOT_TOKEN_TTL_MS } from "../main/sync/localRoot.ts"
 import { createSyncService, OVERVIEW_PUSH_INTERVAL_MS, type SyncServiceDeps } from "../main/sync/service.ts"
 import { loadSyncStore, type ShellPair } from "../main/sync/store.ts"
-import { memoryStore, shellPair as baseShellPair } from "./syncFakes.ts"
+import { memoryStore, Refusal, shellPair as baseShellPair } from "./syncFakes.ts"
 
 const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
 const REMOTE = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
@@ -38,6 +38,26 @@ function shellPair(overrides: Partial<ShellPair> = {}): ShellPair {
 	return baseShellPair({ pairId: "7", name: "Work", localRoot: "/Users/u/Work", remoteRoot: REMOTE, createdAt: 1, ...overrides })
 }
 
+function runtimeOf(id: string, halted: NativePairRuntime["halted"]): NativePairRuntime {
+	return {
+		id,
+		localRoot: "/Users/u/Work",
+		remoteRoot: REMOTE,
+		mode: "twoWay",
+		paused: false,
+		syncing: false,
+		progress: null,
+		transfers: [],
+		lastSyncedAt: null,
+		lastError: null,
+		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+		degraded: { local: false, remote: false },
+		stage: null,
+		halted,
+		refused: null
+	}
+}
+
 type Answers = { [K in NativeOp]?: ((args: NativeOpArgs<K>) => unknown) | undefined }
 
 function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: string; driveRoot?: string } = {}) {
@@ -55,6 +75,7 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		pause: () => null,
 		resume: () => null,
 		removePair: () => null,
+		checkReplacement: () => null,
 		setMode: () => null,
 		requestPass: () => null,
 		releasePlan: () => null,
@@ -69,7 +90,9 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 	const call = vi.fn((op: NativeOp, args: unknown) => {
 		const answer = answers[op] as ((args: unknown) => unknown) | undefined
 
-		return Promise.resolve(answer === undefined ? { ok: false, error: { code: "unknown" } } : { ok: true, value: answer(args) })
+		const value = answer === undefined ? new Refusal("unknown") : answer(args)
+
+		return Promise.resolve(value instanceof Refusal ? { ok: false, error: { code: value.code } } : { ok: true, value })
 	})
 	const supervisor = {
 		call: call as unknown as SyncServiceDeps["supervisor"]["call"],
@@ -147,6 +170,9 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 			return handler(event, ...args)
 		},
 		subscribe: (on: unknown) => listeners.get(CHANNELS.syncSubscribe)?.(event, on),
+		// The host reports these engine pairs, halted as given.
+		halt: (pairIds: string[], halted: NativePairRuntime["halted"] = "remoteRootDeleted") =>
+			service.nativeEvent({ t: "overview", pairs: pairIds.map(id => runtimeOf(id, halted)) }, "1"),
 		ops: () => call.mock.calls.map(([op]) => op),
 		argsOf: (op: NativeOp) => call.mock.calls.filter(([name]) => name === op).map(([, args]) => args)
 	}
@@ -269,15 +295,18 @@ describe("registerSyncIpc", () => {
 	})
 
 	it("replaceRemoteRoot re-adds the pair paused on the new cloud directory with its directory, mode and name", async () => {
-		const { invoke, ops, argsOf, store, supervisor } = setup({
+		const { invoke, ops, argsOf, store, supervisor, halt } = setup({
 			pairs: [shellPair({ pairId: "3", localRoot: directory, mode: "localBackup", name: "Work" })]
 		})
 
+		await halt(["3"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
 			ok: true,
 			value: { status: "added", pairId: "7", plan: { planId: "plan-1", summary: SUMMARY } }
 		})
-		expect(ops()).toEqual(["removePair", "addPair", "pause", "evaluatePlan"])
+		// The new cloud directory is checked first, and the old pair removed only once it passed.
+		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause", "evaluatePlan"])
+		expect(argsOf("checkReplacement")).toEqual([{ pairId: "3", remoteRoot: OTHER_REMOTE }])
 		expect(argsOf("removePair")).toEqual([{ pairId: "3" }])
 		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: OTHER_REMOTE, mode: "localBackup" }])
 		expect(store.get().pairs).toEqual([
@@ -295,8 +324,9 @@ describe("registerSyncIpc", () => {
 
 	it("replaceRemoteRoot keeps the pair when its local directory is refused", async () => {
 		const pair = shellPair({ pairId: "3", localRoot: path.join(directory, "missing") })
-		const { invoke, ops, store } = setup({ pairs: [pair] })
+		const { invoke, ops, store, halt } = setup({ pairs: [pair] })
 
+		await halt(["3"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
 			ok: false,
 			error: { code: "rootRefused", message: "notDirectory" }
@@ -305,27 +335,73 @@ describe("registerSyncIpc", () => {
 		expect(store.get().pairs).toEqual([pair])
 	})
 
-	it("replaceRemoteRoot says the old pair is gone when the new one is refused after the removal", async () => {
-		const { invoke, ops, store } = setup({
+	it("replaceRemoteRoot keeps the pair when the new cloud directory is refused before the removal", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: directory })
+
+		for (const code of ["remoteRootMissing", "remoteRootNested", "remoteRootContains", "remoteRootInUse", "timeout"] as const) {
+			const { invoke, ops, store, halt } = setup({ pairs: [pair], answers: { checkReplacement: () => new Refusal(code) } })
+
+			await halt(["3"])
+			expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code } })
+			expect(ops()).toEqual(["checkReplacement"])
+			expect(store.get().pairs).toEqual([pair])
+		}
+	})
+
+	it("replaceRemoteRoot says the old pair is gone when the engine refuses the new one after the removal", async () => {
+		const { invoke, ops, store, halt } = setup({
 			pairs: [shellPair({ pairId: "3", localRoot: directory })],
 			answers: { evaluatePlan: undefined }
 		})
 
+		await halt(["3"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
 			ok: true,
 			value: { status: "removed", error: { code: "unknown" } }
 		})
-		expect(ops()).toEqual(["removePair", "addPair", "pause", "evaluatePlan", "removePair"])
+		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause", "evaluatePlan", "removePair"])
 		expect(store.get().pairs).toEqual([])
 	})
 
 	it("replaceRemoteRoot keeps the pair when the engine refuses to remove it", async () => {
 		const pair = shellPair({ pairId: "3", localRoot: directory })
-		const { invoke, ops, store } = setup({ pairs: [pair], answers: { removePair: undefined } })
+		const { invoke, ops, store, halt } = setup({ pairs: [pair], answers: { removePair: undefined } })
 
+		await halt(["3"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "unknown" } })
-		expect(ops()).toEqual(["removePair"])
+		expect(ops()).toEqual(["checkReplacement", "removePair"])
 		expect(store.get().pairs).toEqual([pair])
+	})
+
+	it("replaceRemoteRoot offers a new cloud directory only to a pair halted on its deleted one", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: directory })
+		const { invoke, ops, store, halt } = setup({ pairs: [pair] })
+
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
+
+		for (const halted of [null, "offline", "remoteStorageFull"] as const) {
+			await halt(["3"], halted)
+			expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "pairNotFound" } })
+		}
+
+		expect(ops()).toEqual([])
+		expect(store.get().pairs).toEqual([pair])
+	})
+
+	it("replaceRemoteRoot refuses the cloud directory of a pair the engine does not hold yet", async () => {
+		const pair = shellPair({ pairId: "3", localRoot: directory })
+		const waiting = shellPair({
+			pairId: null,
+			localRoot: "/nonexistent-filen-root",
+			remoteRoot: OTHER_REMOTE.toUpperCase(),
+			state: "waitingForRoot"
+		})
+		const { invoke, ops, store, halt } = setup({ pairs: [pair, waiting] })
+
+		await halt(["3"])
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: false, error: { code: "remoteRootInUse" } })
+		expect(ops()).toEqual([])
+		expect(store.get().pairs).toEqual([pair, waiting])
 	})
 
 	it("replaceRemoteRoot refuses an unknown pair and a malformed remote root", async () => {
@@ -358,9 +434,10 @@ describe("registerSyncIpc", () => {
 
 	it("replaceRemoteRoot still refuses a directory another pair syncs", async () => {
 		const pair = shellPair({ pairId: "3", localRoot: directory })
-		const other = shellPair({ pairId: "4", localRoot: directory, remoteRoot: OTHER_REMOTE })
-		const { invoke, ops, store } = setup({ pairs: [pair, other] })
+		const other = shellPair({ pairId: "4", localRoot: directory, remoteRoot: ACCOUNT_ROOT })
+		const { invoke, ops, store, halt } = setup({ pairs: [pair, other] })
 
+		await halt(["3", "4"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
 			ok: false,
 			error: { code: "rootRefused", message: "insidePair" }

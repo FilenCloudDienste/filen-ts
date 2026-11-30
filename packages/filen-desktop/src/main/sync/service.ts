@@ -743,7 +743,9 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 			return found === null ? fail("pairNotFound") : removeStored(found)
 		},
-		// No rollback once the old pair is gone: its cloud directory was deleted, so adding it again is refused the same way.
+		// The engine refuses a second pair on the same local directory, so the old pair goes before the new one is added.
+		// Everything that can be checked is checked first, so a refusal leaves the old pair as it was. Once it is gone
+		// there is no rollback: it is not added again (a trashed directory restored later would have resumed it).
 		replaceRemoteRoot: async (page, pairId, remoteRoot) => {
 			const user = await supervisor.user()
 
@@ -753,10 +755,22 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 			const found = await findHeld(pairId)
 
-			// Only a pair in sync is replaced: one in review or still preparing would lose its imported rules and review,
-			// and is never offered it, as syncNow refuses a preparing pair.
-			if (found?.pair.state !== "active") {
+			// Only a pair in sync whose cloud directory was deleted is replaced: one in review or still preparing would
+			// lose its imported rules and review, and any other has a directory to sync with.
+			if (
+				found === null ||
+				found.pair.state !== "active" ||
+				user.userId !== hostUser ||
+				runtime.find(pair => pair.id === found.engineId)?.halted !== "remoteRootDeleted"
+			) {
 				return fail("pairNotFound")
+			}
+
+			// A pair the engine does not hold yet (waiting for its directory, preparing) would be refused it later.
+			const target = remoteRoot.toLowerCase()
+
+			if (found.store.get().pairs.some(pair => shellPairId(pair) !== pairId && pair.remoteRoot.toLowerCase() === target)) {
+				return fail("remoteRootInUse")
 			}
 
 			// Checked before anything is removed; the pair itself is left out of the overlap check, the others are not.
@@ -770,6 +784,13 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 			if (inspected.problem !== null) {
 				return fail("rootRefused", inspected.problem)
+			}
+
+			// The new cloud directory as the engine's add would check it: there, not in the trash, and no other pair's.
+			const checked = await supervisor.call("checkReplacement", { pairId: found.engineId, remoteRoot })
+
+			if (!checked.ok) {
+				return checked
 			}
 
 			const removed = await removeStored(found)

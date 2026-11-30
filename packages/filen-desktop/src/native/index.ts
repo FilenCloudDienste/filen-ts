@@ -401,6 +401,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			const current = createHostEngine({
 				sdk: addon,
 				engine: opened.engine,
+				client: sessionClient,
 				feed: runtime,
 				plans,
 				convergence,

@@ -25,6 +25,7 @@ import {
 	type UnsyncableSplit
 } from "./plans.ts"
 import type { RuntimeFeed } from "./reducer.ts"
+import { remoteRootRefusal, type RootClient } from "./rootCheck.ts"
 
 // How long a dry run (or awaitConverged) waits for the cache to converge on the pair's remote root: well inside main's
 // call timeout, which also has to cover the plan itself.
@@ -33,6 +34,8 @@ export const CONVERGENCE_TIMEOUT_MS = 60_000
 export interface OpsContext {
 	sdk: NativeSdk
 	engine: SyncEngine
+	// The session's client: checks a replacement cloud directory before its pair is removed.
+	client: RootClient
 	feed: RuntimeFeed
 	plans: PlanRegistry
 	convergence: Convergence
@@ -332,6 +335,18 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 			ctx.convergence.forget(info.remoteRoot)
 
 			return changed()
+		},
+		checkReplacement: async ({ pairId, remoteRoot }) => {
+			held(pairId)
+
+			const others = (await engine.listPairs()).filter(info => info.id.toString() !== pairId).map(info => info.remoteRoot)
+			const refused = await remoteRootRefusal(ctx.client, remoteRoot, others)
+
+			if (refused !== null) {
+				throw new HostError({ code: refused })
+			}
+
+			return null
 		},
 		pause: async ({ pairId }) => {
 			await engine.pausePair(held(pairId).id, undefined)

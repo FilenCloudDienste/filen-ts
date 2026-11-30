@@ -372,6 +372,9 @@ export const SYNC_OPS = {
 		result: type({ pairId: pairIdSchema, "+": "reject" })
 	},
 	removePair: { args: pairArgs, result: done },
+	// Refuses (remoteRootMissing, remoteRootInUse/Nested/Contains) what addPair would refuse `remoteRoot` for once
+	// `pairId` is removed, checked while that pair still stands.
+	checkReplacement: { args: type({ pairId: pairIdSchema, remoteRoot: sdkUuidSchema, "+": "reject" }), result: done },
 	pause: { args: pairArgs, result: done },
 	resume: { args: pairArgs, result: done },
 	// `backlog`: what happens to the changes a backup mode kept from the destination; null when leaving no backup mode.
