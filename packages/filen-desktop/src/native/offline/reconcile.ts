@@ -190,8 +190,9 @@ async function removeItems(deps: ReconcileDeps, uuids: readonly string[]): Promi
 	}
 
 	deps.log.info(`offline: ${removed.roots.join(", ")} removed (gone remotely)`)
-	await deps.files.remove(copies)
+	// The feed tells SQLite, which changed already, whether the copies go or not.
 	deps.feed.removed(removed)
+	await deps.files.remove(copies)
 }
 
 // files/<uuid>.part on the transfers client, then under its uuid; null once stored. A copy already of the size is kept.
@@ -647,8 +648,8 @@ async function settleTree(pass: Pass, listed: Listed): Promise<void> {
 		return
 	}
 
-	await files.remove(copies)
 	feed.removed(removed)
+	await files.remove(copies)
 }
 
 // Lists every tree, then settles them: an entry that moved from one tree into another listed later in the same pass
@@ -790,11 +791,19 @@ async function keepFile(
 	return "done"
 }
 
+// A file a parent (or the shared-with-me root) listed: its value, how it downloads, and its stableUuid (own only).
+interface ListedStandalone {
+	file: Pick<Napi.File, "uuid" | "meta" | "size" | "timestamp">
+	any: Napi.AnyFile
+	stableUuid: string | null
+}
+
 // A new version of a standalone file (new uuid, same name key, same parent): stored first, then it replaces the old.
-async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow, match: Napi.File): Promise<ReconcileOutcome> {
+async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow, listed: ListedStandalone): Promise<ReconcileOutcome> {
 	const { deps } = pass
 	const { db, files, feed, signal } = deps
-	const row = standaloneRow(match, item.parentUuid, item.scope === "own" ? (match.stableUuid ?? null) : null)
+	const match = listed.file
+	const row = standaloneRow(match, item.parentUuid, item.scope === "own" ? listed.stableUuid : null)
 
 	if (row === null) {
 		return "done"
@@ -811,7 +820,7 @@ async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRo
 		return "done"
 	}
 
-	const failure = await download(pass, { tag: "File", inner: [match] }, match.uuid, row.size)
+	const failure = await download(pass, listed.any, match.uuid, row.size)
 
 	if (failure !== null) {
 		return failedFiles(deps, [item], failure, false)
@@ -838,9 +847,9 @@ async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRo
 		return "done"
 	}
 
-	await files.remove([item.uuid])
 	feed.removed({ roots: [item.uuid], files: entry.present ? [item.uuid] : [] })
 	feed.added({ roots: [match.uuid], files: [match.uuid] })
+	await files.remove([item.uuid])
 
 	return "done"
 }
@@ -892,27 +901,32 @@ async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow):
 	return "done"
 }
 
+// The files of a normal directory listing (own or inside a share), downloaded as normal files.
+function listedFiles(files: readonly Napi.File[], own: boolean): ListedStandalone[] {
+	return files.map(file => ({ file, any: { tag: "File", inner: [file] }, stableUuid: own ? (file.stableUuid ?? null) : null }))
+}
+
 // Applies one parent's listing (null: it could not be listed, own files are followed by uuid) to its standalone files.
 async function applyFiles(
 	pass: Pass,
 	items: readonly OfflineItemRow[],
-	listed: readonly Napi.File[] | null,
+	listed: readonly ListedStandalone[] | null,
 	followable: boolean
 ): Promise<ReconcileOutcome> {
 	const { deps } = pass
 	const { db, signal } = deps
-	const byUuid = new Map<string, Napi.File>()
+	const byUuid = new Map<string, ListedStandalone>()
 	let degraded = false
 
-	for (const file of listed ?? []) {
-		byUuid.set(file.uuid, file)
+	for (const one of listed ?? []) {
+		byUuid.set(one.file.uuid, one)
 
-		if (decodedFileMeta(file.meta) === null) {
+		if (decodedFileMeta(one.file.meta) === null) {
 			degraded = true
 		}
 	}
 
-	const byName = filesByNameKey(listed ?? [], file => decodedFileMeta(file.meta)?.name ?? null)
+	const byName = filesByNameKey(listed ?? [], one => decodedFileMeta(one.file.meta)?.name ?? null)
 
 	for (const item of items) {
 		if (signal.aborted) {
@@ -925,17 +939,17 @@ async function applyFiles(
 			continue
 		}
 
-		const file = byUuid.get(item.uuid)
+		const one = byUuid.get(item.uuid)
 		let outcome: ReconcileOutcome = "done"
 
-		if (file !== undefined) {
-			const row = standaloneRow(file, item.parentUuid, item.scope === "own" ? (file.stableUuid ?? null) : null)
+		if (one !== undefined) {
+			const row = standaloneRow(one.file, item.parentUuid, item.scope === "own" ? one.stableUuid : null)
 
-			outcome = await keepFile(pass, item, entry, { tag: "File", inner: [file] }, row)
+			outcome = await keepFile(pass, item, entry, one.any, row)
 		} else if (listed === null) {
 			outcome = followable ? await follow(pass, item, entry) : "done"
 		} else {
-			const verdict = vanishedFileVerdict({ uuid: item.uuid, name: nameOf(entry) }, byName, match => match.uuid, {
+			const verdict = vanishedFileVerdict({ uuid: item.uuid, name: nameOf(entry) }, byName, match => match.file.uuid, {
 				followable,
 				degraded
 			})
@@ -994,14 +1008,14 @@ async function ownParent(pass: Pass, parent: string, items: readonly OfflineItem
 		}
 	}
 
-	let listed: Napi.File[] | null = null
+	let listed: ListedStandalone[] | null = null
 
 	if (dir !== null) {
 		const target = dir
 		const result = await call(deps, () => sync.listDir(target, { signal }))
 
 		if (result.ok) {
-			listed = result.value.files
+			listed = listedFiles(result.value.files, true)
 		} else if (result.failure.kind !== "gone") {
 			return failedFiles(deps, items, result.failure, false)
 		}
@@ -1039,7 +1053,7 @@ async function sharedParent(pass: Pass, items: readonly OfflineItemRow[]): Promi
 		return "done"
 	}
 
-	return applyFiles(pass, items, result.value.files, false)
+	return applyFiles(pass, items, listedFiles(result.value.files, false), false)
 }
 
 async function parentPass(pass: Pass, parent: string): Promise<ReconcileOutcome> {
@@ -1131,32 +1145,17 @@ export function reconcileShared(deps: ReconcileDeps): Promise<ReconcileOutcome> 
 			}
 		}
 
-		if (sharedRoot !== null) {
-			const byUuid = new Map(sharedRoot.files.map(file => [file.uuid, file]))
+		// Files at the shared-with-me root, as a parent's: a share follows new versions, so one listed under the same name
+		// is adopted, and a degraded listing removes nothing.
+		if (sharedRoot !== null && rootFiles.length > 0) {
+			const listed = sharedRoot.files.map((file): ListedStandalone => ({
+				file,
+				any: { tag: "Shared", inner: [file] },
+				stableUuid: null
+			}))
 
-			for (const item of rootFiles) {
-				const entry = db.entry(item.uuid)
-				const file = byUuid.get(item.uuid)
-
-				if (signal.aborted) {
-					return "done"
-				}
-
-				if (entry === undefined) {
-					continue
-				}
-
-				if (file === undefined) {
-					await removeItems(deps, [item.uuid])
-
-					continue
-				}
-
-				const outcome = await keepFile(pass, item, entry, { tag: "Shared", inner: [file] }, standaloneRow(file, null, null))
-
-				if (outcome === "offline") {
-					return "offline"
-				}
+			if ((await applyFiles(pass, rootFiles, listed, false)) === "offline") {
+				return "offline"
 			}
 		}
 

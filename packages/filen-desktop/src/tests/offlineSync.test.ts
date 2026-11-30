@@ -4,7 +4,7 @@ import fsp from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import type { Dir, File, SocketEvent } from "@filen/sdk-rs"
+import type { Dir, File, SharedRootDirsAndFiles, SocketEvent } from "@filen/sdk-rs"
 import { stringifyEnvelope } from "@filen/shared/session"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { type OfflineMetaKey, type OfflineScope, openOfflineDb } from "../native/offline/db.ts"
@@ -13,12 +13,12 @@ import { listingRows, rootDirRow, standaloneRow } from "../native/offline/entrie
 import { parentUuidOf } from "../native/offline/events.ts"
 import type { OfflineFs } from "../native/offline/files.ts"
 import { type ReconcileDeps, verifyDisk } from "../native/offline/reconcile.ts"
-import { OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
+import { OFFLINE_FAILED_PASS_RETRY_MS, OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir } from "../shared/offlineLayout.ts"
 import { fakeSdk, sdkError } from "./nativeFakes.ts"
-import { FakeOfflineClient, listingOf, napiDir, napiFile, offlineSdk, REMOTE_ROOT, wasmFile, wasmRef } from "./offlineFakes.ts"
+import { FakeOfflineClient, listingOf, napiDir, napiFile, offlineSdk, REMOTE_ROOT, wasmDir, wasmFile, wasmRef } from "./offlineFakes.ts"
 
 type MarkItem = NativeOpArgs<"offlineMark">["items"][number]
 type Listed = File | { file: File; path: string }
@@ -1321,5 +1321,192 @@ describe("change detection", () => {
 		// "next", not a gap: the tree alone is listed, no own pass.
 		expect(methods(sync, base)).toEqual(["listDirRecursiveWithPaths"])
 		expect(metaOf("driveMessageId")).toBe("9007199254740994")
+	})
+})
+
+function renamedDir(value: Dir, name: string): Dir {
+	return { ...value, meta: { tag: "Decoded", inner: [{ name, created: 1n }] } }
+}
+
+function sharedRootFile(file: File): SharedRootDirsAndFiles["files"][number] {
+	return { ...file, sharingRole: ROLE, sharedTag: true } as unknown as SharedRootDirsAndFiles["files"][number]
+}
+
+describe("races and recovery", () => {
+	test("a rename while a tree's listing is in flight re-lists the tree, which is not recorded current meanwhile", async () => {
+		const root = newDir("R")
+		const sub = newDir("S", root.uuid)
+		const a = newFile(sub.uuid, "a.txt")
+
+		seed([{ root, files: [{ file: a, path: "S/a.txt" }], dirs: [sub] }], [], { driveMessageId: "0" })
+
+		const offline = await running()
+		const stale = listingOf([{ file: a, path: "S/a.txt" }], [sub])
+
+		sync.held.add("listDirRecursiveWithPaths")
+		sync.emit(drive(1n, fileNew(newFile(root.uuid, "n.txt"))))
+		await advance(5_000)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "listing")
+
+		sync.emit(
+			drive(2n, { tag: "FolderMetadataChanged", inner: [{ uuid: sub.uuid, meta: { tag: "Decoded", inner: [{ name: "T" }] } }] })
+		)
+		await settle()
+
+		expect(names(offline, root.uuid)).toEqual(["T"])
+
+		// The listing read before the rename lands; the remote now holds T.
+		sync.held.delete("listDirRecursiveWithPaths")
+		sync.listings.set(root.uuid, listingOf([{ file: a, path: "T/a.txt" }], [{ dir: renamedDir(sub, "T"), path: "T" }]))
+		sync.of("listDirRecursiveWithPaths")[0]?.resolve(stale)
+		await settle()
+
+		expect(offline.passOk(root.uuid)).toBe(false)
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+
+		await advance(5_000)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 2, "second listing")
+		await settle()
+
+		expect(names(offline, root.uuid)).toEqual(["T"])
+		expect(offline.list(sub.uuid)?.map(entry => entry.path)).toEqual(["T/a.txt"])
+		expect(offline.passOk(root.uuid)).toBe(true)
+	})
+
+	test("a scheduled own pass that throws stores no time and runs again after 15 min", async () => {
+		const root = newDir("R")
+		const a = newFile(root.uuid, "a.txt")
+		const b = newFile(root.uuid, "b.txt")
+		const lastAt = String(NOW - OFFLINE_SAFETY_MS)
+
+		seed([{ root, files: [a, b] }], [], { driveMessageId: "1", lastOwnCheckAt: lastAt, lastSharedCheckAt: String(NOW) })
+		// b is gone remotely, and its copy cannot be removed.
+		sync.listings.set(root.uuid, listingOf([a]))
+
+		const blocked = offlineFilePath(dir, b.uuid)
+
+		await running({
+			...fsp,
+			rm: (target, options) =>
+				String(target) === blocked
+					? Promise.reject(Object.assign(new Error("operation not permitted"), { code: "EPERM" }))
+					: fsp.rm(target, options)
+		})
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "own pass")
+		await settle()
+
+		expect(metaOf("lastOwnCheckAt")).toBe(lastAt)
+
+		await advance(OFFLINE_FAILED_PASS_RETRY_MS - 1_000)
+
+		expect(count(sync, "getDirOptional")).toBe(1)
+
+		await advance(1_000)
+		await until(() => count(sync, "getDirOptional") === 2, "retried own pass")
+		await settle()
+
+		expect(Number(metaOf("lastOwnCheckAt"))).toBeGreaterThan(NOW)
+	})
+
+	test("a directory listed before the first event id was read lists again once it is", async () => {
+		const offline = engine()
+
+		await offline.start()
+
+		const uuid = randomUUID()
+
+		sync.listings.set(uuid, listingOf([newFile(uuid, "a.txt")]))
+		transfers.listings.set(uuid, listingOf([newFile(uuid, "a.txt")]))
+
+		const item: MarkItem = {
+			id: randomUUID(),
+			uuid,
+			kind: "directory",
+			ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(uuid, { name: "D" })),
+			name: "D",
+			size: 0,
+			parent: null
+		}
+
+		offline.mark([item])
+		await until(
+			() =>
+				posts.some(
+					message => message.t === "transfers" && message.events.some((event: NativeTransferEvent) => event.k === "settled")
+				),
+			"settled",
+			50
+		)
+		await until(() => sync.listeners.size === 1, "listener")
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 40n }
+		sync.emit(AUTH)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 2, "re-list")
+		await advance(OFFLINE_SAFETY_MS / 2)
+
+		// The tree alone, not the full own pass, and once.
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(2)
+		expect(count(sync, "getDirOptional")).toBe(0)
+		// Stored at once, not after the 30 s flush.
+		expect(metaOf("driveMessageId")).toBe("40")
+	})
+
+	test("a store with items and no stored event id lists them again on the first connect", async () => {
+		const root = newDir("R")
+
+		seed([{ root, files: [newFile(root.uuid, "a.txt")] }], [], { lastOwnCheckAt: String(NOW), lastSharedCheckAt: String(NOW) })
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 5n }
+		await running()
+
+		const base = sync.calls.length
+
+		sync.emit(AUTH)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "re-list")
+		await settle()
+
+		expect(methods(sync, base)).toEqual(["getLastEventIds", "listDirRecursiveWithPaths"])
+		expect(metaOf("driveMessageId")).toBe("5")
+	})
+
+	test("a new version at the shared-with-me root replaces the marked file, downloaded as shared", async () => {
+		const old = newFile(REMOTE_ROOT, "Report.txt")
+		const next = newFile(REMOTE_ROOT, "report.TXT".normalize("NFD"), { size: 3 })
+
+		seed([], [{ file: old, scope: "shared", parent: null }])
+		sync.sharedRoot = { dirs: [], files: [sharedRootFile(next)] }
+
+		const offline = await running()
+		const from = posts.length
+
+		offline.syncNow()
+		await until(() => offline.items()[0]?.uuid === next.uuid && stored(old.uuid) === null, "adopted")
+		await advance(FEED_INTERVAL_MS)
+
+		expect(offline.items()).toHaveLength(1)
+		expect(stored(next.uuid)).toBe(content(next))
+		expect(transfers.of("downloadFileToPath").map(call => (call.args[0] as { tag: string }).tag)).toEqual(["Shared"])
+
+		const messages = offlineMessages(from)
+
+		expect(messages.some(message => message.removed.roots.includes(old.uuid))).toBe(true)
+		expect(messages.some(message => message.added.roots.includes(next.uuid))).toBe(true)
+	})
+
+	test("a shared-with-me root listing with an undecryptable file removes no marked file", async () => {
+		const file = newFile(REMOTE_ROOT, "shared.txt")
+
+		seed([], [{ file, scope: "shared", parent: null }])
+		sync.sharedRoot = { dirs: [], files: [sharedRootFile(napiFile(randomUUID(), { undecryptable: true }))] }
+
+		const offline = await running()
+
+		offline.syncNow()
+		await until(() => count(sync, "listInSharedRoot") === 1, "shared pass")
+		await settle()
+
+		expect(offline.items().map(item => item.uuid)).toEqual([file.uuid])
+		expect(stored(file.uuid)).toBe(content(file))
 	})
 })

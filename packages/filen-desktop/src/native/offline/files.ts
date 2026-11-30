@@ -21,7 +21,8 @@ export interface OfflineFiles {
 	sweep(known: ReadonlySet<string>): Promise<void>
 	// files/<uuid>.part → files/<uuid> once its size is `size`; a wrong size removes it and throws.
 	commit(uuid: string, size: number): Promise<void>
-	// One rm per copy: a part file is its download's to remove (removePart), and the start sweep takes a crash's.
+	// One rm per copy: a part file is its download's to remove (removePart), and the start sweep takes a crash's. Every
+	// copy is tried; the first failure is thrown after (a copy left is no longer known, so the next sweep takes it).
 	remove(uuids: readonly string[]): Promise<void>
 	// files/<uuid>.part of a download that failed or is no longer wanted; never throws.
 	removePart(uuid: string): Promise<void>
@@ -81,8 +82,18 @@ export function createOfflineFiles(dir: string, fs: OfflineFs): OfflineFiles {
 			await fs.rename(part, offlineFilePath(dir, uuid))
 		},
 		remove: async uuids => {
+			let first: unknown = null
+
 			for (const uuid of uuids) {
-				await fs.rm(offlineFilePath(dir, uuid), { recursive: false, force: true })
+				try {
+					await fs.rm(offlineFilePath(dir, uuid), { recursive: false, force: true })
+				} catch (error) {
+					first ??= error
+				}
+			}
+
+			if (first !== null) {
+				throw first
 			}
 		},
 		removePart: async uuid => {

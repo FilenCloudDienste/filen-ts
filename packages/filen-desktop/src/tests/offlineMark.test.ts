@@ -41,6 +41,7 @@ let sync: FakeOfflineClient
 let transfers: FakeOfflineClient
 let posts: FromNative[] = []
 let engines: OfflineEngine[] = []
+let warnings: string[] = []
 const onAuthFailed = vi.fn<() => void>()
 
 beforeEach(() => {
@@ -49,6 +50,7 @@ beforeEach(() => {
 	transfers = new FakeOfflineClient()
 	posts = []
 	engines = []
+	warnings = []
 	onAuthFailed.mockReset()
 })
 
@@ -70,7 +72,7 @@ function engine(fs: typeof fsp = fsp): OfflineEngine {
 		post: message => posts.push(message),
 		onAuthFailed,
 		now: () => 1_000,
-		log: { info: () => undefined, warn: () => undefined }
+		log: { info: () => undefined, warn: message => warnings.push(message) }
 	})
 
 	engines.push(created)
@@ -280,6 +282,31 @@ describe("marking", () => {
 		).toEqual([upper.uuid, lower.uuid].sort())
 		expect(stored(upper.uuid)).toBe("upper case")
 		expect(stored(lower.uuid)).toBe("lower case")
+	})
+
+	test("names a case-folding disk merges and toLowerCase does not (ς/σ) are downloaded by uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const final = remoteFile(root, "ς.txt", "final")
+		const medial = remoteFile(root, "σ.txt", "media")
+
+		// One file on a case-folding disk: the second write lands on the first, at the same size.
+		transfers.staged.set(root, [
+			{ path: "ς.txt", file: final, content: "media" },
+			{ path: "ς.txt", file: medial, content: "media" }
+		])
+
+		const item = markDir(offline, [final, medial], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(
+			transfers
+				.of("downloadFileToPath")
+				.map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)
+				.sort()
+		).toEqual([final.uuid, medial.uuid].sort())
+		expect(stored(final.uuid)).toBe("final")
+		expect(stored(medial.uuid)).toBe("media")
 	})
 
 	test("a listed file the directory download skipped is downloaded by uuid", async () => {
@@ -748,6 +775,62 @@ describe("cancel and unmark", () => {
 		expect(offline.items()).toEqual([])
 		expect(filesOnDisk()).toEqual([])
 		expect(fs.existsSync(offlineStagingDir(dir))).toBe(false)
+	})
+
+	// An rm that fails for one copy (EPERM: a scanner holding it on Windows).
+	function failingRm(blocked: () => string | null): typeof fsp {
+		return {
+			...fsp,
+			rm: (target, options) =>
+				String(target) === blocked()
+					? Promise.reject(Object.assign(new Error("operation not permitted"), { code: "EPERM" }))
+					: fsp.rm(target, options)
+		}
+	}
+
+	test("an unmark whose rm fails for one copy removes the others, posts every uuid and logs the failure", async () => {
+		let blocked: string | null = null
+		const offline = engine(failingRm(() => blocked))
+
+		await offline.start()
+
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt"), remoteFile(root, "b.txt"), remoteFile(root, "c.txt")]
+		const item = markDir(offline, files, root)
+
+		await settled(item.id)
+		blocked = offlineFilePath(dir, files[1]?.uuid ?? "")
+		await offline.unmark([root])
+
+		expect(offline.items()).toEqual([])
+		expect(filesOnDisk()).toEqual([files[1]?.uuid])
+		await until(() => offlineMessages().some(message => message.removed.roots.includes(root)))
+		expect(
+			offlineMessages()
+				.flatMap(message => message.removed.files)
+				.sort()
+		).toEqual(files.map(file => file.uuid).sort())
+		expect(warnings.some(message => message.includes("unmark failed"))).toBe(true)
+	})
+
+	test("removeAll empties staging even when a copy's rm fails", async () => {
+		let blocked: string | null = null
+		const offline = engine(failingRm(() => blocked))
+
+		await offline.start()
+
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt"), remoteFile(root, "b.txt")]
+		const item = markDir(offline, files, root)
+
+		await settled(item.id)
+		fs.mkdirSync(path.join(offlineStagingDir(dir), "left"), { recursive: true })
+		blocked = offlineFilePath(dir, files[0]?.uuid ?? "")
+		await offline.removeAll()
+
+		expect(offline.items()).toEqual([])
+		expect(fs.existsSync(offlineStagingDir(dir))).toBe(false)
+		expect(filesOnDisk()).toEqual([files[0]?.uuid])
 	})
 })
 

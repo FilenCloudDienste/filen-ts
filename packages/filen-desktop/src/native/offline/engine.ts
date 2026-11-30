@@ -28,7 +28,16 @@ import { createOfflineExporter, type OfflineExporter } from "./export.ts"
 import { createOfflineFeed } from "./feed.ts"
 import { createOfflineFiles, OFFLINE_DIR_MODE, type OfflineFs } from "./files.ts"
 import { type ReconcileDeps, reconcileOwn, reconcileParent, reconcileShared, reconcileTree, verifyDisk } from "./reconcile.ts"
-import { createOfflineScheduler, OFFLINE_ID_FLUSH_MS, OFFLINE_SHARED_MIN_GAP_MS, type OfflineJob } from "./schedule.ts"
+import {
+	createOfflineScheduler,
+	jobKey,
+	OFFLINE_FAILED_PASS_RETRY_MS,
+	OFFLINE_ID_FLUSH_MS,
+	OFFLINE_SAFETY_MS,
+	OFFLINE_SHARED_MIN_GAP_MS,
+	OFFLINE_SHARED_MS,
+	type OfflineJob
+} from "./schedule.ts"
 import type { OfflineDownloadClient, OfflineListClient, OfflineSdk } from "./sdk.ts"
 
 // The offline store: marked drive items kept as files/<uuid> with their metadata in SQLite. Every pass and download
@@ -150,6 +159,13 @@ function inside(dir: string, target: string): boolean {
 	)
 }
 
+// The key under which a case-insensitive disk may hold two staged paths as one. Fuller than nameCollisionKey (the shared
+// name key of adoption, which stays as it is): lower → upper → lower also merges what case folding merges and
+// toLowerCase alone does not (ς/σ, ſ/s, ϐ/β). Merging too much only downloads a file directly instead of staged.
+function stagingKey(relative: string): string {
+	return relative.normalize("NFC").toLowerCase().toUpperCase().toLowerCase()
+}
+
 // The listed files a case-insensitive or normalising disk could merge with another entry: the name key of the whole
 // relative path repeats, for the file itself or for any directory above it (sibling directories `Docs` and `docs`
 // become one directory there, so their files share paths). Files and directories count together.
@@ -162,12 +178,12 @@ function collisions(dirs: readonly OfflineEntryRow[], files: readonly ListedFile
 	}
 
 	for (const row of dirs) {
-		count(nameCollisionKey(row.path))
+		count(stagingKey(row.path))
 	}
 
 	for (const { row } of files) {
 		if (row !== null) {
-			const key = nameCollisionKey(row.path)
+			const key = stagingKey(row.path)
 
 			count(key)
 			keyed.push({ uuid: row.uuid, key })
@@ -227,6 +243,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	let idDirty = false
 	let flushTimer: ReturnType<typeof setTimeout> | null = null
 	const passOk = new Map<string, boolean>()
+	// The passes whose listing is running, by job key: an event edited in place under one re-lists it after, as that
+	// listing read the state before the edit and writes it back.
+	const listingNow = new Map<string, OfflineJob>()
+	// The passes that listed while no event id was followed, by job key: events between their listing and the first id
+	// read are not known to be followed, so they list again once one is.
+	const unanchored = new Map<string, OfflineJob>()
 	// Per tree, how often a job for it was queued or debounced: a pass records passOk only when it did not change.
 	const touchedCount = new Map<string, number>()
 
@@ -554,7 +576,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 	// The name key of a staged path relative to staging: one key per file a case-insensitive disk holds there.
 	function stagedKey(stagingDir: string, target: string): string {
-		return nameCollisionKey(path.relative(stagingDir, target))
+		return stagingKey(path.relative(stagingDir, target))
 	}
 
 	// Moves the staged files the SDK reported to files/<uuid>: only listed, not colliding, of the listed size, and never
@@ -993,9 +1015,13 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 						await downloadOne(run, target.file, target.uuid, target.entry.size)
 					}
 				} else if (target.dir !== null) {
-					await fillTree(run, target.dir, mark.staged ? null : rowId, () => {
-						mark.staged = true
-					})
+					const dirTarget = target.dir
+
+					await listing([{ t: "tree", root: target.uuid, full: false }], () =>
+						fillTree(run, dirTarget, mark.staged ? null : rowId, () => {
+							mark.staged = true
+						})
+					)
 				}
 			})
 		} catch (error) {
@@ -1061,8 +1087,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					current.deleteItem(root)
 				}
 			})
-			await files.remove(copies)
+			// The feed tells SQLite, which changed already, whether the copies go or not.
 			feed.removed(removed)
+			await files.remove(copies)
 		}
 
 		for (const [id, mark] of marks) {
@@ -1089,9 +1116,13 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			}
 
 			// removeAll: every item at the time it runs, then the directories, inside the queue so no mark races it.
-			await runUnmark(store === null ? [] : store.items().map(item => item.uuid))
-			await fs.rm(offlineStagingDir(dir), { recursive: true, force: true })
-			await files.sweep(store === null ? new Set() : store.entryUuids())
+			// The directories are emptied even when a copy could not be removed (that failure still ends the job).
+			try {
+				await runUnmark(store === null ? [] : store.items().map(item => item.uuid))
+			} finally {
+				await fs.rm(offlineStagingDir(dir), { recursive: true, force: true })
+				await files.sweep(store === null ? new Set() : store.entryUuids())
+			}
 
 			return "done"
 		}
@@ -1111,14 +1142,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			switch (job.t) {
 				case "tree": {
 					const seen = seenOf([job.root])
-					const outcome = await reconcileTree(pass, job.root, job.full)
+					const outcome = await listing([{ t: "tree", root: job.root, full: false }], () =>
+						reconcileTree(pass, job.root, job.full)
+					)
 
 					record(seen, outcome, pass.signal)
 
 					return outcome
 				}
 				case "parent":
-					return await reconcileParent(pass, job.parent)
+					return await listing([job], () => reconcileParent(pass, job.parent))
 				case "shared":
 					return await runShared(pass, job.manual)
 				case "own":
@@ -1151,6 +1184,59 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		return (store?.items() ?? []).filter(item => item.kind === "directory" && item.scope === scope).map(item => item.uuid)
 	}
 
+	// The job of every item of a scope a pass lists, each as the pass of that item alone.
+	function passJobs(scope: OfflineItemRow["scope"]): OfflineJob[] {
+		return (store?.items() ?? []).filter(item => item.scope === scope).map(item => jobFor(item, false))
+	}
+
+	// Runs a pass's listing with its jobs registered as listing (and, with no event id followed yet, as unanchored).
+	async function listing<T>(jobs: readonly OfflineJob[], work: () => Promise<T>): Promise<T> {
+		const keys: string[] = []
+
+		for (const job of jobs) {
+			const key = jobKey(job)
+
+			keys.push(key)
+			listingNow.set(key, job)
+
+			if (lastId === null) {
+				unanchored.set(key, job)
+			}
+		}
+
+		try {
+			return await work()
+		} finally {
+			for (const key of keys) {
+				listingNow.delete(key)
+			}
+		}
+	}
+
+	// An entry an event edited in place: a listing running over it read it before the edit and writes that back, so its
+	// pass is touched (which also keeps that pass from being recorded current). With nothing listing, nothing to do.
+	function relistIfListing(current: OfflineDb, entry: OfflineEntryRow, roots: readonly string[]): void {
+		if (listingNow.size === 0) {
+			return
+		}
+
+		const jobs: OfflineJob[] = roots.map(root => ({ t: "tree", root, full: false }))
+
+		if (entry.kind === "file" && entry.root === entry.uuid) {
+			const item = current.item(entry.uuid)
+
+			if (item !== undefined) {
+				jobs.push(jobFor(item, false))
+			}
+		}
+
+		for (const job of jobs) {
+			if (listingNow.has(jobKey(job))) {
+				touch(job)
+			}
+		}
+	}
+
 	function seenOf(roots: readonly string[]): Map<string, number> {
 		return new Map(roots.map(root => [root, touchedCount.get(root) ?? 0]))
 	}
@@ -1180,28 +1266,38 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		return Number.isFinite(value) ? value : null
 	}
 
-	// Stores when the pass ran and arms the next one; a pass that went offline runs again first.
+	// Stores when the pass ran and arms the next one; a pass that went offline runs again first. One that threw stores
+	// nothing and runs again after OFFLINE_FAILED_PASS_RETRY_MS (its timer already fired, so nothing else would).
 	async function stamped(
 		key: "lastOwnCheckAt" | "lastSharedCheckAt",
 		pass: ReconcileDeps,
 		run: () => Promise<"done" | "offline">
 	): Promise<"done" | "offline"> {
-		let outcome: "done" | "offline" = "done"
+		const arm = (at: number): void => {
+			if (key === "lastOwnCheckAt") {
+				scheduler.armOwn(at)
+			} else {
+				scheduler.armShared(at)
+			}
+		}
+
+		let outcome: "done" | "offline"
 
 		try {
 			outcome = await run()
-		} finally {
-			if (outcome === "done" && !pass.signal.aborted && store !== null) {
-				const at = deps.now()
-
-				store.setMeta(key, String(at))
-
-				if (key === "lastOwnCheckAt") {
-					scheduler.armOwn(at)
-				} else {
-					scheduler.armShared(at)
-				}
+		} catch (error) {
+			if (!pass.signal.aborted && !closing) {
+				arm(deps.now() - (key === "lastOwnCheckAt" ? OFFLINE_SAFETY_MS : OFFLINE_SHARED_MS) + OFFLINE_FAILED_PASS_RETRY_MS)
 			}
+
+			throw error
+		}
+
+		if (outcome === "done" && !pass.signal.aborted && store !== null) {
+			const at = deps.now()
+
+			store.setMeta(key, String(at))
+			arm(at)
 		}
 
 		return outcome
@@ -1209,7 +1305,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 	async function runOwn(pass: ReconcileDeps): Promise<"done" | "offline"> {
 		const seen = seenOf(treesOf("own"))
-		const outcome = await stamped("lastOwnCheckAt", pass, () => reconcileOwn(pass))
+		const outcome = await stamped("lastOwnCheckAt", pass, () => listing(passJobs("own"), () => reconcileOwn(pass)))
 
 		record(seen, outcome, pass.signal)
 
@@ -1227,7 +1323,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		const seen = seenOf(treesOf("shared"))
-		const outcome = await stamped("lastSharedCheckAt", pass, () => reconcileShared(pass))
+		const outcome = await stamped("lastSharedCheckAt", pass, () => listing(passJobs("shared"), () => reconcileShared(pass)))
 
 		record(seen, outcome, pass.signal)
 
@@ -1506,6 +1602,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		lastId = null
 		idUnreadable = false
 		idDirty = false
+		unanchored.clear()
 		passOk.clear()
 		touchedCount.clear()
 	}
@@ -1613,7 +1710,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					}
 
 					lastId = drive
-					markDirty()
+					// Stored at once: a crash before the flush would adopt a later id over the events missed meanwhile.
+					idDirty = true
+					flushId()
+
+					// What listed before this read may have missed an event the id now counts as followed.
+					for (const job of unanchored.values()) {
+						queue(job)
+					}
+
+					unanchored.clear()
 				} else if (drive > lastId) {
 					queue({ t: "own" })
 					lastId = drive
@@ -1740,6 +1846,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				current.movePaths(entry.root, entry.path, entry.root, renamed)
 			}
 		})
+		relistIfListing(current, entry, [entry.root])
 		feed.touched()
 		postStatus()
 	}
@@ -1765,6 +1872,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			current.refreshItemTotals(entry.root)
 			current.refreshItemTotals(into.root)
 		})
+		relistIfListing(current, entry, [entry.root, into.root])
 		feed.touched()
 	}
 
@@ -1928,6 +2036,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				}
 
 				if (items.length > 0) {
+					// Items but no event id stored: a run ended before its first id was flushed, so what changed while
+					// it was down is unknown. Every item lists again once an id is followed.
+					if (current.getMeta("driveMessageId") === undefined) {
+						for (const item of items) {
+							const job = jobFor(item, false)
+
+							unanchored.set(jobKey(job), job)
+						}
+					}
+
 					ensureListener()
 				}
 			})().catch((error: unknown) => {
