@@ -9,40 +9,44 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { Dir } from "@filen/sdk-rs"
 import type { DesktopOfflineEntry, DesktopOfflineItem } from "@filen/shared/desktop"
 
-const { navigate, online, desktop, offline, marks, listingQuery, searchState, openStored, queryOptionCalls } = vi.hoisted(() => ({
-	navigate: vi.fn(() => Promise.resolve()),
-	online: { current: false },
-	desktop: { present: true },
-	offline: { items: vi.fn(), listDirectory: vi.fn(), search: vi.fn() },
-	marks: {
-		files: new Set<string>(),
-		directories: new Set<string>(["marked", "inner"]),
-		roots: new Set<string>(["marked"])
-	},
-	listingQuery: {
-		current: {
-			data: undefined as unknown[] | undefined,
-			status: "pending",
-			fetchStatus: "paused",
-			isRefetchError: false,
-			error: null as Error | null
-		}
-	},
-	searchState: {
-		current: {
-			input: "",
-			setInput: vi.fn(),
-			active: false,
-			results: [] as unknown[],
-			parentPaths: new Map<string, string>(),
-			total: 0n,
-			status: "idle",
-			clear: vi.fn()
-		}
-	},
-	openStored: vi.fn(() => Promise.resolve()),
-	queryOptionCalls: { directory: 0, search: 0, items: 0 }
-}))
+const { navigate, online, desktop, offline, marks, listingQuery, searchState, openStored, queryOptionCalls, offlineMargins, hiddenPref } =
+	vi.hoisted(() => ({
+		navigate: vi.fn(() => Promise.resolve()),
+		online: { current: false },
+		desktop: { present: true },
+		offline: { items: vi.fn(), listDirectory: vi.fn(), search: vi.fn() },
+		marks: {
+			files: new Set<string>(),
+			directories: new Set<string>(["marked", "inner"]),
+			roots: new Set<string>(["marked"])
+		},
+		listingQuery: {
+			current: {
+				data: undefined as unknown[] | undefined,
+				status: "pending",
+				fetchStatus: "paused",
+				isRefetchError: false,
+				error: null as Error | null
+			}
+		},
+		searchState: {
+			current: {
+				input: "",
+				setInput: vi.fn(),
+				active: false,
+				results: [] as unknown[],
+				parentPaths: new Map<string, string>(),
+				total: 0n,
+				status: "idle",
+				clear: vi.fn()
+			}
+		},
+		openStored: vi.fn(() => Promise.resolve()),
+		queryOptionCalls: { directory: 0, search: 0, items: 0 },
+		// Each offline table's rows margin in its scroller, in render order.
+		offlineMargins: [] as number[],
+		hiddenPref: { current: false }
+	}))
 
 vi.mock("@/lib/desktop", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/desktop")>()),
@@ -81,11 +85,15 @@ vi.mock("@/features/offline/queries/offline", async importOriginal => {
 vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: openStored }))
 vi.mock("@/features/offline/lib/offlineActions", () => ({ retryOffline: vi.fn(), unmarkOffline: vi.fn(), syncOfflineNow: vi.fn() }))
 vi.mock("@tanstack/react-virtual", () => ({
-	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin?: number }) => ({
-		getVirtualItems: () =>
-			Array.from({ length: count }, (_, index) => ({ index, key: index, start: (scrollMargin ?? 0) + index * 40 })),
-		getTotalSize: () => count * 40
-	})
+	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin?: number }) => {
+		offlineMargins.push(scrollMargin ?? 0)
+
+		return {
+			getVirtualItems: () =>
+				Array.from({ length: count }, (_, index) => ({ index, key: index, start: (scrollMargin ?? 0) + index * 40 })),
+			getTotalSize: () => count * 40
+		}
+	}
 }))
 
 vi.mock("@/features/shell/lib/windowBarSlot", () => ({ useWindowBarSlot: () => document.body }))
@@ -164,7 +172,7 @@ vi.mock("@/features/drive/queries/drive", async importOriginal => ({
 	useDirectoryListingQuery: () => ({ ...listingQuery.current, refetch: vi.fn() }),
 	useSortPreferencesQuery: () => ({ data: undefined, refetch: vi.fn() }),
 	useViewModePreferencesQuery: () => ({ data: undefined, refetch: vi.fn() }),
-	useHideHiddenItemsPreferenceQuery: () => ({ data: false, refetch: vi.fn() }),
+	useHideHiddenItemsPreferenceQuery: () => ({ data: hiddenPref.current, refetch: vi.fn() }),
 	useHiddenDotFilenRoot: () => null,
 	useDirectoryNamesQuery: () => ({ status: "pending", data: undefined, error: null })
 }))
@@ -175,6 +183,8 @@ import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { DirectoryListing } from "@/features/drive/components/directoryListing"
 import { testUuid } from "@/tests/support/uuid"
+import { queryClient as appQueryClient } from "@/queries/client"
+import { driveNamesQueryKey } from "@/features/drive/queries/drive"
 
 function entry(overrides: Partial<DesktopOfflineEntry> & Pick<DesktopOfflineEntry, "uuid" | "name" | "kind">): DesktopOfflineEntry {
 	return {
@@ -260,6 +270,9 @@ beforeEach(() => {
 	queryOptionCalls.items = 0
 	queryOptionCalls.directory = 0
 	queryOptionCalls.search = 0
+	offlineMargins.length = 0
+	hiddenPref.current = false
+	appQueryClient.clear()
 })
 
 afterEach(() => {
@@ -288,6 +301,8 @@ describe("DirectoryListing offline", () => {
 		})
 		fireEvent.click(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/drive/$", params: { _splat: "a/marked/inner" } })
+		// The level opened names itself (breadcrumb, search box) from the row, with no request.
+		expect(appQueryClient.getQueryData(driveNamesQueryKey("drive", "inner"))).toBe("Inner")
 
 		cleanup()
 		navigate.mockClear()
@@ -297,6 +312,19 @@ describe("DirectoryListing offline", () => {
 		})
 		fireEvent.click(screen.getByText("Inner"))
 		expect(navigate).toHaveBeenCalledWith({ to: "/shared-in/$", params: { _splat: "marked/inner" } })
+		expect(appQueryClient.getQueryData(driveNamesQueryKey("sharedIn", "inner"))).toBe("Inner")
+	})
+
+	it("the fallback leaves out hidden entries when hidden items are hidden", async () => {
+		hiddenPref.current = true
+		offline.listDirectory.mockResolvedValue({
+			ok: true,
+			value: [entry({ uuid: "dot", name: ".secret", kind: "file" }), entry({ uuid: "doc", name: "Doc.txt", kind: "file" })]
+		})
+		renderListing("drive", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["doc"])
+		})
 	})
 
 	it("offline outside any marked tree shows Unavailable offline", async () => {
@@ -340,10 +368,14 @@ describe("DirectoryListing offline", () => {
 		expect(offline.search).toHaveBeenCalledWith("ex", expect.any(Number))
 		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("hit")])
 
-		// The second section sits in the listbox, below the hits.
+		// The second section follows the listbox in its scroller, its rows below the hits (40), its heading (40) and its
+		// column header (32).
 		const section = screen.getByRole("region", { name: "Also available offline" })
-		expect(screen.getByRole("listbox").contains(section)).toBe(true)
+		const listbox = screen.getByRole("listbox")
+		expect(listbox.contains(section)).toBe(false)
+		expect(listbox.parentElement?.contains(section)).toBe(true)
 		expect(within(section).getByText("extra.txt")).toBeTruthy()
+		expect(offlineMargins.at(-1)).toBe(112)
 
 		// With no cache hits, the store's hits stand in for No results.
 		cleanup()
@@ -353,6 +385,51 @@ describe("DirectoryListing offline", () => {
 			expect(offlineRowUuids()).toEqual([testUuid("hit"), "extra"])
 		})
 		expect(screen.queryByRole("listbox")).toBeNull()
+
+		// A directory hit opens in the Offline section and ends the search, as Drive's own hits do.
+		fireEvent.click(screen.getByText("hit"))
+		expect(searchState.current.clear).toHaveBeenCalled()
+		expect(navigate).toHaveBeenCalledWith({ to: "/offline/$uuid", params: { uuid: testUuid("hit") }, search: { name: "hit" } })
+	})
+
+	it("inside a marked tree, offline search keeps the store hits below the searched directory", async () => {
+		offline.listDirectory.mockImplementation((uuid: string) =>
+			Promise.resolve({
+				ok: true,
+				value:
+					uuid === "inner"
+						? [entry({ uuid: "child", name: "Child", kind: "directory", parentUuid: "inner", path: "Inner/Child" })]
+						: [entry({ uuid: "inner", name: "Inner", kind: "directory" })]
+			})
+		)
+		offline.search.mockResolvedValue({
+			ok: true,
+			value: [
+				entry({ uuid: "below", name: "note below", kind: "file", path: "Inner/Child/note below" }),
+				entry({ uuid: "beside", name: "note beside", kind: "file", path: "Innerish/note beside" }),
+				entry({ uuid: "elsewhere", name: "note elsewhere", kind: "file", root: "other", path: "note elsewhere" })
+			]
+		})
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "note", active: true, results: [], total: 0n, status: "settled" }
+		renderListing("drive", "marked/inner")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["below"])
+		})
+
+		// At a marked item itself: everything of that item but the item.
+		cleanup()
+		renderListing("drive", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["below", "beside"])
+		})
+
+		// Outside any marked tree: the whole store.
+		cleanup()
+		renderListing("drive", "elsewhere")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["below", "beside", "elsewhere"])
+		})
 	})
 
 	it("online search is untouched", async () => {

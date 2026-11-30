@@ -83,7 +83,12 @@ test.describe("drive rubber-band selection", () => {
 		await page.setViewportSize({ width: 1280, height: 720 })
 
 		const metrics = (): Promise<{ scrollTop: number; scrollHeight: number; clientHeight: number }> =>
-			listbox.evaluate(el => ({ scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }))
+			// The listbox's scroller is its parent.
+			listbox.evaluate(el => {
+				const scroller = el.parentElement ?? el
+
+				return { scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight }
+			})
 		const before = await metrics()
 		expect(before.scrollHeight).toBe(before.clientHeight)
 

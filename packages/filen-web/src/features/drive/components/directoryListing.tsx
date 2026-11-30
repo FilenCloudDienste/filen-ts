@@ -55,6 +55,8 @@ import { deriveAudioHandoff, isAudioItem } from "@/features/audio/lib/handoff"
 import { audioEngine } from "@/features/audio/lib/audioEngine"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
 import {
+	directoryNameScope,
+	driveNamesQueryKey,
 	useDirectoryListingQuery,
 	useDirectoryNamesQuery,
 	useHiddenDotFilenRoot,
@@ -63,6 +65,7 @@ import {
 	useViewModePreferencesQuery
 } from "@/features/drive/queries/drive"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { queryClient } from "@/queries/client"
 import { GRID_INSET, ROW_HEIGHT, TILE_ROW_HEIGHT, TILE_WIDTH } from "@/features/drive/lib/gridLayout"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
@@ -1000,16 +1003,15 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		cursorDeps
 	)
 
-	// The listbox element is the scroll container and where the scoped actions listen. Stable, or every render of the
-	// listing would detach and re-attach all of them.
+	// The listbox element is where the scoped actions listen. Stable, or every render of the listing would detach and
+	// re-attach all of them.
 	const listboxRef = useCallback(
 		(element: HTMLDivElement | null) => {
-			setScrollElement(element)
 			openRef(element)
 			itemMenuRef(element)
 			containingDirectoryRef(element)
 		},
-		[setScrollElement, openRef, itemMenuRef, containingDirectoryRef]
+		[openRef, itemMenuRef, containingDirectoryRef]
 	)
 
 	// preventDefault whenever the listing takes the key — mod+s's browser default (Save Page As) must never fire over it.
@@ -1166,8 +1168,12 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		listingQuery.data === undefined &&
 		heldDirectory
 	const offlineSearch = offlineStore && !isOnline && search.active && search.input.trim().length > 0
+	// Inside a marked tree, the store's hits are those below the searched directory; elsewhere the whole store's.
+	const offlineSearchWithin = heldDirectory ? uuid : null
 
 	function openFallbackDirectory(row: OfflineListRow): void {
+		// The level opened names itself from the row (its breadcrumb and search box), as its name query waits offline.
+		queryClient.setQueryData(driveNamesQueryKey(directoryNameScope(variant), row.uuid), row.name)
 		void navigate({ to: driveRouteIdFor(variant), params: { _splat: splat === "" ? row.uuid : `${splat}/${row.uuid}` } })
 	}
 
@@ -1177,6 +1183,9 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 			<OfflineSearchHits
 				query={search.input}
 				hits={search.results}
+				within={offlineSearchWithin}
+				hideHidden={hideHidden}
+				onOpenDirectory={search.clear}
 				fallback={node}
 			/>
 		) : (
@@ -1274,137 +1283,150 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 						/>
 					) : null}
 					{withBackgroundMenu(
+						// The scroller holds the listbox and, offline, the store's search hits below it. The marquee reads
+						// its paddings for its hit math.
 						<div
-							ref={listboxRef}
-							role="listbox"
-							aria-multiselectable="true"
-							aria-label={t("driveListLabel")}
-							tabIndex={-1}
-							onKeyDown={handleKeyDown}
+							ref={setScrollElement}
 							onPointerDown={marquee.onPointerDown}
 							// A drag of drive items resting near its edge scrolls the listing (pointerDrag.ts).
 							data-filen-drag-scroll=""
-							className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto"
+							className="flex min-h-0 flex-1 scrollbar-gutter-stable flex-col overflow-y-auto"
 							style={effectiveViewMode === "grid" ? GRID_LISTBOX_STYLE : undefined}
 						>
-							{/* Generic layout wrappers between the listbox and its options: role="presentation" keeps
+							{/* Fills the scroller (a press on its blank space lands on it), unless the store's hits follow. */}
+							<div
+								ref={listboxRef}
+								role="listbox"
+								aria-multiselectable="true"
+								aria-label={t("driveListLabel")}
+								tabIndex={-1}
+								onKeyDown={handleKeyDown}
+								className={offlineSearch ? "shrink-0 outline-none" : "flex-1 outline-none"}
+							>
+								{/* Generic layout wrappers between the listbox and its options: role="presentation" keeps
 						    the owned-element relationship intact (an unlabelled generic in between breaks it). */}
-							<ThumbnailRankContext value={rankThumbnail}>
-								<ItemLocationContext value={itemLocations}>
-									<div
-										role="presentation"
-										style={{ position: "relative", width: "100%", height: activeVirtualizer.getTotalSize() }}
-									>
-										<MarqueeRect store={marquee.rectStore} />
-										{hasPendingRows && pendingParentUuid !== undefined ? (
-											<PendingUploads
-												parentUuid={pendingParentUuid}
-												viewMode={effectiveViewMode}
-												columns={columns}
-												blockRef={setPendingBlock}
-											/>
-										) : null}
-										{effectiveViewMode === "list"
-											? listVirtualizer.getVirtualItems().map(virtualRow => {
-													const item = sortedItems[virtualRow.index]
+								<ThumbnailRankContext value={rankThumbnail}>
+									<ItemLocationContext value={itemLocations}>
+										<div
+											role="presentation"
+											style={{ position: "relative", width: "100%", height: activeVirtualizer.getTotalSize() }}
+										>
+											<MarqueeRect store={marquee.rectStore} />
+											{hasPendingRows && pendingParentUuid !== undefined ? (
+												<PendingUploads
+													parentUuid={pendingParentUuid}
+													viewMode={effectiveViewMode}
+													columns={columns}
+													blockRef={setPendingBlock}
+												/>
+											) : null}
+											{effectiveViewMode === "list"
+												? listVirtualizer.getVirtualItems().map(virtualRow => {
+														const item = sortedItems[virtualRow.index]
 
-													if (!item) {
-														return null
-													}
+														if (!item) {
+															return null
+														}
 
-													// exactOptionalPropertyTypes forbids passing searchParentPath={undefined} outright (a distinct
-													// state from "omitted") — spread it in only when there's a real string to show.
-													const parentPath = search.active ? search.parentPaths.get(item.data.uuid) : undefined
+														// exactOptionalPropertyTypes forbids passing searchParentPath={undefined} outright (a distinct
+														// state from "omitted") — spread it in only when there's a real string to show.
+														const parentPath = search.active
+															? search.parentPaths.get(item.data.uuid)
+															: undefined
 
-													return (
-														<DriveRow
+														return (
+															<DriveRow
+																key={virtualRow.key}
+																item={item}
+																index={virtualRow.index}
+																total={sortedItems.length}
+																selected={selectedRowKeys.has(driveRowKey(item))}
+																active={virtualRow.index === safeActiveIndex}
+																variant={variant}
+																splat={splat}
+																start={virtualRow.start}
+																{...(parentPath !== undefined ? { searchParentPath: parentPath } : {})}
+																directorySize={directorySizes.get(item.data.uuid)}
+																selectedItems={reconciledSelectedItems}
+																onPointerSelect={handlePointerSelect}
+																onCursorMove={setCursor}
+																onOpen={handleOpen}
+																onDialogAction={handleDialogAction}
+																destinationActions={destination.actionsFor}
+																registerRef={registerRef}
+															/>
+														)
+													})
+												: gridVirtualizer.getVirtualItems().map(virtualRow => (
+														<div
 															key={virtualRow.key}
-															item={item}
-															index={virtualRow.index}
-															total={sortedItems.length}
-															selected={selectedRowKeys.has(driveRowKey(item))}
-															active={virtualRow.index === safeActiveIndex}
-															variant={variant}
-															splat={splat}
-															start={virtualRow.start}
-															{...(parentPath !== undefined ? { searchParentPath: parentPath } : {})}
-															directorySize={directorySizes.get(item.data.uuid)}
-															selectedItems={reconciledSelectedItems}
-															onPointerSelect={handlePointerSelect}
-															onCursorMove={setCursor}
-															onOpen={handleOpen}
-															onDialogAction={handleDialogAction}
-															destinationActions={destination.actionsFor}
-															registerRef={registerRef}
-														/>
-													)
-												})
-											: gridVirtualizer.getVirtualItems().map(virtualRow => (
-													<div
-														key={virtualRow.key}
-														role="presentation"
-														style={{
-															position: "absolute",
-															top: 0,
-															left: 0,
-															width: "100%",
-															transform: `translateY(${String(virtualRow.start)}px)`,
-															display: "grid",
-															gridTemplateColumns: `repeat(${String(columns)}, minmax(0, 1fr))`
-														}}
-													>
-														{Array.from({ length: columns }, (_, column) => {
-															const itemIndex = virtualRow.index * columns + column
-															const item = sortedItems[itemIndex]
+															role="presentation"
+															style={{
+																position: "absolute",
+																top: 0,
+																left: 0,
+																width: "100%",
+																transform: `translateY(${String(virtualRow.start)}px)`,
+																display: "grid",
+																gridTemplateColumns: `repeat(${String(columns)}, minmax(0, 1fr))`
+															}}
+														>
+															{Array.from({ length: columns }, (_, column) => {
+																const itemIndex = virtualRow.index * columns + column
+																const item = sortedItems[itemIndex]
 
-															if (!item) {
-																return null
-															}
+																if (!item) {
+																	return null
+																}
 
-															// exactOptionalPropertyTypes forbids passing searchParentPath={undefined} outright (a
-															// distinct state from "omitted") — spread it in only when there's a real string to show.
-															const parentPath = search.active
-																? search.parentPaths.get(item.data.uuid)
-																: undefined
+																// exactOptionalPropertyTypes forbids passing searchParentPath={undefined} outright (a
+																// distinct state from "omitted") — spread it in only when there's a real string to show.
+																const parentPath = search.active
+																	? search.parentPaths.get(item.data.uuid)
+																	: undefined
 
-															return (
-																<DriveTile
-																	key={driveRowKey(item)}
-																	item={item}
-																	index={itemIndex}
-																	total={sortedItems.length}
-																	selected={selectedRowKeys.has(driveRowKey(item))}
-																	active={itemIndex === safeActiveIndex}
-																	variant={variant}
-																	splat={splat}
-																	{...(parentPath !== undefined ? { searchParentPath: parentPath } : {})}
-																	selectedItems={reconciledSelectedItems}
-																	onPointerSelect={handlePointerSelect}
-																	onCursorMove={setCursor}
-																	onOpen={handleOpen}
-																	onDialogAction={handleDialogAction}
-																	destinationActions={destination.actionsFor}
-																	registerRef={registerRef}
-																/>
-															)
-														})}
-													</div>
-												))}
-									</div>
-									{offlineSearch ? (
-										<OfflineSearchHits
-											query={search.input}
-											hits={search.results}
-											scrollElement={scrollElement}
-											// Below the hits (and, in the grid, the listbox's top inset).
-											scrollMargin={
-												activeVirtualizer.getTotalSize() + (effectiveViewMode === "grid" ? GRID_INSET : 0)
-											}
-											fallback={null}
-										/>
-									) : null}
-								</ItemLocationContext>
-							</ThumbnailRankContext>
+																return (
+																	<DriveTile
+																		key={driveRowKey(item)}
+																		item={item}
+																		index={itemIndex}
+																		total={sortedItems.length}
+																		selected={selectedRowKeys.has(driveRowKey(item))}
+																		active={itemIndex === safeActiveIndex}
+																		variant={variant}
+																		splat={splat}
+																		{...(parentPath !== undefined
+																			? { searchParentPath: parentPath }
+																			: {})}
+																		selectedItems={reconciledSelectedItems}
+																		onPointerSelect={handlePointerSelect}
+																		onCursorMove={setCursor}
+																		onOpen={handleOpen}
+																		onDialogAction={handleDialogAction}
+																		destinationActions={destination.actionsFor}
+																		registerRef={registerRef}
+																	/>
+																)
+															})}
+														</div>
+													))}
+										</div>
+									</ItemLocationContext>
+								</ThumbnailRankContext>
+							</div>
+							{offlineSearch ? (
+								<OfflineSearchHits
+									query={search.input}
+									hits={search.results}
+									within={offlineSearchWithin}
+									hideHidden={hideHidden}
+									onOpenDirectory={search.clear}
+									scrollElement={scrollElement}
+									// Below the hits (and, in the grid, the scroller's top inset).
+									scrollMargin={activeVirtualizer.getTotalSize() + (effectiveViewMode === "grid" ? GRID_INSET : 0)}
+									fallback={null}
+								/>
+							) : null}
 						</div>
 					)}
 				</div>
@@ -1557,6 +1579,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 							offlineFallback ? (
 								<OfflineDirectoryFallback
 									uuid={uuid}
+									hideHidden={hideHidden}
 									onOpenDirectory={openFallbackDirectory}
 								/>
 							) : (
