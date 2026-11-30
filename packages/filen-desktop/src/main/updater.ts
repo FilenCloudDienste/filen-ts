@@ -12,6 +12,9 @@ export const UPDATE_STALL_MS = 2 * 60 * 1000
 // macOS: how long a check waits for Squirrel to take or refuse a download. An answer after that still counts.
 export const SQUIRREL_WAIT_MS = 10 * 60 * 1000
 
+// builder-util-runtime's CancellationError message, which electron-updater's aborted requests and downloads fail with.
+const CANCELLED_MESSAGE = "cancelled"
+
 export function updateCheckInterval(testFeed: string | null): number {
 	return testFeed === null ? UPDATE_CHECK_INTERVAL_MS : TEST_UPDATE_CHECK_INTERVAL_MS
 }
@@ -293,8 +296,9 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		// Squirrel's errors arrive here too: electron-updater passes them on. One during a check is the check's: an install
 		// never starts while a check runs.
 		engine.on("error", error => {
-			// A cancelled check or download (the watchdog's or an install's abort) is never the installer's failure.
-			if (!state.checking && error.constructor.name !== "CancellationError") {
+			// A cancelled check or download (the watchdog's or an install's abort) is never the installer's failure. Told by
+			// builder-util-runtime's fixed message: the bundle renames its class and the error has no name.
+			if (!state.checking && error.message !== CANCELLED_MESSAGE) {
 				installFailed(error.message)
 			}
 		})
@@ -496,14 +500,23 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 				// The installer's errors are told apart from the check's only once electron-updater's check settled (its
 				// abort is emitted as an error a few microtasks after this). Bounded by the watchdog: an abort that missed
-				// the request (one made after it) is then failed again.
+				// the request (one made after it) is repeated at its expiry, and the wait ends at the next.
 				if (engineCheck !== null) {
 					const drained = Promise.withResolvers<void>()
 					const engineAtAbort = engine
 
+					let aborted = false
+
+					// The first expiry aborts again and waits one more span, so an abort that lands is emitted while the
+					// check still runs; only one that missed outright releases the installer.
 					cancelCheck = () => {
-						engineAtAbort?.abortRequests()
-						drained.resolve()
+						if (aborted) {
+							drained.resolve()
+						} else {
+							aborted = true
+							engineAtAbort?.abortRequests()
+							stall.arm()
+						}
 					}
 					stall.arm()
 					await Promise.race([

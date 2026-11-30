@@ -142,6 +142,9 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	nextCheck: (() => Promise<CheckResult>) | null = null
 	// What quitAndInstall does besides counting: throw, or emit an error as electron-updater does.
 	onInstall: (() => void) | null = null
+	// What an aborted request fails with instead of the CancellationError: one the error listener cannot tell from an
+	// installer's failure.
+	abortError: Error | null = null
 	private pending: Promise<CheckResult> | null = null
 	private downloading: Promise<string[]> | null = null
 	// The download a check without autoDownload found, started by downloadUpdate.
@@ -159,7 +162,11 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 
 		this.inFlight.add(token)
 
-		return token.createPromise<T>(() => undefined)
+		return token
+			.createPromise<T>(() => undefined)
+			.catch((error: unknown) => {
+				throw this.abortError ?? error
+			})
 	}
 
 	// The manifest request as AppUpdater makes it: GenericProvider.getLatestVersion, getUpdateInfoAndProvider and
@@ -664,6 +671,66 @@ describe("startUpdater", () => {
 			download.finish()
 			await vi.advanceTimersByTimeAsync(0)
 			expect(updater.ready()).toBe("4.0.0")
+		})
+
+		it("an install's abort that misses the manifest request holds the installer until the watchdog's abort lands", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			// The manifest request is made only after the install's abort (a retry's sleep), so that abort misses it.
+			const retry = Promise.withResolvers<void>()
+
+			h.engine.nextCheck = async () => {
+				await retry.promise
+
+				return h.engine.request<CheckResult>()
+			}
+			h.engine.abortError = new Error("aborted")
+
+			const recheck = updater.checkNow()
+
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.install()).toBe(true)
+			expect(await recheck).toBe("ready")
+			retry.resolve()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.installs).toBe(0)
+			// The watchdog's abort fails the request; its error is emitted while the check still runs.
+			await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS)
+			expect(h.onInstallFailed).not.toHaveBeenCalled()
+			expect(h.engine.installs).toBe(1)
+		})
+
+		it("an abort that never lands releases the installer after another watchdog span", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			const never = Promise.withResolvers<CheckResult>()
+
+			// A request no abort reaches.
+			h.engine.nextCheck = () => never.promise
+			updater.checkNow()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.install()).toBe(true)
+			await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS)
+			expect(h.engine.installs).toBe(0)
+			await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS)
+			expect(h.engine.installs).toBe(1)
+		})
+
+		it("a check cancelled while the engine loads asks no feed", async () => {
+			const h = harness()
+			const load = Promise.withResolvers<UpdaterEngine>()
+
+			h.deps.load = () => load.promise
+
+			const updater = startUpdater(h.deps)
+			const check = updater.checkNow()
+
+			await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS)
+			load.resolve(h.engine)
+			expect(await check).toBe("failed")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.checks).toBe(0)
+			expect(h.warnings.some(line => line.includes("check failed: stalled"))).toBe(true)
 		})
 
 		it("a failed replacement leaves nothing waiting and install-on-quit back on", async () => {
