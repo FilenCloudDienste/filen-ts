@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, Fragment, useLayoutEffect } from "react"
 import { act, render, renderHook, waitFor } from "@testing-library/react"
-import { useQuery } from "@tanstack/react-query"
+import { onlineManager, useQuery } from "@tanstack/react-query"
 import type { BlockedContact, Chat, ChatMessage, Contact } from "@filen/sdk-rs"
 import { EMPTY_BLOCKED_USERS } from "@filen/shared"
 
@@ -192,6 +192,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.useRealTimers()
+	onlineManager.setOnline(true)
 })
 
 describe("rail unread badge", () => {
@@ -202,6 +203,30 @@ describe("rail unread badge", () => {
 		getBlockedContacts.mockResolvedValue([{ uuid: testUuid("blk"), userId: 2n, email: "p@x.io", nickName: "P", timestamp: 0n }])
 
 		const { result, unmount } = renderBadge()
+		await drain()
+
+		expect(getBlockedContacts).toHaveBeenCalledTimes(1)
+		expect(result.current).toBe(0)
+
+		unmount()
+	})
+
+	it("reads the missing contacts row once reachability returns, when offline at mount", async () => {
+		const blockedMessage = peerMessage("a1", "a", 150n)
+		queryClient.setQueryData(CHATS_QUERY_KEY, [mockChat("a", blockedMessage)])
+		queryClient.setQueryData(chatMessagesQueryKey(testUuid("a")), [blockedMessage])
+		getBlockedContacts.mockResolvedValue([{ uuid: testUuid("blk"), userId: 2n, email: "p@x.io", nickName: "P", timestamp: 0n }])
+		onlineManager.setOnline(false)
+
+		const { result, unmount } = renderBadge()
+		await settle()
+
+		expect(getBlockedContacts).not.toHaveBeenCalled()
+		expect(result.current).toBe(1)
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
 		await drain()
 
 		expect(getBlockedContacts).toHaveBeenCalledTimes(1)

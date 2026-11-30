@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { directorySizeQueryOptions } from "@/features/drive/queries/drive"
 import {
@@ -92,9 +93,13 @@ export function useDriveDirectorySizes({
 	const getSnapshot = useCallback(() => versionRef.current, [])
 
 	const version = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+	const isOnline = useIsOnline()
 
+	// Re-runs when reachability returns: a reconnect's listing refetch with unchanged data keeps the `items`
+	// reference, and these observer-less reads are not refetched on reconnect, so sizes missed offline would
+	// stay on the 0n fallback. Offline it fires nothing: every walk would reject.
 	useEffect(() => {
-		if (!enabled || prefetch === false || items === undefined) {
+		if (!enabled || prefetch === false || items === undefined || !isOnline) {
 			return
 		}
 
@@ -103,7 +108,7 @@ export function useDriveDirectorySizes({
 			// with no observer, so a failure stays silent rather than becoming an unhandled rejection.
 			void queryNow(directorySizeQueryOptions(item)).catch(() => undefined)
 		}
-	}, [enabled, prefetch, items])
+	}, [enabled, prefetch, items, isOnline])
 
 	// version is bumped by the subscription above as directory-size results land; passing it into the
 	// collector keys the memo on it under both exhaustive-deps and the React Compiler.

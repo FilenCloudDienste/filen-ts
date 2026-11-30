@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, renderHook } from "@testing-library/react"
+import { onlineManager } from "@tanstack/react-query"
 import type { Dir, DirSizeResponse, UuidStr } from "@filen/sdk-rs"
 
 const { getDirSize } = vi.hoisted(() => ({ getDirSize: vi.fn<(dir: unknown) => Promise<DirSizeResponse>>() }))
@@ -44,6 +45,10 @@ function nextFrame(): Promise<void> {
 		})
 	})
 }
+
+afterEach(() => {
+	onlineManager.setOnline(true)
+})
 
 describe("useDriveDirectorySizes", () => {
 	it("coalesces size results landing within one frame into a single re-render", async () => {
@@ -99,6 +104,32 @@ describe("useDriveDirectorySizes", () => {
 
 		expect(getDirSize).toHaveBeenCalledTimes(2)
 		expect(result.current).toEqual(new Map(items.map(item => [item.data.uuid, 7])))
+		getDirSize.mockReset()
+	})
+
+	it("fires no walk offline and walks once reachability returns, with the listing unchanged", async () => {
+		const items = [nextDir()]
+		getDirSize.mockResolvedValue(sizeOf(9))
+		onlineManager.setOnline(false)
+
+		const { result } = renderHook(() => useDriveDirectorySizes({ items, enabled: true }))
+
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+
+		expect(getDirSize).not.toHaveBeenCalled()
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+		await nextFrame()
+
+		expect(getDirSize).toHaveBeenCalledTimes(1)
+		expect(result.current).toEqual(new Map([[items[0]?.data.uuid, 9]]))
 		getDirSize.mockReset()
 	})
 })

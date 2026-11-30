@@ -7,6 +7,7 @@ import { useBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
 import { CONTACTS_QUERY_KEY, contactsQueryGet, fetchContacts } from "@/features/contacts/queries/contacts"
 import { queryNow } from "@/queries/queryNow"
 import { noop } from "@/lib/utils"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { chatBacklogUnread, refetchChatsAndMessages } from "@/features/chats/lib/refetchChatsAndMessages"
 import { countUnreadMessages } from "@/features/chats/hooks/useChatUnreadCount"
 import { chatUnreadProvablyZero } from "@/features/chats/lib/unread.logic"
@@ -104,14 +105,15 @@ export function useChatsUnreadCount(userId: bigint | undefined): number {
 	// The blocked set comes from a disabled observer (an enabled one here would refetch contacts on every
 	// focus app-wide), so on a session with no contacts row yet it is empty and blocked senders' unread
 	// messages would count. Fetch the row once, only when there is something to count; the observer picks
-	// it up and it persists for later boots.
+	// it up and it persists for later boots. Offline the read would reject, so it waits for reachability to return.
 	const hasUnread = count > 0
+	const isOnline = useIsOnline()
 
 	useEffect(() => {
-		if (hasUnread && contactsQueryGet() === undefined) {
+		if (isOnline && hasUnread && contactsQueryGet() === undefined) {
 			queryNow({ queryKey: CONTACTS_QUERY_KEY, queryFn: fetchContacts }).catch(noop)
 		}
-	}, [hasUnread])
+	}, [hasUnread, isOnline])
 
 	return count
 }

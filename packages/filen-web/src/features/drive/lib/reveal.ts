@@ -17,13 +17,17 @@ export interface RevealDeps {
 // ancestor) is moved, and a move preserves the uuid this key is built from — nothing invalidates it,
 // and the entry outlives the session on disk, so a cache read would navigate a later reveal to where
 // the item used to be. At the client's staleTime 0 this always refetches while still deduping
-// concurrent calls (a second reveal from the same result set joins the in-flight one).
+// concurrent calls (a second reveal from the same result set joins the in-flight one). For the same reason
+// it opts out of queryNow's offline answer from held data: offline it fails rather than navigate a held chain.
 export const defaultRevealDeps: RevealDeps = {
 	fetchPath: item =>
-		queryNow({
-			queryKey: itemPathQueryKey(item.data.uuid),
-			queryFn: () => fetchItemPath(asDirectoryOrFile(item).data)
-		})
+		queryNow(
+			{
+				queryKey: itemPathQueryKey(item.data.uuid),
+				queryFn: () => fetchItemPath(asDirectoryOrFile(item).data)
+			},
+			{ useHeldOffline: false }
+		)
 }
 
 export type RevealTargetOutcome = { status: "success"; target: DriveNavigationTarget } | { status: "error"; dto: ErrorDTO }
