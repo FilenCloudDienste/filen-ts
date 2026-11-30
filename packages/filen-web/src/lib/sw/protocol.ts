@@ -158,35 +158,8 @@ export const SW_REQUEST_TIMEOUT_MS = 15_000
 export const SW_INIT_CLIENT_TIMEOUT_MS = 60_000
 
 // ── Inline-preview Content-Type allowlist ───────────────────────────────────────────────────────
-// The SW's inline route (SW_MSG_REGISTER_PREVIEW) only ever serves a Content-Type on this list —
-// never an attacker-controlled file's own claimed mime unchecked, never text/html. video/audio use a
-// broad codec-agnostic regex (mime diversity across containers/codecs is high, and the route's own
-// nosniff header is the real defense there); image uses an explicit, small enumerated set instead of
-// a broad `image/*` match — svg+xml specifically needs an exact allowlisted Content-Type rather than
-// a pattern, since an over-broad image match is the wrong place to make that call. Shared by the
-// page-side gate (features/preview/lib/mediaType.ts's allowedMediaContentType, decides what to even attempt
-// registering) and the SW's own independent re-check in sw.ts's handleDownload (defense-in-depth:
-// the SW never trusts that the page applied this correctly, it re-validates whatever contentType it
-// actually received over postMessage).
-const INLINE_MEDIA_MIME_RE = /^(video|audio)\/[a-z0-9.+-]+$/
-const INLINE_IMAGE_MIME_ALLOWLIST = new Set([
-	"image/jpeg",
-	"image/png",
-	"image/gif",
-	"image/webp",
-	"image/svg+xml",
-	"image/bmp",
-	"image/x-icon",
-	"image/apng",
-	"image/avif",
-	// Only offered where this browser decodes them itself (nativeImageSupport.ts, streamsNatively).
-	"image/heic",
-	"image/heif",
-	"image/jxl"
-])
-
-export function isAllowedInlineContentType(contentType: string): boolean {
-	const normalized = contentType.toLowerCase().trim()
-
-	return INLINE_MEDIA_MIME_RE.test(normalized) || INLINE_IMAGE_MIME_ALLOWLIST.has(normalized)
-}
+// The SW's inline route (SW_MSG_REGISTER_PREVIEW) only ever serves a Content-Type the shared allowlist
+// accepts. Used by the page-side gate (features/preview/lib/mediaType.ts's allowedMediaContentType, which
+// decides what to even attempt registering) and by the SW's own independent re-check in sw.ts (defense in
+// depth: the SW re-validates whatever contentType it actually received over postMessage).
+export { isAllowedInlineContentType } from "@filen/shared/inlineContentType"
