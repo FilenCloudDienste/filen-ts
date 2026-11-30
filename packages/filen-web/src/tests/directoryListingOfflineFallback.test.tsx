@@ -310,6 +310,27 @@ describe("DirectoryListing offline", () => {
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "doc" }))
 	})
 
+	it("a listing that failed before the app knew it was offline shows the store's entries, not the error", async () => {
+		listingQuery.current = {
+			data: undefined,
+			status: "error",
+			fetchStatus: "idle",
+			isRefetchError: false,
+			error: new Error("network unreachable")
+		}
+		renderListing("drive", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["inner", "doc"])
+		})
+
+		// Online again, the error is the listing's own.
+		cleanup()
+		online.current = true
+		renderListing("drive", "marked")
+		await settle()
+		expect(offlineRowUuids()).toEqual([])
+	})
+
 	it("a directory in the fallback opens the next level inside Drive", async () => {
 		renderListing("drive", "a/marked")
 		await waitFor(() => {

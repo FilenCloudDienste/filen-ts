@@ -1173,14 +1173,16 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	)
 
 	// The desktop app's offline store (never in a browser). Offline, a directory inside a marked tree that the listing
-	// has no rows for shows the store's entries, and a search also lists the stored entries its hits leave out.
+	// has no rows for shows the store's entries, and a search also lists the stored entries its hits leave out. That
+	// includes a listing that failed before the app knew it was offline (settled as an error, which a retry while
+	// offline only pauses).
 	const offlineStore = offlineMarks() !== undefined
 	const heldDirectory = useOfflineHas("directories", uuid ?? "")
 	const offlineFallback =
 		offlineStore &&
 		(variant === "drive" || variant === "sharedIn" || variant === "sharedOut") &&
 		uuid !== null &&
-		listingQuery.fetchStatus === "paused" &&
+		(listingQuery.fetchStatus === "paused" || !isOnline) &&
 		listingQuery.data === undefined &&
 		heldDirectory
 	const offlineSearch = offlineStore && !isOnline && search.active && search.input.trim().length > 0
@@ -1603,19 +1605,17 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 							) : (
 								renderListboxContent()
 							)
+						) : offlineFallback ? (
+							<OfflineDirectoryFallback
+								uuid={uuid}
+								hideHidden={hideHidden}
+								onOpenDirectory={openFallbackDirectory}
+							/>
 						) : listingQuery.status === "pending" ? (
-							offlineFallback ? (
-								<OfflineDirectoryFallback
-									uuid={uuid}
-									hideHidden={hideHidden}
-									onOpenDirectory={openFallbackDirectory}
-								/>
-							) : (
-								<PendingState
-									fetchStatus={listingQuery.fetchStatus}
-									size="lg"
-								/>
-							)
+							<PendingState
+								fetchStatus={listingQuery.fetchStatus}
+								size="lg"
+							/>
 						) : listingQuery.status === "error" &&
 						  isBlockingListingError(listingQuery.isRefetchError, listingQuery.data !== undefined) ? (
 							<div className="flex flex-1 overflow-y-auto">
