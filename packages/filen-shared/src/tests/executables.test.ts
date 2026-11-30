@@ -6,8 +6,10 @@ const REQUIRED = [
 	"exe msi bat cmd com scr ps1 vbs vbe js jse wsf wsh hta cpl msc jar lnk reg",
 	"pif scf url msp mst application appref-ms gadget ws wsc psc1 psm1 psd1 ps1xml ps2 msh msh1 msh2 mshxml settingcontent-ms",
 	"chm inf xbap jnlp appx msix appxbundle msixbundle diagcab library-ms iso img vhd vhdx py pyw pl rb xll",
+	"vb sct shb shs hlp ins isp prf ops vsmacros cer crt",
+	"accdb accde accda accdr accdt mdb mde ade adp mda mdn mdt mdw mdz",
 	// macOS
-	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc",
+	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc scpt scptd applescript",
 	// Linux
 	"appimage sh desktop run bin deb rpm snap flatpakref bash zsh fish csh ksh"
 ].flatMap(line => line.split(" "))
