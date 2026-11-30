@@ -49,6 +49,10 @@ async function seed(userId: string): Promise<void> {
 
 	await writeFile(at("mounts", userId, "credentials.bin"), "secret")
 	await writeFile(at("mounts", userId, "mounts.json"), "{}")
+	await mkdir(at("offline", userId, "files"), { recursive: true })
+	await writeFile(at("offline", userId, "offline.db"), "data")
+	await writeFile(at("offline", userId, "files", "uuid"), "plaintext")
+	await writeFile(at("offline", userId, "status.json"), "{}")
 }
 
 function busy(): Error {
@@ -132,6 +136,7 @@ function setup(options: { mountsGo?: boolean; failing?: Set<string>; profile?: P
 		steps,
 		syncRoot: at("sync-engine"),
 		mountsRoot: at("mounts"),
+		offlineRoot: at("offline"),
 		lockFile,
 		marker: atomicFile(at("signOut.pending")),
 		remove,
@@ -156,8 +161,9 @@ function pendingOf(fields: {
 	assistant?: boolean
 	logs?: boolean
 	profile?: boolean
+	offline?: boolean
 }) {
-	return { version: 1, users: {}, stash: false, lock: false, assistant: false, logs: false, profile: false, ...fields }
+	return { version: 1, users: {}, stash: false, lock: false, assistant: false, logs: false, profile: false, offline: false, ...fields }
 }
 
 describe("sign-out", () => {
@@ -200,12 +206,13 @@ describe("sign-out", () => {
 			"forget",
 			`remove ${path.join("sync-engine", USER)}`,
 			`remove ${path.join("mounts", USER)}`,
+			`remove ${path.join("offline", USER)}`,
 			"discardStash",
 			"resetLock",
 			"clearAssistant",
 			"clearLogs"
 		])
-		expect(forgotten).toEqual([[USER, ["sync", "mounts"]]])
+		expect(forgotten).toEqual([[USER, ["sync", "mounts", "offline"]]])
 	})
 
 	it("waits for the file provider's teardown however long it takes", async () => {
@@ -282,7 +289,7 @@ describe("sign-out", () => {
 		expect(existsSync(at("mounts", USER, "mounts.json"))).toBe(true)
 		expect(existsSync(at("lock.vault"))).toBe(false)
 		expect(order).not.toContain(`remove ${path.join("mounts", USER)}`)
-		expect(forgotten).toEqual([[USER, ["sync"]]])
+		expect(forgotten).toEqual([[USER, ["sync", "offline"]]])
 		expect(log.info).toHaveBeenCalledWith("sign-out: network drive data kept for the uploads its cache may hold")
 
 		// Not listed for the next start either.
@@ -308,7 +315,7 @@ describe("sign-out", () => {
 		await signOut.signOut(null)
 
 		expect(steps.mounts).not.toHaveBeenCalled()
-		expect(order).toEqual(["fileProvider", "host exited", "discardStash", "resetLock", "clearAssistant", "clearLogs"])
+		expect(order).toEqual(["fileProvider", "host exited", "remove offline", "discardStash", "resetLock", "clearAssistant", "clearLogs"])
 		expect(existsSync(at("lock.vault"))).toBe(false)
 		expect(await marker()).toEqual(pendingOf({ profile: true }))
 		expect(existsSync(at("sync-engine", USER, "baseline.db"))).toBe(true)
@@ -320,7 +327,8 @@ describe("sign-out", () => {
 
 		await signOut.signOut("../mounts")
 
-		expect(remove).not.toHaveBeenCalled()
+		// Treated as an unknown user: only the whole offline root goes.
+		expect(remove).toHaveBeenCalledExactlyOnceWith(at("offline"))
 		expect(existsSync(at("mounts", USER))).toBe(true)
 	})
 
@@ -505,6 +513,95 @@ describe("sign-out", () => {
 		expect(await marker()).toEqual(pendingOf({ profile: true }))
 		await signOut.signedIn(USER)
 		expect(await marker()).toBeNull()
+	})
+
+	it("a sign-out deletes the user's offline directory after the host stopped", async () => {
+		const { signOut, order, logged } = setup()
+
+		await signOut.signOut(USER)
+
+		expect(existsSync(at("offline", USER))).toBe(false)
+		expect(order.indexOf(`remove ${path.join("offline", USER)}`)).toBeGreaterThan(order.indexOf("host exited"))
+		expect(existsSync(at("offline", OTHER, "files", "uuid"))).toBe(true)
+		expect(await marker()).toEqual(pendingOf({ profile: true }))
+		expect(logged()).toContain("sign-out: offline items deleted")
+	})
+
+	it("a sign-out with an unknown user deletes the whole offline root", async () => {
+		const { signOut, order, log } = setup()
+
+		await signOut.signOut(null)
+
+		expect(existsSync(at("offline"))).toBe(false)
+		expect(order.indexOf("remove offline")).toBeGreaterThan(order.indexOf("host exited"))
+		expect(existsSync(at("sync-engine", USER, "baseline.db"))).toBe(true)
+		expect(await marker()).toEqual(pendingOf({ profile: true }))
+		expect(log.info).toHaveBeenCalledWith("sign-out: every user's offline items deleted")
+	})
+
+	it("an offline directory not deleted is retried on the next start", async () => {
+		const first = setup({ failing: new Set([at("offline", USER)]) })
+
+		await first.signOut.signOut(USER)
+
+		expect(existsSync(at("offline", USER, "files", "uuid"))).toBe(true)
+		expect(first.log.warn).toHaveBeenCalledWith("sign-out: offline items not deleted on sign-out, tried again next start: EBUSY")
+		expect(await marker()).toEqual(pendingOf({ users: { [USER]: ["offline"] }, profile: true }))
+
+		const next = setup({ profile: { result: "deleted" } })
+
+		await next.signOut.resume()
+
+		expect(existsSync(at("offline", USER))).toBe(false)
+		expect(existsSync(at("offline", OTHER, "files", "uuid"))).toBe(true)
+		expect(await marker()).toBeNull()
+	})
+
+	it("an unknown user's offline root not deleted is retried on the next start, and before a sign-in", async () => {
+		const first = setup({ failing: new Set([at("offline")]) })
+
+		await first.signOut.signOut(null)
+
+		expect(existsSync(at("offline", USER, "files", "uuid"))).toBe(true)
+		expect(first.log.warn).toHaveBeenCalledWith("sign-out: offline items not deleted on sign-out, tried again next start: EBUSY")
+		expect(await marker()).toEqual(pendingOf({ profile: true, offline: true }))
+
+		const next = setup({ profile: { result: "deleted" }, failing: new Set([at("offline")]) })
+
+		await next.signOut.resume()
+		expect(await marker()).toEqual(pendingOf({ offline: true }))
+
+		// Still failing at the sign-in: kept listed, as no copy of an unknown user stays.
+		await next.signOut.signedIn(USER)
+		expect(await marker()).toEqual(pendingOf({ offline: true }))
+
+		next.failing.delete(at("offline"))
+		await next.signOut.signedIn(USER)
+		expect(existsSync(at("offline"))).toBe(false)
+		expect(await marker()).toBeNull()
+	})
+
+	it("the marker accepts the offline part", async () => {
+		await writeFile(at("signOut.pending"), JSON.stringify(pendingOf({ users: { [USER]: ["offline"] }, offline: false })))
+
+		const { signOut, remove } = setup()
+
+		await signOut.resume()
+
+		expect(remove).toHaveBeenCalledExactlyOnceWith(at("offline", USER))
+		expect(existsSync(at("offline", USER))).toBe(false)
+		expect(existsSync(at("sync-engine", USER, "baseline.db"))).toBe(true)
+		expect(await marker()).toBeNull()
+	})
+
+	it("forget is told about the offline part", async () => {
+		const { signOut, forgotten } = setup({ failing: new Set([at("offline", USER)]) })
+
+		await signOut.signOut(USER)
+		expect(forgotten).toEqual([[USER, ["sync", "mounts", "offline"]]])
+
+		await signOut.signedIn(USER)
+		expect(forgotten.at(-1)).toEqual([USER, ["offline"]])
 	})
 
 	it("signs in with nothing pending without any file access", async () => {

@@ -30,7 +30,7 @@ function message(fields: Partial<NativeOfflineMessage> = {}): NativeOfflineMessa
 
 type Answer = (args: unknown) => Promise<unknown>
 
-function setup(options: { status?: string | null; userId?: string | null } = {}) {
+function setup(options: { status?: string | null; userId?: string | null; writeGate?: Promise<void> } = {}) {
 	const answers: Partial<Record<OfflineOp, Answer>> = {}
 	const ok = (value: unknown = null) => Promise.resolve({ ok: true, value })
 	const calls: string[] = []
@@ -83,11 +83,10 @@ function setup(options: { status?: string | null; userId?: string | null } = {})
 
 				return Promise.resolve(data === undefined ? null : Buffer.from(data))
 			},
-			write: data => {
+			write: async data => {
+				await options.writeGate
 				calls.push(`write ${data.toString("utf8")}`)
 				files.set(file, data.toString("utf8"))
-
-				return Promise.resolve()
 			},
 			remove: () => {
 				files.delete(file)
@@ -125,7 +124,7 @@ function setup(options: { status?: string | null; userId?: string | null } = {})
 }
 
 async function flush(): Promise<void> {
-	for (let i = 0; i < 10; i++) {
+	for (let i = 0; i < 20; i++) {
 		await Promise.resolve()
 	}
 }
@@ -465,7 +464,7 @@ describe("offline service: rounds", () => {
 		await service.hasItems("1")
 		host({ snapshot: true, final: false, added: uuids({ roots: [DIR] }) })
 		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ files: [FILE] }) })
-		service.signedOut()
+		await service.signedOut()
 
 		expect(service.localPath(FILE)).toBeNull()
 		service.subscribe(page, true)
@@ -473,5 +472,76 @@ describe("offline service: rounds", () => {
 		expect(events).toEqual([{ t: "snapshot", status: IDLE, local: uuids() }])
 		await service.hasItems("1")
 		expect(statusReads).toHaveBeenCalledTimes(2)
+	})
+
+	it("signedOut sends subscribed pages an idle, empty snapshot", async () => {
+		const { service, page, events, host } = setup({ status: '{"version":1,"hasItems":true}' })
+
+		await service.hasItems("1")
+		service.subscribe(page, true)
+		await flush()
+		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ roots: [FILE], files: [FILE] }) })
+		await service.signedOut()
+
+		expect(events.at(-1)).toEqual({ t: "snapshot", status: IDLE, local: uuids() })
+	})
+
+	it("a late round of the signed-out user reaches no page and creates no directory", async () => {
+		const { service, page, events, host, supervisor, dirFor, calls, log } = setup({ status: '{"version":1,"hasItems":true}' })
+
+		await service.hasItems("1")
+		service.subscribe(page, true)
+		await flush()
+		await service.signedOut()
+
+		const sent = events.length
+		const dirs = dirFor.mock.calls.length
+
+		supervisor.user.mockImplementation(() => Promise.resolve(null))
+		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ files: [FILE] }) })
+		await flush()
+
+		expect(events).toHaveLength(sent)
+		expect(dirFor.mock.calls.length).toBe(dirs)
+		expect(service.localPath(FILE)).toBeNull()
+		expect(calls.filter(call => call.startsWith("write"))).toEqual([])
+		expect(log.warn).toHaveBeenCalledWith("offline: a round of a user not signed in; dropped")
+
+		// Another user signed in: the first user's round is still dropped.
+		supervisor.user.mockImplementation(() => Promise.resolve({ userId: "2" }))
+		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ files: [FILE] }) })
+		await flush()
+		expect(events).toHaveLength(sent)
+		expect(service.localPath(FILE)).toBeNull()
+
+		// The new user's own round applies.
+		host({ snapshot: true, status: { ...IDLE, items: 1 }, added: uuids({ files: [OTHER] }) }, "2")
+		await flush()
+		expect(events.at(-1)).toEqual({ t: "snapshot", status: { ...IDLE, items: 1 }, local: uuids({ files: [OTHER] }) })
+	})
+
+	it("signedOut settles only once a status write begun before it finished", async () => {
+		let finishWrite = (): void => undefined
+		const writeGate = new Promise<void>(resolve => {
+			finishWrite = resolve
+		})
+		const { service, calls } = setup({ writeGate })
+
+		// A mark's status write is under way when the sign-out comes.
+		const marking = service.mark(ITEMS)
+
+		await flush()
+
+		let settled = false
+		const out = service.signedOut().then(() => {
+			settled = true
+		})
+
+		await flush()
+		expect(settled).toBe(false)
+		finishWrite()
+		await out
+		expect(calls).toContain('write {"version":1,"hasItems":true}')
+		await marking
 	})
 })

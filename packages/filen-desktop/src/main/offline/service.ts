@@ -52,8 +52,10 @@ export interface OfflineService {
 	localPath(uuid: string): string | null
 	// For the filen:// route: a copy the route found missing; sent only to a running host.
 	missing(uuid: string): void
-	// Forgets what it holds of a user (sign-out): the mirror and the cached status.
-	signedOut(): void
+	// Forgets what it holds of a user (sign-out), once the host stopped: the mirror and the cached status; subscribed
+	// pages get an empty snapshot. Settles once no status write or directory creation begun before it is running, so the
+	// store's directory can be deleted then.
+	signedOut(): Promise<void>
 }
 
 const KINDS = ["files", "directories", "roots"] as const
@@ -277,6 +279,8 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		void storeAndEnsure(done.userId, status.items > 0 || pendingMarks > 0)
 	}
 
+	// `dir` is only ever the signed-in user's (demand, a mark or a call asked for it, or a round checked below) and a
+	// sign-out clears it, so a round of its user applies at once; any other waits for the check.
 	function finish(done: Round, status: DesktopOfflineStatus): void {
 		if (queued === 0 && dir?.userId === done.userId && dir.path !== null) {
 			apply(done, status)
@@ -289,6 +293,13 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		queued++
 		chain = chain
 			.then(async () => {
+				// A late round of a user who signed out never reaches the next one's pages, nor creates their directory.
+				if ((await signedIn().catch(() => null)) !== done.userId || epoch !== signOuts) {
+					log.warn("offline: a round of a user not signed in; dropped")
+
+					return
+				}
+
 				try {
 					await dirPath(done.userId)
 				} catch (error) {
@@ -494,13 +505,18 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 
 			void supervisor.callOfflineIfRunning("offlineMissing", { uuid }, mirror.userId).then(warnFailed("offlineMissing"))
 		},
-		signedOut: () => {
+		signedOut: async () => {
+			const running = [lastWrite, chain, reading?.promise, dir?.promise]
+
 			signOuts++
 			mirror = null
 			round = null
 			stored = null
 			reading = null
 			dir = null
+			send({ t: "snapshot", status: IDLE_STATUS, local: emptyUuids() })
+
+			await Promise.allSettled(running)
 		}
 	}
 }

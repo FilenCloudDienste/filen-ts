@@ -343,6 +343,8 @@ const signOutFlow = createSignOut({
 			syncService.signedOut()
 			mountsService.signedOut()
 			await stopped
+			// Once the host exited, so no round of the user follows; before their offline directory is deleted.
+			await offlineService.signedOut()
 			await discardStaging()
 			await discardDragTemp()
 		},
@@ -369,6 +371,7 @@ const signOutFlow = createSignOut({
 	},
 	syncRoot: syncEngineRoot,
 	mountsRoot,
+	offlineRoot: offlineStoreRoot,
 	lockFile: lockFilePath,
 	marker: atomicFile(signOutMarkerPath),
 	remove: removeTree,
