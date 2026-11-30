@@ -57,14 +57,3 @@ export function subscribePopupCollisionPadding(callback: () => void): () => void
 export function usePopupCollisionPadding(): PopupPadding {
 	return useSyncExternalStore(subscribePopupCollisionPadding, popupCollisionPadding, popupCollisionPadding)
 }
-
-// An item-aligned select ignores the collision padding vertically and keeps only a margin from the viewport. Near the
-// top (its trigger within the strip height + collision padding) that margin keeps the strip clear; elsewhere it is 0,
-// so a select mid-screen never shifts.
-export function selectTopMargin(triggerTop: number, padding: PopupPadding): number {
-	if (padding.top <= POPUP_EDGE_PADDING) {
-		return 0
-	}
-
-	return triggerTop < padding.top - POPUP_EDGE_PADDING + padding.top ? padding.top : 0
-}

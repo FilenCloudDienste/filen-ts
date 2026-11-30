@@ -6,6 +6,8 @@ declare global {
 		getTitlebarAreaRect(): DOMRect
 	}
 
+	// Optional, as it is absent outside Chromium. Drop this declaration once lib.dom ships the API, which would
+	// otherwise clash with it.
 	interface Navigator {
 		readonly windowControlsOverlay?: WindowControlsOverlay
 	}

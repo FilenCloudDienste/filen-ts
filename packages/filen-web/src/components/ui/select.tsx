@@ -5,17 +5,9 @@ import { cn } from "@filen/shared"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
-import { selectTopMargin, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { POPUP_EDGE_PADDING, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const Select = SelectPrimitive.Root
-
-// The top of the trigger that last opened a select (only one is open at a time): an item-aligned list near the top
-// keeps the window buttons' strip clear.
-let lastTriggerTop = Number.POSITIVE_INFINITY
-
-function recordTriggerTop(element: HTMLElement): void {
-	lastTriggerTop = element.getBoundingClientRect().top
-}
 
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
 	return (
@@ -51,8 +43,6 @@ function SelectTrigger({
 	className,
 	size: sizeProp,
 	children,
-	onPointerDown,
-	onKeyDown,
 	...props
 }: SelectPrimitive.Trigger.Props & {
 	size?: "sm" | "default"
@@ -70,14 +60,6 @@ function SelectTrigger({
 				INVALID_RING_CLASS,
 				className
 			)}
-			onPointerDown={event => {
-				recordTriggerTop(event.currentTarget)
-				onPointerDown?.(event)
-			}}
-			onKeyDown={event => {
-				recordTriggerTop(event.currentTarget)
-				onKeyDown?.(event)
-			}}
 			{...props}
 		>
 			{children}
@@ -86,11 +68,13 @@ function SelectTrigger({
 	)
 }
 
-// Rendered inside the Portal, so only a mounted list follows the padding. Item-aligned, the list sits over the
-// trigger (side "none") and ignores the vertical collision padding; a trigger near the top gets a top margin instead.
-// Resolved per render from the trigger that opened it: the Portal stays mounted once the trigger was focused.
+// Rendered inside the Portal, so only a mounted list follows the padding. Item-aligned, the list sits over the trigger
+// (side "none") and ignores the vertical collision padding, keeping only its margins from the viewport. Equal top and
+// bottom margins cancel in that layout, so the list stays aligned with the trigger and clamps below the window buttons'
+// strip only when it would reach past it.
 function SelectPositioner({ children }: Pick<SelectPrimitive.Positioner.Props, "children">) {
 	const padding = usePopupCollisionPadding()
+	const strip = padding.top > POPUP_EDGE_PADDING
 
 	return (
 		<SelectPrimitive.Positioner
@@ -100,14 +84,8 @@ function SelectPositioner({ children }: Pick<SelectPrimitive.Positioner.Props, "
 			alignOffset={0}
 			alignItemWithTrigger
 			collisionPadding={padding}
-			className={() =>
-				selectTopMargin(lastTriggerTop, padding) > 0 ? "isolate z-50 data-[side=none]:mt-(--popup-collision-top)" : "isolate z-50"
-			}
-			style={() => {
-				const margin = selectTopMargin(lastTriggerTop, padding)
-
-				return margin > 0 ? ({ "--popup-collision-top": `${String(margin)}px` } as React.CSSProperties) : undefined
-			}}
+			className={strip ? "isolate z-50 data-[side=none]:my-(--popup-collision-top)" : "isolate z-50"}
+			style={strip ? ({ "--popup-collision-top": `${String(padding.top)}px` } as React.CSSProperties) : undefined}
 		>
 			{children}
 		</SelectPrimitive.Positioner>
