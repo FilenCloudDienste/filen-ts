@@ -18,9 +18,10 @@ import {
 
 // The desktop app's chat and contact notifications, raised from the host's socket so no page has to stay alive for
 // them. Main shows them (window focus, the sound pref, the click); the host decides whether a message is worth one and
-// words it, with the rule the page used (@filen/shared/chatNotification). Chats and blocked contacts are read once the
-// listener authenticates and again after a reconnect, which is also when messages missed while the socket was down are
-// caught up: one notification per chat whose last message is newer than the newest seen. Otherwise they are read
+// words it, with the rule the page used (@filen/shared/chatNotification). With chat notifications on, chats and blocked
+// contacts are read once the listener authenticates (or chat notifications are switched on) and again after a
+// reconnect, which is also when messages missed while the socket was down are caught up: one notification per chat
+// whose last message is newer than the newest seen. Otherwise they are read
 // lazily before a message that needs them after a sign that they may have changed: main's "stale" (the window was
 // focused, where the user mutes and blocks) or a message for an unknown chat. Logs never carry message text, names or
 // ids.
@@ -205,6 +206,18 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 	let dropped = false
 	// The next read started after a reconnect notifies what was missed.
 	let catchUpOwed = false
+	// Counts the arming of catchUpOwed: a read clears it only when no reconnect armed it again while it read.
+	let arms = 0
+	// Chats heard live while a read is in flight: kept in seen though that listing may predate them.
+	const heardDuringRead = new Set<string>()
+
+	// Nothing heard without chat notifications is owed: the next read only seeds.
+	function forgetSeeds(): void {
+		seen.clear()
+		heardDuringRead.clear()
+		seeded = false
+		catchUpOwed = false
+	}
 
 	function see(chat: string, sentTimestamp: bigint): void {
 		const known = seen.get(chat)
@@ -237,6 +250,9 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 		refreshing ??= (async () => {
 			// Only a read started after the reconnect judges what was missed.
 			const owed = catchUpOwed
+			const armsAtStart = arms
+
+			heardDuringRead.clear()
 
 			try {
 				state.userId ??= (await current.toStringified()).userId
@@ -248,16 +264,32 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 				fresh = true
 
 				if (listening !== null) {
+					const rearmed = arms !== armsAtStart
+
 					if (owed) {
 						catchUp()
+					}
+
+					if (owed && !rearmed) {
 						catchUpOwed = false
 					}
 
-					for (const [uuid, chat] of state.chats) {
-						see(uuid, chat.lastMessage?.sentTimestamp ?? 0n)
-					}
+					// A listing not judged while a reconnect armed the catch-up may hold missed messages: the read
+					// chained after it seeds.
+					if (owed || !rearmed) {
+						// Deleted or left chats go; one heard live during the read may postdate this listing.
+						for (const uuid of seen.keys()) {
+							if (!state.chats.has(uuid) && !heardDuringRead.has(uuid)) {
+								seen.delete(uuid)
+							}
+						}
 
-					seeded = true
+						for (const [uuid, chat] of state.chats) {
+							see(uuid, chat.lastMessage?.sentTimestamp ?? 0n)
+						}
+
+						seeded = true
+					}
 				}
 
 				return true
@@ -267,6 +299,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 
 				return false
 			} finally {
+				heardDuringRead.clear()
 				refreshing = null
 			}
 		})()
@@ -314,6 +347,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 				// failed at start never turns into a burst of old unread messages.
 				if (dropped && seeded && config.chat) {
 					catchUpOwed = true
+					arms++
 				}
 
 				dropped = false
@@ -336,6 +370,11 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 
 					// Before deciding: a live message stands in for its chat's owed catch-up.
 					see(msg.chat, msg.sentTimestamp)
+
+					if (refreshing !== null) {
+						heardDuringRead.add(msg.chat)
+					}
+
 					void onMessage(current, msg)
 				} else {
 					applyChatChange(inner, state)
@@ -371,10 +410,8 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 		listening = null
 		// Not heard while off: read again once on, and nothing is owed.
 		fresh = false
-		seen.clear()
-		seeded = false
+		forgetSeeds()
 		dropped = false
-		catchUpOwed = false
 		deps.log.info("notifications: listener stopped")
 	}
 
@@ -423,8 +460,20 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 
 	return {
 		configure: next => {
+			const chatBefore = config?.chat === true
+
 			config = next
+
+			if (chatBefore && !next.chat) {
+				forgetSeeds()
+			}
+
 			apply()
+
+			// Switched on under a listener that authenticated already: seed now, as at its start.
+			if (!chatBefore && next.chat && client !== null && listening !== null && listening.handle !== null) {
+				void refresh(client)
+			}
 		},
 		attach: next => {
 			client = next
