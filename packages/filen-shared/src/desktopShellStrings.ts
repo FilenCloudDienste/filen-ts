@@ -202,6 +202,8 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellBusyTitle: "Filen is still working",
 	/** Dialog body under shellBusyTitle. */
 	shellBusyDetail: "Transfers are running or changes are not saved yet. They stop if you continue.",
+	/** Dialog body under shellBusyTitle when only edits of files opened from Filen in another app are not saved yet. */
+	shellBusyOpenCopiesDetail: "Edits of files opened in other apps are not saved to Filen yet. Filen saves them when it starts again.",
 	/** Dialog button that quits the app anyway. */
 	shellBusyQuit: "Quit",
 	/** Dialog button that leaves the page anyway (the window closes or navigates). */
@@ -254,6 +256,13 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Notification body when the file changed in Filen while it was open in another app, so the edit was saved beside it
 	 * under a new name (`copyName`) instead of replacing it. */
 	shellOpenInAppEditedCopyBody: "{{name}} changed in Filen while it was open, so your changes were saved as {{copyName}}.",
+	/** Notification body when one edited file changed in Filen while it was open in another app, so the edit was saved beside
+	 * it as a copy; shellOpenInAppAttentionBody follows when other edits could not be saved. */
+	shellOpenInAppEditedCopiesBody_one: "{{count}} edited file changed in Filen while it was open, so your changes were saved as a copy.",
+	/** Notification body when several edited files changed in Filen while they were open in another app, so the edits were
+	 * saved beside them as copies; shellOpenInAppAttentionBody follows when other edits could not be saved. */
+	shellOpenInAppEditedCopiesBody_other:
+		"{{count}} edited files changed in Filen while they were open, so your changes were saved as copies.",
 	/** Dialog title when signing out while edits of files opened from Filen in another app are not saved to Filen yet. */
 	shellOpenInAppSignOutTitle: "Edited files haven't been saved to Filen yet",
 	/** Dialog body under shellOpenInAppSignOutTitle for one edited file; the directory is shellOpenInAppUnsavedDirectory. */
