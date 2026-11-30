@@ -154,6 +154,18 @@ function syncsBack(entry: JournalEntry): entry is JournalEntry & { stableUuid: s
 	return entry.writable && entry.stableUuid !== null
 }
 
+// A failure the network, the host or the session explains: the save waits for evidence they work again.
+function isWaitError(error: DesktopTransferError): boolean {
+	return (
+		isNetworkClassErrorKind(error.kind) ||
+		isTlsVerificationErrorKind(error.kind) ||
+		error.code === "hostUnavailable" ||
+		error.code === "timeout" ||
+		error.code === "interrupted" ||
+		error.code === "unauthenticated"
+	)
+}
+
 // Where an upload's failure leaves the entry.
 type Failure = "recheck" | "wait" | "idle" | DesktopOpenAttentionKind
 
@@ -168,14 +180,7 @@ function uploadFailure(settle: UploadSettle): Failure {
 		return "recheck"
 	}
 
-	if (
-		isNetworkClassErrorKind(error.kind) ||
-		isTlsVerificationErrorKind(error.kind) ||
-		error.code === "hostUnavailable" ||
-		error.code === "timeout" ||
-		error.code === "interrupted" ||
-		error.code === "unauthenticated"
-	) {
+	if (isWaitError(error)) {
 		return "wait"
 	}
 
@@ -186,14 +191,14 @@ function uploadFailure(settle: UploadSettle): Failure {
 	return error.kind === "FolderNotFound" ? "parentGone" : "refused"
 }
 
-// The resolve's answer as the decision table reads it: invalidItem (a head that did not decrypt, a parent that is not a
-// directory) asks; anything else that failed waits for the network, as the edit must never be dropped.
+// The resolve's answer as the decision table reads it: a failure the network, the host or the session explains waits;
+// any other (a head that did not decrypt, a parent that is not a directory, a server error) asks, the copy kept.
 function cloudOf(result: Awaited<ReturnType<OpenInAppDeps["resolve"]>>): CloudState {
 	if (result.ok) {
 		return result.value
 	}
 
-	return result.error.code === "invalidItem" ? { verdict: "invalid" } : { verdict: "offline" }
+	return isWaitError(result.error) ? { verdict: "offline" } : { verdict: "invalid" }
 }
 
 // The head is the version we uploaded as `copy`: our lineage (the resolve follows it), our size and the modification

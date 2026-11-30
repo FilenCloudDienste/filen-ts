@@ -918,6 +918,23 @@ describe("open in app: saving copies back", () => {
 		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "unreadable" } })
 		expect(context.raise).toHaveBeenCalledWith(USER, "unreadable", "report.docx")
 	})
+
+	test("a resolve the network does not explain asks as unreadable; a timeout still waits", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.resolveResults.push({ ok: false, error: { code: "unknown", kind: "InternalServerError" } })
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "unreadable" } })
+		expect(context.service.waiting()).toBe(0)
+
+		context.resolveResults.push({ ok: false, error: { code: "timeout" } })
+		await context.service.retry("e1")
+		await context.flush()
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+		expect(context.service.waiting()).toBe(1)
+	})
 })
 
 describe("open in app: startup, sweeps and sessions", () => {
