@@ -98,9 +98,39 @@ describe("editedCopyName", () => {
 		expect(wide.endsWith(" (edited copy 2).txt")).toBe(true)
 	})
 
-	it("uses the random suffix when the names are unknowable", () => {
+	it("uses the random suffix when the names are unknowable, still skipping known ones", () => {
 		expect(editedCopyName("a.txt", new Set(), "k3x9q")).toBe("a (edited copy k3x9q).txt")
 		expect(editedCopyName("Makefile", new Set(), "k3x9q")).toBe("Makefile (edited copy k3x9q)")
+		expect(editedCopyName("a.txt", keys("a (edited copy k3x9q).txt"), "k3x9q")).toBe("a (edited copy k3x9q 2).txt")
 		expect(utf8Bytes(editedCopyName(`${"a".repeat(260)}.txt`, new Set(), "k3x9q"))).toBeLessThanOrEqual(255)
+		expect(utf8Bytes(editedCopyName("a.txt", new Set(), "r".repeat(300)))).toBeLessThanOrEqual(255)
+	})
+
+	it("continues an edited copy's suffix instead of adding a second one", () => {
+		expect(editedCopyName("a (edited copy).txt", new Set())).toBe("a (edited copy 2).txt")
+		expect(editedCopyName("a (edited copy 3).txt", new Set())).toBe("a (edited copy 4).txt")
+		expect(editedCopyName("a (edited copy 3).txt", keys("a (edited copy 4).txt"))).toBe("a (edited copy 5).txt")
+		expect(editedCopyName("a (edited copy k3x9q).txt", new Set())).toBe("a (edited copy).txt")
+		expect(editedCopyName("Makefile (Edited Copy)", new Set())).toBe("Makefile (edited copy 2)")
+		expect(editedCopyName("a (edited copy) notes.txt", new Set())).toBe("a (edited copy) notes (edited copy).txt")
+	})
+})
+
+describe("driveKeepBothName with a random suffix", () => {
+	it("never takes the bare name and skips known names", () => {
+		expect(driveKeepBothName({ name: "a.txt", isDirectory: false, taken: keys(), random: "k3x9q" })).toBe("a (k3x9q).txt")
+		expect(driveKeepBothName({ name: "a.txt", isDirectory: false, taken: keys("a (k3x9q).txt"), random: "k3x9q" })).toBe(
+			"a (k3x9q 2).txt"
+		)
+		expect(driveKeepBothName({ name: "my.docs", isDirectory: true, taken: keys(), random: "k3x9q" })).toBe("my.docs (k3x9q)")
+	})
+
+	it("stays within 255 bytes", () => {
+		const long = `${"é".repeat(125)}.txt`
+
+		expect(utf8Bytes(driveKeepBothName({ name: long, isDirectory: false, taken: keys(), random: "k3x9q" }))).toBeLessThanOrEqual(255)
+		expect(
+			utf8Bytes(driveKeepBothName({ name: "a.txt", isDirectory: false, taken: keys(), random: "r".repeat(300) }))
+		).toBeLessThanOrEqual(255)
 	})
 })

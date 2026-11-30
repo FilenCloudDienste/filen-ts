@@ -1,43 +1,36 @@
 import { describe, expect, it } from "vitest"
 import { EXECUTABLE_EXTENSIONS, isExecutableName } from "@filen/shared"
 
+const REQUIRED = [
+	// Windows
+	"exe msi bat cmd com scr ps1 vbs vbe js jse wsf wsh hta cpl msc jar lnk reg",
+	"pif scf url msp mst application appref-ms gadget ws wsc psc1 psm1 psd1 ps1xml ps2 msh msh1 msh2 mshxml settingcontent-ms",
+	"chm inf xbap jnlp appx msix appxbundle msixbundle diagcab library-ms iso img vhd vhdx py pyw pl rb xll",
+	// macOS
+	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc",
+	// Linux
+	"appimage sh desktop run bin deb rpm snap flatpakref bash zsh fish csh ksh"
+].flatMap(line => line.split(" "))
+
 describe("isExecutableName", () => {
-	it("holds the lowercase, dot-less list", () => {
-		expect([...EXECUTABLE_EXTENSIONS].sort()).toEqual(
-			[
-				"exe",
-				"msi",
-				"bat",
-				"cmd",
-				"com",
-				"scr",
-				"ps1",
-				"vbs",
-				"vbe",
-				"js",
-				"jse",
-				"wsf",
-				"wsh",
-				"hta",
-				"cpl",
-				"msc",
-				"jar",
-				"lnk",
-				"reg",
-				"app",
-				"command",
-				"sh",
-				"pkg",
-				"dmg",
-				"appimage"
-			].sort()
-		)
+	it("holds every required type, lowercase and dot-less", () => {
+		for (const extension of REQUIRED) {
+			expect(EXECUTABLE_EXTENSIONS.has(extension), extension).toBe(true)
+		}
+
+		for (const extension of EXECUTABLE_EXTENSIONS) {
+			expect(extension).toBe(extension.toLowerCase())
+			expect(extension.startsWith(".")).toBe(false)
+		}
+
+		expect(EXECUTABLE_EXTENSIONS.size).toBe(new Set(REQUIRED).size)
 	})
 
 	it("recognises executables case-insensitively by the last extension", () => {
 		expect(isExecutableName("setup.exe")).toBe(true)
 		expect(isExecutableName("Setup.EXE")).toBe(true)
 		expect(isExecutableName("tool.AppImage")).toBe(true)
+		expect(isExecutableName("install.appref-ms")).toBe(true)
 		expect(isExecutableName("invoice.pdf.exe")).toBe(true)
 		expect(isExecutableName("setup.exe.pdf")).toBe(false)
 		expect(isExecutableName("notes.txt")).toBe(false)
@@ -48,5 +41,12 @@ describe("isExecutableName", () => {
 	it("ignores the trailing dots and spaces Windows strips", () => {
 		expect(isExecutableName("setup.exe.")).toBe(true)
 		expect(isExecutableName("setup.exe . ")).toBe(true)
+	})
+
+	it("reads an NTFS stream name as the file it names", () => {
+		expect(isExecutableName("setup.exe:x")).toBe(true)
+		expect(isExecutableName("setup.exe::$DATA")).toBe(true)
+		expect(isExecutableName("setup.exe. :x")).toBe(true)
+		expect(isExecutableName("notes.txt:evil.exe")).toBe(false)
 	})
 })
