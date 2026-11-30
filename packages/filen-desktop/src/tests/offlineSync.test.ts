@@ -1275,10 +1275,11 @@ describe("change detection", () => {
 		expect(offline.list(root.uuid)?.[0]?.stored).toBe(false)
 
 		await advance(2_000)
-		await until(() => stored(a.uuid) !== null, "downloaded")
+		// The copy is on disk at its rename; the row is marked present right after.
+		await until(() => offline.list(root.uuid)?.[0]?.stored === true, "stored")
 
+		expect(stored(a.uuid)).not.toBeNull()
 		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
-		expect(offline.list(root.uuid)?.[0]?.stored).toBe(true)
 	})
 
 	test("the event id is flushed within 30 s and on close", async () => {
