@@ -8,8 +8,10 @@ const REQUIRED = [
 	"chm inf xbap jnlp appx msix appxbundle msixbundle diagcab library-ms iso img vhd vhdx py pyw pl rb xll",
 	"vb sct shb shs hlp ins isp prf ops vsmacros cer crt",
 	"accdb accde accda accdr accdt mdb mde ade adp mda mdn mdt mdw mdz",
+	"website msu appinstaller rdp vsix searchconnector-ms ppkg pyz pyzw",
+	"ps2xml psc2 msh1xml msh2xml bas cnt der hpj its mad maf mag mam maq mar mas mat mau mav maw xnk vsw plg prg pcd",
 	// macOS
-	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc scpt scptd applescript",
+	"app command pkg dmg tool terminal workflow action mpkg fileloc inetloc webloc scpt scptd applescript mobileconfig",
 	// Linux
 	"appimage sh desktop run bin deb rpm snap flatpakref bash zsh fish csh ksh"
 ].flatMap(line => line.split(" "))
@@ -33,6 +35,8 @@ describe("isExecutableName", () => {
 		expect(isExecutableName("Setup.EXE")).toBe(true)
 		expect(isExecutableName("tool.AppImage")).toBe(true)
 		expect(isExecutableName("install.appref-ms")).toBe(true)
+		expect(isExecutableName("Setup.SearchConnector-ms")).toBe(true)
+		expect(isExecutableName("intranet.website")).toBe(true)
 		expect(isExecutableName("invoice.pdf.exe")).toBe(true)
 		expect(isExecutableName("setup.exe.pdf")).toBe(false)
 		expect(isExecutableName("notes.txt")).toBe(false)
