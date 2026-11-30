@@ -13,6 +13,10 @@ describe("desktop offline route", () => {
 		expect(desktopOfflineUrl(U, "video/mp4")).toBe(`/__offline/${U}?type=video%2Fmp4`)
 	})
 
+	test("a url's path reads back as its uuid", () => {
+		expect(desktopOfflineUuidOf(new URL(desktopOfflineUrl(U, "video/mp4"), "filen://app").pathname)).toBe(U)
+	})
+
 	test("only one lowercase uuid segment is a route uuid", () => {
 		expect(desktopOfflineUuidOf(`/__offline/${U}`)).toBe(U)
 		expect(desktopOfflineUuidOf(`/__offline/${U.toUpperCase()}`)).toBeNull()

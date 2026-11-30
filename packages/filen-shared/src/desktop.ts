@@ -1512,7 +1512,10 @@ export const DESKTOP_OFFLINE_ROUTE = "/__offline/"
 // (another client may have made it). Every check of an offline uuid uses this.
 export const DESKTOP_OFFLINE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-const DESKTOP_OFFLINE_PATH_RE = new RegExp(`^\\/__offline\\/(${DESKTOP_OFFLINE_UUID_RE.source.slice(1, -1)})$`)
+// Built from the route, so the url and the match never drift apart.
+const DESKTOP_OFFLINE_PATH_RE = new RegExp(
+	`^${DESKTOP_OFFLINE_ROUTE.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}(${DESKTOP_OFFLINE_UUID_RE.source.slice(1, -1)})$`
+)
 
 export function desktopOfflineUrl(uuid: string, contentType?: string): string {
 	const url = DESKTOP_OFFLINE_ROUTE + uuid
