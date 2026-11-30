@@ -3,10 +3,11 @@ import { type } from "arktype"
 import { drawsOwnBorder, initialColors, TITLE_BAR_OVERLAY_HEIGHT, titleBarColorsSchema, windowOptions } from "../main/window.ts"
 
 const colors = initialColors(true)
+const placement = { width: 1280, height: 800, maximized: false }
 
 describe("windowOptions", () => {
 	it("keeps native traffic lights on macOS and draws no overlay", () => {
-		const options = windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false)
+		const options = windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false, placement)
 
 		expect(options.titleBarStyle).toBe("hidden")
 		expect(options.trafficLightPosition).toEqual({ x: 10, y: 8 })
@@ -14,14 +15,27 @@ describe("windowOptions", () => {
 	})
 
 	it.each(["win32", "linux"] as const)("uses the themed controls overlay on %s", platform => {
-		const options = windowOptions(platform, colors, "/p.cjs", false, "4.0.0", false)
+		const options = windowOptions(platform, colors, "/p.cjs", false, "4.0.0", false, placement)
 
 		expect(options.titleBarOverlay).toEqual({ color: colors.color, symbolColor: colors.symbolColor, height: TITLE_BAR_OVERLAY_HEIGHT })
 		expect(options.trafficLightPosition).toBeUndefined()
 	})
 
+	it("opens at the saved bounds", () => {
+		expect(
+			windowOptions("win32", colors, "/p.cjs", false, "4.0.0", false, { x: 50, y: 60, width: 1000, height: 700, maximized: true })
+		).toMatchObject({ x: 50, y: 60, width: 1000, height: 700, minWidth: 800, minHeight: 560 })
+	})
+
+	it("leaves the position to the OS when the placement has none (centred)", () => {
+		const options = windowOptions("linux", colors, "/p.cjs", false, "4.0.0", false, placement)
+
+		expect("x" in options).toBe(false)
+		expect("y" in options).toBe(false)
+	})
+
 	it("always sandboxes the renderer", () => {
-		expect(windowOptions("linux", colors, "/p.cjs", true, "4.0.0", false).webPreferences).toMatchObject({
+		expect(windowOptions("linux", colors, "/p.cjs", true, "4.0.0", false, placement).webPreferences).toMatchObject({
 			sandbox: true,
 			contextIsolation: true,
 			nodeIntegration: false
@@ -31,13 +45,13 @@ describe("windowOptions", () => {
 
 describe("windowOptions version", () => {
 	it("hands the app version to the preload", () => {
-		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false).webPreferences?.additionalArguments).toEqual([
+		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false, placement).webPreferences?.additionalArguments).toEqual([
 			"--filen-app-version=4.0.0"
 		])
 	})
 
 	it("tells the preload when Filen in Finder is supported", () => {
-		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", true).webPreferences?.additionalArguments).toEqual([
+		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", true, placement).webPreferences?.additionalArguments).toEqual([
 			"--filen-app-version=4.0.0",
 			"--filen-file-provider"
 		])
@@ -58,8 +72,8 @@ describe("drawsOwnBorder", () => {
 
 describe("windowOptions accent colour", () => {
 	it("tints the Windows 11 border only on Windows", () => {
-		expect(windowOptions("win32", colors, "/p.cjs", false, "4.0.0", false).accentColor).toBe(colors.border)
-		expect(windowOptions("linux", colors, "/p.cjs", false, "4.0.0", false).accentColor).toBeUndefined()
+		expect(windowOptions("win32", colors, "/p.cjs", false, "4.0.0", false, placement).accentColor).toBe(colors.border)
+		expect(windowOptions("linux", colors, "/p.cjs", false, "4.0.0", false, placement).accentColor).toBeUndefined()
 	})
 })
 

@@ -1,4 +1,5 @@
 import { type } from "arktype"
+import type { DesktopPlatform } from "@filen/shared/desktop"
 import { type AtomicFile, errorCode, readStoreFile } from "./atomicFile.ts"
 import { serialQueue } from "../shared/serial.ts"
 
@@ -126,6 +127,24 @@ export function placeWindow(saved: SavedWindowState | null, matchingWorkArea: Re
 	}
 }
 
+// What the window needs once it is ready to show, before show(). Windows can scale a window created on a display with
+// another DPI than the primary one, so its bounds are applied once more there; a centred window is left where the OS put
+// it. Maximizing over the restored bounds keeps them as the normal bounds underneath.
+export function readyToShowActions(
+	placement: WindowPlacement,
+	actual: Rect,
+	platform: DesktopPlatform
+): { setBounds: Rect | null; maximize: boolean } {
+	const { x, y, width, height } = placement
+	const moved =
+		platform === "win32" &&
+		x !== undefined &&
+		y !== undefined &&
+		(actual.x !== x || actual.y !== y || actual.width !== width || actual.height !== height)
+
+	return { setBounds: moved ? { x, y, width, height } : null, maximize: placement.maximized }
+}
+
 // Null while fullscreen or minimized: what is saved stays (the bounds from before).
 export function captureState(snapshot: WindowSnapshot): SavedWindowState | null {
 	if (snapshot.fullScreen || snapshot.minimized) {
@@ -226,6 +245,11 @@ export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn
 		const data = serialize(state)
 
 		return serial(async () => {
+			// Sealed at the exit hand-off: nothing is reread, set aside or written past it.
+			if (closed) {
+				return false
+			}
+
 			const reread = await stored.beforeWrite()
 
 			if (reread !== null) {
@@ -233,10 +257,6 @@ export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn
 			}
 
 			if (data !== lastWritten) {
-				if (closed) {
-					return false
-				}
-
 				try {
 					await file.write(Buffer.from(data))
 					lastWritten = data

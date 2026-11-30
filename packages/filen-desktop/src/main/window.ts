@@ -2,6 +2,7 @@ import type { BrowserWindowConstructorOptions } from "electron"
 import { type } from "arktype"
 import type { DesktopPlatform, TitleBarColors } from "@filen/shared/desktop"
 import { FILE_PROVIDER_ARG, VERSION_ARG_PREFIX } from "../shared/channels.ts"
+import { MIN_WINDOW_SIZE, type WindowPlacement } from "./windowState.ts"
 
 // filen-web's --canvas, --muted-foreground and --shell-border (blended over the canvas) in rgb, so the window paints
 // the right colours before the page does; the page then keeps them in sync with its theme (syncTitleBarColors).
@@ -35,13 +36,16 @@ export function windowOptions(
 	preload: string,
 	devTools: boolean,
 	version: string,
-	fileProvider: boolean
+	fileProvider: boolean,
+	placement: WindowPlacement
 ): BrowserWindowConstructorOptions {
 	return {
-		width: 1280,
-		height: 800,
-		minWidth: 800,
-		minHeight: 560,
+		...(placement.x === undefined ? {} : { x: placement.x }),
+		...(placement.y === undefined ? {} : { y: placement.y }),
+		width: placement.width,
+		height: placement.height,
+		minWidth: MIN_WINDOW_SIZE.width,
+		minHeight: MIN_WINDOW_SIZE.height,
 		show: false,
 		title: "Filen",
 		backgroundColor: colors.color,

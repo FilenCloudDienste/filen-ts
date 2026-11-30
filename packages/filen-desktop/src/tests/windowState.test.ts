@@ -5,11 +5,14 @@ import {
 	parseLegacyWindowState,
 	parseWindowState,
 	placeWindow,
+	readyToShowActions,
 	type SavedWindowState
 } from "../main/windowState.ts"
+import { initialColors, windowOptions } from "../main/window.ts"
 import { memoryFile } from "./fileFakes.ts"
 
 const primary = { x: 0, y: 0, width: 1920, height: 1040 }
+const colors = initialColors(true)
 const a: SavedWindowState = { x: 10, y: 20, width: 900, height: 600, maximized: false }
 const b: SavedWindowState = { x: 30, y: 40, width: 1000, height: 700, maximized: true }
 const legacyNormal = JSON.stringify({ width: 1100, height: 720, x: 100, y: 80, fullscreen: false, maximized: false })
@@ -121,6 +124,44 @@ describe("placeWindow", () => {
 			height: 1040,
 			maximized: true
 		})
+	})
+})
+
+describe("readyToShowActions", () => {
+	it("a maximized window reopens maximized with its normal bounds", () => {
+		const saved = { x: 200, y: 100, width: 1000, height: 700, maximized: true }
+		const placement = placeWindow(saved, primary, primary)
+
+		expect(windowOptions("win32", colors, "/p.cjs", false, "4.0.0", false, placement)).toMatchObject({
+			x: 200,
+			y: 100,
+			width: 1000,
+			height: 700
+		})
+		expect(readyToShowActions(placement, { x: 200, y: 100, width: 1000, height: 700 }, "win32")).toEqual({
+			setBounds: null,
+			maximize: true
+		})
+	})
+
+	it("re-applies the bounds once on Windows when a mixed-DPI display moved them", () => {
+		expect(
+			readyToShowActions(
+				{ x: 2000, y: 100, width: 1000, height: 700, maximized: false },
+				{ x: 2000, y: 100, width: 1500, height: 1050 },
+				"win32"
+			)
+		).toEqual({ setBounds: { x: 2000, y: 100, width: 1000, height: 700 }, maximize: false })
+	})
+
+	it("never moves a centred window or one on macOS/Linux", () => {
+		expect(
+			readyToShowActions({ width: 1280, height: 800, maximized: false }, { x: 1, y: 2, width: 3, height: 4 }, "win32").setBounds
+		).toBeNull()
+		expect(
+			readyToShowActions({ x: 0, y: 0, width: 900, height: 600, maximized: false }, { x: 5, y: 5, width: 900, height: 600 }, "darwin")
+				.setBounds
+		).toBeNull()
 	})
 })
 

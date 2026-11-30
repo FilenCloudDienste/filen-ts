@@ -18,6 +18,7 @@ import {
 	powerMonitor,
 	protocol,
 	safeStorage,
+	screen,
 	session,
 	shell,
 	Tray,
@@ -54,7 +55,7 @@ import { JOURNAL_FILE, openCopiesRoot } from "../shared/tempLayout.ts"
 import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
-import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead } from "./atomicFile.ts"
+import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead, writeAtomicSync } from "./atomicFile.ts"
 import { autostartFile, setAutostart } from "./autostart.ts"
 import { BUSY_CONFIRM_PROCEED, busyConfirmOptions, openCopiesSignOutOptions, SIGN_OUT_ANYWAY } from "./confirmDialogs.ts"
 import { BADGE_DOT_SIZE, badgeDotBitmap } from "./badge.ts"
@@ -220,6 +221,16 @@ import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
 import { startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
 import { drawsOwnBorder, initialColors, titleBarColorsSchema, windowOptions } from "./window.ts"
+import {
+	captureState,
+	LEGACY_WINDOW_STATE_FILE,
+	loadWindowState,
+	placeWindow,
+	readyToShowActions,
+	type SavedWindowState,
+	WINDOW_STATE_FILE,
+	type WindowStateStore
+} from "./windowState.ts"
 
 // Payloads from the renderer are untrusted input.
 const countSchema = type("0 <= number.integer < 1000000")
@@ -329,6 +340,13 @@ const shellStringsLoading = loadShellStrings(shellStringsFile, warn)
 let prefs: PrefsStore | null = null
 
 const userDataPath = app.getPath("userData")
+// The window's size, position and maximized state: read once, before the first window, and kept in memory after.
+const windowStateLoading = loadWindowState(
+	atomicFile(path.join(userDataPath, WINDOW_STATE_FILE)),
+	atomicFile(path.join(userDataPath, LEGACY_WINDOW_STATE_FILE)),
+	warn
+)
+let windowStates: WindowStateStore | null = null
 // Sync: one engine directory per user, never under the old client's userData/sync.
 const syncEngineRoot = path.join(userDataPath, "sync-engine")
 // Mounts: config, credentials and certificates per user, beside the user's rclone cache.
@@ -1804,6 +1822,41 @@ function trackWindowState(window: BrowserWindow): void {
 	}
 }
 
+// The window's normal bounds and whether it is maximized; null while fullscreen or minimized, and once it is gone.
+function captureWindow(window: BrowserWindow): SavedWindowState | null {
+	if (window.isDestroyed()) {
+		return null
+	}
+
+	return captureState({
+		normalBounds: window.getNormalBounds(),
+		maximized: window.isMaximized(),
+		fullScreen: window.isFullScreen(),
+		minimized: window.isMinimized()
+	})
+}
+
+// Debounced: a burst of moves costs a timer reset each, the capture runs once when it settles.
+function trackWindowBounds(window: BrowserWindow): void {
+	const record = () => {
+		windowStates?.record(() => captureWindow(window))
+	}
+
+	for (const event of ["move", "resize", "maximize", "unmaximize"] as const) {
+		window.on(event as "move", record)
+	}
+}
+
+// At once (hide, idle destroy), except while quitting: then it waits for will-quit's synchronous write, so no async
+// write starts on the quit path.
+function saveWindowState(window: BrowserWindow): void {
+	if (quitting) {
+		windowStates?.stage(captureWindow(window))
+	} else {
+		void windowStates?.saveNow(captureWindow(window))
+	}
+}
+
 let idleTimer: NodeJS.Timeout | undefined
 
 // A hidden window gives its renderer back after a while, unless the page still has work that must not be dropped.
@@ -1827,6 +1880,7 @@ function scheduleIdleDestroy(): void {
 		idleTimer = undefined
 
 		if (idle()) {
+			saveWindowState(window)
 			window.destroy()
 		}
 	}, IDLE_DESTROY_DELAY_MS)
@@ -1931,6 +1985,13 @@ function applyBadge(): void {
 }
 
 function createWindow(): void {
+	// From memory: a window recreated after the idle destroy reads no file.
+	const saved = windowStates?.current() ?? null
+	const placement = placeWindow(
+		saved,
+		saved === null ? null : screen.getDisplayMatching(saved).workArea,
+		screen.getPrimaryDisplay().workArea
+	)
 	const window = new BrowserWindow(
 		windowOptions(
 			PLATFORM,
@@ -1938,11 +1999,13 @@ function createWindow(): void {
 			path.join(import.meta.dirname, "preload.cjs"),
 			!app.isPackaged,
 			app.getVersion(),
-			fileProviderSupported()
+			fileProviderSupported(),
+			placement
 		)
 	)
 
 	trackWindowState(window)
+	trackWindowBounds(window)
 
 	// Development builds only: Windows and Linux have no View menu to hold the dev tools item. The page's own keys
 	// (zoom, full screen, close) are the web keymap's, so they stay rebindable and a viewer can take them first.
@@ -2077,6 +2140,17 @@ function createWindow(): void {
 	})
 
 	window.once("ready-to-show", () => {
+		const actions = readyToShowActions(placement, window.getBounds(), PLATFORM)
+
+		if (actions.setBounds !== null) {
+			window.setBounds(actions.setBounds)
+		}
+
+		// Before show, so the window appears maximized over its restored normal bounds.
+		if (actions.maximize) {
+			window.maximize()
+		}
+
 		window.show()
 		applyBadge()
 	})
@@ -2085,6 +2159,9 @@ function createWindow(): void {
 		const action = closeAction(PLATFORM, quitting, currentPrefs().minimizeToTray)
 
 		if (action === "close") {
+			// Quitting: a window closed before before-quit (the update install) still hands will-quit its bounds.
+			windowStates?.stage(captureWindow(window))
+
 			return
 		}
 
@@ -2101,7 +2178,10 @@ function createWindow(): void {
 		}
 	})
 
-	window.on("hide", scheduleIdleDestroy)
+	window.on("hide", () => {
+		saveWindowState(window)
+		scheduleIdleDestroy()
+	})
 	window.on("show", () => {
 		scheduleIdleDestroy()
 		lockInactivity.check()
@@ -2627,6 +2707,11 @@ if (!instanceLock.held) {
 		}
 
 		quitting = true
+
+		// Staged, no timer: will-quit writes it synchronously. A later pass finds the window gone.
+		if (mainWindow !== null && !mainWindow.isDestroyed()) {
+			windowStates?.stage(captureWindow(mainWindow))
+		}
 	})
 	// After the windows closed (and the page's unload guard agreed): the native host closes its engine first.
 	app.on("will-quit", event => {
@@ -2653,6 +2738,20 @@ if (!instanceLock.held) {
 		}
 
 		dragTemp.removeAllSync()
+
+		// Final pass only: unsaved() seals the store, so no queued or later write lands over this one. An async write
+		// already past its open (a hide or debounce before the quit) can still rename after it; it holds a capture from
+		// moments earlier, so at worst the rect from just before the quit is kept.
+		const windowStateData = windowStates?.unsaved() ?? null
+
+		if (windowStateData !== null) {
+			try {
+				writeAtomicSync(path.join(userDataPath, WINDOW_STATE_FILE), windowStateData)
+			} catch (error) {
+				warn(`window state not saved: ${errorCode(error)}`)
+			}
+		}
+
 		// Electron tears down next; a batched line would never reach the disk.
 		info("quit: shutting down")
 		fileLog.flushSync()
@@ -3185,6 +3284,9 @@ if (!instanceLock.held) {
 			await transfersJournal.sweep()
 			// What an earlier run's drags left (older than an hour, so another instance's live ones stay).
 			void dragTemp.sweep(3_600_000)
+
+			// Never rejects: a failed read opens the window at the default placement.
+			windowStates = await windowStateLoading
 
 			started = true
 			startup.resolve()
