@@ -2,7 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { type } from "arktype"
-import type { DesktopTransferError } from "@filen/shared/desktop"
+import type { DesktopOfflineSearchWithin, DesktopTransferError } from "@filen/shared/desktop"
 import { transferErrorSchema } from "../../shared/nativeProtocol.ts"
 import { offlineFilesDir, offlineStagingDir } from "../../shared/offlineLayout.ts"
 
@@ -71,7 +71,8 @@ export interface OfflineDb {
 	// The root's entries at the directory path `at` and below it ('' is the whole tree), in one statement.
 	subtree(root: string, at: string): OfflineEntryRow[]
 	children(parent: string): OfflineEntryRow[]
-	search(key: string, limit: number): OfflineEntryRow[]
+	// Name-key substring hits; `within`: only entries of that root below its directory path (never the path itself).
+	search(key: string, limit: number, within: DesktopOfflineSearchWithin | null): OfflineEntryRow[]
 	upsertEntries(rows: readonly OfflineEntryRow[]): void
 	updateEntry(uuid: string, patch: OfflineEntryPatch): void
 	deleteEntries(uuids: readonly string[]): void
@@ -384,6 +385,11 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 	)
 	const entriesByParent = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries WHERE parent = ?`)
 	const searchByKey = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries INDEXED BY entries_name WHERE instr(name_key, ?) > 0 LIMIT ?`)
+	// One tree's hits below a directory path, the scope applied before the limit (binary prefix compare, as entriesBelow).
+	const searchBelow = prepare(
+		`SELECT ${ENTRY_COLUMNS} FROM entries INDEXED BY entries_root WHERE root = $root AND path <> ''
+		AND ($at = '' OR substr(path, 1, length($at) + 1) = $at || '/') AND instr(name_key, $key) > 0 LIMIT $limit`
+	)
 	const upsertEntry = prepare(
 		`INSERT INTO entries (${ENTRY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (uuid) DO UPDATE SET root = excluded.root, parent = excluded.parent, kind = excluded.kind,
@@ -514,7 +520,12 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 		},
 		subtree: (root, at) => entryRows(entriesBelow.all({ root, at })),
 		children: parent => entryRows(entriesByParent.all(parent)),
-		search: (key, limit) => (key === "" ? [] : entryRows(searchByKey.all(key, limit))),
+		search: (key, limit, within) =>
+			key === ""
+				? []
+				: entryRows(
+						within === null ? searchByKey.all(key, limit) : searchBelow.all({ root: within.root, at: within.path, key, limit })
+					),
 		upsertEntries: rows => {
 			transaction(() => {
 				for (const row of rows) {

@@ -1,7 +1,7 @@
 import { type } from "arktype"
 import { DESKTOP_OFFLINE_SEARCH_MAX, DESKTOP_OFFLINE_UUID_RE, type DesktopOfflineMarkItem, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
 import { CHANNELS, type OfflineCall, offlineChannel, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
-import { markItemSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
+import { markItemSchema, offlineSearchWithinSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import type { OfflineService } from "./service.ts"
 
@@ -30,7 +30,9 @@ const CALLS: Record<OfflineCall, CheckedCall<OfflineService>> = {
 	unmark: call(type([uuidsSchema]), (service, _page, [uuids]) => service.unmark(uuids)),
 	items: call(type([]), service => service.items()),
 	listDirectory: call(type([uuidSchema]), (service, _page, [uuid]) => service.listDirectory(uuid)),
-	search: call(type([querySchema, limitSchema]), (service, _page, [query, limit]) => service.search(query, limit)),
+	search: call(type([querySchema, limitSchema, offlineSearchWithinSchema.or("null")]), (service, _page, [query, limit, within]) =>
+		service.search(query, limit, within)
+	),
 	syncNow: call(type([]), service => service.syncNow()),
 	retry: call(type([uuidsSchema]), (service, _page, [uuids]) => service.retry(uuids)),
 	removeAll: call(type([]), service => service.removeAll())

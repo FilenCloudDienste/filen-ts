@@ -56,7 +56,7 @@ afterEach(() => {
 
 describe("offline query options", () => {
 	it("offline queries run while offline and never persist", () => {
-		for (const options of [offlineItemsQueryOptions(), offlineDirectoryQueryOptions("d"), offlineSearchQueryOptions("q")]) {
+		for (const options of [offlineItemsQueryOptions(), offlineDirectoryQueryOptions("d"), offlineSearchQueryOptions("q", null)]) {
 			expect(options.queryKey[0]).toBe("offline")
 			expect(options.networkMode).toBe("always")
 			expect(options.retry).toBe(false)
@@ -67,16 +67,30 @@ describe("offline query options", () => {
 
 	it("a directory level or a search term is dropped soon after its last reader; the marked items stay", () => {
 		expect(offlineDirectoryQueryOptions("d").gcTime).toBe(60_000)
-		expect(offlineSearchQueryOptions("q").gcTime).toBe(60_000)
+		expect(offlineSearchQueryOptions("q", null).gcTime).toBe(60_000)
 		expect(offlineItemsQueryOptions().gcTime).toBeUndefined()
 	})
 
 	it("search queries are clamped to the host's limit", async () => {
 		const client = new QueryClient()
 
-		await client.query(offlineSearchQueryOptions("x".repeat(300)))
+		await client.query(offlineSearchQueryOptions("x".repeat(300), null))
 
-		expect(offline.search).toHaveBeenCalledWith("x".repeat(255), 200)
+		expect(offline.search).toHaveBeenCalledWith("x".repeat(255), 200, null)
+	})
+
+	it("a scoped search passes its place to the host and asks for the excluded hits on top, capped", async () => {
+		const client = new QueryClient()
+		const within = { root: "r", path: "a/b" }
+
+		await client.query(offlineSearchQueryOptions("q", within, 30))
+		await client.query(offlineSearchQueryOptions("q", within, 1_000))
+
+		expect(offline.search.mock.calls).toEqual([
+			["q", 230, within],
+			["q", 500, within]
+		])
+		expect(offlineSearchQueryOptions("q", within).queryKey).not.toEqual(offlineSearchQueryOptions("q", null).queryKey)
 	})
 
 	it("a failed read throws its error", async () => {

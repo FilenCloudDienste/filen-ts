@@ -337,9 +337,35 @@ describe("OfflineDb", () => {
 		putTree(db, "d")
 		db.upsertEntries([entry("a", "d", { nameKey: "ärger.txt" }), entry("b", "d", { nameKey: "report.pdf" })])
 
-		expect(db.search("rger", 10).map(row => row.uuid)).toEqual(["a"])
-		expect(db.search("t", 1).length).toBe(1)
-		expect(db.search("", 10)).toEqual([])
+		expect(db.search("rger", 10, null).map(row => row.uuid)).toEqual(["a"])
+		expect(db.search("t", 1, null).length).toBe(1)
+		expect(db.search("", 10, null)).toEqual([])
+	})
+
+	test("a scoped search applies the tree and path before the limit, never matching the place itself", () => {
+		const db = openDb()
+
+		putTree(db, "big")
+		putTree(db, "small")
+		db.upsertEntries(Array.from({ length: 300 }, (_, i) => entry(`big-${String(i)}`, "big", { nameKey: `match-${String(i)}` })))
+		db.upsertEntries([
+			entry("sub", "small", { kind: "directory", path: "match", nameKey: "match" }),
+			...Array.from({ length: 5 }, (_, i) =>
+				entry(`small-${String(i)}`, "small", { parent: "sub", path: `match/match-${String(i)}`, nameKey: `match-${String(i)}` })
+			),
+			// A sibling whose path only starts like the directory's.
+			entry("other", "small", { path: "matcher", nameKey: "matcher" })
+		])
+
+		expect(db.search("match", 200, null)).toHaveLength(200)
+		expect(
+			db
+				.search("match", 200, { root: "small", path: "match" })
+				.map(row => row.uuid)
+				.sort()
+		).toEqual(["small-0", "small-1", "small-2", "small-3", "small-4"])
+		expect(db.search("match", 200, { root: "small", path: "" }).map(row => row.uuid)).toHaveLength(7)
+		expect(db.search("match", 3, { root: "small", path: "match" })).toHaveLength(3)
 	})
 
 	test("refreshItemTotals counts files, stored files and stored bytes", () => {

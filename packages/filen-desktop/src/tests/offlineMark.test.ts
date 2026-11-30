@@ -898,7 +898,7 @@ describe("reads", () => {
 		expect(entries.find(entry => entry.uuid === long.uuid)?.name).toHaveLength(TEXT_MAX)
 		expect(entries.find(entry => entry.uuid === sub.uuid)?.timestamp).toBe(0)
 		// The store keeps the whole name, so search still finds it by its end.
-		expect(offline.search("n.txt", 10).map(entry => entry.uuid)).toEqual([long.uuid])
+		expect(offline.search("n.txt", 10, null).map(entry => entry.uuid)).toEqual([long.uuid])
 		expect(OFFLINE_OPS.offlineItems.result({ items: offline.items() })).not.toBeInstanceOf(type.errors)
 	})
 
@@ -911,11 +911,11 @@ describe("reads", () => {
 		await settled(item.id)
 
 		// NFD query, upper case.
-		expect(new Set(offline.search("A\u0308RGER", 10).map(entry => entry.name))).toEqual(
+		expect(new Set(offline.search("A\u0308RGER", 10, null).map(entry => entry.name))).toEqual(
 			new Set(["\u00c4rger.txt", "\u00c4RGERLICH.md"])
 		)
-		expect(offline.search("ärger", 1)).toHaveLength(1)
-		expect(offline.search("missing", 10)).toEqual([])
+		expect(offline.search("ärger", 1, null)).toHaveLength(1)
+		expect(offline.search("missing", 10, null)).toEqual([])
 	})
 
 	test("items reports size, files, storedFiles and a file item's stableUuid (null for directories)", async () => {
@@ -981,7 +981,7 @@ describe("reads", () => {
 			parentUuid: sharedParent,
 			stableUuid: null
 		})
-		expect(offline.search("s.txt", 10)[0]?.stableUuid).toBeNull()
+		expect(offline.search("s.txt", 10, null)[0]?.stableUuid).toBeNull()
 		expect(stored(sharedUuid)).toBe("shared")
 	})
 })

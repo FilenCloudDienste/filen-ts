@@ -141,7 +141,7 @@ const OFFLINE_ARGS = {
 	offlineUnmark: { uuids: [UUID] },
 	offlineItems: {},
 	offlineList: { uuid: UUID },
-	offlineSearch: { query: "a", limit: 500 },
+	offlineSearch: { query: "a", limit: 500, within: null },
 	offlineSyncNow: {},
 	offlineRetry: { uuids: [UUID] },
 	offlineRemoveAll: {},
@@ -962,11 +962,16 @@ describe("offline", () => {
 	it("offlineSearch refuses an empty query and a limit above 500", () => {
 		const search = (args: unknown) => accepts(toNativeSchema, call("offlineSearch", args))
 
-		expect(search({ query: "x".repeat(255), limit: 1 })).toBe(true)
-		expect(search({ query: "", limit: 10 })).toBe(false)
-		expect(search({ query: "x".repeat(256), limit: 10 })).toBe(false)
-		expect(search({ query: "a", limit: 501 })).toBe(false)
-		expect(search({ query: "a", limit: 0 })).toBe(false)
+		const within = { root: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", path: "docs" }
+
+		expect(search({ query: "x".repeat(255), limit: 1, within: null })).toBe(true)
+		expect(search({ query: "a", limit: 1, within })).toBe(true)
+		expect(search({ query: "a", limit: 1 })).toBe(false)
+		expect(search({ query: "a", limit: 1, within: { root: "x", path: "" } })).toBe(false)
+		expect(search({ query: "", limit: 10, within: null })).toBe(false)
+		expect(search({ query: "x".repeat(256), limit: 10, within: null })).toBe(false)
+		expect(search({ query: "a", limit: 501, within: null })).toBe(false)
+		expect(search({ query: "a", limit: 0, within: null })).toBe(false)
 	})
 
 	it("offline results carry items, entries or missing", () => {

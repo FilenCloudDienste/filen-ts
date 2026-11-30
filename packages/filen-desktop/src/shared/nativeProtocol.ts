@@ -38,9 +38,11 @@ import {
 	type DesktopSyncUnsyncable,
 	type DesktopClientSpeed,
 	type DesktopSpeed,
+	type DesktopOfflineSearchWithin,
 	type DesktopTransferError,
 	type DesktopTransferKind,
 	type DesktopVfsTuning,
+	DESKTOP_OFFLINE_PATH_MAX,
 	DESKTOP_OFFLINE_SEARCH_MAX,
 	DESKTOP_OFFLINE_UUID_RE,
 	markItemVariantValid,
@@ -938,7 +940,7 @@ export const offlineEntrySchema = pinned<DesktopOfflineEntry>()(
 		parentUuid: storeUuidSchema.or("null"),
 		kind: transferKindSchema,
 		name: textSchema,
-		path: "string <= 32767",
+		path: type.string.atMostLength(DESKTOP_OFFLINE_PATH_MAX),
 		size: countSchema,
 		mime: textSchema.or("null"),
 		lastModified: countSchema.or("null"),
@@ -959,6 +961,10 @@ const offlineUuidListSchema = storeUuidSchema.array().atMostLength(OFFLINE_UUIDS
 
 export const offlineUuidsSchema = pinned<DesktopOfflineUuids>()(
 	type({ files: offlineUuidListSchema, directories: offlineUuidListSchema, roots: offlineUuidListSchema, "+": "reject" })
+)
+
+export const offlineSearchWithinSchema = pinned<DesktopOfflineSearchWithin>()(
+	type({ root: storeUuidSchema, path: type.string.atMostLength(DESKTOP_OFFLINE_PATH_MAX), "+": "reject" })
 )
 
 const offlineUuidArgs = type({ uuid: storeUuidSchema, "+": "reject" })
@@ -993,6 +999,7 @@ export const OFFLINE_OPS = {
 		args: type({
 			query: type.string.moreThanLength(0).atMostLength(OFFLINE_QUERY_MAX),
 			limit: type.number.divisibleBy(1).atLeast(1).atMost(DESKTOP_OFFLINE_SEARCH_MAX),
+			within: offlineSearchWithinSchema.or("null"),
 			"+": "reject"
 		}),
 		result: type({ entries: offlineEntrySchema.array().atMostLength(DESKTOP_OFFLINE_SEARCH_MAX), "+": "reject" })

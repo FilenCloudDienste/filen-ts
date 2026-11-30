@@ -71,7 +71,7 @@ export function offlineOps(engine: OfflineEngine, started: Promise<void>, log: {
 		offlineSearch: async args => {
 			requireStarted()
 
-			return { entries: entries(engine.search(args.query, args.limit)) }
+			return { entries: entries(engine.search(args.query, args.limit, args.within)) }
 		},
 		offlineSyncNow: async () => {
 			engine.syncNow()

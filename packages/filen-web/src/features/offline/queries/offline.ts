@@ -1,5 +1,11 @@
 import { type QueryClient, queryOptions } from "@tanstack/react-query"
-import { type DesktopOffline, type DesktopOfflineResult, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
+import {
+	DESKTOP_OFFLINE_SEARCH_MAX,
+	type DesktopOffline,
+	type DesktopOfflineResult,
+	type DesktopOfflineSearchWithin,
+	OFFLINE_QUERY_MAX
+} from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { ErrorWithDTO } from "@/lib/sdk/errors"
 import { noDiskPersister } from "@/queries/persist"
@@ -60,15 +66,18 @@ export function offlineDirectoryQueryOptions(uuid: string) {
 	})
 }
 
-// Stored entries whose name holds `query` (a non-empty one; the host takes at most OFFLINE_QUERY_MAX of it).
-export function offlineSearchQueryOptions(query: string) {
+// Stored entries whose name holds `query` (a non-empty one; the host takes at most OFFLINE_QUERY_MAX of it), only those
+// below `within` when given (the host scopes before its limit). `excluded`: how many of them the caller leaves out (the
+// SDK's own hits), asked for on top so they do not use up the limit.
+export function offlineSearchQueryOptions(query: string, within: DesktopOfflineSearchWithin | null, excluded = 0) {
 	const clamped = query.slice(0, OFFLINE_QUERY_MAX)
+	const limit = Math.min(OFFLINE_SEARCH_LIMIT + excluded, DESKTOP_OFFLINE_SEARCH_MAX)
 
 	return queryOptions({
 		...LOCAL,
 		gcTime: TRANSIENT_GC_MS,
-		queryKey: ["offline", "search", clamped] as const,
-		queryFn: () => read(offline => offline.search(clamped, OFFLINE_SEARCH_LIMIT)),
+		queryKey: ["offline", "search", clamped, within?.root ?? null, within?.path ?? null, limit] as const,
+		queryFn: () => read(offline => offline.search(clamped, limit, within)),
 		persister: noDiskPersister
 	})
 }

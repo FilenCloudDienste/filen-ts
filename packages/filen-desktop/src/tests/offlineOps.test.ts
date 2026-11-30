@@ -61,7 +61,7 @@ describe("offline ops", () => {
 		await Promise.resolve()
 
 		const listed = await ops.offlineList({ uuid: randomUUID() })
-		const searched = await ops.offlineSearch({ query: "a", limit: 10 })
+		const searched = await ops.offlineSearch({ query: "a", limit: 10, within: null })
 		const items = await ops.offlineItems({})
 
 		expect(listed).toEqual({ entries: [good] })

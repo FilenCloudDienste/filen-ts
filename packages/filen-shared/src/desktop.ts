@@ -1439,6 +1439,15 @@ export const DESKTOP_OFFLINE_SEARCH_MAX = 500
 // The longest search query, in UTF-16 code units.
 export const OFFLINE_QUERY_MAX = 255
 
+// The longest entry path the store answers with, in UTF-16 code units.
+export const DESKTOP_OFFLINE_PATH_MAX = 32_767
+
+// A search inside one marked tree: what is below `path` (relative to the item `root`, "" for the item itself).
+export interface DesktopOfflineSearchWithin {
+	root: string
+	path: string
+}
+
 export interface DesktopOffline {
 	// Needs the network. One transfers row per item (origin "offline"); an item already offline settles done.
 	mark(items: DesktopOfflineMarkItem[]): Promise<DesktopOfflineResult<DesktopTransferStart>>
@@ -1449,7 +1458,8 @@ export interface DesktopOffline {
 	// null: the store holds no such directory.
 	listDirectory(uuid: string): Promise<DesktopOfflineResult<DesktopOfflineEntry[] | null>>
 	// Substring of the NFC-lowercased name; query at most OFFLINE_QUERY_MAX long, limit 1..DESKTOP_OFFLINE_SEARCH_MAX.
-	search(query: string, limit: number): Promise<DesktopOfflineResult<DesktopOfflineEntry[]>>
+	// `within`: only entries below that place (never the place itself), the limit applied after; null: the whole store.
+	search(query: string, limit: number, within: DesktopOfflineSearchWithin | null): Promise<DesktopOfflineResult<DesktopOfflineEntry[]>>
 	// Re-checks every item, own and shared, and stats every stored file first.
 	syncNow(): Promise<DesktopOfflineResult<null>>
 	// Re-checks the given items (the Offline section's Retry).

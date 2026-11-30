@@ -5,6 +5,7 @@ import type {
 	DesktopOfflineItem,
 	DesktopOfflineMarkItem,
 	DesktopOfflineResult,
+	DesktopOfflineSearchWithin,
 	DesktopOfflineStatus,
 	DesktopOfflineUuids,
 	DesktopTransferError,
@@ -37,7 +38,7 @@ export interface OfflineService {
 	unmark(uuids: readonly string[]): Promise<DesktopOfflineResult<null>>
 	items(): Promise<DesktopOfflineResult<DesktopOfflineItem[]>>
 	listDirectory(uuid: string): Promise<DesktopOfflineResult<DesktopOfflineEntry[] | null>>
-	search(query: string, limit: number): Promise<DesktopOfflineResult<DesktopOfflineEntry[]>>
+	search(query: string, limit: number, within: DesktopOfflineSearchWithin | null): Promise<DesktopOfflineResult<DesktopOfflineEntry[]>>
 	syncNow(): Promise<DesktopOfflineResult<null>>
 	retry(uuids: readonly string[]): Promise<DesktopOfflineResult<null>>
 	removeAll(): Promise<DesktopOfflineResult<null>>
@@ -457,7 +458,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 			uuids.length === 0 ? Promise.resolve({ ok: true, value: null }) : storeCall("offlineUnmark", { uuids: [...uuids] }, null, done),
 		items: () => storeCall("offlineItems", {}, [], value => value.items),
 		listDirectory: uuid => storeCall("offlineList", { uuid }, null, value => ("entries" in value ? value.entries : null)),
-		search: (query, limit) => storeCall("offlineSearch", { query, limit }, [], value => value.entries),
+		search: (query, limit, within) => storeCall("offlineSearch", { query, limit, within }, [], value => value.entries),
 		syncNow: () => storeCall("offlineSyncNow", {}, null, done),
 		retry: uuids =>
 			uuids.length === 0 ? Promise.resolve({ ok: true, value: null }) : storeCall("offlineRetry", { uuids: [...uuids] }, null, done),

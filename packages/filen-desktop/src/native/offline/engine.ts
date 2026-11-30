@@ -3,6 +3,7 @@ import type * as Napi from "@filen/sdk-rs"
 import type {
 	DesktopOfflineEntry,
 	DesktopOfflineItem,
+	DesktopOfflineSearchWithin,
 	DesktopOfflineUuids,
 	DesktopTransferError,
 	DesktopTransferFiles,
@@ -65,7 +66,7 @@ export interface OfflineEngine {
 	unmark(uuids: readonly string[]): Promise<void>
 	items(): DesktopOfflineItem[]
 	list(uuid: string): DesktopOfflineEntry[] | null
-	search(query: string, limit: number): DesktopOfflineEntry[]
+	search(query: string, limit: number, within: DesktopOfflineSearchWithin | null): DesktopOfflineEntry[]
 	removeAll(): Promise<void>
 	syncNow(): void
 	retry(uuids: readonly string[]): void
@@ -2141,7 +2142,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		items: () => read(current => current.items().map(offlineItemOf), []),
 		list: uuid =>
 			read(current => (current.entry(uuid)?.kind === "directory" ? current.children(uuid).map(offlineEntryOf) : null), null),
-		search: (query, limit) => read(current => current.search(nameCollisionKey(query), limit).map(offlineEntryOf), []),
+		search: (query, limit, within) => read(current => current.search(nameCollisionKey(query), limit, within).map(offlineEntryOf), []),
 		removeAll: async () => {
 			requireAvailable()
 			cancelRows([...marks.keys()])

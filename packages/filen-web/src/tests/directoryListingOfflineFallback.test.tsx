@@ -7,7 +7,7 @@ import { createElement, type ReactElement, type ReactNode } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { Dir } from "@filen/sdk-rs"
-import type { DesktopOfflineEntry, DesktopOfflineItem } from "@filen/shared/desktop"
+import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineSearchWithin } from "@filen/shared/desktop"
 
 const { navigate, online, desktop, offline, marks, listingQuery, searchState, openStored, queryOptionCalls, offlineMargins, hiddenPref } =
 	vi.hoisted(() => ({
@@ -75,10 +75,10 @@ vi.mock("@/features/offline/queries/offline", async importOriginal => {
 
 			return actual.offlineDirectoryQueryOptions(uuid)
 		},
-		offlineSearchQueryOptions: (query: string) => {
+		offlineSearchQueryOptions: (...args: Parameters<typeof actual.offlineSearchQueryOptions>) => {
 			queryOptionCalls.search++
 
-			return actual.offlineSearchQueryOptions(query)
+			return actual.offlineSearchQueryOptions(...args)
 		}
 	}
 })
@@ -185,6 +185,21 @@ import { DirectoryListing } from "@/features/drive/components/directoryListing"
 import { testUuid } from "@/tests/support/uuid"
 import { queryClient as appQueryClient } from "@/queries/client"
 import { driveNamesQueryKey } from "@/features/drive/queries/drive"
+
+// The host's search over `stored`: scoped to `within` before the limit, as the store does it.
+function hostSearch(stored: DesktopOfflineEntry[]) {
+	return (_query: string, limit: number, within: DesktopOfflineSearchWithin | null) =>
+		Promise.resolve({
+			ok: true,
+			value: stored
+				.filter(
+					one =>
+						within === null ||
+						(one.root === within.root && (within.path === "" ? one.path !== "" : one.path.startsWith(`${within.path}/`)))
+				)
+				.slice(0, limit)
+		})
+}
 
 function entry(overrides: Partial<DesktopOfflineEntry> & Pick<DesktopOfflineEntry, "uuid" | "name" | "kind">): DesktopOfflineEntry {
 	return {
@@ -356,14 +371,13 @@ describe("DirectoryListing offline", () => {
 			ok: true,
 			value: [entry({ uuid: "child", name: "Child", kind: "directory", parentUuid: "inner", path: ".config/Child" })]
 		})
-		offline.search.mockResolvedValue({
-			ok: true,
-			value: [
+		offline.search.mockImplementation(
+			hostSearch([
 				entry({ uuid: "shown", name: "note", kind: "file", path: ".config/Child/note" }),
 				entry({ uuid: "dotted", name: "note", kind: "file", path: ".config/.cache/note" }),
 				entry({ uuid: "dotname", name: ".note", kind: "file", path: ".config/.note" })
-			]
-		})
+			])
+		)
 		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
 		searchState.current = { ...searchState.current, input: "note", active: true, results: [], total: 0n, status: "settled" }
 		renderListing("drive", "marked/inner")
@@ -403,7 +417,7 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["extra"])
 		})
-		expect(offline.search).toHaveBeenCalledWith("ex", expect.any(Number))
+		expect(offline.search).toHaveBeenCalledWith("ex", expect.any(Number), null)
 		// Outside a marked tree no directory is read for the scope, not even a disabled empty one.
 		expect(client.getQueryCache().findAll({ queryKey: ["offline", "directory"] })).toEqual([])
 		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("hit")])
@@ -485,20 +499,21 @@ describe("DirectoryListing offline", () => {
 						: [entry({ uuid: "inner", name: "Inner", kind: "directory" })]
 			})
 		)
-		offline.search.mockResolvedValue({
-			ok: true,
-			value: [
+		offline.search.mockImplementation(
+			hostSearch([
 				entry({ uuid: "below", name: "note below", kind: "file", path: "Inner/Child/note below" }),
 				entry({ uuid: "beside", name: "note beside", kind: "file", path: "Innerish/note beside" }),
 				entry({ uuid: "elsewhere", name: "note elsewhere", kind: "file", root: "other", path: "note elsewhere" })
-			]
-		})
+			])
+		)
 		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
 		searchState.current = { ...searchState.current, input: "note", active: true, results: [], total: 0n, status: "settled" }
 		renderListing("drive", "marked/inner")
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["below"])
 		})
+		// The host scopes the search before its limit, asked for with the searched directory's place in the store.
+		expect(offline.search).toHaveBeenLastCalledWith("note", expect.any(Number), { root: "marked", path: "Inner" })
 
 		// At a marked item itself: everything of that item but the item.
 		cleanup()

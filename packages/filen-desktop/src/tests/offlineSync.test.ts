@@ -443,7 +443,7 @@ describe("change detection", () => {
 		expect(names(offline, root.uuid)).toEqual(["T", "z.txt"])
 		expect(offline.list(root.uuid)?.find(entry => entry.uuid === sub.uuid)?.color).toBe("red")
 		expect(offline.list(sub.uuid)?.map(entry => entry.path)).toEqual(["T/b.txt"])
-		expect(offline.search("z.t", 10).map(entry => entry.uuid)).toEqual([a.uuid])
+		expect(offline.search("z.t", 10, null).map(entry => entry.uuid)).toEqual([a.uuid])
 	})
 
 	test("a rename posts one empty delta round so main re-reads", async () => {
@@ -605,7 +605,7 @@ describe("change detection", () => {
 		await until(() => stored(old.uuid) === null, "old copy removed")
 
 		expect(offline.list(root.uuid)?.map(entry => [entry.uuid, entry.stableUuid, entry.stored])).toEqual([[next.uuid, "stable-1", true]])
-		expect(offline.search("report", 10).map(entry => entry.uuid)).toEqual([next.uuid])
+		expect(offline.search("report", 10, null).map(entry => entry.uuid)).toEqual([next.uuid])
 	})
 
 	test("a new version that fails to download keeps the old copy", async () => {

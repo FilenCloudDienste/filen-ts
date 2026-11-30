@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { isHiddenName, isHiddenSearchPath } from "@filen/shared"
-import type { DesktopOfflineEntry } from "@filen/shared/desktop"
+import type { DesktopOfflineEntry, DesktopOfflineSearchWithin } from "@filen/shared/desktop"
 import { useDebouncedValue } from "@/lib/useDebouncedValue"
 import { LoadingState } from "@/components/loadingState"
 import { PendingState } from "@/components/pendingState"
@@ -16,11 +16,6 @@ import { OfflineEntryList } from "@/features/offline/components/offlineEntryList
 
 // The "Also available offline" heading's height, which the merged list's rows start below.
 const SECTION_HEADING_HEIGHT = 40
-
-// The entries below the stored directory at `path` of the marked item `root`, the directory itself left out.
-function entriesBelow(entries: readonly DesktopOfflineEntry[], root: string, path: string): DesktopOfflineEntry[] {
-	return entries.filter(entry => entry.root === root && (path === "" ? entry.path !== "" : entry.path.startsWith(`${path}/`)))
-}
 
 // A Drive directory the listing has no rows for while offline, read from the offline store instead (the directory is
 // inside a marked tree). Gone from the store meanwhile, it reads as any other directory unavailable offline.
@@ -89,54 +84,82 @@ interface OfflineSearchHitsProps {
 // shows `fallback` (null when merged). `onOpenDirectory`: a directory hit is about to open (the search ends).
 export function OfflineSearchHits(props: OfflineSearchHitsProps) {
 	const settledQuery = useDebouncedValue(props.query.trim(), SETCONFIG_DEBOUNCE_MS)
-	const searchQuery = useQuery({
-		...offlineSearchQueryOptions(settledQuery),
-		enabled: settledQuery.length > 0,
-		placeholderData: keepPreviousData
-	})
 
 	return props.within === null ? (
-		<OfflineSearchSection
+		<OfflineSearchScoped
 			{...props}
-			entries={searchQuery.data}
-			path=""
+			query={settledQuery}
+			scope={null}
 		/>
 	) : (
 		<OfflineSearchWithin
 			{...props}
+			query={settledQuery}
 			within={props.within}
-			entries={searchQuery.data}
 		/>
 	)
 }
 
-// The store's hits below the searched directory `within`, told by its children (a local read, no request).
-function OfflineSearchWithin({
-	within,
-	entries,
-	...props
-}: Omit<OfflineSearchHitsProps, "within"> & { within: string; entries: readonly DesktopOfflineEntry[] | undefined }) {
+// The searched directory `within` as a place in the store, told by its children (a local read, no request).
+function OfflineSearchWithin({ within, ...props }: Omit<OfflineSearchHitsProps, "within"> & { within: string }) {
 	const withinQuery = useQuery(offlineDirectoryQueryOptions(within))
 	const children = withinQuery.data
-	let below = entries
-	let path = ""
 
 	if (withinQuery.status === "pending") {
-		below = undefined
-	} else if (entries !== undefined && children !== undefined && children !== null) {
-		const child = children[0]
-
-		path = storedDirectoryPath(children) ?? ""
-		// A directory with no children has nothing below it.
-		below = child === undefined ? [] : entriesBelow(entries, child.root, path)
+		return (
+			<OfflineSearchSection
+				{...props}
+				entries={undefined}
+				path=""
+			/>
+		)
 	}
+
 	// Not held any more (or unreadable): the whole store's, as outside a marked tree.
+	if (children === undefined || children === null) {
+		return (
+			<OfflineSearchScoped
+				{...props}
+				scope={null}
+			/>
+		)
+	}
+
+	const child = children[0]
+
+	// A directory with no children has nothing below it.
+	if (child === undefined) {
+		return (
+			<OfflineSearchSection
+				{...props}
+				entries={[]}
+				path=""
+			/>
+		)
+	}
+
+	return (
+		<OfflineSearchScoped
+			{...props}
+			scope={{ root: child.root, path: storedDirectoryPath(children) ?? "" }}
+		/>
+	)
+}
+
+// The store's hits for the settled `query`, below `scope` when given (the host scopes them before its limit), asking for
+// as many more as Drive's own hits so leaving those out does not starve the section.
+function OfflineSearchScoped({ scope, ...props }: Omit<OfflineSearchHitsProps, "within"> & { scope: DesktopOfflineSearchWithin | null }) {
+	const searchQuery = useQuery({
+		...offlineSearchQueryOptions(props.query, scope, props.hits.length),
+		enabled: props.query.length > 0,
+		placeholderData: keepPreviousData
+	})
 
 	return (
 		<OfflineSearchSection
 			{...props}
-			entries={below}
-			path={path}
+			entries={searchQuery.data}
+			path={scope?.path ?? ""}
 		/>
 	)
 }

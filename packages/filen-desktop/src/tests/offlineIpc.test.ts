@@ -138,18 +138,24 @@ describe("offline ipc", () => {
 	it("search refuses an empty query and a limit above 500", async () => {
 		const { invoke, service } = setup()
 
-		await invoke("search", "report", 500)
-		await invoke("search", "x".repeat(255), 1)
+		const within = { root: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", path: "docs/2024" }
+
+		await invoke("search", "report", 500, null)
+		await invoke("search", "x".repeat(255), 1, within)
 
 		expect(service.search.mock.calls).toEqual([
-			["report", 500],
-			["x".repeat(255), 1]
+			["report", 500, null],
+			["x".repeat(255), 1, within]
 		])
-		await expect(invoke("search", "", 10)).rejects.toThrow(REFUSED)
-		await expect(invoke("search", "report", 501)).rejects.toThrow(REFUSED)
-		await expect(invoke("search", "report", 0)).rejects.toThrow(REFUSED)
-		await expect(invoke("search", "report", 1.5)).rejects.toThrow(REFUSED)
-		await expect(invoke("search", "x".repeat(256), 10)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "", 10, null)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 501, null)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 0, null)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 1.5, null)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "x".repeat(256), 10, null)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 10)).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 10, { root: "not-a-uuid", path: "" })).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 10, { ...within, path: "x".repeat(32_768) })).rejects.toThrow(REFUSED)
+		await expect(invoke("search", "report", 10, { ...within, extra: 1 })).rejects.toThrow(REFUSED)
 		expect(service.search).toHaveBeenCalledTimes(2)
 	})
 

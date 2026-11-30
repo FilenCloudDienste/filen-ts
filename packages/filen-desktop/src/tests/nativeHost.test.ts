@@ -379,7 +379,7 @@ describe("native host: offline", () => {
 		})
 
 		host.send({ t: "call", id: 4, op: "offlineList", args: { uuid: unknown } })
-		host.send({ t: "call", id: 5, op: "offlineSearch", args: { query: "a", limit: 10 } })
+		host.send({ t: "call", id: 5, op: "offlineSearch", args: { query: "a", limit: 10, within: null } })
 		await vi.waitFor(() => {
 			expect(host.replyTo(5)).toBeDefined()
 		})
@@ -398,7 +398,7 @@ describe("native host: offline", () => {
 		// Sent in the same turn as init: the store's start (a stat of offline.db) has not settled.
 		host.send({ t: "call", id: 1, op: "offlineItems", args: {} })
 		host.send({ t: "call", id: 2, op: "offlineList", args: { uuid: randomUUID() } })
-		host.send({ t: "call", id: 3, op: "offlineSearch", args: { query: "a", limit: 10 } })
+		host.send({ t: "call", id: 3, op: "offlineSearch", args: { query: "a", limit: 10, within: null } })
 
 		await vi.waitFor(() => {
 			expect(host.replyTo(3)).toBeDefined()

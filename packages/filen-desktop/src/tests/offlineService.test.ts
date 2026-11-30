@@ -236,7 +236,7 @@ describe("offline service: reads", () => {
 
 		expect(await service.items()).toEqual({ ok: true, value: [] })
 		expect(await service.listDirectory(DIR)).toEqual({ ok: true, value: null })
-		expect(await service.search("a", 10)).toEqual({ ok: true, value: [] })
+		expect(await service.search("a", 10, null)).toEqual({ ok: true, value: [] })
 		expect(await service.syncNow()).toEqual({ ok: true, value: null })
 		expect(await service.retry([DIR])).toEqual({ ok: true, value: null })
 		expect(await service.removeAll()).toEqual({ ok: true, value: null })
@@ -253,13 +253,13 @@ describe("offline service: reads", () => {
 
 		expect(await service.items()).toEqual({ ok: true, value: [] })
 		expect(await service.listDirectory(DIR)).toEqual({ ok: true, value: null })
-		expect(await service.search("a", 10)).toEqual({ ok: false, error: { code: "unknown" } })
+		expect(await service.search("a", 10, null)).toEqual({ ok: false, error: { code: "unknown" } })
 		expect(await service.unmark([DIR])).toEqual({ ok: true, value: null })
 		expect(await service.retry([])).toEqual({ ok: true, value: null })
 		expect(supervisor.callOffline.mock.calls.map(call => [call[0], call[1]])).toEqual([
 			["offlineItems", {}],
 			["offlineList", { uuid: DIR }],
-			["offlineSearch", { query: "a", limit: 10 }],
+			["offlineSearch", { query: "a", limit: 10, within: null }],
 			["offlineUnmark", { uuids: [DIR] }]
 		])
 	})
