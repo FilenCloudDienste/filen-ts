@@ -339,6 +339,7 @@ describe("change detection", () => {
 		const uuid = randomUUID()
 		const item: MarkItem = {
 			id: randomUUID(),
+			uuid,
 			kind: "file",
 			ref: wasmRef("AnyFile.File", wasmFile(uuid, { name: "a.txt", size: 1 })),
 			name: "a.txt",

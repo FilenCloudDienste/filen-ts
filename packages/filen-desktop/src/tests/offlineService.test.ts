@@ -137,7 +137,7 @@ async function flush(): Promise<void> {
 }
 
 describe("offline service: mark", () => {
-	it("mark shows one offline row per item, carrying its item's uuid, and sends their ids without it", async () => {
+	it("mark shows one offline row per item, carrying its item's uuid, and sends both for the host to check", async () => {
 		const { service, supervisor, external } = setup({ status: '{"version":1,"hasItems":true}' })
 		const result = await service.mark(ITEMS)
 
@@ -154,7 +154,7 @@ describe("offline service: mark", () => {
 		expect(supervisor.callOffline).toHaveBeenCalledWith(
 			"offlineMark",
 			{
-				items: ITEMS.map(({ uuid: _uuid, ...item }, index) => ({ ...item, id: `row-${String(index)}` }))
+				items: ITEMS.map((item, index) => ({ ...item, id: `row-${String(index)}` }))
 			},
 			"1"
 		)

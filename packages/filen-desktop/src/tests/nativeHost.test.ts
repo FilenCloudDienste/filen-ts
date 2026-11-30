@@ -311,6 +311,7 @@ function fileItem(uuid: string, content: string): MarkItem {
 
 	return {
 		id: randomUUID(),
+		uuid,
 		kind: "file",
 		ref: wasmRef("AnyFile.File", wasmFile(uuid, { name: "a.txt", size })),
 		name: "a.txt",
@@ -332,6 +333,7 @@ function dirItem(sync: FakeOfflineClient, transfers: FakeOfflineClient): MarkIte
 
 	return {
 		id: randomUUID(),
+		uuid,
 		kind: "directory",
 		ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(uuid, { name: "d" })),
 		name: "d",

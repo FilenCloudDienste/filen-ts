@@ -891,7 +891,7 @@ const markItemFields = {
 } as const
 
 // One item to mark as the bridge IPC checks it: with its uuid, which main keeps on the item's transfers row. The op
-// takes the fields without it (the host reads the uuid from the ref).
+// passes it on, and the host refuses an item whose ref names another uuid.
 export const markItemSchema = pinned<DesktopOfflineMarkItem>()(
 	type({ ...markItemFields, uuid: storeUuidSchema }).narrow(markItemVariantValid)
 )
@@ -964,7 +964,8 @@ export const OFFLINE_OPS = {
 	offlineMark: {
 		args: type({
 			// Built from the fields, not markItemSchema.merge: merge drops the narrow.
-			items: type({ ...markItemFields, id: transferIdSchema })
+			// `uuid`: the page's, which names main's transfers row; the host checks it against the ref.
+			items: type({ ...markItemFields, uuid: storeUuidSchema, id: transferIdSchema })
 				.narrow(markItemVariantValid)
 				.array()
 				.moreThanLength(0)

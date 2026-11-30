@@ -103,6 +103,7 @@ function markFile(content = "hello"): { item: MarkItem; uuid: string } {
 
 	const item: MarkItem = {
 		id: randomUUID(),
+		uuid,
 		kind: "file",
 		ref: wasmRef("AnyFile.File", wasmFile(uuid, { size: Buffer.byteLength(content) })),
 		name: "a.txt",

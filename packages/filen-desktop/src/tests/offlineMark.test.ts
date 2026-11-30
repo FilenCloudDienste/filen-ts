@@ -130,6 +130,7 @@ function fileItem(
 ): MarkItem {
 	return {
 		id: randomUUID(),
+		uuid: file.uuid,
 		kind: "file",
 		ref: wasmRef("AnyFile.File", wasmFile(file.uuid, file)),
 		name: file.name,
@@ -141,6 +142,7 @@ function fileItem(
 function dirItem(uuid: string, name = `dir-${uuid}`): MarkItem {
 	return {
 		id: randomUUID(),
+		uuid,
 		kind: "directory",
 		ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(uuid, { name })),
 		name,
@@ -222,6 +224,19 @@ describe("marking", () => {
 
 		expect(added?.added.roots).toContain(uuid)
 		expect(added?.snapshot).toBe(false)
+	})
+
+	test("an item whose uuid is not its ref's is refused and nothing is marked", async () => {
+		const offline = await started()
+		const uuid = randomUUID()
+		const item = { ...fileItem({ uuid, name: "a.txt", size: 5 }), uuid: randomUUID() }
+
+		transfers.contents.set(uuid, "hello")
+		offline.mark([item])
+
+		expect(await settled(item.id)).toEqual({ outcome: "error", error: expect.objectContaining({ code: "invalidItem" }) })
+		expect(offline.items()).toEqual([])
+		expect(transfers.of("downloadFileToPath")).toHaveLength(0)
 	})
 
 	test("marking a directory lists it on sync once and moves each staged file to files/<uuid>", async () => {
@@ -903,6 +918,7 @@ describe("values other clients made", () => {
 
 		const item: MarkItem = {
 			id: randomUUID(),
+			uuid: root,
 			kind: "directory",
 			ref: wasmRef("AnyDirWithContext.Shared.Dir", wasmSharedDir(root, { name: "Shared" })),
 			name: "Shared",

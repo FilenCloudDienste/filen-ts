@@ -9,6 +9,7 @@ import type {
 	DesktopTransferOutcome
 } from "@filen/shared/desktop"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind, nameCollisionKey } from "@filen/shared/offlineRules"
+import { SdkShapeError } from "@filen/shared/sdkShapes"
 import type { FromNative, NativeOpArgs } from "../../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir, offlinePartPath, offlineStagingDir } from "../../shared/offlineLayout.ts"
 import { classifyTransfer, classifyTransferItem, errorKindName, isCancelled, TransferCommitError } from "../transferErrors.ts"
@@ -1967,6 +1968,11 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 				try {
 					uuid = markTarget(item).uuid
+
+					// The transfers row main keeps for it is named by the uuid the page sent: it must be the ref's own.
+					if (uuid !== item.uuid) {
+						throw new SdkShapeError("mark: the uuid is not its item's")
+					}
 				} catch (error) {
 					feed.settled(item.id, "error", classifyTransfer(sdk, error))
 

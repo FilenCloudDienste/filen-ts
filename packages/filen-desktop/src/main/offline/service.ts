@@ -412,6 +412,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 				}
 			})
 			const marked = items.map((item, index) => ({
+				uuid: item.uuid,
 				kind: item.kind,
 				ref: item.ref,
 				name: item.name,

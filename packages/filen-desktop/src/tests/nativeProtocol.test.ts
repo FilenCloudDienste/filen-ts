@@ -136,7 +136,7 @@ const SHARED_DIR_REF = { variant: "AnyDirWithContext.Shared.Dir", value: '{"uuid
 const MARK_ITEM = { kind: "file", ref: FILE_REF, name: "a.txt", size: 10, parent: null }
 
 const OFFLINE_ARGS = {
-	offlineMark: { items: [{ ...MARK_ITEM, id: TRANSFER_ID }] },
+	offlineMark: { items: [{ ...MARK_ITEM, uuid: TRANSFER_ID, id: TRANSFER_ID }] },
 	offlineCancel: { ids: [TRANSFER_ID] },
 	offlineUnmark: { uuids: [UUID] },
 	offlineItems: {},
@@ -804,7 +804,7 @@ describe("transfers", () => {
 
 describe("offline", () => {
 	const mark = (items: Record<string, unknown>[]) =>
-		accepts(toNativeSchema, call("offlineMark", { items: items.map(item => ({ id: TRANSFER_ID, ...item })) }))
+		accepts(toNativeSchema, call("offlineMark", { items: items.map(item => ({ id: TRANSFER_ID, uuid: TRANSFER_ID, ...item })) }))
 	const UUIDS = { files: [], directories: [], roots: [] }
 	const STATUS = { items: 1, errors: 0, totalBytes: 10, syncing: false }
 	const offline = (added: unknown, removed: unknown = UUIDS) => ({
@@ -858,6 +858,9 @@ describe("offline", () => {
 		expect(mark([{ ...MARK_ITEM, name: "" }])).toBe(false)
 		expect(mark([{ ...MARK_ITEM, extra: 1 }])).toBe(false)
 		expect(mark([{ ...MARK_ITEM, id: "1" }])).toBe(false)
+		// Main passes the page's uuid on for the host to check against the ref.
+		expect(mark([{ ...MARK_ITEM, uuid: "1" }])).toBe(false)
+		expect(accepts(toNativeSchema, call("offlineMark", { items: [{ ...MARK_ITEM, id: TRANSFER_ID }] }))).toBe(false)
 		expect(accepts(toNativeSchema, call("offlineMark", { items: [] }))).toBe(false)
 	})
 
