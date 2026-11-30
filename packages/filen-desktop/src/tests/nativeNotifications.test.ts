@@ -306,6 +306,31 @@ describe("createNotifier", () => {
 		expect(post).not.toHaveBeenCalled()
 	})
 
+	it("tells when the socket drops and when it is back, not for its first sign-in", async () => {
+		const onSocketDown = vi.fn()
+		const onSocketUp = vi.fn()
+		const n = createNotifier({ post: vi.fn(), log: { info: vi.fn(), warn: vi.fn() }, describe: String, onSocketDown, onSocketUp })
+		const fake = fakeClient()
+
+		n.configure(ON)
+		n.attach(fake.client)
+		await flush()
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(onSocketUp).not.toHaveBeenCalled()
+
+		fake.emit({ tag: "Reconnecting" })
+		expect(onSocketDown).toHaveBeenCalledOnce()
+
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(onSocketUp).toHaveBeenCalledOnce()
+
+		fake.emit({ tag: "AuthSuccess" })
+		await flush()
+		expect(onSocketUp).toHaveBeenCalledOnce()
+	})
+
 	it("after a reconnect notifies each unmuted chat's newer last message once", async () => {
 		const { notifier: n, post } = notifier()
 		const fake = fakeClient()

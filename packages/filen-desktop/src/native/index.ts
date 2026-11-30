@@ -31,6 +31,7 @@ import { createNotifier } from "./notifications.ts"
 import { createMountsHost, type MountsHost, type MountsOpHandlers } from "./mounts/host.ts"
 import { createHostEngine, type HostEngine, type OpHandlers, toNativePair } from "./ops.ts"
 import { createPlanRegistry } from "./plans.ts"
+import { createReachability } from "./reachability.ts"
 import { createRuntimeFeed, type RuntimeFeed } from "./reducer.ts"
 import { createQuarantine, type MacAddon, type Quarantine } from "./quarantine.ts"
 import { closeWithin } from "./shutdown.ts"
@@ -139,11 +140,19 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 	}
 
+	// The server reachable again, from the socket, a sync pass or main's nudge: the mounts in error are re-applied,
+	// once per outage.
+	const reachability = createReachability(() => {
+		void mounts?.retryFailed()
+	})
+
 	// Chat and contact notifications from the sync client's socket, as main configures them.
 	const notifier = createNotifier({
 		post,
 		log,
-		describe: error => (sdk === null ? String(error) : describe(classify(sdk, error)))
+		describe: error => (sdk === null ? String(error) : describe(classify(sdk, error))),
+		onSocketDown: reachability.lost,
+		onSocketUp: reachability.returned
 	})
 
 	// Read through a call: the phase changes in other handlers while init awaits.
@@ -177,8 +186,8 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 	}
 
 	// The network may be back: main says so (a resume, the page's online event), and so does a sync pair reaching the
-	// server after an outage, the only sign there is while no window is open. The SDK ignores it while the socket is
-	// connected or connecting and before the cache opened one, and never rejects.
+	// server after an outage, the only sign there is while no window is open; the reachability hub takes both too. The
+	// SDK ignores it while the socket is connected or connecting and before the cache opened one, and never rejects.
 	function reconnectSocket(): void {
 		if (phase === "ready" && !revoked) {
 			client?.reconnectSocket().catch((error: unknown) => {
@@ -265,7 +274,11 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 					console.error(`the delete guard was not restored: ${describe(classify(addon, error))}`)
 				})
 			},
-			onReachable: reconnectSocket
+			onReachable: () => {
+				reconnectSocket()
+				reachability.returned()
+			},
+			onUnreachable: reachability.lost
 		})
 		const convergence = createConvergence()
 
@@ -493,6 +506,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				return
 			case "reconnectSocket":
 				reconnectSocket()
+				reachability.nudged()
 
 				return
 			// Before init built the clients there is nothing to apply it to: main sends it only after init.

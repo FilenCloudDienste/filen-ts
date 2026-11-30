@@ -151,6 +151,41 @@ describe("mountsHost", () => {
 		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
 	})
 
+	it("retryFailed re-applies the roles in error, and nothing while none is", async () => {
+		const { host, daemons, statuses } = harness()
+
+		await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } })
+
+		const running = daemons[0]
+
+		running?.daemon.startServe.mockRejectedValueOnce(rcloneError({ tag: "PortInUse", inner: { port: 1900 } }))
+		await host.ops.mountsApply({ desired: { ...DESIRED, serves: [{ ...WEBDAV, port: 1901 }] } })
+
+		await host.retryFailed()
+
+		const last = statuses().at(-1)
+
+		expect(last === undefined ? undefined : states(last)).toEqual({ drive: "running", webdav: "running" })
+		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
+
+		const serves = running?.daemon.startServe.mock.calls.length
+
+		await host.retryFailed()
+		expect(running?.daemon.startServe.mock.calls.length).toBe(serves)
+
+		const fresh = harness()
+
+		await expect(fresh.host.retryFailed()).resolves.toBeUndefined()
+		expect(fresh.client.startRcloneDaemon).not.toHaveBeenCalled()
+
+		await host.shutdown()
+
+		const starts = daemons.length
+
+		await expect(host.retryFailed()).resolves.toBeUndefined()
+		expect(daemons).toHaveLength(starts)
+	})
+
 	it("tuning change restarts roles", async () => {
 		const { host, daemons } = harness()
 

@@ -44,6 +44,8 @@ export interface MountsHost {
 	ops: MountsOpHandlers
 	// A page shows the stats: they are read and posted at 1 Hz.
 	subscribe(on: boolean): void
+	// The server is reachable again: the roles in error are re-applied to the last desired state. Never rejects.
+	retryFailed(): Promise<void>
 	// Stops every rclone this host runs (no drain: the cache keeps what is not uploaded); nothing starts afterwards.
 	shutdown(): Promise<void>
 }
@@ -430,19 +432,21 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 		return job.finally(() => drains.delete(job))
 	}
 
+	// main's apply and a retry once the server is reachable again: a restart backoff gives way to it, and the crash
+	// count starts over.
+	function applyAfresh(target: NativeMountsDesired): Promise<NativeMountsStatus> {
+		crashes = []
+
+		if (retryTimer !== null) {
+			clearTimeout(retryTimer)
+			retryTimer = null
+		}
+
+		return reconcile(target)
+	}
+
 	const ops: MountsOpHandlers = {
-		// main's apply: a restart backoff gives way to it, and the crash count starts over.
-		mountsApply: ({ desired: target }) =>
-			queue(() => {
-				crashes = []
-
-				if (retryTimer !== null) {
-					clearTimeout(retryTimer)
-					retryTimer = null
-				}
-
-				return reconcile(target)
-			}),
+		mountsApply: ({ desired: target }) => queue(() => applyAfresh(target)),
 		mountsStatus: async () => {
 			await refreshUploads()
 
@@ -483,6 +487,25 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 		subscribe: on => {
 			subscribed = on
 			poller.refresh()
+		},
+		// Decided inside the queued job, where it cannot go stale; a host shutting down does nothing, silently.
+		retryFailed: async () => {
+			try {
+				await queue(async () => {
+					const target = desired
+
+					if (closed || target === null || ![...roles.values()].some(role => role.state === "error")) {
+						return
+					}
+
+					await applyAfresh(target)
+				})
+			} catch (error) {
+				// A shutdown during the retry is its own reason.
+				if (!closed) {
+					log.warn(`mounts: retry after reconnect failed: ${describe(error)}`)
+				}
+			}
 		},
 		shutdown: async () => {
 			if (closed) {

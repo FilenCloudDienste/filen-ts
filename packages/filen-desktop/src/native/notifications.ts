@@ -47,6 +47,9 @@ export interface NotifierDeps {
 	post(message: HostNotification): void
 	log: { info(message: string): void; warn(message: string): void }
 	describe(error: unknown): string
+	// The socket dropped (Reconnecting), and it signed in again after a drop: never for its first sign-in.
+	onSocketDown?(): void
+	onSocketUp?(): void
 }
 
 export interface Notifier {
@@ -350,7 +353,10 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 					arms++
 				}
 
-				dropped = false
+				if (dropped) {
+					dropped = false
+					deps.onSocketUp?.()
+				}
 
 				// Contact-only users keep reading nothing here.
 				if (config.chat) {
@@ -360,6 +366,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 				return
 			case "Reconnecting":
 				dropped = true
+				deps.onSocketDown?.()
 
 				return
 			case "Chat": {

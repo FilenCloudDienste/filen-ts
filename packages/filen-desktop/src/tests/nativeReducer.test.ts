@@ -23,7 +23,14 @@ function feed() {
 	const onAuthFailed = vi.fn()
 	const onPassEnded = vi.fn()
 	const onReachable = vi.fn()
-	const runtime = createRuntimeFeed(fakeSdk, { post: message => posted.push(message), onAuthFailed, onPassEnded, onReachable })
+	const onUnreachable = vi.fn()
+	const runtime = createRuntimeFeed(fakeSdk, {
+		post: message => posted.push(message),
+		onAuthFailed,
+		onPassEnded,
+		onReachable,
+		onUnreachable
+	})
 
 	return {
 		runtime,
@@ -31,6 +38,7 @@ function feed() {
 		onAuthFailed,
 		onPassEnded,
 		onReachable,
+		onUnreachable,
 		of: <T extends FromNative["t"]>(t: T) => posted.filter(message => message.t === t)
 	}
 }
@@ -713,6 +721,25 @@ describe("reaching the server again", () => {
 		runtime.events([offline(1n), offline(2n)])
 		runtime.events([online(1n), online(2n)])
 		expect(onReachable).toHaveBeenCalledTimes(2)
+	})
+
+	it("tells once when an outage starts", () => {
+		const { runtime, onReachable, onUnreachable } = feed()
+
+		runtime.setPairs([pairInfo(), pairInfo({ id: 2n })])
+		runtime.events([offline(1n), offline(2n)])
+		expect(onUnreachable).toHaveBeenCalledOnce()
+
+		runtime.events([online(1n), online(2n)])
+		expect(onReachable).toHaveBeenCalledOnce()
+
+		runtime.events([offline(1n)])
+		expect(onUnreachable).toHaveBeenCalledTimes(2)
+
+		const stored = feed()
+
+		stored.runtime.setPairs([pairInfo({ lastPassError: "connect", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest })])
+		expect(stored.onUnreachable).toHaveBeenCalledOnce()
 	})
 
 	it("counts a pair stored offline, and not a pair removed while offline", () => {

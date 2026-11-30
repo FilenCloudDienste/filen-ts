@@ -469,6 +469,8 @@ export function createRuntimeFeed(
 		onPassEnded(pairId: bigint, report: SyncPassReport | null): void
 		// The server is reachable again after an outage: once per outage, however many pairs recover.
 		onReachable(): void
+		// An outage starts: the first pair that cannot reach the server while none was unreached.
+		onUnreachable?(): void
 	},
 	intervalMs = FEED_INTERVAL_MS
 ): RuntimeFeed {
@@ -488,7 +490,11 @@ export function createRuntimeFeed(
 		if (reached === false) {
 			if (!unreached.has(pairId)) {
 				unreached.add(pairId)
-				outage = true
+
+				if (!outage) {
+					outage = true
+					deps.onUnreachable?.()
+				}
 			}
 		} else if (reached === true && unreached.delete(pairId) && outage) {
 			outage = false
