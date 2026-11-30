@@ -200,7 +200,8 @@ describe("marking", () => {
 		expect(transfers.of("downloadFileToPath")[0]?.args[1]).toBe(offlinePartPath(dir, uuid))
 		expect(stored(uuid)).toBe("hello")
 		expect(filesOnDisk()).toEqual([uuid])
-		expect(sync.calls).toHaveLength(0)
+		// The listener registration is the only call on the sync client.
+		expect(sync.calls.map(call => call.method)).toEqual(["addEventListener"])
 
 		const rowEvents = events().filter(event => event.id === item.id)
 

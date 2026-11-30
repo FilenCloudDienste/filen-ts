@@ -26,6 +26,8 @@ export interface OfflineFiles {
 	dropStaging(rowId: string): Promise<void>
 	// files/<uuid> is a file of `size` bytes.
 	holds(uuid: string, size: number): Promise<boolean>
+	// Where a download of `uuid` writes before commit.
+	partPath(uuid: string): string
 }
 
 // Owner-only, like the store directory main creates.
@@ -100,6 +102,7 @@ export function createOfflineFiles(dir: string, fs: OfflineFs): OfflineFiles {
 
 				throw error
 			}
-		}
+		},
+		partPath: uuid => offlinePartPath(dir, uuid)
 	}
 }

@@ -242,13 +242,20 @@ export interface ListedFile {
 }
 
 // A recursive listing of `root` as rows; entries whose metadata did not decode have no row (they are never stored,
-// and never delete anything). The root itself, listed with path "", is left out.
-export function listingRows(root: string, listing: Napi.DirsAndFilesWithPaths): { dirs: OfflineEntryRow[]; files: ListedFile[] } {
+// and never delete anything). The root itself, listed with path "", is left out. `uuids`: every entry listed, decoded
+// or not.
+export function listingRows(
+	root: string,
+	listing: Napi.DirsAndFilesWithPaths
+): { dirs: OfflineEntryRow[]; files: ListedFile[]; uuids: Set<string> } {
 	const dirs: OfflineEntryRow[] = []
 	const files: ListedFile[] = []
+	const uuids = new Set<string>()
 
 	for (const listed of listing.dirs) {
 		const dir = listedDir(listed.dir)
+
+		uuids.add(dir.uuid)
 
 		if (listed.path === "" || dir.uuid === root) {
 			continue
@@ -264,6 +271,7 @@ export function listingRows(root: string, listing: Napi.DirsAndFilesWithPaths): 
 	for (const listed of listing.files) {
 		const file = listed.file
 
+		uuids.add(file.uuid)
 		files.push({
 			file,
 			row: fileEntry(
@@ -280,7 +288,49 @@ export function listingRows(root: string, listing: Napi.DirsAndFilesWithPaths): 
 		})
 	}
 
-	return { dirs, files }
+	return { dirs, files, uuids }
+}
+
+// A standalone file's root entry from a listed or looked-up file; null when its metadata did not decode.
+export function standaloneRow(
+	file: Pick<Napi.File, "uuid" | "meta" | "size" | "timestamp">,
+	parent: string | null,
+	stableUuid: string | null
+): OfflineEntryRow | null {
+	return fileEntry(file.uuid, file.uuid, parent, "", file.meta, file.size, file.timestamp, stableUuid, null)
+}
+
+// A marked directory's root entry from its looked-up value; null when its metadata did not decode.
+export function rootDirRow(dir: Napi.Dir): OfflineEntryRow | null {
+	return dirEntry(dir.uuid, dir, parentUuidOf(dir.parent), "", null)
+}
+
+// An own directory as a listing target, from what the store holds of it: a listing reads only its uuid.
+export function storedOwnDir(entry: OfflineEntryRow): Napi.AnyDirWithContext {
+	const meta: Napi.DecryptedDirMeta = { name: entry.name }
+
+	if (entry.created !== null) {
+		meta.created = BigInt(entry.created)
+	}
+
+	return {
+		tag: "Normal",
+		inner: [
+			{
+				tag: "Dir",
+				inner: [
+					{
+						uuid: entry.uuid,
+						parent: { tag: "Uuid", inner: [entry.parent ?? entry.uuid] },
+						color: { tag: "Default" },
+						timestamp: BigInt(entry.timestamp),
+						favorited: false,
+						meta: { tag: "Decoded", inner: [meta] }
+					}
+				]
+			}
+		]
+	}
 }
 
 export function contextDir(context: string): Napi.AnyDirWithContext {

@@ -94,6 +94,7 @@ export const fakeSdk = {
 		InvalidState: 8,
 		Cancelled: 13,
 		FolderNotFound: 20,
+		WrongPassword: 21,
 		MaxStorageReached: 22,
 		StaleState: 28,
 		TlsVerification: 38

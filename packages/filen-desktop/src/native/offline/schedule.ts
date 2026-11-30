@@ -29,6 +29,8 @@ export interface OfflineScheduler {
 	resume(): void
 	armOwn(lastAt: number | null): void
 	armShared(lastAt: number | null): void
+	// Clears both arms (no item left to check).
+	disarm(): void
 	busy(): boolean
 	// Clears every timer and the queue, aborts the running job and resolves once it returned. Final.
 	stop(): Promise<void>
@@ -503,6 +505,10 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 					return { t: "shared", manual: false }
 				})
 			}
+		},
+		disarm() {
+			ownTimer = clearArm(ownTimer)
+			sharedTimer = clearArm(sharedTimer)
 		},
 		busy() {
 			return running !== null

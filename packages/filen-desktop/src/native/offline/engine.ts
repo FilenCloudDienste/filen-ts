@@ -12,11 +12,21 @@ import { isNetworkClassErrorKind, isTlsVerificationErrorKind, nameCollisionKey }
 import type { FromNative, NativeOpArgs } from "../../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir, offlinePartPath, offlineStagingDir } from "../../shared/offlineLayout.ts"
 import { classifyTransfer, classifyTransferItem, errorKindName, isCancelled, TransferCommitError } from "../transferErrors.ts"
-import { isCorruptError, type OfflineDb, type OfflineEntryRow, type OfflineItemRow, openOfflineDb, wipeOfflineStore } from "./db.ts"
-import { contextDir, itemRowOf, type ListedFile, listingRows, markTarget, offlineEntryOf, offlineItemOf } from "./entries.ts"
+import {
+	isCorruptError,
+	type OfflineDb,
+	type OfflineEntryPatch,
+	type OfflineEntryRow,
+	type OfflineItemRow,
+	openOfflineDb,
+	wipeOfflineStore
+} from "./db.ts"
+import { itemRowOf, type ListedFile, listingRows, markTarget, offlineEntryOf, offlineItemOf } from "./entries.ts"
+import { type DriveMetaPatch, type DriveTouch, driveIdVerdict, OFFLINE_EVENT_TYPES, touchOf } from "./events.ts"
 import { createOfflineFeed } from "./feed.ts"
 import { createOfflineFiles, OFFLINE_DIR_MODE, type OfflineFs } from "./files.ts"
-import { createOfflineScheduler, type OfflineJob } from "./schedule.ts"
+import { type ReconcileDeps, reconcileOwn, reconcileParent, reconcileShared, reconcileTree, verifyDisk } from "./reconcile.ts"
+import { createOfflineScheduler, OFFLINE_ID_FLUSH_MS, OFFLINE_SHARED_MIN_GAP_MS, type OfflineJob } from "./schedule.ts"
 import type { OfflineDownloadClient, OfflineListClient, OfflineSdk } from "./sdk.ts"
 
 // The offline store: marked drive items kept as files/<uuid> with their metadata in SQLite. Every pass and download
@@ -49,6 +59,8 @@ export interface OfflineEngine {
 	missing(uuid: string): void
 	// The network may be back (main's reconnectSocket nudge): a parked queue runs again.
 	resume(): void
+	// The tree's last pass ended without an item error and nothing touched it since (in memory, this run).
+	passOk(root: string): boolean
 	close(): Promise<void>
 }
 
@@ -188,6 +200,21 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	const runs = new Set<Run>()
 	// Unmark jobs that empty the store's directories once they ran (removeAll).
 	const sweepAfter = new WeakSet<OfflineJob>()
+	// Aborted by a store reset: the reconcile passes running.
+	const stoppers = new Set<AbortController>()
+	// The socket listener (separate from the notifier's), registered while an item exists; `active` once its counters
+	// and timers are set up.
+	let listening: { abort: AbortController; handle: Napi.ListenerHandle | null } | null = null
+	let active = false
+	// The last drive message id followed, persisted at most every OFFLINE_ID_FLUSH_MS while dirty and on close.
+	let lastId: bigint | null = null
+	let idDirty = false
+	let flushTimer: ReturnType<typeof setTimeout> | null = null
+	let connecting = false
+	let connectAgain = false
+	const passOk = new Map<string, boolean>()
+	// Per tree, how often a job for it was queued or debounced: a pass records passOk only when it did not change.
+	const touchedCount = new Map<string, number>()
 
 	const scheduler = createOfflineScheduler({
 		run: (job, signal) => runJob(job, signal),
@@ -237,8 +264,13 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	function resetStore(): void {
 		log.warn("offline: store reset (corrupt)")
 		generation += 1
+		stopListener(false)
 		store?.close()
 		store = null
+
+		for (const stopper of stoppers) {
+			stopper.abort()
+		}
 
 		for (const run of runs) {
 			run.stopper.abort()
@@ -935,6 +967,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			mark.inserted = true
 			feed.added({ roots: [target.uuid], directories: target.kind === "directory" ? [target.uuid] : [] })
 			postStatus()
+			ensureListener()
 		}
 
 		const run = newRun(target.uuid, signal, { id: rowId, size: target.entry.size, bytes: 0, files: null })
@@ -989,96 +1022,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		return "done"
 	}
 
-	async function ownDir(uuid: string, signal: AbortSignal): Promise<Napi.AnyDirWithContext | null> {
-		const found = await sync.getDirOptional(uuid, { signal })
-
-		return found === undefined ? null : { tag: "Normal", inner: [{ tag: "Dir", inner: [found] }] }
-	}
-
-	async function fileOf(item: OfflineItemRow, signal: AbortSignal): Promise<Napi.AnyFile | null> {
-		if (item.scope === "own") {
-			const found = await sync.getFileOptional(item.uuid, { signal })
-
-			return found === undefined || found.parent.tag === "Trash" ? null : { tag: "File", inner: [found] }
-		}
-
-		if (item.context === null) {
-			const shared = (await sync.listInSharedRoot({ signal })).files.find(file => file.uuid === item.uuid)
-
-			return shared === undefined ? null : { tag: "Shared", inner: [shared] }
-		}
-
-		const context = contextDir(item.context)
-
-		if (context.tag !== "Shared") {
-			return null
-		}
-
-		const listed = await sync.listSharedDir(context.inner[0].dir, context.inner[0].shareInfo, { signal })
-		const file = listed.files.find(candidate => candidate.uuid === item.uuid)
-
-		return file === undefined ? null : { tag: "File", inner: [file] }
-	}
-
-	// Stores what an item is missing: a tree is listed again, a file looked up. Deletes nothing.
-	async function complete(item: OfflineItemRow, signal: AbortSignal): Promise<"done" | "offline"> {
-		const run = newRun(item.uuid, signal, null)
-
-		try {
-			await withAbort(run, async () => {
-				if (item.kind === "directory") {
-					const target = item.context === null ? await ownDir(item.uuid, run.signal) : contextDir(item.context)
-
-					if (target !== null && alive(run)) {
-						await fillTree(run, target, null)
-					}
-
-					return
-				}
-
-				const entry = db().entry(item.uuid)
-
-				if (entry === undefined || entry.present) {
-					return
-				}
-
-				const file = await fileOf(item, run.signal)
-
-				if (file !== null && alive(run)) {
-					await downloadOne(run, file, item.uuid, entry.size)
-				}
-			})
-		} catch (error) {
-			thrown(run, error)
-		}
-
-		if (!alive(run)) {
-			return "done"
-		}
-
-		if (run.offline) {
-			return "offline"
-		}
-
-		finish(run, run.stop ?? run.firstFailure)
-
-		return "done"
-	}
-
-	async function completeAll(items: readonly OfflineItemRow[], signal: AbortSignal): Promise<"done" | "offline"> {
-		for (const item of items) {
-			if (signal.aborted) {
-				return "done"
-			}
-
-			if ((await complete(item, signal)) === "offline") {
-				return "offline"
-			}
-		}
-
-		return "done"
-	}
-
 	async function runUnmark(uuids: readonly string[]): Promise<void> {
 		const wanted = new Set(uuids)
 		const current = store
@@ -1121,62 +1064,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		postStatus()
 	}
 
-	// Stats every stored copy, a page at a time; a missing or wrong-sized one becomes absent.
-	async function verifyDisk(signal: AbortSignal): Promise<void> {
-		const roots = new Set<string>()
-		const gone: string[] = []
-		let after = ""
-
-		for (;;) {
-			const page = db().presentFilesPage(after, 1000)
-
-			for (const copy of page) {
-				if (signal.aborted) {
-					return
-				}
-
-				if (!(await files.holds(copy.uuid, copy.size))) {
-					const current = db()
-					const root = current.rootOf(copy.uuid)
-
-					current.setPresent(copy.uuid, false)
-					gone.push(copy.uuid)
-
-					if (root !== undefined) {
-						roots.add(root)
-					}
-				}
-			}
-
-			const last = page.at(-1)
-
-			if (last === undefined || page.length < 1000) {
-				break
-			}
-
-			after = last.uuid
-		}
-
-		const current = db()
-
-		for (const root of roots) {
-			current.refreshItemTotals(root)
-		}
-
-		feed.removed({ files: gone })
-		postStatus()
-	}
-
-	function jobFor(item: OfflineItemRow): OfflineJob {
-		if (item.scope === "shared") {
-			return { t: "shared", manual: true }
-		}
-
-		return item.kind === "file" && item.parentUuid !== null
-			? { t: "parent", parent: item.parentUuid }
-			: { t: "tree", root: item.uuid, full: true }
-	}
-
 	async function runJobOnce(job: OfflineJob, signal: AbortSignal): Promise<"done" | "offline"> {
 		await ready
 
@@ -1203,34 +1090,138 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			return "done"
 		}
 
-		const current = store
+		// A store reset stops the pass too.
+		const stopper = new AbortController()
 
-		switch (job.t) {
-			case "tree": {
-				const item = current.item(job.root)
+		stoppers.add(stopper)
 
-				return item === undefined ? "done" : complete(item, signal)
+		try {
+			const pass = reconcileDeps(store, AbortSignal.any([signal, stopper.signal]))
+
+			switch (job.t) {
+				case "tree": {
+					const seen = seenOf([job.root])
+					const outcome = await reconcileTree(pass, job.root, job.full)
+
+					record(seen, outcome, pass.signal)
+
+					return outcome
+				}
+				case "parent":
+					return await reconcileParent(pass, job.parent)
+				case "shared":
+					return await runShared(pass, job.manual)
+				case "own":
+					return await runOwn(pass)
+				case "verify":
+					await verifyDisk(pass)
+
+					return "done"
 			}
-			case "parent":
-				return completeAll(
-					current.itemsWithParent(job.parent).filter(item => item.kind === "file" && item.scope === "own"),
-					signal
-				)
-			case "shared":
-				return completeAll(
-					current.items().filter(item => item.scope === "shared"),
-					signal
-				)
-			case "own":
-				return completeAll(
-					current.items().filter(item => item.scope === "own"),
-					signal
-				)
-			case "verify":
-				await verifyDisk(signal)
-
-				return "done"
+		} finally {
+			stoppers.delete(stopper)
 		}
+	}
+
+	function reconcileDeps(current: OfflineDb, signal: AbortSignal): ReconcileDeps {
+		return {
+			db: current,
+			sync,
+			transfers,
+			files,
+			feed,
+			sdk,
+			signal,
+			log,
+			onAuthFailed: () => reportAuth({ code: "unauthenticated" })
+		}
+	}
+
+	function treesOf(scope: OfflineItemRow["scope"]): string[] {
+		return (store?.items() ?? []).filter(item => item.kind === "directory" && item.scope === scope).map(item => item.uuid)
+	}
+
+	function seenOf(roots: readonly string[]): Map<string, number> {
+		return new Map(roots.map(root => [root, touchedCount.get(root) ?? 0]))
+	}
+
+	// passOk of the trees a pass listed: a tree touched while it ran is not known current.
+	function record(seen: ReadonlyMap<string, number>, outcome: "done" | "offline", signal: AbortSignal): void {
+		if (outcome !== "done" || signal.aborted || store === null) {
+			return
+		}
+
+		for (const [root, count] of seen) {
+			if ((touchedCount.get(root) ?? 0) === count) {
+				const item = store.item(root)
+
+				if (item === undefined) {
+					passOk.delete(root)
+				} else {
+					passOk.set(root, item.state === "ready")
+				}
+			}
+		}
+	}
+
+	function metaTime(key: "lastOwnCheckAt" | "lastSharedCheckAt"): number | null {
+		const value = Number(store?.getMeta(key))
+
+		return Number.isFinite(value) ? value : null
+	}
+
+	// Stores when the pass ran and arms the next one; a pass that went offline runs again first.
+	async function stamped(
+		key: "lastOwnCheckAt" | "lastSharedCheckAt",
+		pass: ReconcileDeps,
+		run: () => Promise<"done" | "offline">
+	): Promise<"done" | "offline"> {
+		let outcome: "done" | "offline" = "done"
+
+		try {
+			outcome = await run()
+		} finally {
+			if (outcome === "done" && !pass.signal.aborted && store !== null) {
+				const at = deps.now()
+
+				store.setMeta(key, String(at))
+
+				if (key === "lastOwnCheckAt") {
+					scheduler.armOwn(at)
+				} else {
+					scheduler.armShared(at)
+				}
+			}
+		}
+
+		return outcome
+	}
+
+	async function runOwn(pass: ReconcileDeps): Promise<"done" | "offline"> {
+		const seen = seenOf(treesOf("own"))
+		const outcome = await stamped("lastOwnCheckAt", pass, () => reconcileOwn(pass))
+
+		record(seen, outcome, pass.signal)
+
+		return outcome
+	}
+
+	async function runShared(pass: ReconcileDeps, manual: boolean): Promise<"done" | "offline"> {
+		const last = metaTime("lastSharedCheckAt")
+
+		// An automatic pass (a connect, the 60 min timer) within the gap of the last one is skipped.
+		if (!manual && last !== null && deps.now() - last < OFFLINE_SHARED_MIN_GAP_MS) {
+			scheduler.armShared(last)
+
+			return "done"
+		}
+
+		const seen = seenOf(treesOf("shared"))
+		const outcome = await stamped("lastSharedCheckAt", pass, () => reconcileShared(pass))
+
+		record(seen, outcome, pass.signal)
+
+		return outcome
 	}
 
 	async function runJob(job: OfflineJob, signal: AbortSignal): Promise<"done" | "offline"> {
@@ -1254,6 +1245,26 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			return "done"
 		} finally {
 			resolveWaiter(job)
+			afterJob()
+		}
+	}
+
+	// Totals may have changed; the last item gone stops the listener and forgets the counters.
+	function afterJob(): void {
+		if (store === null || closing) {
+			return
+		}
+
+		try {
+			if (active && store.totals().items === 0) {
+				stopListener(true)
+			}
+
+			postStatus()
+		} catch (error) {
+			if (isCorruptError(error)) {
+				resetStore()
+			}
 		}
 	}
 
@@ -1266,8 +1277,23 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	// Whether running `by` makes `job` redundant: an unmark covers the passes of the items it removes.
+	// Whether running `by` makes `job` redundant: an unmark covers the passes of the items it removes; an own pass (and a
+	// manual shared one, never skipped) the tree and parent passes of its scope. Acyclic: nothing covers those two.
 	function covers(by: OfflineJob, job: OfflineJob): boolean {
+		if (by.t === "own" || (by.t === "shared" && by.manual)) {
+			const scope = by.t === "own" ? "own" : "shared"
+
+			if (job.t === "tree") {
+				return store?.item(job.root)?.scope === scope
+			}
+
+			if (job.t === "parent") {
+				return (store?.itemsWithParent(job.parent) ?? []).some(item => item.kind === "file" && item.scope === scope)
+			}
+
+			return false
+		}
+
 		if (by.t !== "unmark") {
 			return false
 		}
@@ -1283,7 +1309,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			case "tree":
 				return wanted.has(job.root)
 			case "parent": {
-				const files = (store?.itemsWithParent(job.parent) ?? []).filter(item => item.kind === "file" && item.scope === "own")
+				const files = (store?.itemsWithParent(job.parent) ?? []).filter(item => item.kind === "file")
 
 				return files.length > 0 && files.every(item => wanted.has(item.uuid))
 			}
@@ -1335,6 +1361,427 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
+	// The job of an item's own pass: a tree, its standalone parent, or (a file at the shared root) the shared pass.
+	function jobFor(item: OfflineItemRow, full: boolean): OfflineJob {
+		if (item.kind === "directory") {
+			return { t: "tree", root: item.uuid, full }
+		}
+
+		return item.parentUuid === null ? { t: "shared", manual: true } : { t: "parent", parent: item.parentUuid }
+	}
+
+	// A job about to be queued or debounced: the trees it lists are no longer known current.
+	function invalidate(job: OfflineJob): void {
+		const roots = job.t === "tree" ? [job.root] : job.t === "own" ? treesOf("own") : job.t === "shared" ? treesOf("shared") : []
+
+		for (const root of roots) {
+			passOk.delete(root)
+			touchedCount.set(root, (touchedCount.get(root) ?? 0) + 1)
+		}
+	}
+
+	function touch(job: OfflineJob): void {
+		invalidate(job)
+		scheduler.touch(job)
+	}
+
+	function queue(job: OfflineJob): void {
+		invalidate(job)
+		scheduler.now(job)
+	}
+
+	function parseId(value: string | undefined): bigint | null {
+		return value !== undefined && /^\d+$/.test(value) ? BigInt(value) : null
+	}
+
+	// Counters, timers and the listener, once an item exists. A time never stored is now: the first mark lists what it
+	// marks, so no pass is owed.
+	function ensureListener(): void {
+		const current = store
+
+		if (closing || current === null) {
+			return
+		}
+
+		if (!active) {
+			active = true
+			lastId = parseId(current.getMeta("driveMessageId"))
+			idDirty = false
+
+			const now = deps.now()
+			let ownAt = metaTime("lastOwnCheckAt")
+			let sharedAt = metaTime("lastSharedCheckAt")
+
+			if (ownAt === null) {
+				ownAt = now
+				current.setMeta("lastOwnCheckAt", String(now))
+			}
+
+			if (sharedAt === null) {
+				sharedAt = now
+				current.setMeta("lastSharedCheckAt", String(now))
+			}
+
+			scheduler.armOwn(ownAt)
+			scheduler.armShared(sharedAt)
+		}
+
+		if (listening !== null) {
+			return
+		}
+
+		const registration: { abort: AbortController; handle: Napi.ListenerHandle | null } = { abort: new AbortController(), handle: null }
+
+		listening = registration
+		sync.addEventListener({ onEvent: event => onSocketEvent(registration, event) }, [...OFFLINE_EVENT_TYPES], {
+			signal: registration.abort.signal
+		}).then(
+			handle => {
+				if (listening === registration) {
+					registration.handle = handle
+				} else {
+					handle.uniffiDestroy()
+				}
+			},
+			(error: unknown) => {
+				if (listening === registration) {
+					listening = null
+					log.warn(`offline: listener not started: ${describe(classifyTransfer(sdk, error))}`)
+				}
+			}
+		)
+	}
+
+	// `forget`: the last item went, so the counters are not followed any more; the next mark starts them again.
+	function stopListener(forget: boolean): void {
+		const registration = listening
+
+		listening = null
+		registration?.abort.abort()
+		registration?.handle?.uniffiDestroy()
+		active = false
+		scheduler.disarm()
+
+		if (flushTimer !== null) {
+			clearTimeout(flushTimer)
+			flushTimer = null
+		}
+
+		if (forget && store !== null) {
+			store.deleteMeta("driveMessageId")
+			store.deleteMeta("lastOwnCheckAt")
+			store.deleteMeta("lastSharedCheckAt")
+		}
+
+		lastId = null
+		idDirty = false
+		passOk.clear()
+		touchedCount.clear()
+	}
+
+	function markDirty(): void {
+		idDirty = true
+
+		if (flushTimer === null) {
+			flushTimer = setTimeout(() => {
+				flushTimer = null
+				flushId()
+			}, OFFLINE_ID_FLUSH_MS)
+		}
+	}
+
+	function flushId(): void {
+		if (!idDirty || lastId === null || store === null) {
+			return
+		}
+
+		idDirty = false
+
+		try {
+			store.setMeta("driveMessageId", lastId.toString())
+		} catch (error) {
+			if (isCorruptError(error)) {
+				resetStore()
+			} else {
+				log.warn(`offline: event id not stored: ${error instanceof Error ? error.message : String(error)}`)
+			}
+		}
+	}
+
+	function onSocketEvent(registration: NonNullable<typeof listening>, event: Napi.SocketEvent): void {
+		if (listening !== registration || closing || store === null) {
+			return
+		}
+
+		try {
+			switch (event.tag) {
+				case "AuthSuccess":
+					scheduler.resume()
+					void connected(registration)
+
+					return
+				case "Drive":
+					driveEvent(event.inner[0].driveMessageId, event.inner[0].inner)
+
+					return
+				case "DriveMalformed":
+					driveEvent(event.inner[0].driveMessageId, null)
+
+					return
+				default:
+					return
+			}
+		} catch (error) {
+			if (isCorruptError(error)) {
+				resetStore()
+
+				return
+			}
+
+			log.warn(`offline: event not applied: ${error instanceof Error ? error.message : String(error)}`)
+		}
+	}
+
+	// Every socket connect (and the replay on registration): one getLastEventIds. A counter that moved past the one
+	// followed means events were missed; one never followed is adopted as it is.
+	async function connected(registration: NonNullable<typeof listening>): Promise<void> {
+		if (connecting) {
+			connectAgain = true
+
+			return
+		}
+
+		connecting = true
+
+		try {
+			do {
+				connectAgain = false
+
+				let drive: bigint
+
+				try {
+					drive = (await sync.getLastEventIds({ signal: registration.abort.signal })).drive
+				} catch (error) {
+					if (!registration.abort.signal.aborted) {
+						log.warn(`offline: event ids not read: ${describe(classifyTransfer(sdk, error))}`)
+					}
+
+					return
+				}
+
+				const current = store
+
+				if (listening !== registration || closing || current === null) {
+					return
+				}
+
+				if (lastId === null) {
+					lastId = drive
+					markDirty()
+				} else if (drive > lastId) {
+					queue({ t: "own" })
+					lastId = drive
+					markDirty()
+				}
+
+				if (current.items().some(item => item.scope === "shared")) {
+					queue({ t: "shared", manual: false })
+				}
+			} while (connectAgain)
+		} catch (error) {
+			if (isCorruptError(error)) {
+				resetStore()
+			}
+		} finally {
+			connecting = false
+		}
+	}
+
+	function driveEvent(id: bigint, event: Napi.DriveEvent | null): void {
+		scheduler.resume()
+
+		const verdict = driveIdVerdict(lastId, id)
+
+		if (verdict === "duplicate") {
+			return
+		}
+
+		if (verdict === "gap") {
+			touch({ t: "own" })
+		}
+
+		lastId = id
+		markDirty()
+
+		if (event === null) {
+			touch({ t: "own" })
+
+			return
+		}
+
+		applyTouch(touchOf(event))
+	}
+
+	function applyTouch(change: DriveTouch): void {
+		const current = db()
+
+		switch (change.kind) {
+			case "none":
+				return
+			case "all":
+				touch({ t: "own" })
+
+				return
+			case "meta":
+				applyMeta(current, change.uuid, change.patch)
+
+				return
+			case "items":
+				applyItems(current, change)
+
+				return
+		}
+	}
+
+	// A decoded metadata change, in place: a rename also renames the paths below it.
+	function applyMeta(current: OfflineDb, uuid: string, patch: DriveMetaPatch): void {
+		const entry = current.entry(uuid)
+
+		if (entry === undefined) {
+			return
+		}
+
+		const update: OfflineEntryPatch = {}
+
+		if (patch.name !== undefined) {
+			update.name = patch.name
+			update.nameKey = nameCollisionKey(patch.name)
+		}
+
+		if (patch.mime !== undefined && entry.kind === "file") {
+			update.mime = patch.mime
+		}
+
+		if (patch.lastModified !== undefined && entry.kind === "file") {
+			update.lastModified = patch.lastModified
+		}
+
+		if (patch.created !== undefined) {
+			update.created = patch.created
+		}
+
+		if (patch.color !== undefined && entry.kind === "directory") {
+			update.color = patch.color
+		}
+
+		current.transaction(() => {
+			current.updateEntry(uuid, update)
+
+			const name = patch.name
+
+			if (name === undefined || name === entry.name) {
+				return
+			}
+
+			const item = current.item(uuid)
+
+			if (item !== undefined) {
+				current.putItem({ ...item, name })
+			}
+
+			if (entry.path === "") {
+				return
+			}
+
+			const cut = entry.path.lastIndexOf("/")
+			const renamed = cut === -1 ? name : `${entry.path.slice(0, cut + 1)}${name}`
+			const rows: OfflineEntryRow[] = [{ ...entry, ...update, path: renamed }]
+
+			if (entry.kind === "directory") {
+				const prefix = `${entry.path}/`
+
+				for (const below of current.treeEntries(entry.root).values()) {
+					if (below.path.startsWith(prefix)) {
+						rows.push({ ...below, path: renamed + below.path.slice(entry.path.length) })
+					}
+				}
+			}
+
+			current.upsertEntries(rows)
+		})
+		postStatus()
+	}
+
+	// An entry the event moved into a directory of another marked tree goes over now, copies kept: whichever tree is
+	// listed first then finds it where it is.
+	function moveAcross(current: OfflineDb, uuid: string, into: OfflineEntryRow): void {
+		const entry = current.entry(uuid)
+
+		if (entry === undefined || entry.root === uuid || entry.root === into.root) {
+			return
+		}
+
+		const path = into.path === "" ? entry.name : `${into.path}/${entry.name}`
+		const rows: OfflineEntryRow[] = [{ ...entry, root: into.root, parent: into.uuid, path }]
+
+		if (entry.kind === "directory") {
+			const prefix = `${entry.path}/`
+
+			for (const below of current.treeEntries(entry.root).values()) {
+				if (below.path.startsWith(prefix)) {
+					rows.push({ ...below, root: into.root, path: path + below.path.slice(entry.path.length) })
+				}
+			}
+		}
+
+		current.transaction(() => {
+			current.upsertEntries(rows)
+			current.refreshItemTotals(entry.root)
+			current.refreshItemTotals(into.root)
+		})
+	}
+
+	// Point queries only: a change next to a marked item costs nothing.
+	function applyItems(current: OfflineDb, change: Extract<DriveTouch, { kind: "items" }>): void {
+		for (const parent of change.parents) {
+			const root = current.rootOf(parent)
+
+			if (root !== undefined) {
+				touch({ t: "tree", root, full: false })
+			}
+
+			// A new version of a standalone file.
+			if (change.newName !== null && current.standaloneByNameKey(parent, nameCollisionKey(change.newName)) !== undefined) {
+				touch({ t: "parent", parent })
+			}
+		}
+
+		const into = change.parents.length === 1 && change.parents[0] !== undefined ? current.entry(change.parents[0]) : undefined
+
+		for (const uuid of change.uuids) {
+			if (into?.kind === "directory") {
+				moveAcross(current, uuid, into)
+			}
+
+			const root = current.rootOf(uuid)
+
+			if (root === uuid) {
+				const item = current.item(uuid)
+
+				if (item !== undefined) {
+					touch(jobFor(item, true))
+				}
+			} else if (root !== undefined) {
+				touch({ t: "tree", root, full: false })
+			}
+
+			// A marked item's parent moved, was trashed or deleted.
+			for (const item of current.itemsWithParent(uuid)) {
+				touch(jobFor(item, true))
+			}
+		}
+	}
+
 	return {
 		start: () => {
 			if (started) {
@@ -1362,11 +1809,17 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				feed.snapshot(current.snapshot())
 				postStatus()
 
+				const items = current.items()
+
 				// Left downloading by a crash or a kill mid-mark (main settled its row interrupted).
-				for (const item of current.items()) {
+				for (const item of items) {
 					if (item.state === "downloading") {
-						scheduler.now(jobFor(item))
+						queue(jobFor(item, true))
 					}
+				}
+
+				if (items.length > 0) {
+					ensureListener()
 				}
 			})().catch((error: unknown) => {
 				if (isCorruptError(error)) {
@@ -1439,19 +1892,19 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				return
 			}
 
-			scheduler.now({ t: "verify" })
-			scheduler.now({ t: "own" })
-			scheduler.now({ t: "shared", manual: true })
 			scheduler.resume()
+			queue({ t: "verify" })
+			queue({ t: "own" })
+			queue({ t: "shared", manual: true })
 		},
 		retry: uuids => {
 			const items = read(current => uuids.flatMap(uuid => current.item(uuid) ?? []), [])
 
-			for (const item of items) {
-				scheduler.now(jobFor(item))
-			}
-
 			scheduler.resume()
+
+			for (const item of items) {
+				queue(jobFor(item, true))
+			}
 		},
 		missing: uuid => {
 			read(current => {
@@ -1464,23 +1917,28 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				const item = current.item(entry.root)
 
 				if (entry.present) {
-					current.setPresent(uuid, false)
-					current.refreshItemTotals(entry.root)
+					current.transaction(() => {
+						current.setPresent(uuid, false)
+						current.refreshItemTotals(entry.root)
+					})
 					feed.removed({ files: [uuid] })
 					postStatus()
 				}
 
 				if (item !== undefined) {
-					scheduler.now(jobFor(item))
+					touch(jobFor(item, false))
 				}
 			}, undefined)
 		},
 		resume: () => {
 			scheduler.resume()
 		},
+		passOk: root => passOk.get(root) === true,
 		close: async () => {
 			closing = true
 			await scheduler.stop()
+			flushId()
+			stopListener(false)
 			feed.stop()
 			store?.close()
 			store = null

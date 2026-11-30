@@ -20,6 +20,7 @@ import type {
 	SharedDirsAndFiles,
 	SharedRootDirsAndFiles,
 	SharingRole,
+	SocketEvent,
 	SocketEventListener
 } from "@filen/sdk-rs"
 import type { DesktopSdkRef, DesktopSdkVariant } from "@filen/shared/desktop"
@@ -198,6 +199,18 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 	readonly files = new Map<string, File>()
 	sharedRoot: SharedRootDirsAndFiles = { dirs: [], files: [] }
 	readonly sharedDirs = new Map<string, SharedDirsAndFiles>()
+	// listDir, by the listed directory's uuid (the account root's is REMOTE_ROOT).
+	readonly normalDirs = new Map<string, NormalDirsAndFiles>()
+	lastEventIds: Response = { general: 0n, chat: 0n, contact: 0n, note: 0n, drive: 0n, lock: 0n }
+	// The listeners registered and not destroyed.
+	readonly listeners = new Set<SocketEventListener>()
+
+	// Delivers a socket event to every live listener.
+	emit(event: SocketEvent): void {
+		for (const listener of this.listeners) {
+			listener.onEvent(event)
+		}
+	}
 
 	fail(method: OfflineMethod, error: unknown): void {
 		const queued = this.failures.get(method) ?? []
@@ -255,7 +268,9 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 	}
 
 	listDir(dir: AnyNormalDir, asyncOpts?: { signal: AbortSignal }): Promise<NormalDirsAndFiles> {
-		return this.#call("listDir", [dir], () => ({ dirs: [], files: [] }) as NormalDirsAndFiles, asyncOpts?.signal)
+		const uuid = dir.inner[0].uuid
+
+		return this.#call("listDir", [dir], () => this.normalDirs.get(uuid) ?? { dirs: [], files: [] }, asyncOpts?.signal)
 	}
 
 	listSharedDir(dir: AnySharedDir, role: SharingRole, asyncOpts?: { signal: AbortSignal }): Promise<SharedDirsAndFiles> {
@@ -290,13 +305,17 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 		return this.#call(
 			"addEventListener",
 			[listener, eventsTypes],
-			() => ({ uniffiDestroy: () => undefined }) as unknown as ListenerHandle,
+			() => {
+				this.listeners.add(listener)
+
+				return { uniffiDestroy: () => this.listeners.delete(listener) } as unknown as ListenerHandle
+			},
 			asyncOpts?.signal
 		)
 	}
 
 	getLastEventIds(asyncOpts?: { signal: AbortSignal }): Promise<Response> {
-		return this.#call("getLastEventIds", [], () => ({}) as Response, asyncOpts?.signal)
+		return this.#call("getLastEventIds", [], () => ({ ...this.lastEventIds }), asyncOpts?.signal)
 	}
 
 	downloadFileToPath(
