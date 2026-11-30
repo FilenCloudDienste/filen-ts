@@ -3,14 +3,17 @@ import type { DesktopShellStringKey } from "@filen/shared/desktopShellStrings"
 import type { shellPlural, shellText } from "../shellStrings.ts"
 
 // The OS notifications open-in-app raises for edits that need the user: gathered for 10 s, at most one a minute, shown
-// with or without a window. A click opens the window on the Needs attention group.
+// with or without a window. A click opens the window on the Needs attention group. Only the signed-in account's edits
+// are told, and while the app is locked the body names no file (decided when it is shown: the lock can come meanwhile).
 
 export const ALERT_BATCH_MS = 10_000
 export const ALERT_GAP_MS = 60_000
 
 export interface OpenInAppAlerts {
 	// `copyName`: the name an edited copy went up as (editedCopy only).
-	raise(kind: DesktopOpenAttentionKind, name: string, copyName?: string | null): void
+	raise(userId: string, kind: DesktopOpenAttentionKind, name: string, copyName?: string | null): void
+	// The signed-in account (null: none): what was gathered for any other is dropped.
+	account(userId: string | null): void
 	// Drops what is gathered and its timer (sign-out); later raises work as before.
 	stop(): void
 }
@@ -19,6 +22,8 @@ export interface OpenInAppAlertsDeps {
 	notify(title: string, body: string, onClick: () => void): void
 	// The notification's click: the window, on the Needs attention group.
 	open(): void
+	// The app lock: while locked a notification names nothing.
+	locked(): boolean
 	now(): number
 	setTimer(run: () => void, ms: number): () => void
 	text: typeof shellText
@@ -40,6 +45,7 @@ function singleBody(kind: DesktopOpenAttentionKind): DesktopShellStringKey | nul
 }
 
 interface Raised {
+	userId: string
 	kind: DesktopOpenAttentionKind
 	name: string
 	copyName: string | null
@@ -49,9 +55,19 @@ export function createOpenInAppAlerts(deps: OpenInAppAlertsDeps): OpenInAppAlert
 	const pending: Raised[] = []
 	let cancel: (() => void) | null = null
 	let lastShown: number | null = null
+	let account: string | null = null
+
+	// Drops what was gathered for another account than the signed-in one.
+	function keepAccount(): void {
+		const kept = pending.filter(raised => raised.userId === account)
+
+		pending.length = 0
+		pending.push(...kept)
+	}
 
 	function flush(): void {
 		cancel = null
+		keepAccount()
 
 		if (pending.length === 0) {
 			return
@@ -68,10 +84,12 @@ export function createOpenInAppAlerts(deps: OpenInAppAlertsDeps): OpenInAppAlert
 		const [first] = pending
 		const copies = pending.filter(raised => raised.kind === "editedCopy").length
 		const unsaved = pending.length - copies
+		// One edit alone is named, never while the app is locked.
+		const named = pending.length === 1 && !deps.locked()
 		// The edits that went up as copies first, then those that wait for the user.
-		const single = pending.length === 1 && first !== undefined ? singleBody(first.kind) : null
+		const single = named && first !== undefined ? singleBody(first.kind) : null
 		const body =
-			pending.length === 1 && first?.kind === "editedCopy" && first.copyName !== null
+			named && first?.kind === "editedCopy" && first.copyName !== null
 				? deps.text("shellOpenInAppEditedCopyBody", { name: first.name, copyName: first.copyName })
 				: single !== null && first !== undefined
 					? deps.text(single, { name: first.name })
@@ -88,9 +106,13 @@ export function createOpenInAppAlerts(deps: OpenInAppAlertsDeps): OpenInAppAlert
 	}
 
 	return {
-		raise: (kind, name, copyName = null) => {
-			pending.push({ kind, name, copyName })
+		raise: (userId, kind, name, copyName = null) => {
+			pending.push({ userId, kind, name, copyName })
 			cancel ??= deps.setTimer(flush, ALERT_BATCH_MS)
+		},
+		account: userId => {
+			account = userId
+			keepAccount()
 		},
 		stop: () => {
 			cancel?.()

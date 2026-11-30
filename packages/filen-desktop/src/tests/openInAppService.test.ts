@@ -222,7 +222,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		user: () => Promise.resolve(user.value),
 		shell: { showItemInFolder },
 		dialogs: { confirmSignOut },
-		alerts: { raise, stop: vi.fn() },
+		alerts: { raise, account: vi.fn(), stop: vi.fn() },
 		notifyMoved,
 		demandChanged,
 		setTimer: (run, ms) => {
@@ -755,7 +755,7 @@ describe("open in app: saving copies back", () => {
 			uploaded: V1,
 			attention: { kind: "editedCopy", copyName: "report (edited copy).docx" }
 		})
-		expect(context.raise).toHaveBeenCalledWith("editedCopy", "report.docx", "report (edited copy).docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "editedCopy", "report.docx", "report (edited copy).docx")
 		expect(await context.service.attention()).toEqual([
 			{ id: "e1", kind: "editedCopy", name: "report.docx", copyName: "report (edited copy).docx", at: expect.any(Number) }
 		])
@@ -793,8 +793,8 @@ describe("open in app: saving copies back", () => {
 
 		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "fileGone" } })
 		expect(context.entries.get("e2")).toMatchObject({ state: "ask", attention: { kind: "parentGone" } })
-		expect(context.raise).toHaveBeenCalledWith("fileGone", "report.docx")
-		expect(context.raise).toHaveBeenCalledWith("parentGone", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "fileGone", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "parentGone", "report.docx")
 		expect((await context.service.attention()).map(entry => entry.kind).sort()).toEqual(["fileGone", "parentGone"])
 		expect(context.startUpload).not.toHaveBeenCalled()
 		expect(context.service.unsynced()).toBe(2)
@@ -818,7 +818,7 @@ describe("open in app: saving copies back", () => {
 		await context.flush()
 
 		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "storageFull" } })
-		expect(context.raise).toHaveBeenCalledWith("storageFull", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "storageFull", "report.docx")
 
 		expect(await context.service.retry("e1")).toEqual({ ok: true, value: null })
 		await context.flush()
@@ -916,7 +916,7 @@ describe("open in app: saving copies back", () => {
 		await context.advance(SAVE_DEBOUNCE_MS)
 
 		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "unreadable" } })
-		expect(context.raise).toHaveBeenCalledWith("unreadable", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "unreadable", "report.docx")
 	})
 })
 
@@ -1279,7 +1279,7 @@ describe("open in app: startup, sweeps and sessions", () => {
 		await resumed(context)
 
 		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "copyMissing" } })
-		expect(context.raise).toHaveBeenCalledWith("copyMissing", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith(USER, "copyMissing", "report.docx")
 		expect(context.service.unsynced()).toBe(1)
 		expect(context.tempSweep.mock.calls[0]?.[1]?.(path.dirname(entry.path))).toBe(true)
 

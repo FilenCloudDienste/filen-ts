@@ -275,6 +275,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 	async function currentUser(): Promise<string | null> {
 		signedIn = await deps.user()
+		// Alerts gathered for an account that is no longer signed in are never shown.
+		deps.alerts.account(signedIn)
 
 		return signedIn
 	}
@@ -655,7 +657,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 		if (next !== null && !known) {
 			log.info(`open-in-app: ${entry.id} kept, asking: ${kind}`)
-			deps.alerts.raise(kind, entry.name)
+			deps.alerts.raise(entry.userId, kind, entry.name)
 			emitAttention()
 		}
 	}
@@ -1025,7 +1027,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (attention?.kind === "editedCopy") {
-			deps.alerts.raise("editedCopy", entry.name, name)
+			deps.alerts.raise(entry.userId, "editedCopy", entry.name, name)
 		}
 
 		if (attention === null) {
@@ -1411,6 +1413,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 			if (signedIn === userId) {
 				signedIn = null
+				deps.alerts.account(null)
 				send({ t: "attention", entries: [] })
 			}
 

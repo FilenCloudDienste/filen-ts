@@ -1007,6 +1007,7 @@ const openInAppService = createOpenInAppService({
 			showWindow()
 			openNotificationTarget({ kind: "openInAppAttention" })
 		},
+		locked: isLocked,
 		now: Date.now,
 		setTimer: (run, ms) => startTimer(run, ms, { unref: true }),
 		text: shellText,
