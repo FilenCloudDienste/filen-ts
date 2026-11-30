@@ -1,7 +1,8 @@
 import { nameCollisionKey } from "./driveItem"
 
-// What counts as "gone" or "changed" for an offline copy, shared by every app that keeps one. SDK-agnostic:
-// parent tags and error kinds are compared as strings, as sdkRetryPolicy.ts and sharingRole.ts do.
+// What counts as "gone" or "changed" for an offline copy, shared by every app that keeps one. No SDK imports:
+// parent tags and error kinds are compared as strings, as sdkRetryPolicy.ts and sharingRole.ts do. The parent
+// tags are the napi and uniffi shape (`{ tag: "Trash" }`); a wasm `ParentUuid` is a plain string and does not apply.
 // Rules the predicates below do not encode, which every caller keeps:
 // - Identity is the uuid. A content change gives a file a new uuid under the same name key in the same parent.
 // - An adopted new version is stored before the old copy is dropped, so a failed download never loses the copy.
@@ -20,12 +21,14 @@ export function isTrashParent(parent: ParentTagLike): boolean {
 	return parent.tag === "Trash"
 }
 
-export function isGoneOrTrashed(remote: { parent: ParentTagLike } | undefined): boolean {
+// True when the copy goes; false narrows to the alive remote.
+export function isGoneOrTrashed<T extends { parent: ParentTagLike }>(remote: T | undefined): remote is undefined {
 	return remote === undefined || isTrashParent(remote.parent)
 }
 
 // A listing that failed with one of these kinds means the directory is gone or no longer readable by this
-// account. The names are the same on napi, uniffi and wasm.
+// account. The names are the same on napi, uniffi and wasm. Kinds arrive as names: napi and uniffi `ErrorKind` is
+// numeric, so callers map it first (`errorKindName` on napi, `ErrorKind[kind]` on uniffi).
 export function isGoneListingErrorKind(kind: string | undefined): boolean {
 	return kind === "FolderNotFound" || kind === "WrongPassword"
 }

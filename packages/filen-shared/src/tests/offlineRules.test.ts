@@ -16,6 +16,14 @@ test("Trash parents and missing remotes are gone", () => {
 	expect(isGoneOrTrashed({ parent: { tag: "Trash" } })).toBe(true)
 	expect(isGoneOrTrashed({ parent: { tag: "Uuid" } })).toBe(false)
 })
+test("a remote that is neither gone nor trashed narrows to its own type", () => {
+	const aliveTag = (remote: { parent: { tag: string }; uuid: string } | undefined): string | null =>
+		isGoneOrTrashed(remote) ? null : `${remote.uuid}:${remote.parent.tag}`
+
+	expect(aliveTag({ parent: { tag: "Uuid" }, uuid: "u" })).toBe("u:Uuid")
+	expect(aliveTag({ parent: { tag: "Trash" }, uuid: "u" })).toBeNull()
+	expect(aliveTag(undefined)).toBeNull()
+})
 test("only FolderNotFound and WrongPassword make a listing gone", () => {
 	expect(isGoneListingErrorKind("FolderNotFound")).toBe(true)
 	expect(isGoneListingErrorKind("WrongPassword")).toBe(true)
@@ -40,7 +48,7 @@ test("parent lookups: the account root is alive, a trashed parent contains, a mi
 	expect(classifyParentLookup({ parent: { tag: "Uuid" } }, false)).toBe("alive")
 })
 test("files are keyed by NFC lowercase name, undecryptable ones left out, values kept as given", () => {
-	const a = { id: "a", n: "Café.txt" }
+	const a = { id: "a", n: "Cafe\u0301.txt" }
 	const map = filesByNameKey([a, { id: "b", n: null }], f => f.n)
 	expect(map.get("café.txt")).toBe(a)
 	expect(map.size).toBe(1)
