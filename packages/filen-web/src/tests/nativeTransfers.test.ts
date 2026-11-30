@@ -391,6 +391,21 @@ describe("native transfers feed", () => {
 		}
 	})
 
+	it("open-origin saves keep the listing's sizes and the account fresh, without a summary or the storage dialog", () => {
+		const upload = { direction: "upload" as const, origin: "open" as const, parentUuid: PARENT, revealable: false }
+
+		applyNativeEvent({ t: "added", transfers: [native({ ...upload }), native({ ...upload, id: testUuid("b"), name: "b.txt" })] })
+		applyNativeEvent({ t: "settled", id: testUuid("a"), outcome: "done" })
+		applyNativeEvent({ t: "settled", id: testUuid("b"), outcome: "error", error: { code: "storageFull" } })
+
+		expect(invalidateUploadedDirectorySizes).toHaveBeenCalledExactlyOnceWith(PARENT, [])
+		expect(markAccountStale).toHaveBeenCalledOnce()
+		expect(reactToStorageRefusal).not.toHaveBeenCalled()
+		expect(toastSuccess).not.toHaveBeenCalled()
+		expect(toastError).not.toHaveBeenCalled()
+		expect(rows().find(row => row.id === testUuid("b"))?.retry).toBeUndefined()
+	})
+
 	it("after the feed restarts, a snapshot's known rows end their group as before", () => {
 		const group = testUuid("g")
 

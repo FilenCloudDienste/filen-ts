@@ -201,14 +201,13 @@ function toastDragStarts(transfers: readonly DesktopTransfer[]): void {
 }
 
 // The group's end, after the store update: its sizes, storage and summary, as the page's own uploads end. Downloads
-// say only that some failed. An open-in-app copy's download says nothing: its open answers for it.
+// say only that some failed. An open-in-app copy's transfers (its download, its saves) toast nothing: its open and
+// Needs attention answer for them; a refused save marks the account stale instead of the storage-full dialog.
 function endGroup(group: Group): void {
-	if (group.origin === "open") {
-		return
-	}
+	const quiet = group.origin === "open"
 
 	if (group.direction === "download") {
-		if (group.failed > 0) {
+		if (group.failed > 0 && !quiet) {
 			toast.error(
 				i18n.t("transfers:transfersDownloadSummaryCompleteWithFailures", { count: group.succeeded, failed: group.failed }),
 				{ id: NATIVE_FAILURE_TOAST_ID }
@@ -220,6 +219,14 @@ function endGroup(group: Group): void {
 
 	if (group.succeeded > 0 || group.created.length > 0) {
 		invalidateUploadedDirectorySizes(group.listingParent, group.created)
+	}
+
+	if (quiet) {
+		if (group.storageFull) {
+			defaultUploadDeps.markAccountStale?.()
+		}
+
+		return
 	}
 
 	toastSummary(
