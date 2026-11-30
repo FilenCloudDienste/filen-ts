@@ -96,19 +96,43 @@ export function atomicFile(file: string, deps: AtomicFileDeps = DEFAULT_DEPS): A
 	}
 }
 
-// The same, synchronously, for a write that must land before the process exits (no fsync). Its own temp sibling, so it
-// never races an async write of the same file still in flight.
-export function writeAtomicSync(file: string, data: Buffer): void {
+export interface AtomicFileSyncDeps {
+	renameSync: (from: string, to: string) => void
+	platform: NodeJS.Platform
+	sleepSync: (ms: number) => void
+}
+
+// Blocks the thread: only for the exit path, where nothing else may run any more.
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+const DEFAULT_SYNC_DEPS: AtomicFileSyncDeps = { renameSync, platform: process.platform, sleepSync }
+
+// The same, synchronously, for a write that must land before the process exits (no fsync), with the same Windows rename
+// retry. Its own temp sibling, so it never collides with an async write's temp; the renames over the file still land in
+// the order they complete.
+export function writeAtomicSync(file: string, data: Buffer, deps: AtomicFileSyncDeps = DEFAULT_SYNC_DEPS): void {
 	const temp = `${file}.sync.tmp`
 
 	writeFileSync(temp, data, { mode: 0o600 })
 
-	try {
-		renameSync(temp, file)
-	} catch (error) {
-		rmSync(temp, { force: true })
+	for (let tries = 0; ; tries++) {
+		try {
+			deps.renameSync(temp, file)
 
-		throw error
+			return
+		} catch (error) {
+			const delay = RENAME_RETRY_DELAYS_MS[tries]
+
+			if (deps.platform !== "win32" || delay === undefined || !RENAME_RETRY_CODES.has(errorCode(error))) {
+				rmSync(temp, { force: true })
+
+				throw error
+			}
+
+			deps.sleepSync(delay)
+		}
 	}
 }
 

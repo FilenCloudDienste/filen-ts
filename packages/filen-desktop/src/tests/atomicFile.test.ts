@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs"
+import { existsSync, renameSync, statSync } from "node:fs"
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -91,5 +91,56 @@ describe("writeAtomicSync", () => {
 		if (process.platform !== "win32") {
 			expect(statSync(file).mode & 0o777).toBe(0o600)
 		}
+	})
+
+	it("retries a rename Windows refused, then gives up, rethrows and removes the temp file", () => {
+		const file = path.join(directory, "windowState.json")
+		let calls = 0
+		const sleepSync = vi.fn((_ms: number) => undefined)
+		const retried = {
+			renameSync: (from: string, to: string) => {
+				if (++calls <= 2) {
+					throw coded("EBUSY")
+				}
+
+				renameSync(from, to)
+			},
+			platform: "win32" as const,
+			sleepSync
+		}
+
+		writeAtomicSync(file, Buffer.from("next"), retried)
+		expect(calls).toBe(3)
+		expect(sleepSync.mock.calls.map(([ms]) => ms)).toEqual(RENAME_RETRY_DELAYS_MS.slice(0, 2))
+		expect(existsSync(`${file}.sync.tmp`)).toBe(false)
+
+		const refused = {
+			renameSync: () => {
+				throw coded("EBUSY")
+			},
+			platform: "win32" as const,
+			sleepSync: () => undefined
+		}
+
+		expect(() => writeAtomicSync(file, Buffer.from("later"), refused)).toThrow("EBUSY")
+		expect(existsSync(`${file}.sync.tmp`)).toBe(false)
+		expect(existsSync(file)).toBe(true)
+	})
+
+	it("fails at once on another platform", () => {
+		const file = path.join(directory, "windowState.json")
+		const sleepSync = vi.fn()
+
+		expect(() =>
+			writeAtomicSync(file, Buffer.from("next"), {
+				renameSync: () => {
+					throw coded("EPERM")
+				},
+				platform: "linux",
+				sleepSync
+			})
+		).toThrow("EPERM")
+		expect(sleepSync).not.toHaveBeenCalled()
+		expect(existsSync(`${file}.sync.tmp`)).toBe(false)
 	})
 })

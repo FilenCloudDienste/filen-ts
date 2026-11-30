@@ -142,21 +142,26 @@ function serialize(state: SavedWindowState): string {
 }
 
 export interface WindowStateStore {
-	// The newest state known, written or not.
+	// The newest state known (captured, staged or saved), written or not.
 	current(): SavedWindowState | null
-	// Debounced by WINDOW_STATE_SAVE_DELAY_MS; null (a fullscreen or minimized capture) is a no-op.
-	record(state: SavedWindowState | null): void
+	// Debounced by WINDOW_STATE_SAVE_DELAY_MS: `capture` runs once, when the delay ends (or at saveNow(null) / unsaved),
+	// so a burst of moves costs a timer reset each. It answers null while fullscreen or minimized, or once the window is
+	// gone: what is saved then stays.
+	record(capture: () => SavedWindowState | null): void
 	// Pending without a timer (quit); null clears nothing.
 	stage(state: SavedWindowState | null): void
 	// Writes `state`, or the pending one when null, at once. Failures are warned, never thrown.
 	saveNow(state: SavedWindowState | null): Promise<void>
-	// The newest state when the file does not hold it yet (pending, in flight or failed), once, for a synchronous write
-	// at exit.
+	// The final hand-off at exit: the newest state when the file may not hold it yet (pending, in flight or failed), for
+	// the caller to write synchronously. It seals the store: every later call, and every write still queued, does
+	// nothing. A write already in progress cannot be stopped. Unlike the store's own writes it never rereads or sets
+	// aside a file the startup read could not read: window state holds nothing worth keeping.
 	unsaved(): Buffer | null
 }
 
 // Read once at startup and served from memory. The 3.x file is imported only while the new file is absent (never over
-// one that could not be read or is invalid), written before this resolves, then removed.
+// one that could not be read or is invalid), written before this resolves, then removed (after the first write that
+// succeeds, when the import's own failed).
 export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn: (message: string) => void): Promise<WindowStateStore> {
 	let absent = false
 	const stored = await readStoreFile(
@@ -174,13 +179,46 @@ export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn
 	let latest = stored.value
 	let lastWritten = stored.value === null ? null : serialize(stored.value)
 	let pending: SavedWindowState | null = null
+	let pendingCapture: (() => SavedWindowState | null) | null = null
 	let timer: ReturnType<typeof setTimeout> | undefined
+	let legacyLeft = false
+	let closed = false
 
 	function clearTimer(): void {
 		if (timer !== undefined) {
 			clearTimeout(timer)
 			timer = undefined
 		}
+	}
+
+	async function removeLegacy(): Promise<void> {
+		legacyLeft = false
+		await legacy.remove().catch((error: unknown) => {
+			warn(`3.x window state not removed: ${errorCode(error)}`)
+		})
+	}
+
+	// The pending state, a pending capture winning over a staged state unless it answers null.
+	function takePending(): SavedWindowState | null {
+		const capture = pendingCapture
+		let state = pending
+
+		pending = null
+		pendingCapture = null
+
+		if (capture !== null) {
+			try {
+				state = capture() ?? state
+			} catch (error) {
+				warn(`window state not captured: ${errorCode(error)}`)
+			}
+		}
+
+		if (state !== null) {
+			latest = state
+		}
+
+		return state
 	}
 
 	// Resolves true once the file holds `state`.
@@ -194,29 +232,33 @@ export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn
 				lastWritten = serialize(reread)
 			}
 
-			if (data === lastWritten) {
-				return true
+			if (data !== lastWritten) {
+				if (closed) {
+					return false
+				}
+
+				try {
+					await file.write(Buffer.from(data))
+					lastWritten = data
+				} catch (error) {
+					warn(`window state not saved: ${errorCode(error)}`)
+
+					return false
+				}
 			}
 
-			try {
-				await file.write(Buffer.from(data))
-				lastWritten = data
-
-				return true
-			} catch (error) {
-				warn(`window state not saved: ${errorCode(error)}`)
-
-				return false
+			if (legacyLeft) {
+				await removeLegacy()
 			}
+
+			return true
 		})
 	}
 
 	function flush(): void {
 		timer = undefined
 
-		const state = pending
-
-		pending = null
+		const state = takePending()
 
 		if (state !== null) {
 			void persist(state)
@@ -236,69 +278,75 @@ export async function loadWindowState(file: AtomicFile, legacy: AtomicFile, warn
 
 		if (legacyRead && legacyData !== null) {
 			const imported = parseLegacyWindowState(legacyData.toString("utf8"))
-			let done = true
 
-			if (imported !== null) {
+			if (imported === null) {
+				await removeLegacy()
+			} else {
 				latest = imported
-				done = await persist(imported)
-			}
-
-			if (done) {
-				await legacy.remove().catch((error: unknown) => {
-					warn(`3.x window state not removed: ${errorCode(error)}`)
-				})
+				// Kept when its write fails: removed by the first write that succeeds, else imported again next launch.
+				legacyLeft = true
+				await persist(imported)
 			}
 		}
 	}
 
 	return {
 		current: () => latest,
-		record: state => {
-			if (state === null) {
+		record: capture => {
+			if (closed) {
 				return
 			}
 
-			latest = state
-			pending = state
+			pendingCapture = capture
 			clearTimer()
 			timer = setTimeout(flush, WINDOW_STATE_SAVE_DELAY_MS)
 		},
 		stage: state => {
+			if (closed) {
+				return
+			}
+
 			clearTimer()
 
 			if (state !== null) {
 				latest = state
 				pending = state
+				pendingCapture = null
 			}
 		},
 		saveNow: async state => {
+			if (closed) {
+				return
+			}
+
 			clearTimer()
 
-			const next = state ?? pending
+			let next = state
 
-			pending = null
+			if (next === null) {
+				next = takePending()
+			} else {
+				latest = next
+				pending = null
+				pendingCapture = null
+			}
 
 			if (next !== null) {
-				latest = next
 				await persist(next)
 			}
 		},
 		unsaved: () => {
-			clearTimer()
-
-			pending = null
-
-			// The newest state: pending, in flight or not written for a failure.
-			const data = latest === null ? null : serialize(latest)
-
-			if (data === null || data === lastWritten) {
+			if (closed) {
 				return null
 			}
 
-			// The caller writes it now: asking again answers null.
-			lastWritten = data
+			clearTimer()
+			takePending()
+			closed = true
 
-			return Buffer.from(data)
+			const data = latest === null ? null : serialize(latest)
+
+			return data === null || data === lastWritten ? null : Buffer.from(data)
 		}
 	}
 }

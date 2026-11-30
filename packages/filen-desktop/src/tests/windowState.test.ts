@@ -237,30 +237,30 @@ describe("loadWindowState", () => {
 		const file = memoryFile()
 		const store = await loadWindowState(file, memoryFile(), () => undefined)
 
-		store.record(a)
+		store.record(() => a)
 		await vi.advanceTimersByTimeAsync(300)
-		store.record(b)
+		store.record(() => b)
 		await vi.advanceTimersByTimeAsync(499)
 		expect(file.writes).toBe(0)
 		await vi.advanceTimersByTimeAsync(1)
 		expect(file.writes).toBe(1)
 		expect(JSON.parse(file.text() ?? "")).toEqual(b)
 
-		store.record(b)
+		store.record(() => b)
 		await vi.advanceTimersByTimeAsync(500)
 		expect(file.writes).toBe(1)
 		expect(store.current()).toEqual(b)
 	})
 
-	it("ignores record(null) (fullscreen or minimized capture)", async () => {
+	it("keeps the saved state when the capture answers null (fullscreen or minimized)", async () => {
 		const file = memoryFile()
 		const store = await loadWindowState(file, memoryFile(), () => undefined)
 
-		store.record(a)
+		store.record(() => a)
 		await vi.advanceTimersByTimeAsync(500)
 		expect(file.writes).toBe(1)
 
-		store.record(null)
+		store.record(() => null)
 		await vi.advanceTimersByTimeAsync(500)
 		expect(file.writes).toBe(1)
 		expect(store.current()).toEqual(a)
@@ -270,7 +270,7 @@ describe("loadWindowState", () => {
 		const file = memoryFile()
 		const store = await loadWindowState(file, memoryFile(), () => undefined)
 
-		store.record(a)
+		store.record(() => a)
 		await store.saveNow(b)
 		expect(file.writes).toBe(1)
 		expect(JSON.parse(file.text() ?? "")).toEqual(b)
@@ -284,7 +284,7 @@ describe("loadWindowState", () => {
 		const file = memoryFile()
 		const store = await loadWindowState(file, memoryFile(), () => undefined)
 
-		store.record(a)
+		store.record(() => a)
 		await store.saveNow(null)
 		expect(JSON.parse(file.text() ?? "")).toEqual(a)
 	})
@@ -302,7 +302,7 @@ describe("loadWindowState", () => {
 		expect(store.unsaved()).toEqual(stateBuffer(a))
 	})
 
-	it("adopts the reread file and sets an unreadable one aside before its first write", async () => {
+	it("adopts the reread file and skips an identical write", async () => {
 		const file = memoryFile()
 		const setAside = vi.fn(() => Promise.resolve())
 		let reads = 0
@@ -334,7 +334,7 @@ describe("loadWindowState", () => {
 		const file = memoryFile()
 		const store = await loadWindowState(file, memoryFile(), () => undefined)
 
-		store.record(a)
+		store.record(() => a)
 		store.stage(null)
 		await vi.advanceTimersByTimeAsync(500)
 		expect(file.writes).toBe(0)
@@ -368,5 +368,106 @@ describe("loadWindowState", () => {
 		expect(store.unsaved()).toEqual(stateBuffer(a))
 		release()
 		await saving
+	})
+
+	it("sets a still unreadable file aside, then writes", async () => {
+		const file = memoryFile()
+		const setAside = vi.fn(() => Promise.resolve())
+
+		file.read = () => Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
+		file.setAside = setAside
+
+		const store = await loadWindowState(file, memoryFile(), () => undefined)
+
+		await store.saveNow(a)
+		expect(setAside).toHaveBeenCalledTimes(1)
+		expect(file.writes).toBe(1)
+		expect(JSON.parse(file.text() ?? "")).toEqual(a)
+	})
+
+	it("captures once, when the debounce ends", async () => {
+		const file = memoryFile()
+		const store = await loadWindowState(file, memoryFile(), () => undefined)
+		const capture = vi.fn(() => a)
+
+		for (let event = 0; event < 20; event++) {
+			store.record(capture)
+		}
+
+		expect(capture).not.toHaveBeenCalled()
+		await vi.advanceTimersByTimeAsync(500)
+		expect(capture).toHaveBeenCalledTimes(1)
+		expect(JSON.parse(file.text() ?? "")).toEqual(a)
+	})
+
+	it("warns on a capture that throws and keeps what is saved", async () => {
+		const file = memoryFile()
+		const warn = vi.fn()
+		const store = await loadWindowState(file, memoryFile(), warn)
+
+		await store.saveNow(a)
+		store.record(() => {
+			throw new TypeError("Object has been destroyed")
+		})
+		await vi.advanceTimersByTimeAsync(500)
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("TypeError"))
+		expect(file.writes).toBe(1)
+		expect(store.current()).toEqual(a)
+	})
+
+	it("unsaved runs a pending capture", async () => {
+		const store = await loadWindowState(memoryFile(), memoryFile(), () => undefined)
+
+		store.record(() => b)
+		expect(store.unsaved()).toEqual(stateBuffer(b))
+	})
+
+	it("seals the store at unsaved: queued and later writes never land", async () => {
+		const file = memoryFile()
+		const store = await loadWindowState(file, memoryFile(), () => undefined)
+		const write = file.write.bind(file)
+		let release = () => undefined as void
+
+		file.write = data =>
+			new Promise<void>(resolve => {
+				release = () => {
+					void write(data).then(resolve)
+				}
+			})
+
+		store.record(() => a)
+		await vi.advanceTimersByTimeAsync(500)
+
+		const queued = store.saveNow(b)
+
+		store.stage(a)
+		expect(store.unsaved()).toEqual(stateBuffer(a))
+		file.data = stateBuffer(a)
+		file.write = write
+		release()
+		await queued
+		await vi.advanceTimersByTimeAsync(0)
+		expect(JSON.parse(file.text() ?? "")).toEqual(a)
+
+		store.record(() => b)
+		await store.saveNow(b)
+		await vi.advanceTimersByTimeAsync(500)
+		expect(JSON.parse(file.text() ?? "")).toEqual(a)
+		expect(store.unsaved()).toBeNull()
+	})
+
+	it("removes a 3.x file kept by a failed import after the next write succeeds", async () => {
+		const file = memoryFile()
+		const write = file.write.bind(file)
+
+		file.write = () => Promise.reject(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }))
+
+		const legacy = memoryFile(Buffer.from(legacyNormal))
+		const store = await loadWindowState(file, legacy, () => undefined)
+
+		expect(legacy.data).not.toBeNull()
+		file.write = write
+		await store.saveNow(a)
+		expect(legacy.data).toBeNull()
 	})
 })
