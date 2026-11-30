@@ -11,14 +11,16 @@ const mocks = vi.hoisted(() => ({
 	sdkCall: vi.fn((..._args: unknown[]) => Promise.resolve()),
 	toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn(), loading: vi.fn(), dismiss: vi.fn(), warning: vi.fn() }),
 	getPreviewBytes: vi.fn<(scope: string | null, uuid: string) => Uint8Array | undefined>(),
-	joinPreviewBytes: vi.fn(() => Promise.resolve(undefined)),
+	joinPreviewBytes: vi.fn<(scope: string | null, uuid: string) => Promise<Uint8Array | undefined>>(() => Promise.resolve(undefined)),
 	saveDownload: vi.fn(),
 	saveBlob: vi.fn(),
 	pickFsaFile: vi.fn(),
 	startZipDownload: vi.fn(() => Promise.resolve()),
 	startNativeDownloads: vi.fn(() => Promise.resolve()),
 	pickUpload: vi.fn(),
-	toastTransferStarted: vi.fn()
+	toastTransferStarted: vi.fn(),
+	downloadBlob: vi.fn<(name: string, blob: Blob) => void>(),
+	docxConvert: { convert: vi.fn() }
 }))
 
 // Any SDK call at all is one spy: a refused action makes none.
@@ -54,6 +56,15 @@ vi.mock("@/features/transfers/lib/nativeHost", async importOriginal => ({
 	nativeTransfersAvailable: () => false,
 	startNativeDownloads: mocks.startNativeDownloads
 }))
+vi.mock("@/lib/downloadBlob", () => ({ downloadBlob: mocks.downloadBlob }))
+// The document worker, as downloadAs.test.ts fakes it: a conversion answers at once.
+vi.mock("@/features/preview/lib/docxEngine", () => ({
+	docxProtection: { open: vi.fn() },
+	docxLegacy: { open: vi.fn() },
+	docxRtf: { open: vi.fn() },
+	docxConvert: mocks.docxConvert,
+	DOCX_FONT_URLS: {}
+}))
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ transfers: { pickUpload: mocks.pickUpload } }) }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
@@ -64,6 +75,7 @@ import { startDirectoryUpload } from "@/features/drive/lib/uploadDirectory"
 import { pickNativeUpload, startNativeDrop, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
 import { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload } from "@/features/publicLinks/lib/download"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { runEntryDownload } from "@/features/archive/lib/entryDownload"
 
 const OFFLINE = "Unavailable while offline"
 
@@ -85,7 +97,8 @@ function file(name: string, uuid: UuidStr): DriveItem {
 
 const A = file("a.docx", "11111111-1111-1111-1111-111111111111")
 const B = file("b.docx", "33333333-3333-3333-3333-333333333333")
-const HELD = new Uint8Array([1, 2, 3, 4])
+// A zip's header: a .docx as far as the export's content check goes.
+const HELD = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0])
 
 function expectRefused(): void {
 	expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(OFFLINE)
@@ -140,11 +153,44 @@ describe("downloads offline", () => {
 
 		vi.clearAllMocks()
 		mocks.getPreviewBytes.mockReturnValue(HELD)
-		mocks.joinPreviewBytes.mockImplementation(() => Promise.resolve(undefined))
-		await startDownloadAs([A], "pdf", context)
+		mocks.joinPreviewBytes.mockImplementation(() => Promise.resolve(HELD))
+		mocks.docxConvert.convert.mockResolvedValue({ kind: "converted", bytes: new TextEncoder().encode("odt"), lossy: [] })
+		await startDownloadAs([A], "odt", context)
 
-		expect(mocks.toast.error).not.toHaveBeenCalledWith(OFFLINE)
-		expect(mocks.joinPreviewBytes).toHaveBeenCalled()
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+		expect(mocks.downloadBlob).toHaveBeenCalledExactlyOnceWith("a.odt", expect.any(Blob))
+		expect(mocks.sdkCall).not.toHaveBeenCalled()
+	})
+
+	it("startDownloadAs lets an editor's open session export offline, reading nothing", async () => {
+		const live = vi.fn((_format: "xlsx" | "ods", _signal: AbortSignal) =>
+			Promise.resolve({ ok: true as const, bytes: new TextEncoder().encode("ods"), lossy: [] })
+		)
+
+		await startDownloadAs([file("book.xlsx", "44444444-4444-4444-4444-444444444444")], "ods", {
+			accessMode: "authed",
+			cacheScope: "authed",
+			live
+		})
+
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+		expect(live).toHaveBeenCalledWith("ods", expect.any(AbortSignal))
+		expect(mocks.downloadBlob).toHaveBeenCalledExactlyOnceWith("book.ods", expect.any(Blob))
+		expect(mocks.joinPreviewBytes).not.toHaveBeenCalled()
+		expect(mocks.sdkCall).not.toHaveBeenCalled()
+	})
+
+	it("an archive entry's download refuses offline before its picker, adding no row", async () => {
+		const store = { add: vi.fn(), setProgress: vi.fn(), setWaitingForSlot: vi.fn(), settle: vi.fn(), remove: vi.fn() }
+		const download = vi.fn()
+		const request = {} as Parameters<typeof runEntryDownload>[1]["request"]
+
+		await expect(runEntryDownload({ download, store }, { request, password: undefined })).resolves.toEqual({ status: "success" })
+
+		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(OFFLINE)
+		expect(store.add).not.toHaveBeenCalled()
+		expect(download).not.toHaveBeenCalled()
+		expect(mocks.sdkCall).not.toHaveBeenCalled()
 	})
 })
 

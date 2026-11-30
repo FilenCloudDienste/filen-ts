@@ -140,7 +140,7 @@ describe("startUploads name conflicts", () => {
 	})
 
 	it("uploads everything as picked, asking nothing, when no listing is held or readable", async () => {
-		listDirectory.mockRejectedValue(new Error("unreadable"))
+		listDirectory.mockRejectedValueOnce(new Error("unreadable"))
 
 		await startUploads([browserFile("a.txt")], nextDir())
 

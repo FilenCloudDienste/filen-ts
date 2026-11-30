@@ -2,6 +2,7 @@ import * as Comlink from "comlink"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
 import { asErrorDTO } from "@/lib/sdk/errors"
+import { refuseOffline } from "@/lib/refuseOffline"
 import type { ArchiveEntryId } from "@filen/sdk-rs"
 import type { EntryJobParams, EntryProgress } from "@/workers/sdk.worker"
 import {
@@ -89,6 +90,11 @@ export async function runEntryDownload(
 	args: { request: EntryRequest; password: string | undefined; onVerified?: () => void }
 ): Promise<EntryDownloadOutcome> {
 	const { request, password, onVerified } = args
+
+	// The menu offers no Download offline either; refused here too, quietly a no-op past its toast.
+	if (refuseOffline()) {
+		return { status: "success" }
+	}
 
 	let save: SaveTarget
 	try {

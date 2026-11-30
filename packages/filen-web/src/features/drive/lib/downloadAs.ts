@@ -17,6 +17,7 @@ import {
 	downloadAsFormat,
 	downloadAsSource,
 	type DownloadAsFormat,
+	type DownloadAsSource,
 	type DownloadAsTarget
 } from "@/features/drive/lib/downloadAs.logic"
 import { askPassword, type DownloadAsPasswordPurpose } from "@/features/drive/lib/downloadAsPassword"
@@ -617,6 +618,30 @@ function phaseText(phase: Phase): string {
 	}
 }
 
+// The exports an editor's open session serves (its workbook, its document, its presentation) from what it holds rather
+// than the file's bytes: one rule for the routing below and for startDownloadAs' offline gate.
+function isLiveSheetTarget(source: DownloadAsSource | null, target: DownloadAsTarget): target is "xlsx" | "ods" {
+	return source === "spreadsheet" && (target === "xlsx" || target === "ods")
+}
+
+function isLiveDocumentTarget(source: DownloadAsSource | null, target: DownloadAsTarget): target is "docx" | "odt" {
+	return source === "document" && (target === "docx" || target === "odt")
+}
+
+function isLivePresentationTarget(target: DownloadAsTarget | "pdf"): target is PresentationTarget {
+	return target === "pptx" || target === "odp"
+}
+
+function servedLive(item: DriveItem, target: DownloadAsTarget, context: DownloadAsContext): boolean {
+	const source = downloadAsSource(item)
+
+	return (
+		(isLiveSheetTarget(source, target) && context.live !== undefined) ||
+		(isLiveDocumentTarget(source, target) && context.liveFile !== undefined) ||
+		(source === "presentation" && isLivePresentationTarget(target) && context.livePresentation !== undefined)
+	)
+}
+
 async function exportOne(item: DriveItem, target: DownloadAsTarget, context: DownloadAsContext, run: Run): Promise<Exported> {
 	const source = downloadAsSource(item)
 	const format = downloadAsFormat(item)
@@ -633,7 +658,7 @@ async function exportOne(item: DriveItem, target: DownloadAsTarget, context: Dow
 			: convertFailed("driveDownloadAsConvertFailed")
 	}
 
-	if (source === "spreadsheet" && (target === "xlsx" || target === "ods") && context.live !== undefined) {
+	if (isLiveSheetTarget(source, target) && context.live !== undefined) {
 		run.show({ kind: "converting" })
 
 		const answer = await abortable(context.live(target, run.signal), run.signal)
@@ -650,7 +675,7 @@ async function exportOne(item: DriveItem, target: DownloadAsTarget, context: Dow
 		return sheetConverted(answer, target)
 	}
 
-	if (source === "document" && (target === "docx" || target === "odt") && format !== null && context.liveFile !== undefined) {
+	if (isLiveDocumentTarget(source, target) && format !== null && context.liveFile !== undefined) {
 		run.show({ kind: "converting" })
 
 		let edited: EditedFile
@@ -1033,7 +1058,7 @@ async function exportPresentation(
 	context: DownloadAsContext,
 	run: Run
 ): Promise<Exported> {
-	if (target !== "pdf" && context.livePresentation !== undefined) {
+	if (isLivePresentationTarget(target) && context.livePresentation !== undefined) {
 		run.show({ kind: "converting" })
 
 		return presentationConverted(context.livePresentation(target, run.signal), target, run)
@@ -1421,8 +1446,12 @@ async function* exportFiles(
 // them, saved as the drive's Download saves several files. Call it synchronously off the click (the save picker
 // needs the gesture). Resolves once done, failed or cancelled; never rejects.
 export async function startDownloadAs(items: readonly DriveItem[], target: DownloadAsTarget, context: DownloadAsContext): Promise<void> {
-	// Offline, only files whose bytes are held whole export (an open document needs no network).
-	if (!items.every(item => getPreviewBytes(context.cacheScope, item.data.uuid) !== undefined) && refuseOffline()) {
+	// Offline, only what needs no read exports: an editor's open session, or bytes the preview holds whole.
+	const local = items.every(
+		item => servedLive(item, target, context) || getPreviewBytes(context.cacheScope, item.data.uuid) !== undefined
+	)
+
+	if (!local && refuseOffline()) {
 		return
 	}
 
