@@ -1230,6 +1230,37 @@ describe("change detection", () => {
 		expect(removed).toEqual([{ files: [...missing] }])
 	})
 
+	test("a failure recording missing copies never hides the stat error that ended Sync now", async () => {
+		const warnings: string[] = []
+		const deps = {
+			db: {
+				presentFilesPage: (after: string) =>
+					after === ""
+						? [
+								{ uuid: "a", size: 1 },
+								{ uuid: "b", size: 1 }
+							]
+						: [],
+				rootOf: () => "root",
+				setPresent: () => undefined,
+				refreshItemTotals: () => undefined,
+				transaction: () => {
+					throw new Error("disk I/O error")
+				}
+			},
+			files: {
+				holds: (uuid: string) =>
+					uuid === "a" ? Promise.resolve(false) : Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }))
+			},
+			feed: { removed: () => undefined },
+			signal: new AbortController().signal,
+			log: { info: () => undefined, warn: (message: string) => warnings.push(message) }
+		} as unknown as ReconcileDeps
+
+		await expect(verifyDisk(deps)).rejects.toThrow("denied")
+		expect(warnings).toEqual(["offline: missing copies not recorded: disk I/O error"])
+	})
+
 	test("missing() marks a copy absent and re-lists its tree", async () => {
 		const root = newDir("R")
 		const a = newFile(root.uuid, "a.txt")

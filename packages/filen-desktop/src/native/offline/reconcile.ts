@@ -1216,6 +1216,28 @@ export async function verifyDisk(deps: ReconcileDeps): Promise<void> {
 		gone.push(...missing)
 	}
 
+	// The item totals of what went missing, and the pages told.
+	function settle(): void {
+		if (gone.length > 0) {
+			db.transaction(() => {
+				for (const root of roots) {
+					db.refreshItemTotals(root)
+				}
+			})
+			deps.log.info(`offline: ${String(gone.length)} stored copies missing`)
+			feed.removed({ files: gone })
+		}
+	}
+
+	// Keeps what was found while another error is on its way: a failure here is logged, never thrown over that one.
+	function keeping(work: () => void): void {
+		try {
+			work()
+		} catch (error) {
+			deps.log.warn(`offline: missing copies not recorded: ${error instanceof Error ? error.message : String(error)}`)
+		}
+	}
+
 	try {
 		for (;;) {
 			const page = db.presentFilesPage(after, 1000)
@@ -1234,9 +1256,13 @@ export async function verifyDisk(deps: ReconcileDeps): Promise<void> {
 						missing.push(copy.uuid)
 					}
 				}
-			} finally {
-				absent(missing)
+			} catch (error) {
+				keeping(() => absent(missing))
+
+				throw error
 			}
+
+			absent(missing)
 
 			if (aborted) {
 				break
@@ -1250,15 +1276,11 @@ export async function verifyDisk(deps: ReconcileDeps): Promise<void> {
 
 			after = last.uuid
 		}
-	} finally {
-		if (gone.length > 0) {
-			db.transaction(() => {
-				for (const root of roots) {
-					db.refreshItemTotals(root)
-				}
-			})
-			deps.log.info(`offline: ${String(gone.length)} stored copies missing`)
-			feed.removed({ files: gone })
-		}
+	} catch (error) {
+		keeping(settle)
+
+		throw error
 	}
+
+	settle()
 }
