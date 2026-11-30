@@ -922,6 +922,35 @@ describe("offlineSync — standalone files", () => {
 		expect(client.getFileOptional).not.toHaveBeenCalled()
 	})
 
+	it("keeps a vanished own-cloud standalone file without a by-uuid lookup when its parent listing held an unreadable file", async () => {
+		givenFiles([
+			{
+				item: makeFileItem("file-1", "doc.txt"),
+				parent: makeNormalParent("parent-1")
+			}
+		])
+		client.listDir.mockResolvedValue({
+			dirs: [],
+			files: [
+				{
+					uuid: "file-unreadable",
+					parent: uuidParent("parent-1"),
+					meta: {
+						tag: "Encrypted",
+						inner: ["ciphertext"]
+					}
+				}
+			]
+		})
+
+		await runManualPass()
+
+		expect(vi.mocked(offline.removeItem)).not.toHaveBeenCalled()
+		expect(vi.mocked(offline.storeFile)).not.toHaveBeenCalled()
+		expect(vi.mocked(offline.renameStandaloneFile)).not.toHaveBeenCalled()
+		expect(client.getFileOptional).not.toHaveBeenCalled()
+	})
+
 	it("does not adopt across a trailing space", async () => {
 		givenFiles([
 			{

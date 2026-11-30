@@ -860,6 +860,10 @@ export class OfflineSync {
 		// (b) No name match. A degraded listing (scan errors or unreadable listed files) never
 		// deletes: an unread file may be the new version, so the copy stays for the next pass.
 		if (verdict.kind === "keep") {
+			logger.debug("offline-sync", "Kept a vanished standalone file: its parent listing is degraded", {
+				uuid: item.data.uuid
+			})
+
 			return
 		}
 
