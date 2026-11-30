@@ -340,6 +340,7 @@ export interface DesktopBridge {
 	readonly fileProvider: DesktopFileProvider
 	readonly transfers: DesktopTransfers
 	readonly offline: DesktopOffline
+	readonly openInApp: DesktopOpenInApp
 	readonly drag: DesktopDrag
 	readonly window: DesktopWindowControls
 	setTitleBarColors(colors: TitleBarColors): void

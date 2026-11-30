@@ -255,7 +255,7 @@ const UUID_KEY = '{"uuid":"'
 
 // The uuid of a file ref, for the SDK temp's name; null when the value does not name one. A wasm File serializes its
 // uuid first, read without parsing the value; any other order is parsed.
-function fileUuidOf(ref: DesktopSdkRef): string | null {
+export function fileUuidOf(ref: DesktopSdkRef): string | null {
 	if (ref.value.startsWith(UUID_KEY) && ref.value.charAt(UUID_KEY.length + 36) === '"') {
 		const uuid = ref.value.slice(UUID_KEY.length, UUID_KEY.length + 36)
 

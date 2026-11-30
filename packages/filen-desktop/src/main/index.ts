@@ -155,6 +155,7 @@ import { openCopiesRoot } from "./openInApp/open.ts"
 import { createOpenInAppAlerts } from "./openInApp/alerts.ts"
 import { readSnapshot } from "./openInApp/decide.ts"
 import { deferredJournal, JOURNAL_FILE, openJournal } from "./openInApp/journal.ts"
+import { registerOpenInAppIpc } from "./openInApp/ipc.ts"
 import { createOpenInAppService, moveIntoDirectory } from "./openInApp/service.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
@@ -918,6 +919,23 @@ async function confirmOpenCopiesSignOut(unsynced: number): Promise<boolean> {
 		detail: shellPlural("shellOpenInAppSignOutDetail", unsynced)
 	}
 	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+
+	return response === 1
+}
+
+// Asked on the window of the page that opened it, by main alone: a page cannot skip it.
+async function confirmOpenExecutable(pageId: number, name: string): Promise<boolean> {
+	const contents = webContents.fromId(pageId)
+	const window = contents === undefined ? null : BrowserWindow.fromWebContents(contents)
+	const options = {
+		type: "warning" as const,
+		buttons: [shellText("shellCancel"), shellText("shellOpenInAppExecutableOpen")],
+		defaultId: 0,
+		cancelId: 0,
+		message: shellText("shellOpenInAppExecutableTitle", { name }),
+		detail: shellText("shellOpenInAppExecutableDetail")
+	}
+	const { response } = await (window === null ? dialog.showMessageBox(options) : dialog.showMessageBox(window, options))
 
 	return response === 1
 }
@@ -1870,6 +1888,7 @@ function createWindow(): void {
 		mountsService.pageGone(contentsId)
 		transfersService.pageGone(contentsId)
 		offlineService.pageGone(contentsId)
+		openInAppService.pageGone(contentsId)
 		foregroundRendering.pageGone(contentsId)
 	})
 	window.webContents.on("destroyed", () => {
@@ -1878,6 +1897,7 @@ function createWindow(): void {
 		mountsService.pageGone(contentsId)
 		transfersService.pageGone(contentsId)
 		offlineService.pageGone(contentsId)
+		openInAppService.pageGone(contentsId)
 		dragOut.pageGone(contentsId)
 		foregroundRendering.pageGone(contentsId)
 	})
@@ -2905,6 +2925,7 @@ if (!instanceLock.held) {
 	registerMountsIpc(ipcMain, mountsService, isTrustedUrl)
 	registerTransfersIpc(ipcMain, transfersService, isTrustedUrl)
 	registerOfflineIpc(ipcMain, offlineService, isTrustedUrl)
+	registerOpenInAppIpc(ipcMain, openInAppService, isTrustedUrl, { confirmExecutable: confirmOpenExecutable })
 	registerDragOutIpc(ipcMain, dragOut, isTrustedUrl)
 	registerAssistantIpc(ipcMain, assistantService, isTrustedUrl)
 	registerFileProviderIpc(ipcMain, fileProvider, isTrustedUrl)

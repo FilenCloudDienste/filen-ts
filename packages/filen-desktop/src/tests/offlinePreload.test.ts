@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
+import type { DesktopOpenEvent } from "@filen/shared/desktop"
 import { createListenerSet } from "../preload/listenerSet.ts"
+import { createOpenInAppListeners } from "../preload/openInApp.ts"
 
 describe("listener set in the preload", () => {
 	it("the listener set subscribes once and unsubscribes with the last listener", () => {
@@ -92,5 +94,37 @@ describe("listener set in the preload", () => {
 
 		expect(first.mock.calls).toEqual([[0], [2], [3], [0], [4]])
 		expect(second.mock.calls).toEqual([[0], [4]])
+	})
+
+	it("onEvents subscribes once and unsubscribes with the last listener; the attention snapshot comes first", () => {
+		const subscribe = vi.fn()
+		const listeners = createOpenInAppListeners(subscribe)
+		const first = vi.fn()
+		const second = vi.fn()
+		const saved: DesktopOpenEvent = { t: "saved", name: "a.txt" }
+		const attention: DesktopOpenEvent = { t: "attention", entries: [] }
+
+		const offFirst = listeners.add(first)
+
+		expect(subscribe.mock.calls).toEqual([[true]])
+		// Sent before main answered the subscribe.
+		listeners.emit(saved)
+		listeners.emit(attention)
+		listeners.emit(saved)
+
+		const offSecond = listeners.add(second)
+
+		// A later listener asks main for its own list.
+		expect(subscribe.mock.calls).toEqual([[true], [true]])
+		listeners.emit(saved)
+		listeners.emit(attention)
+
+		expect(first.mock.calls).toEqual([[attention], [saved], [saved], [attention]])
+		expect(second.mock.calls).toEqual([[attention]])
+
+		offFirst()
+		expect(subscribe.mock.calls).toEqual([[true], [true]])
+		offSecond()
+		expect(subscribe.mock.calls).toEqual([[true], [true], [false]])
 	})
 })

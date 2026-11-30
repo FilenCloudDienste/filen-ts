@@ -1,4 +1,4 @@
-import type { DesktopOffline } from "@filen/shared/desktop"
+import type { DesktopOffline, DesktopOpenInApp } from "@filen/shared/desktop"
 import { describe, expect, it } from "vitest"
 import {
 	CHANNELS,
@@ -10,6 +10,8 @@ import {
 	mountsChannel,
 	OFFLINE_CALLS,
 	offlineChannel,
+	OPEN_IN_APP_CALLS,
+	openInAppChannel,
 	SYNC_CALLS,
 	syncChannel,
 	TRANSFERS_CALLS,
@@ -25,7 +27,8 @@ describe("channels", () => {
 			...FILE_PROVIDER_CALLS.map(fileProviderChannel),
 			...TRANSFERS_CALLS.map(transfersChannel),
 			...DRAG_CALLS.map(dragChannel),
-			...OFFLINE_CALLS.map(offlineChannel)
+			...OFFLINE_CALLS.map(offlineChannel),
+			...OPEN_IN_APP_CALLS.map(openInAppChannel)
 		]
 
 		expect(DRAG_CALLS).toEqual(["prepare", "begin", "release"])
@@ -49,5 +52,21 @@ describe("channels", () => {
 		expect(offlineChannel("mark")).toBe("offline:call:mark")
 		expect(CHANNELS.offlineSubscribe).toBe("offline:subscribe")
 		expect(CHANNELS.offlineEvents).toBe("offline:events")
+	})
+
+	it("OPEN_IN_APP_CALLS names every DesktopOpenInApp method but onEvents", () => {
+		const methods: Record<Exclude<keyof DesktopOpenInApp, "onEvents">, true> = {
+			open: true,
+			attention: true,
+			uploadTo: true,
+			retry: true,
+			show: true,
+			discard: true
+		}
+
+		expect([...OPEN_IN_APP_CALLS].sort()).toEqual(Object.keys(methods).sort())
+		expect(openInAppChannel("open")).toBe("openInApp:call:open")
+		expect(CHANNELS.openInAppSubscribe).toBe("openInApp:subscribe")
+		expect(CHANNELS.openInAppEvents).toBe("openInApp:events")
 	})
 })

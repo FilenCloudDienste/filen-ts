@@ -82,6 +82,11 @@ function failed(code: DesktopTransferError["code"], message: string): { ok: fals
 
 const NOT_CONFIRMED = failed("invalidItem", "executable not confirmed")
 
+// The open was refused for an executable the user has not confirmed yet: main asks, then opens again.
+export function isUnconfirmedExecutable(result: DesktopTransferResult<unknown>): boolean {
+	return !result.ok && result.error.code === NOT_CONFIRMED.error.code && result.error.message === NOT_CONFIRMED.error.message
+}
+
 // Asked before every open, whatever the page said: by the cloud name and by the name the OS opens.
 function executable(names: readonly string[], options: OpenCopyOptions): boolean {
 	return options.confirmedExecutable !== true && names.some(isExecutableName)

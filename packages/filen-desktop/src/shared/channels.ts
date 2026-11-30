@@ -4,6 +4,7 @@ import type {
 	DesktopFileProvider,
 	DesktopMounts,
 	DesktopOffline,
+	DesktopOpenInApp,
 	DesktopSessionRead,
 	DesktopSync,
 	DesktopTransfers
@@ -68,6 +69,7 @@ export const CHANNELS = {
 	offlineSubscribe: "offline:subscribe",
 	// Payload: one DesktopOfflineEvent.
 	offlineEvents: "offline:events",
+	openInAppSubscribe: "openInApp:subscribe",
 	// Payload: one DesktopOpenEvent (open in default app).
 	openInAppEvents: "openInApp:events",
 	dragSubscribe: "drag:subscribe",
@@ -188,6 +190,23 @@ export type OfflineCall = (typeof OFFLINE_CALLS)[number]
 
 export function offlineChannel(call: OfflineCall): string {
 	return `offline:call:${call}`
+}
+
+// The open-in-default-app bridge's requests, each answered on its own channel (openInAppChannel); `onEvents` is the
+// subscribe channel.
+export const OPEN_IN_APP_CALLS = [
+	"open",
+	"attention",
+	"uploadTo",
+	"retry",
+	"show",
+	"discard"
+] as const satisfies readonly (keyof DesktopOpenInApp)[]
+
+export type OpenInAppCall = (typeof OPEN_IN_APP_CALLS)[number]
+
+export function openInAppChannel(call: OpenInAppCall): string {
+	return `openInApp:call:${call}`
 }
 
 // The drag-out bridge's requests, each answered on its own channel (dragChannel); `onState` listens on dragState.

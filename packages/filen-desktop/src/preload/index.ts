@@ -12,6 +12,7 @@ import type {
 	DesktopMountsStats,
 	DesktopNotificationTarget,
 	DesktopOfflineEvent,
+	DesktopOpenEvent,
 	DesktopPlatform,
 	DesktopSyncActivity,
 	DesktopSyncOverview,
@@ -36,6 +37,8 @@ import {
 	type MountsSubscription,
 	type OfflineCall,
 	offlineChannel,
+	type OpenInAppCall,
+	openInAppChannel,
 	type SessionRead,
 	type SyncCall,
 	syncChannel,
@@ -46,6 +49,7 @@ import {
 import { createDragStates } from "./dragStates.ts"
 import { createExplorerCommandRelay } from "./explorerCommands.ts"
 import { createListenerSet } from "./listenerSet.ts"
+import { createOpenInAppListeners } from "./openInApp.ts"
 import { skippedFileIndexes } from "./skippedIndexes.ts"
 import { directoryRootOf, uploadInCalls, uploadPaths } from "./uploadPaths.ts"
 
@@ -267,6 +271,18 @@ ipcRenderer.on(CHANNELS.offlineEvents, (_event, event: DesktopOfflineEvent) => {
 
 function offlineInvoke(call: OfflineCall, ...args: unknown[]): Promise<never> {
 	return ipcRenderer.invoke(offlineChannel(call), ...args) as Promise<never>
+}
+
+const openInAppListeners = createOpenInAppListeners(on => {
+	ipcRenderer.send(CHANNELS.openInAppSubscribe, on)
+})
+
+ipcRenderer.on(CHANNELS.openInAppEvents, (_event, event: DesktopOpenEvent) => {
+	openInAppListeners.emit(event)
+})
+
+function openInAppInvoke(call: OpenInAppCall, ...args: unknown[]): Promise<never> {
+	return ipcRenderer.invoke(openInAppChannel(call), ...args) as Promise<never>
 }
 
 // Main sends drag states while the page listens, each to the page that prepared the id; it replays the live ones on
@@ -674,6 +690,24 @@ const bridge: DesktopBridge = {
 		retry: uuids => offlineInvoke("retry", uuids),
 		removeAll: () => offlineInvoke("removeAll"),
 		onEvents: callback => offlineListeners.add(callback)
+	},
+	openInApp: {
+		// Only the item's own fields: main refuses any other.
+		open: item =>
+			openInAppInvoke("open", {
+				uuid: item.uuid,
+				stableUuid: item.stableUuid,
+				name: item.name,
+				size: item.size,
+				file: item.file === null ? null : { variant: item.file.variant, value: item.file.value },
+				writable: item.writable
+			}),
+		attention: () => openInAppInvoke("attention"),
+		uploadTo: (id, parent) => openInAppInvoke("uploadTo", id, parent),
+		retry: id => openInAppInvoke("retry", id),
+		show: id => openInAppInvoke("show", id),
+		discard: id => openInAppInvoke("discard", id),
+		onEvents: callback => openInAppListeners.add(callback)
 	},
 	drag: {
 		prepare: request => dragInvoke("prepare", { items: request.items }),

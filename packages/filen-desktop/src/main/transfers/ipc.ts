@@ -21,7 +21,7 @@ function downloadItemsFit(items: DesktopDownloadItem[]): boolean {
 // Also what a drag-out prepare carries.
 export const downloadItemsSchema = itemSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX).narrow(downloadItemsFit)
 
-const parentSchema = pinned<DesktopUploadParent>()(type({ uuid: "string.uuid", ref: sdkRefSchema, "+": "reject" }))
+export const uploadParentSchema = pinned<DesktopUploadParent>()(type({ uuid: "string.uuid", ref: sdkRefSchema, "+": "reject" }))
 
 const idsSchema = transferIdSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX)
 
@@ -39,10 +39,10 @@ const CALLS: Record<TransfersCall, CheckedCall<TransfersService>> = {
 			})
 	),
 	upload: call(
-		type([absolutePathSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), parentSchema]),
+		type([absolutePathSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), uploadParentSchema]),
 		(service, _page, [paths, parent]) => service.startUpload({ paths, parent, origin: "page" })
 	),
-	pickUpload: call(type([kindSchema, parentSchema]), (service, _page, [kind, parent]) => service.pickUpload(kind, parent)),
+	pickUpload: call(type([kindSchema, uploadParentSchema]), (service, _page, [kind, parent]) => service.pickUpload(kind, parent)),
 	retry: call(type([idsSchema]), (service, _page, [ids]) => service.retry(ids)),
 	cancel: call(type([idsSchema]), (service, _page, [ids]) => {
 		service.cancel(ids)
