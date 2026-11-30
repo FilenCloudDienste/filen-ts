@@ -65,18 +65,50 @@ function same(overrides: Partial<{ uuid: string; name: string; parent: DesktopUp
 function memoryJournal(initial: JournalEntry[]) {
 	const entries = new Map(initial.map(entry => [entry.id, entry]))
 	const state: { status: JournalStatus } = { status: "ok" }
+	// While held, writes queue in order (as the real journal's serial writes) until release().
+	let held: (() => void)[] | null = null
+	const write = <T>(run: () => T): Promise<T> => {
+		if (state.status === "unreadable") {
+			return Promise.reject(codedError("journalUnreadable"))
+		}
+
+		const queue = held
+
+		return queue === null ? Promise.resolve(run()) : new Promise<T>(done => queue.push(() => done(run())))
+	}
+	const hold = () => {
+		held = []
+	}
+	const release = () => {
+		const queue = held ?? []
+
+		held = null
+
+		for (const run of queue) {
+			run()
+		}
+	}
 	const journal: OpenJournal = {
 		entries: userId => (state.status === "unreadable" ? [] : [...entries.values()].filter(entry => entry.userId === userId)),
 		all: () => (state.status === "unreadable" ? [] : [...entries.values()]),
-		put: entry => {
-			if (state.status === "unreadable") {
-				return Promise.reject(codedError("journalUnreadable"))
-			}
+		put: entry =>
+			write(() => {
+				entries.set(entry.id, entry)
+			}),
+		update: (id, change) =>
+			write(() => {
+				const existing = entries.get(id)
 
-			entries.set(entry.id, entry)
+				if (existing === undefined) {
+					return null
+				}
 
-			return Promise.resolve()
-		},
+				const next = change(existing)
+
+				entries.set(id, next)
+
+				return next
+			}),
 		remove: id => {
 			entries.delete(id)
 
@@ -87,7 +119,7 @@ function memoryJournal(initial: JournalEntry[]) {
 		reload: () => Promise.resolve(state.status !== "unreadable")
 	}
 
-	return { journal, entries, state }
+	return { journal, entries, state, hold, release }
 }
 
 interface Upload {
@@ -100,7 +132,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 	const timers: { at: number; run: () => void; cancelled: boolean }[] = []
 	const files = new Map<string, CopySnapshot>(options.files ?? (options.entries ?? []).map(entry => [entry.path, OPENED]))
 	const lstatErrors: string[] = []
-	const { journal, entries, state } = memoryJournal(options.entries ?? [])
+	const { journal, entries, state, hold, release } = memoryJournal(options.entries ?? [])
 	const watchers: { dir: string; listener: (filename: string | null) => void; onError: (error: unknown) => void; closed: boolean }[] = []
 	const uploads: Upload[] = []
 	const startResults: DesktopTransferResult<DesktopUploadStart>[] = []
@@ -297,6 +329,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		deps,
 		entries,
 		state,
+		hold,
+		release,
 		files,
 		lstatErrors,
 		uploads,
@@ -520,12 +554,12 @@ describe("open in app: saving copies back", () => {
 
 		context.write(file, V1)
 		await context.advance(SAVE_DEBOUNCE_MS)
-		const put = context.deps.journal.put
+		const update = context.deps.journal.update
 
-		context.deps.journal.put = () => Promise.reject(codedError("EIO"))
+		context.deps.journal.update = () => Promise.reject(codedError("EIO"))
 		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
 		await context.flush()
-		context.deps.journal.put = put
+		context.deps.journal.update = update
 		expect(context.entries.get("e1")?.uuid).toBe(UUID)
 
 		context.resolveResults.push({
@@ -536,6 +570,26 @@ describe("open in app: saving copies back", () => {
 		await context.advance(SAVE_DEBOUNCE_MS)
 		expect(context.freeName).not.toHaveBeenCalled()
 		expect(context.entries.get("e1")?.uuid).toBe(HEAD)
+	})
+
+	test("a lost watch landing while a saved version is written never undoes it", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.hold()
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		// The watch fails, and setting it up again fails: the entry rests idle.
+		context.failWatch.value = 1
+		context.watchError()
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.release()
+		await context.flush()
+
+		expect(context.entries.get("e1")).toMatchObject({ uuid: HEAD, uploaded: V1, state: "idle" })
+		expect(context.freeName).not.toHaveBeenCalled()
 	})
 
 	test("a confirmed absence waits while other files in the session directory change", async () => {
@@ -1384,6 +1438,19 @@ describe("open in app: startup, sweeps and sessions", () => {
 		// Only the user's Dismiss ends it.
 		expect(await context.service.discard("e1")).toEqual({ ok: true, value: null })
 		expect(context.entries.has("e1")).toBe(false)
+	})
+
+	test("two resumes at once (startup and a session change) raise one alert for a missing session directory", async () => {
+		const entry = entryOf()
+		const context = setup({ entries: [entry] })
+
+		context.missingDirs.add(path.dirname(entry.path))
+		context.files.delete(entry.path)
+		await Promise.all([context.service.resume(USER), context.service.resume(USER)])
+		await context.flush()
+
+		expect(context.raise).toHaveBeenCalledTimes(1)
+		expect(context.raise).toHaveBeenCalledWith(USER, "copyMissing", "report.docx")
 	})
 
 	test("the sweep keeps an edited-copy notice until it is dismissed", async () => {

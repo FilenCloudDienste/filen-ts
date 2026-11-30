@@ -56,6 +56,24 @@ describe("openJournal", () => {
 		expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([theirs])
 	})
 
+	test("updates queued back to back each see the one before; a missing entry is not written", async () => {
+		const file = memoryFile()
+		const journal = await openJournal(file, { warn: vi.fn() })
+
+		await journal.put(entry("a", "1"))
+
+		const [first, second, missing] = await Promise.all([
+			journal.update("a", current => ({ ...current, uuid: "33333333-3333-4333-8333-333333333333" })),
+			journal.update("a", current => ({ ...current, state: current.state === "watching" ? "idle" : current.state })),
+			journal.update("b", current => ({ ...current, state: "idle" }))
+		])
+
+		expect(first?.uuid).toBe("33333333-3333-4333-8333-333333333333")
+		expect(second).toMatchObject({ uuid: "33333333-3333-4333-8333-333333333333", state: "idle" })
+		expect(missing).toBeNull()
+		expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([second])
+	})
+
 	test("a missing journal reads as empty and is ok", async () => {
 		const file = memoryFile()
 		const warn = vi.fn()

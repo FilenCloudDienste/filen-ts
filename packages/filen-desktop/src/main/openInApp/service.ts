@@ -286,6 +286,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	// The user the last user() read named: the synchronous counts answer for them.
 	let signedIn: string | null = null
 	let sweeping: Promise<void> | null = null
+	// A resume running per user.
+	const resuming = new Map<string, Promise<void>>()
 
 	const fold = deps.platform === "linux" ? (name: string) => name.normalize("NFC") : (name: string) => name.normalize("NFC").toLowerCase()
 
@@ -339,35 +341,25 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 	}
 
-	// Writes the entry; a failed write keeps the journal as it was (the save is then repeated, never lost).
-	async function put(next: JournalEntry): Promise<boolean> {
+	// Changes the entry as the journal holds it when the write runs (a change racing another never undoes it); null when
+	// it is gone or the write failed, which keeps the journal as it was (the save is then repeated, never lost).
+	async function change(id: string, update: (entry: JournalEntry) => Partial<JournalEntry>): Promise<JournalEntry | null> {
 		const before = waiting() > 0
+		let next: JournalEntry | null
 
 		try {
-			await journal.put(next)
+			next = await journal.update(id, entry => ({ ...entry, ...update(entry) }))
 		} catch (error) {
-			log.warn(`open-in-app: entry ${next.id} not written: ${errorCode(error)}`)
+			log.warn(`open-in-app: entry ${id} not written: ${errorCode(error)}`)
 
-			return false
+			return null
 		}
 
 		if (before !== waiting() > 0) {
 			deps.demandChanged()
 		}
 
-		return true
-	}
-
-	async function change(id: string, update: (entry: JournalEntry) => Partial<JournalEntry>): Promise<JournalEntry | null> {
-		const entry = entryOf(id)
-
-		if (entry === undefined) {
-			return null
-		}
-
-		const next = { ...entry, ...update(entry) }
-
-		return (await put(next)) ? next : null
+		return next
 	}
 
 	function liveOf(entry: JournalEntry): Live {
@@ -666,14 +658,18 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		await change(entry.id, current => (current.state === "watching" || current.state === "waiting" ? { state: "idle" } : {}))
 	}
 
+	// Raised once per question: whether it is new is read from the entry as written, so two asks at once raise one alert.
 	async function ask(entry: JournalEntry, kind: DesktopOpenAttentionKind): Promise<void> {
-		const known = entry.state === "ask" && entry.attention?.kind === kind
-		const next = await change(entry.id, () => ({
-			state: "ask",
-			attention: known ? entry.attention : { kind, copyName: null, at: deps.now() }
-		}))
+		const asked = { first: false }
+		const next = await change(entry.id, current => {
+			const known = current.state === "ask" && current.attention?.kind === kind
 
-		if (next !== null && !known) {
+			asked.first = !known
+
+			return { state: "ask", attention: known ? current.attention : { kind, copyName: null, at: deps.now() } }
+		})
+
+		if (next !== null && asked.first) {
 			log.info(`open-in-app: ${entry.id} kept, asking: ${kind}`)
 			deps.alerts.raise(entry.userId, kind, entry.name)
 			emitAttention()
@@ -685,25 +681,29 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			log.info(`open-in-app: ${entry.id} waits for the network`)
 		}
 
-		const hadAttention = entry.attention !== null && isUnsavedAsk(entry)
+		const answered = { ask: false }
 
-		await change(entry.id, () => ({ state: "waiting", attention: hadAttention ? null : entry.attention }))
+		await change(entry.id, current => {
+			answered.ask = current.attention !== null && isUnsavedAsk(current)
 
-		if (hadAttention) {
+			return { state: "waiting", ...(answered.ask ? { attention: null } : {}) }
+		})
+
+		if (answered.ask) {
 			emitAttention()
 		}
 	}
 
 	// Saved, or nothing to save: watching while watched, else idle; any question about it answered.
 	async function settled(entry: JournalEntry, live: Live, update: Partial<JournalEntry>): Promise<JournalEntry | null> {
-		const hadAsk = isUnsavedAsk(entry)
-		const next = await change(entry.id, () => ({
-			state: restingState(live),
-			...(hadAsk ? { attention: null } : {}),
-			...update
-		}))
+		const answered = { ask: false }
+		const next = await change(entry.id, current => {
+			answered.ask = isUnsavedAsk(current)
 
-		if (hadAsk || update.attention !== undefined) {
+			return { state: restingState(live), ...(answered.ask ? { attention: null } : {}), ...update }
+		})
+
+		if (answered.ask || update.attention !== undefined) {
 			emitAttention()
 		}
 
@@ -1227,6 +1227,32 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 	}
 
+	async function resumeUser(userId: string): Promise<void> {
+		if ((await currentUser()) !== userId) {
+			return
+		}
+
+		// Another account's watches end: their copies wait, untouched, for that account.
+		for (const live of [...lives.values()]) {
+			if (live.userId !== userId) {
+				close(live)
+			}
+		}
+
+		if (journal.status() === "unreadable" && !(await journal.reload())) {
+			log.warn("open-in-app: journal unreadable; nothing resumed")
+
+			return
+		}
+
+		for (const entry of journal.entries(userId)) {
+			await resumeEntry(entry)
+		}
+
+		await sweepOnce(userId)
+		emitAttention()
+	}
+
 	async function forUser<T>(run: (userId: string) => Promise<DesktopTransferResult<T>>): Promise<DesktopTransferResult<T>> {
 		const userId = await currentUser()
 
@@ -1394,30 +1420,26 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 				return { ok: true, value: { watching: (lives.get(entry.id)?.watcher ?? null) !== null } }
 			}),
+		// One at a time per user (startup and a session change can ask together): a second call waits for the running one.
 		resume: async userId => {
-			if (userId === null || (await currentUser()) !== userId) {
+			if (userId === null) {
 				return
 			}
 
-			// Another account's watches end: their copies wait, untouched, for that account.
-			for (const live of [...lives.values()]) {
-				if (live.userId !== userId) {
-					close(live)
-				}
-			}
+			const running = resuming.get(userId)
 
-			if (journal.status() === "unreadable" && !(await journal.reload())) {
-				log.warn("open-in-app: journal unreadable; nothing resumed")
+			if (running !== undefined) {
+				await running
 
 				return
 			}
 
-			for (const entry of journal.entries(userId)) {
-				await resumeEntry(entry)
-			}
+			const run = resumeUser(userId).finally(() => {
+				resuming.delete(userId)
+			})
 
-			await sweepOnce(userId)
-			emitAttention()
+			resuming.set(userId, run)
+			await run
 		},
 		networkBack: retryWaiting,
 		hostRunning: retryWaiting,

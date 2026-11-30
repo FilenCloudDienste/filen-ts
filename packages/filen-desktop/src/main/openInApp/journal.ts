@@ -46,6 +46,9 @@ export interface OpenJournal {
 	all(): readonly JournalEntry[]
 	// Resolves once written; a failed write rejects and keeps the journal as it was.
 	put(entry: JournalEntry): Promise<void>
+	// Rewrites entry `id` from what the journal holds when its turn among the writes comes (never a stale read); null when
+	// there is no such entry. Rejects as put does.
+	update(id: string, change: (entry: JournalEntry) => JournalEntry): Promise<JournalEntry | null>
 	remove(id: string): Promise<void>
 	// ok; corrupt: the file did not parse, was of another version or held invalid entries (for the whole run, even once
 	// a write replaced it); unreadable: reading it failed, so nothing is known yet (no entries, and put and remove
@@ -195,7 +198,7 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 
 	// Applies `change` to a copy and writes it when it changed anything; memory follows only a written journal. An
 	// unreadable journal is read first and never written over; an unusable one is set aside before it is replaced.
-	const update = (change: (entries: Map<string, JournalEntry>) => boolean) =>
+	const apply = (change: (entries: Map<string, JournalEntry>) => boolean) =>
 		serial(async () => {
 			if (status === "unreadable") {
 				adopt(await load())
@@ -229,7 +232,7 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 		entries: userId => [...current.values()].filter(entry => entry.userId === userId),
 		all: () => [...current.values()],
 		put: entry =>
-			update(entries => {
+			apply(entries => {
 				const existing = entries.get(entry.id)
 
 				if (existing !== undefined && sameEntry(existing, entry)) {
@@ -240,7 +243,32 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 
 				return true
 			}),
-		remove: id => update(entries => entries.delete(id)),
+		update: async (id, change) => {
+			let result: JournalEntry | null = null
+
+			await apply(entries => {
+				const existing = entries.get(id)
+
+				if (existing === undefined) {
+					return false
+				}
+
+				const next = change(existing)
+
+				result = next
+
+				if (sameEntry(existing, next)) {
+					return false
+				}
+
+				entries.set(id, next)
+
+				return true
+			})
+
+			return result
+		},
+		remove: id => apply(entries => entries.delete(id)),
 		status: () => status,
 		sweepAllowed: () => status === "ok",
 		reload: () =>
@@ -298,6 +326,7 @@ export function deferredJournal(open: () => Promise<OpenJournal>, log: { warn(me
 		put: async entry => {
 			await (await opened()).put(entry)
 		},
+		update: async (id, change) => (await opened()).update(id, change),
 		remove: async id => {
 			await (await opened()).remove(id)
 		},

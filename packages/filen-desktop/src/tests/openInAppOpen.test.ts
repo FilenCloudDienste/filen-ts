@@ -43,6 +43,23 @@ function memoryJournal(initial: JournalEntry[] = []) {
 
 			return Promise.resolve()
 		},
+		update: (id, change) => {
+			if (status === "unreadable") {
+				return Promise.reject(codedError("journalUnreadable"))
+			}
+
+			const existing = entries.get(id)
+
+			if (existing === undefined) {
+				return Promise.resolve(null)
+			}
+
+			const next = change(existing)
+
+			entries.set(id, next)
+
+			return Promise.resolve(next)
+		},
 		remove: id => {
 			entries.delete(id)
 
