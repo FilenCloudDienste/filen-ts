@@ -9,6 +9,8 @@ import type { PresentationConnection } from "@filen/office/react/presentation"
 import "@/lib/i18n"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 import { presentationVerdict } from "@/features/presentation/lib/fileKind"
+import { onlineManager } from "@tanstack/react-query"
+import { PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
 
 // The viewer around an open deck: a rename or a favourite (a new item for the same file) keeps the deck's range
 // port; a wrong password is said so in the prompt; arrows in an open menu stay the menu's.
@@ -505,5 +507,50 @@ describe("presentation .pot verdict", () => {
 		expect(presentationVerdict("odp")).toBeUndefined()
 		expect(presentationVerdict("ppt")).toBe("presentationBinary")
 		expect(presentationVerdict("text")).toBe("notPresentationBinary")
+	})
+})
+
+// The read-only deck's File ▸ Download is the host's: offline it is disabled where that download needs the network
+// (an archive entry's deck), and stays enabled where it runs offline (the drive overlay).
+describe("presentation viewer Download offline", () => {
+	afterEach(() => {
+		onlineManager.setOnline(true)
+	})
+
+	async function downloadEntry(runsOffline: boolean | undefined): Promise<HTMLElement> {
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={vi.fn()}
+				runsOffline={runsOffline}
+			>
+				<PresentationViewer
+					item={deckItem()}
+					alt="deck.pptx"
+				/>
+			</PreviewDownloadableProvider>
+		)
+		await waitFor(() => {
+			expect(engine.opens).toHaveLength(1)
+		})
+		await emit(opened)
+		fireEvent.click(await screen.findByRole("button", { name: "File" }))
+
+		return screen.findByRole("menuitem", { name: "Download" })
+	}
+
+	it("is disabled offline, with the reason, where the host's download needs the network", async () => {
+		onlineManager.setOnline(false)
+
+		const entry = await downloadEntry(undefined)
+
+		expect(entry.getAttribute("aria-disabled")).toBe("true")
+		expect(entry.getAttribute("title")).toBe("Unavailable while offline")
+	})
+
+	it("stays enabled offline where the host's download runs offline", async () => {
+		onlineManager.setOnline(false)
+
+		expect((await downloadEntry(true)).getAttribute("aria-disabled")).not.toBe("true")
 	})
 })

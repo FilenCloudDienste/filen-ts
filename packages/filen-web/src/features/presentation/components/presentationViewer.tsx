@@ -47,7 +47,8 @@ import {
 	usePreviewAccessMode,
 	useProvidedPreviewOrigin,
 	usePreviewDownload,
-	usePreviewDownloadable
+	usePreviewDownloadable,
+	usePreviewDownloadOfflineBlocked
 } from "@/features/preview/lib/accessMode"
 import { DeckNotes } from "@/features/presentation/components/deckChrome"
 import { actionLabel, DEFAULT_SLIDE_SIZE, isTextField, onPageKey } from "@/features/presentation/components/deckChrome.logic"
@@ -557,9 +558,11 @@ function DeckSurface({
 	// The drive file (a public link's too) the deck is: Download as converts its session. Absent: an archive's entry.
 	item: DriveItem | undefined
 }) {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
 	const phone = usePhoneWidth()
 	const download = usePreviewDownload()
+	// Where the host's download needs the network (an archive entry's deck), offline its entry is disabled.
+	const downloadOffline = usePreviewDownloadOfflineBlocked()
 	// Download as converts the session: offered where the file may be downloaded, a public link's page too (which
 	// downloads the file itself through its own button, not the host's Download).
 	const downloadsAs = usePreviewDownloadable() && item !== undefined && deck.session !== undefined
@@ -750,7 +753,11 @@ function DeckSurface({
 					download === null && !downloadsAs ? null : (
 						<CommandFileMenu>
 							{download === null ? null : (
-								<DropdownMenuItem onClick={download}>
+								<DropdownMenuItem
+									disabled={downloadOffline}
+									title={downloadOffline ? t("common:offlineActionDisabled") : undefined}
+									onClick={download}
+								>
 									<DownloadIcon />
 									{t("previewDownloadAction")}
 								</DropdownMenuItem>
