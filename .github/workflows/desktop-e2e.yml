@@ -73,7 +73,8 @@
 # the row's menu, then its saves followed back to Filen: an atomic replace, a rename and a newer version in the cloud
 # (rclone), a save while N is cut off (offlineBlock.ts) and quit through the quit prompt, a trashed file listed under
 # Needs attention and uploaded elsewhere, and a sign-out that moves an unsaved edit to Downloads. Linux is left out: the
-# runners have no default app for xdg-open. Planned like chain D, through DEEP_TRIAL until it has passed.
+# runners have no default app for xdg-open. Planned like chain D: DEEP_READY on win-x64 and mac-arm64, DEEP_TRIAL on
+# win-arm64 until it has passed.
 #
 # Spikes (by hand only, input `spike`) answer one question each, on one entry per OS, instead of the update scenarios;
 # their findings go to the job summary and an artifact:
@@ -158,7 +159,7 @@ on:
           - release
         default: custom
       scenarios:
-        description: Comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (older is 3.0.47 -> N, by hand only when named; dragout is chain D and openinapp chain O, each in trial with depth deep and its entries in formats; a release runs update-kill always)
+        description: Comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (older is 3.0.47 -> N, by hand only when named; dragout is chain D and openinapp chain O, each nightly and at release where scripts/ci/e2ePlan.ts DEEP_READY lists it, elsewhere in trial with depth deep and its entries in formats; a release runs update-kill always)
         type: string
         default: previous,legacy
       formats:

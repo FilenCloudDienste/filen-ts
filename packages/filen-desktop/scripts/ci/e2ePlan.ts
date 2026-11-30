@@ -214,9 +214,9 @@ export interface DeepReadiness {
 }
 
 export const DEEP_READY: DeepScenarios = {
-	"win-x64-nsis": ["previous", "legacy", "dragout"],
+	"win-x64-nsis": ["previous", "legacy", "dragout", "openinapp"],
 	"win-arm64-nsis": ["previous", "legacy"],
-	"mac-arm64-dmg": ["previous", "legacy"],
+	"mac-arm64-dmg": ["previous", "legacy", "openinapp"],
 	"linux-x64-deb": ["previous", "legacy", "dragout"],
 	"linux-arm64-deb": ["previous", "legacy", "dragout"],
 	"linux-x64-AppImage": ["previous", "legacy"],
@@ -226,9 +226,8 @@ export const DEEP_READY: DeepScenarios = {
 // release runs stay on what is proven. Chains D and O move to DEEP_READY once they have passed on an entry. Chain O is
 // never on Linux: the runners have no default app for xdg-open to open its file with.
 export const DEEP_TRIAL: DeepScenarios = {
-	"win-x64-nsis": ["openinapp"],
 	"win-arm64-nsis": ["dragout", "openinapp"],
-	"mac-arm64-dmg": ["dragout", "openinapp"]
+	"mac-arm64-dmg": ["dragout"]
 }
 // The chains that need no update, seeded with the run's session, by their letter in notices.
 const SIDE_CHAINS = { dragout: "D", openinapp: "O" } as const
