@@ -2,6 +2,7 @@ import { protocol, net } from "electron"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { headersFor, type HeaderRule } from "./headers.ts"
+import { isOfflineRequest, serveOffline, type OfflineRouteDeps } from "./offline/route.ts"
 
 export interface RequestInfo {
 	method: string
@@ -18,7 +19,7 @@ const SW_PREFIX = "/sw/"
 
 // Mirrors filen-web/cloudflare/worker.ts: a navigation that matches no file gets the SPA's index.html, any other
 // miss a real 404, so a stale hashed asset is never answered with HTML.
-function isNavigation(request: RequestInfo): boolean {
+export function isNavigation(request: RequestInfo): boolean {
 	if (request.secFetchMode !== null) {
 		return request.secFetchMode === "navigate"
 	}
@@ -98,8 +99,17 @@ export function devServerUrl(requestUrl: string, devOrigin: string): string | nu
 	return pathname.startsWith(SW_PREFIX) ? null : new URL(pathname + search, devOrigin).toString()
 }
 
-export function registerDevProxy(scheme: string, devOrigin: string): void {
+function requestInfo(request: Request): RequestInfo {
+	return { method: request.method, secFetchMode: request.headers.get("sec-fetch-mode"), accept: request.headers.get("accept") ?? "" }
+}
+
+// Stored offline copies are main's to serve in development too: the dev server never sees them.
+export function registerDevProxy(scheme: string, devOrigin: string, offline: OfflineRouteDeps): void {
 	protocol.handle(scheme, request => {
+		if (isOfflineRequest(new URL(request.url).pathname)) {
+			return serveOffline(request, offline, isNavigation(requestInfo(request)))
+		}
+
 		const target = devServerUrl(request.url, devOrigin)
 
 		if (target === null) {
@@ -114,14 +124,16 @@ export function registerDevProxy(scheme: string, devOrigin: string): void {
 	})
 }
 
-export function registerAppProtocol(scheme: string, distDir: string, rules: readonly HeaderRule[]): void {
+export function registerAppProtocol(scheme: string, distDir: string, rules: readonly HeaderRule[], offline: OfflineRouteDeps): void {
 	protocol.handle(scheme, async request => {
 		const { pathname } = new URL(request.url)
-		const resolution = resolveRequest(pathname, {
-			method: request.method,
-			secFetchMode: request.headers.get("sec-fetch-mode"),
-			accept: request.headers.get("accept") ?? ""
-		})
+		const info = requestInfo(request)
+
+		if (isOfflineRequest(pathname)) {
+			return serveOffline(request, offline, isNavigation(info))
+		}
+
+		const resolution = resolveRequest(pathname, info)
 
 		if (resolution.kind === "brokenDownload") {
 			return Response.error()

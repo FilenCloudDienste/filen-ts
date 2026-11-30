@@ -148,6 +148,7 @@ import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
 import { registerOfflineIpc } from "./offline/ipc.ts"
 import { offlineRoot } from "./offline/paths.ts"
+import { nodeOfflineFs, type OfflineRouteDeps } from "./offline/route.ts"
 import { createOfflineService } from "./offline/service.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
@@ -2796,11 +2797,19 @@ if (!instanceLock.held) {
 			powerMonitor.on("lock-screen", lockNow)
 			sessionEnd.watchPowerMonitor(powerMonitor)
 
+			const offlineRoute: OfflineRouteDeps = {
+				localPath: uuid => offlineService.localPath(uuid),
+				missing: uuid => {
+					offlineService.missing(uuid)
+				},
+				...nodeOfflineFs()
+			}
+
 			// Without its headers the web app cannot run (no cross-origin isolation, no CSP), so a missing file is fatal.
 			if (webDevServer === undefined) {
-				registerAppProtocol(SCHEME, webDist, parseHeaders(readFileSync(path.join(webDist, "_headers"), "utf8")))
+				registerAppProtocol(SCHEME, webDist, parseHeaders(readFileSync(path.join(webDist, "_headers"), "utf8")), offlineRoute)
 			} else {
-				registerDevProxy(SCHEME, webDevServer)
+				registerDevProxy(SCHEME, webDevServer, offlineRoute)
 			}
 
 			// The profile's files went before ready; Chromium's own removal catches what that list does not name.
