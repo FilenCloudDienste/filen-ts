@@ -5,10 +5,10 @@ import { isExecutableName } from "@filen/shared/executables"
 import { extensionStart } from "@filen/shared/fileExtensions"
 import { localName, type LocalPlatform } from "@filen/shared/localName"
 import { isTempSessionFile } from "../../shared/tempLayout.ts"
-import { errorCode, errorMessage } from "../atomicFile.ts"
+import { errorCode } from "../atomicFile.ts"
 import type { DragTemp } from "../dragOut/temp.ts"
 import type { DownloadSettle, TransfersService } from "../transfers/service.ts"
-import { WATCH_MS } from "./decide.ts"
+import { copyState, WATCH_MS } from "./decide.ts"
 import type { CopySnapshot, JournalEntry, OpenJournal } from "./journal.ts"
 
 // Opens a drive file in the default app from a quarantined temp copy the host wrote: one session directory per copy
@@ -20,7 +20,7 @@ export const ORPHAN_MAX_AGE_MS = 7 * 86_400_000
 // MAX_PATH less its terminating NUL.
 const WIN32_MAX_PATH = 259
 
-// macOS and Linux: beside the journal in userData; Windows: under LOCALAPPDATA, never the roaming userData.
+// macOS and Linux: in userData; Windows: under LOCALAPPDATA, never the roaming userData. The journal lives in it.
 export function openCopiesRoot(options: { platform: NodeJS.Platform; userData: string; localBase: string }): string {
 	return options.platform === "win32"
 		? path.win32.join(options.localBase, "open-copies")
@@ -103,6 +103,9 @@ function executable(names: readonly string[], options: OpenCopyOptions): string 
 	return options.confirmedExecutable === true ? null : (names.find(isExecutableName) ?? null)
 }
 
+// The OS's text for a refused open can name the path: only this code reaches the page.
+const OPEN_REFUSED = failed("unknown", "openPathRefused")
+
 // Resolves with the row's settle; a refused start answers at once.
 async function download(deps: OpenCopyDeps, item: DesktopOpenItem, target: string): Promise<DesktopTransferResult<null>> {
 	let settled: (settle: DownloadSettle) => void = () => undefined
@@ -162,11 +165,15 @@ export async function openCopy(
 		return failed("unknown", "journalUnreadable")
 	}
 
-	for (const entry of journal.entries(userId)) {
-		if (entry.uuid !== item.uuid || entry.state === "stale") {
-			continue
-		}
+	// The live copy of this version first; then any copy of the file's lineage (an older version, a stale one) that holds
+	// an edit not uploaded yet: reopened rather than a second document, its edit then going up as an edited copy.
+	const exact = (entry: JournalEntry) => entry.uuid === item.uuid && entry.state !== "stale"
+	const candidates = journal
+		.entries(userId)
+		.filter(entry => exact(entry) || (item.stableUuid !== null && entry.stableUuid === item.stableUuid))
+		.sort((a, b) => Number(exact(b)) - Number(exact(a)))
 
+	for (const entry of candidates) {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			return failed("invalidItem", "not an open copy path")
 		}
@@ -179,10 +186,12 @@ export async function openCopy(
 			return failed("localDenied", errorCode(error))
 		}
 
+		// Gone on disk: left to the service, which looks at what its directory still holds.
 		if (snapshot === null) {
-			// Deleted on disk: dropped, as a save would.
-			await remove(entry.id)
+			continue
+		}
 
+		if (!exact(entry) && entry.state !== "waiting" && entry.state !== "ask" && copyState(entry, snapshot) !== "changed") {
 			continue
 		}
 
@@ -195,7 +204,7 @@ export async function openCopy(
 		// A refusal keeps the copy: it may hold an edit not uploaded yet.
 		const refused = await deps.openPath(entry.path)
 
-		return refused === "" ? { ok: true, value: entry } : failed("unknown", refused)
+		return refused === "" ? { ok: true, value: entry } : OPEN_REFUSED
 	}
 
 	const cloud = executable([item.name], options)
@@ -210,7 +219,7 @@ export async function openCopy(
 	try {
 		dir = await deps.temp.sessionDir(id)
 	} catch (error) {
-		return failed("localDenied", errorMessage(error))
+		return failed("localDenied", errorCode(error))
 	}
 
 	const target = path.join(dir, localCopyName(item.name, dir, deps.platform))
@@ -276,7 +285,7 @@ export async function openCopy(
 		await remove(id)
 		await deps.temp.deleteNow(id)
 
-		return failed("unknown", refused)
+		return OPEN_REFUSED
 	}
 
 	return { ok: true, value: entry }

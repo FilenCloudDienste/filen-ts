@@ -257,14 +257,32 @@ describe("open in app: opening a copy", () => {
 		expect(entries.get(stale.id)).toEqual(stale)
 	})
 
-	test("a copy deleted on disk is dropped and downloaded again", async () => {
+	test("a copy gone on disk is downloaded again; its entry is left for the service to settle", async () => {
 		const gone = entryOf()
 		const { deps, startDownload, entries } = setup({ entries: [gone] })
 		const entry = valueOf(await openCopy(deps, USER, item()))
 
 		expect(startDownload).toHaveBeenCalledTimes(1)
-		expect(entries.has(gone.id)).toBe(false)
+		// Files saved beside it (a Save As) stay journaled until the service looked at its directory.
+		expect(entries.get(gone.id)).toEqual(gone)
 		expect(entries.get(entry.id)).toEqual(entry)
+	})
+
+	test("re-opening a newer version while the old copy holds an unsynced edit reopens that copy", async () => {
+		const edited = entryOf({ state: "stale" })
+		const clean = entryOf({ id: "e2", sessionId: "e2", path: path.join(ROOT, "s-cln000", "report.docx") })
+		const { deps, startDownload, openPath, files } = setup({ entries: [edited], existing: [edited.path] })
+
+		files.set(edited.path, { size: 9, mtimeNs: "9000" })
+		expect(valueOf(await openCopy(deps, USER, item({ uuid: NEWER })))).toEqual(edited)
+		expect(startDownload).not.toHaveBeenCalled()
+		expect(openPath).toHaveBeenCalledWith(edited.path)
+
+		// Without an edit, the newer version opens fresh.
+		const second = setup({ entries: [clean], existing: [clean.path] })
+
+		expect(valueOf(await openCopy(second.deps, USER, item({ uuid: NEWER }))).path).not.toBe(clean.path)
+		expect(second.startDownload).toHaveBeenCalledTimes(1)
 	})
 
 	test("odd names stay one file in the session directory and keep their cloud name", async () => {
@@ -302,7 +320,7 @@ describe("open in app: opening a copy", () => {
 		expect(localCopyName(`${"a".repeat(251)}.txt`, dir, "darwin")).toBe(`${"a".repeat(251)}.txt`)
 	})
 
-	test("the temp root is under LOCALAPPDATA on Windows, beside the journal elsewhere", () => {
+	test("the temp root (with the journal) is under LOCALAPPDATA on Windows, in userData elsewhere", () => {
 		expect(openCopiesRoot({ platform: "win32", userData: "C:\\Roaming\\Filen", localBase: "C:\\Local\\Filen" })).toBe(
 			"C:\\Local\\Filen\\open-copies"
 		)
@@ -329,7 +347,8 @@ describe("open in app: opening a copy", () => {
 		const { deps, entries, deleted, files } = setup({ openPath: () => "no app for this type" })
 		const result = await openCopy(deps, USER, item())
 
-		expect(result).toEqual({ ok: false, error: { code: "unknown", message: "no app for this type" } })
+		// The OS's text can name the path: never sent to the page.
+		expect(result).toEqual({ ok: false, error: { code: "unknown", message: "openPathRefused" } })
 		expect(entries.size).toBe(0)
 		expect(deleted).toHaveLength(1)
 		expect(files.size).toBe(0)
@@ -339,7 +358,7 @@ describe("open in app: opening a copy", () => {
 		const live = entryOf({ state: "waiting" })
 		const { deps, entries, deleted } = setup({ entries: [live], existing: [live.path], openPath: () => "refused" })
 
-		expect(await openCopy(deps, USER, item())).toEqual({ ok: false, error: { code: "unknown", message: "refused" } })
+		expect(await openCopy(deps, USER, item())).toEqual({ ok: false, error: { code: "unknown", message: "openPathRefused" } })
 		expect(entries.get(live.id)).toEqual(live)
 		expect(deleted).toEqual([])
 	})
@@ -410,13 +429,13 @@ describe("open in app: opening a copy", () => {
 	})
 
 	test("a journal remove that fails is logged by id only", async () => {
-		const gone = entryOf()
-		const { deps, warnings } = setup({ entries: [gone] })
+		const { deps, warnings } = setup({ openPath: () => "/secret/path" })
 
 		deps.journal.remove = () => Promise.reject(Object.assign(new Error("/secret/path"), { code: "EIO" }))
 
-		expect((await openCopy(deps, USER, item())).ok).toBe(true)
-		expect(warnings).toEqual([`open-in-app: entry ${gone.id} not removed: EIO`])
+		expect((await openCopy(deps, USER, item())).ok).toBe(false)
+		expect(warnings).toHaveLength(1)
+		expect(warnings[0]).toMatch(/^open-in-app: entry [0-9a-f-]+ not removed: EIO$/)
 	})
 
 	test("an unreadable journal that reads again opens as usual", async () => {

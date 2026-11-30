@@ -97,7 +97,14 @@ export interface OpenInAppService {
 type UploadMode = "version" | "editedCopy" | "keepBoth"
 
 // The kinds that keep an edit not uploaded (ask); editedCopy and savedAsVersion went up.
-const UNSAVED_KINDS: ReadonlySet<DesktopOpenAttentionKind> = new Set(["fileGone", "parentGone", "storageFull", "refused", "unreadable"])
+const UNSAVED_KINDS: ReadonlySet<DesktopOpenAttentionKind> = new Set([
+	"fileGone",
+	"parentGone",
+	"storageFull",
+	"refused",
+	"unreadable",
+	"copyMissing"
+])
 
 const DONE = { ok: true, value: null } as const
 
@@ -476,30 +483,48 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		return live.watcher !== null ? "watching" : "idle"
 	}
 
-	// "all": the session directory and what is in it; "none": nothing (already removed).
-	async function deleteSession(entry: JournalEntry, session: "all" | "none"): Promise<void> {
+	// The copy goes, then its session directory only if that left it empty: a file the user saved beside the copy (a Save
+	// As) is never deleted. True once the directory is gone; false when something is left (the entry then stays, so the
+	// orphan sweep never takes it and sign-out moves it to Downloads).
+	async function deleteCopy(entry: JournalEntry): Promise<boolean> {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			log.warn(`open-in-app: ${entry.id} is not in a session directory; not deleted`)
 
-			return
+			return true
 		}
 
-		const dir = path.dirname(entry.path)
+		try {
+			await deps.rm(entry.path)
+		} catch (error) {
+			log.warn(`open-in-app: ${entry.id} copy not deleted: ${errorCode(error)}`)
 
-		if (session === "none") {
-			return
+			return false
 		}
 
-		await deps.temp.deleteNow(entry.sessionId)
-		await deps.rm(dir).catch((error: unknown) => {
-			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
-		})
+		return removeEmptySession(entry)
 	}
 
-	// The entry goes, with its session directory as `session` says.
+	// The entry goes: "all" deletes its copy first (and its directory once empty); "none" leaves the disk as it is (its
+	// directory is gone already). With files left beside the deleted copy the entry stays, idle and without a notice.
 	async function drop(entry: JournalEntry, session: "all" | "none" = "all"): Promise<void> {
 		const live = lives.get(entry.id)
 		const hadAttention = entry.attention !== null
+
+		if (session === "all" && !(await deleteCopy(entry))) {
+			const copyGone = (await deps.lstat(entry.path).catch(() => entry.opened)) === null
+
+			// The copy could not be deleted: nothing changes. It was: what is left stays under the entry.
+			if (copyGone) {
+				log.info(`open-in-app: ${entry.id} copy deleted; files beside it kept`)
+				await change(entry.id, () => ({ state: "idle", attention: null }))
+
+				if (hadAttention) {
+					emitAttention()
+				}
+			}
+
+			return
+		}
 
 		if (live !== undefined) {
 			close(live)
@@ -519,22 +544,21 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			deps.demandChanged()
 		}
 
-		await deleteSession(entry, session)
-
 		if (hadAttention) {
 			emitAttention()
 		}
 	}
 
-	// The files left in the copy's session directory; null when they cannot be listed (kept, as if some were).
-	async function sessionFiles(entry: JournalEntry): Promise<string[] | null> {
+	// The files in the copy's session directory; "missing" when the directory itself is gone; null when it cannot be
+	// listed (kept, as if some were).
+	async function sessionFiles(entry: JournalEntry): Promise<string[] | "missing" | null> {
 		const dir = path.dirname(entry.path)
 
 		try {
 			return (await deps.listDir(dir)).map(name => path.join(dir, name))
 		} catch (error) {
 			if (errorCode(error) === "ENOENT") {
-				return []
+				return "missing"
 			}
 
 			log.warn(`open-in-app: ${entry.id} session not listed: ${errorCode(error)}`)
@@ -563,6 +587,13 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	// copy coming back is a change.
 	async function vanished(entry: JournalEntry): Promise<void> {
 		const files = await sessionFiles(entry)
+
+		// Its directory gone too: kept and listed until the user dismisses it, never taken for deleted on purpose.
+		if (files === "missing") {
+			await ask(entry, "copyMissing")
+
+			return
+		}
 
 		// The directory goes first: an entry is never removed while its directory may still hold something.
 		if (files !== null && files.length === 0 && (await removeEmptySession(entry))) {
@@ -753,7 +784,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 				return
 			case "stale":
-				unwatch(live)
+				// Still watched: a later save goes up as an edited copy, and quit counts it meanwhile.
 				await change(current.id, () => ({ state: "stale" }))
 
 				return
@@ -898,7 +929,6 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		log.warn(`open-in-app: ${entry.id} uploaded version not reported and not provably the head; stale`)
-		unwatch(live)
 
 		return change(entry.id, () => ({ uploaded: before, state: "stale" }))
 	}
@@ -946,7 +976,6 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			// Not followable: further edits go up as edited copies of what it followed, never over it.
 			log.warn(`open-in-app: ${entry.id} uploaded file not reported; following the old file as stale`)
 			await change(entry.id, () => ({ uploaded: before, state: "stale", attention }))
-			unwatch(live)
 		} else {
 			await settled(entry, live, {
 				uploaded: before,
@@ -985,7 +1014,13 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		for (const entry of journal.entries(userId)) {
 			const live = lives.get(entry.id)
 
-			if ((entry.state !== "idle" && entry.state !== "stale") || now - entry.openedAt < WATCH_MS || live?.saving === true) {
+			// A notice (an edited copy, a save as a version) stays until the user dismisses it.
+			if (
+				(entry.state !== "idle" && entry.state !== "stale") ||
+				entry.attention !== null ||
+				now - entry.openedAt < WATCH_MS ||
+				live?.saving === true
+			) {
 				continue
 			}
 
@@ -1083,11 +1118,16 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		if (entry.state === "stale" || entry.state === "idle") {
+			if (entry.state === "stale" && young) {
+				watch(entry)
+			}
+
 			return
 		}
 
 		if (!young) {
-			await drop(entry)
+			// A notice stays until it is dismissed; the sweep takes the copy after that.
+			await (entry.attention === null ? drop(entry) : change(entry.id, () => ({ state: "idle" })))
 
 			return
 		}
@@ -1129,14 +1169,24 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			return [entry.path]
 		}
 
-		// Gone: what is left beside it; a directory that cannot be listed counts as an edit (never deleted unseen).
-		if (snapshot === null) {
-			return (await sessionFiles(entry)) ?? [entry.path]
+		const files = await sessionFiles(entry)
+
+		// A directory that cannot be listed or is gone counts as an edit: never deleted unseen.
+		if (files === null || files === "missing") {
+			return [entry.path]
 		}
 
-		return (syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed"
-			? [entry.path]
-			: []
+		const own = path.resolve(entry.path)
+		// Saved beside the copy (a Save As, an app's replacement): always moved.
+		const beside = files.filter(file => path.resolve(file) !== own)
+
+		if (snapshot === null) {
+			return beside
+		}
+
+		const edited = (syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed"
+
+		return edited ? [entry.path, ...beside] : beside
 	}
 
 	async function release(userId: string): Promise<void> {

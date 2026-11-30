@@ -150,11 +150,23 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 			}
 		})
 	)
-	const rm = vi.fn<OpenInAppDeps["rm"]>(() => Promise.resolve())
+	const missingDirs = new Set<string>()
+	const rm = vi.fn<OpenInAppDeps["rm"]>(target => {
+		for (const file of [...files.keys()]) {
+			if (file === target || file.startsWith(target + path.sep)) {
+				files.delete(file)
+			}
+		}
+
+		return Promise.resolve()
+	})
 	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(dir => Promise.resolve(![...files.keys()].some(file => path.dirname(file) === dir)))
 	const failWatch = { value: 0 }
 	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(paths =>
-		Promise.resolve({ dir: "/Downloads/Filen unsaved edits", moved: paths.filter(file => files.has(file)) })
+		Promise.resolve({
+			dir: "/Downloads/Filen unsaved edits",
+			moved: paths.filter(file => files.delete(file))
+		})
 	)
 	const confirmSignOut = vi.fn(() => Promise.resolve(true))
 	const raise = vi.fn()
@@ -202,7 +214,10 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		},
 		rm,
 		rmdir,
-		listDir: dir => Promise.resolve([...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))),
+		listDir: dir =>
+			missingDirs.has(dir)
+				? Promise.reject(codedError("ENOENT"))
+				: Promise.resolve([...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))),
 		moveToDownloads,
 		user: () => Promise.resolve(user.value),
 		shell: { showItemInFolder },
@@ -303,7 +318,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		write,
 		live,
 		watchError,
-		failWatch
+		failWatch,
+		missingDirs
 	}
 }
 
@@ -922,7 +938,8 @@ describe("open in app: startup, sweeps and sessions", () => {
 		const context = await resumed(setup({ entries: [old, young] }))
 
 		expect(context.entries.has("old")).toBe(false)
-		expect(context.rm).toHaveBeenCalledWith(path.join(ROOT, "s-old000"))
+		expect(context.rm).toHaveBeenCalledWith(old.path)
+		expect(context.rmdir).toHaveBeenCalledWith(path.join(ROOT, "s-old000"))
 		expect(context.live().map(watcher => watcher.dir)).toEqual([path.join(ROOT, "s-new000")])
 		expect(context.resolve).not.toHaveBeenCalled()
 
@@ -1007,7 +1024,7 @@ describe("open in app: startup, sweeps and sessions", () => {
 		await resumed(context)
 
 		expect([...context.entries.keys()].sort()).toEqual(["ask", "edited", "other", "waiting"])
-		expect(context.rm.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-idl000", "s-rdo000", "s-stl000"])
+		expect(context.rmdir.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-idl000", "s-rdo000", "s-stl000"])
 		expect(context.tempSweep).toHaveBeenCalledWith(ORPHAN_MAX_AGE_MS, expect.any(Function))
 		expect(context.entries.get("edited")?.state).toBe("waiting")
 	})
@@ -1123,7 +1140,7 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(context.moveToDownloads).toHaveBeenCalledWith([unsaved.path])
 		expect(context.notifyMoved).toHaveBeenCalledWith("/Downloads/Filen unsaved edits")
 		expect(context.entries.size).toBe(0)
-		expect(context.rm.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-abc000", "s-abc001"])
+		expect(context.rmdir.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-abc000", "s-abc001"])
 	})
 
 	test("sign-out keeps copies whose move to Downloads failed and tells where the others went", async () => {
@@ -1165,8 +1182,8 @@ describe("open in app: startup, sweeps and sessions", () => {
 
 		expect(context.moveToDownloads).not.toHaveBeenCalled()
 		expect([...context.entries.keys()]).toEqual(["t1"])
-		expect(context.rm).toHaveBeenCalledWith(path.join(ROOT, "s-ear000"))
-		expect(context.rm).toHaveBeenCalledTimes(1)
+		expect(context.rmdir).toHaveBeenCalledWith(path.join(ROOT, "s-ear000"))
+		expect(context.rmdir).toHaveBeenCalledTimes(1)
 	})
 
 	test("discard deletes the copy; dismissing an edited-copy alert keeps it", async () => {
@@ -1188,7 +1205,8 @@ describe("open in app: startup, sweeps and sessions", () => {
 
 		expect(await context.service.discard("e1")).toEqual({ ok: true, value: null })
 		expect(context.entries.has("e1")).toBe(false)
-		expect(context.rm).toHaveBeenCalledWith(path.dirname(gone.path))
+		expect(context.rm).toHaveBeenCalledWith(gone.path)
+		expect(context.rmdir).toHaveBeenCalledWith(path.dirname(gone.path))
 		expect(await context.service.attention()).toEqual([])
 
 		// Only what Needs attention lists can be discarded.
@@ -1197,5 +1215,115 @@ describe("open in app: startup, sweeps and sessions", () => {
 		context.entries.set("e3", watching)
 		expect(await context.service.discard("e3")).toMatchObject({ ok: false, error: { code: "invalidItem" } })
 		expect(context.entries.has("e3")).toBe(true)
+	})
+	test("a Save-As sibling survives the sweep, the resume drop and Discard; only the copy goes", async () => {
+		const old = NOW - 3 * DAY
+		const swept = entryOf({ state: "idle", openedAt: old })
+		const resumed_ = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001"), openedAt: old })
+		const asked = entryOf({
+			id: "e3",
+			sessionId: "e3",
+			path: copyPath("s-abc002"),
+			state: "ask",
+			attention: { kind: "fileGone", copyName: null, at: 1 }
+		})
+		const sibling = (entry: JournalEntry) => path.join(path.dirname(entry.path), "report-final.docx")
+		const context = await resumed(
+			setup({
+				entries: [swept, resumed_, asked],
+				files: [swept, resumed_, asked].flatMap(entry => [
+					[entry.path, entry === asked ? V1 : OPENED] as [string, CopySnapshot],
+					[sibling(entry), V2] as [string, CopySnapshot]
+				])
+			})
+		)
+
+		expect(await context.service.discard("e3")).toEqual({ ok: true, value: null })
+
+		for (const entry of [swept, resumed_, asked]) {
+			expect(context.files.has(entry.path)).toBe(false)
+			expect(context.files.get(sibling(entry))).toEqual(V2)
+			// Kept, so the sibling is never orphan-swept; the copy's notice is gone.
+			expect(context.entries.get(entry.id)?.attention).toBeNull()
+		}
+
+		expect(context.rm.mock.calls.map(([target]) => target).sort()).toEqual([swept.path, resumed_.path, asked.path].sort())
+		expect(await context.service.attention()).toEqual([])
+	})
+
+	test("a Save-As sibling of an unchanged copy is moved to Downloads at sign-out", async () => {
+		const entry = entryOf()
+		const sibling = path.join(path.dirname(entry.path), "report-final.docx")
+		const context = setup({
+			entries: [entry],
+			files: [
+				[entry.path, OPENED],
+				[sibling, V2]
+			]
+		})
+
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+		await context.service.signedOut(USER)()
+
+		expect(context.moveToDownloads).toHaveBeenCalledWith([sibling])
+		expect(context.entries.size).toBe(0)
+		expect(context.rmdir).toHaveBeenCalledWith(path.dirname(entry.path))
+	})
+
+	test("an entry whose session directory is missing is kept, listed and counted, never dropped", async () => {
+		const entry = entryOf({ state: "waiting" })
+		const context = setup({ entries: [entry], files: [] })
+
+		context.missingDirs.add(path.dirname(entry.path))
+		await resumed(context)
+
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "copyMissing" } })
+		expect(context.raise).toHaveBeenCalledWith("copyMissing", "report.docx")
+		expect(context.service.unsynced()).toBe(1)
+		expect(context.tempSweep.mock.calls[0]?.[1]?.(path.dirname(entry.path))).toBe(true)
+
+		await context.service.signedOut(USER)()
+		expect(context.entries.has("e1")).toBe(true)
+
+		// Only the user's Dismiss ends it.
+		expect(await context.service.discard("e1")).toEqual({ ok: true, value: null })
+		expect(context.entries.has("e1")).toBe(false)
+	})
+
+	test("the sweep keeps an edited-copy notice until it is dismissed", async () => {
+		const noticed = entryOf({
+			state: "idle",
+			openedAt: 0,
+			attention: { kind: "editedCopy", copyName: "report (edited copy).docx", at: 1 }
+		})
+		const context = await resumed(setup({ entries: [noticed] }))
+
+		expect(context.entries.has("e1")).toBe(true)
+		await context.service.discard("e1")
+		await context.service.resume(USER)
+		await context.flush()
+		expect(context.entries.has("e1")).toBe(false)
+	})
+
+	test("a stale copy stays watched: a later save goes up as an edited copy", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.resolveResults.push({
+			ok: true,
+			value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: 999, modified: 0, parent: ROOT_PARENT }
+		})
+		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
+		await context.flush()
+		expect(context.entries.get("e1")?.state).toBe("stale")
+		expect(context.live()).toHaveLength(1)
+
+		context.resolveResults.push({ ok: true, value: { verdict: "newer", uuid: HEAD, name: "report.docx", parent: ROOT_PARENT } })
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.freeName).toHaveBeenCalledWith(expect.objectContaining({ style: "editedCopy" }))
 	})
 })

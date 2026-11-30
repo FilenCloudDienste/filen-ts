@@ -863,14 +863,13 @@ const openInAppTemp = createDragTemp({
 	log: { warn }
 })
 
-// <userData>/open-copies/journal.json, owner-only (on macOS and Linux the copies' root itself).
+// journal.json beside the copies in their root, owner-only: <userData>/open-copies on macOS and Linux, under LOCALAPPDATA on
+// Windows, so a roaming profile never carries entries for copies another machine holds.
 const openInAppJournal = deferredJournal(
 	async () => {
-		const dir = path.join(userDataPath, "open-copies")
+		await mkdir(openCopiesDir, { recursive: true, mode: 0o700 })
 
-		await mkdir(dir, { recursive: true, mode: 0o700 })
-
-		return openJournal(atomicFile(path.join(dir, JOURNAL_FILE)), { warn })
+		return openJournal(atomicFile(path.join(openCopiesDir, JOURNAL_FILE)), { warn })
 	},
 	{ warn }
 )

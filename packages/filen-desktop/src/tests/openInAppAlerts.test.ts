@@ -95,7 +95,26 @@ describe("open in app: alerts", () => {
 
 		alerts.raise("fileGone", "a.docx")
 		advance(ALERT_BATCH_MS)
-		expect(shown[1]?.body).toBe("1 edited file could not be saved to Filen. Open Filen to choose what to do.")
+		// One edit alone reads as its Needs attention entry does.
+		expect(shown[1]?.body).toBe("a.docx was removed from Filen. Your edits are kept on this device.")
+	})
+
+	test("one edit alone is worded as its Needs attention entry, per kind", () => {
+		const bodies: [Parameters<ReturnType<typeof setup>["alerts"]["raise"]>[0], string][] = [
+			["parentGone", "The directory of a.docx was removed from Filen. Your edits are kept on this device."],
+			["storageFull", "a.docx could not be saved: your storage is full."],
+			["refused", "a.docx could not be saved to Filen."],
+			["unreadable", "a.docx could not be read in Filen. Your edits are kept on this device."],
+			["copyMissing", "The copy of a.docx on this device can no longer be found, so edits not yet saved to Filen can't be saved."]
+		]
+
+		for (const [kind, body] of bodies) {
+			const { alerts, shown, advance } = setup()
+
+			alerts.raise(kind, "a.docx")
+			advance(ALERT_BATCH_MS)
+			expect(shown[0]?.body).toBe(body)
+		}
 	})
 
 	test("a batch says which edits went up as copies and which need the user", () => {

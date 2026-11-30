@@ -1,4 +1,5 @@
 import type { DesktopOpenAttentionKind } from "@filen/shared/desktop"
+import type { DesktopShellStringKey } from "@filen/shared/desktopShellStrings"
 import type { shellPlural, shellText } from "../shellStrings.ts"
 
 // The OS notifications open-in-app raises for edits that need the user: gathered for 10 s, at most one a minute, shown
@@ -22,6 +23,20 @@ export interface OpenInAppAlertsDeps {
 	setTimer(run: () => void, ms: number): () => void
 	text: typeof shellText
 	plural: typeof shellPlural
+}
+
+// One edit that needs the user, worded as its Needs attention entry.
+const SINGLE_BODIES = {
+	fileGone: "shellOpenInAppFileGoneBody",
+	parentGone: "shellOpenInAppParentGoneBody",
+	storageFull: "shellOpenInAppStorageFullBody",
+	refused: "shellOpenInAppRefusedBody",
+	unreadable: "shellOpenInAppUnreadableBody",
+	copyMissing: "shellOpenInAppCopyMissingBody"
+} as const satisfies Partial<Record<DesktopOpenAttentionKind, DesktopShellStringKey>>
+
+function singleBody(kind: DesktopOpenAttentionKind): DesktopShellStringKey | null {
+	return kind in SINGLE_BODIES ? SINGLE_BODIES[kind as keyof typeof SINGLE_BODIES] : null
 }
 
 interface Raised {
@@ -54,13 +69,16 @@ export function createOpenInAppAlerts(deps: OpenInAppAlertsDeps): OpenInAppAlert
 		const copies = pending.filter(raised => raised.kind === "editedCopy").length
 		const unsaved = pending.length - copies
 		// The edits that went up as copies first, then those that wait for the user.
+		const single = pending.length === 1 && first !== undefined ? singleBody(first.kind) : null
 		const body =
 			pending.length === 1 && first?.kind === "editedCopy" && first.copyName !== null
 				? deps.text("shellOpenInAppEditedCopyBody", { name: first.name, copyName: first.copyName })
-				: [
-						...(copies > 0 ? [deps.plural("shellOpenInAppEditedCopiesBody", copies)] : []),
-						...(unsaved > 0 ? [deps.plural("shellOpenInAppAttentionBody", unsaved)] : [])
-					].join(" ")
+				: single !== null && first !== undefined
+					? deps.text(single, { name: first.name })
+					: [
+							...(copies > 0 ? [deps.plural("shellOpenInAppEditedCopiesBody", copies)] : []),
+							...(unsaved > 0 ? [deps.plural("shellOpenInAppAttentionBody", unsaved)] : [])
+						].join(" ")
 
 		lastShown = now
 		pending.length = 0

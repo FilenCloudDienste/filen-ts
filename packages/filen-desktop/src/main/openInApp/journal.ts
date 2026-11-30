@@ -5,7 +5,7 @@ import { pinned } from "../../shared/schema.ts"
 import { serialQueue } from "../../shared/serial.ts"
 import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 
-// The open copies main watches or still owes the cloud, across restarts: `<userData>/open-copies/journal.json`. Each
+// The open copies main watches or still owes the cloud, across restarts: `journal.json` in the open-copies root. Each
 // entry belongs to the user who opened it and is acted on only while that user is signed in. Read once, served from
 // memory, written only when an entry changes.
 
@@ -67,7 +67,16 @@ const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs:
 
 const attentionSchema = pinned<JournalAttention>()(
 	type({
-		kind: type.enumerated("fileGone", "parentGone", "storageFull", "refused", "unreadable", "copyMissing", "editedCopy", "savedAsVersion"),
+		kind: type.enumerated(
+			"fileGone",
+			"parentGone",
+			"storageFull",
+			"refused",
+			"unreadable",
+			"copyMissing",
+			"editedCopy",
+			"savedAsVersion"
+		),
 		copyName: type("0 < string <= 1024").or("null"),
 		at: countSchema,
 		"+": "delete"
