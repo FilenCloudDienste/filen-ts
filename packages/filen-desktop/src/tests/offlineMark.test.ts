@@ -6,10 +6,18 @@ import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import type { File } from "@filen/sdk-rs"
 import type { DesktopTransferError, DesktopTransferOutcome } from "@filen/shared/desktop"
+import { type } from "arktype"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { createOfflineEngine, type OfflineEngine } from "../native/offline/engine.ts"
 import { createOfflineFeed } from "../native/offline/feed.ts"
-import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
+import {
+	type FromNative,
+	type NativeOfflineMessage,
+	type NativeOpArgs,
+	type NativeTransferEvent,
+	OFFLINE_OPS,
+	TEXT_MAX
+} from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir, offlinePartPath, offlineStagingDir } from "../shared/offlineLayout.ts"
 import { fakeSdk, sdkError, sdkErrorValue } from "./nativeFakes.ts"
 import {
@@ -712,6 +720,42 @@ describe("reads", () => {
 		expect(offline.list(randomUUID())).toBeNull()
 		expect(offline.list(top.uuid)).toBeNull()
 		expect(sync.calls.length + transfers.calls.length).toBe(calls)
+	})
+
+	test("a pre-1970 time and an over-long name reach main as a valid listing", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const name = `${"n".repeat(5_000)}.txt`
+		const old = remoteFile(root, "old.txt")
+		const long = remoteFile(root, name)
+		const sub = napiDir(randomUUID(), { parent: root, name: "sub" })
+
+		for (const file of [old, long]) {
+			if (file.meta.tag === "Decoded") {
+				file.meta.inner[0].modified = -86_400_000n
+				file.meta.inner[0].created = 2n ** 63n - 1n
+			}
+		}
+
+		sub.timestamp = -1n
+		sync.listings.set(root, listingOf([old, { file: long, path: "long.txt" }], [sub]))
+
+		const item = dirItem(root, "Root")
+
+		offline.mark([item])
+		await settled(item.id)
+
+		const entries = offline.list(root) ?? []
+		const reply = OFFLINE_OPS.offlineList.result({ entries })
+
+		expect(reply).not.toBeInstanceOf(type.errors)
+		expect(entries).toHaveLength(3)
+		expect(entries.find(entry => entry.uuid === old.uuid)).toMatchObject({ lastModified: null, created: null })
+		expect(entries.find(entry => entry.uuid === long.uuid)?.name).toHaveLength(TEXT_MAX)
+		expect(entries.find(entry => entry.uuid === sub.uuid)?.timestamp).toBe(0)
+		// The store keeps the whole name, so search still finds it by its end.
+		expect(offline.search("n.txt", 10).map(entry => entry.uuid)).toEqual([long.uuid])
+		expect(OFFLINE_OPS.offlineItems.result({ items: offline.items() })).not.toBeInstanceOf(type.errors)
 	})
 
 	test("search matches an NFC-lowercased substring and honours the limit", async () => {

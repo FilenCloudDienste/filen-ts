@@ -3,8 +3,9 @@ import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineMarkItem } 
 import { nameCollisionKey } from "@filen/shared/offlineRules"
 import { SdkShapeError, ubrnOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
+import { TEXT_MAX } from "../../shared/nativeProtocol.ts"
 import type { OfflineEntryRow, OfflineItemRow, OfflineKind, OfflineScope } from "./db.ts"
-import { decodedDirMeta, decodedFileMeta, parentUuidOf, wasmColor } from "./events.ts"
+import { decodedDirMeta, decodedFileMeta, napiTime, parentUuidOf, wasmColor } from "./events.ts"
 
 // SDK values as the store's rows: plain metadata only, never a key. Sizes and times become numbers here.
 
@@ -67,9 +68,9 @@ function fileEntry(
 		path,
 		size: Number(size),
 		mime: decoded?.mime ?? null,
-		lastModified: decoded === null ? null : Number(decoded.modified),
-		created: decoded?.created === undefined ? null : Number(decoded.created),
-		timestamp: Number(timestamp),
+		lastModified: decoded === null ? null : napiTime(decoded.modified),
+		created: decoded?.created === undefined ? null : napiTime(decoded.created),
+		timestamp: napiTime(timestamp) ?? 0,
 		color: null,
 		stableUuid,
 		present: false
@@ -101,8 +102,8 @@ function dirEntry(
 		size: 0,
 		mime: null,
 		lastModified: null,
-		created: decoded?.created === undefined ? null : Number(decoded.created),
-		timestamp: Number(dir.timestamp),
+		created: decoded?.created === undefined ? null : napiTime(decoded.created),
+		timestamp: napiTime(dir.timestamp) ?? 0,
 		color: wasmColor(dir.color),
 		stableUuid: null,
 		present: false
@@ -337,12 +338,29 @@ export function contextDir(context: string): Napi.AnyDirWithContext {
 	return parseEnvelope(context) as Napi.AnyDirWithContext
 }
 
+// The longest path an entry carries to main.
+const PATH_MAX = 32767
+
+function clipped(text: string, max: number): string {
+	return text.length > max ? text.slice(0, max) : text
+}
+
+function clippedOrNull(text: string | null): string | null {
+	return text === null ? null : clipped(text, TEXT_MAX)
+}
+
+// A stored time main's protocol carries: a whole number from 0 up to the largest exact one, else unknown.
+function protocolTime(value: number | null): number | null {
+	return value !== null && value >= 0 && Number.isSafeInteger(value) ? value : null
+}
+
+// Rows as main's protocol carries them: text clipped to its limits (the store keeps it whole, for the name key).
 export function offlineItemOf(row: OfflineItemRow): DesktopOfflineItem {
 	return {
 		uuid: row.uuid,
 		kind: row.kind,
 		scope: row.scope,
-		name: row.name,
+		name: clipped(row.name, TEXT_MAX),
 		parentUuid: row.parentUuid,
 		markedAt: row.markedAt,
 		state: row.state,
@@ -360,14 +378,14 @@ export function offlineEntryOf(row: OfflineEntryRow): DesktopOfflineEntry {
 		root: row.root,
 		parentUuid: row.parent,
 		kind: row.kind,
-		name: row.name,
-		path: row.path,
+		name: clipped(row.name, TEXT_MAX),
+		path: clipped(row.path, PATH_MAX),
 		size: row.size,
-		mime: row.mime,
-		lastModified: row.lastModified,
-		created: row.created,
-		timestamp: row.timestamp,
-		color: row.color,
+		mime: clippedOrNull(row.mime),
+		lastModified: protocolTime(row.lastModified),
+		created: protocolTime(row.created),
+		timestamp: protocolTime(row.timestamp) ?? 0,
+		color: clippedOrNull(row.color),
 		stableUuid: row.stableUuid,
 		stored: row.kind === "directory" || row.present
 	}

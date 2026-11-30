@@ -271,7 +271,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 
 			// A store that cannot open (a newer schema, a failed migration) answers hostUnavailable for this run, wiping
 			// nothing.
-			offline = { engine: store, ops: offlineOps(store, store.start()), sdk: offlineClients.sdk }
+			offline = { engine: store, ops: offlineOps(store, store.start(), log), sdk: offlineClients.sdk }
 		}
 
 		const bindings = transferBindings(addon, clients.transfers)

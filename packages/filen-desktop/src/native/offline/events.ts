@@ -27,7 +27,15 @@ export const OFFLINE_EVENT_TYPES: readonly string[] = [
 	"reconnecting"
 ]
 
-export type DriveMetaPatch = { name?: string; mime?: string; lastModified?: number; created?: number; color?: string }
+export type DriveMetaPatch = { name?: string; mime?: string; lastModified?: number | null; created?: number | null; color?: string }
+
+const TIME_MAX = BigInt(Number.MAX_SAFE_INTEGER)
+
+// A napi time as a number. Napi times are signed and 64-bit: one before 1970 or past what a number holds exactly is
+// unknown (null), never a value main's protocol refuses.
+export function napiTime(value: bigint): number | null {
+	return value >= 0n && value <= TIME_MAX ? Number(value) : null
+}
 
 // What a drive event asks of the offline store.
 // items: directories whose children changed (`parents`, a move's destination; meant to be handled before `uuids`) and
@@ -107,10 +115,10 @@ export function touchOf(event: Napi.DriveEvent): DriveTouch {
 				return items(null, [uuid], null)
 			}
 
-			const patch: DriveMetaPatch = { name: meta.name, mime: meta.mime, lastModified: Number(meta.modified) }
+			const patch: DriveMetaPatch = { name: meta.name, mime: meta.mime, lastModified: napiTime(meta.modified) }
 
 			if (meta.created !== undefined) {
-				patch.created = Number(meta.created)
+				patch.created = napiTime(meta.created)
 			}
 
 			return { kind: "meta", uuid, patch }
@@ -138,7 +146,7 @@ export function touchOf(event: Napi.DriveEvent): DriveTouch {
 			const patch: DriveMetaPatch = { name: decoded.name }
 
 			if (decoded.created !== undefined) {
-				patch.created = Number(decoded.created)
+				patch.created = napiTime(decoded.created)
 			}
 
 			return { kind: "meta", uuid, patch }
