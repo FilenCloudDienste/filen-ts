@@ -45,6 +45,9 @@ export interface PairRuntime {
 	// offline until it plans.
 	retryingOffline: boolean
 	refused: DesktopSyncRefusal | null
+	// The pair's cloud directory was deleted or trashed. The engine keeps retrying it, so only a pass that succeeds
+	// (after a restore from the trash) clears it; a failed or offline retry keeps it.
+	rootDeleted: boolean
 	// A pass ended since the host started: until then a watch's clean status is its start's, not a pass's.
 	passEnded: boolean
 }
@@ -71,6 +74,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassErrorKind),
 		retryingOffline: false,
 		refused: null,
+		rootDeleted: false,
 		passEnded: false
 	}
 }
@@ -334,6 +338,11 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.lastError = report.passError === undefined ? null : clip(report.passError)
 				runtime.halted = passHalt(sdk, report)
 				runtime.refused = refusal(sdk, report.refused)
+
+				if (report.passError === undefined) {
+					runtime.rootDeleted = false
+				}
+
 				// A report's conflicts are the ones its pass planned: none for a pass that read nothing (paused, a
 				// wake with nothing announced), so not the count held. The host reads that one after it. Its list keeps
 				// the first 1000 unsyncable paths; its counts cover them all.
@@ -429,7 +438,7 @@ export function runtimeOf(sdk: NativeSdk, info: SyncPairInfo, runtime: PairRunti
 		issues: runtime.issues,
 		degraded: runtime.degraded,
 		stage: runtime.stage,
-		halted: runtime.halted,
+		halted: runtime.rootDeleted ? "remoteRootDeleted" : runtime.halted,
 		refused: runtime.refused
 	}
 }
@@ -441,6 +450,7 @@ function needsAttention(runtime: PairRuntime): boolean {
 	const offline = runtime.halted === "offline"
 
 	return (
+		runtime.rootDeleted ||
 		(runtime.lastError !== null && !offline) ||
 		runtime.refused !== null ||
 		issues.conflicts + issues.heldDeletions + issues.unsyncable + (offline ? 0 : issues.failed) > 0
@@ -454,6 +464,8 @@ export interface RuntimeFeed {
 	// How many conflicts the engine holds for the pair, as listConflicts counts them.
 	conflicts(pairId: string, total: number): void
 	events(events: readonly SyncPassEvent[]): void
+	// The cache's SyncRootsDeleted: the unpaused pairs syncing one of these cloud directories show it deleted.
+	rootsDeleted(roots: readonly string[]): void
 	watchStatus(pairId: bigint, status: WatchStatus): void
 	subscribe(on: boolean): void
 	stop(): void
@@ -635,6 +647,23 @@ export function createRuntimeFeed(
 			}
 
 			if (reduced.changed) {
+				dirty = true
+				schedule()
+			}
+		},
+		rootsDeleted: roots => {
+			const deleted = new Set(roots.map(root => root.toLowerCase()))
+			let marked = false
+
+			// A paused pair runs no pass that would clear it.
+			for (const [pairId, info] of infos) {
+				if (!info.paused && deleted.has(info.remoteRoot.toLowerCase())) {
+					runtimeFor(pairId).rootDeleted = true
+					marked = true
+				}
+			}
+
+			if (marked) {
 				dirty = true
 				schedule()
 			}

@@ -365,7 +365,8 @@ export type DesktopSyncHostState =
 
 // `preparing`: a pair moved from the previous app, waiting for the cloud directory to be read before it starts.
 // `waitingForCloud`: a pass waits for the cloud directory's listing; `indexing`: a pass reads the local directory;
-// `offline`: the last pass could not reach the server.
+// `offline`: the last pass could not reach the server; `remoteRootDeleted`: the pair's cloud directory was deleted or
+// trashed, it syncs again once the directory is restored.
 export type DesktopSyncPhase =
 	| "idle"
 	| "syncing"
@@ -378,6 +379,7 @@ export type DesktopSyncPhase =
 	| "waitingForCloud"
 	| "indexing"
 	| "offline"
+	| "remoteRootDeleted"
 
 // Why the engine refused for good a pair it had to add (a migrated one, or one a baseline reset lost): the local
 // directory cannot be a root, the cloud directory is gone, or the pair overlaps another one on this device or in the
@@ -416,8 +418,9 @@ export type DesktopSyncHoldAction = "retry" | "startAnyway"
 export type DesktopSyncInfoNotice = "localTrashNowOn"
 
 // Why a pass held back part of its work: a side out of room, the server out of reach, or its certificate not
-// verified (`certificateUnverified`: an intercepting proxy, or a CA the system does not trust).
-export type DesktopSyncHalt = "localStorageFull" | "remoteStorageFull" | "offline" | "certificateUnverified"
+// verified (`certificateUnverified`: an intercepting proxy, or a CA the system does not trust). `remoteRootDeleted`:
+// the pair's cloud directory was deleted or trashed; the engine keeps retrying and syncs again once it is restored.
+export type DesktopSyncHalt = "localStorageFull" | "remoteStorageFull" | "offline" | "certificateUnverified" | "remoteRootDeleted"
 
 // What a pass does before it starts: waits for the cloud listing, or reads the local directory. The "to hash" figures
 // grow as the read goes.

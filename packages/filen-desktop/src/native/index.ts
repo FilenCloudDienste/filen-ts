@@ -280,7 +280,9 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			},
 			onUnreachable: reachability.lost
 		})
-		const convergence = createConvergence()
+		const convergence = createConvergence(roots => {
+			runtime.rootsDeleted(roots)
+		})
 
 		feed = runtime
 		runtime.subscribe(subscribed)

@@ -8,7 +8,7 @@ import {
 	reduceWatchStatus,
 	type PairRuntime
 } from "../native/reducer.ts"
-import { DIVERGED, fakeSdk, pairInfo, passEvent, report } from "./nativeFakes.ts"
+import { DIVERGED, fakeSdk, pairInfo, passEvent, REMOTE_ROOT, report } from "./nativeFakes.ts"
 
 beforeEach(() => {
 	vi.useFakeTimers()
@@ -767,5 +767,67 @@ describe("reaching the server again", () => {
 
 		runtime.events([online()])
 		expect(onReachable).toHaveBeenCalledOnce()
+	})
+})
+
+describe("a deleted cloud directory", () => {
+	const failed = (kind: number) => passEvent({ tag: "PassFailed", inner: { error: "registering sync root", kind } })
+
+	it("shows a pair whose cloud directory was deleted, asking for attention", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.rootsDeleted([REMOTE_ROOT.toUpperCase()])
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+	})
+
+	it("keeps a deleted root through offline retries until a pass completes", async () => {
+		const { runtime, of } = feed()
+		const shows = async (halted: string | null) => {
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted }] })
+		}
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.rootsDeleted([REMOTE_ROOT])
+		runtime.events([failed(fakeSdk.ErrorKind.Reqwest)])
+		await shows("remoteRootDeleted")
+
+		runtime.events([passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } })])
+		await shows("remoteRootDeleted")
+
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await shows("remoteRootDeleted")
+
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ passError: "x" }) } })])
+		await shows("remoteRootDeleted")
+
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
+		await shows(null)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+	})
+
+	it("ignores deleted roots no pair syncs, and a paused pair's", async () => {
+		const other = feed()
+
+		other.runtime.setPairs([pairInfo()])
+		other.runtime.subscribe(true)
+		other.runtime.rootsDeleted(["11111111-2222-4333-8444-555555555555"])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(other.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null }] })
+
+		const paused = feed()
+
+		paused.runtime.setPairs([pairInfo({ paused: true })])
+		paused.runtime.subscribe(true)
+		paused.runtime.rootsDeleted([REMOTE_ROOT])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(paused.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null }] })
 	})
 })

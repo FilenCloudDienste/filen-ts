@@ -9,8 +9,9 @@ export interface Convergence extends CacheStatusListener {
 }
 
 // Which remote roots the cache has converged on, from its status messages. Resyncs run one at a time, so a Finished
-// belongs to the Started before it. Delivery is best-effort: every message is read as a snapshot.
-export function createConvergence(): Convergence {
+// belongs to the Started before it. Delivery is best-effort: every message is read as a snapshot. `onRootsDeleted`
+// hears every SyncRootsDeleted, after its waiters settled.
+export function createConvergence(onRootsDeleted?: (roots: readonly string[]) => void): Convergence {
 	const converged = new Set<string>()
 	let resyncing: readonly string[] = []
 	const waiters = new Map<string, Set<(converged: boolean) => void>>()
@@ -33,6 +34,8 @@ export function createConvergence(): Convergence {
 				converged.delete(root)
 				settle(root, false)
 			}
+
+			onRootsDeleted?.(message.inner.roots)
 
 			return
 		}

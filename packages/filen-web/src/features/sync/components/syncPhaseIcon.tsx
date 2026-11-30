@@ -3,6 +3,7 @@ import {
 	CircleAlertIcon,
 	CircleCheckIcon,
 	CirclePauseIcon,
+	CloudAlertIcon,
 	CloudOffIcon,
 	CloudDownloadIcon,
 	FolderSearchIcon,
@@ -26,7 +27,8 @@ const PHASE_ICON: Record<DesktopSyncPhase, { icon: typeof BanIcon; className: st
 	error: { icon: CircleAlertIcon, className: "text-destructive" },
 	waitingForCloud: { icon: CloudDownloadIcon, className: "text-muted-foreground" },
 	indexing: { icon: FolderSearchIcon, className: "text-primary" },
-	offline: { icon: CloudOffIcon, className: "text-muted-foreground" }
+	offline: { icon: CloudOffIcon, className: "text-muted-foreground" },
+	remoteRootDeleted: { icon: CloudAlertIcon, className: "text-warning-foreground" }
 }
 
 // A pair's phase at a glance. An idle pair with open issues shows the warning instead of the check: it is up to

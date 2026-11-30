@@ -13,7 +13,8 @@ import { stripVerbatim, stripVerbatimIn } from "./localRoot.ts"
 const NO_ISSUES = { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 }
 const NOT_DEGRADED = { local: false, remote: false }
 
-// What needs the user first wins: review, then an unreachable server, a failing pair, then activity.
+// What needs the user first wins: review, then a deleted cloud directory, an unreachable server, a failing pair, then
+// activity.
 function phaseOf(pair: ShellPair, live: NativePairRuntime | undefined, paused: boolean): DesktopSyncPhase {
 	if (pair.state !== "active") {
 		return pair.state
@@ -21,6 +22,11 @@ function phaseOf(pair: ShellPair, live: NativePairRuntime | undefined, paused: b
 
 	if (live === undefined) {
 		return paused ? "paused" : "idle"
+	}
+
+	// Before offline, a pause and a pass: the engine's retry passes keep running until the directory is restored.
+	if (live.halted === "remoteRootDeleted") {
+		return "remoteRootDeleted"
 	}
 
 	// A pass that tries the server again shows as syncing.

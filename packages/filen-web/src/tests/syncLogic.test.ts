@@ -33,6 +33,7 @@ import {
 	MODE_SHORT_KEY,
 	modeChangeNeedsBacklog,
 	MODES,
+	pairNeedsAttention,
 	pathBasename,
 	pathParent,
 	PHASE_KEY,
@@ -167,7 +168,8 @@ describe("sync copy", () => {
 			"error",
 			"waitingForCloud",
 			"indexing",
-			"offline"
+			"offline",
+			"remoteRootDeleted"
 		])
 		expectAllKeysExist(MODE_KEY, [...MODES])
 		expectAllKeysExist(MODE_DESCRIPTION_KEY, [...MODES])
@@ -182,7 +184,7 @@ describe("sync copy", () => {
 		])
 		expectAllKeysExist(HOLD_KEY, ["ruleFileUnwritable", "ruleFileUndecodable", "driveRoot", "cloudListingSlow"])
 		expectAllKeysExist(INFO_NOTICE_KEY, ["localTrashNowOn"])
-		expectAllKeysExist(HALT_KEY, ["localStorageFull", "remoteStorageFull", "offline", "certificateUnverified"])
+		expectAllKeysExist(HALT_KEY, ["localStorageFull", "remoteStorageFull", "offline", "certificateUnverified", "remoteRootDeleted"])
 		expectAllKeysExist(SCAN_GAP_KEY, ["unreadable", "changedDuringScan", "nonUtf8Name"])
 		expectAllKeysExist(SYNC_FINDING_KEY, ["uploads", "downloads", "conflicts", "heldDeletions", "refused", "unconverged", "overwrites"])
 		expectAllKeysExist(HELD_REASON_KEY, [
@@ -270,6 +272,7 @@ describe("aggregateSyncState", () => {
 		expect(aggregateSyncState(overview([syncing, conflicted]))).toBe("attention")
 		expect(aggregateSyncState(overview([{ ...PAIR, phase: "review" }]))).toBe("attention")
 		expect(aggregateSyncState(overview([PAIR], { state: "failed", reason: "keychainLocked" }))).toBe("attention")
+		expect(pairNeedsAttention({ ...PAIR, phase: "remoteRootDeleted", halted: "remoteRootDeleted" })).toBe(true)
 	})
 
 	it("is idle for paused, up-to-date and offline pairs", () => {

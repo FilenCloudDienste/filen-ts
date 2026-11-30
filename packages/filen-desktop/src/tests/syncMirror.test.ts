@@ -149,6 +149,11 @@ describe("mergeOverview", () => {
 
 		expect(phase(shellPair({ state: "review" }), { lastError: "boom", syncing: true, paused: true })).toBe("review")
 		expect(phase(shellPair(), { lastError: "boom", syncing: true, paused: true })).toBe("error")
+		// A deleted cloud directory shows through the engine's retries, a failing pass and a pause.
+		expect(phase(shellPair(), { lastError: "registering sync root", halted: "remoteRootDeleted", syncing: true })).toBe(
+			"remoteRootDeleted"
+		)
+		expect(phase(shellPair(), { halted: "remoteRootDeleted", paused: true })).toBe("remoteRootDeleted")
 		// An unreachable server is no error; paused, the pause is what shows.
 		expect(phase(shellPair(), { lastError: "connect", halted: "offline" })).toBe("offline")
 		expect(phase(shellPair(), { lastError: "connect", halted: "offline", paused: true })).toBe("paused")

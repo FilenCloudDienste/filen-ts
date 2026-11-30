@@ -60,6 +60,8 @@ export const sync = {
 	phaseIndexing: "Indexing",
 	/** Pair phase — the last pass couldn't reach the server */
 	phaseOffline: "Offline",
+	/** Pair phase — its cloud directory was deleted or moved to the trash */
+	phaseRemoteRootDeleted: "Cloud directory deleted",
 
 	// ── Modes ───────────────────────────────────────────────────────────
 	/** Sync mode — two-way */
@@ -384,6 +386,8 @@ export const sync = {
 	/** Halt — the server's certificate failed the system's verification (an intercepting proxy or security software, or a certificate authority this device does not trust) */
 	haltCertificateUnverified:
 		"A secure connection to Filen couldn't be verified. A proxy or security software may be intercepting it, or this device is missing a certificate it needs. It syncs again once the connection can be verified.",
+	/** Halt — the pair's cloud directory was deleted or moved to the trash */
+	haltRemoteRootDeleted: "The cloud directory of this sync was deleted. Filen syncs again once it's restored from the trash.",
 	/** Issues — unsyncable section */
 	unsyncableTitle: "Can't be synced",
 	/** Unsyncable — retry one item */

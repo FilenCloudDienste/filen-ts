@@ -25,7 +25,7 @@ import type { SyncKey } from "@/lib/i18n"
 // The rail's one-glance state: anything the user has to act on wins over a running pass.
 export type SyncAggregate = "idle" | "syncing" | "attention"
 
-const ATTENTION_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["error", "review", "waitingForRoot"])
+const ATTENTION_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["error", "review", "waitingForRoot", "remoteRootDeleted"])
 
 // Skipped symlinks are no issue.
 export function issueTotal(issues: DesktopSyncIssueCounts): number {
@@ -80,7 +80,8 @@ export const PHASE_KEY: Record<DesktopSyncPhase, SyncKey> = {
 	error: "phaseError",
 	waitingForCloud: "phaseWaitingForCloud",
 	indexing: "phaseIndexing",
-	offline: "phaseOffline"
+	offline: "phaseOffline",
+	remoteRootDeleted: "phaseRemoteRootDeleted"
 }
 
 export const MODES: readonly DesktopSyncMode[] = ["twoWay", "localToRemote", "remoteToLocal", "localBackup", "remoteBackup"]
@@ -145,7 +146,8 @@ export const HALT_KEY: Record<DesktopSyncHalt, SyncKey> = {
 	localStorageFull: "haltLocalStorageFull",
 	remoteStorageFull: "haltRemoteStorageFull",
 	offline: "haltOffline",
-	certificateUnverified: "haltCertificateUnverified"
+	certificateUnverified: "haltCertificateUnverified",
+	remoteRootDeleted: "haltRemoteRootDeleted"
 }
 
 export const SCAN_GAP_KEY: Record<DesktopSyncScanGap["cause"], SyncKey> = {
