@@ -142,6 +142,16 @@ describe("AnnouncementStrip", () => {
 		expect(screen.queryByRole("button")).toBeNull()
 	})
 
+	it("leaves no gap under the desktop title strip", async () => {
+		serve(cfg({}))
+		await renderStrip()
+
+		const outer = (await screen.findByRole("status", { name: "announcementRegionLabel" })).parentElement
+
+		expect(outer?.className).toContain("pt-(--shell-row-pad-top)")
+		expect(outer?.className.split(" ")).not.toContain("pt-2")
+	})
+
 	it("renders nothing when the config cannot be read", async () => {
 		vi.stubGlobal("fetch", () => Promise.reject(new TypeError("offline")))
 

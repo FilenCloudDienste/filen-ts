@@ -79,7 +79,7 @@ function StripFrame(props: {
 	return (
 		// The outer row is window chrome on desktop (drags the window, the button stays clickable); on macOS it leaves
 		// the traffic lights' corner free.
-		<div className="flex shrink-0 ps-[max(0.5rem,var(--window-inset-left))] pe-2 pt-2 app-region-chrome">
+		<div className="flex shrink-0 ps-[max(0.5rem,var(--window-inset-left))] pe-2 pt-(--shell-row-pad-top) app-region-chrome">
 			<section
 				role="status"
 				aria-label={props.label}

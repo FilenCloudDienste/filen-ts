@@ -25,7 +25,7 @@ export function drawsOwnBorder(platform: DesktopPlatform, systemVersion: string)
 }
 
 // The web reserves this band through env(titlebar-area-height) on Windows and Linux.
-export const TITLE_BAR_OVERLAY_HEIGHT = 32
+export const TITLE_BAR_OVERLAY_HEIGHT = 30
 
 // macOS: the lights sit centred over the web's icon rail (iconRail.tsx), their top level with the panels' top edge.
 export const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }

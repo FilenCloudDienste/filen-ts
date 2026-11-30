@@ -29,6 +29,7 @@ import { AccountReminders } from "@/features/shell/components/accountReminders"
 import { CommandPaletteHost } from "@/features/palette/components/commandPalette"
 import { useTransfersTitleProgress } from "@/features/transfers/hooks/useTransfersTitleProgress"
 import { AnnouncementStrip } from "@/features/shell/components/announcementStrip"
+import { TitleStrip } from "@/features/shell/components/titleStrip"
 import { SyncHost } from "@/features/notes/components/syncHost"
 import { ChatsSyncHost } from "@/features/chats/components/syncHost"
 import { SocketHost } from "@/features/shell/components/socketHost"
@@ -81,9 +82,10 @@ const PANE_KEYS: Options = { ...IN_EDITORS_AND_FIELDS, ...OUTSIDE_OVERLAYS, prev
 // The panel has exactly one mount either way: inline in the row at desktop widths, inside the drawer
 // portal below them.
 //
-// The title-bar band sits ABOVE the padded row. It has a height only where the desktop shell's
-// window-controls overlay (Windows, Linux) defines titlebar-area-height, and is 0 in a browser and on macOS,
-// so the row gets `min-h-0 flex-1` and never has to know the band exists.
+// The title-bar band (TitleStrip) sits ABOVE the padded row. It has a height only where the desktop shell's
+// window-controls overlay (Windows, Linux) defines titlebar-area-height, and is 0 in a browser, on macOS and in
+// fullscreen, so the row gets `min-h-0 flex-1`. The row's top padding is --shell-row-pad-top (index.css): the band
+// already separates it from the window edge, so it is 0 under the band.
 export function AppShell() {
 	// The sidebar panel is contextual: /chats* gets the ChatsSidebar, /notes* the NotesSidebar,
 	// /settings* the SettingsSidebar, /contacts the ContactsSidebar, /playlists the PlaylistsSidebar,
@@ -213,7 +215,7 @@ export function AppShell() {
 			{IS_DESKTOP ? <DesktopHost /> : null}
 			{/* Windows: File Explorer's link and version commands open their dialogs here. */}
 			{IS_DESKTOP ? <ExplorerCommandHost /> : null}
-			<div className="h-[env(titlebar-area-height,0px)] shrink-0 app-region-drag" />
+			<TitleStrip />
 			{/* Maintenance notice or service announcement from the remote config; nothing when there is neither. */}
 			<AnnouncementStrip />
 			{/* A sibling of the row, never its wrapper (see sidebarDrawer.tsx); the panel goes to exactly one
@@ -231,7 +233,7 @@ export function AppShell() {
 					narrow={narrow}
 				/>
 			)}
-			<div className="relative flex min-h-0 flex-1 gap-2 overflow-hidden p-2 app-region-drag">
+			<div className="relative flex min-h-0 flex-1 gap-2 overflow-hidden p-2 pt-(--shell-row-pad-top) app-region-drag">
 				<WindowBarSlotContext value={windowBarSlot}>
 					<SidePanelSlotContext value={sidePanelSlot}>
 						<IconRail />

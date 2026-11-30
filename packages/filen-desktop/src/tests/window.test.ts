@@ -28,6 +28,10 @@ describe("windowOptions", () => {
 		expect(options.trafficLightPosition).toBeUndefined()
 	})
 
+	it("draws a 30 px controls strip on Windows and Linux", () => {
+		expect(TITLE_BAR_OVERLAY_HEIGHT).toBe(30)
+	})
+
 	it("opens at the saved bounds", () => {
 		expect(
 			windowOptions("win32", colors, "/p.cjs", false, "4.0.0", false, { x: 50, y: 60, width: 1000, height: 700, maximized: true })

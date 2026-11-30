@@ -77,11 +77,13 @@
    Linux: the window-controls overlay, a band across the top whose controls sit at the right. macOS: the
    traffic lights at x 10-70, y 8-22, gone in fullscreen. A full-window layer's top bar leaves
    --window-inset-top above itself and --window-inset-left before its first control; a panel in the
-   top-left corner starts --window-inset-corner down. */
+   top-left corner starts --window-inset-corner down. The shell row and the announcement strip pad their top
+   by --shell-row-pad-top: 0.5rem with no band (macOS, browser, fullscreen), 0 under the band. */
 :root {
 	--window-inset-top: env(titlebar-area-height, 0px);
 	--window-inset-left: 0px;
 	--window-inset-corner: var(--window-inset-top);
+	--shell-row-pad-top: max(0px, calc(0.5rem - var(--window-inset-top)));
 }
 
 :root[data-desktop="darwin"]:not([data-window-fullscreen], :has(:fullscreen)) {
