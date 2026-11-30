@@ -34,7 +34,7 @@ vi.mock("@/lib/sdk/client", () => ({ sdkApi }))
 vi.mock("@/features/settings/lib/transferConfig", () => ({ getAppliedTransferConfig: () => ({ concurrency: 16 }) }))
 
 const { releaseProxy: RELEASE } = await import("comlink")
-const { thumbnailSdk, releaseIdleThumbnailSdk } = await import("@/lib/sdk/thumbnailSdk")
+const { thumbnailSdk, releaseIdleThumbnailSdk, setThumbnailOfflineSource } = await import("@/lib/sdk/thumbnailSdk")
 const { releaseAllPreviewWorkers } = await import("@/lib/workers/ownedWorker")
 const { runPreviewDisposers } = await import("@/lib/workers/previewDisposers")
 const { trackSessionEpoch } = await import("@/lib/sdk/sessionEpoch")
@@ -50,6 +50,8 @@ function fakeRemote() {
 		makeLinkedThumbnail: vi.fn(() => Promise.resolve(THUMB)),
 		makeArtFromRange: vi.fn(() => Promise.resolve(THUMB)),
 		cancel: vi.fn(() => Promise.resolve()),
+		setOfflineMode: vi.fn((_offline: boolean) => Promise.resolve()),
+		setOfflineFiles: vi.fn((_uuids: string[]) => Promise.resolve()),
 		[RELEASE]: vi.fn()
 	}
 }
@@ -232,5 +234,18 @@ describe("thumbnail SDK art cancellation", () => {
 
 		await expect(thumbnailSdk.makeArtFromRange(FILE, RANGE, SIZE, "t2")).rejects.toMatchObject({ name: "AbortError" })
 		expect(remotes.at(-1)?.makeArtFromRange).not.toHaveBeenCalled()
+	})
+})
+
+describe("thumbnail SDK offline state", () => {
+	it("a worker that started before the offline source was set gets the mode once it is", async () => {
+		await thumbnailSdk.makeLinkedThumbnail(FILE, 384, 768, 80)
+
+		expect(remotes[0]?.setOfflineMode).not.toHaveBeenCalled()
+
+		setThumbnailOfflineSource({ files: () => [], size: () => 0, offline: () => true })
+
+		expect(remotes[0]?.setOfflineMode.mock.calls).toEqual([[true]])
+		expect(remotes[0]?.setOfflineFiles).not.toHaveBeenCalled()
 	})
 })

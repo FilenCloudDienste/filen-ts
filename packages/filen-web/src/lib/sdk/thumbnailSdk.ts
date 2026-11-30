@@ -148,8 +148,11 @@ function syncedWorker(): Prepared | undefined {
 	return state?.synced === true ? state : undefined
 }
 
+// A worker that started before the source was set holds no mode yet: it gets it now (the files follow with the
+// store's first snapshot).
 export function setThumbnailOfflineSource(source: ThumbnailOfflineSource): void {
 	offlineSource = source
+	thumbnailOfflineModeChanged(source.offline())
 }
 
 // A snapshot of the store: its whole file list replaces the running worker's.
