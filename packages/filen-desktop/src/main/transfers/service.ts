@@ -247,7 +247,7 @@ const UPLOAD_NAME_MAX = 1024
 
 type HostSettle = Pick<Extract<NativeTransferEvent, { k: "settled" }>, "uploaded" | "uploadedUuid" | "uploadedStableUuid" | "savedPath">
 
-function localPlatformOf(platform: NodeJS.Platform): LocalPlatform {
+export function localPlatformOf(platform: NodeJS.Platform): LocalPlatform {
 	return platform === "win32" || platform === "darwin" ? platform : "linux"
 }
 

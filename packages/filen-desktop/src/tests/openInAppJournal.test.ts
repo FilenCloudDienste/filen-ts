@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest"
-import { type JournalEntry, openJournal } from "../main/openInApp/journal.ts"
+import { deferredJournal, type JournalEntry, type OpenJournal, openJournal } from "../main/openInApp/journal.ts"
 import { memoryFile } from "./fileFakes.ts"
 
 function entry(id: string, userId: string, change: Partial<JournalEntry> = {}): JournalEntry {
@@ -243,5 +243,44 @@ describe("openJournal", () => {
 		await Promise.all([journal.put(entry("a", "1")), journal.put(entry("b", "1")), journal.remove("a")])
 
 		expect(order).toEqual(["a", "a,b", "b"])
+	})
+})
+
+describe("deferredJournal", () => {
+	test("reads as unreadable until opened, then serves the journal; a failed open is tried again", async () => {
+		const file = memoryFile()
+		const warn = vi.fn()
+		let fail = true
+		let resolveOpen: (journal: OpenJournal) => void = () => undefined
+		const open = vi.fn(() => {
+			if (fail) {
+				fail = false
+
+				return Promise.reject(new Error("EACCES"))
+			}
+
+			return new Promise<OpenJournal>(resolve => {
+				resolveOpen = resolve
+			})
+		})
+		const journal = deferredJournal(open, { warn })
+
+		await new Promise(resolve => setImmediate(resolve))
+		expect(journal.status()).toBe("unreadable")
+		expect(journal.sweepAllowed()).toBe(false)
+		expect(journal.entries("1")).toEqual([])
+		expect(warn).toHaveBeenCalledTimes(1)
+
+		const reloaded = journal.reload()
+
+		resolveOpen(await openJournal(file, { warn }))
+		expect(await reloaded).toBe(true)
+		expect(open).toHaveBeenCalledTimes(2)
+
+		await journal.put(entry("a", "1"))
+		expect(journal.entries("1")).toEqual([entry("a", "1")])
+		expect(journal.status()).toBe("ok")
+		await journal.remove("a")
+		expect(journal.all()).toEqual([])
 	})
 })

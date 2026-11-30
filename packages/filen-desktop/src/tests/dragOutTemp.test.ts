@@ -146,6 +146,22 @@ describe("drag temp", () => {
 		expect(await readdir(target)).toEqual(["file"])
 	})
 
+	it("sweep keeps the sessions the caller names", async () => {
+		await mkdir(root, { mode: 0o700 })
+
+		const kept = path.join(root, "s-kept12")
+		const orphan = path.join(root, "s-orph12")
+
+		for (const dir of [kept, orphan]) {
+			await mkdir(dir, { mode: 0o700 })
+			await aged(dir, 2 * HOUR)
+		}
+
+		await createDragTemp(deps()).sweep(HOUR, dir => dir === kept)
+
+		expect(await readdir(root)).toEqual(["s-kept12"])
+	})
+
 	it("sweep keeps this run's own sessions", async () => {
 		const temp = createDragTemp(deps({ now: () => Date.now() + 2 * HOUR }))
 		const dir = await temp.sessionDir("one")

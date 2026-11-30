@@ -1472,10 +1472,13 @@ export interface DesktopOpenItem {
 }
 
 // fileGone / parentGone: the cloud file or its directory is gone, the edit is kept locally. storageFull: the account is
-// full. refused: the upload was refused. editedCopy: the cloud file was newer, the edit went up as `copyName`.
-export type DesktopOpenAttentionKind = "fileGone" | "parentGone" | "storageFull" | "refused" | "editedCopy"
+// full. refused: the upload was refused. unreadable: the cloud file could not be read (it did not decrypt), the edit is
+// kept locally. editedCopy: the cloud file was newer, the edit went up as `copyName`. savedAsVersion: a file named
+// `copyName` appeared meanwhile, so the edit went up as a new version of it.
+export type DesktopOpenAttentionKind =
+	"fileGone" | "parentGone" | "storageFull" | "refused" | "unreadable" | "editedCopy" | "savedAsVersion"
 
-// `copyName`: the edited copy's name (editedCopy only). `at` is epoch ms.
+// `copyName`: the edited copy's name (editedCopy, savedAsVersion only). `at` is epoch ms.
 export interface DesktopOpenAttention {
 	id: string
 	kind: DesktopOpenAttentionKind

@@ -54,6 +54,7 @@ async function setup(
 		config?: MountsConfig
 		binary?: boolean
 		confirm?: boolean
+		confirmOpenCopies?: boolean
 		confirmFileProvider?: () => Promise<boolean>
 		install?: MountsServiceDeps["fuse"]["install"]
 		legacy?: MountsServiceDeps["legacy"]
@@ -99,6 +100,7 @@ async function setup(
 	const credentials = createCredentialStore(memoryFile(), () => Promise.resolve(fakeCipher()), vi.fn())
 	const clipboard = { writeText: vi.fn() }
 	const confirmSignOut = vi.fn(() => Promise.resolve(options.confirm ?? true))
+	const confirmOpenCopies = vi.fn(() => Promise.resolve(options.confirmOpenCopies ?? true))
 	const mountsDir = path.join(directory, "mounts", "1")
 	const fuse: { status: DesktopFuseStatus } = { status: { state: "missing", installable: options.install !== undefined } }
 	const log = { info: vi.fn(), warn: vi.fn() }
@@ -140,6 +142,7 @@ async function setup(
 					fileProviderRoots: []
 				}),
 			confirmSignOut,
+			confirmOpenCopies,
 			...(options.confirmFileProvider === undefined ? {} : { confirmFileProviderSignOut: options.confirmFileProvider })
 		},
 		shell: { openPath: vi.fn(() => Promise.resolve("")) },
@@ -175,6 +178,7 @@ async function setup(
 		supervisor,
 		clipboard,
 		confirmSignOut,
+		confirmOpenCopies,
 		credentials,
 		fuse,
 		sent,
@@ -595,6 +599,21 @@ describe("signing out", () => {
 		pending.value = 2
 		expect(await context.invoke("confirmSignOut")).toBe(false)
 		expect(confirmFileProvider).toHaveBeenCalledTimes(2)
+	})
+
+	it("confirmSignOut asks for open copies first", async () => {
+		const confirmFileProvider = vi.fn(() => Promise.resolve(true))
+		const context = await setup({
+			confirmOpenCopies: false,
+			confirmFileProvider,
+			answers: { mountsStatus: () => ({ ...DRIVE_RUNNING, uploads: { pending: 3, errored: 0 } }) }
+		})
+
+		await withDriveMounted(context)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(context.confirmOpenCopies).toHaveBeenCalledTimes(1)
+		expect(context.confirmSignOut).not.toHaveBeenCalled()
+		expect(confirmFileProvider).not.toHaveBeenCalled()
 	})
 
 	it("logout keeps a cache with pending uploads", async () => {

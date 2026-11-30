@@ -26,8 +26,8 @@ import {
 	type WebContents,
 	type WebFrameMain
 } from "electron"
-import { existsSync, readFileSync } from "node:fs"
-import { lstat, mkdir, readdir, rm, stat, unlink, writeFile } from "node:fs/promises"
+import { existsSync, readFileSync, watch as watchFs } from "node:fs"
+import { copyFile, lstat, mkdir, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
 import { lookup } from "node:dns/promises"
 import { createRequire } from "node:module"
 import os from "node:os"
@@ -45,6 +45,7 @@ import type {
 	WindowState
 } from "@filen/shared/desktop"
 import { desktopPinSchema } from "@filen/shared/desktopLock"
+import { localName } from "@filen/shared/localName"
 import { CHANNELS } from "../shared/channels.ts"
 import type { FromNative, NativeAggregate } from "../shared/nativeProtocol.ts"
 import { offlineStatusPath } from "../shared/offlineLayout.ts"
@@ -151,6 +152,10 @@ import { offlineRoot } from "./offline/paths.ts"
 import { nodeOfflineFs, type OfflineRouteDeps } from "./offline/route.ts"
 import { createOfflineService } from "./offline/service.ts"
 import { openCopiesRoot } from "./openInApp/open.ts"
+import { createOpenInAppAlerts } from "./openInApp/alerts.ts"
+import { readSnapshot } from "./openInApp/decide.ts"
+import { deferredJournal, JOURNAL_FILE, openJournal } from "./openInApp/journal.ts"
+import { createOpenInAppService, moveIntoDirectory } from "./openInApp/service.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
@@ -159,7 +164,7 @@ import { isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { registerAppProtocol, registerDevProxy } from "./serve.ts"
-import { createSessionEnd, shouldConfirmQuit, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
+import { createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
 import { redact } from "./redact.ts"
 import { registerSessionRecoveryIpc, sessionDiscarder, type VaultDependent } from "./sessionRecovery.ts"
 import { registerBrowserCacheIpc, sessionBrowserCache } from "./browserCache.ts"
@@ -199,7 +204,7 @@ import {
 } from "./tray.ts"
 import { registerTransfersIpc } from "./transfers/ipc.ts"
 import { createStagingJournal } from "./transfers/journal.ts"
-import { createTransfersService } from "./transfers/service.ts"
+import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
 import { startUpdater, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { drawsOwnBorder, initialColors, titleBarColorsSchema, windowOptions } from "./window.ts"
 
@@ -337,9 +342,10 @@ const signOutFlow = createSignOut({
 	steps: {
 		fileProvider: userId => fileProvider.signedOut(userId),
 		mounts: userId => mountsService.signOut(userId),
-		stopHost: async () => {
+		stopHost: async userId => {
 			// Before the host stops: its rows end cancelled, never interrupted. Their staging files go once it has
-			// stopped writing them.
+			// stopped writing them. Open copies stop being watched now; their edits move to Downloads once it stopped.
+			const releaseCopies = userId === null ? null : openInAppService.signedOut(userId)
 			const discardStaging = transfersService.signedOut()
 			const discardDragTemp = dragOut.signedOut()
 			const stopped = nativeSupervisor.signedOut()
@@ -354,6 +360,7 @@ const signOutFlow = createSignOut({
 				await offlineService.signedOut()
 				await discardStaging()
 				await discardDragTemp()
+				await releaseCopies?.()
 			}
 		},
 		forget: (userId, parts) => {
@@ -649,6 +656,7 @@ const networkNudge = createNetworkNudge({
 	isOnline: () => net.isOnline(),
 	nudge: () => {
 		nativeSupervisor.reconnectSocket()
+		openInAppService.networkBack()
 	}
 })
 
@@ -676,6 +684,7 @@ const nativeSupervisor = createNativeSupervisor({
 	demand: userId =>
 		anyDemand([
 			() => transfersService.active(userId) > 0,
+			() => openInAppService.waiting(userId) > 0,
 			() => dragOut.live() > 0,
 			() => offlineService.hasItems(userId),
 			async () => (await syncStoreFor(userId)).hasPairs(),
@@ -834,6 +843,144 @@ const dragTemp = createDragTemp({
 	now: Date.now,
 	setTimer: (run, ms) => startTimer(run, ms, { unref: true }),
 	log: { warn }
+})
+
+// Open in default app: one temp copy per open under the open-copies root, its saves going back to Filen. The temp is
+// never emptied wholesale (a sign-out or a quit must not delete an edit): the service deletes copies one by one.
+const openInAppTemp = createDragTemp({
+	root: openCopiesDir,
+	label: "open-in-app",
+	uid: process.getuid?.() ?? null,
+	now: Date.now,
+	setTimer: (run, ms) => startTimer(run, ms, { unref: true }),
+	log: { warn }
+})
+
+// <userData>/open-copies/journal.json, owner-only (on macOS and Linux the copies' root itself).
+const openInAppJournal = deferredJournal(
+	async () => {
+		const dir = path.join(userDataPath, "open-copies")
+
+		await mkdir(dir, { recursive: true, mode: 0o700 })
+
+		return openJournal(atomicFile(path.join(dir, JOURNAL_FILE)), { warn })
+	},
+	{ warn }
+)
+
+const openInAppAlertsShown = new Set<Notification>()
+
+// Edits that need the user: always told, with or without a window.
+function notifyOpenInApp(title: string, body: string, onClick: () => void): void {
+	if (!Notification.isSupported()) {
+		return
+	}
+
+	const shown = new Notification({ title, body, silent: !currentPrefs().notificationSound })
+
+	openInAppAlertsShown.add(shown)
+	shown.on("click", () => {
+		openInAppAlertsShown.delete(shown)
+		onClick()
+	})
+	shown.on("close", () => {
+		openInAppAlertsShown.delete(shown)
+	})
+	shown.show()
+}
+
+// A sign-out moved edits not saved to Filen into Downloads: always told; without notifications the directory opens.
+function notifyOpenCopiesMoved(dir: string): void {
+	if (!Notification.isSupported()) {
+		void shell.openPath(dir)
+
+		return
+	}
+
+	notifyOpenInApp("Filen", shellText("shellOpenInAppMovedToDownloads"), () => {
+		void shell.openPath(dir)
+	})
+}
+
+async function confirmOpenCopiesSignOut(unsynced: number): Promise<boolean> {
+	const options = {
+		type: "warning" as const,
+		buttons: [shellText("shellWait"), shellText("shellOpenInAppSignOutAnyway")],
+		defaultId: 0,
+		cancelId: 0,
+		message: shellText("shellOpenInAppSignOutTitle"),
+		detail: shellPlural("shellOpenInAppSignOutDetail", unsynced)
+	}
+	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+
+	return response === 1
+}
+
+const openInAppService = createOpenInAppService({
+	root: openCopiesDir,
+	temp: openInAppTemp,
+	transfers: transfersService,
+	journal: openInAppJournal,
+	openPath: target => shell.openPath(target),
+	lstat: readSnapshot,
+	platform: localPlatformOf(PLATFORM),
+	now: Date.now,
+	log: { info, warn },
+	resolve: args => nativeSupervisor.callTransfers("transfersOpenResolve", args),
+	freeName: ({ parent, name, style }) =>
+		parent.variant === "AnyNormalDir.Dir" || parent.variant === "AnyNormalDir.Root"
+			? nativeSupervisor.callTransfers("transfersFreeName", { parent: { variant: parent.variant, value: parent.value }, name, style })
+			: Promise.resolve({ ok: false, error: { code: "invalidItem", message: "not a directory" } }),
+	watch: (dir, listener, onError) => {
+		const watcher = watchFs(dir, { persistent: false }, (_event, filename) => {
+			listener(filename)
+		})
+
+		watcher.on("error", onError)
+
+		return watcher
+	},
+	rm: target => rm(target, { recursive: true, force: true }),
+	moveToDownloads: paths =>
+		moveIntoDirectory(
+			path.join(app.getPath("downloads"), localName(shellText("shellOpenInAppUnsavedDirectory"), localPlatformOf(PLATFORM))),
+			paths,
+			{
+				mkdir: dir => mkdir(dir, { recursive: true }),
+				rename,
+				copyFile,
+				unlink,
+				exists: target =>
+					lstat(target).then(
+						() => true,
+						(error: unknown) => errorCode(error) !== "ENOENT"
+					)
+			}
+		),
+	user: async () => (await nativeSupervisor.user())?.userId ?? null,
+	shell: { showItemInFolder: target => shell.showItemInFolder(target) },
+	dialogs: { confirmSignOut: confirmOpenCopiesSignOut },
+	alerts: createOpenInAppAlerts({
+		notify: notifyOpenInApp,
+		open: () => {
+			showWindow()
+			openNotificationTarget({ kind: "openInAppAttention" })
+		},
+		now: Date.now,
+		setTimer: (run, ms) => startTimer(run, ms, { unref: true }),
+		text: shellText,
+		plural: shellPlural
+	}),
+	notifyMoved: notifyOpenCopiesMoved,
+	demandChanged: () => {
+		nativeSupervisor.ensure("open-in-app")
+	},
+	setTimer: (run, ms) => startTimer(run, ms, { unref: true })
+})
+
+// Any transfer that finished is evidence the network works: saves waiting for it go now.
+transfersService.onSettledDone(() => {
+	openInAppService.networkBack()
 })
 
 function dragOutNative(): DragOutNative {
@@ -1062,6 +1209,7 @@ const mountsService = createMountsService({
 		showOpenDialog,
 		mountPointContext,
 		confirmSignOut: confirmMountsSignOut,
+		confirmOpenCopies: () => openInAppService.confirmSignOut(),
 		...(PLATFORM === "win32" ? { confirmFileProviderSignOut: confirmCloudFilesSignOut } : {})
 	},
 	shell: { openPath: target => shell.openPath(target) },
@@ -2288,6 +2436,7 @@ if (!instanceLock.held) {
 			shouldConfirmQuit({
 				unloadHolds,
 				nativeTransfers: transfersService.active(),
+				openCopies: openInAppService.unsynced(),
 				installingUpdate,
 				confirmed: quitting,
 				sessionEnding: sessionEnd.ending()
@@ -2408,6 +2557,7 @@ if (!instanceLock.held) {
 
 		await sessionVault.set(blob)
 		nativeSupervisor.sessionChanged(blob)
+		void openInAppService.resume(userId)
 		void fileProvider.sessionChanged(blob)
 		void migration.sessionConfirmed(blob)
 	})
@@ -2479,6 +2629,7 @@ if (!instanceLock.held) {
 	ipcMain.on(CHANNELS.networkOnline, event => {
 		if (isTrusted(event.senderFrame)) {
 			nativeSupervisor.reconnectSocket()
+			openInAppService.networkBack()
 		}
 	})
 
@@ -2629,7 +2780,10 @@ if (!instanceLock.held) {
 
 		// Asked here, before the installer starts (Windows and Linux launch it before quitting, so the page's own
 		// unload confirm would come too late). A cancel installs nothing; the update still installs on the next quit.
-		if ((unloadHolds > 0 || transfersService.active() > 0) && !confirmUnload(window, shellText("shellBusyRestart"))) {
+		if (
+			shouldConfirmRestart({ unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }) &&
+			!confirmUnload(window, shellText("shellBusyRestart"))
+		) {
 			return
 		}
 
@@ -2855,6 +3009,8 @@ if (!instanceLock.held) {
 
 			started = true
 			startup.resolve()
+			// Edits saved while the app was closed go up now; copies of earlier runs are watched again or swept.
+			void nativeSupervisor.user().then(user => openInAppService.resume(user?.userId ?? null))
 			// Before the first start, so a host started for notifications alone raises them from the beginning.
 			applyNotifications()
 			nativeSupervisor.ensure("launch")

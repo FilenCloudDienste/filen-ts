@@ -33,8 +33,8 @@ export interface SignOutSteps {
 	fileProvider(userId: string | null): Promise<void>
 	// Stops rclone's drive and servers; true when no upload is left in the drive's cache, so its directory may go.
 	mounts(userId: string): Promise<boolean>
-	// Stops the native host (watches, the engine, rclone) and settles once it exited.
-	stopHost(): Promise<void>
+	// Stops the native host (watches, the engine, rclone) and settles once it exited; `userId` signs out (null: not known).
+	stopHost(userId: string | null): Promise<void>
 	// Drops what main holds in memory of the user's `parts`, before their files go.
 	forget(userId: string, parts: readonly WipePart[]): void
 	// Ends the old client's import (nothing more is read from it) and deletes its stash, in memory too.
@@ -420,7 +420,7 @@ export function createSignOut(deps: SignOutDeps): SignOut {
 
 		const mountsCleared = user !== null && (await attempt("mounts", () => steps.mounts(user))) === true
 
-		await attempt("host stop", steps.stopHost)
+		await attempt("host stop", () => steps.stopHost(user))
 
 		// After the host stopped: the offline store's database and copies are closed.
 		const parts: WipePart[] = user === null ? [] : mountsCleared ? ["sync", "mounts", "offline"] : ["sync", "offline"]

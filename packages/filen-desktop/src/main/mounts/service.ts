@@ -87,6 +87,8 @@ export interface MountsServiceDeps {
 		showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogReturnValue>
 		// Where the drive may not be mounted, with the user's sync pairs.
 		mountPointContext(userId: string): Promise<MountPointContext>
+		// Asked first: edits of files open in another app not saved to Filen yet; true when none are or to sign out anyway.
+		confirmOpenCopies(): Promise<boolean>
 		// Uploads from the drive are pending: true to sign out anyway.
 		confirmSignOut(pending: number): Promise<boolean>
 		// Windows: asks, when Filen in File Explorer holds edits not uploaded yet, whether to sign out anyway; true when
@@ -884,6 +886,10 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 				return (await deps.shell.openPath(target)) === "" ? DONE : fail("mountPointInvalid")
 			}),
 		confirmSignOut: async () => {
+			if (!(await deps.dialogs.confirmOpenCopies())) {
+				return false
+			}
+
 			const userId = await signedInUser()
 			const pending = userId === null ? null : await uploads(userId)
 

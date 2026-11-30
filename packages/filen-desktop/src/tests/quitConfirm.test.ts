@@ -2,10 +2,10 @@ import { EventEmitter } from "node:events"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createCloudFilesHelper, KILL_WAIT_MS } from "../main/fileProvider/cloudFiles/helper.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
-import { createSessionEnd, shouldConfirmQuit, stopBeforeQuit, unloadGuardAsks } from "../main/quitConfirm.ts"
+import { createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "../main/quitConfirm.ts"
 import { FakeHelperProcess } from "./cloudFilesFakes.ts"
 
-const idle = { unloadHolds: 0, nativeTransfers: 0, installingUpdate: false, confirmed: false, sessionEnding: false }
+const idle = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, installingUpdate: false, confirmed: false, sessionEnding: false }
 
 describe("shouldConfirmQuit", () => {
 	it("confirms with native transfers and no page holds", () => {
@@ -27,6 +27,14 @@ describe("shouldConfirmQuit", () => {
 
 	it("never holds an OS session end", () => {
 		expect(shouldConfirmQuit({ ...idle, nativeTransfers: 2, sessionEnding: true })).toBe(false)
+	})
+
+	it("quit and update restart ask while edits are unsynced", () => {
+		expect(shouldConfirmQuit({ ...idle, openCopies: 1 })).toBe(true)
+		expect(shouldConfirmQuit({ ...idle, openCopies: 1, sessionEnding: true })).toBe(false)
+		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 1 })).toBe(true)
+		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 0 })).toBe(false)
+		expect(shouldConfirmRestart({ unloadHolds: 1, nativeTransfers: 0, openCopies: 0 })).toBe(true)
 	})
 })
 

@@ -68,6 +68,8 @@ export const CHANNELS = {
 	offlineSubscribe: "offline:subscribe",
 	// Payload: one DesktopOfflineEvent.
 	offlineEvents: "offline:events",
+	// Payload: one DesktopOpenEvent (open in default app).
+	openInAppEvents: "openInApp:events",
 	dragSubscribe: "drag:subscribe",
 	// Payload: DesktopDragState, to the page that prepared the id only.
 	dragState: "drag:state",

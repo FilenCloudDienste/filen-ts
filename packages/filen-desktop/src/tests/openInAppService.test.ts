@@ -1,0 +1,862 @@
+import path from "node:path"
+import type {
+	DesktopOpenEvent,
+	DesktopOpenItem,
+	DesktopTransferResult,
+	DesktopTransferStart,
+	DesktopUploadParent,
+	DesktopUploadStart
+} from "@filen/shared/desktop"
+import { describe, expect, test, vi } from "vitest"
+import { codedError } from "../main/atomicFile.ts"
+import type { CloudState } from "../main/openInApp/decide.ts"
+import type { CopySnapshot, JournalEntry, JournalStatus, OpenJournal } from "../main/openInApp/journal.ts"
+import { ORPHAN_MAX_AGE_MS } from "../main/openInApp/open.ts"
+import { createOpenInAppService, type OpenInAppDeps, SAVE_DEBOUNCE_MS } from "../main/openInApp/service.ts"
+import type { Page } from "../main/pages.ts"
+import type { TransfersService, UploadSettle } from "../main/transfers/service.ts"
+
+const ROOT = path.resolve("open-copies")
+const USER = "1"
+const OTHER = "2"
+const UUID = "11111111-1111-4111-8111-111111111111"
+const STABLE = "22222222-2222-4222-8222-222222222222"
+const HEAD = "33333333-3333-4333-8333-333333333333"
+const COPY = "44444444-4444-4444-8444-444444444444"
+const SUBDIR = "55555555-5555-4555-8555-555555555555"
+const DAY = 24 * 60 * 60 * 1000
+const NOW = 100 * DAY
+const OPENED: CopySnapshot = { size: 5, mtimeNs: "1000" }
+const V1: CopySnapshot = { size: 6, mtimeNs: "2000" }
+const V2: CopySnapshot = { size: 7, mtimeNs: "3000" }
+const ROOT_PARENT: DesktopUploadParent = {
+	uuid: "66666666-6666-4666-8666-666666666666",
+	ref: { variant: "AnyNormalDir.Root", value: "{}" }
+}
+const DIR_PARENT: DesktopUploadParent = { uuid: SUBDIR, ref: { variant: "AnyNormalDir.Dir", value: `{"uuid":"${SUBDIR}"}` } }
+
+function copyPath(session: string, name = "report.docx"): string {
+	return path.join(ROOT, session, name)
+}
+
+function entryOf(overrides: Partial<JournalEntry> = {}): JournalEntry {
+	return {
+		id: "e1",
+		userId: USER,
+		path: copyPath("s-abc000"),
+		sessionId: "e1",
+		uuid: UUID,
+		stableUuid: STABLE,
+		name: "report.docx",
+		writable: true,
+		openedAt: NOW - 1000,
+		opened: OPENED,
+		uploaded: null,
+		state: "watching",
+		attention: null,
+		...overrides
+	}
+}
+
+function same(overrides: Partial<{ uuid: string; name: string; parent: DesktopUploadParent }> = {}): DesktopTransferResult<CloudState> {
+	return { ok: true, value: { verdict: "same", uuid: UUID, name: "report.docx", parent: ROOT_PARENT, ...overrides } }
+}
+
+function memoryJournal(initial: JournalEntry[]) {
+	const entries = new Map(initial.map(entry => [entry.id, entry]))
+	const state: { status: JournalStatus } = { status: "ok" }
+	const journal: OpenJournal = {
+		entries: userId => (state.status === "unreadable" ? [] : [...entries.values()].filter(entry => entry.userId === userId)),
+		all: () => (state.status === "unreadable" ? [] : [...entries.values()]),
+		put: entry => {
+			if (state.status === "unreadable") {
+				return Promise.reject(codedError("journalUnreadable"))
+			}
+
+			entries.set(entry.id, entry)
+
+			return Promise.resolve()
+		},
+		remove: id => {
+			entries.delete(id)
+
+			return Promise.resolve()
+		},
+		status: () => state.status,
+		sweepAllowed: () => state.status === "ok",
+		reload: () => Promise.resolve(state.status !== "unreadable")
+	}
+
+	return { journal, entries, state }
+}
+
+interface Upload {
+	request: Parameters<TransfersService["startUpload"]>[0]
+	settle(row: Partial<UploadSettle>): void
+}
+
+function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapshot][]; user?: string | null } = {}) {
+	let clock = NOW
+	const timers: { at: number; run: () => void; cancelled: boolean }[] = []
+	const files = new Map<string, CopySnapshot>(options.files ?? (options.entries ?? []).map(entry => [entry.path, OPENED]))
+	const lstatErrors: string[] = []
+	const { journal, entries, state } = memoryJournal(options.entries ?? [])
+	const watchers: { dir: string; listener: (filename: string | null) => void; closed: boolean }[] = []
+	const uploads: Upload[] = []
+	const startResults: DesktopTransferResult<DesktopUploadStart>[] = []
+	const resolveResults: DesktopTransferResult<CloudState>[] = []
+	const user = { value: options.user === undefined ? USER : options.user }
+	const sent: DesktopOpenEvent[] = []
+	let sessions = 0
+	const startUpload = vi.fn<TransfersService["startUpload"]>(request => {
+		const next = startResults.shift()
+
+		if (next !== undefined) {
+			return Promise.resolve(next)
+		}
+
+		uploads.push({
+			request,
+			settle: row => {
+				request.uploadWatch?.onSettled({ id: "row", outcome: "done", uploadedUuid: null, uploadedStableUuid: null, ...row })
+			}
+		})
+
+		return Promise.resolve({ ok: true, value: { status: "started", ids: ["row"], skipped: [] } })
+	})
+	const settleDownload = (watch: { onSettled(row: { id: string; outcome: "done"; path: string }): void }, target: string) => {
+		files.set(target, OPENED)
+		queueMicrotask(() => {
+			watch.onSettled({ id: "row", outcome: "done", path: target })
+		})
+	}
+	const started: DesktopTransferResult<DesktopTransferStart> = { ok: true, value: { status: "started", ids: ["row"] } }
+	const startDownload = vi.fn<TransfersService["startDownload"]>(request => {
+		if (request.destination.kind === "exact" && request.watch !== undefined) {
+			settleDownload(request.watch, request.destination.path)
+		}
+
+		return Promise.resolve(started)
+	})
+	const resolve = vi.fn<OpenInAppDeps["resolve"]>(() => Promise.resolve(resolveResults.shift() ?? same()))
+	const freeName = vi.fn<OpenInAppDeps["freeName"]>(args =>
+		Promise.resolve({
+			ok: true,
+			value: {
+				name:
+					args.style === "editedCopy"
+						? args.name.replace(".docx", " (edited copy).docx")
+						: args.name.replace(".docx", " (1).docx")
+			}
+		})
+	)
+	const rm = vi.fn<OpenInAppDeps["rm"]>(() => Promise.resolve())
+	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(() => Promise.resolve("/Downloads/Filen unsaved edits"))
+	const confirmSignOut = vi.fn(() => Promise.resolve(true))
+	const raise = vi.fn()
+	const notifyMoved = vi.fn()
+	const demandChanged = vi.fn()
+	const showItemInFolder = vi.fn()
+	const tempSweep = vi.fn<OpenInAppDeps["temp"]["sweep"]>(() => Promise.resolve())
+	const openPath = vi.fn(() => Promise.resolve(""))
+	const deps: OpenInAppDeps = {
+		root: ROOT,
+		temp: {
+			sessionDir: () => Promise.resolve(path.join(ROOT, `s-new${String(sessions++).padStart(3, "0")}`)),
+			deleteNow: () => Promise.resolve(),
+			sweep: tempSweep
+		},
+		transfers: { startDownload, startStoredDownload: vi.fn(), startUpload },
+		journal,
+		openPath,
+		lstat: file => {
+			const error = lstatErrors.shift()
+
+			return error === undefined ? Promise.resolve(files.get(file) ?? null) : Promise.reject(codedError(error))
+		},
+		platform: "darwin",
+		now: () => clock,
+		log: { info: vi.fn(), warn: vi.fn() },
+		resolve,
+		freeName,
+		watch: (dir, listener) => {
+			const watcher = { dir, listener, closed: false }
+
+			watchers.push(watcher)
+
+			return {
+				close: () => {
+					watcher.closed = true
+				}
+			}
+		},
+		rm,
+		moveToDownloads,
+		user: () => Promise.resolve(user.value),
+		shell: { showItemInFolder },
+		dialogs: { confirmSignOut },
+		alerts: { raise, stop: vi.fn() },
+		notifyMoved,
+		demandChanged,
+		setTimer: (run, ms) => {
+			const timer = { at: clock + ms, run, cancelled: false }
+
+			timers.push(timer)
+
+			return () => {
+				timer.cancelled = true
+			}
+		}
+	}
+	const service = createOpenInAppService(deps)
+	const page: Page = {
+		id: 7,
+		send: (_channel, payload) => {
+			sent.push(payload as DesktopOpenEvent)
+		}
+	}
+	const flush = async () => {
+		for (let i = 0; i < 30; i++) {
+			await new Promise(done => setImmediate(done))
+		}
+	}
+	const advance = async (ms: number) => {
+		const until = clock + ms
+
+		for (;;) {
+			const next = timers.filter(timer => !timer.cancelled && timer.at <= until).sort((a, b) => a.at - b.at)[0]
+
+			if (next === undefined) {
+				break
+			}
+
+			next.cancelled = true
+			clock = next.at
+			next.run()
+			await flush()
+		}
+
+		clock = until
+		await flush()
+	}
+	// The user writes the copy and the OS reports it under `filename`.
+	const write = (file: string, snapshot: CopySnapshot | null, filename: string | null = path.basename(file)) => {
+		if (snapshot === null) {
+			files.delete(file)
+		} else {
+			files.set(file, snapshot)
+		}
+
+		for (const watcher of watchers) {
+			if (!watcher.closed && watcher.dir === path.dirname(file)) {
+				watcher.listener(filename)
+			}
+		}
+	}
+	const live = () => watchers.filter(watcher => !watcher.closed)
+
+	return {
+		service,
+		deps,
+		entries,
+		state,
+		files,
+		lstatErrors,
+		uploads,
+		startResults,
+		resolveResults,
+		user,
+		sent,
+		page,
+		startUpload,
+		startDownload,
+		resolve,
+		freeName,
+		rm,
+		moveToDownloads,
+		confirmSignOut,
+		raise,
+		notifyMoved,
+		demandChanged,
+		showItemInFolder,
+		tempSweep,
+		flush,
+		advance,
+		write,
+		live
+	}
+}
+
+async function resumed(context: ReturnType<typeof setup>) {
+	await context.service.resume(USER)
+	await context.flush()
+
+	return context
+}
+
+describe("open in app: saving copies back", () => {
+	test("a change is saved 2 s after the last write as a new version under the head's name and parent", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.service.subscribe(context.page, true)
+		context.resolveResults.push(same({ name: "renamed.docx" }))
+		context.write(file, V1)
+		await context.advance(1500)
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS - 1)
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		await context.advance(1)
+		expect(context.resolve).toHaveBeenCalledWith({ stableUuid: STABLE, openedUuid: UUID })
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		expect(context.uploads[0]?.request).toMatchObject({ paths: [file], parent: ROOT_PARENT, origin: "open", name: "renamed.docx" })
+
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uuid: HEAD, uploaded: V1, name: "renamed.docx", state: "watching" })
+		expect(context.sent).toContainEqual({ t: "saved", name: "renamed.docx" })
+		expect(context.freeName).not.toHaveBeenCalled()
+	})
+
+	test("a save in a subdirectory lands in that subdirectory as a new version", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.resolveResults.push(same({ parent: DIR_PARENT }))
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.uploads[0]?.request).toMatchObject({ parent: DIR_PARENT, name: "report.docx" })
+		expect(context.freeName).not.toHaveBeenCalled()
+	})
+
+	test("an atomic replace or an NFD recreate is one save of the copy only", async () => {
+		const name = "Résumé.docx"
+		const file = copyPath("s-abc000", name)
+		const context = await resumed(setup({ entries: [entryOf({ path: file, name })] }))
+
+		// A safe save: a temp sibling written, the copy gone for a moment, then renamed over it (in NFD, upper case).
+		context.write(path.join(path.dirname(file), ".Résumé.docx.sb-1234"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		context.files.delete(file)
+		context.write(file, V1, name.normalize("NFD").toUpperCase())
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		expect(context.uploads[0]?.request.paths).toEqual([file])
+		expect(context.live()).toHaveLength(1)
+	})
+
+	test("a transient EPERM never ends the watch; a confirmed ENOENT drops the entry", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.lstatErrors.push("EPERM")
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.live()).toHaveLength(1)
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		// Looked at once more after the next debounce.
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+
+		// Gone for one look only: kept.
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.files.set(file, { ...V1 })
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.has("e1")).toBe(true)
+
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.has("e1")).toBe(true)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.has("e1")).toBe(false)
+		expect(context.rm).toHaveBeenCalledWith(path.dirname(file))
+		expect(context.live()).toHaveLength(0)
+	})
+
+	test("a change during an upload saves again with the latest bytes and shows no error", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+
+		context.files.set(file, V2)
+		context.uploads[0]?.settle({ outcome: "error", error: { code: "unknown", kind: "FileChangedDuringSync" } })
+		await context.flush()
+
+		expect(context.startUpload).toHaveBeenCalledTimes(2)
+		context.uploads[1]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+
+		expect(context.entries.get("e1")).toMatchObject({ uploaded: V2, uuid: HEAD, state: "watching", attention: null })
+		expect(context.raise).not.toHaveBeenCalled()
+	})
+
+	test("a change landing after the SDK's check but before the settle is uploaded next", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		// One save at a time.
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.startUpload).toHaveBeenCalledTimes(2)
+		expect(context.resolve).toHaveBeenLastCalledWith({ stableUuid: STABLE, openedUuid: HEAD })
+
+		context.uploads[1]?.settle({ uploadedUuid: COPY, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uploaded: V2, uuid: COPY })
+	})
+
+	test("a missing uploadedUuid re-resolves before the next save", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uuid: UUID, uploaded: V1 })
+
+		// The head is the version this save made, not someone else's.
+		context.resolveResults.push({ ok: true, value: { verdict: "newer", uuid: HEAD, name: "report.docx", parent: ROOT_PARENT } })
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.freeName).not.toHaveBeenCalled()
+		expect(context.uploads[1]?.request.name).toBe("report.docx")
+		expect(context.entries.get("e1")?.uuid).toBe(HEAD)
+	})
+
+	test("a refused or empty start, or a cancel, returns to idle without an alert", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.startResults.push({ ok: false, error: { code: "invalidItem" } })
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		context.startResults.push({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		context.write(file, { ...V2, mtimeNs: "4000" })
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ outcome: "cancelled" })
+		await context.flush()
+
+		expect(context.startUpload).toHaveBeenCalledTimes(3)
+		expect(context.entries.get("e1")).toMatchObject({ state: "watching", attention: null, uploaded: null })
+		expect(context.raise).not.toHaveBeenCalled()
+
+		// A lost session waits for the network instead.
+		context.startResults.push({ ok: false, error: { code: "unauthenticated" } })
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+	})
+
+	test("a cloud uuid that moved on saves as an edited copy, alerts and follows it", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.service.subscribe(context.page, true)
+		context.resolveResults.push({ ok: true, value: { verdict: "newer", uuid: HEAD, name: "report.docx", parent: DIR_PARENT } })
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.freeName).toHaveBeenCalledWith({ parent: DIR_PARENT.ref, name: "report.docx", style: "editedCopy" })
+		expect(context.uploads[0]?.request).toMatchObject({ parent: DIR_PARENT, name: "report (edited copy).docx" })
+
+		context.uploads[0]?.settle({ uploadedUuid: COPY, uploadedStableUuid: COPY })
+		await context.flush()
+
+		expect(context.entries.get("e1")).toMatchObject({
+			uuid: COPY,
+			stableUuid: COPY,
+			uploaded: V1,
+			attention: { kind: "editedCopy", copyName: "report (edited copy).docx" }
+		})
+		expect(context.raise).toHaveBeenCalledWith("editedCopy", "report.docx", "report (edited copy).docx")
+		expect(await context.service.attention()).toEqual([
+			{ id: "e1", kind: "editedCopy", name: "report.docx", copyName: "report (edited copy).docx", at: expect.any(Number) }
+		])
+
+		// Its next save follows the copy's own lineage.
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.resolve).toHaveBeenLastCalledWith({ stableUuid: COPY, openedUuid: COPY })
+	})
+
+	test("an edited copy that landed on a file of that name meanwhile is listed as a version of it", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.resolveResults.push({ ok: true, value: { verdict: "newer", uuid: HEAD, name: "report.docx", parent: ROOT_PARENT } })
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ uploadedUuid: COPY, uploadedStableUuid: SUBDIR })
+		await context.flush()
+
+		expect(context.entries.get("e1")).toMatchObject({
+			uuid: COPY,
+			stableUuid: SUBDIR,
+			attention: { kind: "savedAsVersion", copyName: "report (edited copy).docx" }
+		})
+		expect(context.raise).not.toHaveBeenCalled()
+	})
+
+	test("a gone file or parent keeps the copy, alerts and lists it; Upload to Filen uploads a keep-both new file", async () => {
+		const context = await resumed(setup({ entries: [entryOf(), entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001") })] }))
+
+		context.resolveResults.push({ ok: true, value: { verdict: "fileGone" } }, { ok: true, value: { verdict: "parentGone" } })
+		context.write(copyPath("s-abc000"), V1)
+		context.write(copyPath("s-abc001"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "fileGone" } })
+		expect(context.entries.get("e2")).toMatchObject({ state: "ask", attention: { kind: "parentGone" } })
+		expect(context.raise).toHaveBeenCalledWith("fileGone", "report.docx")
+		expect(context.raise).toHaveBeenCalledWith("parentGone", "report.docx")
+		expect((await context.service.attention()).map(entry => entry.kind).sort()).toEqual(["fileGone", "parentGone"])
+		expect(context.startUpload).not.toHaveBeenCalled()
+		expect(context.service.unsynced()).toBe(2)
+
+		expect(await context.service.uploadTo("e1", DIR_PARENT)).toEqual({ ok: true, value: null })
+		expect(context.freeName).toHaveBeenCalledWith({ parent: DIR_PARENT.ref, name: "report.docx", style: "keepBoth" })
+		expect(context.uploads[0]?.request).toMatchObject({ parent: DIR_PARENT, name: "report (1).docx" })
+
+		context.uploads[0]?.settle({ uploadedUuid: COPY, uploadedStableUuid: COPY })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uuid: COPY, stableUuid: COPY, attention: null, uploaded: V1 })
+		expect((await context.service.attention()).map(entry => entry.id)).toEqual(["e2"])
+	})
+
+	test("account full keeps the copy with Retry", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ outcome: "error", error: { code: "storageFull", kind: "MaxStorageReached" } })
+		await context.flush()
+
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "storageFull" } })
+		expect(context.raise).toHaveBeenCalledWith("storageFull", "report.docx")
+
+		expect(await context.service.retry("e1")).toEqual({ ok: true, value: null })
+		await context.flush()
+		context.uploads[1]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ state: "watching", attention: null, uuid: HEAD })
+	})
+
+	test("an offline save waits and uploads on the next network evidence or change, never on a timer", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.resolveResults.push({ ok: false, error: { code: "unknown", kind: "Reqwest" } })
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+		expect(context.service.waiting(USER)).toBe(1)
+		expect(context.service.waiting(OTHER)).toBe(0)
+		expect(context.demandChanged).toHaveBeenCalledTimes(1)
+
+		await context.advance(DAY / 2)
+		expect(context.resolve).toHaveBeenCalledTimes(1)
+
+		context.service.networkBack()
+		await context.flush()
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.service.waiting()).toBe(0)
+
+		// Offline again; a new change tries once more.
+		context.resolveResults.push({ ok: false, error: { code: "hostUnavailable" } })
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.entries.get("e1")?.state).toBe("waiting")
+		context.write(file, { ...V2, mtimeNs: "5000" })
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.startUpload).toHaveBeenCalledTimes(2)
+	})
+
+	test("an invalid cloud file keeps the copy and asks, never waits", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.resolveResults.push({ ok: false, error: { code: "invalidItem" } })
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "unreadable" } })
+		expect(context.raise).toHaveBeenCalledWith("unreadable", "report.docx")
+	})
+})
+
+describe("open in app: startup, sweeps and sessions", () => {
+	test("an edit made while the app was closed uploads at startup regardless of age", async () => {
+		const entry = entryOf({ openedAt: NOW - 30 * DAY, state: "idle" })
+		const context = await resumed(setup({ entries: [entry], files: [[entry.path, V1]] }))
+
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		expect(context.live()).toHaveLength(0)
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ uploaded: V1, state: "idle" })
+	})
+
+	test("startup drops unchanged entries older than 24 h and re-watches younger ones", async () => {
+		const old = entryOf({ id: "old", sessionId: "old", path: copyPath("s-old000"), openedAt: NOW - 2 * DAY })
+		const young = entryOf({ id: "young", sessionId: "young", path: copyPath("s-new000"), openedAt: NOW - DAY / 2 })
+		const context = await resumed(setup({ entries: [old, young] }))
+
+		expect(context.entries.has("old")).toBe(false)
+		expect(context.rm).toHaveBeenCalledWith(path.join(ROOT, "s-old000"))
+		expect(context.live().map(watcher => watcher.dir)).toEqual([path.join(ROOT, "s-new000")])
+		expect(context.resolve).not.toHaveBeenCalled()
+
+		// Its watch ends with the rest of its 24 h.
+		await context.advance(DAY / 2)
+		expect(context.live()).toHaveLength(0)
+		expect(context.entries.get("young")?.state).toBe("idle")
+	})
+
+	test("nothing runs without a session", async () => {
+		const entry = entryOf({ state: "waiting" })
+		const context = setup({ entries: [entry], files: [[entry.path, V1]], user: null })
+
+		await context.service.resume(USER)
+		context.service.networkBack()
+		await context.flush()
+
+		expect(context.resolve).not.toHaveBeenCalled()
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.tempSweep).not.toHaveBeenCalled()
+		expect(await context.service.attention()).toEqual([])
+		expect(context.service.unsynced()).toBe(0)
+		expect((await context.service.open({ uuid: UUID, stableUuid: STABLE, name: "a", size: 1, file: null, writable: true })).ok).toBe(
+			false
+		)
+		expect(await context.service.retry("e1")).toMatchObject({ ok: false, error: { code: "unauthenticated" } })
+		expect(context.startDownload).not.toHaveBeenCalled()
+	})
+
+	test("another account's copies are never evaluated, uploaded or swept", async () => {
+		const theirs = entryOf({ id: "t1", sessionId: "t1", userId: OTHER, path: copyPath("s-oth000"), state: "waiting" })
+		const theirsOld = entryOf({ id: "t2", sessionId: "t2", userId: OTHER, path: copyPath("s-oth001"), state: "idle", openedAt: 0 })
+		const context = setup({ entries: [theirs, theirsOld], files: [[theirs.path, V1]] })
+
+		await resumed(context)
+		context.service.networkBack()
+		await context.flush()
+
+		expect(context.resolve).not.toHaveBeenCalled()
+		expect(context.startUpload).not.toHaveBeenCalled()
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.live()).toHaveLength(0)
+
+		const keep = context.tempSweep.mock.calls[0]?.[1]
+
+		expect(keep?.(path.join(ROOT, "s-oth000"))).toBe(true)
+		expect(keep?.(path.join(ROOT, "s-oth001"))).toBe(true)
+		expect(keep?.(path.join(ROOT, "s-orphan"))).toBe(false)
+		expect(await context.service.retry("t1")).toMatchObject({ ok: false, error: { code: "invalidItem" } })
+	})
+
+	test("the sweep keeps waiting and ask copies and other users' copies; with a corrupt journal nothing is swept", async () => {
+		const old = NOW - 3 * DAY
+		const idle = entryOf({ id: "idle", sessionId: "idle", path: copyPath("s-idl000"), state: "idle", openedAt: old })
+		const stale = entryOf({ id: "stale", sessionId: "stale", path: copyPath("s-stl000"), state: "stale", openedAt: old })
+		const readOnly = entryOf({ id: "ro", sessionId: "ro", path: copyPath("s-rdo000"), state: "idle", writable: false, openedAt: old })
+		const edited = entryOf({ id: "edited", sessionId: "edited", path: copyPath("s-edt000"), state: "idle", openedAt: old })
+		const waiting = entryOf({ id: "waiting", sessionId: "waiting", path: copyPath("s-wai000"), state: "waiting", openedAt: old })
+		const ask = entryOf({
+			id: "ask",
+			sessionId: "ask",
+			path: copyPath("s-ask000"),
+			state: "ask",
+			openedAt: old,
+			attention: { kind: "fileGone", copyName: null, at: 1 }
+		})
+		const other = entryOf({ id: "other", sessionId: "other", userId: OTHER, path: copyPath("s-oth000"), state: "idle", openedAt: old })
+		const all = [idle, stale, readOnly, edited, waiting, ask, other]
+		const files: [string, CopySnapshot][] = all.map(entry => [entry.path, entry === edited || entry === waiting ? V1 : OPENED])
+
+		const corrupt = setup({ entries: all, files })
+
+		corrupt.state.status = "corrupt"
+		corrupt.resolveResults.push({ ok: false, error: { code: "hostUnavailable" } }, { ok: false, error: { code: "hostUnavailable" } })
+		await resumed(corrupt)
+		expect(corrupt.rm).not.toHaveBeenCalled()
+		expect(corrupt.tempSweep).not.toHaveBeenCalled()
+
+		const context = setup({ entries: all, files })
+
+		context.resolveResults.push({ ok: false, error: { code: "hostUnavailable" } }, { ok: false, error: { code: "hostUnavailable" } })
+		await resumed(context)
+
+		expect([...context.entries.keys()].sort()).toEqual(["ask", "edited", "other", "waiting"])
+		expect(context.rm.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-idl000", "s-rdo000", "s-stl000"])
+		expect(context.tempSweep).toHaveBeenCalledWith(ORPHAN_MAX_AGE_MS, expect.any(Function))
+		expect(context.entries.get("edited")?.state).toBe("waiting")
+	})
+
+	test("success reaches an open window as saved and is silent without one", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.sent).toEqual([])
+
+		context.service.subscribe(context.page, true)
+		await context.flush()
+		expect(context.sent).toEqual([{ t: "attention", entries: [] }])
+
+		context.write(file, V2)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[1]?.settle({ uploadedUuid: COPY, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.sent.at(-1)).toEqual({ t: "saved", name: "report.docx" })
+
+		context.service.pageGone(context.page.id)
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[2]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
+		await context.flush()
+		expect(context.sent).toHaveLength(2)
+	})
+
+	test("two opens of one file at once download it once; a reopened copy is watched again", async () => {
+		const context = setup()
+		const item: DesktopOpenItem = {
+			uuid: UUID,
+			stableUuid: STABLE,
+			name: "report.docx",
+			size: 5,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${UUID}"}` },
+			writable: true
+		}
+		const [first, second] = await Promise.all([context.service.open(item), context.service.open(item)])
+
+		expect(first).toEqual({ ok: true, value: { watching: true } })
+		expect(second).toEqual({ ok: true, value: { watching: true } })
+		expect(context.startDownload).toHaveBeenCalledTimes(1)
+		expect(context.live()).toHaveLength(1)
+		expect(context.tempSweep).toHaveBeenCalled()
+
+		await context.advance(DAY)
+		expect(context.live()).toHaveLength(0)
+		expect(await context.service.open(item)).toEqual({ ok: true, value: { watching: true } })
+		expect(context.startDownload).toHaveBeenCalledTimes(1)
+		expect(context.live()).toHaveLength(1)
+	})
+
+	test("sign-out asks while edits are unsynced", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).not.toHaveBeenCalled()
+
+		// Written, not saved yet (still within the debounce).
+		context.files.set(copyPath("s-abc000"), V1)
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+	})
+
+	test("sign-out moves unsynced copies to Filen unsaved edits in Downloads", async () => {
+		const unsaved = entryOf({ state: "waiting" })
+		const clean = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001") })
+		const context = await resumed(
+			setup({
+				entries: [unsaved, clean],
+				files: [
+					[unsaved.path, V1],
+					[clean.path, OPENED]
+				]
+			})
+		)
+
+		context.resolveResults.length = 0
+		const release = context.service.signedOut(USER)
+
+		expect(context.live()).toHaveLength(0)
+		context.user.value = null
+		await release()
+
+		expect(context.moveToDownloads).toHaveBeenCalledWith([unsaved.path])
+		expect(context.notifyMoved).toHaveBeenCalledWith("/Downloads/Filen unsaved edits")
+		expect(context.entries.size).toBe(0)
+		expect(context.rm.mock.calls.map(([dir]) => path.basename(dir)).sort()).toEqual(["s-abc000", "s-abc001"])
+	})
+
+	test("sign-out keeps copies whose move to Downloads failed", async () => {
+		const unsaved = entryOf({ state: "waiting" })
+		const context = setup({ entries: [unsaved], files: [[unsaved.path, V1]] })
+
+		context.moveToDownloads.mockRejectedValueOnce(codedError("EACCES"))
+		await context.service.signedOut(USER)()
+
+		expect(context.entries.has("e1")).toBe(true)
+		expect(context.rm).not.toHaveBeenCalled()
+	})
+
+	test("sign-out removes only the signed-out user's other copies, earlier runs' included", async () => {
+		const earlier = entryOf({ id: "e9", sessionId: "e9", path: copyPath("s-ear000"), state: "idle", openedAt: 1 })
+		const theirs = entryOf({ id: "t1", sessionId: "t1", userId: OTHER, path: copyPath("s-oth000"), state: "waiting" })
+		const context = setup({
+			entries: [earlier, theirs],
+			files: [
+				[earlier.path, OPENED],
+				[theirs.path, V1]
+			]
+		})
+
+		await context.service.signedOut(USER)()
+
+		expect(context.moveToDownloads).not.toHaveBeenCalled()
+		expect([...context.entries.keys()]).toEqual(["t1"])
+		expect(context.rm).toHaveBeenCalledWith(path.join(ROOT, "s-ear000"))
+		expect(context.rm).toHaveBeenCalledTimes(1)
+	})
+
+	test("discard deletes the copy; dismissing an edited-copy alert keeps it", async () => {
+		const gone = entryOf({ state: "ask", attention: { kind: "fileGone", copyName: null, at: 1 } })
+		const edited = entryOf({
+			id: "e2",
+			sessionId: "e2",
+			path: copyPath("s-abc001"),
+			attention: { kind: "editedCopy", copyName: "report (edited copy).docx", at: 2 }
+		})
+		const context = await resumed(setup({ entries: [gone, edited] }))
+
+		expect(await context.service.show("e1")).toEqual({ ok: true, value: null })
+		expect(context.showItemInFolder).toHaveBeenCalledWith(gone.path)
+
+		expect(await context.service.discard("e2")).toEqual({ ok: true, value: null })
+		expect(context.entries.get("e2")?.attention).toBeNull()
+		expect(context.rm).not.toHaveBeenCalled()
+
+		expect(await context.service.discard("e1")).toEqual({ ok: true, value: null })
+		expect(context.entries.has("e1")).toBe(false)
+		expect(context.rm).toHaveBeenCalledWith(path.dirname(gone.path))
+		expect(await context.service.attention()).toEqual([])
+	})
+})

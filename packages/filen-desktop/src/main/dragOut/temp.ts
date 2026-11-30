@@ -16,8 +16,8 @@ export interface DragTemp {
 	makeDirectories(id: string, relativePaths: readonly string[]): Promise<void>
 	deleteLater(id: string, afterMs: number): void
 	deleteNow(id: string): Promise<void>
-	// At startup: the session directories an earlier run left, older than `olderThanMs`.
-	sweep(olderThanMs: number): Promise<void>
+	// At startup: the session directories an earlier run left, older than `olderThanMs`, but those `keep` names.
+	sweep(olderThanMs: number, keep?: (dir: string) => boolean): Promise<void>
 	// Sign-out, once nothing writes them: this run's session directories, those still being made or deleted later
 	// included. Sessions made afterwards work as before.
 	removeAll(): Promise<void>
@@ -175,7 +175,7 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 			)
 		},
 		deleteNow,
-		sweep: async olderThanMs => {
+		sweep: async (olderThanMs, keep) => {
 			try {
 				if (!(await checkedRoot(false))) {
 					return
@@ -189,7 +189,7 @@ export function createDragTemp(deps: DragTempDeps): DragTemp {
 					const dir = path.join(root, entry.name)
 
 					// A symlink is not a directory here.
-					if (!entry.isDirectory() || !TEMP_SESSION_NAME.test(entry.name) || own.has(dir)) {
+					if (!entry.isDirectory() || !TEMP_SESSION_NAME.test(entry.name) || own.has(dir) || keep?.(dir) === true) {
 						continue
 					}
 

@@ -1,0 +1,1192 @@
+import { constants } from "node:fs"
+import path from "node:path"
+import type {
+	DesktopOpenAttention,
+	DesktopOpenAttentionKind,
+	DesktopOpenEvent,
+	DesktopOpenItem,
+	DesktopSdkRef,
+	DesktopTransferError,
+	DesktopTransferResult,
+	DesktopUploadParent,
+	DesktopUploadStart
+} from "@filen/shared/desktop"
+import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared/offlineRules"
+import { CHANNELS } from "../../shared/channels.ts"
+import { serialQueue } from "../../shared/serial.ts"
+import { isTempSessionFile } from "../../shared/tempLayout.ts"
+import { errorCode } from "../atomicFile.ts"
+import type { DragTemp } from "../dragOut/temp.ts"
+import type { Page } from "../pages.ts"
+import { freeTarget } from "../transfers/paths.ts"
+import type { TransfersService, UploadSettle } from "../transfers/service.ts"
+import type { OpenInAppAlerts } from "./alerts.ts"
+import { type CloudState, copyState, decideCopy, WATCH_MS } from "./decide.ts"
+import type { CopySnapshot, EntryState, JournalAttention, JournalEntry } from "./journal.ts"
+import { ORPHAN_MAX_AGE_MS, openCopy, type OpenCopyDeps, type OpenCopyOptions } from "./open.ts"
+
+// Open in default app, after the open: each writable copy is watched (one fs.watch on its session directory, one
+// debounce, one 24 h timer) and its saves go back to Filen as the decision table says, one at a time. A save that
+// cannot reach the cloud waits for evidence the network works (never a timer); one that needs the user keeps the copy
+// and asks. Everything acts only on the signed-in user's entries. Logs carry ids and codes only.
+
+export const SAVE_DEBOUNCE_MS = 2_000
+
+export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" | "log"> {
+	// Ids and codes only.
+	log: { info(message: string): void; warn(message: string): void }
+	temp: Pick<DragTemp, "sessionDir" | "deleteNow" | "sweep">
+	transfers: Pick<TransfersService, "startDownload" | "startStoredDownload" | "startUpload">
+	// The host's transfersOpenResolve and transfersFreeName.
+	resolve(args: { stableUuid: string; openedUuid: string }): Promise<DesktopTransferResult<CloudState>>
+	freeName(args: {
+		parent: DesktopSdkRef
+		name: string
+		style: "editedCopy" | "keepBoth"
+	}): Promise<DesktopTransferResult<{ name: string }>>
+	// fs.watch on a directory; `filename` null when the OS does not say.
+	watch(dir: string, listener: (filename: string | null) => void, onError: (error: unknown) => void): { close(): void }
+	// A session directory, recursively.
+	rm(path: string): Promise<void>
+	// Into <Downloads>/<shellOpenInAppUnsavedDirectory>/ under keep-both names; returns that directory.
+	moveToDownloads(paths: readonly string[]): Promise<string>
+	// The signed-in user, null without a session.
+	user(): Promise<string | null>
+	shell: { showItemInFolder(path: string): void }
+	dialogs: { confirmSignOut(unsynced: number): Promise<boolean> }
+	alerts: OpenInAppAlerts
+	// A sign-out moved unsaved edits into `dir`: always told.
+	notifyMoved(dir: string): void
+	// Whether any save waits for the network changed: the host's demand follows waiting().
+	demandChanged(): void
+	// Unref'd.
+	setTimer(run: () => void, ms: number): () => void
+}
+
+export interface OpenInAppService {
+	open(item: DesktopOpenItem, options?: OpenCopyOptions): Promise<DesktopTransferResult<{ watching: boolean }>>
+	resume(userId: string | null): Promise<void>
+	networkBack(): void
+	// Entries waiting for the network (of `userId` when given).
+	waiting(userId?: string): number
+	// The signed-in user's copies with a change not uploaded: waiting, saving or asking.
+	unsynced(): number
+	confirmSignOut(): Promise<boolean>
+	signedOut(userId: string): () => Promise<void>
+	attention(): Promise<DesktopOpenAttention[]>
+	uploadTo(id: string, parent: DesktopUploadParent): Promise<DesktopTransferResult<null>>
+	retry(id: string): Promise<DesktopTransferResult<null>>
+	show(id: string): Promise<DesktopTransferResult<null>>
+	discard(id: string): Promise<DesktopTransferResult<null>>
+	subscribe(page: Page, on: boolean): void
+	pageGone(pageId: number): void
+}
+
+// What a save goes up as: a new version of the head, an edited copy beside it, or a new file the user placed.
+type UploadMode = "version" | "editedCopy" | "keepBoth"
+
+// The kinds that keep an edit not uploaded (ask); editedCopy and savedAsVersion went up.
+const UNSAVED_KINDS: ReadonlySet<DesktopOpenAttentionKind> = new Set(["fileGone", "parentGone", "storageFull", "refused", "unreadable"])
+
+const DONE = { ok: true, value: null } as const
+
+function failed(code: DesktopTransferError["code"], message?: string): { ok: false; error: DesktopTransferError } {
+	return { ok: false, error: message === undefined ? { code } : { code, message } }
+}
+
+const UNAUTHENTICATED = failed("unauthenticated")
+
+const NOT_FOUND = failed("invalidItem", "no such open copy")
+
+interface Live {
+	id: string
+	userId: string
+	watcher: { close(): void } | null
+	debounce: (() => void) | null
+	expiry: (() => void) | null
+	// Saves, uploads to a chosen directory: one at a time.
+	queue: <T>(operation: () => Promise<T>) => Promise<T>
+	// A check is queued and not started yet: later ones join it.
+	queued: boolean
+	// The queued check runs even for an unchanged copy (Retry).
+	force: boolean
+	// A resolve or an upload runs.
+	saving: boolean
+	// The last lstat said gone: a second one after the next debounce confirms it.
+	gone: boolean
+	// The last lstat failed: tried once more after the next debounce.
+	retried: boolean
+	// The last upload's uuid was not reported: the next save adopts the head it resolves.
+	follow: boolean
+	closed: boolean
+}
+
+function isUnsavedAsk(entry: JournalEntry): boolean {
+	return entry.state === "ask" && (entry.attention === null || UNSAVED_KINDS.has(entry.attention.kind))
+}
+
+function syncsBack(entry: JournalEntry): entry is JournalEntry & { stableUuid: string } {
+	return entry.writable && entry.stableUuid !== null
+}
+
+// Where an upload's failure leaves the entry.
+type Failure = "recheck" | "wait" | "idle" | DesktopOpenAttentionKind
+
+function uploadFailure(settle: UploadSettle): Failure {
+	if (settle.outcome === "cancelled") {
+		return "idle"
+	}
+
+	const error = settle.error ?? { code: "unknown" }
+
+	if (error.kind === "FileChangedDuringSync" || error.code === "localMissing") {
+		return "recheck"
+	}
+
+	if (
+		isNetworkClassErrorKind(error.kind) ||
+		isTlsVerificationErrorKind(error.kind) ||
+		error.code === "hostUnavailable" ||
+		error.code === "timeout" ||
+		error.code === "interrupted" ||
+		error.code === "unauthenticated"
+	) {
+		return "wait"
+	}
+
+	if (error.code === "storageFull" || error.kind === "MaxStorageReached") {
+		return "storageFull"
+	}
+
+	return error.kind === "FolderNotFound" ? "parentGone" : "refused"
+}
+
+// The resolve's answer as the decision table reads it: invalidItem (a head that did not decrypt, a parent that is not a
+// directory) asks; anything else that failed waits for the network, as the edit must never be dropped.
+function cloudOf(result: Awaited<ReturnType<OpenInAppDeps["resolve"]>>): CloudState {
+	if (result.ok) {
+		return result.value
+	}
+
+	return result.error.code === "invalidItem" ? { verdict: "invalid" } : { verdict: "offline" }
+}
+
+function askKindOf(cloud: CloudState): DesktopOpenAttentionKind {
+	return cloud.verdict === "fileGone" || cloud.verdict === "parentGone" ? cloud.verdict : "unreadable"
+}
+
+// The files of `paths` into `dir` under keep-both names; a move across volumes copies (never over a file) and deletes.
+export async function moveIntoDirectory(
+	dir: string,
+	paths: readonly string[],
+	fs: {
+		mkdir(dir: string): Promise<unknown>
+		rename(from: string, to: string): Promise<void>
+		copyFile(from: string, to: string, mode: number): Promise<void>
+		unlink(path: string): Promise<void>
+		exists(path: string): Promise<boolean>
+	}
+): Promise<string> {
+	await fs.mkdir(dir)
+
+	for (const source of paths) {
+		const target = await freeTarget(dir, path.basename(source), "file", fs.exists)
+
+		try {
+			await fs.rename(source, target)
+		} catch (error) {
+			if (errorCode(error) !== "EXDEV") {
+				throw error
+			}
+
+			await fs.copyFile(source, target, constants.COPYFILE_EXCL)
+			await fs.unlink(source)
+		}
+	}
+
+	return dir
+}
+
+export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
+	const { journal, log } = deps
+	const lives = new Map<string, Live>()
+	const pages = new Map<number, Page>()
+	// Opens per user and uuid, one at a time: two never download twice.
+	const opening = new Map<string, Promise<unknown>>()
+	// The user the last user() read named: the synchronous counts answer for them.
+	let signedIn: string | null = null
+	let sweeping: Promise<void> | null = null
+
+	const fold = deps.platform === "linux" ? (name: string) => name.normalize("NFC") : (name: string) => name.normalize("NFC").toLowerCase()
+
+	async function currentUser(): Promise<string | null> {
+		signedIn = await deps.user()
+
+		return signedIn
+	}
+
+	function entryOf(id: string): JournalEntry | undefined {
+		return journal.all().find(entry => entry.id === id)
+	}
+
+	function waiting(userId?: string): number {
+		return journal.all().filter(entry => entry.state === "waiting" && (userId === undefined || entry.userId === userId)).length
+	}
+
+	function send(event: DesktopOpenEvent): void {
+		for (const page of pages.values()) {
+			page.send(CHANNELS.openInAppEvents, event)
+		}
+	}
+
+	function attentionOf(userId: string | null): DesktopOpenAttention[] {
+		if (userId === null) {
+			return []
+		}
+
+		const list: DesktopOpenAttention[] = []
+
+		for (const entry of journal.entries(userId)) {
+			if (entry.attention !== null) {
+				list.push({
+					id: entry.id,
+					kind: entry.attention.kind,
+					name: entry.name,
+					copyName: entry.attention.copyName,
+					at: entry.attention.at
+				})
+			}
+		}
+
+		return list.sort((a, b) => b.at - a.at)
+	}
+
+	function emitAttention(): void {
+		if (pages.size > 0) {
+			send({ t: "attention", entries: attentionOf(signedIn) })
+		}
+	}
+
+	// Writes the entry; a failed write keeps the journal as it was (the save is then repeated, never lost).
+	async function put(next: JournalEntry): Promise<boolean> {
+		const before = waiting() > 0
+
+		try {
+			await journal.put(next)
+		} catch (error) {
+			log.warn(`open-in-app: entry ${next.id} not written: ${errorCode(error)}`)
+
+			return false
+		}
+
+		if (before !== waiting() > 0) {
+			deps.demandChanged()
+		}
+
+		return true
+	}
+
+	async function change(id: string, update: (entry: JournalEntry) => Partial<JournalEntry>): Promise<JournalEntry | null> {
+		const entry = entryOf(id)
+
+		if (entry === undefined) {
+			return null
+		}
+
+		const next = { ...entry, ...update(entry) }
+
+		return (await put(next)) ? next : null
+	}
+
+	function liveOf(entry: JournalEntry): Live {
+		let live = lives.get(entry.id)
+
+		if (live === undefined) {
+			live = {
+				id: entry.id,
+				userId: entry.userId,
+				watcher: null,
+				debounce: null,
+				expiry: null,
+				queue: serialQueue(),
+				queued: false,
+				force: false,
+				saving: false,
+				gone: false,
+				retried: false,
+				follow: false,
+				closed: false
+			}
+			lives.set(entry.id, live)
+		}
+
+		return live
+	}
+
+	function unwatch(live: Live): void {
+		live.watcher?.close()
+		live.watcher = null
+		live.expiry?.()
+		live.expiry = null
+	}
+
+	function close(live: Live): void {
+		unwatch(live)
+		live.debounce?.()
+		live.debounce = null
+		live.closed = true
+		lives.delete(live.id)
+	}
+
+	function debounce(live: Live): void {
+		live.debounce?.()
+		live.debounce = deps.setTimer(() => {
+			live.debounce = null
+			void check(live)
+		}, SAVE_DEBOUNCE_MS)
+	}
+
+	// Watches the copy's directory for the rest of its 24 h; whatever the user saves restarts the debounce.
+	function watch(entry: JournalEntry): void {
+		const live = liveOf(entry)
+		const left = WATCH_MS - (deps.now() - entry.openedAt)
+
+		if (live.watcher !== null || live.closed || !syncsBack(entry) || left <= 0) {
+			return
+		}
+
+		const name = fold(path.basename(entry.path))
+
+		try {
+			live.watcher = deps.watch(
+				path.dirname(entry.path),
+				filename => {
+					if (filename === null || fold(filename) === name) {
+						debounce(live)
+					}
+				},
+				error => {
+					log.warn(`open-in-app: ${entry.id} watch ended: ${errorCode(error)}`)
+					live.watcher?.close()
+					live.watcher = null
+					debounce(live)
+				}
+			)
+		} catch (error) {
+			log.warn(`open-in-app: ${entry.id} not watched: ${errorCode(error)}`)
+
+			return
+		}
+
+		live.expiry = deps.setTimer(() => {
+			void expire(live)
+		}, left)
+	}
+
+	// 24 h after the open: the last change is saved, then the copy is no longer watched.
+	async function expire(live: Live): Promise<void> {
+		unwatch(live)
+		await check(live)
+		await change(live.id, entry => (entry.state === "watching" ? { state: "idle" } : {}))
+	}
+
+	// Nothing left to save: watching while watched, else idle.
+	function restingState(live: Live): EntryState {
+		return live.watcher !== null ? "watching" : "idle"
+	}
+
+	async function deleteSession(entry: JournalEntry): Promise<void> {
+		if (!isTempSessionFile(deps.root, entry.path)) {
+			log.warn(`open-in-app: ${entry.id} is not in a session directory; not deleted`)
+
+			return
+		}
+
+		await deps.temp.deleteNow(entry.sessionId)
+		await deps.rm(path.dirname(entry.path)).catch((error: unknown) => {
+			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
+		})
+	}
+
+	// The entry goes, with its session directory.
+	async function drop(entry: JournalEntry): Promise<void> {
+		const live = lives.get(entry.id)
+		const hadAttention = entry.attention !== null
+
+		if (live !== undefined) {
+			close(live)
+		}
+
+		const before = waiting() > 0
+
+		try {
+			await journal.remove(entry.id)
+		} catch (error) {
+			log.warn(`open-in-app: entry ${entry.id} not removed: ${errorCode(error)}`)
+
+			return
+		}
+
+		if (before !== waiting() > 0) {
+			deps.demandChanged()
+		}
+
+		await deleteSession(entry)
+
+		if (hadAttention) {
+			emitAttention()
+		}
+	}
+
+	async function ask(entry: JournalEntry, kind: DesktopOpenAttentionKind): Promise<void> {
+		const known = entry.state === "ask" && entry.attention?.kind === kind
+		const next = await change(entry.id, () => ({
+			state: "ask",
+			attention: known ? entry.attention : { kind, copyName: null, at: deps.now() }
+		}))
+
+		if (next !== null && !known) {
+			log.info(`open-in-app: ${entry.id} kept, asking: ${kind}`)
+			deps.alerts.raise(kind, entry.name)
+			emitAttention()
+		}
+	}
+
+	async function wait(entry: JournalEntry): Promise<void> {
+		if (entry.state !== "waiting") {
+			log.info(`open-in-app: ${entry.id} waits for the network`)
+		}
+
+		const hadAttention = entry.attention !== null && isUnsavedAsk(entry)
+
+		await change(entry.id, () => ({ state: "waiting", attention: hadAttention ? null : entry.attention }))
+
+		if (hadAttention) {
+			emitAttention()
+		}
+	}
+
+	// Saved, or nothing to save: watching while watched, else idle; any question about it answered.
+	async function settled(entry: JournalEntry, live: Live, update: Partial<JournalEntry>): Promise<JournalEntry | null> {
+		const hadAsk = isUnsavedAsk(entry)
+		const next = await change(entry.id, () => ({
+			state: restingState(live),
+			...(hadAsk ? { attention: null } : {}),
+			...update
+		}))
+
+		if (hadAsk || update.attention !== undefined) {
+			emitAttention()
+		}
+
+		return next
+	}
+
+	// Checks the copy once now, after the one running; checks asked for meanwhile join the queued one.
+	function check(live: Live, force = false): Promise<void> {
+		if (force) {
+			live.force = true
+		}
+
+		if (live.queued) {
+			return Promise.resolve()
+		}
+
+		live.queued = true
+
+		return live.queue(async () => {
+			live.queued = false
+
+			const forced = live.force
+
+			live.force = false
+
+			try {
+				await save(live, forced)
+			} catch (error) {
+				log.warn(`open-in-app: ${live.id} not saved: ${errorCode(error)}`)
+			} finally {
+				live.saving = false
+			}
+		})
+	}
+
+	async function save(live: Live, force: boolean): Promise<void> {
+		const entry = entryOf(live.id)
+
+		if (entry === undefined || live.closed || !syncsBack(entry) || (await currentUser()) !== entry.userId) {
+			return
+		}
+
+		let snapshot: CopySnapshot | null
+
+		try {
+			snapshot = await deps.lstat(entry.path)
+		} catch (error) {
+			// EPERM, EBUSY: a moment the app holds the file. The watch stays; one more look after the debounce.
+			log.warn(`open-in-app: ${entry.id} not read: ${errorCode(error)}`)
+
+			if (!live.retried) {
+				live.retried = true
+				debounce(live)
+			}
+
+			return
+		}
+
+		live.retried = false
+
+		if (snapshot === null) {
+			// A safe save replaces the file: gone for a moment is not deleted.
+			if (!live.gone) {
+				live.gone = true
+				debounce(live)
+
+				return
+			}
+
+			log.info(`open-in-app: ${entry.id} deleted; dropped`)
+			await drop(entry)
+
+			return
+		}
+
+		live.gone = false
+
+		const copy = copyState(entry, snapshot)
+
+		if (copy === "unchanged" && !force) {
+			if (entry.state === "waiting") {
+				await settled(entry, live, {})
+			}
+
+			return
+		}
+
+		live.saving = true
+
+		let cloud = cloudOf(await deps.resolve({ stableUuid: entry.stableUuid, openedUuid: entry.uuid }))
+		let current = entryOf(live.id)
+
+		if (current === undefined || live.closed || !syncsBack(current)) {
+			return
+		}
+
+		// The last upload did not report its uuid: the head it left is ours.
+		if (live.follow && (cloud.verdict === "same" || cloud.verdict === "newer")) {
+			live.follow = false
+
+			if (cloud.verdict === "newer") {
+				const head = cloud.uuid
+				const adopted = await change(current.id, () => ({ uuid: head }))
+
+				if (adopted === null || !syncsBack(adopted)) {
+					return
+				}
+
+				current = adopted
+				cloud = { ...cloud, verdict: "same" }
+			}
+		}
+
+		const action = decideCopy(copy, cloud, deps.now() - current.openedAt, current.state === "stale")
+
+		switch (action) {
+			case "drop":
+				await drop(current)
+
+				return
+			case "watch":
+				await settled(current, live, {})
+
+				return
+			case "stale":
+				unwatch(live)
+				await change(current.id, () => ({ state: "stale" }))
+
+				return
+			case "wait":
+				await wait(current)
+
+				return
+			case "ask":
+				await ask(current, askKindOf(cloud))
+
+				return
+			case "upload":
+			case "uploadEditedCopy": {
+				if (cloud.verdict !== "same" && cloud.verdict !== "newer") {
+					return
+				}
+
+				if (action === "upload") {
+					await upload(live, current, snapshot, cloud.parent, cloud.name, "version")
+
+					return
+				}
+
+				const free = await deps.freeName({ parent: cloud.parent.ref, name: cloud.name, style: "editedCopy" })
+
+				if (!free.ok) {
+					await uploadFailed(live, current, free.error)
+
+					return
+				}
+
+				await upload(live, current, snapshot, cloud.parent, free.value.name, "editedCopy")
+
+				return
+			}
+		}
+	}
+
+	// A failure before an upload started (a free name that could not be read): as the upload's own.
+	async function uploadFailed(live: Live, entry: JournalEntry, error: DesktopTransferError): Promise<void> {
+		await afterFailure(live, entry, uploadFailure({ id: "", outcome: "error", error, uploadedUuid: null, uploadedStableUuid: null }))
+	}
+
+	async function afterFailure(live: Live, entry: JournalEntry, failure: Failure): Promise<void> {
+		switch (failure) {
+			case "recheck":
+				void check(live)
+
+				return
+			case "wait":
+				await wait(entry)
+
+				return
+			case "idle":
+				if (entry.state !== "ask") {
+					await change(entry.id, () => ({ state: restingState(live) }))
+				}
+
+				return
+			default:
+				await ask(entry, failure)
+		}
+	}
+
+	// Uploads the copy as it was at `before` (taken before the start: a change landing later is uploaded next).
+	// `started` hears whether the upload started.
+	async function upload(
+		live: Live,
+		entry: JournalEntry,
+		before: CopySnapshot,
+		parent: DesktopUploadParent,
+		name: string,
+		mode: UploadMode,
+		started?: (result: DesktopTransferResult<null>) => void
+	): Promise<void> {
+		let settledWith: (settle: UploadSettle) => void = () => undefined
+		const settle = new Promise<UploadSettle>(resolve => {
+			settledWith = resolve
+		})
+		let start: DesktopTransferResult<DesktopUploadStart>
+
+		try {
+			start = await deps.transfers.startUpload({
+				paths: [entry.path],
+				parent,
+				origin: "open",
+				name,
+				uploadWatch: { onSettled: settledWith }
+			})
+		} catch (error) {
+			start = failed("unknown", errorCode(error))
+		}
+
+		if (!start.ok || start.value.status !== "started" || start.value.ids.length === 0) {
+			const error: DesktopTransferError = start.ok ? { code: "localMissing", message: "not started" } : start.error
+
+			log.warn(`open-in-app: ${entry.id} upload not started: ${error.code}`)
+			started?.(failed(error.code, error.message))
+			// A new change tries again; a lost session waits for the next one.
+			await afterFailure(live, entry, error.code === "unauthenticated" ? "wait" : "idle")
+
+			return
+		}
+
+		started?.(DONE)
+
+		const row = await settle
+		const current = entryOf(entry.id)
+
+		if (current === undefined || live.closed) {
+			return
+		}
+
+		if (row.outcome !== "done") {
+			const failure = uploadFailure(row)
+
+			log.warn(`open-in-app: ${entry.id} upload ${row.outcome}: ${row.error?.code ?? "none"} ${row.error?.kind ?? ""}`.trimEnd())
+			await afterFailure(live, current, failure)
+
+			return
+		}
+
+		await uploaded(live, current, before, name, mode, row)
+	}
+
+	async function uploaded(
+		live: Live,
+		entry: JournalEntry,
+		before: CopySnapshot,
+		name: string,
+		mode: UploadMode,
+		row: UploadSettle
+	): Promise<void> {
+		const { uploadedUuid, uploadedStableUuid } = row
+
+		if (mode === "version") {
+			if (uploadedUuid === null) {
+				live.follow = true
+			}
+
+			if (uploadedStableUuid !== null && uploadedStableUuid !== entry.stableUuid) {
+				log.warn(`open-in-app: ${entry.id} saved into another lineage than it follows`)
+			}
+
+			if ((await settled(entry, live, { uploaded: before, uuid: uploadedUuid ?? entry.uuid, name })) !== null) {
+				send({ t: "saved", name })
+			}
+
+			return
+		}
+
+		// A new file: its uuid is its lineage. A stableUuid that differs means a file of that name appeared meanwhile and
+		// the upload went up as its new version (nothing is lost: it is in that file's versions).
+		const asVersion = uploadedUuid !== null && uploadedStableUuid !== null && uploadedUuid !== uploadedStableUuid
+		const attention: JournalAttention | null = asVersion
+			? { kind: "savedAsVersion", copyName: name, at: deps.now() }
+			: mode === "editedCopy"
+				? { kind: "editedCopy", copyName: name, at: deps.now() }
+				: null
+
+		if (uploadedUuid === null || uploadedStableUuid === null) {
+			// Not followable: further edits go up as edited copies of what it followed, never over it.
+			log.warn(`open-in-app: ${entry.id} uploaded file not reported; following the old file as stale`)
+			await change(entry.id, () => ({ uploaded: before, state: "stale", attention }))
+			unwatch(live)
+		} else {
+			await settled(entry, live, { uploaded: before, uuid: uploadedUuid, stableUuid: uploadedStableUuid, writable: true, attention })
+		}
+
+		if (asVersion) {
+			log.info(`open-in-app: ${entry.id} went up as a new version of an existing file`)
+		}
+
+		if (attention?.kind === "editedCopy") {
+			deps.alerts.raise("editedCopy", entry.name, name)
+		}
+
+		if (attention === null) {
+			send({ t: "saved", name })
+		}
+
+		emitAttention()
+	}
+
+	async function sweep(userId: string): Promise<void> {
+		// Never while the journal is corrupt or unreadable: what it lost may name copies with edits.
+		if (!journal.sweepAllowed()) {
+			return
+		}
+
+		const now = deps.now()
+
+		for (const entry of journal.entries(userId)) {
+			const live = lives.get(entry.id)
+
+			if ((entry.state !== "idle" && entry.state !== "stale") || now - entry.openedAt < WATCH_MS || live?.saving === true) {
+				continue
+			}
+
+			if (syncsBack(entry)) {
+				let snapshot: CopySnapshot | null
+
+				try {
+					snapshot = await deps.lstat(entry.path)
+				} catch (error) {
+					log.warn(`open-in-app: ${entry.id} not swept: ${errorCode(error)}`)
+
+					continue
+				}
+
+				// Changed while unwatched: saved, never swept.
+				if (snapshot !== null && copyState(entry, snapshot) === "changed") {
+					void check(liveOf(entry))
+
+					continue
+				}
+			}
+
+			await drop(entry)
+		}
+
+		if (!journal.sweepAllowed()) {
+			return
+		}
+
+		const kept = new Set(journal.all().map(entry => path.resolve(path.dirname(entry.path))))
+
+		await deps.temp.sweep(ORPHAN_MAX_AGE_MS, dir => kept.has(path.resolve(dir)))
+	}
+
+	function sweepOnce(userId: string): Promise<void> {
+		sweeping ??= sweep(userId)
+			.catch((error: unknown) => {
+				log.warn(`open-in-app: sweep failed: ${errorCode(error)}`)
+			})
+			.finally(() => {
+				sweeping = null
+			})
+
+		return sweeping
+	}
+
+	// An entry as the app finds it at startup: unchanged copies need no request (younger than 24 h watched again, older
+	// dropped); a changed one is saved, whatever its age.
+	async function resumeEntry(entry: JournalEntry): Promise<void> {
+		if (!syncsBack(entry)) {
+			return
+		}
+
+		if (entry.state === "ask") {
+			watch(entry)
+
+			return
+		}
+
+		let snapshot: CopySnapshot | null
+
+		try {
+			snapshot = await deps.lstat(entry.path)
+		} catch (error) {
+			log.warn(`open-in-app: ${entry.id} not read at resume: ${errorCode(error)}`)
+
+			return
+		}
+
+		if (snapshot === null) {
+			await drop(entry)
+
+			return
+		}
+
+		const young = deps.now() - entry.openedAt < WATCH_MS
+
+		if (copyState(entry, snapshot) === "changed") {
+			watch(entry)
+			void check(liveOf(entry))
+
+			return
+		}
+
+		if (entry.state === "stale" || entry.state === "idle") {
+			return
+		}
+
+		if (!young) {
+			await drop(entry)
+
+			return
+		}
+
+		watch(entry)
+
+		if (entry.state === "waiting") {
+			await settled(entry, liveOf(entry), {})
+		}
+	}
+
+	async function forUser<T>(run: (userId: string) => Promise<DesktopTransferResult<T>>): Promise<DesktopTransferResult<T>> {
+		const userId = await currentUser()
+
+		return userId === null ? UNAUTHENTICATED : run(userId)
+	}
+
+	// The user's entry `id` whose copy is where open copies live.
+	function ownEntry(userId: string, id: string): JournalEntry | null {
+		const entry = entryOf(id)
+
+		return entry !== undefined && entry.userId === userId && isTempSessionFile(deps.root, entry.path) ? entry : null
+	}
+
+	// Whether the copy holds an edit not uploaded (what a sign-out moves to Downloads); unreadable counts as one.
+	async function unsavedEdit(entry: JournalEntry): Promise<boolean> {
+		if (!syncsBack(entry)) {
+			return false
+		}
+
+		try {
+			const snapshot = await deps.lstat(entry.path)
+
+			return snapshot !== null && (entry.state === "waiting" || isUnsavedAsk(entry) || copyState(entry, snapshot) === "changed")
+		} catch {
+			return true
+		}
+	}
+
+	async function release(userId: string): Promise<void> {
+		if (journal.status() === "unreadable" && !(await journal.reload())) {
+			log.warn("open-in-app: journal unreadable at sign-out; the copies stay until it reads")
+
+			return
+		}
+
+		const entries = journal.entries(userId)
+		const unsaved: JournalEntry[] = []
+
+		for (const entry of entries) {
+			if (isTempSessionFile(deps.root, entry.path) && (await unsavedEdit(entry))) {
+				unsaved.push(entry)
+			}
+		}
+
+		let moved = unsaved.length === 0
+
+		if (!moved) {
+			try {
+				deps.notifyMoved(await deps.moveToDownloads(unsaved.map(entry => entry.path)))
+				log.info(`open-in-app: ${unsaved.length} unsaved copies moved to Downloads`)
+				moved = true
+			} catch (error) {
+				log.warn(`open-in-app: unsaved copies not moved, kept: ${errorCode(error)}`)
+			}
+		}
+
+		for (const entry of entries) {
+			if (moved || !unsaved.includes(entry)) {
+				await drop(entry)
+			}
+		}
+	}
+
+	return {
+		open: (item, options = {}) =>
+			forUser(async userId => {
+				const key = `${userId}\n${item.uuid}`
+				const run = (opening.get(key) ?? Promise.resolve()).then(() => openCopy(deps, userId, item, options))
+				const tail = run.then(
+					() => undefined,
+					() => undefined
+				)
+
+				opening.set(key, tail)
+				void tail.then(() => {
+					if (opening.get(key) === tail) {
+						opening.delete(key)
+					}
+				})
+
+				const result = await run
+
+				if (!result.ok) {
+					return result
+				}
+
+				let entry = result.value
+
+				// A copy reopened after its watch ended is watched again from now.
+				if (syncsBack(entry) && entry.state === "idle" && (lives.get(entry.id)?.watcher ?? null) === null) {
+					entry = (await change(entry.id, () => ({ state: "watching", openedAt: deps.now() }))) ?? entry
+				}
+
+				watch(entry)
+				void sweepOnce(userId)
+
+				return { ok: true, value: { watching: (lives.get(entry.id)?.watcher ?? null) !== null } }
+			}),
+		resume: async userId => {
+			if (userId === null || (await currentUser()) !== userId) {
+				return
+			}
+
+			// Another account's watches end: their copies wait, untouched, for that account.
+			for (const live of [...lives.values()]) {
+				if (live.userId !== userId) {
+					close(live)
+				}
+			}
+
+			if (journal.status() === "unreadable" && !(await journal.reload())) {
+				log.warn("open-in-app: journal unreadable; nothing resumed")
+
+				return
+			}
+
+			for (const entry of journal.entries(userId)) {
+				await resumeEntry(entry)
+			}
+
+			await sweepOnce(userId)
+			emitAttention()
+		},
+		networkBack: () => {
+			if (waiting() === 0) {
+				return
+			}
+
+			void currentUser().then(userId => {
+				if (userId === null) {
+					return
+				}
+
+				for (const entry of journal.entries(userId)) {
+					if (entry.state === "waiting") {
+						void check(liveOf(entry))
+					}
+				}
+			})
+		},
+		waiting,
+		unsynced: () => {
+			if (signedIn === null) {
+				return 0
+			}
+
+			return journal
+				.entries(signedIn)
+				.filter(entry => entry.state === "waiting" || isUnsavedAsk(entry) || lives.get(entry.id)?.saving === true).length
+		},
+		confirmSignOut: async () => {
+			const userId = await currentUser()
+
+			if (userId === null) {
+				return true
+			}
+
+			let count = 0
+
+			for (const entry of journal.entries(userId)) {
+				if (await unsavedEdit(entry)) {
+					count++
+				}
+			}
+
+			return count === 0 || deps.dialogs.confirmSignOut(count)
+		},
+		signedOut: userId => {
+			for (const live of [...lives.values()]) {
+				if (live.userId === userId) {
+					close(live)
+				}
+			}
+
+			deps.alerts.stop()
+
+			if (signedIn === userId) {
+				signedIn = null
+				send({ t: "attention", entries: [] })
+			}
+
+			return () => release(userId)
+		},
+		attention: async () => attentionOf(await currentUser()),
+		uploadTo: (id, parent) =>
+			forUser(userId => {
+				const entry = ownEntry(userId, id)
+
+				if (entry === null || !entry.writable || !isUnsavedAsk(entry)) {
+					return Promise.resolve(NOT_FOUND)
+				}
+
+				const live = liveOf(entry)
+
+				return new Promise<DesktopTransferResult<null>>(resolve => {
+					void live
+						.queue(async () => {
+							const current = entryOf(id)
+							const snapshot = current === undefined ? null : await deps.lstat(current.path).catch(() => null)
+
+							if (current === undefined || snapshot === null) {
+								resolve(failed("localMissing"))
+
+								return
+							}
+
+							live.saving = true
+
+							const free = await deps.freeName({ parent: parent.ref, name: current.name, style: "keepBoth" })
+
+							if (!free.ok) {
+								resolve(free)
+
+								return
+							}
+
+							await upload(live, current, snapshot, parent, free.value.name, "keepBoth", resolve)
+						})
+						.catch((error: unknown) => {
+							log.warn(`open-in-app: ${id} not uploaded: ${errorCode(error)}`)
+							resolve(failed("unknown", errorCode(error)))
+						})
+						.finally(() => {
+							live.saving = false
+						})
+				})
+			}),
+		retry: id =>
+			forUser(userId => {
+				const entry = ownEntry(userId, id)
+
+				if (entry === null || !syncsBack(entry)) {
+					return Promise.resolve(NOT_FOUND)
+				}
+
+				void check(liveOf(entry), true)
+
+				return Promise.resolve(DONE)
+			}),
+		show: id =>
+			forUser(userId => {
+				const entry = ownEntry(userId, id)
+
+				if (entry === null) {
+					return Promise.resolve(NOT_FOUND)
+				}
+
+				deps.shell.showItemInFolder(entry.path)
+
+				return Promise.resolve(DONE)
+			}),
+		discard: id =>
+			forUser(async userId => {
+				const entry = ownEntry(userId, id)
+
+				if (entry === null) {
+					return NOT_FOUND
+				}
+
+				// An edited copy or a save as a version went up: only its notice goes.
+				if (entry.attention !== null && !UNSAVED_KINDS.has(entry.attention.kind)) {
+					await change(id, () => ({ attention: null }))
+					emitAttention()
+
+					return DONE
+				}
+
+				await drop(entry)
+				emitAttention()
+
+				return DONE
+			}),
+		subscribe: (page, on) => {
+			if (!on) {
+				pages.delete(page.id)
+
+				return
+			}
+
+			pages.set(page.id, page)
+			void currentUser().then(userId => {
+				if (pages.get(page.id) === page) {
+					page.send(CHANNELS.openInAppEvents, { t: "attention", entries: attentionOf(userId) } satisfies DesktopOpenEvent)
+				}
+			})
+		},
+		pageGone: pageId => {
+			pages.delete(pageId)
+		}
+	}
+}

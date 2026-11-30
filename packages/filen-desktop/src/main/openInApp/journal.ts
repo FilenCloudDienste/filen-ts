@@ -67,7 +67,7 @@ const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs:
 
 const attentionSchema = pinned<JournalAttention>()(
 	type({
-		kind: type.enumerated("fileGone", "parentGone", "storageFull", "refused", "editedCopy"),
+		kind: type.enumerated("fileGone", "parentGone", "storageFull", "refused", "unreadable", "editedCopy", "savedAsVersion"),
 		copyName: type("0 < string <= 1024").or("null"),
 		at: countSchema,
 		"+": "delete"
@@ -242,5 +242,62 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 
 				return status !== "unreadable"
 			})
+	}
+}
+
+// A journal still being opened (its directory made, its file read): it reads as unreadable until then, and reload, put and
+// remove wait for it. An open that failed is tried again by the next reload.
+export function deferredJournal(open: () => Promise<OpenJournal>, log: { warn(message: string): void }): OpenJournal {
+	let journal: OpenJournal | null = null
+	let opening: Promise<OpenJournal | null> | null = null
+	const ready = (): Promise<OpenJournal | null> => {
+		if (journal !== null) {
+			return Promise.resolve(journal)
+		}
+
+		opening ??= open().then(
+			opened => {
+				journal = opened
+
+				return opened
+			},
+			(error: unknown) => {
+				log.warn(`open copies journal not opened: ${errorCode(error)}`)
+				opening = null
+
+				return null
+			}
+		)
+
+		return opening
+	}
+	const opened = async (): Promise<OpenJournal> => {
+		const value = await ready()
+
+		if (value === null) {
+			throw codedError("journalUnreadable")
+		}
+
+		return value
+	}
+
+	void ready()
+
+	return {
+		entries: userId => journal?.entries(userId) ?? [],
+		all: () => journal?.all() ?? [],
+		put: async entry => {
+			await (await opened()).put(entry)
+		},
+		remove: async id => {
+			await (await opened()).remove(id)
+		},
+		status: () => journal?.status() ?? "unreadable",
+		sweepAllowed: () => journal?.sweepAllowed() ?? false,
+		reload: async () => {
+			const value = await ready()
+
+			return value === null ? false : await value.reload()
+		}
 	}
 }
