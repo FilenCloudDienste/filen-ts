@@ -17,6 +17,7 @@ import {
 	trayStatusLines,
 	traySyncStatus,
 	trayTooltip,
+	trayUpdateLabel,
 	type TrayInputs
 } from "../main/tray.ts"
 
@@ -99,7 +100,7 @@ describe("tray", () => {
 
 		for (const platform of ["darwin", "win32", "linux"] satisfies DesktopPlatform[]) {
 			for (const state of ["idle", "syncing", "offline", "attention"] satisfies TrayState[]) {
-				const file = trayIconFile(platform, state)
+				const file = trayIconFile(platform, state, false)
 
 				expect(existsSync(path.join(directory, file)), file).toBe(true)
 
@@ -126,7 +127,13 @@ describe("tray", () => {
 })
 
 describe("nextTray", () => {
-	const quiet: TrayInputs = { syncAggregate: "idle", syncHeld: false, host: RUNNING, mounts: { aggregate: "idle", mountPoint: null } }
+	const quiet: TrayInputs = {
+		syncAggregate: "idle",
+		syncHeld: false,
+		host: RUNNING,
+		mounts: { aggregate: "idle", mountPoint: null },
+		update: null
+	}
 
 	it("rebuilds only what changed", () => {
 		const first = nextTray(INITIAL_TRAY_VIEW, quiet)
@@ -172,9 +179,9 @@ describe("nextTray", () => {
 		expect(trayState("offline", "attention", RUNNING)).toBe("attention")
 		expect(trayState("offline", "idle", { state: "off" })).toBe("idle")
 		expect(traySyncStatus("offline", RUNNING)).toBe("Sync offline")
-		expect(trayIconFile("darwin", "offline")).toBe("trayOfflineTemplate.png")
-		expect(trayIconFile("win32", "offline")).toBe("tray-offline.ico")
-		expect(trayIconFile("linux", "offline")).toBe("tray-offline.png")
+		expect(trayIconFile("darwin", "offline", false)).toBe("trayOfflineTemplate.png")
+		expect(trayIconFile("win32", "offline", false)).toBe("tray-offline.ico")
+		expect(trayIconFile("linux", "offline", false)).toBe("tray-offline.png")
 		expect(nextTray(INITIAL_TRAY_VIEW, { ...quiet, syncAggregate: "offline" }).notify).toBe(false)
 	})
 
@@ -182,5 +189,46 @@ describe("nextTray", () => {
 		const update = nextTray(INITIAL_TRAY_VIEW, { ...quiet, mounts: { aggregate: "attention", mountPoint: null } })
 
 		expect(update).toMatchObject({ notify: false, image: true, view: { sync: "idle", icon: "attention" } })
+	})
+
+	it("every state has an update-ready variant on disk and the icon changes when the update flag flips", () => {
+		const directory = path.join(import.meta.dirname, "..", "..", "build", "tray")
+
+		for (const platform of ["darwin", "win32", "linux"] satisfies DesktopPlatform[]) {
+			for (const state of ["idle", "syncing", "offline", "attention"] satisfies TrayState[]) {
+				const file = trayIconFile(platform, state, true)
+
+				expect(file).not.toBe(trayIconFile(platform, state, false))
+				expect(existsSync(path.join(directory, file)), file).toBe(true)
+
+				if (platform === "darwin") {
+					expect(file.endsWith("Template.png")).toBe(true)
+					expect(existsSync(path.join(directory, file.replace(".png", "@2x.png")))).toBe(true)
+				}
+			}
+		}
+
+		expect(trayIconFile("darwin", "idle", true)).toBe("trayUpdateTemplate.png")
+		expect(trayIconFile("win32", "syncing", true)).toBe("tray-syncing-update.ico")
+		expect(trayIconFile("linux", "attention", true)).toBe("tray-attention-update.png")
+
+		const settled = nextTray(INITIAL_TRAY_VIEW, quiet).view
+		const ready = nextTray(settled, { ...quiet, update: "4.0.1" })
+
+		expect(ready).toMatchObject({ image: true, menu: true, view: { update: "4.0.1" } })
+		expect(nextTray(ready.view, { ...quiet, update: "4.0.1" })).toMatchObject({ image: false, menu: false })
+		expect(nextTray(ready.view, { ...quiet, update: "4.0.2" })).toMatchObject({ image: true, menu: true })
+		expect(nextTray(ready.view, quiet)).toMatchObject({ image: true, menu: true, view: { update: null } })
+
+		const attention = nextTray(ready.view, { ...quiet, syncAggregate: "attention", update: "4.0.1" })
+
+		expect(attention.view.icon).toBe("attention")
+		expect(trayIconFile("linux", attention.view.icon, attention.view.update !== null)).toBe("tray-attention-update.png")
+	})
+
+	it("offers Restart to update only while an update waits and none installs", () => {
+		expect(trayUpdateLabel("4.0.1", false)).toBe("Restart to update (4.0.1)")
+		expect(trayUpdateLabel(null, false)).toBe(null)
+		expect(trayUpdateLabel("4.0.1", true)).toBe(null)
 	})
 })

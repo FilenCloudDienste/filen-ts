@@ -2162,7 +2162,7 @@ function busyNow(): BusyState {
 }
 
 function trayImage(state: TrayState): NativeImage {
-	return nativeImage.createFromPath(path.join(trayDirectory, trayIconFile(PLATFORM, state)))
+	return nativeImage.createFromPath(path.join(trayDirectory, trayIconFile(PLATFORM, state, trayView.update !== null)))
 }
 
 // Windows: the page opens a File Explorer command's dialog; the preload holds it until the page listens.
@@ -2281,7 +2281,7 @@ function notifyMountsFailed(roles: readonly DesktopMountsRole[]): void {
 
 function applyTray(): void {
 	const host = nativeSupervisor.state()
-	const update = nextTray(trayView, { syncAggregate, syncHeld, host, mounts: mountsService.trayView() })
+	const update = nextTray(trayView, { syncAggregate, syncHeld, host, mounts: mountsService.trayView(), update: null })
 
 	trayView = update.view
 

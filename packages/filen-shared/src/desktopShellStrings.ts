@@ -107,6 +107,8 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellTrayDriveUploading: "Uploading from the network drive…",
 	/** Tray status line naming where the network drive is mounted; {{path}} is a drive letter or a directory path. */
 	shellTrayDriveMounted: "Network drive: mounted at {{path}}",
+	/** Tray menu's top item while a downloaded update waits; it restarts the app to install it. {{version}} is the new version. */
+	shellTrayRestartToUpdate: "Restart to update ({{version}})",
 	/** Notification: the sync engine stopped after an error. */
 	shellNotifySyncStopped: "Sync stopped. Open Filen to see why.",
 	/** Notification: a sync pair waits for the user (a conflict, held deletions). */

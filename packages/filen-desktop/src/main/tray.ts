@@ -77,15 +77,22 @@ export function trayTooltip(lines: readonly string[]): string {
 }
 
 // macOS takes template images (a name ending in "Template"; the @2x sibling loads with it); Windows an icon; Linux
-// a plain PNG.
-export function trayIconFile(platform: DesktopPlatform, state: TrayState): string {
+// a plain PNG. An update waiting to install adds its dot to whichever state shows.
+export function trayIconFile(platform: DesktopPlatform, state: TrayState, update: boolean): string {
 	if (platform === "darwin") {
-		return state === "idle" ? "trayTemplate.png" : `tray${state.charAt(0).toUpperCase()}${state.slice(1)}Template.png`
+		const name = state === "idle" ? "" : `${state.charAt(0).toUpperCase()}${state.slice(1)}`
+
+		return `tray${name}${update ? "Update" : ""}Template.png`
 	}
 
-	const suffix = state === "idle" ? "" : `-${state}`
+	const suffix = `${state === "idle" ? "" : `-${state}`}${update ? "-update" : ""}`
 
 	return platform === "win32" ? `tray${suffix}.ico` : `tray${suffix}.png`
+}
+
+// The tray's top item while an update waits; hidden once it installs.
+export function trayUpdateLabel(update: string | null, installing: boolean): string | null {
+	return update === null || installing ? null : shellText("shellTrayRestartToUpdate", { version: update })
 }
 
 // A notification is due once per entry into attention, not for every change while it lasts.
@@ -133,9 +140,11 @@ export interface TrayView {
 	// Where the drive is mounted, for the menu's "Open network drive".
 	drive: string | null
 	attentionPair: string | null
+	// The version waiting to install, null while none does.
+	update: string | null
 }
 
-export const INITIAL_TRAY_VIEW: TrayView = { sync: "idle", icon: "idle", lines: [], drive: null, attentionPair: null }
+export const INITIAL_TRAY_VIEW: TrayView = { sync: "idle", icon: "idle", lines: [], drive: null, attentionPair: null, update: null }
 
 export interface TrayInputs {
 	syncAggregate: NativeAggregate
@@ -143,24 +152,27 @@ export interface TrayInputs {
 	syncHeld: boolean
 	host: DesktopSyncHostState
 	mounts: { aggregate: NativeAggregate; mountPoint: string | null }
+	// The version waiting to install, null while none does.
+	update: string | null
 }
 
 export interface TrayUpdate {
 	view: TrayView
-	// The icon changed.
+	// The icon or the waiting update changed.
 	image: boolean
-	// The status lines or the drive changed: the tooltip and the menu are rebuilt.
+	// The status lines, the drive or the waiting update changed: the tooltip and the menu are rebuilt.
 	menu: boolean
 	// Sync just entered attention.
 	notify: boolean
 }
 
-export function nextTray(view: TrayView, { syncAggregate, syncHeld, host, mounts }: TrayInputs): TrayUpdate {
+export function nextTray(view: TrayView, { syncAggregate, syncHeld, host, mounts, update }: TrayInputs): TrayUpdate {
 	const sync = syncHeld ? "attention" : syncAggregate
 	const nextSync = trayState(sync, "idle", host)
 	const icon = trayState(sync, mounts.aggregate, host)
 	const lines = trayStatusLines(sync, mounts.aggregate, host, mounts.mountPoint)
-	const menu = lines.join("\n") !== view.lines.join("\n") || mounts.mountPoint !== view.drive
+	const updated = update !== view.update
+	const menu = updated || lines.join("\n") !== view.lines.join("\n") || mounts.mountPoint !== view.drive
 
 	return {
 		view: {
@@ -169,9 +181,10 @@ export function nextTray(view: TrayView, { syncAggregate, syncHeld, host, mounts
 			lines: menu ? lines : view.lines,
 			drive: mounts.mountPoint,
 			// Activity names the pair before the aggregate turns; it is forgotten once the attention is over.
-			attentionPair: view.sync === "attention" && nextSync !== "attention" ? null : view.attentionPair
+			attentionPair: view.sync === "attention" && nextSync !== "attention" ? null : view.attentionPair,
+			update
 		},
-		image: icon !== view.icon,
+		image: updated || icon !== view.icon,
 		menu,
 		notify: attentionTransitions(view.sync, nextSync)
 	}
