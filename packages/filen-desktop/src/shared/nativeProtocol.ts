@@ -987,7 +987,7 @@ export const toNativeSchema = tagged<ToNative>()({
 	shutdown: type({ t: "'shutdown'", "+": "reject" })
 })
 
-export type NativeAggregate = "idle" | "syncing" | "attention"
+export type NativeAggregate = "idle" | "syncing" | "offline" | "attention"
 
 // Why the host gave up before it was ready.
 export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "open"
@@ -1022,7 +1022,7 @@ export const fromNativeSchema = tagged<FromNative>()({
 		}
 	),
 	overview: type({ t: "'overview'", pairs: nativePairRuntimeSchema.array(), "+": "reject" }),
-	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'attention'", "+": "reject" }),
+	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'offline' | 'attention'", "+": "reject" }),
 	activity: type({ t: "'activity'", entries: nativeActivitySchema.array(), "+": "reject" }),
 	passEnded: type({ t: "'passEnded'", pairId: pairIdSchema, "+": "reject" }),
 	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),

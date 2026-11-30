@@ -39,6 +39,11 @@ export interface PairRuntime {
 	// Before a pass starts: waiting for the cloud listing, or reading the local directory.
 	stage: DesktopSyncStage | null
 	halted: DesktopSyncHalt | null
+	// A pass retrying the server after it was offline, until the pass shows it reached it (it planned or ended, or a
+	// clean watch status): the aggregate stays offline through the outage's retries. No engine event says the server
+	// answered before Planned, so a retry waiting in AwaitingRemote for another device's drive-write lock reads as
+	// offline until it plans.
+	retryingOffline: boolean
 	refused: DesktopSyncRefusal | null
 	// A pass ended since the host started: until then a watch's clean status is its start's, not a pass's.
 	passEnded: boolean
@@ -64,6 +69,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		pending: null,
 		stage: null,
 		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassErrorKind),
+		retryingOffline: false,
 		refused: null,
 		passEnded: false
 	}
@@ -179,8 +185,11 @@ function started(runtime: PairRuntime, transfer: DesktopSyncTransfer): void {
 }
 
 // A pass tries the server again: its own end says how it went. The failures the offline pass reported were the
-// outage's, no attention while offline, so they leave with it.
+// outage's, no attention while offline, so they leave with it. AwaitingRemote comes before PassStarted: the first
+// marks the retry, the second finds the halt already cleared and keeps the mark.
 function retrying(runtime: PairRuntime): void {
+	runtime.retryingOffline ||= runtime.halted === "offline"
+
 	if (runtime.halted === "offline") {
 		runtime.halted = null
 		runtime.lastError = null
@@ -231,6 +240,8 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				retrying(runtime)
 				break
 			case "Planned":
+				// The pass has the cloud listing: the server answered.
+				runtime.retryingOffline = false
 				runtime.planned = Number(event.inner.actions)
 				break
 			case "Uploading":
@@ -318,6 +329,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				finishPending(runtime, activity)
 				endPass(runtime)
 				runtime.passEnded = true
+				runtime.retryingOffline = false
 				runtime.lastSyncedAt = at
 				runtime.lastError = report.passError === undefined ? null : clip(report.passError)
 				runtime.halted = passHalt(sdk, report)
@@ -353,6 +365,8 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 					break
 				}
 
+				// Its kind decides again: an unreachable server is offline through `halted`.
+				runtime.retryingOffline = false
 				runtime.lastError = clip(event.inner.error)
 				runtime.halted = connectionHalt(sdk, event.inner.kind)
 				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted) })
@@ -381,16 +395,15 @@ export function reduceWatchStatus(
 		runtime.lastError = clip(status.lastError)
 		runtime.halted = connectionHalt(sdk, status.lastErrorKind) ?? runtime.halted
 		reached = !unreachable(runtime.halted)
-	} else if (
-		status.consecutiveFailures === 0 &&
-		status.lastError === undefined &&
-		runtime.passEnded &&
-		(runtime.halted === "offline" || runtime.halted === "certificateUnverified")
-	) {
+	} else if (status.consecutiveFailures === 0 && status.lastError === undefined && runtime.passEnded) {
+		runtime.retryingOffline = false
+
 		// The engine can publish a status still carrying the previous failure just before the clean one: the outage is over.
-		runtime.halted = null
-		runtime.lastError = null
-		reached = true
+		if (unreachable(runtime.halted)) {
+			runtime.halted = null
+			runtime.lastError = null
+			reached = true
+		}
 	}
 
 	if (status.state === sdk.WatchState.Stopped || status.state === sdk.WatchState.PairRemoved) {
@@ -508,21 +521,40 @@ export function createRuntimeFeed(
 			activity = []
 		}
 
-		let next: NativeAggregate = "idle"
+		// Attention first; then offline while every running pair is halted offline or retrying after it; then syncing,
+		// where a retry during the outage does not count.
+		let attention = false
+		let running = 0
+		let offline = 0
+		let syncing = false
 
-		for (const pairId of infos.keys()) {
+		for (const [pairId, info] of infos) {
 			const runtime = runtimeFor(pairId)
 
 			if (needsAttention(runtime)) {
-				next = "attention"
+				attention = true
 
 				break
 			}
 
-			if (runtime.syncing) {
-				next = "syncing"
+			if (!info.paused) {
+				running++
+
+				if (runtime.halted === "offline" || runtime.retryingOffline) {
+					offline++
+				}
 			}
+
+			syncing ||= runtime.syncing && !runtime.retryingOffline
 		}
+
+		const next: NativeAggregate = attention
+			? "attention"
+			: running > 0 && offline === running
+				? "offline"
+				: syncing
+					? "syncing"
+					: "idle"
 
 		if (next !== aggregate) {
 			aggregate = next

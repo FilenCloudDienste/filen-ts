@@ -98,7 +98,7 @@ describe("tray", () => {
 		const directory = path.join(import.meta.dirname, "..", "..", "build", "tray")
 
 		for (const platform of ["darwin", "win32", "linux"] satisfies DesktopPlatform[]) {
-			for (const state of ["idle", "syncing", "attention"] satisfies TrayState[]) {
+			for (const state of ["idle", "syncing", "offline", "attention"] satisfies TrayState[]) {
 				const file = trayIconFile(platform, state)
 
 				expect(existsSync(path.join(directory, file)), file).toBe(true)
@@ -164,6 +164,18 @@ describe("nextTray", () => {
 		const over = nextTray(lasting.view, quiet)
 
 		expect(over).toMatchObject({ notify: false, view: { sync: "idle", attentionPair: null } })
+	})
+
+	it("shows sync offline with its own icon and line, below attention", () => {
+		expect(trayState("offline", "idle", RUNNING)).toBe("offline")
+		expect(trayState("offline", "syncing", RUNNING)).toBe("offline")
+		expect(trayState("offline", "attention", RUNNING)).toBe("attention")
+		expect(trayState("offline", "idle", { state: "off" })).toBe("idle")
+		expect(traySyncStatus("offline", RUNNING)).toBe("Sync offline")
+		expect(trayIconFile("darwin", "offline")).toBe("trayOfflineTemplate.png")
+		expect(trayIconFile("win32", "offline")).toBe("tray-offline.ico")
+		expect(trayIconFile("linux", "offline")).toBe("tray-offline.png")
+		expect(nextTray(INITIAL_TRAY_VIEW, { ...quiet, syncAggregate: "offline" }).notify).toBe(false)
 	})
 
 	it("keeps sync's own state apart from a mount that needs the user", () => {

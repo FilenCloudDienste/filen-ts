@@ -3,9 +3,9 @@ import type { DesktopShellStringKey } from "@filen/shared/desktopShellStrings"
 import type { NativeActivity, NativeAggregate, NativeMountsStatus } from "../shared/nativeProtocol.ts"
 import { shellText } from "./shellStrings.ts"
 
-export type TrayState = "idle" | "syncing" | "attention"
+export type TrayState = "idle" | "syncing" | "offline" | "attention"
 
-const RANK: Record<TrayState, number> = { idle: 0, syncing: 1, attention: 2 }
+const RANK: Record<TrayState, number> = { idle: 0, syncing: 1, offline: 2, attention: 3 }
 
 // What mounts add to the tray: a role that failed needs the user; uploads the drive still holds are work in progress.
 export function mountsAggregate(status: NativeMountsStatus | null): NativeAggregate {
@@ -38,6 +38,10 @@ export function trayState(sync: NativeAggregate, mounts: NativeAggregate, host: 
 export function traySyncStatus(state: TrayState, host: DesktopSyncHostState): string | null {
 	if (state === "attention") {
 		return shellText(host.state === "failed" ? "shellTraySyncStopped" : "shellTraySyncAttention")
+	}
+
+	if (state === "offline") {
+		return shellText("shellTraySyncOffline")
 	}
 
 	if (state === "syncing") {
@@ -76,7 +80,7 @@ export function trayTooltip(lines: readonly string[]): string {
 // a plain PNG.
 export function trayIconFile(platform: DesktopPlatform, state: TrayState): string {
 	if (platform === "darwin") {
-		return state === "idle" ? "trayTemplate.png" : `tray${state === "syncing" ? "Syncing" : "Attention"}Template.png`
+		return state === "idle" ? "trayTemplate.png" : `tray${state.charAt(0).toUpperCase()}${state.slice(1)}Template.png`
 	}
 
 	const suffix = state === "idle" ? "" : `-${state}`

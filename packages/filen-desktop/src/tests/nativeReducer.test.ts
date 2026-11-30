@@ -334,7 +334,7 @@ describe("reduceEvents", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", syncing: false }] })
-		expect(of("aggregate")).toEqual([])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 	})
 
 	it("shows why a pass held its work back, an unreachable server without asking for attention", async () => {
@@ -351,19 +351,22 @@ describe("reduceEvents", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline" }] })
-		expect(of("aggregate")).toEqual([])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 		expect(of("passEnded")).toEqual([{ t: "passEnded", pairId: "1" }])
 		expect(onPassEnded).toHaveBeenCalledWith(1n, expect.objectContaining({ halted: fakeSdk.HaltReason.RemoteUnavailable }))
 
 		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
-		expect(of("aggregate")).toEqual([])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 
 		runtime.events([completed(fakeSdk.HaltReason.LocalStorageFull)])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "localStorageFull" }] })
-		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention" }])
+		expect(of("aggregate")).toEqual([
+			{ t: "aggregate", state: "offline" },
+			{ t: "aggregate", state: "attention" }
+		])
 
 		runtime.events([completed(fakeSdk.HaltReason.Unauthenticated)])
 		expect(onAuthFailed).toHaveBeenCalledOnce()
@@ -456,7 +459,7 @@ describe("reduceEvents", () => {
 			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", issues: { failed: Number(fields.errorsTotal) } }] })
-			expect(of("aggregate")).toEqual([])
+			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 		}
 	})
 
@@ -522,13 +525,13 @@ describe("reduceEvents", () => {
 		expect(of("overview").at(-1)).toMatchObject({
 			pairs: [{ halted: null, lastError: null, syncing: false, stage: { kind: "waitingForCloud" }, issues: { failed: 0 } }]
 		})
-		expect(of("aggregate")).toEqual([])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 
 		// Still unreachable: offline again.
 		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
-		expect(of("aggregate")).toEqual([])
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
 	})
 
 	it("a wait for the cloud listing keeps a halt or error that is not offline", () => {
@@ -599,6 +602,72 @@ describe("reduceEvents", () => {
 		expect(createPairRuntime(pairInfo({ lastPassError: "x", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest }), fakeSdk).halted).toBe(
 			"offline"
 		)
+	})
+})
+
+describe("offline aggregate", () => {
+	const offline = () => passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })
+	const retry = () => [passEvent({ tag: "AwaitingRemote" }), passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } })]
+
+	it("is offline while every running pair is, through the retry passes of the outage", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo(), pairInfo({ id: 2n, paused: true })])
+		runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+
+		runtime.events(retry())
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+	})
+
+	it("leaves offline as soon as a retry pass plans work", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.events([...retry(), passEvent({ tag: "Planned", inner: { actions: 3n } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "syncing" })
+
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
+	})
+
+	it("is not offline while another running pair reaches the server, nor with only paused pairs", async () => {
+		const both = feed()
+
+		both.runtime.setPairs([pairInfo(), pairInfo({ id: 2n })])
+		both.runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		both.runtime.events(retry())
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(both.of("aggregate")).not.toContainEqual({ t: "aggregate", state: "offline" })
+
+		const paused = feed()
+
+		paused.runtime.setPairs([pairInfo({ paused: true })])
+		paused.runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(paused.of("aggregate")).toEqual([])
+	})
+
+	it("a clean watch status after the outage ends a retry's offline", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([offline(), passEvent({ tag: "AwaitingRemote" })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline" }])
+
+		runtime.watchStatus(1n, { consecutiveFailures: 0, state: 0 })
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle" })
 	})
 })
 
