@@ -1,22 +1,23 @@
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import type { OpenDialogOptions, SaveDialogOptions } from "electron"
-import type {
-	DesktopDownloadDirectoryChoice,
-	DesktopPrefs,
-	DesktopSdkRef,
-	DesktopSyncHostState,
-	DesktopTransfer,
-	DesktopTransferError,
-	DesktopTransferEvent,
-	DesktopTransferKind,
-	DesktopTransferOrigin,
-	DesktopTransferOutcome,
-	DesktopTransferProgress,
-	DesktopTransferResult,
-	DesktopTransferStart,
-	DesktopUploadParent,
-	DesktopUploadStart
+import {
+	DESKTOP_OFFLINE_UUID_RE,
+	type DesktopDownloadDirectoryChoice,
+	type DesktopPrefs,
+	type DesktopSdkRef,
+	type DesktopSyncHostState,
+	type DesktopTransfer,
+	type DesktopTransferError,
+	type DesktopTransferEvent,
+	type DesktopTransferKind,
+	type DesktopTransferOrigin,
+	type DesktopTransferOutcome,
+	type DesktopTransferProgress,
+	type DesktopTransferResult,
+	type DesktopTransferStart,
+	type DesktopUploadParent,
+	type DesktopUploadStart
 } from "@filen/shared/desktop"
 import { localCollisionKey, localName, type LocalPlatform } from "@filen/shared/localName"
 import { CHANNELS, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
@@ -234,6 +235,12 @@ function fileUuidOf(ref: DesktopSdkRef): string | null {
 	}
 }
 
+// The file variants the offline store marks: an own file and one shared with the user. A linked (anonymous) file never
+// takes the local path.
+function storedFileVariant(ref: DesktopSdkRef): boolean {
+	return ref.variant === "AnyFile.File" || ref.variant === "AnyFile.Shared"
+}
+
 type OfflineDirRef = Extract<NativeTransferSpec, { t: "downloadOfflineDirectory" }>["dir"]
 
 // A directory ref the offline store can hold, with its uuid; null for any other (the drive root, a linked directory)
@@ -264,7 +271,7 @@ function offlineDirOf(ref: DesktopSdkRef): { ref: OfflineDirRef; uuid: string } 
 					: undefined
 		const uuid = typeof dir === "object" && dir !== null && "uuid" in dir ? dir.uuid : undefined
 
-		return typeof uuid === "string" && UUID_STEM.test(uuid) ? { ref: { variant, value: ref.value }, uuid } : null
+		return typeof uuid === "string" && DESKTOP_OFFLINE_UUID_RE.test(uuid) ? { ref: { variant, value: ref.value }, uuid } : null
 	} catch {
 		return null
 	}
@@ -793,7 +800,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				file: item.ref,
 				path: target,
 				conflict: destination.kind === "exact" ? destination.conflict : "keepBoth",
-				...(uuid !== null && deps.offline.localPath(uuid) !== null ? { offline: true as const } : {})
+				...(uuid !== null && storedFileVariant(item.ref) && deps.offline.localPath(uuid) !== null ? { offline: true as const } : {})
 			},
 			row,
 			staging: { id, dir: path.dirname(target), names: [stagingName(id), ...(uuid === null ? [] : [stagingName(uuid)])], tree: false }

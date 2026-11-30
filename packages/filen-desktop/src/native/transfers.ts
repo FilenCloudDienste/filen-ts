@@ -1,6 +1,12 @@
 import path from "node:path"
 import type * as Napi from "@filen/sdk-rs"
-import type { DesktopSdkRef, DesktopTransferError, DesktopTransferFiles, DesktopTransferOutcome } from "@filen/shared/desktop"
+import {
+	DESKTOP_OFFLINE_UUID_RE,
+	type DesktopSdkRef,
+	type DesktopTransferError,
+	type DesktopTransferFiles,
+	type DesktopTransferOutcome
+} from "@filen/shared/desktop"
 import { SdkShapeError, ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import {
@@ -13,11 +19,10 @@ import {
 	LISTING_TTL_MS,
 	SDK_VALUE_MAX_LENGTH,
 	TRANSFER_EVENTS_MAX,
-	type TransfersOp,
-	UUID_STEM
+	type TransfersOp
 } from "../shared/nativeProtocol.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
-import { type CopyRange, CopySourceMissing } from "./copyRange.ts"
+import { type CopyRange, CopySourceUnusable } from "./copyRange.ts"
 import type { OfflineExporter } from "./offline/export.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
@@ -442,8 +447,8 @@ export function createTransferRegistry(
 			: undefined
 	}
 
-	// The store's copy of `uuid` into the staging path; false when the store no longer holds it as it should (gone, or
-	// of another size), reported and its bytes taken back, so the caller downloads instead.
+	// The store's copy of `uuid` into the staging path; false when the store no longer holds it as it should (gone,
+	// unreadable or of another size), reported and its bytes taken back, so the caller downloads instead.
 	async function copyStored(
 		entry: Entry,
 		offlineFile: { path(uuid: string): string; missing(uuid: string): void },
@@ -452,6 +457,7 @@ export function createTransferRegistry(
 		staging: string
 	): Promise<boolean> {
 		let copied = 0
+		let unusable = false
 
 		try {
 			await fs.copyRange(offlineFile.path(uuid), staging, entry.abort.signal, n => {
@@ -461,12 +467,14 @@ export function createTransferRegistry(
 				return unpaused(entry)
 			})
 		} catch (error) {
-			if (!(error instanceof CopySourceMissing)) {
+			if (!(error instanceof CopySourceUnusable)) {
 				throw error
 			}
+
+			unusable = true
 		}
 
-		if (copied === size) {
+		if (!unusable && copied === size) {
 			return true
 		}
 
@@ -637,7 +645,8 @@ export function createTransferRegistry(
 				resize(entry, facts.size)
 
 				// The host's own uuid, checked before it names a path in the store.
-				const stored = spec.offline === true && UUID_STEM.test(facts.uuid) ? { uuid: facts.uuid, size: facts.size } : null
+				const stored =
+					spec.offline === true && DESKTOP_OFFLINE_UUID_RE.test(facts.uuid) ? { uuid: facts.uuid, size: facts.size } : null
 
 				return {
 					savedPath: await chained(entry, spec.path, facts.uuid, () => downloadTo(entry, file, spec.path, spec.conflict, stored))

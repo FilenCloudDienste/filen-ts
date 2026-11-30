@@ -835,6 +835,33 @@ describe("transfers service: downloads", () => {
 		await service.startDownload({ items: [shared], destination: { kind: "prefs" }, origin: "page" })
 
 		expect(specs()[1]).toMatchObject({ t: "downloadOfflineDirectory", dir: shared.ref, uuid: DIR_UUID })
+
+		// The root of a share: its uuid is its RootDirWithMeta's.
+		const root: NativeDownloadItem = {
+			kind: "directory",
+			ref: {
+				variant: "AnyDirWithContext.Shared.Root",
+				value: stringifyEnvelope({
+					dir: {
+						inner: {
+							uuid: DIR_UUID,
+							color: "default",
+							timestamp: 3n,
+							meta: { type: "decoded", data: { name: "Root", created: 1n } }
+						},
+						sharingRole: { sharer: {} },
+						writeAccess: false
+					},
+					shareInfo: { sharer: {} }
+				})
+			},
+			name: "Root",
+			size: 0
+		}
+
+		await service.startDownload({ items: [root], destination: { kind: "prefs" }, origin: "page" })
+
+		expect(specs()[2]).toMatchObject({ t: "downloadOfflineDirectory", dir: root.ref, uuid: DIR_UUID })
 	})
 
 	it("anything else downloads as before", async () => {
@@ -859,6 +886,15 @@ describe("transfers service: downloads", () => {
 		await service.startDownload({ items: [root], destination: { kind: "prefs" }, origin: "page" })
 
 		expect(specs()[2]).toMatchObject({ t: "downloadDirectory" })
+
+		// A linked (anonymous) file never takes the local path, though the store holds its uuid.
+		const { service: held, specs: heldSpecs } = setup({ downloadDirectory: FIXED, stored: [FILE_UUID] })
+		const linked: NativeDownloadItem = { ...fileItem(), ref: { variant: "AnyFile.Linked", value: fileItem().ref.value } }
+
+		await held.startDownload({ items: [linked, fileItem("b.txt")], destination: { kind: "prefs" }, origin: "page" })
+
+		expect(heldSpecs()[0]).not.toHaveProperty("offline")
+		expect(heldSpecs()[1]).toMatchObject({ offline: true })
 	})
 })
 
