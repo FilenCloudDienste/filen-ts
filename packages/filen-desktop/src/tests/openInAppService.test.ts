@@ -151,16 +151,20 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		})
 	)
 	const missingDirs = new Set<string>()
-	const rm = vi.fn<OpenInAppDeps["rm"]>(target => {
-		for (const file of [...files.keys()]) {
-			if (file === target || file.startsWith(target + path.sep)) {
-				files.delete(file)
-			}
+	// Paths holding something other than a regular file (a package directory an app saved): lstat reads them as null.
+	const others = new Set<string>()
+	const rm = vi.fn<OpenInAppDeps["unlinkFile"]>(target => {
+		if (others.has(target)) {
+			return Promise.reject(codedError("EISDIR"))
 		}
+
+		files.delete(target)
 
 		return Promise.resolve()
 	})
-	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(dir => Promise.resolve(![...files.keys()].some(file => path.dirname(file) === dir)))
+	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(dir =>
+		Promise.resolve(![...files.keys(), ...others].some(file => path.dirname(file) === dir))
+	)
 	const failWatch = { value: 0 }
 	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(paths =>
 		Promise.resolve({
@@ -212,12 +216,13 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 				}
 			}
 		},
-		rm,
+		unlinkFile: rm,
+		nodeKind: file => Promise.resolve(others.has(file) ? "other" : files.has(file) ? "file" : null),
 		rmdir,
 		listDir: dir =>
 			missingDirs.has(dir)
 				? Promise.reject(codedError("ENOENT"))
-				: Promise.resolve([...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))),
+				: Promise.resolve([...files.keys(), ...others].filter(file => path.dirname(file) === dir).map(file => path.basename(file))),
 		moveToDownloads,
 		user: () => Promise.resolve(user.value),
 		shell: { showItemInFolder },
@@ -319,7 +324,8 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		live,
 		watchError,
 		failWatch,
-		missingDirs
+		missingDirs,
+		others
 	}
 }
 
@@ -1173,6 +1179,37 @@ describe("open in app: startup, sweeps and sessions", () => {
 		context.files.set(copyPath("s-abc000"), V1)
 		expect(await context.service.confirmSignOut()).toBe(true)
 		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+	})
+
+	test("a package directory an app saved in the copy's place is an edit: counted, moved at sign-out, never deleted", async () => {
+		const entry = entryOf({ state: "idle" })
+		const context = setup({ entries: [entry], files: [] })
+
+		context.others.add(entry.path)
+		await resumed(context)
+		expect(await context.service.confirmSignOut()).toBe(true)
+		expect(context.confirmSignOut).toHaveBeenCalledWith(1)
+
+		const release = context.service.signedOut(USER)
+
+		context.moveToDownloads.mockResolvedValueOnce({ dir: "/Downloads/Filen unsaved edits", moved: [] })
+		await release()
+		expect(context.moveToDownloads).toHaveBeenCalledWith([entry.path])
+		expect(context.rm).not.toHaveBeenCalledWith(entry.path)
+		// Not moved: kept for the next sign-in.
+		expect(context.entries.has(entry.id)).toBe(true)
+	})
+
+	test("Discard of an asking copy whose path is now a directory removes nothing", async () => {
+		const entry = entryOf({ state: "ask", attention: { kind: "fileGone", copyName: null, at: NOW } })
+		const context = setup({ entries: [entry], files: [] })
+
+		context.others.add(entry.path)
+		await resumed(context)
+		expect(await context.service.discard(entry.id)).toEqual({ ok: true, value: null })
+		expect(context.others.has(entry.path)).toBe(true)
+		expect(context.rmdir).not.toHaveBeenCalled()
+		expect(context.entries.get(entry.id)).toMatchObject({ state: "ask", attention: { kind: "fileGone" } })
 	})
 
 	test("sign-out moves unsynced copies to Filen unsaved edits in Downloads", async () => {

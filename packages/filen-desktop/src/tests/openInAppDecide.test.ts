@@ -1,8 +1,17 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
-import { type CloudState, copyState, type CopyAction, decideCopy, readSnapshot, WATCH_MS } from "../main/openInApp/decide.ts"
+import {
+	type CloudState,
+	copyState,
+	type CopyAction,
+	decideCopy,
+	nodeKind,
+	readSnapshot,
+	unlinkFile,
+	WATCH_MS
+} from "../main/openInApp/decide.ts"
 import type { JournalEntry } from "../main/openInApp/journal.ts"
 
 const UUID = "11111111-1111-4111-8111-111111111111"
@@ -134,5 +143,24 @@ describe("readSnapshot", () => {
 		expect(await readSnapshot(path.join(dir, "missing.docx"))).toBeNull()
 		expect(await readSnapshot(path.join(target, "below"))).toBeNull()
 		expect(copyState(entry(), await readSnapshot(link))).toBe("deleted")
+	})
+
+	test("nodeKind tells a package directory from nothing; unlinkFile deletes regular files only", async () => {
+		const file = path.join(dir, "report.docx")
+		const bundle = path.join(dir, "deck.key")
+
+		await writeFile(file, "hello")
+		await mkdir(bundle)
+		await writeFile(path.join(bundle, "Index.zip"), "edits")
+
+		expect(await nodeKind(file)).toBe("file")
+		expect(await nodeKind(bundle)).toBe("other")
+		expect(await nodeKind(path.join(dir, "missing"))).toBeNull()
+
+		await expect(unlinkFile(bundle)).rejects.toMatchObject({ code: "EISDIR" })
+		expect(await readdir(bundle)).toEqual(["Index.zip"])
+		await unlinkFile(file)
+		expect(await nodeKind(file)).toBeNull()
+		await unlinkFile(file)
 	})
 })

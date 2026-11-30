@@ -46,8 +46,10 @@ export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" |
 	}): Promise<DesktopTransferResult<{ name: string }>>
 	// fs.watch on a directory; `filename` null when the OS does not say.
 	watch(dir: string, listener: (filename: string | null) => void, onError: (error: unknown) => void): { close(): void }
-	// A session directory, recursively.
-	rm(path: string): Promise<void>
+	// A regular file only (never a directory an app saved in its place): EISDIR for anything else; nothing there is fine.
+	unlinkFile(path: string): Promise<void>
+	// What is at a path: a regular file, anything else, or nothing.
+	nodeKind(path: string): Promise<"file" | "other" | null>
 	// A session directory only when it is empty: true once it is gone (or was), false when it is not empty.
 	rmdir(path: string): Promise<boolean>
 	// The names in a session directory.
@@ -518,7 +520,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 
 		try {
-			await deps.rm(entry.path)
+			// A package directory an app saved in the copy's place is never deleted: it holds the user's edits.
+			await deps.unlinkFile(entry.path)
 		} catch (error) {
 			log.warn(`open-in-app: ${entry.id} copy not deleted: ${errorCode(error)}`)
 
@@ -535,7 +538,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const hadAttention = entry.attention !== null
 
 		if (session === "all" && !(await deleteCopy(entry))) {
-			const copyGone = (await deps.lstat(entry.path).catch(() => entry.opened)) === null
+			const copyGone = (await deps.nodeKind(entry.path).catch(() => "other" as const)) === null
 
 			// The copy could not be deleted: nothing changes. It was: what is left stays under the entry.
 			if (copyGone) {
@@ -608,7 +611,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			}
 
 			for (const name of names) {
-				await deps.rm(path.join(dir, name))
+				await deps.unlinkFile(path.join(dir, name))
 			}
 		} catch (error) {
 			if (errorCode(error) === "ENOENT") {
@@ -1246,7 +1249,10 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const beside = files.filter(file => path.resolve(file) !== own)
 
 		if (snapshot === null) {
-			return beside
+			// Not a regular file but something there (an app saved a package directory in its place): an edit.
+			const there = await deps.nodeKind(entry.path).catch(() => "other" as const)
+
+			return there === null ? beside : [entry.path, ...beside]
 		}
 
 		const edited = (syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed"

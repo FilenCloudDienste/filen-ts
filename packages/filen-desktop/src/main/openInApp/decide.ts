@@ -1,6 +1,6 @@
-import { lstat } from "node:fs/promises"
+import { lstat, unlink } from "node:fs/promises"
 import type { DesktopUploadParent } from "@filen/shared/desktop"
-import { errorCode } from "../atomicFile.ts"
+import { codedError, errorCode } from "../atomicFile.ts"
 import type { CopySnapshot, JournalEntry } from "./journal.ts"
 
 // What a save of an open copy does, from the copy's state and where its file is in the cloud now. Runs at startup for
@@ -20,6 +20,38 @@ export type CopyState = "unchanged" | "changed" | "deleted"
 
 // A copy is watched this long after it was opened; an edit is uploaded at any age.
 export const WATCH_MS = 24 * 60 * 60 * 1000
+
+// What is at `file`: a regular file, anything else (a directory an app saved as a package, a symlink), or nothing.
+export async function nodeKind(file: string): Promise<"file" | "other" | null> {
+	try {
+		return (await lstat(file)).isFile() ? "file" : "other"
+	} catch (error) {
+		const code = errorCode(error)
+
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return null
+		}
+
+		throw error
+	}
+}
+
+// Deletes `file` only when it is a regular file (never a directory's contents); nothing there is fine.
+export async function unlinkFile(file: string): Promise<void> {
+	const kind = await nodeKind(file)
+
+	if (kind === "other") {
+		throw codedError("EISDIR")
+	}
+
+	if (kind === "file") {
+		await unlink(file).catch((error: unknown) => {
+			if (errorCode(error) !== "ENOENT") {
+				throw error
+			}
+		})
+	}
+}
 
 // The copy as it is now: null when it is gone or no longer a regular file (a directory, a symlink).
 export async function readSnapshot(file: string): Promise<CopySnapshot | null> {

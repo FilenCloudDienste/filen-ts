@@ -153,7 +153,7 @@ import { nodeOfflineFs, type OfflineRouteDeps } from "./offline/route.ts"
 import { createOfflineService } from "./offline/service.ts"
 import { openCopiesRoot } from "./openInApp/open.ts"
 import { createOpenInAppAlerts } from "./openInApp/alerts.ts"
-import { readSnapshot } from "./openInApp/decide.ts"
+import { nodeKind, readSnapshot, unlinkFile } from "./openInApp/decide.ts"
 import { deferredJournal, JOURNAL_FILE, openJournal } from "./openInApp/journal.ts"
 import { registerOpenInAppIpc } from "./openInApp/ipc.ts"
 import { createOpenInAppService, moveIntoDirectory } from "./openInApp/service.ts"
@@ -963,7 +963,8 @@ const openInAppService = createOpenInAppService({
 
 		return watcher
 	},
-	rm: target => rm(target, { recursive: true, force: true }),
+	unlinkFile,
+	nodeKind,
 	rmdir: target =>
 		rmdir(target).then(
 			() => true,
