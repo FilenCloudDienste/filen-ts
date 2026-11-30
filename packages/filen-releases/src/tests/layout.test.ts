@@ -91,6 +91,10 @@ describe("uploadOrder", () => {
 		expect(() => uploadOrder(["latest.yml", "Filen_win.exe"], "4.0.1-beta.1")).toThrow(/version/)
 	})
 
+	it("throws on a duplicate name", () => {
+		expect(() => uploadOrder(["latest.yml", "Filen_win.exe", "Filen_win.exe"], "4.0.1")).toThrow(/Duplicate/)
+	})
+
 	it("throws on an invalid name", () => {
 		expect(() => uploadOrder(["latest.yml", "Filen_win.exe", ".."], "4.0.1")).toThrow()
 	})
@@ -106,5 +110,7 @@ describe("serializePointer", () => {
 		expect(() => serializePointer({ version: "4.0.1-beta.1" })).toThrow(/version/)
 		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: 101 })).toThrow(/stagingPercentage/)
 		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: 1.5 })).toThrow(/stagingPercentage/)
+		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: -1 })).toThrow(/stagingPercentage/)
+		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: Number.NaN })).toThrow(/stagingPercentage/)
 	})
 })

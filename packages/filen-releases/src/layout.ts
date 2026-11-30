@@ -8,7 +8,8 @@ export const DESKTOP_POINTER_KEY = "desktop/current.json"
 
 export const DESKTOP_FEED_URL = "https://releases.filen.io/desktop/latest/"
 
-const STABLE_VERSION = /^\d+\.\d+\.\d+$/
+// Only stable releases are published.
+export const STABLE_VERSION = /^\d+\.\d+\.\d+$/
 const MANIFEST_NAME = /^latest.*\.yml$/
 
 export function isStableVersion(v: string): boolean {

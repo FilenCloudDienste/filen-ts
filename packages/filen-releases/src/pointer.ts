@@ -1,8 +1,9 @@
 import { type } from "arktype"
+import { STABLE_VERSION } from "./layout.ts"
 
 // Absent stagingPercentage means the version is fully rolled out.
 const releasePointer = type({
-	version: /^\d+\.\d+\.\d+$/,
+	version: STABLE_VERSION,
 	"stagingPercentage?": "0 <= number.integer <= 100",
 	"+": "reject"
 })

@@ -202,9 +202,7 @@
 			"framework": "Cloudflare Worker serving the release bucket (src/) plus plain-Node release scripts (scripts/)",
 			"tsconfig": "verbatimModuleSyntax, exactOptionalPropertyTypes, noUncheckedIndexedAccess on",
 			"lint": "typescript-eslint recommended + eslint-config-prettier; prettier --check is part of pnpm run lint",
-			"restrictions": [
-				"src/** (except src/tests) runs in the Workers runtime: no node:* imports"
-			],
+			"restrictions": ["src/** (except src/tests) runs in the Workers runtime: no node:* imports"],
 			"testFiles": "src/tests/**/*.test.ts (vitest, node environment)"
 		},
 		"filen-assistant-eval": {
