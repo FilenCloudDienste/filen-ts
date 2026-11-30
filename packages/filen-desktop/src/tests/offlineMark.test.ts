@@ -314,6 +314,7 @@ describe("marking", () => {
 
 		expect(items.find(entry => entry.uuid === root)).toMatchObject({ state: "error", error: { code: "localFull" } })
 		expect(items.find(entry => entry.uuid === other.uuid)).toMatchObject({ state: "ready", error: null })
+		expect(fs.existsSync(path.join(offlineStagingDir(dir), full.id))).toBe(false)
 	})
 
 	test("a mark interrupted by the network finishes after resume", async () => {
@@ -392,6 +393,141 @@ describe("marking", () => {
 		])
 		expect(stored(child.uuid)).toBe(transfers.contents.get(child.uuid))
 		await until(() => offlineMessages().some(message => message.removed.roots.includes(child.uuid)))
+	})
+
+	test("files below directories whose names differ only in case are downloaded by uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const upperDir = napiDir(randomUUID(), { parent: root, name: "Docs" })
+		const lowerDir = napiDir(randomUUID(), { parent: root, name: "docs" })
+		const first = remoteFile(upperDir.uuid, "a.txt", "first copy")
+		const second = remoteFile(lowerDir.uuid, "a.txt", "other copy")
+
+		sync.listings.set(
+			root,
+			listingOf(
+				[
+					{ file: first, path: "Docs/a.txt" },
+					{ file: second, path: "docs/a.txt" }
+				],
+				[upperDir, lowerDir]
+			)
+		)
+		// Merged on the disk: the second is kept in place as a same-size file and reported as downloaded.
+		transfers.staged.set(root, [
+			{ path: "Docs/a.txt", file: first },
+			{ path: "Docs/a.txt", file: second }
+		])
+
+		const item = dirItem(root)
+
+		offline.mark([item])
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(transfers.kept).toHaveLength(1)
+		expect(
+			transfers
+				.of("downloadFileToPath")
+				.map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)
+				.sort()
+		).toEqual([first.uuid, second.uuid].sort())
+		expect(stored(first.uuid)).toBe("first copy")
+		expect(stored(second.uuid)).toBe("other copy")
+	})
+
+	test("marking an ancestor finds stored copies in staging instead of downloading them again", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const child = remoteFile(root, "child.txt", "stored before")
+		const sibling = remoteFile(root, "sibling.txt")
+		const first = fileItem({ uuid: child.uuid, name: "child.txt", size: Number(child.size), parent: root })
+
+		offline.mark([first])
+		await settled(first.id)
+
+		const parent = markDir(offline, [child, sibling], root)
+
+		expect(await settled(parent.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadDirRecursively")).toHaveLength(1)
+		expect(transfers.kept).toEqual([path.join(offlineStagingDir(dir), parent.id, "child.txt")])
+		// Only the first mark's download.
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(stored(child.uuid)).toBe("stored before")
+		expect(stored(sibling.uuid)).toBe(transfers.contents.get(sibling.uuid))
+		expect(fs.existsSync(path.join(offlineStagingDir(dir), parent.id))).toBe(false)
+		expect(offline.list(root)?.every(entry => entry.stored && entry.root === root)).toBe(true)
+	})
+
+	test("a staged file reported outside its staging directory is downloaded by uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const file = remoteFile(root, "a.txt")
+
+		transfers.staged.set(root, [{ path: "../escaped.txt", file }])
+
+		const item = markDir(offline, [file], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadFileToPath").map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)).toEqual([file.uuid])
+		expect(stored(file.uuid)).toBe(transfers.contents.get(file.uuid))
+	})
+
+	test("a download that wrote its part file and then failed leaves no part and no copy", async () => {
+		const offline = await started()
+		const uuid = randomUUID()
+
+		transfers.contents.set(uuid, "hello")
+		transfers.failAfterWrite.set(uuid, sdkError(fakeSdk.ErrorKind.Server, "failed"))
+
+		const item = fileItem({ uuid, name: "a.txt", size: 5 })
+
+		offline.mark([item])
+
+		expect(await settled(item.id)).toMatchObject({ outcome: "error", error: { code: "unknown" } })
+		expect(filesOnDisk()).toEqual([])
+		expect(offline.items()).toMatchObject([{ uuid, state: "error" }])
+	})
+
+	test("a download of the wrong size is not stored", async () => {
+		const offline = await started()
+		const uuid = randomUUID()
+
+		transfers.contents.set(uuid, "abc")
+
+		const item = fileItem({ uuid, name: "a.txt", size: 5 })
+
+		offline.mark([item])
+
+		expect(await settled(item.id)).toMatchObject({ outcome: "error", error: { code: "unknown", message: "size mismatch" } })
+		expect(filesOnDisk()).toEqual([])
+	})
+
+	test("staging goes when a staged download ends offline", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt")]
+
+		transfers.staged.set(root, [])
+		transfers.downloadErrors.set(root, [
+			{
+				error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "offline"),
+				path: path.join(dir, "x"),
+				item: { tag: "File", inner: [files[0] as File] }
+			}
+		])
+
+		const item = markDir(offline, files, root)
+
+		await until(() => transfers.of("downloadDirRecursively").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(settledOf(item.id)).toBeUndefined()
+		expect(fs.existsSync(path.join(offlineStagingDir(dir), item.id))).toBe(false)
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "downloading", error: null }])
+
+		offline.resume()
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(stored(files[0]?.uuid ?? "")).toBe(transfers.contents.get(files[0]?.uuid ?? ""))
 	})
 })
 
@@ -646,6 +782,32 @@ describe("lifecycle", () => {
 
 		expect(snapshot?.added.roots).toEqual([root])
 		expect(snapshot?.final).toBe(true)
+	})
+
+	test("a copy committed before a crash is taken without downloading it again", async () => {
+		const first = await started()
+		const root = randomUUID()
+		const file = remoteFile(root, "a.txt", "committed")
+
+		// Listed and recorded, then the staged download went offline.
+		transfers.staged.set(root, [])
+		transfers.downloadErrors.set(root, [
+			{ error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "offline"), path: path.join(dir, "x"), item: { tag: "File", inner: [file] } }
+		])
+		markDir(first, [file], root)
+		await until(() => transfers.of("downloadDirRecursively").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		await first.close()
+		// The rename landed; marking it present did not.
+		fs.writeFileSync(offlineFilePath(dir, file.uuid), "committed")
+
+		const second = await started()
+
+		await until(() => second.items()[0]?.state === "ready")
+		expect(second.items()[0]).toMatchObject({ uuid: root, files: 1, storedFiles: 1 })
+		expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(2)
+		expect(transfers.of("downloadFileToPath")).toHaveLength(0)
+		expect(stored(file.uuid)).toBe("committed")
 	})
 
 	test("start opens nothing when no database exists", async () => {

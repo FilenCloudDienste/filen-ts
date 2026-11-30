@@ -190,6 +190,10 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 	// What downloadDirRecursively writes, by directory uuid (default: every listed file of `listings`).
 	readonly staged = new Map<string, { path: string; file: File; content?: string }[]>()
 	readonly downloadErrors = new Map<string, DownloadError[]>()
+	// Paths downloadDirRecursively found in place and kept (same size), as the SDK's default keeps a matching file.
+	readonly kept: string[] = []
+	// downloadFileToPath writes the file, then rejects with this error.
+	readonly failAfterWrite = new Map<string, unknown>()
 	readonly dirs = new Map<string, Dir>()
 	readonly files = new Map<string, File>()
 	sharedRoot: SharedRootDirsAndFiles = { dirs: [], files: [] }
@@ -308,6 +312,12 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 			fs.mkdirSync(path.dirname(filePath), { recursive: true })
 			fs.writeFileSync(filePath, content)
 			callback?.onUpdate(BigInt(Buffer.byteLength(content)))
+
+			const failure = this.failAfterWrite.get(fileUuid(file))
+
+			if (failure !== undefined) {
+				throw failure
+			}
 		})
 	}
 
@@ -326,6 +336,13 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 			for (const entry of entries) {
 				const absolute = path.join(dirPath, entry.path)
 				const content = entry.content ?? this.contents.get(entry.file.uuid) ?? "x".repeat(Number(entry.file.size))
+
+				if (fs.existsSync(absolute) && fs.statSync(absolute).size === Number(entry.file.size)) {
+					this.kept.push(absolute)
+					callback.onDownloadUpdate([], [{ path: absolute, file: entry.file }], 0n)
+
+					continue
+				}
 
 				fs.mkdirSync(path.dirname(absolute), { recursive: true })
 				fs.writeFileSync(absolute, content)

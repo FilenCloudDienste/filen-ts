@@ -75,7 +75,9 @@ interface RowProgress {
 // One job's work on one item.
 interface Run {
 	root: string
+	// The job's signal, also aborted by a store reset (`stopper`).
 	signal: AbortSignal
+	stopper: AbortController
 	generation: number
 	controller: Napi.ManagedAbortController
 	future: Napi.ManagedFuture
@@ -122,30 +124,42 @@ function inside(dir: string, target: string): boolean {
 	)
 }
 
-// The listed files of one parent whose name keys repeat: one file on a case-insensitive or normalising disk.
-function collisions(files: readonly ListedFile[]): Set<string> {
-	const byKey = new Map<string, string[]>()
+// The listed files a case-insensitive or normalising disk could merge with another entry: the name key of the whole
+// relative path repeats, for the file itself or for any directory above it (sibling directories `Docs` and `docs`
+// become one directory there, so their files share paths). Files and directories count together.
+function collisions(dirs: readonly OfflineEntryRow[], files: readonly ListedFile[]): Set<string> {
+	const counts = new Map<string, number>()
+	const keyed: { uuid: string; key: string }[] = []
+
+	const count = (key: string): void => {
+		counts.set(key, (counts.get(key) ?? 0) + 1)
+	}
+
+	for (const row of dirs) {
+		count(nameCollisionKey(row.path))
+	}
 
 	for (const { row } of files) {
 		if (row !== null) {
-			const key = `${row.parent ?? ""}/${row.nameKey}`
-			const group = byKey.get(key)
+			const key = nameCollisionKey(row.path)
 
-			if (group === undefined) {
-				byKey.set(key, [row.uuid])
-			} else {
-				group.push(row.uuid)
-			}
+			count(key)
+			keyed.push({ uuid: row.uuid, key })
 		}
 	}
 
 	const colliding = new Set<string>()
 
-	for (const group of byKey.values()) {
-		if (group.length > 1) {
-			for (const uuid of group) {
-				colliding.add(uuid)
-			}
+	for (const { uuid, key } of keyed) {
+		let repeated = (counts.get(key) ?? 0) > 1
+
+		// "/" is never part of a name, and NFC leaves it a boundary, so each prefix up to one is an ancestor's key.
+		for (let at = key.indexOf("/"); !repeated && at !== -1; at = key.indexOf("/", at + 1)) {
+			repeated = (counts.get(key.slice(0, at)) ?? 0) > 1
+		}
+
+		if (repeated) {
+			colliding.add(uuid)
 		}
 	}
 
@@ -170,6 +184,10 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	let started = false
 	// Jobs wait for start()'s sweep, which must not race a download.
 	let ready: Promise<void> = Promise.resolve()
+	// The runs waiting on the SDK, which a store reset stops.
+	const runs = new Set<Run>()
+	// Unmark jobs that empty the store's directories once they ran (removeAll).
+	const sweepAfter = new WeakSet<OfflineJob>()
 
 	const scheduler = createOfflineScheduler({
 		run: (job, signal) => runJob(job, signal),
@@ -221,10 +239,21 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		generation += 1
 		store?.close()
 		store = null
-		wipeOfflineStore(offlineDbPath(dir))
-		scheduler.drop(() => true)
 
-		for (const id of marks.keys()) {
+		for (const run of runs) {
+			run.stopper.abort()
+			run.controller.abort()
+		}
+
+		wipeOfflineStore(offlineDbPath(dir))
+
+		// Nothing they would remove is left.
+		for (const job of scheduler.drop(() => true)) {
+			resolveWaiter(job)
+		}
+
+		for (const [id, mark] of marks) {
+			mark.controller?.abort()
 			feed.settled(id, "error", { code: "unknown", message: "offline store reset" })
 		}
 
@@ -374,10 +403,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 	function newRun(root: string, signal: AbortSignal, row: RowProgress | null): Run {
 		const controller = new sdk.ManagedAbortController()
+		const stopper = new AbortController()
 
 		return {
 			root,
-			signal,
+			signal: AbortSignal.any([signal, stopper.signal]),
+			stopper,
 			generation,
 			controller,
 			future: { abortSignal: controller.signal(), pauseSignal: undefined },
@@ -396,10 +427,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		const abort = (): void => run.controller.abort()
 
 		run.signal.addEventListener("abort", abort)
+		runs.add(run)
 
 		try {
 			return await work()
 		} finally {
+			runs.delete(run)
 			run.signal.removeEventListener("abort", abort)
 		}
 	}
@@ -563,7 +596,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		const rows: OfflineEntryRow[] = []
-		const colliding = collisions(listed)
+		const colliding = collisions(dirs, listed)
+		// Stored copies the staged download should find in place instead of fetching them again.
+		const stored: { uuid: string; path: string }[] = []
 		const pending = new Map<string, Pending>()
 		const progress: DesktopTransferFiles = { total: 0, done: 0, failed: 0, failedBytes: 0 }
 		let size = 0
@@ -591,6 +626,10 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			if (present) {
 				progress.done += 1
 				storedBytes += row.size
+
+				if (!colliding.has(row.uuid)) {
+					stored.push({ uuid: row.uuid, path: row.path })
+				}
 			} else {
 				pending.set(row.uuid, { file, size: row.size, collides: colliding.has(row.uuid) })
 			}
@@ -617,7 +656,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 		if (pending.size > 0 && stage !== null) {
 			staged?.()
-			await stagedDownload(run, target, stage, pending)
+			await stagedDownload(run, target, stage, pending, stored)
 		}
 
 		for (const [uuid, wanted] of pending) {
@@ -631,9 +670,52 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	async function stagedDownload(run: Run, target: Napi.AnyDirWithContext, stage: string, pending: Map<string, Pending>): Promise<void> {
+	// Hard links of the stored copies at their listed paths in staging: the SDK keeps a local file that matches the
+	// remote one (its hash, or else its size and a time not older), so it fetches none of them. A link that fails only
+	// costs that download. Never a move: a crash would then let the start sweep delete copies SQLite lists as stored.
+	async function linkStored(run: Run, stagingDir: string, stored: readonly { uuid: string; path: string }[]): Promise<void> {
+		let failed = 0
+
+		for (const copy of stored) {
+			const target = path.join(stagingDir, copy.path)
+
+			if (!alive(run)) {
+				return
+			}
+
+			if (!inside(stagingDir, target)) {
+				continue
+			}
+
+			try {
+				await fs.mkdir(path.dirname(target), { recursive: true, mode: OFFLINE_DIR_MODE })
+				await fs.link(offlineFilePath(dir, copy.uuid), target)
+			} catch {
+				failed += 1
+			}
+		}
+
+		if (failed > 0) {
+			log.info(`offline: ${run.root}: ${String(failed)} stored copies not linked into staging`)
+		}
+	}
+
+	async function stagedDownload(
+		run: Run,
+		target: Napi.AnyDirWithContext,
+		stage: string,
+		pending: Map<string, Pending>,
+		stored: readonly { uuid: string; path: string }[]
+	): Promise<void> {
 		const stagingDir = await files.staging(stage)
 		let moving = Promise.resolve()
+		let corrupt: unknown = null
+
+		await linkStored(run, stagingDir, stored)
+
+		if (!alive(run)) {
+			return
+		}
 
 		try {
 			await transfers.downloadDirRecursively(
@@ -650,6 +732,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 							moving = moving
 								.then(() => adopt(run, stagingDir, downloaded, pending))
 								.catch((error: unknown) => {
+									if (isCorruptError(error)) {
+										corrupt = error
+
+										return
+									}
+
 									log.warn(
 										`offline: ${run.root}: staged files not moved: ${error instanceof Error ? error.message : String(error)}`
 									)
@@ -689,6 +777,10 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		await moving
+
+		if (corrupt !== null) {
+			throw corrupt
+		}
 
 		if (run.stop !== null) {
 			log.warn(`offline: ${run.root} stopped: ${describe(run.stop)}`)
@@ -909,7 +1001,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		try {
 			await withAbort(run, async () => {
 				if (item.kind === "directory") {
-					const target = item.context === null ? await ownDir(item.uuid, signal) : contextDir(item.context)
+					const target = item.context === null ? await ownDir(item.uuid, run.signal) : contextDir(item.context)
 
 					if (target !== null && alive(run)) {
 						await fillTree(run, target, null)
@@ -924,7 +1016,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					return
 				}
 
-				const file = await fileOf(item, signal)
+				const file = await fileOf(item, run.signal)
 
 				if (file !== null && alive(run)) {
 					await downloadOne(run, file, item.uuid, entry.size)
@@ -1067,7 +1159,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		if (job.t === "unmark") {
-			await runUnmark(job.uuids)
+			if (!sweepAfter.has(job)) {
+				await runUnmark(job.uuids)
+
+				return "done"
+			}
+
+			// removeAll: every item at the time it runs, then the directories, inside the queue so no mark races it.
+			await runUnmark(store === null ? [] : store.items().map(item => item.uuid))
+			await fs.rm(offlineStagingDir(dir), { recursive: true, force: true })
+			await files.sweep(store === null ? new Set() : store.entryUuids())
 
 			return "done"
 		}
@@ -1126,12 +1227,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 			return "done"
 		} finally {
-			const waiter = waiters.get(job)
+			resolveWaiter(job)
+		}
+	}
 
-			if (waiter !== undefined) {
-				waiters.delete(job)
-				waiter()
-			}
+	function resolveWaiter(job: OfflineJob): void {
+		const waiter = waiters.get(job)
+
+		if (waiter !== undefined) {
+			waiters.delete(job)
+			waiter()
 		}
 	}
 
@@ -1161,13 +1266,17 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	function unmarkJob(uuids: readonly string[]): Promise<void> {
+	function unmarkJob(uuids: readonly string[], sweep = false): Promise<void> {
 		if (closing) {
 			return Promise.resolve()
 		}
 
 		return new Promise(resolve => {
 			const job: OfflineJob = { t: "unmark", uuids: [...uuids] }
+
+			if (sweep) {
+				sweepAfter.add(job)
+			}
 
 			waiters.set(job, resolve)
 			scheduler.first(job)
@@ -1293,24 +1402,14 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		removeAll: async () => {
 			requireAvailable()
 			cancelRows([...marks.keys()])
-
-			const uuids = store === null ? [] : store.items().map(item => item.uuid)
-
-			if (uuids.length > 0) {
-				await unmarkJob(uuids)
-			}
-
-			if (closing) {
-				return
-			}
-
-			await fs.rm(offlineStagingDir(dir), { recursive: true, force: true })
-			await files.sweep(new Set())
+			// The uuids let it abort a running pass of those items; it removes every item there is when it runs.
+			await unmarkJob(
+				read(current => current.items().map(item => item.uuid), []),
+				true
+			)
 		},
 		syncNow: () => {
-			requireAvailable()
-
-			if (store === null) {
+			if (!read(() => true, false)) {
 				return
 			}
 
@@ -1320,14 +1419,10 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			scheduler.resume()
 		},
 		retry: uuids => {
-			requireAvailable()
+			const items = read(current => uuids.flatMap(uuid => current.item(uuid) ?? []), [])
 
-			for (const uuid of uuids) {
-				const item = store?.item(uuid)
-
-				if (item !== undefined) {
-					scheduler.now(jobFor(item))
-				}
+			for (const item of items) {
+				scheduler.now(jobFor(item))
 			}
 
 			scheduler.resume()

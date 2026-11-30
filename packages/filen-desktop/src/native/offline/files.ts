@@ -11,6 +11,7 @@ export interface OfflineFs {
 	stat(path: string): Promise<{ size: number; isFile(): boolean }>
 	readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
 	rm(path: string, options: { recursive: boolean; force: true }): Promise<void>
+	link(existing: string, target: string): Promise<void>
 }
 
 // The stored copies: files/<uuid>, written as files/<uuid>.part first; first downloads stage in staging/<rowId>/.
