@@ -801,6 +801,11 @@ const transfersService = createTransfersService({
 	},
 	shell: { showItemInFolder: target => shell.showItemInFolder(target), openPath: target => shell.openPath(target) },
 	journal: transfersJournal,
+	// Read only when a download is planned, after the offline service below exists.
+	offline: {
+		localPath: uuid => offlineService.localPath(uuid),
+		holdsDirectory: uuid => offlineService.holdsDirectory(uuid)
+	},
 	downloadsDir: () => app.getPath("downloads"),
 	platform: process.platform,
 	now: Date.now,

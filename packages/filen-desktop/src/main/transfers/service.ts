@@ -161,6 +161,8 @@ export interface TransfersServiceDeps {
 	}
 	shell: { showItemInFolder(path: string): void; openPath(path: string): Promise<string> }
 	journal: StagingJournal
+	// The offline store as main mirrors it, read when a download is planned.
+	offline: { localPath(uuid: string): string | null; holdsDirectory(uuid: string): boolean }
 	downloadsDir(): string
 	platform: NodeJS.Platform
 	now(): number
@@ -227,6 +229,42 @@ function fileUuidOf(ref: DesktopSdkRef): string | null {
 		const uuid = typeof value === "object" && value !== null && "uuid" in value ? value.uuid : undefined
 
 		return typeof uuid === "string" && UUID_STEM.test(uuid) ? uuid : null
+	} catch {
+		return null
+	}
+}
+
+type OfflineDirRef = Extract<NativeTransferSpec, { t: "downloadOfflineDirectory" }>["dir"]
+
+// A directory ref the offline store can hold, with its uuid; null for any other (the drive root, a linked directory)
+// or a value that names none. An own Dir carries its uuid on top, a shared one inside its `dir.inner`.
+function offlineDirOf(ref: DesktopSdkRef): { ref: OfflineDirRef; uuid: string } | null {
+	const variant = ref.variant
+
+	if (
+		variant !== "AnyDirWithContext.Normal.Dir" &&
+		variant !== "AnyDirWithContext.Shared.Dir" &&
+		variant !== "AnyDirWithContext.Shared.Root"
+	) {
+		return null
+	}
+
+	try {
+		const value: unknown = JSON.parse(ref.value)
+		const dir: unknown =
+			variant === "AnyDirWithContext.Normal.Dir"
+				? value
+				: typeof value === "object" &&
+					  value !== null &&
+					  "dir" in value &&
+					  typeof value.dir === "object" &&
+					  value.dir !== null &&
+					  "inner" in value.dir
+					? value.dir.inner
+					: undefined
+		const uuid = typeof dir === "object" && dir !== null && "uuid" in dir ? dir.uuid : undefined
+
+		return typeof uuid === "string" && UUID_STEM.test(uuid) ? { ref: { variant, value: ref.value }, uuid } : null
 	} catch {
 		return null
 	}
@@ -731,6 +769,16 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		const id = row.transfer.id
 
 		if (item.kind === "directory") {
+			const stored = offlineDirOf(item.ref)
+
+			if (stored !== null && deps.offline.holdsDirectory(stored.uuid)) {
+				return {
+					spec: { id, t: "downloadOfflineDirectory", dir: stored.ref, uuid: stored.uuid, path: target },
+					row,
+					staging: { id, dir: target, names: [], tree: true }
+				}
+			}
+
 			return {
 				spec: { id, t: "downloadDirectory", dir: item.ref, path: target },
 				row,
@@ -744,7 +792,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				t: "downloadFile",
 				file: item.ref,
 				path: target,
-				conflict: destination.kind === "exact" ? destination.conflict : "keepBoth"
+				conflict: destination.kind === "exact" ? destination.conflict : "keepBoth",
+				...(uuid !== null && deps.offline.localPath(uuid) !== null ? { offline: true as const } : {})
 			},
 			row,
 			staging: { id, dir: path.dirname(target), names: [stagingName(id), ...(uuid === null ? [] : [stagingName(uuid)])], tree: false }

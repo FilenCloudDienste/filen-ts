@@ -1,4 +1,5 @@
 import fs from "node:fs"
+import { Readable, Writable } from "node:stream"
 import os from "node:os"
 import path from "node:path"
 import type { DesktopSdkRef, DesktopSdkVariant } from "@filen/shared/desktop"
@@ -17,6 +18,7 @@ import type {
 	ManagedFuture,
 	NonRootItem
 } from "@filen/sdk-rs"
+import { type CopyRange, type CopyRangeIo, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
 import {
@@ -89,9 +91,18 @@ function downloadFile(
 	return { id, t: "downloadFile", file: FILE_REF, path: target, conflict }
 }
 
-function setup(options: { platform?: NodeJS.Platform; offline?: OfflineExporter | null } = {}) {
+function setup(
+	options: {
+		platform?: NodeJS.Platform
+		offline?: OfflineExporter | null
+		offlineFile?: { path(uuid: string): string; missing(uuid: string): void } | null
+		copyRange?: CopyRange
+	} = {}
+) {
 	const client = new FakeTransferClient()
-	const { fs, state } = memoryFs()
+	const { fs: commitFs, state } = memoryFs()
+	const copyRange = vi.fn<CopyRange>(options.copyRange ?? (() => Promise.reject(new Error("no copy expected"))))
+	const fs = { ...commitFs, copyRange }
 	const posts: FromNative[] = []
 	const quarantine = { mark: vi.fn((_files: readonly string[], _directories: readonly string[]) => Promise.resolve()) }
 	const onAuthFailed = vi.fn()
@@ -102,6 +113,7 @@ function setup(options: { platform?: NodeJS.Platform; offline?: OfflineExporter 
 		fs,
 		quarantine,
 		offline: options.offline ?? null,
+		offlineFile: options.offlineFile ?? null,
 		platform: options.platform ?? "darwin",
 		post: message => {
 			posts.push(message)
@@ -112,7 +124,7 @@ function setup(options: { platform?: NodeJS.Platform; offline?: OfflineExporter 
 	const events = (): NativeTransferEvent[] => posts.flatMap(message => (message.t === "transfers" ? message.events : []))
 	const settled = (id = ID) => events().find(event => event.k === "settled" && event.id === id)
 
-	return { client, fs, state, posts, quarantine, onAuthFailed, warn, registry, events, settled }
+	return { client, fs, copyRange, state, posts, quarantine, onAuthFailed, warn, registry, events, settled }
 }
 
 // Lets the registry's awaits run, then one round.
@@ -1072,6 +1084,264 @@ describe("transfer registry", () => {
 
 		expect(settled()).toMatchObject({ outcome: "done" })
 		expect(warn).toHaveBeenCalledWith(expect.stringContaining(at("a.txt")))
+	})
+})
+
+const STORE = path.resolve("store", "files")
+const offlineFileOf = () => ({ path: vi.fn((uuid: string) => path.join(STORE, uuid)), missing: vi.fn() })
+const offlineDownload = (): Extract<NativeTransferSpec, { t: "downloadFile" }> => ({ ...downloadFile(), offline: true })
+const fsError = (code: string) => Object.assign(new Error(code), { code })
+
+// A copy's io over the memory fs: no clone (`cloneError`), the source as given, the target added to the files.
+function streamIo(state: { files: Set<string> }, source: () => Readable, cloneError = "ENOTSUP"): CopyRangeIo {
+	return {
+		copyFile: () => Promise.reject(fsError(cloneError)),
+		stat: () => Promise.resolve({ size: 0 }),
+		createReadStream: source,
+		createWriteStream: target => {
+			state.files.add(target)
+
+			return new Writable({
+				write: (_chunk, _encoding, callback) => {
+					callback()
+				}
+			})
+		}
+	}
+}
+
+describe("transfer registry: offline file downloads", () => {
+	it("an offline download copies the store file into staging, commits and quarantines it", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, copyRange, state, registry, quarantine, events, settled } = setup({
+			offlineFile,
+			copyRange: (_source, target, _signal, onBytes) => {
+				state.files.add(target)
+				void onBytes(100_000)
+
+				return Promise.resolve()
+			}
+		})
+
+		registry.start([offlineDownload()])
+		await round()
+
+		expect(copyRange).toHaveBeenCalledWith(
+			path.join(STORE, FILE_UUID),
+			at(`${ID}.filendl`),
+			expect.any(AbortSignal),
+			expect.any(Function)
+		)
+		expect(client.calls).toEqual([])
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "done", savedPath: at("a.txt") })
+		expect(state.files).toEqual(new Set([at("a.txt")]))
+		expect(quarantine.mark).toHaveBeenCalledWith([at("a.txt")], [])
+		expect(events().find(event => event.k === "progress")).toMatchObject({ k: "progress", id: ID, size: 100_000, bytes: 100_000 })
+		expect(offlineFile.missing).not.toHaveBeenCalled()
+	})
+
+	it("a copy without reflink streams with progress", async () => {
+		const io = { createReadStream: () => Readable.from([Buffer.alloc(40_000), Buffer.alloc(60_000)]) }
+		const chunks: number[] = []
+		const { state, registry, settled, events } = setup({
+			offlineFile: offlineFileOf(),
+			copyRange: (source, target, signal, onBytes) => {
+				const copy = createCopyRange(streamIo(state, io.createReadStream))
+
+				return copy(source, target, signal, n => {
+					chunks.push(n)
+
+					return onBytes(n)
+				})
+			}
+		})
+
+		registry.start([offlineDownload()])
+		await round()
+
+		expect(chunks).toEqual([40_000, 60_000])
+		expect(settled()).toMatchObject({ outcome: "done", savedPath: at("a.txt") })
+		expect(events().find(event => event.k === "progress")).toMatchObject({ k: "progress", bytes: 100_000 })
+
+		// Every volume that cannot clone streams.
+		for (const code of ["EXDEV", "ENOSYS", "EINVAL"]) {
+			const target = at(`${code}.filendl`)
+
+			await createCopyRange(streamIo(state, () => Readable.from([Buffer.alloc(5)]), code))(
+				"s",
+				target,
+				new AbortController().signal,
+				() => undefined
+			)
+
+			expect(state.files.has(target), code).toBe(true)
+		}
+
+		// A clone counts its whole size at once.
+		const cloned: number[] = []
+
+		await createCopyRange({
+			...streamIo(state, () => {
+				throw new Error("no stream expected")
+			}),
+			copyFile: () => Promise.resolve(),
+			stat: () => Promise.resolve({ size: 7 })
+		})("s", "t", new AbortController().signal, n => {
+			cloned.push(n)
+
+			return undefined
+		})
+
+		expect(cloned).toEqual([7])
+	})
+
+	it("a cancel during a streamed copy stops it promptly and removes the staging file", async () => {
+		const source = new Readable({ read: () => undefined })
+		const { state, registry, settled } = setup({
+			offlineFile: offlineFileOf(),
+			copyRange: createCopyRange(streamIo({ files: new Set() }, () => source))
+		})
+
+		registry.start([offlineDownload()])
+		await flush()
+		// What the write stream made, in the memory fs.
+		state.files.add(at(`${ID}.filendl`))
+		source.push(Buffer.alloc(1000))
+		await flush()
+		registry.cancel([ID])
+		await round()
+
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "cancelled" })
+		expect(source.destroyed).toBe(true)
+		expect(source.readableEnded).toBe(false)
+		expect(state.files.has(at(`${ID}.filendl`))).toBe(false)
+	})
+
+	it("a paused streamed copy waits for the resume", async () => {
+		const source = new Readable({ read: () => undefined })
+		const written: number[] = []
+		const { state, registry, settled } = setup({
+			offlineFile: offlineFileOf(),
+			copyRange: createCopyRange({
+				...streamIo({ files: new Set() }, () => source),
+				createWriteStream: () =>
+					new Writable({
+						write: (chunk: Buffer, _encoding, callback) => {
+							written.push(chunk.length)
+							callback()
+						}
+					})
+			})
+		})
+
+		registry.start([offlineDownload()])
+		await flush()
+		state.files.add(at(`${ID}.filendl`))
+		registry.setPaused([ID], true)
+		source.push(Buffer.alloc(100_000))
+		await flush()
+
+		expect(written).toEqual([])
+
+		registry.setPaused([ID], false)
+		source.push(null)
+		await round()
+
+		expect(written).toEqual([100_000])
+		expect(settled()).toMatchObject({ outcome: "done" })
+	})
+
+	it("a missing store copy is reported and downloads from the network", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, state, registry, settled } = setup({
+			offlineFile,
+			copyRange: createCopyRange({
+				...streamIo({ files: new Set() }, () => Readable.from([])),
+				copyFile: () => Promise.reject(fsError("ENOENT")),
+				stat: () => Promise.reject(fsError("ENOENT"))
+			})
+		})
+
+		registry.start([offlineDownload()])
+		await flush()
+
+		expect(offlineFile.missing).toHaveBeenCalledWith(FILE_UUID)
+		expect(client.last("downloadFileToPath").args[1]).toBe(at(`${ID}.filendl`))
+
+		state.files.add(at(`${ID}.filendl`))
+		client.last("downloadFileToPath").resolve()
+		await round()
+
+		expect(settled()).toMatchObject({ outcome: "done", savedPath: at("a.txt") })
+	})
+
+	it("a store copy of another size is reported and downloads from the network, its bytes taken back", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, state, registry, settled, events } = setup({
+			offlineFile,
+			copyRange: (_source, target, _signal, onBytes) => {
+				state.files.add(target)
+				void onBytes(10)
+
+				return Promise.resolve()
+			}
+		})
+
+		registry.start([offlineDownload()])
+		await flush()
+
+		expect(offlineFile.missing).toHaveBeenCalledWith(FILE_UUID)
+		// The partial copy is gone before the SDK writes the staging path.
+		expect(state.files.has(at(`${ID}.filendl`))).toBe(false)
+
+		state.files.add(at(`${ID}.filendl`))
+		client.last("downloadFileToPath").resolve()
+		await round()
+
+		expect(settled()).toMatchObject({ outcome: "done" })
+		expect(events().find(event => event.k === "progress")).toMatchObject({ k: "progress", bytes: 0 })
+	})
+
+	it("a store copy that fails otherwise fails the download and removes the staging file", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, state, registry, settled } = setup({
+			offlineFile,
+			copyRange: (_source, target) => {
+				state.files.add(target)
+
+				return Promise.reject(fsError("EIO"))
+			}
+		})
+
+		registry.start([offlineDownload()])
+		await round()
+
+		expect(settled()).toMatchObject({ outcome: "error" })
+		expect(client.calls).toEqual([])
+		expect(offlineFile.missing).not.toHaveBeenCalled()
+		expect(state.files.has(at(`${ID}.filendl`))).toBe(false)
+	})
+
+	it("a uuid that is not a uuid never reaches a path", async () => {
+		const offlineFile = offlineFileOf()
+		const { client, copyRange, registry } = setup({ offlineFile })
+
+		registry.start([{ ...offlineDownload(), file: ref("AnyFile.File", wasmFile("../../secret", 10n)) }])
+		await flush()
+
+		expect(offlineFile.path).not.toHaveBeenCalled()
+		expect(copyRange).not.toHaveBeenCalled()
+		expect(client.last("downloadFileToPath").args[1]).toBe(at(`${ID}.filendl`))
+	})
+
+	it("offline is ignored when the host has no store", async () => {
+		const { client, copyRange, registry } = setup({ offlineFile: null })
+
+		registry.start([offlineDownload()])
+		await flush()
+
+		expect(copyRange).not.toHaveBeenCalled()
+		expect(client.last("downloadFileToPath").args[1]).toBe(at(`${ID}.filendl`))
 	})
 })
 

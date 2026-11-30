@@ -44,7 +44,14 @@ const PARENT = { uuid: PARENT_UUID, ref: { variant: "AnyNormalDir.Dir" as const,
 type Answer = (args: unknown) => Promise<unknown>
 
 function setup(
-	options: { platform?: NodeJS.Platform; downloadDirectory?: string | null; userId?: string | null; now?: () => number } = {}
+	options: {
+		platform?: NodeJS.Platform
+		downloadDirectory?: string | null
+		userId?: string | null
+		now?: () => number
+		stored?: readonly string[]
+		storedDirectories?: readonly string[]
+	} = {}
 ) {
 	let generation = 1
 	const answers: Partial<Record<TransfersOp, Answer>> = {}
@@ -93,6 +100,12 @@ function setup(
 	const shell = { showItemInFolder: vi.fn(), openPath: vi.fn((_target: string) => Promise.resolve("")) }
 	const journal = { add: vi.fn(), remove: vi.fn(), discard: vi.fn(() => Promise.resolve()), sweep: vi.fn(() => Promise.resolve()) }
 	const log = { info: vi.fn(), warn: vi.fn() }
+	const stored = new Set(options.stored ?? [])
+	const storedDirectories = new Set(options.storedDirectories ?? [])
+	const offline = {
+		localPath: vi.fn((uuid: string) => (stored.has(uuid) ? path.join("/offline/files", uuid) : null)),
+		holdsDirectory: vi.fn((uuid: string) => storedDirectories.has(uuid))
+	}
 	const service = createTransfersService({
 		supervisor,
 		prefs,
@@ -100,6 +113,7 @@ function setup(
 		fs,
 		shell,
 		journal,
+		offline,
 		downloadsDir: () => DOWNLOADS,
 		platform: options.platform ?? "darwin",
 		now: options.now ?? (() => 1000),
@@ -134,6 +148,7 @@ function setup(
 		sizes,
 		shell,
 		journal,
+		offline,
 		log,
 		page,
 		sent,
@@ -784,6 +799,66 @@ describe("transfers service: downloads", () => {
 
 		expect(watch.onProgress).toHaveBeenCalledWith(id, 3, 10)
 		expect(watch.onSettled).toHaveBeenCalledWith({ id, outcome: "done", path: at(FIXED, "a (1).txt") })
+	})
+
+	it("a stored file downloads with the offline flag", async () => {
+		const { service, specs, journal, offline } = setup({ downloadDirectory: FIXED, stored: [FILE_UUID] })
+		const ids = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
+		const id = ids[0] ?? ""
+
+		expect(offline.localPath).toHaveBeenCalledWith(FILE_UUID)
+		expect(specs()).toEqual([
+			{ id, t: "downloadFile", file: fileItem().ref, path: at(FIXED, "a.txt"), conflict: "keepBoth", offline: true }
+		])
+		expect(journal.add).toHaveBeenCalledWith([{ id, dir: FIXED, names: [`${id}.filendl`, `${FILE_UUID}.filendl`], tree: false }])
+	})
+
+	it("a directory the store holds downloads as downloadOfflineDirectory", async () => {
+		const { service, specs, journal } = setup({ downloadDirectory: FIXED, storedDirectories: [DIR_UUID] })
+		const ids = started(await service.startDownload({ items: [dirItem()], destination: { kind: "prefs" }, origin: "page" }))
+		const id = ids[0] ?? ""
+
+		expect(specs()).toEqual([{ id, t: "downloadOfflineDirectory", dir: dirItem().ref, uuid: DIR_UUID, path: at(FIXED, "Projects") }])
+		expect(journal.add).toHaveBeenCalledWith([{ id, dir: at(FIXED, "Projects"), names: [], tree: true }])
+
+		// A directory shared with the user: its uuid is the shared directory's.
+		const shared: NativeDownloadItem = {
+			kind: "directory",
+			ref: {
+				variant: "AnyDirWithContext.Shared.Dir",
+				value: stringifyEnvelope({ dir: { inner: wasmDir(DIR_UUID, "Shared"), sharedTag: true }, shareInfo: { sharer: {} } })
+			},
+			name: "Shared",
+			size: 0
+		}
+
+		await service.startDownload({ items: [shared], destination: { kind: "prefs" }, origin: "page" })
+
+		expect(specs()[1]).toMatchObject({ t: "downloadOfflineDirectory", dir: shared.ref, uuid: DIR_UUID })
+	})
+
+	it("anything else downloads as before", async () => {
+		const { service, specs } = setup({ downloadDirectory: FIXED, stored: [DIR_UUID], storedDirectories: [FILE_UUID] })
+
+		await service.startDownload({ items: [fileItem(), dirItem()], destination: { kind: "prefs" }, origin: "page" })
+
+		expect(specs()).toEqual([
+			expect.not.objectContaining({ offline: expect.anything() }),
+			expect.objectContaining({ t: "downloadDirectory" })
+		])
+		expect(specs()[0]).toMatchObject({ t: "downloadFile" })
+
+		// A held directory whose ref the store cannot hold (the drive root, a linked directory) stays a downloadDirectory.
+		const root: NativeDownloadItem = {
+			kind: "directory",
+			ref: { variant: "AnyDirWithContext.Normal.Root", value: stringifyEnvelope({ uuid: FILE_UUID }) },
+			name: "Root",
+			size: 0
+		}
+
+		await service.startDownload({ items: [root], destination: { kind: "prefs" }, origin: "page" })
+
+		expect(specs()[2]).toMatchObject({ t: "downloadDirectory" })
 	})
 })
 

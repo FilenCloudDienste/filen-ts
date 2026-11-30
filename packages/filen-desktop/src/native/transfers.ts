@@ -13,9 +13,11 @@ import {
 	LISTING_TTL_MS,
 	SDK_VALUE_MAX_LENGTH,
 	TRANSFER_EVENTS_MAX,
-	type TransfersOp
+	type TransfersOp,
+	UUID_STEM
 } from "../shared/nativeProtocol.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
+import { type CopyRange, CopySourceMissing } from "./copyRange.ts"
 import type { OfflineExporter } from "./offline/export.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
@@ -169,8 +171,11 @@ export function createTransferRegistry(
 	deps: {
 		client: TransferClient
 		sdk: TransferSdk
-		fs: CommitFs
+		fs: CommitFs & { copyRange: CopyRange }
 		quarantine: Quarantine
+		// The offline store's copy of a file uuid, for a downloadFile marked offline, and a copy found gone; null without
+		// a store (then it downloads).
+		offlineFile: { path(uuid: string): string; missing(uuid: string): void } | null
 		// Serves downloadOfflineDirectory from the offline store; null without one (then it is a downloadDirectory).
 		offline: OfflineExporter | null
 		platform: NodeJS.Platform
@@ -428,12 +433,72 @@ export function createTransferRegistry(
 		return current
 	}
 
-	async function downloadTo(entry: Entry, file: Napi.AnyFile, target: string, conflict: "replace" | "keepBoth"): Promise<string> {
+	// Settles at once unless the entry is paused; else on its resume or cancel.
+	function unpaused(entry: Entry): Promise<void> | undefined {
+		return entry.pause.isPaused() && !entry.cancelled
+			? new Promise<void>(resolve => {
+					entry.resumed.add(resolve)
+				})
+			: undefined
+	}
+
+	// The store's copy of `uuid` into the staging path; false when the store no longer holds it as it should (gone, or
+	// of another size), reported and its bytes taken back, so the caller downloads instead.
+	async function copyStored(
+		entry: Entry,
+		offlineFile: { path(uuid: string): string; missing(uuid: string): void },
+		uuid: string,
+		size: number,
+		staging: string
+	): Promise<boolean> {
+		let copied = 0
+
+		try {
+			await fs.copyRange(offlineFile.path(uuid), staging, entry.abort.signal, n => {
+				copied += n
+				addBytes(entry, BigInt(n))
+
+				return unpaused(entry)
+			})
+		} catch (error) {
+			if (!(error instanceof CopySourceMissing)) {
+				throw error
+			}
+		}
+
+		if (copied === size) {
+			return true
+		}
+
+		ensureRunning(entry)
+		offlineFile.missing(uuid)
+		addBytes(entry, BigInt(-copied))
+		await fs.unlink(staging).catch((error: unknown) => {
+			if (obj(error)["code"] !== "ENOENT") {
+				throw error
+			}
+		})
+
+		return false
+	}
+
+	async function downloadTo(
+		entry: Entry,
+		file: Napi.AnyFile,
+		target: string,
+		conflict: "replace" | "keepBoth",
+		stored: { uuid: string; size: number } | null = null
+	): Promise<string> {
 		const staging = stagingPathOf(target, entry.id)
 
 		try {
 			ensureRunning(entry)
-			await client.downloadFileToPath(file, staging, { onUpdate: delta => addBytes(entry, delta) }, entry.future)
+
+			const offlineFile = deps.offlineFile
+
+			if (stored === null || offlineFile === null || !(await copyStored(entry, offlineFile, stored.uuid, stored.size, staging))) {
+				await client.downloadFileToPath(file, staging, { onUpdate: delta => addBytes(entry, delta) }, entry.future)
+			}
 			// A cancel that landed after the SDK finished but before the commit still wins.
 			ensureRunning(entry)
 			entry.committing = true
@@ -571,7 +636,12 @@ export function createTransferRegistry(
 
 				resize(entry, facts.size)
 
-				return { savedPath: await chained(entry, spec.path, facts.uuid, () => downloadTo(entry, file, spec.path, spec.conflict)) }
+				// The host's own uuid, checked before it names a path in the store.
+				const stored = spec.offline === true && UUID_STEM.test(facts.uuid) ? { uuid: facts.uuid, size: facts.size } : null
+
+				return {
+					savedPath: await chained(entry, spec.path, facts.uuid, () => downloadTo(entry, file, spec.path, spec.conflict, stored))
+				}
 			}
 			case "downloadListed": {
 				const listing = listings.get(spec.listingId)
@@ -643,12 +713,7 @@ export function createTransferRegistry(
 										touch(entry)
 									}
 								},
-								unpaused: () =>
-									entry.pause.isPaused() && !entry.cancelled
-										? new Promise<void>(resolve => {
-												entry.resumed.add(resolve)
-											})
-										: Promise.resolve(),
+								unpaused: () => unpaused(entry) ?? Promise.resolve(),
 								// keepBoth, unlike the SDK's directory download (which replaces unless the same file): two
 								// remote names that differ only in case both land on a case-insensitive disk.
 								place: async (staging, final) => {

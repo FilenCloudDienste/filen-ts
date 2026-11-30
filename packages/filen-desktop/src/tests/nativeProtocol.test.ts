@@ -593,6 +593,17 @@ describe("transfers", () => {
 		expect(spec("downloadOfflineDirectory", { conflict: "keepBoth" })).toBe(false)
 	})
 
+	it("downloadFile accepts offline: true and nothing else there", () => {
+		expect(spec("downloadFile", { offline: true })).toBe(true)
+
+		for (const offline of [false, "true", 1, null]) {
+			expect(spec("downloadFile", { offline }), String(offline)).toBe(false)
+		}
+
+		expect(spec("downloadDirectory", { offline: true })).toBe(false)
+		expect(spec("downloadListed", { offline: true })).toBe(false)
+	})
+
 	it("rejects a relative path, a NUL in a path, an unknown key, a non-uuid id", () => {
 		expect(spec("downloadFile", { path: "Downloads/a.txt" })).toBe(false)
 		expect(spec("uploadDirectory", { path: "./d" })).toBe(false)

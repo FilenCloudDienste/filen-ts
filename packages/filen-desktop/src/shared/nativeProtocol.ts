@@ -702,6 +702,8 @@ const transferSpecSchema = type.or(
 		file: sdkRefSchema,
 		path: absolutePathSchema,
 		conflict: transferConflictSchema,
+		// The offline store holds the file: the host copies its own stored copy, else downloads it.
+		"offline?": "true",
 		"+": "reject"
 	},
 	{ id: transferIdSchema, t: "'downloadDirectory'", dir: sdkRefSchema, path: absolutePathSchema, "+": "reject" },

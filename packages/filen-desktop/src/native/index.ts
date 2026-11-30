@@ -1,4 +1,5 @@
 import { type } from "arktype"
+import { createReadStream, createWriteStream } from "node:fs"
 import { copyFile, link, mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import {
@@ -21,10 +22,12 @@ import {
 	toNativeSchema,
 	type TransfersOp
 } from "../shared/nativeProtocol.ts"
+import { offlineFilePath } from "../shared/offlineLayout.ts"
 import type { JsClient } from "@filen/sdk-rs"
 import { loadAddon, type NativeSdk, type SyncEngine } from "./addon.ts"
 import { clientsFromSession } from "./client.ts"
 import { createConvergence } from "./convergence.ts"
+import { createCopyRange } from "./copyRange.ts"
 import { openEngine } from "./engine.ts"
 import { classify } from "./errors.ts"
 import { createBinaryCheck, runProgram } from "./mounts/binaryCheck.ts"
@@ -99,7 +102,9 @@ function isOfflineCall(message: NativeCall): message is OfflineCall {
 	return isOfflineOp(message.op)
 }
 
-const commitFs = { link, mkdir, open, rename, stat, unlink }
+const copyRange = createCopyRange({ copyFile, stat, createReadStream, createWriteStream })
+
+const commitFs = { link, mkdir, open, rename, stat, unlink, copyRange }
 
 const offlineFs = { copyFile, link, mkdir, readdir, rename, rm, stat }
 
@@ -285,6 +290,15 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				fs: commitFs,
 				quarantine: quarantineFor(message.macAddonPath),
 				offline: offline?.engine.exporter() ?? null,
+				offlineFile:
+					offline === null
+						? null
+						: {
+								path: uuid => offlineFilePath(message.offlineDir, uuid),
+								missing: uuid => {
+									offline?.engine.missing(uuid)
+								}
+							},
 				platform: process.platform,
 				post,
 				onAuthFailed: authRevoked,
