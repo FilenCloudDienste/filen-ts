@@ -1,5 +1,7 @@
 import * as Comlink from "comlink"
 import type { AnyFile } from "@filen/sdk-rs"
+import { DESKTOP_OFFLINE_ROUTE, desktopOfflineUrl } from "@filen/shared/desktop"
+import { isStoredFile, onOfflineChanged } from "@/features/offline/lib/offlineStore"
 import { holdWorkerAlive, registerWithSw, sendToSw } from "@/features/drive/lib/saveDownload"
 import { sdkApi } from "@/lib/sdk/client"
 import { originSize, type ByteOrigin, type OriginAccess } from "@/lib/sdk/byteOrigin"
@@ -15,6 +17,7 @@ import {
 	SW_MSG_STREAM_GONE,
 	SW_PREVIEW_BUCKET_PLAYER,
 	SW_PREVIEW_BUCKET_TRANSIENT,
+	SW_PREVIEW_HEAD_BYTES,
 	type PreviewStreamStatus
 } from "@/lib/sw/protocol"
 
@@ -36,6 +39,9 @@ import {
 // (or nothing controls the page), so the caller falls back to MediaSource without waiting on it. A
 // registration that a newer one of the same id overtakes resolves with that one; one released while still
 // on its way rejects with an AbortError.
+//
+// A session's file the desktop offline store holds streams from its copy instead (the app protocol's offline route,
+// Range-capable): no service worker message, the id kept only in the URL's fragment, which never reaches the route.
 export async function previewStreamUrl(
 	file: AnyFile,
 	name: string,
@@ -43,6 +49,16 @@ export async function previewStreamUrl(
 	id: string = crypto.randomUUID(),
 	options: { transient?: boolean; access?: PreviewAccess } = {}
 ): Promise<string> {
+	// A linked file is a public link's, read without the session: never from the store.
+	if (options.access !== "anon" && !("linkedTag" in file) && isStoredFile(file.uuid) && !suspendedLocal.has(file.uuid)) {
+		followStore()
+		localStreams.set(id, file.uuid)
+
+		return `${desktopOfflineUrl(file.uuid, contentType)}#${id}`
+	}
+
+	localStreams.delete(id)
+
 	const bucket = previewBucket(contentType, options.transient === true)
 
 	expectDelivery(id)
@@ -135,6 +151,81 @@ export function previewOriginStreamUrl(
 
 // Which SDK client reads the file: the session's, or the unauthenticated one for a public link's.
 export type PreviewAccess = "authed" | "anon"
+
+// Registration ids streamed from the desktop offline store's copy, to their file's uuid.
+const localStreams = new Map<string, string>()
+// Stored files whose copy the route did not serve: streamed through the service worker until the store's next change of
+// its files, which puts them back unless it removes them (a copy reported missing leaves the store).
+const suspendedLocal = new Set<string>()
+let followingStore = false
+
+function followStore(): void {
+	if (followingStore) {
+		return
+	}
+
+	followingStore = true
+	onOfflineChanged(event => {
+		if (event.t === "snapshot" || event.added.files.length > 0 || event.removed.files.length > 0) {
+			suspendedLocal.clear()
+		}
+	})
+}
+
+// Whether `url` is a stream from the desktop offline store's copy.
+export function isOfflineStreamUrl(url: string): boolean {
+	return url.startsWith(DESKTOP_OFFLINE_ROUTE)
+}
+
+// Whether the route still serves stored file `uuid`, asked with a one-byte range: a copy it does not serve is suspended,
+// so the next registration of its file goes to the service worker.
+async function localStatus(uuid: string): Promise<PreviewStreamStatus> {
+	if (!isStoredFile(uuid) || suspendedLocal.has(uuid)) {
+		return "missing"
+	}
+
+	try {
+		const response = await fetch(desktopOfflineUrl(uuid), { headers: { Range: "bytes=0-0" } })
+
+		await response.body?.cancel().catch(() => undefined)
+
+		// 416: an empty file, which has no byte 0.
+		if (response.ok || response.status === 416) {
+			return "present"
+		}
+	} catch {
+		// Not served: suspended below.
+	}
+
+	suspendedLocal.add(uuid)
+
+	return "missing"
+}
+
+// The first SW_PREVIEW_HEAD_BYTES of stored file `uuid`, read by range from the route. Null when it does not serve
+// them, or once `signal` aborts.
+async function localHead(uuid: string, signal: AbortSignal): Promise<Uint8Array | null> {
+	try {
+		const response = await fetch(desktopOfflineUrl(uuid), {
+			headers: { Range: `bytes=0-${String(SW_PREVIEW_HEAD_BYTES - 1)}` },
+			signal
+		})
+
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => undefined)
+
+			return null
+		}
+
+		return new Uint8Array(await response.arrayBuffer()).subarray(0, SW_PREVIEW_HEAD_BYTES)
+	} catch (error) {
+		if (signal.aborted) {
+			return null
+		}
+
+		throw error
+	}
+}
 
 // The page's side of each port-backed registration: how to stop serving its port (on release, or when the id
 // registers again), its generation, the worker it went to, and its outcome.
@@ -247,6 +338,11 @@ export function holdPreviewStreamAlive(): () => void {
 // token, which shuts the port down from there and frees its UnauthClient even if the message never lands);
 // both sides' Web Locks go with the port. A registration still on its way is refused when it lands.
 export function releasePreviewStream(id: string): void {
+	// A local stream holds nothing in the worker.
+	if (localStreams.delete(id)) {
+		return
+	}
+
 	const controller = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
 	const registration = cancelPortRegistration(id)
 	const message =
@@ -297,8 +393,12 @@ export function releasePreviewStreamSoon(id: string): void {
 	)
 }
 
-// The registration id of a preview stream URL.
+// The registration id of a preview stream URL: a local stream's is its fragment.
 export function previewStreamIdOf(url: string): string {
+	if (isOfflineStreamUrl(url)) {
+		return url.slice(url.indexOf("#") + 1)
+	}
+
 	return url.slice(url.lastIndexOf("/") + 1)
 }
 
@@ -309,8 +409,15 @@ const STATUS_TIMEOUT_MS = 3_000
 // SDK read, no network (SW_MSG_PREVIEW_STATUS). "present": it can; "lost": it holds the registration but its
 // read path is gone; "missing": it holds none, or nothing controls the page; "unknown": the controller is
 // older than this page's protocol (after a deploy, until the update is applied) and cannot be asked, which
-// says nothing against a stream it keeps serving.
+// says nothing against a stream it keeps serving. A local stream is "present" while the store holds its copy and the
+// route serves it (one one-byte range read), "missing" otherwise.
 export async function previewStreamStatus(id: string): Promise<PreviewStreamStatus> {
+	const uuid = localStreams.get(id)
+
+	if (uuid !== undefined) {
+		return await localStatus(uuid)
+	}
+
 	const controller = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
 
 	if (controller === null) {
@@ -422,11 +529,22 @@ export function onMediaStreamAvailable(listener: () => void): () => void {
 }
 
 // Calls `listener` whenever the controlling service worker answers a range request for preview `id` with
-// 404 (SW_MSG_STREAM_GONE): the element's stream is gone, whether or not the browser says so. Returns the
-// unsubscribe; a no-op where there are no service workers.
+// 404 (SW_MSG_STREAM_GONE): the element's stream is gone, whether or not the browser says so. A local stream is gone
+// once its file leaves the desktop offline store (a copy reported missing, a content edit's new uuid), heard once per
+// file. Returns the unsubscribe.
 export function onPreviewStreamGone(id: string, listener: () => void): () => void {
+	let goneUuid: string | null = null
+	const stopStore = onOfflineChanged(() => {
+		const uuid = localStreams.get(id)
+
+		if (uuid !== undefined && uuid !== goneUuid && !isStoredFile(uuid)) {
+			goneUuid = uuid
+			listener()
+		}
+	})
+
 	if (!("serviceWorker" in navigator)) {
-		return () => undefined
+		return stopStore
 	}
 
 	const container = navigator.serviceWorker
@@ -448,6 +566,7 @@ export function onPreviewStreamGone(id: string, listener: () => void): () => voi
 	container.addEventListener("message", handle)
 
 	return () => {
+		stopStore()
 		container.removeEventListener("message", handle)
 	}
 }
@@ -546,8 +665,14 @@ function keepHead(id: string, head: Uint8Array): void {
 
 // The head of preview `id`'s next inline response from byte 0 (or of one that already passed and nothing took), as the
 // worker read it for that response: no read of its own. Only a type previewHeadPosted names has one. Null once
-// `signal` aborts.
+// `signal` aborts. A local stream's is read by range from the route.
 export function previewStreamHead(id: string, signal: AbortSignal): Promise<Uint8Array | null> {
+	const uuid = localStreams.get(id)
+
+	if (uuid !== undefined) {
+		return signal.aborted ? Promise.resolve(null) : localHead(uuid, signal)
+	}
+
 	const kept = heads.get(id)
 
 	if (kept !== undefined) {
@@ -584,8 +709,15 @@ export function previewStreamHead(id: string, signal: AbortSignal): Promise<Uint
 
 // Whether the worker has acknowledged that preview `id`'s response reached the file's last byte, waiting up to
 // `graceMs` for an acknowledgement still on its way (it may land just after the element's own error event). A
-// controller older than SW_MSG_PREVIEW_DELIVERED never sends one, so it reads as undelivered.
+// controller older than SW_MSG_PREVIEW_DELIVERED never sends one, so it reads as undelivered. A local stream's file is
+// whole on disk while the store holds it.
 export function previewDelivered(id: string, graceMs: number): Promise<boolean> {
+	const uuid = localStreams.get(id)
+
+	if (uuid !== undefined) {
+		return Promise.resolve(isStoredFile(uuid) && !suspendedLocal.has(uuid))
+	}
+
 	if (delivered.has(id)) {
 		return Promise.resolve(true)
 	}

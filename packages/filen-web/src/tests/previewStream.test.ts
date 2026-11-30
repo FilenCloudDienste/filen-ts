@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 import {
 	SW_DOWNLOAD_PREFIX,
@@ -18,16 +18,28 @@ import {
 // plumbing), already pinned by saveDownload.test.ts; only the registration payload/URL shape unique to
 // the preview route is re-verified here.
 
-const { registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker, sdk } = vi.hoisted(() => ({
+const { registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker, sdk, offline } = vi.hoisted(() => ({
 	registerWithSw: vi.fn(),
 	holdWorkerAlive: vi.fn(),
 	sendToSw: vi.fn(),
 	activeServiceWorker: vi.fn(),
-	sdk: { openLinkedRangePortAnon: vi.fn(), cancelPreviewDownload: vi.fn() }
+	sdk: { openLinkedRangePortAnon: vi.fn(), cancelPreviewDownload: vi.fn() },
+	// The desktop offline store's stored files (none: a browser), and who follows its changes.
+	offline: { files: new Set<string>(), listeners: new Set<(event: unknown) => void>() }
 }))
 
 vi.mock("@/features/drive/lib/saveDownload", () => ({ registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
+vi.mock("@/features/offline/lib/offlineStore", () => ({
+	isStoredFile: (uuid: string) => offline.files.has(uuid),
+	onOfflineChanged: (listener: (event: unknown) => void) => {
+		offline.listeners.add(listener)
+
+		return () => {
+			offline.listeners.delete(listener)
+		}
+	}
+}))
 
 function testFile(overrides: Partial<AnyFile> = {}): AnyFile {
 	return {
@@ -681,5 +693,186 @@ describe("previewStreamHead", () => {
 
 		controller.abort()
 		expect(await waiting).toBeNull()
+	})
+})
+
+describe("local streams (desktop offline store)", () => {
+	const LOCAL = "/__offline/file-uuid?type=video%2Fmp4#id-1"
+
+	// A store change of its stored files, after the mirror applied it.
+	function storeChanged(added: string[], removed: string[]): void {
+		for (const uuid of removed) {
+			offline.files.delete(uuid)
+		}
+
+		for (const uuid of added) {
+			offline.files.add(uuid)
+		}
+
+		const none = { files: [], directories: [], roots: [] }
+		const event = { t: "changed", status: {}, added: { ...none, files: added }, removed: { ...none, files: removed }, rows: false }
+
+		for (const listener of [...offline.listeners]) {
+			listener(event)
+		}
+	}
+
+	function controllerSpy() {
+		const controller = { postMessage: vi.fn() }
+
+		vi.stubGlobal("navigator", { serviceWorker: Object.assign(new EventTarget(), { controller }) })
+
+		return controller
+	}
+
+	beforeEach(() => {
+		vi.resetModules()
+		offline.files.clear()
+		offline.listeners.clear()
+		offline.files.add("file-uuid")
+		registerWithSw.mockResolvedValue(undefined)
+	})
+
+	it("a stored file streams from the local route without the service worker", async () => {
+		const controller = controllerSpy()
+		const { isOfflineStreamUrl, previewDelivered, previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+		const url = await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+
+		expect(url).toBe(LOCAL)
+		expect(isOfflineStreamUrl(url)).toBe(true)
+		expect(registerWithSw).not.toHaveBeenCalled()
+		expect(controller.postMessage).not.toHaveBeenCalled()
+		expect(await previewDelivered("id-1", 10_000)).toBe(true)
+
+		// The copy left the store: the same id registers with the service worker again.
+		offline.files.delete("file-uuid")
+		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")).toBe(`${SW_DOWNLOAD_PREFIX}id-1`)
+		expect(registerWithSw).toHaveBeenCalledOnce()
+	})
+
+	it("a public link's file never streams locally", async () => {
+		vi.stubGlobal("navigator", { serviceWorker: Object.assign(new EventTarget(), { controller: null }) })
+
+		const { previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+
+		// The anon path needs a controlling worker: refused here, never answered from the store.
+		await expect(previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1", { access: "anon" })).rejects.toThrow(
+			"the service worker cannot serve this preview"
+		)
+
+		// A linked file read with the session's client takes the service worker's route too.
+		const linked = testFile({ linkedTag: true })
+
+		expect(await previewStreamUrl(linked, "clip.mp4", "video/mp4", "id-2")).toBe(`${SW_DOWNLOAD_PREFIX}id-2`)
+	})
+
+	it("previewStreamIdOf returns the caller's id for a local url", async () => {
+		const { previewStreamIdOf } = await import("@/features/preview/lib/previewStream")
+
+		expect(previewStreamIdOf(LOCAL)).toBe("id-1")
+		expect(previewStreamIdOf(`${SW_DOWNLOAD_PREFIX}id-2`)).toBe("id-2")
+	})
+
+	it("releasing a local stream by its caller id posts nothing", async () => {
+		const controller = controllerSpy()
+		const { previewStreamUrl, releasePreviewStream } = await import("@/features/preview/lib/previewStream")
+
+		await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+		releasePreviewStream("id-1")
+		expect(controller.postMessage).not.toHaveBeenCalled()
+
+		// Released: the id is no local stream any more.
+		releasePreviewStream("id-1")
+		expect(controller.postMessage).toHaveBeenCalledWith({ type: SW_MSG_RELEASE_PREVIEW, id: "id-1" })
+	})
+
+	it("a local stream reports gone once its uuid leaves the store", async () => {
+		controllerSpy()
+		vi.stubGlobal("fetch", vi.fn())
+
+		const { onPreviewStreamGone, previewStreamStatus, previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+		const listener = vi.fn()
+
+		await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+
+		const stop = onPreviewStreamGone("id-1", listener)
+
+		storeChanged(["other-uuid"], [])
+		expect(listener).not.toHaveBeenCalled()
+
+		storeChanged([], ["file-uuid"])
+		storeChanged([], ["other-uuid"])
+		expect(listener).toHaveBeenCalledOnce()
+		await expect(previewStreamStatus("id-1")).resolves.toBe("missing")
+		expect(fetch).not.toHaveBeenCalled()
+
+		const following = offline.listeners.size
+
+		stop()
+		expect(offline.listeners.size).toBe(following - 1)
+	})
+
+	it("a local stream's head is read by range", async () => {
+		const requests: Request[] = []
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn((input: string, init?: RequestInit) => {
+				requests.push(new Request(new URL(input, "filen://app"), init))
+
+				return Promise.resolve(new Response(new Uint8Array([1, 2, 3]), { status: 206 }))
+			})
+		)
+
+		const { previewStreamHead, previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+		const { SW_PREVIEW_HEAD_BYTES } = await import("@/lib/sw/protocol")
+
+		await previewStreamUrl(testFile(), "cat.gif", "image/gif", "id-1")
+
+		expect([...((await previewStreamHead("id-1", new AbortController().signal)) ?? [])]).toEqual([1, 2, 3])
+		expect(new URL(requests[0]?.url ?? "").pathname).toBe("/__offline/file-uuid")
+		expect(requests[0]?.headers.get("range")).toBe(`bytes=0-${String(SW_PREVIEW_HEAD_BYTES - 1)}`)
+
+		// Not served: no head, and none once aborted.
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }))
+		expect(await previewStreamHead("id-1", new AbortController().signal)).toBeNull()
+
+		const aborted = new AbortController()
+
+		aborted.abort()
+		vi.mocked(fetch).mockRejectedValueOnce(new DOMException("aborted", "AbortError"))
+		expect(await previewStreamHead("id-1", aborted.signal)).toBeNull()
+	})
+
+	it("a copy the route does not serve streams through the service worker until the store next changes", async () => {
+		controllerSpy()
+		const probes: Request[] = []
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn((input: string, init?: RequestInit) => {
+				probes.push(new Request(new URL(input, "filen://app"), init))
+
+				return Promise.resolve(new Response(null, { status: 206 }))
+			})
+		)
+
+		const { previewStreamStatus, previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+
+		await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+		await expect(previewStreamStatus("id-1")).resolves.toBe("present")
+
+		expect(new URL(probes[0]?.url ?? "").pathname).toBe("/__offline/file-uuid")
+		expect(probes[0]?.headers.get("range")).toBe("bytes=0-0")
+
+		// The element failed and the route no longer serves the copy: asked once, the stream is missing, and the
+		// recovery's registration of the same id goes to the service worker.
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }))
+		await expect(previewStreamStatus("id-1")).resolves.toBe("missing")
+		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")).toBe(`${SW_DOWNLOAD_PREFIX}id-1`)
+
+		// A change of the store's files lets the copy be tried again.
+		storeChanged(["other-uuid"], [])
+		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-3")).toBe("/__offline/file-uuid?type=video%2Fmp4#id-3")
 	})
 })

@@ -185,6 +185,22 @@ describe("direct session", () => {
 		expect(failures).toEqual([{ trigger: "network", detail: "MediaError 2" }])
 	})
 
+	it("loads the url a recovery's registration answers with when it changed (a stored copy the route stopped serving)", async () => {
+		const { session, video, registered } = setUp(0, {
+			register: id => Promise.resolve(registered.length === 1 ? `/__offline/file-uuid#${id}` : `/sw/download/${id}`)
+		})
+
+		await session.attach(video.asElement())
+		expect(video.src).toBe(`/__offline/file-uuid#${registered[0] ?? ""}`)
+		video.loadMetadata()
+		video.fail(2)
+		await Promise.resolve()
+		await Promise.resolve()
+
+		expect(registered[1]).toBe(registered[0])
+		expect(video.src).toBe(`/sw/download/${registered[0] ?? ""}`)
+	})
+
 	it("keeps a paused player paused across a recovery", async () => {
 		const { session, video } = setUp()
 

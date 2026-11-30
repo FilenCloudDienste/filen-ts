@@ -54,6 +54,8 @@ class DirectSession implements PlaybackSession {
 	private readonly listeners: [string, () => void][] = []
 	private video: HTMLVideoElement | null = null
 	private id: string | null = null
+	// The URL the element streams.
+	private url: string | null = null
 	private audioIndex: number
 	// Where the element goes once it has metadata: the start position, or the position a recovery saved.
 	private pendingSeek: number | null
@@ -117,6 +119,7 @@ class DirectSession implements PlaybackSession {
 		}
 
 		this.id = id
+		this.url = url
 		this.video = video
 		// A remote player could reach neither the service worker's URL nor its decryption.
 		video.disableRemotePlayback = true
@@ -438,8 +441,10 @@ class DirectSession implements PlaybackSession {
 			this.wantsPlay = pause.wantedPlay
 		}
 
+		let url: string
+
 		try {
-			await this.source.register(id)
+			url = await this.source.register(id)
 		} catch (error) {
 			clearTimeout(this.recoveryTimer)
 
@@ -459,6 +464,14 @@ class DirectSession implements PlaybackSession {
 		this.resumeAfterLoad = true
 		this.reloadPause = !video.paused
 		this.recoveryLoaded = true
-		video.load()
+
+		// The registration may answer with another URL (a stored copy the route stopped serving now streams through the
+		// service worker): setting it loads it.
+		if (url === this.url) {
+			video.load()
+		} else {
+			this.url = url
+			video.src = url
+		}
 	}
 }
