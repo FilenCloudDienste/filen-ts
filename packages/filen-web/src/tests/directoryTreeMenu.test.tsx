@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, createEvent, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import { createElement, type ReactNode } from "react"
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query"
 import type { Dir, File, UuidStr } from "@filen/sdk-rs"
@@ -92,6 +92,8 @@ import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import { DirectoryTree, type DirectoryTreeContext } from "@/features/drive/components/directoryTree"
 import { DirectoryTreeMenu } from "@/features/drive/components/directoryTreeMenu"
 import { DriveRow } from "@/features/drive/components/driveRow"
+import { useDriveClipboard } from "@/features/drive/hooks/useDriveClipboard"
+import { liveActionIds } from "@/lib/keymap/liveActions"
 import { testUuid } from "@/tests/support/uuid"
 import { sizedScrollArea } from "@/tests/support/viewport"
 
@@ -492,5 +494,45 @@ describe("sidebar tree clipboard shortcuts", () => {
 			useDriveClipboardStore.getState().set({ mode: "copy", items: [DOCS] })
 		})
 		expect(row?.hasAttribute("data-cut")).toBe(false)
+	})
+})
+
+// Offline nothing can be pasted: the tree's and the listing's drive.paste are off, so the palette leaves them out.
+describe("drive.paste offline", () => {
+	afterEach(() => {
+		onlineManager.setOnline(true)
+	})
+
+	it("in the tree, is not offered while offline, and is again once online", () => {
+		renderTree()
+		const docs = rowButton("Docs")
+
+		expect(liveActionIds(docs)).toContain("drive.paste")
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+		expect(liveActionIds(docs)).not.toContain("drive.paste")
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+		expect(liveActionIds(docs)).toContain("drive.paste")
+	})
+
+	it("in the listing, is not offered while offline, and is again once online", () => {
+		const view = renderHook(
+			({ isOnline }: { isOnline: boolean }) =>
+				useDriveClipboard({ variant: "drive", uuid: null, ancestry: [], listing: [], selectedItems: [], isOnline }),
+			{ wrapper, initialProps: { isOnline: true } }
+		)
+
+		expect(liveActionIds(null)).toContain("drive.paste")
+
+		view.rerender({ isOnline: false })
+		expect(liveActionIds(null)).not.toContain("drive.paste")
+
+		view.rerender({ isOnline: true })
+		expect(liveActionIds(null)).toContain("drive.paste")
 	})
 })

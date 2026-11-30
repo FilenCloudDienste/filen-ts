@@ -6,9 +6,8 @@ import { Button } from "@/components/ui/button"
 import { LoadingState } from "@/components/loadingState"
 import { CARD_SURFACE_CLASS } from "@/components/ui/surface"
 import { errorLabel } from "@/lib/i18n/errorLabel"
-import { useIsOnline } from "@/lib/useIsOnline"
 import type { ErrorDTO } from "@/lib/sdk/errors"
-import { usePreviewDownload, usePreviewDownloadRunsOffline } from "@/features/preview/lib/accessMode"
+import { usePreviewDownload, usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
 import { ImagePlaceholderContext } from "@/features/preview/lib/imageDisplay"
 import { ItemIcon } from "@/features/drive/components/itemIcon"
 import { formatItemSize } from "@/features/drive/lib/format"
@@ -42,14 +41,11 @@ export function PreviewErrorState({ message, onRetry, action }: { message: strin
 export function PreviewDownloadButton({ variant, size }: Pick<ComponentProps<typeof Button>, "variant" | "size">) {
 	const { t } = useTranslation(["preview", "common"])
 	const download = usePreviewDownload()
-	const runsOffline = usePreviewDownloadRunsOffline()
-	const isOnline = useIsOnline()
+	const offline = usePreviewDownloadOfflineBlocked()
 
 	if (download === null) {
 		return null
 	}
-
-	const offline = !isOnline && !runsOffline
 
 	return (
 		<Button

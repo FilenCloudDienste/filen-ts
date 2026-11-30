@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useContext, type ReactNode } from "react"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 import { requireOriginAccess, type ByteOrigin, type OriginAccess } from "@/lib/sdk/byteOrigin"
 
@@ -95,6 +96,15 @@ export function usePreviewDownload(): (() => void) | null {
 
 export function usePreviewDownloadRunsOffline(): boolean {
 	return useContext(PreviewDownloadOfflineContext)
+}
+
+// True while offline where the host's download needs the network: every Download entry is disabled then, with the
+// offline reason.
+export function usePreviewDownloadOfflineBlocked(): boolean {
+	const online = useIsOnline()
+	const runsOffline = usePreviewDownloadRunsOffline()
+
+	return !online && !runsOffline
 }
 
 // Takes a native <video>/<audio> control bar's own download entry away when the file may not be saved.

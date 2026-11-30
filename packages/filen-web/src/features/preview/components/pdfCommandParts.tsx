@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode, RefObject } from "react"
 import { useTranslation } from "react-i18next"
+import { usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
 import { BookOpenIcon, ListTreeIcon, MaximizeIcon, RotateCcwIcon, RotateCwIcon, SearchIcon, ZoomInIcon } from "lucide-react"
 import {
 	isPdfCommandEnabled,
@@ -156,7 +157,8 @@ export function usePdfCommandParts({
 	searchable,
 	scrollRoom
 }: PdfCommandBarProps): PdfCommandParts {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
+	const downloadOffline = usePreviewDownloadOfflineBlocked()
 	const phone = usePhoneWidth()
 	const command = (next: PdfViewerCommand) => () => {
 		dispatch(next)
@@ -298,7 +300,15 @@ export function usePdfCommandParts({
 	return {
 		file: (
 			<CommandFileMenu>
-				{onDownload === null ? null : <DropdownMenuItem onClick={onDownload}>{t("previewDownloadAction")}</DropdownMenuItem>}
+				{onDownload === null ? null : (
+					<DropdownMenuItem
+						disabled={downloadOffline}
+						title={downloadOffline ? t("common:offlineActionDisabled") : undefined}
+						onClick={onDownload}
+					>
+						{t("previewDownloadAction")}
+					</DropdownMenuItem>
+				)}
 				{onPrint === undefined ? null : (
 					<DropdownMenuItem onClick={onPrint}>
 						{t("previewPdfPrintMenu")}

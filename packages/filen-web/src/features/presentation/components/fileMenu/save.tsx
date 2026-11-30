@@ -9,7 +9,7 @@ import type { DriveItem } from "@/features/drive/lib/item"
 import type { LegacySaveCopy } from "@/features/presentation/components/legacyView"
 import { saveOfficeAutosave, useOfficeSettings } from "@/features/office/lib/officeSettings"
 import { usePresentationEditor, type PresentationTextFlush } from "@/features/presentation/hooks/usePresentationSession"
-import { usePreviewDownload } from "@/features/preview/lib/accessMode"
+import { usePreviewDownload, usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
 import { MenuKbd } from "@/lib/keymap/kbdHints"
 import { useIsOnline } from "@/lib/useIsOnline"
 
@@ -36,9 +36,10 @@ export interface PresentationFileMenuEntryProps {
 
 // Save (the overlay's save, preview.save's keys) and Download (the file as the drive has it).
 export function PresentationSaveEntries({ context }: PresentationFileMenuEntryProps): ReactNode {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
 	const scope = usePresentationEditor()
 	const download = usePreviewDownload()
+	const downloadOffline = usePreviewDownloadOfflineBlocked()
 	const editor = scope?.editor
 	const save = scope?.view.save
 
@@ -59,7 +60,11 @@ export function PresentationSaveEntries({ context }: PresentationFileMenuEntryPr
 				</DropdownMenuItem>
 			)}
 			{download === null || !context.downloads ? null : (
-				<DropdownMenuItem onClick={download}>
+				<DropdownMenuItem
+					disabled={downloadOffline}
+					title={downloadOffline ? t("common:offlineActionDisabled") : undefined}
+					onClick={download}
+				>
 					<DownloadIcon />
 					{t("previewPptxEditorDownload")}
 				</DropdownMenuItem>

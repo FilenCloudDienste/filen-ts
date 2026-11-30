@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { QueryClient } from "@tanstack/react-query"
+import { QueryClient, onlineManager } from "@tanstack/react-query"
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
 import { EMPTY_BLOCKED_USERS } from "@filen/shared"
 
@@ -106,6 +106,7 @@ vi.mock("@/lib/i18n/errorLabel", () => ({ errorLabel: () => "Could not mark as r
 
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { liveActionIds } from "@/lib/keymap/liveActions"
 import { MessageThread } from "@/features/chats/components/thread/messageThread"
 import { RUN_CONTINUATION_ROW_ESTIMATE } from "@/features/chats/components/thread/thread.logic"
 import { testUuid } from "@/tests/support/uuid"
@@ -808,5 +809,42 @@ describe("MessageThread — reply quotes", () => {
 		await waitFor(() => {
 			expect(toastError).toHaveBeenCalledWith("The original message isn't available")
 		})
+	})
+})
+
+// Edit and delete write through the SDK: off offline, so the palette leaves them out; reply and copy stay.
+describe("MessageThread — message keys offline", () => {
+	it("chats.message.edit and .delete are not offered while offline, and are again once online", () => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [message("a", "m1", 100n)])
+
+		render(createElement(MessageThread, { chat: a }))
+
+		try {
+			for (const id of ["chats.message.edit", "chats.message.delete"]) {
+				expect(liveActionIds(null)).toContain(id)
+			}
+
+			act(() => {
+				onlineManager.setOnline(false)
+			})
+
+			for (const id of ["chats.message.edit", "chats.message.delete"]) {
+				expect(liveActionIds(null)).not.toContain(id)
+			}
+
+			expect(liveActionIds(null)).toContain("chats.message.reply")
+			expect(liveActionIds(null)).toContain("chats.message.copy")
+
+			act(() => {
+				onlineManager.setOnline(true)
+			})
+
+			for (const id of ["chats.message.edit", "chats.message.delete"]) {
+				expect(liveActionIds(null)).toContain(id)
+			}
+		} finally {
+			onlineManager.setOnline(true)
+		}
 	})
 })

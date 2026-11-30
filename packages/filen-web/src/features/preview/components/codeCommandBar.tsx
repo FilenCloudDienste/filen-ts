@@ -1,5 +1,6 @@
 import { useSyncExternalStore, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
+import { usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
 import {
 	BoldIcon,
 	CodeIcon,
@@ -332,11 +333,18 @@ function markdownGroup(markdown: MarkdownBar, phone: boolean): RibbonGroup {
 }
 
 export function DownloadFile({ onDownload }: { onDownload: (() => void) | null }) {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
+	const offline = usePreviewDownloadOfflineBlocked()
 
 	return onDownload === null ? null : (
 		<CommandFileMenu>
-			<DropdownMenuItem onClick={onDownload}>{t("previewDownloadAction")}</DropdownMenuItem>
+			<DropdownMenuItem
+				disabled={offline}
+				title={offline ? t("common:offlineActionDisabled") : undefined}
+				onClick={onDownload}
+			>
+				{t("previewDownloadAction")}
+			</DropdownMenuItem>
 		</CommandFileMenu>
 	)
 }

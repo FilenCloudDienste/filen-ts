@@ -125,6 +125,8 @@ const { stringifyEnvelope } = await import("@filen/shared/session")
 const { trackTagsKey } = await import("@/features/audio/lib/trackTags.logic")
 const { reorderPlaylistFileAction } = await import("@/features/audio/lib/playlists")
 const { registerAllActions } = await import("@/lib/keymap/actions")
+const { liveActionIds } = await import("@/lib/keymap/liveActions")
+const { onlineManager } = await import("@tanstack/react-query")
 
 // The screen and the pane bind the playlists keys.
 registerAllActions()
@@ -468,5 +470,47 @@ describe("playlists split view", () => {
 				expect(toast.error).toHaveBeenCalledWith("Couldn't move Outro.mp3", expect.objectContaining({ description: "Disk full" }))
 			})
 		})
+	})
+})
+
+// Every playlist write is off offline, so the palette leaves it out; playing stays.
+describe("playlists keys offline", () => {
+	afterEach(() => {
+		onlineManager.setOnline(true)
+	})
+
+	it("newPlaylist, rename, delete, addTracks and the track moves are not offered while offline, and are again once online", () => {
+		usePlaylistsQuery.mockReturnValue(success(TWO))
+
+		const { container } = renderSplitView("p2")
+		const row = container.querySelector("tbody button")
+
+		expect(row).not.toBeNull()
+
+		const page = ["playlists.newPlaylist", "playlists.rename", "playlists.delete", "playlists.addTracks"]
+		const moves = ["playlists.moveTrackUp", "playlists.moveTrackDown"]
+		const offered = () => [...liveActionIds(null), ...liveActionIds(row)]
+
+		for (const id of [...page, ...moves]) {
+			expect(offered()).toContain(id)
+		}
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+
+		for (const id of [...page, ...moves]) {
+			expect(offered()).not.toContain(id)
+		}
+
+		expect(offered()).toContain("playlists.play")
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+
+		for (const id of [...page, ...moves]) {
+			expect(offered()).toContain(id)
+		}
 	})
 })
