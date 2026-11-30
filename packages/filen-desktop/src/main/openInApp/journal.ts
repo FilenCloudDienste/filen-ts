@@ -203,7 +203,12 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 			}
 
 			if (setAside) {
-				await file.setAside?.("corrupt")
+				// Gone meanwhile: nothing left to keep.
+				await file.setAside?.("corrupt").catch((error: unknown) => {
+					if (errorCode(error) !== "ENOENT") {
+						throw error
+					}
+				})
 				setAside = false
 			}
 

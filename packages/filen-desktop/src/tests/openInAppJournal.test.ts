@@ -121,6 +121,21 @@ describe("openJournal", () => {
 		expect(journal.all()).toEqual([])
 	})
 
+	test("a corrupt journal deleted meanwhile has nothing to set aside and is written", async () => {
+		const file = memoryFile(Buffer.from("{"))
+		const setAside = vi.fn(() => Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" })))
+
+		file.setAside = setAside
+
+		const journal = await openJournal(file, { warn: vi.fn() })
+
+		await journal.put(entry("c", "1"))
+		await journal.put(entry("d", "1"))
+		expect(setAside).toHaveBeenCalledOnce()
+		expect(file.writes).toBe(2)
+		expect(journal.all()).toEqual([entry("c", "1"), entry("d", "1")])
+	})
+
 	test("an invalid entry is kept as it is, never acted on and written back on every write", async () => {
 		const good = entry("a", "1")
 		const invalid = [
