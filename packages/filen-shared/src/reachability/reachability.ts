@@ -72,6 +72,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private lastProbeAt: number | null = null
 	private timer: ReturnType<typeof setTimeout> | null = null
 	private readonly listeners = new Set<(online: boolean) => void>()
+	private readonly confirmedListeners = new Set<() => void>()
 
 	private readonly host: ReachabilityHost<Signal>
 
@@ -94,6 +95,15 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 		return () => {
 			this.listeners.delete(listener)
+		}
+	}
+
+	/** Called whenever Filen is confirmed reachable: a probe answered or an authenticated socket came up. */
+	public subscribeConfirmed(listener: () => void): () => void {
+		this.confirmedListeners.add(listener)
+
+		return () => {
+			this.confirmedListeners.delete(listener)
 		}
 	}
 
@@ -322,6 +332,12 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		}
 
 		this.emit()
+
+		if (outcome === "reachable") {
+			for (const listener of this.confirmedListeners) {
+				listener()
+			}
+		}
 	}
 
 	// A connected socket has nothing to cut short; otherwise the SDK ignores the call while it has no socket

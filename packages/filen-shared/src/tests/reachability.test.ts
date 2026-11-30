@@ -805,3 +805,41 @@ describe("reachability: interface change during a probe", () => {
 		expect(probe).toHaveBeenCalledTimes(2)
 	})
 })
+
+describe("reachability: confirmed reachable", () => {
+	it("fires on a probe's reachable answer and on a socket connect, never on other answers", async () => {
+		const { reachability, probe, outcomes, setSocket } = setup()
+		const confirmed = vi.fn()
+
+		reachability.subscribeConfirmed(confirmed)
+		outcomes.push("unreachable", "unverified", "inconclusive")
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs * 2)
+
+		expect(probe).toHaveBeenCalledTimes(3)
+		expect(confirmed).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs)
+
+		expect(probe).toHaveBeenCalledTimes(4)
+		expect(confirmed).toHaveBeenCalledTimes(1)
+
+		setSocket(true)
+
+		expect(confirmed).toHaveBeenCalledTimes(2)
+	})
+
+	it("stops after unsubscribing", async () => {
+		const { reachability, probe } = setup()
+		const confirmed = vi.fn()
+
+		reachability.subscribeConfirmed(confirmed)()
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+
+		expect(confirmed).not.toHaveBeenCalled()
+	})
+})

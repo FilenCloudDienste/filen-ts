@@ -48,7 +48,9 @@ export function restartNetworkFailedTransfers(outageStartedAt: number): void {
 
 let stop: (() => void) | null = null
 
-// Follows reachability: an outage's start, then its end restarts what failed with it. Idempotent; returns the stop.
+// Follows reachability: an outage's start, then Filen confirmed reachable again (a probe's answer or the socket) restarts
+// what failed with it. An online flip alone is not enough: an interface reported up before it routes would fail the
+// restarted rows again, and they restart only once. Idempotent; returns the stop.
 export function startTransferAutoRestart(): () => void {
 	if (stop !== null) {
 		return stop
@@ -56,14 +58,15 @@ export function startTransferAutoRestart(): () => void {
 
 	let outageStartedAt: number | null = null
 
-	const unsubscribe = reachability.subscribe(online => {
-		if (!online) {
+	// The outage lasts until a confirmation, through any unconfirmed online flip: it began at the first offline.
+	const unsubscribeOnline = reachability.subscribe(online => {
+		if (!online && outageStartedAt === null) {
 			outageStartedAt = Date.now()
-
-			return
 		}
+	})
 
-		if (outageStartedAt === null) {
+	const unsubscribeConfirmed = reachability.subscribeConfirmed(() => {
+		if (outageStartedAt === null || !reachability.isOnline()) {
 			return
 		}
 
@@ -78,7 +81,8 @@ export function startTransferAutoRestart(): () => void {
 	})
 
 	stop = () => {
-		unsubscribe()
+		unsubscribeOnline()
+		unsubscribeConfirmed()
 		stop = null
 	}
 

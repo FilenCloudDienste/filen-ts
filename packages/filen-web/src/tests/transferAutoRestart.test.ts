@@ -4,25 +4,39 @@ import type { ErrorDTO } from "@/lib/sdk/errors"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
 
-const { subscribe, retryTransfers, fsaAvailable, nativeAvailable, listeners } = vi.hoisted(() => {
+const { reachabilityMock, retryTransfers, fsaAvailable, nativeAvailable, listeners, confirmedListeners, net } = vi.hoisted(() => {
 	const listeners: ((online: boolean) => void)[] = []
+	const confirmedListeners: (() => void)[] = []
+	const net = { online: true }
 
 	return {
 		listeners,
-		subscribe: vi.fn((listener: (online: boolean) => void) => {
-			listeners.push(listener)
+		confirmedListeners,
+		net,
+		reachabilityMock: {
+			isOnline: () => net.online,
+			subscribe: (listener: (online: boolean) => void) => {
+				listeners.push(listener)
 
-			return () => {
-				listeners.splice(listeners.indexOf(listener), 1)
+				return () => {
+					listeners.splice(listeners.indexOf(listener), 1)
+				}
+			},
+			subscribeConfirmed: (listener: () => void) => {
+				confirmedListeners.push(listener)
+
+				return () => {
+					confirmedListeners.splice(confirmedListeners.indexOf(listener), 1)
+				}
 			}
-		}),
+		},
 		retryTransfers: vi.fn(),
 		fsaAvailable: vi.fn(() => false),
 		nativeAvailable: vi.fn(() => false)
 	}
 })
 
-vi.mock("@/lib/reachability", () => ({ reachability: { subscribe } }))
+vi.mock("@/lib/reachability", () => ({ reachability: reachabilityMock }))
 vi.mock("@/features/transfers/lib/retryActions", () => ({ retryTransfers }))
 vi.mock("@/features/drive/lib/saveDownload", () => ({ isFsaAvailable: fsaAvailable }))
 vi.mock("@/features/transfers/lib/nativeHost", async importOriginal => ({
@@ -73,9 +87,27 @@ function row(id: string): Transfer | undefined {
 	return useTransfersStore.getState().transfers.find(transfer => transfer.id === id)
 }
 
-function flip(online: boolean): void {
+// An online/offline flip with no confirmation that Filen answers (an interface event).
+function flipUnconfirmed(online: boolean): void {
+	net.online = online
+
 	for (const listener of [...listeners]) {
 		listener(online)
+	}
+}
+
+function confirm(): void {
+	for (const listener of [...confirmedListeners]) {
+		listener()
+	}
+}
+
+// A flip back online comes with the probe's reachable answer, as in the core.
+function flip(online: boolean): void {
+	flipUnconfirmed(online)
+
+	if (online) {
+		confirm()
 	}
 }
 
@@ -83,6 +115,7 @@ beforeEach(() => {
 	vi.useFakeTimers({ toFake: ["Date"] })
 	vi.setSystemTime(1_800_000_000_000)
 	vi.clearAllMocks()
+	net.online = true
 	fsaAvailable.mockReturnValue(false)
 	nativeAvailable.mockReturnValue(false)
 	useTransfersStore.setState({ transfers: [] })
@@ -153,6 +186,53 @@ describe("restarting once Filen is reachable again", () => {
 		await Promise.resolve()
 
 		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("a"), row("b")], { autoRestarted: true })
+	})
+
+	it("waits for Filen to be confirmed reachable: an online flip alone restarts nothing", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+
+		flipUnconfirmed(false)
+		flipUnconfirmed(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+
+		confirm()
+		confirm()
+		await Promise.resolve()
+
+		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("a")], { autoRestarted: true })
+	})
+
+	it("a confirmation with no outage recorded, or while still offline, restarts nothing", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+
+		confirm()
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+
+		flipUnconfirmed(false)
+		confirm()
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+	})
+
+	it("an unconfirmed return then a second drop is one outage, dated from the first drop", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+
+		flipUnconfirmed(false)
+		flipUnconfirmed(true)
+		vi.advanceTimersByTime(60_000)
+		flipUnconfirmed(false)
+		flip(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("a")], { autoRestarted: true })
 	})
 
 	it("does not restart a failure older than the outage and clears its flag", async () => {
@@ -419,6 +499,13 @@ describe("restarting once Filen is reachable again", () => {
 		stop = startTransferAutoRestart()
 
 		expect(startTransferAutoRestart()).toBe(stop)
-		expect(subscribe).toHaveBeenCalledOnce()
+		expect(listeners).toHaveLength(1)
+		expect(confirmedListeners).toHaveLength(1)
+
+		stop()
+		stop = null
+
+		expect(listeners).toHaveLength(0)
+		expect(confirmedListeners).toHaveLength(0)
 	})
 })
