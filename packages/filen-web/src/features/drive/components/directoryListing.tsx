@@ -77,7 +77,9 @@ import {
 	type DriveActionDescriptor,
 	type DriveActionId
 } from "@/features/drive/lib/selectionActions"
-import { offlineMarks } from "@/features/offline/lib/offlineStore"
+import { offlineMarks, useOfflineHas } from "@/features/offline/lib/offlineStore"
+import { OfflineDirectoryFallback, OfflineSearchHits } from "@/features/offline/components/driveOfflineFallback"
+import type { OfflineListRow } from "@/features/offline/lib/offlineRows"
 import { runDriveAction, type DriveActionHandlers } from "@/features/drive/lib/selectionDispatch"
 import {
 	filterDriveItemsByLocalSearch,
@@ -1152,6 +1154,36 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		[isOnline, listingQuery.refetch]
 	)
 
+	// The desktop app's offline store (never in a browser). Offline, a directory inside a marked tree that the listing
+	// has no rows for shows the store's entries, and a search also lists the stored entries its hits leave out.
+	const offlineStore = offlineMarks() !== undefined
+	const heldDirectory = useOfflineHas("directories", uuid ?? "")
+	const offlineFallback =
+		offlineStore &&
+		(variant === "drive" || variant === "sharedIn") &&
+		uuid !== null &&
+		listingQuery.fetchStatus === "paused" &&
+		listingQuery.data === undefined &&
+		heldDirectory
+	const offlineSearch = offlineStore && !isOnline && search.active && search.input.trim().length > 0
+
+	function openFallbackDirectory(row: OfflineListRow): void {
+		void navigate({ to: driveRouteIdFor(variant), params: { _splat: splat === "" ? row.uuid : `${splat}/${row.uuid}` } })
+	}
+
+	// Offline, the store's hits stand in for an empty or failed search when it has any.
+	function withOfflineSearchHits(node: ReactNode): ReactNode {
+		return offlineSearch ? (
+			<OfflineSearchHits
+				query={search.input}
+				hits={search.results}
+				fallback={node}
+			/>
+		) : (
+			node
+		)
+	}
+
 	const isSearchTruncated = search.active && search.total > BigInt(resolvedCount)
 	const searchFooterVisible = search.active && (search.status === "background" || isSearchTruncated)
 	// Every row that exists here was removed by the display filter — the "No matches"/"Nothing here
@@ -1359,6 +1391,18 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 													</div>
 												))}
 									</div>
+									{offlineSearch ? (
+										<OfflineSearchHits
+											query={search.input}
+											hits={search.results}
+											scrollElement={scrollElement}
+											// Below the hits (and, in the grid, the listbox's top inset).
+											scrollMargin={
+												activeVirtualizer.getTotalSize() + (effectiveViewMode === "grid" ? GRID_INSET : 0)
+											}
+											fallback={null}
+										/>
+									) : null}
 								</ItemLocationContext>
 							</ThumbnailRankContext>
 						</div>
@@ -1492,24 +1536,35 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 									<p className="text-sm text-muted-foreground">{t("driveSearchStillSearching")}</p>
 								</div>
 							) : search.status === "terminal" ? (
-								<div className="flex flex-1 overflow-y-auto">
-									<EmptyMessage
-										icon={CircleAlertIcon}
-										title={t("driveSearchUnavailable")}
-									/>
-								</div>
+								withOfflineSearchHits(
+									<div className="flex flex-1 overflow-y-auto">
+										<EmptyMessage
+											icon={CircleAlertIcon}
+											title={t("driveSearchUnavailable")}
+										/>
+									</div>
+								)
 							) : sortedItems.length === 0 ? (
-								<div className="flex flex-1 overflow-y-auto">
-									{allHidden ? renderAllHiddenEmpty() : <NoResultsMessage />}
-								</div>
+								withOfflineSearchHits(
+									<div className="flex flex-1 overflow-y-auto">
+										{allHidden ? renderAllHiddenEmpty() : <NoResultsMessage />}
+									</div>
+								)
 							) : (
 								renderListboxContent()
 							)
 						) : listingQuery.status === "pending" ? (
-							<PendingState
-								fetchStatus={listingQuery.fetchStatus}
-								size="lg"
-							/>
+							offlineFallback ? (
+								<OfflineDirectoryFallback
+									uuid={uuid}
+									onOpenDirectory={openFallbackDirectory}
+								/>
+							) : (
+								<PendingState
+									fetchStatus={listingQuery.fetchStatus}
+									size="lg"
+								/>
+							)
 						) : listingQuery.status === "error" &&
 						  isBlockingListingError(listingQuery.isRefetchError, listingQuery.data !== undefined) ? (
 							<div className="flex flex-1 overflow-y-auto">

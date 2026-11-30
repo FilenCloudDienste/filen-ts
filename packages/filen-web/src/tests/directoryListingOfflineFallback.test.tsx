@@ -1,0 +1,385 @@
+// @vitest-environment jsdom
+
+// Drive while offline: a directory inside a marked tree that has no cached listing shows the offline store's entries,
+// and a search also lists the stored entries its hits leave out. A browser never reads the store.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { createElement, type ReactElement, type ReactNode } from "react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import type { Dir } from "@filen/sdk-rs"
+import type { DesktopOfflineEntry, DesktopOfflineItem } from "@filen/shared/desktop"
+
+const { navigate, online, desktop, offline, marks, listingQuery, searchState, openStored, queryOptionCalls } = vi.hoisted(() => ({
+	navigate: vi.fn(() => Promise.resolve()),
+	online: { current: false },
+	desktop: { present: true },
+	offline: { items: vi.fn(), listDirectory: vi.fn(), search: vi.fn() },
+	marks: {
+		files: new Set<string>(),
+		directories: new Set<string>(["marked", "inner"]),
+		roots: new Set<string>(["marked"])
+	},
+	listingQuery: {
+		current: {
+			data: undefined as unknown[] | undefined,
+			status: "pending",
+			fetchStatus: "paused",
+			isRefetchError: false,
+			error: null as Error | null
+		}
+	},
+	searchState: {
+		current: {
+			input: "",
+			setInput: vi.fn(),
+			active: false,
+			results: [] as unknown[],
+			parentPaths: new Map<string, string>(),
+			total: 0n,
+			status: "idle",
+			clear: vi.fn()
+		}
+	},
+	openStored: vi.fn(() => Promise.resolve()),
+	queryOptionCalls: { directory: 0, search: 0, items: 0 }
+}))
+
+vi.mock("@/lib/desktop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/desktop")>()),
+	desktopBridge: () => (desktop.present ? { offline } : undefined),
+	isDesktopApp: () => desktop.present
+}))
+vi.mock("@/features/offline/lib/offlineStore", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/offline/lib/offlineStore")>()),
+	offlineMarks: () => (desktop.present ? marks : undefined),
+	useOfflineMarks: () => (desktop.present ? marks : undefined),
+	useOfflineHas: (set: keyof typeof marks, uuid: string) => desktop.present && marks[set].has(uuid)
+}))
+// Counts every read of the store a render asks for.
+vi.mock("@/features/offline/queries/offline", async importOriginal => {
+	const actual = await importOriginal<typeof import("@/features/offline/queries/offline")>()
+
+	return {
+		...actual,
+		offlineItemsQueryOptions: () => {
+			queryOptionCalls.items++
+
+			return actual.offlineItemsQueryOptions()
+		},
+		offlineDirectoryQueryOptions: (uuid: string) => {
+			queryOptionCalls.directory++
+
+			return actual.offlineDirectoryQueryOptions(uuid)
+		},
+		offlineSearchQueryOptions: (query: string) => {
+			queryOptionCalls.search++
+
+			return actual.offlineSearchQueryOptions(query)
+		}
+	}
+})
+vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: openStored }))
+vi.mock("@/features/offline/lib/offlineActions", () => ({ retryOffline: vi.fn(), unmarkOffline: vi.fn(), syncOfflineNow: vi.fn() }))
+vi.mock("@tanstack/react-virtual", () => ({
+	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin?: number }) => ({
+		getVirtualItems: () =>
+			Array.from({ length: count }, (_, index) => ({ index, key: index, start: (scrollMargin ?? 0) + index * 40 })),
+		getTotalSize: () => count * 40
+	})
+}))
+
+vi.mock("@/features/shell/lib/windowBarSlot", () => ({ useWindowBarSlot: () => document.body }))
+vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }))
+vi.mock("@/features/contacts/hooks/useBlockedUsers", async () => {
+	const { EMPTY_BLOCKED_USERS } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
+
+	return { useBlockedUsers: () => EMPTY_BLOCKED_USERS }
+})
+vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => online.current }))
+vi.mock("@/features/drive/hooks/useDriveSearch", () => ({ useDriveSearch: () => searchState.current }))
+vi.mock("@/lib/keymap/useAction", () => ({ useAction: () => () => undefined, OUTSIDE_OVERLAYS: {} }))
+vi.mock("@/features/audio/lib/audioEngine", () => ({ audioEngine: { enqueueAndPlay: vi.fn() } }))
+vi.mock("@/features/drive/hooks/useDriveDirectorySizes", () => ({ useDriveDirectorySizes: () => undefined }))
+vi.mock("@/features/drive/hooks/useMarqueeSelection", () => ({
+	useMarqueeSelection: () => ({ rectStore: { get: () => null, subscribe: () => () => undefined }, onPointerDown: vi.fn() })
+}))
+vi.mock("@/features/drive/hooks/useDriveDialogHost", () => ({
+	useDriveDialogHost: () => ({
+		isDialogOpen: false,
+		handleDialogAction: vi.fn(),
+		handleEmptyTrash: vi.fn(),
+		openPreview: vi.fn(),
+		renderActiveDialog: () => null
+	})
+}))
+vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
+	useDriveVirtualizer: (items: unknown[]) => {
+		const virtualizer = {
+			scrollToIndex: vi.fn(),
+			getTotalSize: () => items.length * 40,
+			getVirtualItems: () => items.map((_, index) => ({ index, key: index, start: index * 40 }))
+		}
+
+		return {
+			setScrollElement: vi.fn(),
+			scrollElement: null,
+			columns: 1,
+			listVirtualizer: virtualizer,
+			gridVirtualizer: virtualizer,
+			activeVirtualizer: virtualizer,
+			registerRef: vi.fn(),
+			itemRefs: { registerRef: vi.fn(), focusItem: vi.fn() }
+		}
+	}
+}))
+vi.mock("@/features/drive/components/breadcrumb", () => ({ Breadcrumb: () => null }))
+vi.mock("@/features/drive/components/sortMenu", () => ({ SortMenu: () => null }))
+vi.mock("@/features/drive/components/viewModeToggle", () => ({ ViewModeToggle: () => null }))
+vi.mock("@/features/drive/components/searchInput", () => ({ SearchInput: () => null }))
+vi.mock("@/features/drive/components/emptyTrashButton", () => ({ EmptyTrashButton: () => null }))
+vi.mock("@/components/loadingState", () => ({ LoadingState: () => null }))
+vi.mock("@/features/drive/components/emptyState", () => ({ EmptyState: () => null }))
+vi.mock("@/features/drive/components/newDirectory", () => ({ NewDirectoryDialog: () => null }))
+vi.mock("@/features/drive/components/uploadMenu", () => ({
+	NewMenu: () => null,
+	UploadContextMenu: (props: { render: ReactElement }) => props.render
+}))
+vi.mock("@/features/drive/components/uploadDropzone", () => ({
+	UploadDropzone: (props: { children: ReactNode }) => props.children
+}))
+vi.mock("@/features/drive/components/driveRow", () => ({
+	DriveRow: (props: { item: { data: { uuid: string; meta?: { data?: { name?: string } } } } }) =>
+		createElement("div", { "data-testid": "drive-row", "data-uuid": props.item.data.uuid }, props.item.data.uuid)
+}))
+vi.mock("@/features/drive/components/driveTile", () => ({ DriveTile: () => null }))
+vi.mock("@/features/drive/components/bulkActionBar", () => ({ BulkActionBar: () => null }))
+vi.mock("@/queries/driveRoot", async importOriginal => ({
+	...(await importOriginal<typeof import("@/queries/driveRoot")>()),
+	useDriveRootUuidQuery: () => ({ data: "root-uuid" })
+}))
+vi.mock("@/features/drive/queries/drive", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/drive/queries/drive")>()),
+	useDirectoryListingQuery: () => ({ ...listingQuery.current, refetch: vi.fn() }),
+	useSortPreferencesQuery: () => ({ data: undefined, refetch: vi.fn() }),
+	useViewModePreferencesQuery: () => ({ data: undefined, refetch: vi.fn() }),
+	useHideHiddenItemsPreferenceQuery: () => ({ data: false, refetch: vi.fn() }),
+	useHiddenDotFilenRoot: () => null,
+	useDirectoryNamesQuery: () => ({ status: "pending", data: undefined, error: null })
+}))
+
+import "@/lib/i18n"
+import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import type { DriveVariant } from "@/features/drive/lib/preferences"
+import { DirectoryListing } from "@/features/drive/components/directoryListing"
+import { testUuid } from "@/tests/support/uuid"
+
+function entry(overrides: Partial<DesktopOfflineEntry> & Pick<DesktopOfflineEntry, "uuid" | "name" | "kind">): DesktopOfflineEntry {
+	return {
+		root: "marked",
+		parentUuid: "marked",
+		path: overrides.name,
+		size: 10,
+		mime: null,
+		lastModified: null,
+		created: null,
+		timestamp: 0,
+		color: null,
+		stableUuid: null,
+		stored: true,
+		...overrides
+	}
+}
+
+const ITEMS: DesktopOfflineItem[] = [
+	{
+		uuid: "marked",
+		kind: "directory",
+		scope: "own",
+		name: "Marked",
+		parentUuid: null,
+		markedAt: 0,
+		state: "ready",
+		error: null,
+		size: 20,
+		files: 1,
+		storedFiles: 1,
+		stableUuid: null
+	}
+]
+
+function dir(label: string): DriveItem {
+	const value: Dir = {
+		uuid: testUuid(label),
+		parent: testUuid("parent"),
+		color: "default",
+		timestamp: 1_700_000_000_000n,
+		favorited: false,
+		meta: { type: "decoded", data: { name: label } }
+	}
+
+	return narrowItem(value)
+}
+
+let client: QueryClient
+
+function renderListing(variant: DriveVariant, splat: string) {
+	client = new QueryClient()
+
+	return render(createElement(QueryClientProvider, { client }, createElement(DirectoryListing, { variant, splat })))
+}
+
+// Lets the store's reads settle and their observers render them.
+async function settle(): Promise<void> {
+	await act(async () => {
+		await new Promise(resolve => setTimeout(resolve, 0))
+	})
+}
+
+function offlineRowUuids(): (string | undefined)[] {
+	return screen
+		.queryAllByRole("row")
+		.map(row => row.dataset["uuid"])
+		.filter(uuid => uuid !== undefined)
+}
+
+beforeEach(() => {
+	desktop.present = true
+	online.current = false
+	listingQuery.current = { data: undefined, status: "pending", fetchStatus: "paused", isRefetchError: false, error: null }
+	searchState.current = { ...searchState.current, input: "", active: false, results: [], total: 0n, status: "idle" }
+	useDriveStore.setState({ selectedItems: [], pendingReveal: null })
+	offline.items.mockResolvedValue({ ok: true, value: ITEMS })
+	offline.listDirectory.mockResolvedValue({
+		ok: true,
+		value: [entry({ uuid: "inner", name: "Inner", kind: "directory" }), entry({ uuid: "doc", name: "Doc.txt", kind: "file" })]
+	})
+	offline.search.mockResolvedValue({ ok: true, value: [] })
+	queryOptionCalls.items = 0
+	queryOptionCalls.directory = 0
+	queryOptionCalls.search = 0
+})
+
+afterEach(() => {
+	cleanup()
+	vi.clearAllMocks()
+})
+
+describe("DirectoryListing offline", () => {
+	it("offline with no cached listing inside a marked tree shows the store's entries", async () => {
+		renderListing("drive", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["inner", "doc"])
+		})
+		expect(offline.listDirectory).toHaveBeenCalledWith("marked")
+		expect(screen.queryByText("Unavailable offline")).toBeNull()
+
+		// A file opens through Open in default app.
+		fireEvent.click(screen.getByText("Doc.txt"))
+		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "doc" }))
+	})
+
+	it("a directory in the fallback opens the next level inside Drive", async () => {
+		renderListing("drive", "a/marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["inner", "doc"])
+		})
+		fireEvent.click(screen.getByText("Inner"))
+		expect(navigate).toHaveBeenCalledWith({ to: "/drive/$", params: { _splat: "a/marked/inner" } })
+
+		cleanup()
+		navigate.mockClear()
+		renderListing("sharedIn", "marked")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["inner", "doc"])
+		})
+		fireEvent.click(screen.getByText("Inner"))
+		expect(navigate).toHaveBeenCalledWith({ to: "/shared-in/$", params: { _splat: "marked/inner" } })
+	})
+
+	it("offline outside any marked tree shows Unavailable offline", async () => {
+		renderListing("drive", "elsewhere")
+		await settle()
+		expect(screen.getByText("Unavailable offline")).toBeTruthy()
+		expect(offline.listDirectory).not.toHaveBeenCalled()
+
+		// Other variants never fall back, not even for a held directory.
+		cleanup()
+		renderListing("sharedOut", "marked")
+		await settle()
+		expect(screen.getByText("Unavailable offline")).toBeTruthy()
+		expect(offline.listDirectory).not.toHaveBeenCalled()
+	})
+
+	it("a cached listing renders its own rows offline", async () => {
+		listingQuery.current = { data: [dir("cached")], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		renderListing("drive", "marked")
+		await settle()
+		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("cached")])
+		expect(offline.listDirectory).not.toHaveBeenCalled()
+		expect(offlineRowUuids()).toEqual([])
+	})
+
+	it("offline search shows the cache hits and the store hits not among them", async () => {
+		offline.search.mockResolvedValue({
+			ok: true,
+			value: [
+				entry({ uuid: testUuid("hit"), name: "hit", kind: "directory" }),
+				entry({ uuid: "extra", name: "extra.txt", kind: "file" })
+			]
+		})
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: " ex ", active: true, results: [dir("hit")], total: 1n, status: "settled" }
+		renderListing("drive", "")
+
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["extra"])
+		})
+		expect(offline.search).toHaveBeenCalledWith("ex", expect.any(Number))
+		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("hit")])
+
+		// The second section sits in the listbox, below the hits.
+		const section = screen.getByRole("region", { name: "Also available offline" })
+		expect(screen.getByRole("listbox").contains(section)).toBe(true)
+		expect(within(section).getByText("extra.txt")).toBeTruthy()
+
+		// With no cache hits, the store's hits stand in for No results.
+		cleanup()
+		searchState.current = { ...searchState.current, results: [], total: 0n }
+		renderListing("drive", "")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual([testUuid("hit"), "extra"])
+		})
+		expect(screen.queryByRole("listbox")).toBeNull()
+	})
+
+	it("online search is untouched", async () => {
+		online.current = true
+		listingQuery.current = { data: [], status: "success", fetchStatus: "idle", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "ex", active: true, results: [dir("hit")], total: 1n, status: "settled" }
+		renderListing("drive", "")
+		await settle()
+		expect(screen.getAllByTestId("drive-row").map(row => row.dataset["uuid"])).toEqual([testUuid("hit")])
+		expect(screen.queryByRole("region", { name: "Also available offline" })).toBeNull()
+		expect(queryOptionCalls.search).toBe(0)
+		expect(offline.search).not.toHaveBeenCalled()
+	})
+
+	it("a browser never reads the store", async () => {
+		desktop.present = false
+		renderListing("drive", "marked")
+		await settle()
+		expect(screen.getByText("Unavailable offline")).toBeTruthy()
+
+		cleanup()
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "ex", active: true, results: [], total: 0n, status: "settled" }
+		renderListing("drive", "")
+		await settle()
+		expect(screen.getByText("No matches")).toBeTruthy()
+		expect(queryOptionCalls).toEqual({ directory: 0, search: 0, items: 0 })
+		expect(client.getQueryCache().findAll({ queryKey: ["offline"] })).toEqual([])
+	})
+})

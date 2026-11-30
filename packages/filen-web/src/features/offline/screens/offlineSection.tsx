@@ -4,20 +4,17 @@ import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { ChevronRightIcon, HardDriveDownloadIcon, RefreshCwIcon } from "lucide-react"
 import { cn, formatBytes } from "@filen/shared"
-import type { DesktopOfflineItem, DesktopOfflineScope } from "@filen/shared/desktop"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
-import { useOfflineMarks, useOfflineStatus } from "@/features/offline/lib/offlineStore"
+import { useOfflineStatus } from "@/features/offline/lib/offlineStore"
 import { syncOfflineNow } from "@/features/offline/lib/offlineActions"
 import { offlineDirectoryQueryOptions, offlineItemsQueryOptions } from "@/features/offline/queries/offline"
-import { offlineRowsOfEntries, offlineRowsOfItems, type OfflineListRow } from "@/features/offline/lib/offlineRows"
+import { offlineRowsOfItems, type OfflineListRow } from "@/features/offline/lib/offlineRows"
+import { useOfflineEntryRows } from "@/features/offline/hooks/useOfflineEntryRows"
 import { OfflineEntryList } from "@/features/offline/components/offlineEntryList"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-
-const NO_ROOTS: ReadonlySet<string> = new Set()
-const NO_ITEMS: readonly DesktopOfflineItem[] = []
 
 // The desktop app's Offline section: the marked items (`uuid` null) or a stored directory's children, read from the
 // offline store, so it works offline. `name`: the directory's, for its title.
@@ -26,23 +23,14 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 	const navigate = useNavigate()
 	const isOnline = useIsOnline()
 	const status = useOfflineStatus()
-	const roots = useOfflineMarks()?.roots ?? NO_ROOTS
 	const itemsQuery = useQuery(offlineItemsQueryOptions())
 	const directoryQuery = useQuery({ ...offlineDirectoryQueryOptions(uuid ?? ""), enabled: uuid !== null })
+	const entryRows = useOfflineEntryRows(uuid === null ? undefined : directoryQuery.data)
 	const query = uuid === null ? itemsQuery : directoryQuery
-	let rows: OfflineListRow[] | null = null
+	let rows: OfflineListRow[] | null = entryRows
 
 	if (uuid === null) {
 		rows = itemsQuery.data === undefined ? null : offlineRowsOfItems(itemsQuery.data)
-	} else if (directoryQuery.data !== undefined && directoryQuery.data !== null && itemsQuery.status !== "pending") {
-		// Without the items (a failed read), no row is known to sync back.
-		const scopes = new Map<string, DesktopOfflineScope>()
-
-		for (const item of itemsQuery.data ?? NO_ITEMS) {
-			scopes.set(item.uuid, item.scope)
-		}
-
-		rows = offlineRowsOfEntries(directoryQuery.data, roots, scopes)
 	}
 
 	// The store holds the directory no longer (its offline copy removed, or the tree dropped): back to the marked items.

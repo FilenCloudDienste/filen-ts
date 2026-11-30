@@ -1325,5 +1325,7 @@ export const drive = {
 	driveOfflineFilesStored: "{{stored}} / {{total}}",
 	/** Offline section — empty state of an offline directory with no children */
 	driveOfflineDirectoryEmpty: "This directory is empty",
+	/** Drive search while offline — heading over the offline items the search found that its other results leave out */
+	driveOfflineSearchSection: "Also available offline",
 	...driveDownloadAs
 } as const
