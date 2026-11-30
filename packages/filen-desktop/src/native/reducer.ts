@@ -46,8 +46,10 @@ export interface PairRuntime {
 	retryingOffline: boolean
 	refused: DesktopSyncRefusal | null
 	// The pair's cloud directory was deleted or trashed. The engine keeps retrying it, so only a pass that succeeds
-	// (after a restore from the trash) clears it; a failed or offline retry keeps it.
+	// (after a restore from the trash) clears it; a failed or offline retry, or a paused pass that read nothing, keeps it.
 	rootDeleted: boolean
+	// Counts the passes that cleared rootDeleted: a root check answered before one of them is stale.
+	rootGeneration: number
 	// A pass ended since the host started: until then a watch's clean status is its start's, not a pass's.
 	passEnded: boolean
 }
@@ -75,6 +77,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		retryingOffline: false,
 		refused: null,
 		rootDeleted: false,
+		rootGeneration: 0,
 		passEnded: false
 	}
 }
@@ -339,8 +342,10 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.halted = passHalt(sdk, report)
 				runtime.refused = refusal(sdk, report.refused)
 
-				if (report.passError === undefined) {
+				// A paused pass read nothing, so it says nothing of the cloud directory.
+				if (report.passError === undefined && !report.paused) {
 					runtime.rootDeleted = false
+					runtime.rootGeneration++
 				}
 
 				// A report's conflicts are the ones its pass planned: none for a pass that read nothing (paused, a
@@ -466,6 +471,8 @@ export interface RuntimeFeed {
 	events(events: readonly SyncPassEvent[]): void
 	// The cache's SyncRootsDeleted: the unpaused pairs syncing one of these cloud directories show it deleted.
 	rootsDeleted(roots: readonly string[]): void
+	// The user resumed the pair: its next InvalidState failure checks the cloud directory again, checked or not.
+	resumed(pairId: string): void
 	watchStatus(pairId: bigint, status: WatchStatus): void
 	subscribe(on: boolean): void
 	stop(): void
@@ -537,7 +544,8 @@ export function createRuntimeFeed(
 	}
 
 	// After a host restart the cache does not tell of a root deleted before it: a pass failing with InvalidState
-	// checks the pair's cloud directory, once per pair and run unless the check itself failed.
+	// checks the pair's cloud directory, once per pair and run (and once more after each resume) unless the check
+	// itself failed. An answer that arrives after a pass succeeded, or the pair was removed, is dropped.
 	function checkRoot(pairId: string): void {
 		const check = deps.checkRootGone
 		const info = infos.get(pairId)
@@ -552,14 +560,25 @@ export function createRuntimeFeed(
 			return
 		}
 
+		const runtime = runtimeFor(pairId)
+		const generation = runtime.rootGeneration
+
 		rootChecked.add(pairId)
 
 		check(info.remoteRoot)
 			.then(gone => {
 				if (gone === null) {
 					rootChecked.delete(pairId)
-				} else if (gone && !stopped) {
-					markRootsDeleted([info.remoteRoot])
+				} else if (
+					gone &&
+					!stopped &&
+					state.get(pairId) === runtime &&
+					runtime.rootGeneration === generation &&
+					infos.get(pairId)?.paused === false
+				) {
+					runtime.rootDeleted = true
+					dirty = true
+					schedule()
 				}
 			})
 			.catch(() => {
@@ -715,6 +734,9 @@ export function createRuntimeFeed(
 			}
 		},
 		rootsDeleted: markRootsDeleted,
+		resumed: pairId => {
+			rootChecked.delete(pairId)
+		},
 		watchStatus: (pairId, status) => {
 			const { authFailed, reached } = reduceWatchStatus(sdk, runtimeFor(pairId.toString()), status)
 

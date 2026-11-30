@@ -82,6 +82,16 @@ describe("native ops", () => {
 		expect(engine.watchPair).toHaveBeenCalledTimes(2)
 	})
 
+	it("resume lets the pair's cloud directory be checked again before it resumes", async () => {
+		const { engine, host, feed } = setup([pairInfo({ paused: true })])
+		const resumed = vi.spyOn(feed, "resumed")
+
+		await host.watchAll([], () => undefined)
+		await host.ops.resume({ pairId: "1" })
+		expect(resumed).toHaveBeenCalledExactlyOnceWith("1")
+		expect(resumed.mock.invocationCallOrder[0]).toBeLessThan(engine.resumePair.mock.invocationCallOrder[0] ?? 0)
+	})
+
 	it("evaluatePlan waits for convergence", async () => {
 		const { engine, convergence, host } = setup()
 		const { handle } = fakePlan([action("UploadFile", "a.txt")], { uploadBytes: 5n })

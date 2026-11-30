@@ -342,6 +342,7 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 		resume: async ({ pairId }) => {
 			const { id } = held(pairId)
 
+			feed.resumed(pairId)
 			await engine.resumePair(id)
 
 			if (!watched.has(pairId)) {

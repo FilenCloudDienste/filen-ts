@@ -907,4 +907,65 @@ describe("a deleted cloud directory", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(present).toHaveBeenCalledTimes(2)
 	})
+
+	it("drops a gone answer that arrives after a pass succeeded", async () => {
+		let answer: (gone: boolean | null) => void = () => undefined
+		const checkRootGone = vi.fn(
+			() =>
+				new Promise<boolean | null>(resolve => {
+					answer = resolve
+				})
+		)
+		const { runtime, of } = feed(checkRootGone)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		// Restored from the trash while the check is in flight.
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
+		answer(true)
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		expect(checkRootGone).toHaveBeenCalledOnce()
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null }] })
+	})
+
+	it("keeps a deleted root through a paused pass that read nothing", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.rootsDeleted([REMOTE_ROOT])
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ paused: true }) } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
+	})
+
+	it("checks a root checked earlier in the run once more after a resume", async () => {
+		const checkRootGone = vi.fn<(remoteRoot: string) => Promise<boolean | null>>()
+
+		checkRootGone.mockResolvedValueOnce(false).mockResolvedValue(true)
+
+		const { runtime, of } = feed(checkRootGone)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		// Paused, trashed, resumed.
+		runtime.setPairs([pairInfo({ paused: true })])
+		runtime.resumed("1")
+		runtime.setPairs([pairInfo()])
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(checkRootGone).toHaveBeenCalledTimes(2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
+
+		// Once per resume: a further failure checks nothing.
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(checkRootGone).toHaveBeenCalledTimes(2)
+	})
 })
