@@ -1,6 +1,7 @@
 import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { useNoteEditing } from "@/features/notes/store/useNotesInflight"
 import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
@@ -105,7 +106,7 @@ export function heldNoteContentMaybeStale(uuid: string, content: string): boolea
 // cache while it is current, else one tracked read. The caller must never read a note being edited:
 // a read landing then would advance the editor's remount key (see useNoteContentQuery).
 export function noteContentQueryRead(note: Note): Promise<string> {
-	return queryClient.query({
+	return queryNow({
 		queryKey: noteContentQueryKey(note.uuid),
 		queryFn: () => fetchTrackedNoteContent(note),
 		staleTime: query => (query.state.status !== "error" && noteContentIsCurrent(note.uuid, query.state.data) ? Infinity : 0)

@@ -32,7 +32,7 @@ import { usePreviewCacheScope } from "@/features/preview/lib/accessMode"
 import { loadPreviewBytes } from "@/features/preview/lib/previewCache"
 import { isOwnSave, recordOwnSave } from "@/features/preview/lib/ownSaves"
 import { dropPreviewBuffer, usePreviewUnsavedGuardStore } from "@/features/preview/store/usePreviewUnsavedGuard"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { PARENT_NOT_FOUND_PREFIX, type ErrorDTO } from "@/lib/sdk/errors"
@@ -377,7 +377,7 @@ async function checkCurrentSlot(ctx: RemoteChangeContext): Promise<void> {
 	let listing: DriveItem[]
 
 	try {
-		listing = await queryClient.query(driveListingQueryOptions(source.variant, source.uuid))
+		listing = await queryNow(driveListingQueryOptions(source.variant, source.uuid))
 	} catch (e) {
 		log.warn("preview", "looking the file on screen up in its listing failed", e)
 

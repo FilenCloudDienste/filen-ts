@@ -1,6 +1,6 @@
 import { toast } from "sonner"
 import type { GetItemPathResult } from "@filen/sdk-rs"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
@@ -20,7 +20,7 @@ export interface RevealDeps {
 // concurrent calls (a second reveal from the same result set joins the in-flight one).
 export const defaultRevealDeps: RevealDeps = {
 	fetchPath: item =>
-		queryClient.query({
+		queryNow({
 			queryKey: itemPathQueryKey(item.data.uuid),
 			queryFn: () => fetchItemPath(asDirectoryOrFile(item).data)
 		})

@@ -26,6 +26,7 @@ import type { DirSizeResponse } from "@filen/sdk-rs"
 import type { ItemInfoResult } from "@/workers/sdk.worker"
 import { log } from "@/lib/log"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import {
 	cachedListing,
 	directorySizeQueryKey,
@@ -198,7 +199,7 @@ export async function directorySizes(
 
 	const read = await Promise.all(
 		missing.map(item =>
-			queryClient.query(directorySizeQueryOptions(item)).then(
+			queryNow(directorySizeQueryOptions(item)).then(
 				result => Number(result.size),
 				() => undefined
 			)
@@ -410,7 +411,7 @@ async function itemInfo(item: DriveItem): Promise<ItemInfoResult> {
 		cached !== undefined &&
 		(cached.ancestors.at(-1)?.uuid ?? rootDirUuid()) === base.data.parent &&
 		(cached.path === null || ancestorsStillAt(infoPath(cached, item), base.data.parent))
-	const info = await queryClient.query({
+	const info = await queryNow({
 		queryKey,
 		queryFn: () => fetchItemInfo(base.data),
 		staleTime: current ? "static" : 0
@@ -572,7 +573,7 @@ export const getItemInfoTool: ToolAdapter = async (input, scope) => {
 	let size: string | undefined = isDirectoryItem(item) ? undefined : formatBytes(Number(item.data.size))
 
 	if (isDirectoryItem(item) && !trashed) {
-		const totals = await queryClient.query(directorySizeQueryOptions(item)).catch(() => undefined)
+		const totals = await queryNow(directorySizeQueryOptions(item)).catch(() => undefined)
 
 		size =
 			totals === undefined

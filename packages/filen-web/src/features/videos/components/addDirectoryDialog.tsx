@@ -5,7 +5,7 @@ import { TriangleAlertIcon } from "lucide-react"
 import type { DirSizeResponse, UuidStr } from "@filen/sdk-rs"
 import { driveItemName } from "@filen/shared"
 import { useAccountQuery } from "@/queries/account"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { log } from "@/lib/log"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { DOT_FILEN_DIR_NAME } from "@/lib/dotFilen"
@@ -48,9 +48,9 @@ async function readEntries({
 		let size: DirSizeResponse
 
 		if (item !== undefined) {
-			size = await queryClient.query(directorySizeQueryOptions(item))
+			size = await queryNow(directorySizeQueryOptions(item))
 		} else if (driveRoot !== undefined && uuid === driveRoot) {
-			size = await queryClient.query({
+			size = await queryNow({
 				queryKey: directorySizeQueryKey(driveRoot),
 				queryFn: () => sdkApi.getDirSize({ uuid: driveRoot }),
 				staleTime: DIRECTORY_SIZE_STALE_TIME

@@ -1,6 +1,6 @@
 import { onlineManager } from "@tanstack/react-query"
 import { driveItemName, driveKeepBothName, nameCollisionKey } from "@filen/shared"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
 import { cachedListing, driveListingQueryOptions, flushListingCreates } from "@/features/drive/queries/drive"
 import { claimParent, claimedUploadNames, type HeldKind } from "@/features/drive/lib/uploadClaims"
@@ -33,7 +33,7 @@ export async function namesHeldIn(parentUuid: string | null): Promise<HeldNames 
 
 	if (onlineManager.isOnline()) {
 		try {
-			items = await queryClient.query(driveListingQueryOptions("drive", parent))
+			items = await queryNow(driveListingQueryOptions("drive", parent))
 		} catch {
 			items = cachedListing("drive", parent)
 		}

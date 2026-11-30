@@ -2,6 +2,7 @@ import { useQuery, type QueryKey, type UseQueryResult } from "@tanstack/react-qu
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { patchQuery } from "@/queries/patch"
 import type { BlockedContact, Contact, ContactRequestIn, ContactRequestOut } from "@filen/sdk-rs"
 
@@ -63,7 +64,7 @@ export function useContactsQuery(options?: { enabled?: boolean }): UseQueryResul
 
 // The cached lists while they would not refetch, else one read through the same query.
 export function contactsQueryRead(): Promise<ContactsQueryData> {
-	return queryClient.query(contactsQueryOptions())
+	return queryNow(contactsQueryOptions())
 }
 
 // Confirm-then-patch (queries/client.ts's zero-useMutation convention). A cache miss (nobody has

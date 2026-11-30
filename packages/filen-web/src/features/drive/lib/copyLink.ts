@@ -4,6 +4,7 @@ import { buildPublicLinkUrl } from "@/features/drive/components/linkDialog.logic
 import { driveItemLinkStatusQueryKey, fetchDriveItemLinkStatus, type DriveItemLinkStatus } from "@/features/drive/queries/drive"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { copyTextLater } from "@/lib/copyText"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 
@@ -19,9 +20,9 @@ export async function copyItemLink(item: DriveItem, copiedMessage: string, openL
 	if (cached === undefined) {
 		// The status comes from the worker, after the click's activation has ended in Safari: the write starts now, on a
 		// promise of the URL. A failed status read says its error's label (copyTextLater), never an unhandled rejection.
-		const url = queryClient
-			.query({ queryKey, queryFn: () => fetchDriveItemLinkStatus(item), staleTime: "static" })
-			.then(status => (status === null ? null : buildPublicLinkUrl(item, status)))
+		const url = queryNow({ queryKey, queryFn: () => fetchDriveItemLinkStatus(item), staleTime: "static" }).then(status =>
+			status === null ? null : buildPublicLinkUrl(item, status)
+		)
 
 		await copyTextLater(url, { copied: copiedMessage, failed: openLinkDialog })
 

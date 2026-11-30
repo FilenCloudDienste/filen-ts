@@ -6,6 +6,7 @@ import { runOp } from "@/lib/actions/outcome"
 import { registerSocketHandler } from "@/lib/sdk/socket"
 import { DOT_FILEN_DIR_NAME } from "@/lib/dotFilen"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 
 // The directories a feature reads recursively as its roots (the Videos libraries, the Photos timeline): their
 // chains from the drive root, the check a new root goes through, and which roots overlap.
@@ -59,7 +60,7 @@ function chainsOf(results: UseQueryResult<DirectoryRootChain>[]): (DirectoryRoot
 }
 
 function rootChain(uuid: string): Promise<DirectoryRootChain> {
-	return queryClient.query(directoryRootChainQueryOptions(uuid))
+	return queryNow(directoryRootChainQueryOptions(uuid))
 }
 
 // A chain as a path below the drive root ("/Pictures/2024", "/" for the drive root itself); undefined while unresolved

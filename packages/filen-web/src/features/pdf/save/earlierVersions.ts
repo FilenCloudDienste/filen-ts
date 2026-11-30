@@ -9,6 +9,7 @@ import { runOp } from "@/lib/actions/outcome"
 import { formatDateTime } from "@/lib/formatDate"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 
 // Deletes every version of `file` but the live one, as the versions panel's Delete all does (one activity toast with
 // the result, the panel's cached list pruned). The list is read fresh: the save that asks for this just added a
@@ -18,7 +19,7 @@ export async function deleteEarlierVersions(file: FileItem): Promise<boolean> {
 
 	try {
 		versions = await runOp(
-			queryClient.query({
+			queryNow({
 				queryKey: fileVersionsQueryKey(file.data.uuid),
 				queryFn: () => fetchFileVersions(file.data),
 				staleTime: 0

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { directorySizeQueryOptions } from "@/features/drive/queries/drive"
 import {
@@ -100,7 +101,7 @@ export function useDriveDirectorySizes({
 		for (const item of directorySizePrefetchTargets(items)) {
 			// `query` rejects where the retired `prefetchQuery` swallowed; this is best-effort warming
 			// with no observer, so a failure stays silent rather than becoming an unhandled rejection.
-			void queryClient.query(directorySizeQueryOptions(item)).catch(() => undefined)
+			void queryNow(directorySizeQueryOptions(item)).catch(() => undefined)
 		}
 	}, [enabled, prefetch, items])
 

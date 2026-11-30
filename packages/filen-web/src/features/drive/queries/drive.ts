@@ -2,6 +2,7 @@ import { useQueries, useQuery, type Query, type UseQueryResult } from "@tanstack
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { persister } from "@/queries/persist"
 import { readSignOutPending } from "@/lib/signOutPending"
 import { cachedQueriesWithPrefix, cachedQuery, setQueryDataKeepInvalidated } from "@/queries/patch"
@@ -1401,7 +1402,7 @@ export async function destinationDirectoryName(scope: DirectoryNameScope, path: 
 
 	return (
 		cachedDirectoryName(uuid) ??
-		queryClient.query({
+		queryNow({
 			queryKey: driveNamesQueryKey(scope, uuid),
 			queryFn: () => fetchDirectoryName(scope, path),
 			staleTime: Infinity

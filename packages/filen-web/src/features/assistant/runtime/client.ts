@@ -34,7 +34,7 @@ import type { ModelDownloadProgress } from "@/features/assistant/runtime/downloa
 import { ENGINE_CRASHED, type GenerationUpdate } from "@/features/assistant/runtime/engineMessages"
 import { buildDeployment, recoverIfNewerBuild, showUpdateReadyToast, updateToNewerBuild, type BuildDeployment } from "@/lib/appUpdate"
 import { ACCOUNT_QUERY_KEY, accountQueryGet, fetchAccount } from "@/queries/account"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { log } from "@/lib/log"
 import { settleGuard } from "@/lib/workers/settleGuard"
 
@@ -127,11 +127,11 @@ function stopWorker(handle: WorkerHandle): void {
 }
 
 // The signed-in account the download's opt-in belongs to. The shell reads the account anyway, so this
-// shares its cached or in-flight read.
+// shares its cached or in-flight read; offline with nothing held it is null at once.
 async function signedInAccount(): Promise<string | null> {
 	const account =
 		accountQueryGet() ??
-		(await queryClient.query({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: "static" }).catch(() => undefined))
+		(await queryNow({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: "static" }).catch(() => undefined))
 
 	return account === undefined ? null : String(account.id)
 }
@@ -750,7 +750,8 @@ export class AssistantRuntime implements AssistantModel {
 
 				// Unasked, nothing starts once the part on disk is gone, for another account, or after starts that
 				// kept finding no progress (the opt-in goes; a click records it anew). An account that could not be
-				// read (offline) keeps the opt-in for the next start. Free space is never judged up front: browsers
+				// read keeps the opt-in for the next start; offline that read fails at once (queryNow), so the
+				// download lock is never held waiting for the connection. Free space is never judged up front: browsers
 				// report it unreliably (Brave a fixed figure), so a full disk shows as the write that fails.
 				if (resumed && (intent === null || before.presentBytes === 0)) {
 					if ((intent === null && account !== null) || before.presentBytes === 0) {

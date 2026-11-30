@@ -9,6 +9,7 @@ import {
 	type ASSISTANT_DRIVE_SECTIONS
 } from "@filen/shared/assistant"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import type { QueryKey } from "@tanstack/react-query"
 import {
 	driveItemLinkStatusQueryOptions,
@@ -187,7 +188,7 @@ function heldData<T>({ queryKey }: { queryKey: QueryKey; queryFn: () => Promise<
 }
 
 async function linkStatus(item: DriveItem): Promise<DriveItemLinkStatus | null> {
-	return queryClient.query({ ...driveItemLinkStatusQueryOptions(item), staleTime: UNSYNCED_LISTING_REUSE_MS })
+	return queryNow({ ...driveItemLinkStatusQueryOptions(item), staleTime: UNSYNCED_LISTING_REUSE_MS })
 }
 
 // The item's own link and the parent whose link reaches it. The link panel's read for the item is held after the

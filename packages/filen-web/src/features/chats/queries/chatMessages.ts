@@ -2,6 +2,7 @@ import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { cachedQuery, patchQuery, replaceOrAppend } from "@/queries/patch"
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
 import { chatsQueryGet } from "@/features/chats/queries/chats"
@@ -167,7 +168,7 @@ export function useChatMessages(chatUuid: string, options?: { enabled?: boolean 
 // A thread's messages for a caller outside the thread (the assistant), under the thread's own key and
 // freshness rule: the cache while the thread is synced, else the same read a mount would make.
 export function chatMessagesQueryRead(chatUuid: string): Promise<ChatMessage[]> {
-	return queryClient.query({
+	return queryNow({
 		queryKey: chatMessagesQueryKey(chatUuid),
 		queryFn: () => fetchChatMessages(chatUuid),
 		staleTime: query => (query.state.status !== "error" && chatMessagesSynced(chatUuid) ? Infinity : 0)

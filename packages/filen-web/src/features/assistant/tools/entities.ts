@@ -2,7 +2,7 @@ import { contactDisplayName, driveItemName, shareRoleKind, type BlockedUsers, ty
 import type { Chat, Note } from "@filen/sdk-rs"
 import type { AssistantSignal, AssistantToolProgress } from "@filen/shared/assistant"
 import { i18n } from "@/lib/i18n"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { accountQueryGet } from "@/queries/account"
 import { contactsQueryRead } from "@/features/contacts/queries/contacts"
 import { heldBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
@@ -231,7 +231,7 @@ export function rootDirUuid(): string | undefined {
 
 // A directory listing through the same query, key and freshness rule the drive screen uses.
 export function readDriveListing(uuid: string | null): Promise<DriveItem[]> {
-	return queryClient.query(driveListingQueryOptions("drive", uuid === rootDirUuid() ? null : uuid))
+	return queryNow(driveListingQueryOptions("drive", uuid === rootDirUuid() ? null : uuid))
 }
 
 // No event keeps the flat and shared listings current, so their screens read them on every mount; a turn's
@@ -245,7 +245,7 @@ export function readUnsyncedListing(
 	uuid: string | null = null,
 	path: readonly string[] = []
 ): Promise<DriveItem[]> {
-	return queryClient.query({ ...driveListingQueryOptions(variant, uuid, path), staleTime: UNSYNCED_LISTING_REUSE_MS })
+	return queryNow({ ...driveListingQueryOptions(variant, uuid, path), staleTime: UNSYNCED_LISTING_REUSE_MS })
 }
 
 // Which way an item is shared: "in" for someone else's item, "out" for one of the user's own that the shared-out

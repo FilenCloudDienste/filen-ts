@@ -2,6 +2,7 @@ import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { cachedQuery, patchQuery, replaceOrAppend } from "@/queries/patch"
 import type { Note } from "@filen/sdk-rs"
 import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
@@ -38,7 +39,7 @@ export async function notesQueryRead(): Promise<Note[]> {
 		return cached
 	}
 
-	return queryClient.query({ queryKey: NOTES_QUERY_KEY, queryFn: fetchNotes, staleTime: 0 })
+	return queryNow({ queryKey: NOTES_QUERY_KEY, queryFn: fetchNotes, staleTime: 0 })
 }
 
 export function useNotes(options?: { refetchOnMount?: boolean }): UseQueryResult<Note[]> {

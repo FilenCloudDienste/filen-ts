@@ -2,6 +2,7 @@ import { CancelledError, focusManager, useQuery, type UseQueryResult } from "@ta
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { patchQuery, replaceOrAppend } from "@/queries/patch"
 import type { Chat } from "@filen/sdk-rs"
 
@@ -103,7 +104,7 @@ export function useChats(options?: { enabled?: boolean }): UseQueryResult<Chat[]
 }
 
 function fetchChatsQuery(): Promise<Chat[]> {
-	return queryClient.query({ queryKey: CHATS_QUERY_KEY, queryFn: fetchChats, staleTime: 0 })
+	return queryNow({ queryKey: CHATS_QUERY_KEY, queryFn: fetchChats, staleTime: 0 })
 }
 
 // An authoritative list read that goes through the cache, so it joins a fetch a mounted useChats()

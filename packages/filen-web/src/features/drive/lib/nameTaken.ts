@@ -1,5 +1,5 @@
 import { driveItemName, nameCollisionKey } from "@filen/shared"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { driveListingQueryOptions, flushListingCreates } from "@/features/drive/queries/drive"
 
 // Whether a file or directory named `name` already sits in the "drive" directory. An upload onto a
@@ -10,7 +10,7 @@ import { driveListingQueryOptions, flushListingCreates } from "@/features/drive/
 export async function nameTakenInDirectory(parentUuid: string | null, name: string): Promise<boolean> {
 	flushListingCreates()
 
-	const items = await queryClient.query(driveListingQueryOptions("drive", parentUuid))
+	const items = await queryNow(driveListingQueryOptions("drive", parentUuid))
 	const wanted = nameCollisionKey(name)
 
 	return items.some(item => nameCollisionKey(driveItemName(item)) === wanted)
@@ -20,7 +20,7 @@ export async function nameTakenInDirectory(parentUuid: string | null, name: stri
 export async function takenNamesInDirectory(parentUuid: string | null): Promise<ReadonlySet<string>> {
 	flushListingCreates()
 
-	const items = await queryClient.query(driveListingQueryOptions("drive", parentUuid))
+	const items = await queryNow(driveListingQueryOptions("drive", parentUuid))
 
 	return new Set(items.map(item => nameCollisionKey(driveItemName(item))))
 }

@@ -7,6 +7,7 @@ import { errorLabel } from "@/lib/i18n/errorLabel"
 import { asErrorDTO, DIRECTORY_NOT_FOUND_PREFIX, type ErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { cachedQuery } from "@/queries/patch"
 import { isDirectoryItem, isSharedRootDriveItem, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { currentRootUuid } from "@/features/drive/lib/actions"
@@ -219,7 +220,7 @@ const MAX_REJOINS = 3
 
 async function readRows(params: DriveListingParams, rejoins = 0): Promise<DriveItem[]> {
 	try {
-		return await queryClient.query(driveListingQueryOptions(params.variant, params.uuid))
+		return await queryNow(driveListingQueryOptions(params.variant, params.uuid))
 	} catch (e) {
 		if (e instanceof CancelledError && e.silent === true && rejoins < MAX_REJOINS) {
 			return readRows(params, rejoins + 1)

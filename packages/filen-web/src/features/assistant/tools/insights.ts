@@ -8,7 +8,7 @@ import {
 	unknownSizesNote
 } from "@filen/shared/assistant"
 import { storageSummary } from "@filen/shared"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { ACCOUNT_QUERY_KEY, ACCOUNT_STALE_TIME, fetchAccount } from "@/queries/account"
 import { previewType } from "@/features/drive/lib/preview.logic"
 import { mergePhotosListings, photosListingQueryOptions } from "@/features/photos/queries/photos"
@@ -115,7 +115,7 @@ export const listPhotosTool: ToolAdapter = async (input, scope) => {
 	// The roots the grid lists, each listing walked only when the grid doesn't hold it already.
 	const listed = await resolveOutermostRoots(roots)
 	const { photos } = mergePhotosListings(
-		await Promise.all(listed.map(root => queryClient.query({ ...photosListingQueryOptions(root), staleTime: Infinity })))
+		await Promise.all(listed.map(root => queryNow({ ...photosListingQueryOptions(root), staleTime: Infinity })))
 	)
 
 	throwIfStopped(scope)
@@ -142,7 +142,7 @@ export const listPhotosTool: ToolAdapter = async (input, scope) => {
 // The figures the storage meter shows, from the account the app already holds; read again only once the
 // account query itself would be (a write marked it stale, or its stale time passed).
 export const getStorageTool: ToolAdapter = async () => {
-	const account = await queryClient.query({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: ACCOUNT_STALE_TIME })
+	const account = await queryNow({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: ACCOUNT_STALE_TIME })
 
 	return { value: storageSummary(account) }
 }

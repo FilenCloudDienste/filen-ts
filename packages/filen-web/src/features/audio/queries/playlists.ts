@@ -1,6 +1,7 @@
 import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { patchQuery, replaceOrAppend } from "@/queries/patch"
 import { fetchPlaylistEntries, isSettledPlaylistEntry } from "@/features/audio/lib/playlists"
 import { comparePlaylists, compareNamesThenIds, type Playlist } from "@filen/shared"
@@ -77,7 +78,7 @@ export function usePlaylistsQuery(): UseQueryResult<PlaylistEntry[]> {
 
 // The list for a caller outside the playlist screens (the assistant), under the same key and freshness.
 export function playlistsQueryRead(): Promise<PlaylistEntry[]> {
-	return queryClient.query({
+	return queryNow({
 		queryKey: PLAYLISTS_QUERY_KEY,
 		queryFn: fetchPlaylistsQuery,
 		staleTime: playlistsStaleTime

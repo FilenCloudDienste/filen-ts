@@ -5,7 +5,7 @@ import { chatMessagesQueryGet } from "@/features/chats/queries/chatMessages"
 import { getMessagesVersion, subscribeMessagesVersion } from "@/features/chats/lib/messagesVersion"
 import { useBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
 import { CONTACTS_QUERY_KEY, contactsQueryGet, fetchContacts } from "@/features/contacts/queries/contacts"
-import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { noop } from "@/lib/utils"
 import { chatBacklogUnread, refetchChatsAndMessages } from "@/features/chats/lib/refetchChatsAndMessages"
 import { countUnreadMessages } from "@/features/chats/hooks/useChatUnreadCount"
@@ -109,7 +109,7 @@ export function useChatsUnreadCount(userId: bigint | undefined): number {
 
 	useEffect(() => {
 		if (hasUnread && contactsQueryGet() === undefined) {
-			queryClient.query({ queryKey: CONTACTS_QUERY_KEY, queryFn: fetchContacts }).catch(noop)
+			queryNow({ queryKey: CONTACTS_QUERY_KEY, queryFn: fetchContacts }).catch(noop)
 		}
 	}, [hasUnread])
 
