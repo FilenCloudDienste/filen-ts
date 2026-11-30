@@ -16,8 +16,9 @@ const CLOUD_OFF = [
 	"m2 2 20 20"
 ]
 
-// Runs in the hidden window: clears a disc in the bottom-right quarter and strokes the glyph into it. A template gets
-// solid black (macOS reads its alpha only); any other icon its own darkest opaque colour.
+// Runs in the hidden window: clears a disc in the bottom-right quarter and draws the glyph there. A template gets the
+// glyph alone in solid black (macOS reads its alpha only). Any other icon gets an opaque badge, as its syncing and
+// attention variants have: a grey disc with the glyph in white, which reads on light and dark taskbars alike.
 const OVERLAY = `async (source, size, template, glyph) => {
 	const image = new Image()
 	image.src = source
@@ -30,35 +31,27 @@ const OVERLAY = `async (source, size, template, glyph) => {
 	const context = canvas.getContext("2d", { colorSpace: "srgb" })
 	context.drawImage(image, 0, 0, size, size)
 
-	let colour = "#000000"
-
-	if (!template) {
-		const pixels = context.getImageData(0, 0, size, size).data
-		let darkest = Infinity
-
-		for (let i = 0; i < pixels.length; i += 4) {
-			const luminance = 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2]
-
-			if (pixels[i + 3] === 255 && luminance < darkest) {
-				darkest = luminance
-				colour = "rgb(" + pixels[i] + "," + pixels[i + 1] + "," + pixels[i + 2] + ")"
-			}
-		}
-	}
-
 	context.globalCompositeOperation = "destination-out"
 	context.beginPath()
 	context.arc(0.75 * size, 0.75 * size, 0.3 * size, 0, 2 * Math.PI)
 	context.fill()
 	context.globalCompositeOperation = "source-over"
 
-	// The glyph, 0.5 × size, centred on the disc.
-	context.translate(0.5 * size, 0.5 * size)
-	context.scale((0.5 * size) / 24, (0.5 * size) / 24)
-	context.lineWidth = 2
+	if (!template) {
+		context.fillStyle = "#6b6b6b"
+		context.beginPath()
+		context.arc(0.75 * size, 0.75 * size, 0.3 * size, 0, 2 * Math.PI)
+		context.fill()
+	}
+
+	// The glyph centred on the disc: 0.5 × size alone, 0.4 × size inside a badge, with a heavier line to stay legible.
+	const scale = template ? 0.5 : 0.4
+	context.translate((0.75 - scale / 2) * size, (0.75 - scale / 2) * size)
+	context.scale((scale * size) / 24, (scale * size) / 24)
+	context.lineWidth = template ? 2 : 3
 	context.lineCap = "round"
 	context.lineJoin = "round"
-	context.strokeStyle = colour
+	context.strokeStyle = template ? "#000000" : "#ffffff"
 
 	for (const d of glyph) {
 		context.stroke(new Path2D(d))
