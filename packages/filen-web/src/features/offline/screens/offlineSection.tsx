@@ -1,3 +1,4 @@
+import { useEffect } from "react"
 import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
@@ -33,7 +34,7 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 
 	if (uuid === null) {
 		rows = itemsQuery.data === undefined ? null : offlineRowsOfItems(itemsQuery.data)
-	} else if (directoryQuery.data !== undefined && itemsQuery.status !== "pending") {
+	} else if (directoryQuery.data !== undefined && directoryQuery.data !== null && itemsQuery.status !== "pending") {
 		// Without the items (a failed read), no row is known to sync back.
 		const scopes = new Map<string, DesktopOfflineScope>()
 
@@ -41,9 +42,19 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 			scopes.set(item.uuid, item.scope)
 		}
 
-		rows = offlineRowsOfEntries(directoryQuery.data ?? [], roots, scopes)
+		rows = offlineRowsOfEntries(directoryQuery.data, roots, scopes)
 	}
 
+	// The store holds the directory no longer (its offline copy removed, or the tree dropped): back to the marked items.
+	const gone = uuid !== null && directoryQuery.data === null
+
+	useEffect(() => {
+		if (gone) {
+			void navigate({ to: "/offline", replace: true })
+		}
+	}, [gone, navigate])
+
+	// This level's bytes: a marked item's own, and its files'. A directory entry's children are another level's.
 	const total = rows === null ? 0 : rows.reduce((sum, row) => (row.root || row.kind === "file" ? sum + row.size : sum), 0)
 
 	function openDirectory(row: OfflineListRow): void {
@@ -64,11 +75,16 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 							>
 								{t("driveOffline")}
 							</Link>
-							<ChevronRightIcon
-								aria-hidden="true"
-								className="size-4 shrink-0 text-muted-foreground"
-							/>
-							<span className="truncate">{name ?? ""}</span>
+							{/* A link without the name (typed or shared) shows the way back alone. */}
+							{name === undefined ? null : (
+								<>
+									<ChevronRightIcon
+										aria-hidden="true"
+										className="size-4 shrink-0 text-muted-foreground"
+									/>
+									<span className="truncate">{name}</span>
+								</>
+							)}
 						</>
 					)}
 				</h1>

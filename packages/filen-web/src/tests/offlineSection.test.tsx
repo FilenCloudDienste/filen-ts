@@ -2,7 +2,7 @@
 
 // The desktop app's Offline section: the marked items as columns, their actions, Sync now, and the route's browser guard.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { ReactNode } from "react"
 import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineStatus } from "@filen/shared/desktop"
@@ -96,6 +96,14 @@ async function renderSection(uuid: string | null = null): Promise<void> {
 			/>
 		</QueryClientProvider>
 	)
+	// Until both reads settled, then a task for the observers to render them.
+	await waitFor(() => {
+		expect(client.getQueryState(["offline", "items"])?.status).not.toBe("pending")
+
+		if (uuid !== null) {
+			expect(client.getQueryState(["offline", "directory", uuid])?.status).not.toBe("pending")
+		}
+	})
 	await act(async () => {
 		await new Promise(resolve => setTimeout(resolve, 0))
 	})
@@ -184,7 +192,7 @@ describe("OfflineSection", () => {
 	})
 
 	it("a stored directory lists its children, a marked one removable", async () => {
-		const entry = (uuid: string, name: string, kind: "file" | "directory"): DesktopOfflineEntry => ({
+		const entry = (uuid: string, name: string, kind: "file" | "directory", stored = true): DesktopOfflineEntry => ({
 			uuid,
 			root: "contracts",
 			parentUuid: "contracts",
@@ -198,10 +206,13 @@ describe("OfflineSection", () => {
 			timestamp: 0,
 			color: null,
 			stableUuid: kind === "file" ? `${uuid}-stable` : null,
-			stored: true
+			stored
 		})
 
-		offline.listDirectory.mockResolvedValue({ ok: true, value: [entry("a", "a.txt", "file"), entry("sub", "Sub", "directory")] })
+		offline.listDirectory.mockResolvedValue({
+			ok: true,
+			value: [entry("a", "a.txt", "file"), entry("sub", "Sub", "directory"), entry("b", "b.txt", "file", false)]
+		})
 		await renderSection("contracts")
 
 		expect(offline.listDirectory).toHaveBeenCalledWith("contracts")
@@ -210,10 +221,24 @@ describe("OfflineSection", () => {
 				.getAllByRole("row")
 				.slice(1)
 				.map(row => row.dataset["uuid"])
-		).toEqual(["sub", "a"])
+		).toEqual(["sub", "a", "b"])
+		// A file the store has yet to keep says why it cannot open.
+		expect(within(rowOf("b.txt")).getByText("Downloading")).toBeTruthy()
+		expect(screen.getByRole("button", { name: "b.txt" }).hasAttribute("disabled")).toBe(true)
+		expect(within(rowOf("a.txt")).queryByText("Downloading")).toBeNull()
 		fireEvent.click(screen.getByRole("button", { name: "a.txt" }))
 		// The entry's scope comes from its marked item.
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "a", scope: "own", stableUuid: "a-stable" }))
+	})
+
+	it("a directory the store no longer holds goes back to the marked items", async () => {
+		offline.listDirectory.mockResolvedValue({ ok: true, value: null })
+		await renderSection("contracts")
+
+		await waitFor(() => {
+			expect(navigate).toHaveBeenCalledWith({ to: "/offline", replace: true })
+		})
+		expect(screen.queryByText("This directory is empty")).toBeNull()
 	})
 })
 

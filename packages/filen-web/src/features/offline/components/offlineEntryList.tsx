@@ -362,6 +362,7 @@ function OfflineStatus({ row, online }: { row: OfflineListRow; online: boolean }
 			)
 		}
 		default:
-			return null
+			// A file the store has yet to keep, whose Open waits for it.
+			return row.kind === "file" && !row.stored ? <span className="truncate">{t("driveOfflineStatusDownloading")}</span> : null
 	}
 }
