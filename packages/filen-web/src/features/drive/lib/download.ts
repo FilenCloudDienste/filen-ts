@@ -19,7 +19,7 @@ import {
 } from "@/features/drive/lib/saveDownload"
 import { previewCacheScope } from "@/features/preview/lib/accessMode"
 import { getPreviewBytes } from "@/features/preview/lib/previewCache"
-import { useTransfersStore, type TransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { useTransfersStore, type RetryOrigin, type TransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure, toastDownloadFailed, type DownloadOutcome } from "@/features/transfers/lib/settle"
 import { startZipDownload } from "@/features/drive/lib/downloadZip"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
@@ -63,7 +63,11 @@ export interface RunDownloadDeps {
 // leaving a finished entry behind (mobile parity: an aborted transfer has no history). Never throws;
 // LABEL-FIRST via runOp/asErrorDTO, mirroring runUpload. No listing patch — downloads don't mutate
 // the drive.
-export async function runDownload(deps: RunDownloadDeps, args: { item: DriveItem }): Promise<DownloadOutcome> {
+// `origin` is how a re-run started (retryActions.ts), kept on its failed row's payload.
+export async function runDownload(
+	deps: RunDownloadDeps,
+	args: { item: DriveItem; origin?: RetryOrigin | undefined }
+): Promise<DownloadOutcome> {
 	const { item } = args
 
 	let file: AnyFile
@@ -109,7 +113,7 @@ export async function runDownload(deps: RunDownloadDeps, args: { item: DriveItem
 	} catch (e) {
 		const dto = asErrorDTO(e)
 
-		if (settleTransferFailure(deps.store, id, dto, { kind: "download", items: [item] })) {
+		if (settleTransferFailure(deps.store, id, dto, { kind: "download", items: [item], ...args.origin })) {
 			return { status: "success" }
 		}
 
@@ -204,7 +208,7 @@ export function needsZip(items: DriveItem[]): boolean {
 // row it creates is already the signal that a download started and finished.
 // On desktop the native host downloads to a real directory, never as a zip; a lone file the preview holds whole still
 // saves from those bytes here (nothing crosses to the host).
-export async function startDownloads(items: DriveItem[]): Promise<void> {
+export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): Promise<void> {
 	if (items.length === 0) {
 		return
 	}
@@ -223,7 +227,7 @@ export async function startDownloads(items: DriveItem[]): Promise<void> {
 	}
 
 	if (needsZip(items)) {
-		await startZipDownload(items)
+		await startZipDownload(items, origin)
 
 		return
 	}
@@ -234,7 +238,7 @@ export async function startDownloads(items: DriveItem[]): Promise<void> {
 		return
 	}
 
-	const outcome = await runDownload(defaultDownloadDeps, { item })
+	const outcome = await runDownload(defaultDownloadDeps, { item, origin })
 
 	if (outcome.status === "error") {
 		toastDownloadFailed(driveItemName(item), outcome)

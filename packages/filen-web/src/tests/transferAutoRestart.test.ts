@@ -1,0 +1,206 @@
+// A transfer that failed on the network restarts once when Filen is reachable again, through the row's own Retry.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { ErrorDTO } from "@/lib/sdk/errors"
+import { plainErrorDTO } from "@/lib/sdk/errors"
+import { makeTransfer } from "@/tests/fixtures/transfers"
+
+const { subscribe, retryTransfers, fsaAvailable, nativeAvailable, listeners } = vi.hoisted(() => {
+	const listeners: ((online: boolean) => void)[] = []
+
+	return {
+		listeners,
+		subscribe: vi.fn((listener: (online: boolean) => void) => {
+			listeners.push(listener)
+
+			return () => {
+				listeners.splice(listeners.indexOf(listener), 1)
+			}
+		}),
+		retryTransfers: vi.fn(),
+		fsaAvailable: vi.fn(() => false),
+		nativeAvailable: vi.fn(() => false)
+	}
+})
+
+vi.mock("@/lib/reachability", () => ({ reachability: { subscribe } }))
+vi.mock("@/features/transfers/lib/retryActions", () => ({ retryTransfers }))
+vi.mock("@/features/drive/lib/saveDownload", () => ({ isFsaAvailable: fsaAvailable }))
+vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
+
+import { useTransfersStore, type Transfer, type TransferRetry } from "@/features/transfers/store/useTransfersStore"
+import { settleTransferFailure } from "@/features/transfers/lib/settle"
+import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
+
+const NETWORK: ErrorDTO = { species: "sdk", kind: "Reqwest", label: "Reqwest", message: "connection reset" }
+const UPLOAD: TransferRetry = { kind: "upload", file: new File(["x"], "a.txt") }
+
+let stop: (() => void) | null = null
+
+// `retry: null` fails it without a source.
+function fail(id: string, dto: ErrorDTO = NETWORK, retry: TransferRetry | null = UPLOAD): void {
+	const store = useTransfersStore.getState()
+
+	store.add(makeTransfer({ id }))
+	settleTransferFailure(store, id, dto, retry ?? undefined)
+}
+
+function row(id: string): Transfer | undefined {
+	return useTransfersStore.getState().transfers.find(transfer => transfer.id === id)
+}
+
+function flip(online: boolean): void {
+	for (const listener of [...listeners]) {
+		listener(online)
+	}
+}
+
+beforeEach(() => {
+	vi.useFakeTimers({ toFake: ["Date"] })
+	vi.setSystemTime(1_800_000_000_000)
+	vi.clearAllMocks()
+	fsaAvailable.mockReturnValue(false)
+	nativeAvailable.mockReturnValue(false)
+	useTransfersStore.setState({ transfers: [] })
+})
+
+afterEach(() => {
+	stop?.()
+	stop = null
+	vi.useRealTimers()
+})
+
+describe("flagging a network failure", () => {
+	it("flags a row that failed on the network and kept a source with its failure time", () => {
+		fail("a")
+
+		expect(row("a")?.networkFailedAt).toBe(Date.now())
+	})
+
+	it("does not flag an API failure, a cancel, a row without a source, or an auto-restarted payload", () => {
+		fail("api", { species: "sdk", kind: "Server", label: "Server", message: "boom" })
+		fail("plain", plainErrorDTO("nope"))
+		fail("cancel", { ...NETWORK, kind: "Cancelled" })
+		fail("sourceless", NETWORK, null)
+		fail("restarted", NETWORK, { ...UPLOAD, autoRestarted: true })
+
+		expect(row("api")?.networkFailedAt).toBeUndefined()
+		expect(row("plain")?.networkFailedAt).toBeUndefined()
+		expect(row("cancel")).toBeUndefined()
+		expect(row("sourceless")?.networkFailedAt).toBeUndefined()
+		expect(row("restarted")?.networkFailedAt).toBeUndefined()
+	})
+
+	it("an auto-restarted transfer that fails on the network again is not flagged again", () => {
+		fail("again", NETWORK, { ...UPLOAD, autoRestarted: true })
+
+		expect(row("again")).toMatchObject({ status: "error", retry: { autoRestarted: true } })
+		expect(row("again")?.networkFailedAt).toBeUndefined()
+	})
+
+	it("after a manual Retry, a network failure is flagged again", () => {
+		fail("manual", NETWORK, { kind: "upload", file: UPLOAD.file })
+
+		expect(row("manual")?.networkFailedAt).toBe(Date.now())
+	})
+
+	it("flags a directory run's failed file", () => {
+		const store = useTransfersStore.getState()
+
+		store.startUploadBatch({ id: "run", parentUuid: null, directoryName: "dir" }, { files: 1, bytes: 1 })
+		store.startRunFile({ id: "f", batchId: "run", size: 1 })
+		store.settleRunFile("f", "error", NETWORK, { name: "dir/a", parentUuid: null, file: UPLOAD.file, networkFailedAt: Date.now() })
+
+		expect(row("f")?.networkFailedAt).toBe(Date.now())
+	})
+})
+
+describe("restarting once Filen is reachable again", () => {
+	it("restarts the rows that failed around the outage once Filen is reachable again", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+		fail("b")
+
+		flip(false)
+		flip(true)
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+
+		await Promise.resolve()
+
+		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("a"), row("b")], { autoRestarted: true })
+	})
+
+	it("does not restart a failure older than the outage and clears its flag", async () => {
+		stop = startTransferAutoRestart()
+		fail("old")
+
+		vi.advanceTimersByTime(36_000)
+		flip(false)
+		flip(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+		expect(row("old")?.networkFailedAt).toBeUndefined()
+		expect(row("old")?.status).toBe("error")
+	})
+
+	it("does nothing on a flip to online with no outage recorded, or on a flip to offline", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+
+		flip(true)
+		await Promise.resolve()
+		flip(false)
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+		expect(row("a")?.networkFailedAt).toBe(Date.now())
+	})
+
+	it("restarts after one outage only: a second flip to online without a new outage restarts nothing", async () => {
+		stop = startTransferAutoRestart()
+		fail("a")
+
+		flip(false)
+		flip(true)
+		await Promise.resolve()
+		flip(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).toHaveBeenCalledOnce()
+	})
+
+	it("leaves a download that would need the save picker for the user's own Retry", async () => {
+		stop = startTransferAutoRestart()
+		fsaAvailable.mockReturnValue(true)
+		fail("dl", NETWORK, { kind: "download", items: [] })
+
+		flip(false)
+		flip(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).not.toHaveBeenCalled()
+		expect(row("dl")?.networkFailedAt).toBeUndefined()
+		expect(row("dl")?.retry).toEqual({ kind: "download", items: [] })
+	})
+
+	it("restarts a download the desktop app's host saves, which needs no picker", async () => {
+		stop = startTransferAutoRestart()
+		fsaAvailable.mockReturnValue(true)
+		nativeAvailable.mockReturnValue(true)
+		fail("dl", NETWORK, { kind: "download", items: [] })
+
+		flip(false)
+		flip(true)
+		await Promise.resolve()
+
+		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("dl")], { autoRestarted: true })
+	})
+
+	it("starting twice subscribes once", () => {
+		stop = startTransferAutoRestart()
+
+		expect(startTransferAutoRestart()).toBe(stop)
+		expect(subscribe).toHaveBeenCalledOnce()
+	})
+})

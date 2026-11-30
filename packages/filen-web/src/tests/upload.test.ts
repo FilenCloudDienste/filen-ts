@@ -314,6 +314,34 @@ describe("runUpload (injected deps, no worker or query client)", () => {
 		expect(h.holdEchoes).not.toHaveBeenCalled()
 	})
 
+	it("keeps a re-run's origin on its failed row's payload, and flags a network failure of a first run only", async () => {
+		const h = makeHarness()
+		const setRetry = vi.fn()
+		const file = mockBrowserFile()
+		const deps: RunUploadDeps = { ...h.deps, store: { ...h.deps.store, setRetry } }
+		h.upload.mockRejectedValue(sdkDto("Reqwest"))
+
+		await runUpload(deps, { parentUuid: null, file, origin: { autoRestarted: true } })
+		await runUpload(deps, { parentUuid: null, file })
+
+		expect(setRetry.mock.calls[0]?.slice(1)).toEqual([{ kind: "upload", file, autoRestarted: true }, undefined])
+		expect(setRetry.mock.calls[1]?.slice(1)).toEqual([{ kind: "upload", file }, expect.any(Number)])
+	})
+
+	it("flags a directory run file's network failure on its row", async () => {
+		const h = makeHarness()
+		const file = mockBrowserFile("a.txt")
+		const run: UploadBatchRef = { id: "run", parentUuid: null, directoryName: "dir" }
+		h.upload.mockRejectedValueOnce(sdkDto("Reqwest")).mockRejectedValueOnce(sdkDto("UploadFailed"))
+
+		await runUpload(h.deps, { parentUuid: "sub", file, batch: run, name: "dir/a.txt" })
+		await runUpload(h.deps, { parentUuid: "sub", file, batch: run, name: "dir/a.txt" })
+
+		expect(h.settleRunFile.mock.calls[0]?.[3]).toMatchObject({ name: "dir/a.txt", parentUuid: "sub", file })
+		expect(typeof h.settleRunFile.mock.calls[0]?.[3]?.networkFailedAt).toBe("number")
+		expect(h.settleRunFile.mock.calls[1]?.[3]).toEqual({ name: "dir/a.txt", parentUuid: "sub", file })
+	})
+
 	it("never warms when the upload fails", async () => {
 		const h = makeHarness()
 		h.upload.mockRejectedValue(sdkDto("UploadFailed"))

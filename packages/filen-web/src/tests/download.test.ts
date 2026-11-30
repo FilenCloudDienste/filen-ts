@@ -289,6 +289,17 @@ describe("runDownload (injected deps, save-download mocked)", () => {
 		expect(h.settle).toHaveBeenCalledWith(expect.any(String), "error", dto)
 	})
 
+	it("keeps a re-run's origin on its failed row's payload", async () => {
+		const h = makeHarness()
+		const setRetry = vi.fn()
+		const item = fileItem()
+		h.download.mockRejectedValue(sdkDto("Reqwest"))
+
+		await runDownload({ ...h.deps, store: { ...h.deps.store, setRetry } }, { item, origin: { autoRestarted: true } })
+
+		expect(setRetry.mock.calls[0]?.slice(1)).toEqual([{ kind: "download", items: [item], autoRestarted: true }, undefined])
+	})
+
 	it("settles cancelled then removes the row on a Cancelled rejection, returning a clean success", async () => {
 		const h = makeHarness()
 		h.download.mockRejectedValue(sdkDto("Cancelled"))
@@ -595,7 +606,7 @@ describe("startDownloads (real runDownload + defaultDownloadDeps)", () => {
 		await startDownloads(items)
 
 		expect(saveDownloadMock).not.toHaveBeenCalled()
-		expect(startZipDownloadMock).toHaveBeenCalledWith(items)
+		expect(startZipDownloadMock).toHaveBeenCalledWith(items, undefined)
 	})
 
 	it("says the download started, by name, on the File System Access path", async () => {

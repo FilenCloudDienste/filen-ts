@@ -1,4 +1,5 @@
 import { toast } from "sonner"
+import { isNetworkClassErrorKind } from "@filen/shared"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import { noteConnectivityEvidence } from "@/lib/sdk/sessionHealth"
 import { i18n } from "@/lib/i18n"
@@ -39,8 +40,14 @@ export function settleTransferFailure(
 	store.settle(id, "error", dto)
 
 	if (retry !== undefined) {
-		store.setRetry?.(id, retry)
+		store.setRetry?.(id, retry, networkFailureTime(dto, retry))
 	}
 
 	return false
+}
+
+// When a failure that kept its source is restarted once Filen is reachable again (lib/autoRestart.ts): now, for a
+// network failure of a run that was not itself such a restart; undefined otherwise.
+export function networkFailureTime(dto: ErrorDTO, retry: Pick<TransferRetry, "autoRestarted">): number | undefined {
+	return isNetworkClassErrorKind(dto.species === "sdk" ? dto.kind : undefined) && retry.autoRestarted !== true ? Date.now() : undefined
 }

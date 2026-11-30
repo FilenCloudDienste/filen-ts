@@ -109,6 +109,20 @@ describe("retryTransfers", () => {
 		expect(ids()).toEqual([])
 	})
 
+	it("passes the restart origin through to the upload and download runners", () => {
+		const a = file("a")
+		const rows = [
+			failedUpload("a", PARENT, a),
+			makeTransfer({ id: "dl", direction: "download", status: "error", retry: { kind: "download", items: [ITEM] } })
+		]
+		useTransfersStore.setState({ transfers: rows })
+
+		retryTransfers(rows, { autoRestarted: true })
+
+		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
+		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { autoRestarted: true })
+	})
+
 	it("uploads through the desktop app's host where it runs", () => {
 		const a = file("a")
 		const row = failedUpload("a", PARENT, a)

@@ -23,12 +23,13 @@ import { accountQueryGet, fetchAccountFresh, markAccountStale } from "@/queries/
 import { openStorageFull } from "@/features/shell/store/useReminderStore"
 import {
 	useTransfersStore,
+	type RetryOrigin,
 	type Transfer,
 	type TransfersStore,
 	type UploadBatchRef,
 	type UploadBatchTotals
 } from "@/features/transfers/store/useTransfersStore"
-import { settleTransferFailure } from "@/features/transfers/lib/settle"
+import { networkFailureTime, settleTransferFailure } from "@/features/transfers/lib/settle"
 import {
 	defaultHeicUploadDeps,
 	heicUploadConversionEnabled,
@@ -134,6 +135,8 @@ export async function runUpload(
 		row?: Omit<Transfer, "paused">
 		// Plain files of one batch share it (startUploads).
 		quotaStop?: QuotaStop
+		// How a re-run started (retryActions.ts), kept on its failed row's payload.
+		origin?: RetryOrigin | undefined
 	}
 ): Promise<UploadOutcome> {
 	const { parentUuid, file, batch } = args
@@ -154,7 +157,7 @@ export async function runUpload(
 	// Refused before it started: nothing to upload against a full account.
 	if (stop?.refusal !== undefined) {
 		deps.store.settle(id, "error", stop.refusal)
-		deps.store.setRetry?.(id, { kind: "upload", file })
+		deps.store.setRetry?.(id, { kind: "upload", file, ...args.origin })
 
 		return { status: "error", dto: stop.refusal }
 	}
@@ -170,7 +173,7 @@ export async function runUpload(
 
 			const failure = quotaStopFailure(deps, stop, asErrorDTO(e))
 
-			return settleTransferFailure(deps.store, id, failure, { kind: "upload", file })
+			return settleTransferFailure(deps.store, id, failure, { kind: "upload", file, ...args.origin })
 				? { status: "cancelled" }
 				: { status: "error", dto: failure }
 		}
@@ -256,7 +259,14 @@ async function runRunFileUpload(
 				return { status: "cancelled" }
 			}
 
-			deps.store.settleRunFile(id, "error", dto, { name: args.name ?? file.name, parentUuid, file })
+			const networkFailedAt = networkFailureTime(dto, {})
+
+			deps.store.settleRunFile(id, "error", dto, {
+				name: args.name ?? file.name,
+				parentUuid,
+				file,
+				...(networkFailedAt === undefined ? {} : { networkFailedAt })
+			})
 
 			return { status: "error", dto }
 		}
@@ -478,8 +488,9 @@ interface PlannedUpload {
 // (its listing from the cache, read once when none is current) and what other uploads of this tab are about to create
 // there, and against each other: the files clashing with nothing start at once, the others once the user answered the
 // conflict prompt for them (Replace makes a new version, Keep both a numbered name, Skip leaves one out). Without a
-// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts.
-export async function startUploads(files: File[], parentUuid: string | null): Promise<void> {
+// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts. `origin`
+// is how a re-run started (retryActions.ts).
+export async function startUploads(files: File[], parentUuid: string | null, origin?: RetryOrigin): Promise<void> {
 	if (files.length === 0 || refuseOffline()) {
 		return
 	}
@@ -537,10 +548,10 @@ export async function startUploads(files: File[], parentUuid: string | null): Pr
 			}
 		}
 
-		await uploadBatch(planned, parentUuid, convertHeic)
+		await uploadBatch(planned, parentUuid, convertHeic, origin)
 	}
 
-	await Promise.all([uploadBatch(clean, parentUuid, convertHeic), resolved()])
+	await Promise.all([uploadBatch(clean, parentUuid, convertHeic, origin), resolved()])
 }
 
 // Fan out every file in parallel — no JS queue/semaphore: the SDK's own Tower layer throttles actual
@@ -548,7 +559,12 @@ export async function startUploads(files: File[], parentUuid: string | null): Pr
 // fully independent (its own transfer row, its own outcome), so one failing upload never blocks or
 // cancels the rest. The rows of the files that need no conversion land in one store write. Ends in one
 // summary toast. Each file's claim is released once it settled.
-async function uploadBatch(planned: readonly PlannedUpload[], parentUuid: string | null, convertHeic: boolean): Promise<void> {
+async function uploadBatch(
+	planned: readonly PlannedUpload[],
+	parentUuid: string | null,
+	convertHeic: boolean,
+	origin: RetryOrigin | undefined
+): Promise<void> {
 	if (planned.length === 0) {
 		return
 	}
@@ -583,7 +599,7 @@ async function uploadBatch(planned: readonly PlannedUpload[], parentUuid: string
 
 			try {
 				if (row !== undefined) {
-					return await runUpload(defaultUploadDeps, { parentUuid, file, batch, row, quotaStop })
+					return await runUpload(defaultUploadDeps, { parentUuid, file, batch, row, quotaStop, origin })
 				}
 
 				return await withConvertedHeic(defaultHeicUploadDeps.convert, file, convertHeic, async prepared => {
@@ -597,7 +613,8 @@ async function uploadBatch(planned: readonly PlannedUpload[], parentUuid: string
 						file: withUploadName(prepared, entry?.rename),
 						batch,
 						counted: file.size,
-						quotaStop
+						quotaStop,
+						origin
 					})
 				})
 			} finally {

@@ -68,11 +68,22 @@ export interface Transfer {
 	revealable?: true
 	// A failed row's way to run again (features/transfers/lib/retry.ts), gone with the row.
 	retry?: TransferRetry
+	// When it failed on the network with a source to run again from; lib/autoRestart.ts restarts it once Filen is
+	// reachable again.
+	networkFailedAt?: number
 }
 
 // What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
-// made them, a converted HEIC) into the row's parentUuid, or the items a download saved.
-export type TransferRetry = { kind: "upload"; file: File } | { kind: "download"; items: DriveItem[] }
+// made them, a converted HEIC) into the row's parentUuid, or the items a download saved. `autoRestarted` marks the run
+// lib/autoRestart.ts started, which is not restarted again; it rides on the row's own payload, never on the shared
+// File or DriveItem (query-cache objects a later, unrelated transfer of the same item would inherit it from).
+export type TransferRetry =
+	{ kind: "upload"; file: File; autoRestarted?: true } | { kind: "download"; items: DriveItem[]; autoRestarted?: true }
+
+// How a re-run started: by lib/autoRestart.ts. A manual Retry passes none, so each manual attempt may restart once.
+export interface RetryOrigin {
+	autoRestarted: true
+}
 
 // One drive upload run as the listing it targets shows it: a plain pick or drop of files, or one
 // top-level directory of a directory upload (`directoryName`). Every transfer of the run holds the same
@@ -535,6 +546,8 @@ export interface RunFileFailure {
 	parentUuid: string | null
 	// What its row retries from.
 	file?: File
+	// When it failed on the network (Transfer["networkFailedAt"]).
+	networkFailedAt?: number
 }
 
 // One event of the desktop app's native transfers (nativeTransfers.ts), applied in one update: rows main no longer lists
@@ -597,8 +610,10 @@ export interface TransfersStore {
 	settle: (id: string, status: TerminalStatus, error?: ErrorDTO) => void
 	// `name` renames the row too, for a job whose item came out under another name than it asked for.
 	setItem: (id: string, item: DriveItem, name?: string) => void
-	// Keeps what a failed row retries from on it.
-	setRetry: (id: string, retry: TransferRetry) => void
+	// Keeps what a failed row retries from on it, and when it failed on the network (Transfer["networkFailedAt"]).
+	setRetry: (id: string, retry: TransferRetry, networkFailedAt?: number) => void
+	// Drops networkFailedAt from these rows in one update.
+	clearNetworkFailed: (ids: ReadonlySet<string>) => void
 	remove: (id: string) => void
 	// remove for many rows in one update.
 	removeMany: (ids: ReadonlySet<string>) => void
@@ -1373,7 +1388,7 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 	setItem: (id, item, name) => {
 		set(state => setItemState(state, id, item, name))
 	},
-	setRetry: (id, retry) => {
+	setRetry: (id, retry, networkFailedAt) => {
 		set(state => {
 			const draft = new RowsDraft(state.transfers)
 			const position = draft.position(id)
@@ -1383,9 +1398,30 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 				return state
 			}
 
-			draft.replace(position, { ...target, retry })
+			draft.replace(position, { ...target, retry, ...(networkFailedAt === undefined ? {} : { networkFailedAt }) })
 
 			return draft.result()
+		})
+	},
+	clearNetworkFailed: ids => {
+		set(state => {
+			const draft = new RowsDraft(state.transfers)
+
+			for (const id of ids) {
+				const position = draft.position(id)
+				const target = draft.rows[position]
+
+				if (target?.networkFailedAt === undefined) {
+					continue
+				}
+
+				const next = { ...target }
+
+				delete next.networkFailedAt
+				draft.replace(position, next)
+			}
+
+			return draft.changed ? draft.result() : state
 		})
 	},
 	remove: id => {
@@ -1594,7 +1630,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 					startedAt: file.startedAt,
 					...(error === undefined ? {} : { error }),
 					...(batch === undefined ? {} : { batch: batch.ref }),
-					...(failure.file === undefined ? {} : { retry: { kind: "upload" as const, file: failure.file } })
+					...(failure.file === undefined ? {} : { retry: { kind: "upload" as const, file: failure.file } }),
+					...(failure.file === undefined || failure.networkFailedAt === undefined
+						? {}
+						: { networkFailedAt: failure.networkFailedAt })
 				})
 
 				evicted = draft.capFinished()

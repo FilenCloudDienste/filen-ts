@@ -15,7 +15,7 @@ import {
 	type SaveTarget,
 	type FsaSaveTarget
 } from "@/features/drive/lib/saveDownload"
-import { useTransfersStore, type TransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { useTransfersStore, type RetryOrigin, type TransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure, toastDownloadFailed, type DownloadOutcome } from "@/features/transfers/lib/settle"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 
@@ -46,7 +46,7 @@ export interface RunZipDownloadDeps {
 // runOp/asErrorDTO.
 export async function runZipDownload(
 	deps: RunZipDownloadDeps,
-	args: { items: DriveItem[]; suggestedName: string }
+	args: { items: DriveItem[]; suggestedName: string; origin?: RetryOrigin | undefined }
 ): Promise<DownloadOutcome> {
 	const { items, suggestedName } = args
 	const id = crypto.randomUUID()
@@ -85,7 +85,7 @@ export async function runZipDownload(
 	} catch (e) {
 		const dto = asErrorDTO(e)
 
-		if (settleTransferFailure(deps.store, id, dto, { kind: "download", items })) {
+		if (settleTransferFailure(deps.store, id, dto, { kind: "download", items, ...args.origin })) {
 			return { status: "success" }
 		}
 
@@ -145,13 +145,14 @@ function resolveSuggestedZipName(items: DriveItem[]): string {
 // VoidActionOutcome, so a picker-cancel is indistinguishable from a real completed zip here too — this
 // never claims success on the toast, the transfer row (the browser's download manager on the sw path)
 // is already that signal.
-export async function startZipDownload(items: DriveItem[]): Promise<void> {
+// `origin` is how a re-run started (retryActions.ts).
+export async function startZipDownload(items: DriveItem[], origin?: RetryOrigin): Promise<void> {
 	if (items.length === 0) {
 		return
 	}
 
 	const suggestedName = resolveSuggestedZipName(items)
-	const outcome = await runZipDownload(defaultZipDownloadDeps, { items, suggestedName })
+	const outcome = await runZipDownload(defaultZipDownloadDeps, { items, suggestedName, origin })
 
 	if (outcome.status === "error") {
 		toastDownloadFailed(suggestedName, outcome)

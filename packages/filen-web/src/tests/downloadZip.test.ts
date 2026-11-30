@@ -415,6 +415,20 @@ describe("runZipDownload (injected deps, save-download mocked)", () => {
 		expect(h.settle).toHaveBeenCalledWith(expect.any(String), "error", dto)
 	})
 
+	it("keeps a re-run's origin on its failed row's payload", async () => {
+		const h = makeHarness()
+		const setRetry = vi.fn()
+		const items = [dirItem()]
+		h.downloadZip.mockRejectedValue(sdkDto("Reqwest"))
+
+		await runZipDownload(
+			{ ...h.deps, store: { ...h.deps.store, setRetry } },
+			{ items, suggestedName: "Documents.zip", origin: { autoRestarted: true } }
+		)
+
+		expect(setRetry.mock.calls[0]?.slice(1)).toEqual([{ kind: "download", items, autoRestarted: true }, undefined])
+	})
+
 	// narrowToSdkItems' throw (a nested sharedDirectory with no sharingRole) happens synchronously
 	// inside the same try this catches every other downloadZip failure with — settling a clean error
 	// outcome, never calling downloadZip with a bare, wrongly-dispatched Dir.
