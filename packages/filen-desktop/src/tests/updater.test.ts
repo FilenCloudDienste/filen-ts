@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { Logger, UpdateCheckResult } from "electron-updater"
+import type { Logger, ProgressInfo, UpdateCheckResult, UpdateInfo } from "electron-updater"
 import { CancellationToken } from "electron-updater/out/types.js"
 import {
 	type NativeUpdaterEvents,
@@ -27,8 +27,9 @@ describe("shouldCheckForUpdate", () => {
 		expect(shouldCheckForUpdate({ checking: true, ready: null })).toBe(false)
 	})
 
-	it("stops once an update waits for a restart", () => {
-		expect(shouldCheckForUpdate({ checking: false, ready: "4.0.1" })).toBe(false)
+	it("checks while an update waits, never while a check runs", () => {
+		expect(shouldCheckForUpdate({ checking: false, ready: "4.0.1" })).toBe(true)
+		expect(shouldCheckForUpdate({ checking: true, ready: "4.0.1" })).toBe(false)
 	})
 })
 
@@ -113,7 +114,16 @@ describe("stallWatch", () => {
 	})
 })
 
-type CheckResult = Pick<UpdateCheckResult, "downloadPromise" | "cancellationToken"> | null
+type CheckResult = Pick<UpdateCheckResult, "isUpdateAvailable" | "updateInfo" | "downloadPromise" | "cancellationToken"> | null
+
+function info(version: string): UpdateInfo {
+	return { version, files: [], path: "", sha512: "", releaseDate: "" }
+}
+
+// What electron-updater's check resolves with when it found `version`; its download is started with autoDownload.
+function available(version: string, rest: Pick<UpdateCheckResult, "downloadPromise" | "cancellationToken"> = {}): CheckResult {
+	return { isUpdateAvailable: true, updateInfo: info(version), ...rest }
+}
 
 // Holds what AppUpdater holds: while a check is pending, checkForUpdates hands back that same promise ("Checking for
 // update (already in progress)"), and while a download is pending, a later check's result carries that same download
@@ -125,6 +135,8 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	feed: string | null = null
 	// Checks started afresh, not the calls that joined a pending one.
 	checks = 0
+	// downloadUpdate calls (a download without autoDownload).
+	downloads = 0
 	installs = 0
 	// What the next check resolves with; a check without one waits on a request that never answers.
 	nextCheck: (() => Promise<CheckResult>) | null = null
@@ -132,6 +144,8 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	onInstall: (() => void) | null = null
 	private pending: Promise<CheckResult> | null = null
 	private downloading: Promise<string[]> | null = null
+	// The download a check without autoDownload found, started by downloadUpdate.
+	private offered: Promise<string[]> | null = null
 	private readonly inFlight = new Set<(error: Error) => void>()
 
 	setFeedURL(options: { provider: "generic"; url: string }): void {
@@ -165,24 +179,28 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 		this.nextCheck = null
 
 		const check = (next === null ? this.request<CheckResult>() : next()).then(result => {
-			const download = result?.downloadPromise
+			if (result === null) {
+				return result
+			}
+
+			// Emitted for an available update whether or not it downloads.
+			if (result.isUpdateAvailable) {
+				this.emit("update-available", result.updateInfo)
+			}
+
+			const download = result.downloadPromise
 
 			if (download === undefined || download === null) {
 				return result
 			}
 
-			if (this.downloading !== null) {
-				return { ...result, downloadPromise: this.downloading }
+			if (!this.autoDownload) {
+				this.offered = download
+
+				return { ...result, downloadPromise: null }
 			}
 
-			const tracked = download.finally(() => {
-				this.downloading = null
-			})
-
-			tracked.catch(() => undefined)
-			this.downloading = tracked
-
-			return { ...result, downloadPromise: tracked }
+			return { ...result, downloadPromise: this.track(download) }
 		})
 
 		const pending = check.finally(() => {
@@ -192,6 +210,37 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 		this.pending = pending
 
 		return pending
+	}
+
+	downloadUpdate(cancellationToken?: CancellationToken): Promise<string[]> {
+		this.downloads += 1
+
+		const offered = this.offered
+
+		this.offered = null
+
+		return this.track(offered ?? (cancellationToken ?? new CancellationToken()).createPromise<string[]>(() => undefined))
+	}
+
+	private track(download: Promise<string[]>): Promise<string[]> {
+		if (this.downloading !== null) {
+			return this.downloading
+		}
+
+		const tracked = download.finally(() => {
+			this.downloading = null
+		})
+
+		tracked.catch(() => undefined)
+		this.downloading = tracked
+
+		return tracked
+	}
+
+	progress(percent: number): void {
+		const progress: ProgressInfo = { percent, bytesPerSecond: 0, delta: 0, total: 100, transferred: percent }
+
+		this.emit("download-progress", progress)
 	}
 
 	quitAndInstall(): void {
@@ -211,6 +260,9 @@ interface Harness {
 	warnings: string[]
 	onReady: ReturnType<typeof vi.fn<(version: string) => void>>
 	onInstallFailed: ReturnType<typeof vi.fn<() => void>>
+	onChange: ReturnType<typeof vi.fn<() => void>>
+	// What deps.now() returns.
+	time: number
 }
 
 function harness(options: { mac?: boolean; testFeed?: string | null } = {}): Harness {
@@ -218,12 +270,15 @@ function harness(options: { mac?: boolean; testFeed?: string | null } = {}): Har
 	const warnings: string[] = []
 	const onReady = vi.fn<(version: string) => void>()
 	const onInstallFailed = vi.fn<() => void>()
+	const onChange = vi.fn<() => void>()
 	const result: Harness = {
 		engine,
 		native: null,
 		warnings,
 		onReady,
 		onInstallFailed,
+		onChange,
+		time: 1000,
 		deps: {
 			log: {
 				info: () => undefined,
@@ -239,8 +294,10 @@ function harness(options: { mac?: boolean; testFeed?: string | null } = {}): Har
 							result.native = events
 						}
 					: null,
+			now: () => result.time,
 			onReady,
-			onInstallFailed
+			onInstallFailed,
+			onChange
 		}
 	}
 
@@ -252,7 +309,7 @@ function downloadingCheck(engine: FakeEngine, version: string): { token: Cancell
 	const { promise, resolve } = Promise.withResolvers<string[]>()
 	const token = new CancellationToken()
 
-	engine.nextCheck = () => Promise.resolve({ downloadPromise: promise, cancellationToken: token })
+	engine.nextCheck = () => Promise.resolve(available(version, { downloadPromise: promise, cancellationToken: token }))
 
 	return {
 		token,
@@ -305,7 +362,10 @@ describe("startUpdater", () => {
 		function stalledDownload(): { token: CancellationToken; result: CheckResult } {
 			const token = new CancellationToken()
 
-			return { token, result: { cancellationToken: token, downloadPromise: token.createPromise<string[]>(() => undefined) } }
+			return {
+				token,
+				result: available("4.0.1", { cancellationToken: token, downloadPromise: token.createPromise<string[]>(() => undefined) })
+			}
 		}
 
 		const stalls = (h: Harness) => h.warnings.filter(line => line.includes("no progress for")).length
@@ -358,7 +418,7 @@ describe("startUpdater", () => {
 			const differential = h.engine.request<string[]>()
 
 			startUpdater(h.deps)
-			h.engine.nextCheck = () => Promise.resolve({ cancellationToken: token, downloadPromise: differential })
+			h.engine.nextCheck = () => Promise.resolve(available("4.0.1", { cancellationToken: token, downloadPromise: differential }))
 			await vi.advanceTimersByTimeAsync(UPDATE_FIRST_CHECK_DELAY_MS + UPDATE_STALL_MS)
 			expect(token.cancelled).toBe(true)
 			await expect(differential).rejects.toThrow("cancelled")
@@ -382,7 +442,7 @@ describe("startUpdater", () => {
 
 			for (let i = 0; i < 10; i++) {
 				await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS / 2)
-				h.engine.emit("download-progress", {})
+				h.engine.progress(i * 10)
 			}
 
 			download.finish()
@@ -484,6 +544,215 @@ describe("startUpdater", () => {
 			expect(h.onInstallFailed).toHaveBeenCalledOnce()
 			expect(updater.ready()).toBeNull()
 			expect(updater.install()).toBe(false)
+		})
+	})
+
+	describe("while an update waits", () => {
+		// 4.0.1 downloaded and ready, its check settled.
+		async function waiting(h: Harness) {
+			const updater = startUpdater(h.deps)
+			const download = downloadingCheck(h.engine, "4.0.1")
+
+			await vi.advanceTimersByTimeAsync(UPDATE_FIRST_CHECK_DELAY_MS)
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+
+			if (h.native !== null) {
+				h.native.downloaded()
+				await vi.advanceTimersByTimeAsync(0)
+			}
+
+			expect(updater.ready()).toBe("4.0.1")
+
+			return updater
+		}
+
+		it("keeps checking hourly while an update waits", async () => {
+			const h = harness()
+
+			await waiting(h)
+
+			let autoDownload: boolean | null = null
+
+			h.engine.nextCheck = () => {
+				autoDownload = h.engine.autoDownload
+
+				return Promise.resolve(available("4.0.1"))
+			}
+			await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
+			expect(h.engine.checks).toBe(2)
+			expect(autoDownload).toBe(false)
+		})
+
+		it("a re-check that finds the waiting version downloads nothing", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			const offered = vi.fn()
+
+			h.engine.on("update-available", offered)
+			downloadingCheck(h.engine, "4.0.1")
+			expect(await updater.checkNow()).toBe("ready")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(offered).toHaveBeenCalledOnce()
+			expect(h.engine.downloads).toBe(0)
+			expect(updater.ready()).toBe("4.0.1")
+			expect(updater.status().downloading).toBeNull()
+		})
+
+		it("a newer version replaces the waiting one", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+			const download = downloadingCheck(h.engine, "4.0.2")
+
+			h.onReady.mockClear()
+			expect(await updater.checkNow()).toBe("downloading")
+			expect(h.engine.downloads).toBe(1)
+			expect(updater.ready()).toBeNull()
+			expect(updater.status().downloading).toEqual({ version: "4.0.2", percent: 0 })
+			expect(h.engine.autoInstallOnAppQuit).toBe(false)
+
+			h.onChange.mockClear()
+			h.engine.progress(41.7)
+			expect(updater.status().downloading).toEqual({ version: "4.0.2", percent: 41 })
+			expect(h.onChange).toHaveBeenCalledOnce()
+			h.engine.progress(41.9)
+			expect(h.onChange).toHaveBeenCalledOnce()
+
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBe("4.0.2")
+			expect(updater.status().downloading).toBeNull()
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			expect(h.onReady).toHaveBeenCalledExactlyOnceWith("4.0.2")
+		})
+
+		it("install is refused while a newer version replaces the waiting one", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+
+			downloadingCheck(h.engine, "4.0.2")
+			await updater.checkNow()
+			expect(updater.install()).toBe(false)
+			expect(h.engine.installs).toBe(0)
+		})
+
+		it("on macOS a replacement keeps install-on-quit on so Squirrel takes the new download", async () => {
+			const h = harness({ mac: true })
+			const updater = await waiting(h)
+			const download = downloadingCheck(h.engine, "4.0.2")
+
+			expect(await updater.checkNow()).toBe("downloading")
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			expect(updater.ready()).toBeNull()
+			h.native?.downloaded()
+			expect(updater.ready()).toBe("4.0.2")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			expect(h.onReady).toHaveBeenLastCalledWith("4.0.2")
+		})
+
+		it("a feed that no longer offers the waiting version withdraws it", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+
+			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.1") })
+			expect(await updater.checkNow()).toBe("upToDate")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBeNull()
+			expect(h.engine.autoInstallOnAppQuit).toBe(false)
+			expect(h.warnings.some(line => line.includes("withdrawn"))).toBe(true)
+
+			// Stays off through later checks that find nothing, so the withdrawn installer never runs on quit.
+			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.1") })
+			await updater.checkNow()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.autoInstallOnAppQuit).toBe(false)
+		})
+
+		it("a macOS withdrawal keeps install-on-quit on, so the next download still reaches Squirrel", async () => {
+			const h = harness({ mac: true })
+			const updater = await waiting(h)
+
+			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.1") })
+			await updater.checkNow()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBeNull()
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+
+			const download = downloadingCheck(h.engine, "4.0.2")
+
+			expect(await updater.checkNow()).toBe("downloading")
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+			h.native?.downloaded()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBe("4.0.2")
+			expect(updater.status().checking).toBe(false)
+		})
+
+		it("a failed or stalled re-check keeps the waiting update", async () => {
+			const h = harness()
+			const updater = await waiting(h)
+
+			h.engine.nextCheck = () => Promise.reject(new Error("500"))
+			h.time = 5000
+			expect(await updater.checkNow()).toBe("failed")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBe("4.0.1")
+			expect(updater.status().lastCheck).toEqual({ at: 5000, ok: false })
+
+			// No answer: the watchdog ends it.
+			const stalled = updater.checkNow()
+
+			h.time = 9000
+			await vi.advanceTimersByTimeAsync(UPDATE_STALL_MS)
+			expect(await stalled).toBe("failed")
+			expect(updater.ready()).toBe("4.0.1")
+			expect(h.engine.autoInstallOnAppQuit).toBe(true)
+			expect(updater.status().lastCheck).toEqual({ at: 9000, ok: false })
+		})
+
+		it("records the last successful check", async () => {
+			const h = harness()
+			const updater = startUpdater(h.deps)
+
+			expect(updater.status()).toEqual({ ready: null, checking: false, downloading: null, lastCheck: null })
+			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.0") })
+			expect(await updater.checkNow()).toBe("upToDate")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.status().lastCheck).toEqual({ at: 1000, ok: true })
+			expect(updater.status().checking).toBe(false)
+		})
+
+		it("checkNow joins a running check and reports its outcome", async () => {
+			const h = harness()
+			const updater = startUpdater(h.deps)
+			const answer = Promise.withResolvers<CheckResult>()
+
+			h.engine.nextCheck = () => answer.promise
+
+			const first = updater.checkNow()
+			const second = updater.checkNow()
+
+			expect(updater.status().checking).toBe(true)
+			answer.resolve(null)
+			expect(await first).toBe("upToDate")
+			expect(await second).toBe("upToDate")
+			expect(h.engine.checks).toBe(1)
+
+			await vi.advanceTimersByTimeAsync(0)
+
+			const download = downloadingCheck(h.engine, "4.0.1")
+
+			expect(await updater.checkNow()).toBe("downloading")
+			expect(updater.status().downloading).toEqual({ version: "4.0.1", percent: 0 })
+			expect(updater.ready()).toBeNull()
+			download.finish()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.ready()).toBe("4.0.1")
 		})
 	})
 

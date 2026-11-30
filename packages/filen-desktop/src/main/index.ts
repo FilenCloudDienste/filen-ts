@@ -2986,6 +2986,8 @@ if (!instanceLock.held) {
 									squirrel.on("error", events.error)
 								}
 							: null,
+					now: Date.now,
+					onChange: () => undefined,
 					onReady: version => {
 						info(`updater: ${version} is ready to install`)
 

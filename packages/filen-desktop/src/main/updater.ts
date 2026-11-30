@@ -1,4 +1,4 @@
-import type { Logger, UpdateCheckResult, UpdateDownloadedEvent } from "electron-updater"
+import type { CancellationToken, Logger, ProgressInfo, UpdateCheckResult, UpdateDownloadedEvent, UpdateInfo } from "electron-updater"
 import { errorMessage } from "./atomicFile.ts"
 
 // The first check waits a little, so it never competes with startup; later ones run on an interval.
@@ -22,10 +22,21 @@ export interface UpdateCheckState {
 	ready: string | null
 }
 
-// A check while one runs would race it, and once an update is downloaded nothing newer is fetched until it installs
-// (a newer release is picked up by the check after the restart).
+// A check while one runs would race it. A downloaded update waiting for a restart is checked too: a newer release
+// replaces it, and one the feed no longer offers is withdrawn.
 export function shouldCheckForUpdate(state: UpdateCheckState): boolean {
-	return !state.checking && state.ready === null
+	return !state.checking
+}
+
+export type UpdateCheckOutcome = "upToDate" | "downloading" | "ready" | "failed"
+
+export interface UpdateStatus {
+	ready: string | null
+	checking: boolean
+	// A download in flight (fresh or a replacement): its version and whole percent.
+	downloading: { version: string; percent: number } | null
+	// The last check that settled: when, and whether it reached the feed.
+	lastCheck: { at: number; ok: boolean } | null
 }
 
 export interface UpdaterLog {
@@ -36,6 +47,9 @@ export interface UpdaterLog {
 export interface Updater {
 	// The downloaded version waiting for a restart, if any.
 	ready(): string | null
+	status(): UpdateStatus
+	// Joins a running check, else starts one; resolves when the manifest check settles (not the download).
+	checkNow(): Promise<UpdateCheckOutcome>
 	// Starts the downloaded update's installer and quits, relaunching after. False when there is nothing to install. An
 	// installer that then fails to start (Windows: a declined elevation; macOS: Squirrel's error) is reported through
 	// onInstallFailed, and the app keeps running.
@@ -49,9 +63,13 @@ export interface UpdaterEngine {
 	autoInstallOnAppQuit: boolean
 	setFeedURL(options: { provider: "generic"; url: string }): void
 	on(event: "error", listener: (error: Error) => void): unknown
-	on(event: "checking-for-update" | "update-available" | "download-progress", listener: () => void): unknown
+	on(event: "checking-for-update", listener: () => void): unknown
+	on(event: "update-available", listener: (info: UpdateInfo) => void): unknown
+	on(event: "download-progress", listener: (info: ProgressInfo) => void): unknown
 	on(event: "update-downloaded", listener: (event: UpdateDownloadedEvent) => void): unknown
-	checkForUpdates(): Promise<Pick<UpdateCheckResult, "downloadPromise" | "cancellationToken"> | null>
+	checkForUpdates(): Promise<Pick<UpdateCheckResult, "isUpdateAvailable" | "updateInfo" | "downloadPromise" | "cancellationToken"> | null>
+	// The download a check without autoDownload found.
+	downloadUpdate(cancellationToken?: CancellationToken): Promise<string[]>
 	// Fails and aborts every request in flight (patches/electron-updater@6.8.11.patch).
 	abortRequests(): void
 	quitAndInstall(isSilent: boolean, isForceRunAfter: boolean): void
@@ -69,6 +87,9 @@ export interface UpdaterDeps {
 	// macOS: subscribes to Squirrel.Mac (Electron's autoUpdater). electron-updater reports a download before Squirrel
 	// has fetched and verified it, and only Squirrel installs; null elsewhere.
 	native: ((events: NativeUpdaterEvents) => void) | null
+	now(): number
+	// Whenever status() changes; a download's progress only when its whole percent does.
+	onChange(): void
 	onReady(version: string): void
 	// An install that was started did not go ahead: the app keeps running.
 	onInstallFailed(): void
@@ -158,6 +179,12 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	let announce: string | null = null
 	// Ends the running check, set while one runs.
 	let cancelCheck: (() => void) | null = null
+	// The running check's outcome, set while one runs.
+	let phase: PromiseWithResolvers<UpdateCheckOutcome> | null = null
+	let downloading: UpdateStatus["downloading"] = null
+	let lastCheck: UpdateStatus["lastCheck"] = null
+	// Outside macOS: the waiting update was withdrawn, so its installer must not run on quit until another is ready.
+	let withdrawn = false
 	const stall = stallWatch(UPDATE_STALL_MS, () => {
 		log.warn(`updater: no progress for ${String(UPDATE_STALL_MS / 1000)} s, cancelling the check`)
 		cancelCheck?.()
@@ -174,8 +201,21 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		}
 	}
 
+	function startDownloading(version: string): void {
+		downloading = { version, percent: 0 }
+		deps.onChange()
+	}
+
 	function markReady(version: string): void {
 		state.ready = version
+		downloading = null
+		withdrawn = false
+
+		if (loaded !== null) {
+			loaded.autoInstallOnAppQuit = true
+		}
+
+		deps.onChange()
 
 		// Announced once the check that found it settled: an install started from onReady (the test feed's, at once)
 		// then fails as an install, never as the check's error.
@@ -213,8 +253,24 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		}
 
 		engine.on("checking-for-update", stall.progress)
-		engine.on("update-available", stall.progress)
-		engine.on("download-progress", stall.progress)
+		engine.on("update-available", info => {
+			stall.progress()
+
+			// Without autoDownload the check found the waiting version or a replacement, which the check downloads.
+			if (engine.autoDownload) {
+				startDownloading(info.version)
+			}
+		})
+		engine.on("download-progress", info => {
+			stall.progress()
+
+			const percent = Math.floor(info.percent)
+
+			if (downloading !== null && downloading.percent !== percent) {
+				downloading = { version: downloading.version, percent }
+				deps.onChange()
+			}
+		})
 		engine.on("update-downloaded", info => {
 			// What follows works on the local file (the signature check, Squirrel's fetch) and reports no progress.
 			stall.disarm()
@@ -249,6 +305,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 				settleSquirrel()
 				// Nothing installs until a later check hands the download to Squirrel again.
 				state.ready = null
+				deps.onChange()
 				installFailed(error.message)
 			}
 		})
@@ -289,12 +346,35 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		}
 	}
 
-	async function check(): Promise<void> {
-		if (!shouldCheckForUpdate(state)) {
-			return
+	function check(): Promise<UpdateCheckOutcome> {
+		if (phase !== null && !shouldCheckForUpdate(state)) {
+			return phase.promise
 		}
 
+		const current = Promise.withResolvers<UpdateCheckOutcome>()
+
+		phase = current
 		state.checking = true
+		deps.onChange()
+		void run(current)
+
+		return current.promise
+	}
+
+	async function run(current: PromiseWithResolvers<UpdateCheckOutcome>): Promise<void> {
+		let settled = false
+
+		// Once the manifest check settled: what it found, and when.
+		function settle(outcome: UpdateCheckOutcome): void {
+			if (settled) {
+				return
+			}
+
+			settled = true
+			lastCheck = { at: deps.now(), ok: outcome !== "failed" }
+			current.resolve(outcome)
+			deps.onChange()
+		}
 
 		// The watchdog ends the check at once, cancels its download through electron-updater's own token (the download's
 		// promise rejects and its partial file is removed), and fails every request the engine has in flight
@@ -317,7 +397,45 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 		try {
 			engine = await loading
+
+			const waiting = state.ready
+
+			// A waiting update is only replaced by a newer version, never fetched again.
+			engine.autoDownload = waiting === null
 			result = await Promise.race([engine.checkForUpdates(), stalled.promise])
+
+			if (result !== null && waiting !== null && state.ready === waiting) {
+				if (!result.isUpdateAvailable) {
+					state.ready = null
+
+					// macOS: MacUpdater hands a later download to Squirrel only while the flag is on, so it stays; Squirrel
+					// may still install the copy it staged on quit.
+					if (deps.native === null) {
+						withdrawn = true
+						engine.autoInstallOnAppQuit = false
+						log.warn(`updater: ${waiting} was withdrawn from the feed`)
+					} else {
+						log.warn(`updater: ${waiting} was withdrawn from the feed; Squirrel may still install it on quit`)
+					}
+
+					deps.onChange()
+				} else if (result.updateInfo.version !== waiting) {
+					state.ready = null
+
+					// electron-updater keeps one installer file for every version, so the waiting one is deleted once the
+					// newer one downloads: a replacement that then fails leaves nothing to install, and a later quit only
+					// logs "No update filepath". Outside macOS nothing installs on quit meanwhile; MacUpdater hands the
+					// download to Squirrel only while the flag is on.
+					if (deps.native === null) {
+						engine.autoInstallOnAppQuit = false
+					}
+
+					startDownloading(result.updateInfo.version)
+					result = { ...result, downloadPromise: engine.downloadUpdate(result.cancellationToken) }
+				}
+			}
+
+			settle(result?.downloadPromise ? "downloading" : state.ready === null ? "upToDate" : "ready")
 
 			// Held until the download settles, so the next interval never starts a second one.
 			await Promise.race([result?.downloadPromise, stalled.promise])
@@ -327,9 +445,18 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			settleSquirrel()
 			log.warn(`updater: check failed: ${errorMessage(error)}`)
 		} finally {
+			settle("failed")
 			cancelCheck = null
 			stall.disarm()
 			state.checking = false
+			phase = null
+			downloading = null
+
+			if (engine !== null) {
+				engine.autoInstallOnAppQuit = !withdrawn
+			}
+
+			deps.onChange()
 
 			const version = announce
 
@@ -353,6 +480,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 	return {
 		ready: () => state.ready,
+		status: () => ({ ready: state.ready, checking: state.checking, downloading, lastCheck }),
+		checkNow: check,
 		install: () => {
 			const updater = loaded
 
