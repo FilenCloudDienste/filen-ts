@@ -106,6 +106,8 @@ function executable(names: readonly string[], options: OpenCopyOptions): string 
 // The OS's text for a refused open can name the path: only this code reaches the page.
 const OPEN_REFUSED = failed("unknown", "openPathRefused")
 
+const SIGNED_OUT = failed("unauthenticated", "signed out")
+
 // Resolves with the row's settle; a refused start answers at once.
 async function download(deps: OpenCopyDeps, item: DesktopOpenItem, target: string): Promise<DesktopTransferResult<null>> {
 	let settled: (settle: DownloadSettle) => void = () => undefined
@@ -147,12 +149,14 @@ async function download(deps: OpenCopyDeps, item: DesktopOpenItem, target: strin
 
 // Reopens the user's live copy of `item.uuid` (an unsynced change included), else downloads a fresh one, records it
 // (watching when it can be saved back) and opens it. The journal must take the entry first: a copy whose saves could
-// not be followed is never opened.
+// not be followed is never opened. `signedIn` (never from the page) turns false once the user signed out meanwhile:
+// nothing is then recorded or opened, and a fresh copy goes.
 export async function openCopy(
 	deps: OpenCopyDeps,
 	userId: string,
 	item: DesktopOpenItem,
-	options: OpenCopyOptions = {}
+	options: OpenCopyOptions = {},
+	signedIn: () => boolean = () => true
 ): Promise<DesktopTransferResult<JournalEntry>> {
 	const { journal } = deps
 	const remove = (id: string) =>
@@ -199,6 +203,10 @@ export async function openCopy(
 
 		if (asked !== null) {
 			return notConfirmed(asked)
+		}
+
+		if (!signedIn()) {
+			return SIGNED_OUT
 		}
 
 		// A refusal keeps the copy: it may hold an edit not uploaded yet.
@@ -255,6 +263,12 @@ export async function openCopy(
 		return failed("localMissing", "the copy is gone")
 	}
 
+	if (!signedIn()) {
+		await deps.temp.deleteNow(id)
+
+		return SIGNED_OUT
+	}
+
 	const entry: JournalEntry = {
 		id,
 		userId,
@@ -277,6 +291,14 @@ export async function openCopy(
 		await deps.temp.deleteNow(id)
 
 		return failed("unknown", errorCode(error))
+	}
+
+	// Signed out while the entry was written: it goes again, the app never sees the copy.
+	if (!signedIn()) {
+		await remove(id)
+		await deps.temp.deleteNow(id)
+
+		return SIGNED_OUT
 	}
 
 	const refused = await deps.openPath(target)

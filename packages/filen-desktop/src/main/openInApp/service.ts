@@ -288,6 +288,10 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	let sweeping: Promise<void> | null = null
 	// A resume running per user.
 	const resuming = new Map<string, Promise<void>>()
+	// Sign-outs so far: an open that saw another count ends without recording or opening anything.
+	let signOuts = 0
+	// Opens running per user: a sign-out's release waits for them before it reads the entries.
+	const inFlight = new Map<string, Set<Promise<unknown>>>()
 
 	const fold = deps.platform === "linux" ? (name: string) => name.normalize("NFC") : (name: string) => name.normalize("NFC").toLowerCase()
 
@@ -1307,6 +1311,9 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	async function release(userId: string): Promise<void> {
+		// Opens still running end first (none records or opens anything after the sign-out): their entries are read below.
+		await Promise.allSettled([...(inFlight.get(userId) ?? [])])
+
 		if (journal.status() === "unreadable" && !(await journal.reload())) {
 			log.warn("open-in-app: journal unreadable at sign-out; the copies stay until it reads")
 
@@ -1375,8 +1382,16 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	return {
-		open: (item, options = {}) =>
-			forUser(async userId => {
+		open: (item, options = {}) => {
+			// A sign-out from here on ends the open: nothing is recorded, opened or watched after it.
+			const epoch = signOuts
+			const signedInStill = () => epoch === signOuts
+
+			return forUser(async userId => {
+				if (!signedInStill()) {
+					return UNAUTHENTICATED
+				}
+
 				// By lineage: an open of the version a save just made and one of the version before it never race.
 				const key = `${userId}\n${item.stableUuid ?? item.uuid}`
 				const run = (opening.get(key) ?? Promise.resolve()).then(async () => {
@@ -1388,17 +1403,26 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 							.map(entry => lives.get(entry.id)?.queue(() => Promise.resolve()))
 					)
 
-					return openCopy(deps, userId, item, options)
+					return openCopy(deps, userId, item, options, signedInStill)
 				})
 				const tail = run.then(
 					() => undefined,
 					() => undefined
 				)
+				const userOpens = inFlight.get(userId) ?? new Set<Promise<unknown>>()
 
 				opening.set(key, tail)
+				userOpens.add(tail)
+				inFlight.set(userId, userOpens)
 				void tail.then(() => {
 					if (opening.get(key) === tail) {
 						opening.delete(key)
+					}
+
+					userOpens.delete(tail)
+
+					if (userOpens.size === 0 && inFlight.get(userId) === userOpens) {
+						inFlight.delete(userId)
 					}
 				})
 
@@ -1406,6 +1430,10 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 				if (!result.ok) {
 					return result
+				}
+
+				if (!signedInStill()) {
+					return UNAUTHENTICATED
 				}
 
 				let entry = result.value
@@ -1419,7 +1447,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				void sweepOnce(userId)
 
 				return { ok: true, value: { watching: (lives.get(entry.id)?.watcher ?? null) !== null } }
-			}),
+			})
+		},
 		// One at a time per user (startup and a session change can ask together): a second call waits for the running one.
 		resume: async userId => {
 			if (userId === null) {
@@ -1482,6 +1511,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			return count === 0 || deps.dialogs.confirmSignOut(count)
 		},
 		signedOut: userId => {
+			signOuts++
+
 			for (const live of [...lives.values()]) {
 				if (live.userId === userId) {
 					close(live)

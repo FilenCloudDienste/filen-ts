@@ -1266,6 +1266,74 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(context.entries.get(entry.id)).toMatchObject({ state: "ask", attention: { kind: "fileGone" } })
 	})
 
+	test("an open whose download settles after sign-out records, opens and watches nothing", async () => {
+		const context = await resumed(setup())
+		const deleteNow = vi.spyOn(context.deps.temp, "deleteNow")
+		let settle = () => undefined as void
+
+		context.startDownload.mockImplementationOnce(request => {
+			const { destination, watch } = request
+
+			if (destination.kind === "exact" && watch !== undefined) {
+				settle = () => {
+					context.files.set(destination.path, OPENED)
+					watch.onSettled({ id: "row", outcome: "done", path: destination.path })
+				}
+			}
+
+			return Promise.resolve({ ok: true, value: { status: "started", ids: ["row"] } })
+		})
+
+		const opening = context.service.open({
+			uuid: UUID,
+			stableUuid: STABLE,
+			name: "report.docx",
+			size: 5,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${UUID}"}` },
+			writable: true
+		})
+
+		await context.flush()
+
+		const released = context.service.signedOut(USER)()
+
+		settle()
+		expect(await opening).toMatchObject({ ok: false, error: { code: "unauthenticated" } })
+		await released
+		expect(context.deps.openPath).not.toHaveBeenCalled()
+		expect(context.entries.size).toBe(0)
+		expect(deleteNow).toHaveBeenCalledTimes(1)
+		expect(context.live()).toHaveLength(0)
+	})
+
+	test("an open whose entry is being written as the user signs out is removed before its copy is opened", async () => {
+		const context = await resumed(setup())
+		const deleteNow = vi.spyOn(context.deps.temp, "deleteNow")
+
+		context.hold()
+
+		const opening = context.service.open({
+			uuid: UUID,
+			stableUuid: STABLE,
+			name: "report.docx",
+			size: 5,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${UUID}"}` },
+			writable: true
+		})
+
+		await context.flush()
+
+		const released = context.service.signedOut(USER)()
+
+		context.release()
+		expect(await opening).toMatchObject({ ok: false, error: { code: "unauthenticated" } })
+		await released
+		expect(context.deps.openPath).not.toHaveBeenCalled()
+		expect(context.entries.size).toBe(0)
+		expect(deleteNow).toHaveBeenCalledTimes(1)
+		expect(context.live()).toHaveLength(0)
+	})
+
 	test("sign-out moves unsynced copies to Filen unsaved edits in Downloads", async () => {
 		const unsaved = entryOf({ state: "waiting" })
 		const clean = entryOf({ id: "e2", sessionId: "e2", path: copyPath("s-abc001") })
