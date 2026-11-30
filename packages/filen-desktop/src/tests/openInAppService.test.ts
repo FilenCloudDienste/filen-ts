@@ -827,6 +827,27 @@ describe("open in app: saving copies back", () => {
 		expect(context.entries.get("e1")).toMatchObject({ state: "watching", attention: null, uuid: HEAD })
 	})
 
+	test("a copy the app holds while it uploads is read once more after the debounce; only a repeat asks", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+
+		context.write(copyPath("s-abc000"), V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		context.uploads[0]?.settle({ outcome: "error", error: { code: "localInUse" } })
+		await context.flush()
+		expect(context.raise).not.toHaveBeenCalled()
+		expect(context.entries.get("e1")?.state).toBe("watching")
+
+		await context.advance(SAVE_DEBOUNCE_MS - 1)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+		await context.advance(1)
+		expect(context.startUpload).toHaveBeenCalledTimes(2)
+
+		context.uploads[1]?.settle({ outcome: "error", error: { code: "localDenied" } })
+		await context.flush()
+		expect(context.entries.get("e1")).toMatchObject({ state: "ask", attention: { kind: "refused" } })
+		expect(context.raise).toHaveBeenCalledWith(USER, "refused", "report.docx")
+	})
+
 	test("an offline save waits and uploads on the next network evidence or change, never on a timer", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")

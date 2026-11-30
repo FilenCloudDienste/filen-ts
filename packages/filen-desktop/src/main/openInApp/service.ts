@@ -134,6 +134,8 @@ interface Live {
 	gone: boolean
 	// The last lstat failed: tried once more after the next debounce.
 	retried: boolean
+	// The last upload could not read the copy (in use, denied): tried once more after the next debounce, a repeat asks.
+	uploadRetried: boolean
 	// Our last version's uuid is not known (not reported, or not written): the copy as uploaded. The next save adopts
 	// the head only when it is provably ours (our lineage, that size and modification time); otherwise it moved on.
 	follow: CopySnapshot | null
@@ -167,7 +169,7 @@ function isWaitError(error: DesktopTransferError): boolean {
 }
 
 // Where an upload's failure leaves the entry.
-type Failure = "recheck" | "wait" | "idle" | DesktopOpenAttentionKind
+type Failure = "recheck" | "retry" | "wait" | "idle" | DesktopOpenAttentionKind
 
 function uploadFailure(settle: UploadSettle): Failure {
 	if (settle.outcome === "cancelled") {
@@ -182,6 +184,11 @@ function uploadFailure(settle: UploadSettle): Failure {
 
 	if (isWaitError(error)) {
 		return "wait"
+	}
+
+	// The app held the copy while it was read (EBUSY, a sharing violation, EPERM): read again after the debounce.
+	if (error.code === "localInUse" || error.code === "localDenied") {
+		return "retry"
 	}
 
 	if (error.code === "storageFull" || error.kind === "MaxStorageReached") {
@@ -375,6 +382,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				saving: false,
 				gone: false,
 				retried: false,
+				uploadRetried: false,
 				follow: null,
 				rearmed: false,
 				unwatched: false,
@@ -775,6 +783,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const copy = returned ? "changed" : copyState(entry, snapshot)
 
 		if (copy === "unchanged" && !force) {
+			live.uploadRetried = false
+
 			if (entry.state === "waiting") {
 				await settled(entry, live, {})
 			}
@@ -871,6 +881,20 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		switch (failure) {
 			case "recheck":
 				void check(live)
+
+				return
+			case "retry":
+				if (live.uploadRetried) {
+					// A Retry from the user starts over with one more look of its own.
+					live.uploadRetried = false
+					await ask(entry, "refused")
+
+					return
+				}
+
+				live.uploadRetried = true
+				await change(entry.id, current => (current.state === "ask" ? {} : { state: restingState(live) }))
+				debounce(live)
 
 				return
 			case "wait":
@@ -981,6 +1005,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		row: UploadSettle
 	): Promise<void> {
 		const { uploadedUuid, uploadedStableUuid } = row
+
+		live.uploadRetried = false
 
 		if (mode === "version") {
 			if (uploadedStableUuid !== null && uploadedStableUuid !== entry.stableUuid) {
