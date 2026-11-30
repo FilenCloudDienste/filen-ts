@@ -245,7 +245,8 @@ async function failedTree(deps: ReconcileDeps, root: string, failure: Failure, g
 }
 
 // The root's decoded metadata on its item and root entry; undecryptable metadata keeps both.
-function updateRoot(db: OfflineDb, item: OfflineItemRow, entry: OfflineEntryRow, dir: Napi.Dir): void {
+function updateRoot(deps: ReconcileDeps, item: OfflineItemRow, entry: OfflineEntryRow, dir: Napi.Dir): void {
+	const { db } = deps
 	const row = rootDirRow(dir)
 
 	if (row === null) {
@@ -253,6 +254,7 @@ function updateRoot(db: OfflineDb, item: OfflineItemRow, entry: OfflineEntryRow,
 	}
 
 	const next: OfflineEntryRow = { ...row, present: entry.present }
+	let changed = false
 
 	db.transaction(() => {
 		if (db.item(item.uuid) === undefined) {
@@ -261,12 +263,18 @@ function updateRoot(db: OfflineDb, item: OfflineItemRow, entry: OfflineEntryRow,
 
 		if (!sameEntry(entry, next)) {
 			db.upsertEntries([next])
+			changed = true
 		}
 
 		if (item.name !== next.name || item.parentUuid !== next.parent) {
 			db.putItem({ ...item, name: next.name, parentUuid: next.parent })
+			changed = true
 		}
 	})
+
+	if (changed) {
+		deps.feed.touched()
+	}
 }
 
 // The listing target of a tree, after the root (and an own root's parent) checks of a full pass.
@@ -278,7 +286,7 @@ async function treeTarget(
 	sharedRoot: Napi.SharedRootDirsAndFiles | null
 ): Promise<Napi.AnyDirWithContext | "offline" | "skip"> {
 	const { deps } = pass
-	const { db, sync, signal } = deps
+	const { sync, signal } = deps
 	const root = item.uuid
 
 	if (item.scope === "shared") {
@@ -330,7 +338,7 @@ async function treeTarget(
 
 	const dir = found.value
 
-	updateRoot(db, item, entry, dir)
+	updateRoot(deps, item, entry, dir)
 
 	const parent = parentUuidOf(dir.parent)
 
@@ -494,6 +502,11 @@ async function listTree(
 
 	if (absorbed.size > 0) {
 		feed.removed({ roots: [...absorbed.keys()] })
+	}
+
+	// Renames, moves and re-roots change rows the uuid sets do not show.
+	if (changed.length > 0) {
+		feed.touched()
 	}
 
 	let stop: DesktopTransferError | null = null
@@ -743,6 +756,7 @@ async function keepFile(
 
 	if (row !== null) {
 		const next: OfflineEntryRow = { ...row, present: entry.present }
+		let changed = false
 
 		db.transaction(() => {
 			if (db.item(item.uuid) === undefined) {
@@ -751,12 +765,18 @@ async function keepFile(
 
 			if (!sameEntry(entry, next)) {
 				db.upsertEntries([next])
+				changed = true
 			}
 
 			if (item.name !== next.name) {
 				db.putItem({ ...item, name: next.name })
+				changed = true
 			}
 		})
+
+		if (changed) {
+			pass.deps.feed.touched()
+		}
 	}
 
 	if (!entry.present) {
@@ -846,6 +866,8 @@ async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow):
 	const row = standaloneRow(file, parent, file.stableUuid ?? null)
 	const next: OfflineEntryRow = row === null ? { ...entry, parent } : { ...row, present: entry.present }
 
+	let changed = false
+
 	// Alive elsewhere: its new parent is listed on the next touch.
 	db.transaction(() => {
 		if (db.item(item.uuid) === undefined) {
@@ -854,12 +876,18 @@ async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow):
 
 		if (!sameEntry(entry, next)) {
 			db.upsertEntries([next])
+			changed = true
 		}
 
 		if (item.parentUuid !== parent || item.name !== next.name) {
 			db.putItem({ ...item, parentUuid: parent, name: next.name })
+			changed = true
 		}
 	})
+
+	if (changed) {
+		deps.feed.touched()
+	}
 
 	return "done"
 }

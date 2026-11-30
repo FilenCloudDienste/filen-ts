@@ -66,6 +66,14 @@ export interface OfflineEngine {
 
 type MarkItem = NativeOpArgs<"offlineMark">["items"][number]
 
+// One registration of the socket listener; a connect read in flight belongs to it.
+interface Registration {
+	abort: AbortController
+	handle: Napi.ListenerHandle | null
+	connecting: boolean
+	connectAgain: boolean
+}
+
 // A row of a mark not settled yet.
 interface Mark {
 	item: MarkItem
@@ -204,14 +212,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	const stoppers = new Set<AbortController>()
 	// The socket listener (separate from the notifier's), registered while an item exists; `active` once its counters
 	// and timers are set up.
-	let listening: { abort: AbortController; handle: Napi.ListenerHandle | null } | null = null
+	let listening: Registration | null = null
 	let active = false
 	// The last drive message id followed, persisted at most every OFFLINE_ID_FLUSH_MS while dirty and on close.
 	let lastId: bigint | null = null
 	let idDirty = false
 	let flushTimer: ReturnType<typeof setTimeout> | null = null
-	let connecting = false
-	let connectAgain = false
 	const passOk = new Map<string, boolean>()
 	// Per tree, how often a job for it was queued or debounced: a pass records passOk only when it did not change.
 	const touchedCount = new Map<string, number>()
@@ -1426,11 +1432,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			scheduler.armShared(sharedAt)
 		}
 
-		if (listening !== null) {
+		register()
+	}
+
+	// Registers the listener when items exist and none is registered (also after a registration was rejected).
+	function register(): void {
+		if (!active || listening !== null || closing || store === null) {
 			return
 		}
 
-		const registration: { abort: AbortController; handle: Napi.ListenerHandle | null } = { abort: new AbortController(), handle: null }
+		const registration: Registration = { abort: new AbortController(), handle: null, connecting: false, connectAgain: false }
 
 		listening = registration
 		sync.addEventListener({ onEvent: event => onSocketEvent(registration, event) }, [...OFFLINE_EVENT_TYPES], {
@@ -1508,7 +1519,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	function onSocketEvent(registration: NonNullable<typeof listening>, event: Napi.SocketEvent): void {
+	function onSocketEvent(registration: Registration, event: Napi.SocketEvent): void {
 		if (listening !== registration || closing || store === null) {
 			return
 		}
@@ -1544,18 +1555,18 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 	// Every socket connect (and the replay on registration): one getLastEventIds. A counter that moved past the one
 	// followed means events were missed; one never followed is adopted as it is.
-	async function connected(registration: NonNullable<typeof listening>): Promise<void> {
-		if (connecting) {
-			connectAgain = true
+	async function connected(registration: Registration): Promise<void> {
+		if (registration.connecting) {
+			registration.connectAgain = true
 
 			return
 		}
 
-		connecting = true
+		registration.connecting = true
 
 		try {
 			do {
-				connectAgain = false
+				registration.connectAgain = false
 
 				let drive: bigint
 
@@ -1587,13 +1598,13 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				if (current.items().some(item => item.scope === "shared")) {
 					queue({ t: "shared", manual: false })
 				}
-			} while (connectAgain)
+			} while (registration.connectAgain)
 		} catch (error) {
 			if (isCorruptError(error)) {
 				resetStore()
 			}
 		} finally {
-			connecting = false
+			registration.connecting = false
 		}
 	}
 
@@ -1695,20 +1706,14 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 			const cut = entry.path.lastIndexOf("/")
 			const renamed = cut === -1 ? name : `${entry.path.slice(0, cut + 1)}${name}`
-			const rows: OfflineEntryRow[] = [{ ...entry, ...update, path: renamed }]
+
+			current.upsertEntries([{ ...entry, ...update, path: renamed }])
 
 			if (entry.kind === "directory") {
-				const prefix = `${entry.path}/`
-
-				for (const below of current.treeEntries(entry.root).values()) {
-					if (below.path.startsWith(prefix)) {
-						rows.push({ ...below, path: renamed + below.path.slice(entry.path.length) })
-					}
-				}
+				current.movePaths(entry.root, entry.path, entry.root, renamed)
 			}
-
-			current.upsertEntries(rows)
 		})
+		feed.touched()
 		postStatus()
 	}
 
@@ -1722,23 +1727,18 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		const path = into.path === "" ? entry.name : `${into.path}/${entry.name}`
-		const rows: OfflineEntryRow[] = [{ ...entry, root: into.root, parent: into.uuid, path }]
-
-		if (entry.kind === "directory") {
-			const prefix = `${entry.path}/`
-
-			for (const below of current.treeEntries(entry.root).values()) {
-				if (below.path.startsWith(prefix)) {
-					rows.push({ ...below, root: into.root, path: path + below.path.slice(entry.path.length) })
-				}
-			}
-		}
 
 		current.transaction(() => {
-			current.upsertEntries(rows)
+			current.upsertEntries([{ ...entry, root: into.root, parent: into.uuid, path }])
+
+			if (entry.kind === "directory") {
+				current.movePaths(entry.root, entry.path, into.root, path)
+			}
+
 			current.refreshItemTotals(entry.root)
 			current.refreshItemTotals(into.root)
 		})
+		feed.touched()
 	}
 
 	// Point queries only: a change next to a marked item costs nothing.
@@ -1892,6 +1892,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				return
 			}
 
+			register()
 			scheduler.resume()
 			queue({ t: "verify" })
 			queue({ t: "own" })
@@ -1900,6 +1901,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		retry: uuids => {
 			const items = read(current => uuids.flatMap(uuid => current.item(uuid) ?? []), [])
 
+			register()
 			scheduler.resume()
 
 			for (const item of items) {
@@ -1931,6 +1933,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			}, undefined)
 		},
 		resume: () => {
+			register()
 			scheduler.resume()
 		},
 		passOk: root => passOk.get(root) === true,

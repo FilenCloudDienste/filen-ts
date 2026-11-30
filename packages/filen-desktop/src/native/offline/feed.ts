@@ -24,6 +24,8 @@ export interface OfflineFeed {
 	// Everything the store holds, replacing what main has; deltas recorded before it are part of it.
 	snapshot(local: DesktopOfflineUuids): void
 	status(status: DesktopOfflineStatus): void
+	// Rows changed without a uuid set changing (a rename, a move, a re-root): an empty delta round tells main to re-read.
+	touched(): void
 	// Drops what waits and posts nothing from then on.
 	stop(): void
 }
@@ -58,6 +60,8 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 	let postedStatus: DesktopOfflineStatus | null = null
 	// A status differing from the last one posted waits.
 	let statusDirty = false
+	// Rows changed in place: a delta round is owed even with no uuids.
+	let rowsDirty = false
 	let timer: ReturnType<typeof setTimeout> | null = null
 	let stopped = false
 
@@ -89,7 +93,7 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 
 		const deltas = KINDS.some(kind => added[kind].size + removed[kind].size > 0)
 
-		if (deltas || statusDirty) {
+		if (deltas || statusDirty || rowsDirty) {
 			const adds = added
 			const removes = removed
 
@@ -142,6 +146,10 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 		post(message)
 		postedStatus = status
 		statusDirty = false
+
+		if (!isSnapshot) {
+			rowsDirty = false
+		}
 	}
 
 	function record(into: UuidSets, from: UuidSets, uuids: Partial<DesktopOfflineUuids>): void {
@@ -212,8 +220,15 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 				arm()
 			}
 		},
+		touched: () => {
+			if (!stopped) {
+				rowsDirty = true
+				arm()
+			}
+		},
 		stop: () => {
 			stopped = true
+			rowsDirty = false
 
 			if (timer !== null) {
 				clearTimeout(timer)

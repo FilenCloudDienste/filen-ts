@@ -11,8 +11,9 @@ import { type OfflineMetaKey, type OfflineScope, openOfflineDb } from "../native
 import { createOfflineEngine, type OfflineEngine } from "../native/offline/engine.ts"
 import { listingRows, rootDirRow, standaloneRow } from "../native/offline/entries.ts"
 import { parentUuidOf } from "../native/offline/events.ts"
+import type { OfflineFs } from "../native/offline/files.ts"
 import { OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
-import type { FromNative, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
+import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir } from "../shared/offlineLayout.ts"
 import { fakeSdk, sdkError } from "./nativeFakes.ts"
 import { FakeOfflineClient, listingOf, napiDir, napiFile, offlineSdk, REMOTE_ROOT, wasmFile, wasmRef } from "./offlineFakes.ts"
@@ -50,13 +51,13 @@ afterEach(async () => {
 	fs.rmSync(dir, { recursive: true, force: true })
 })
 
-function engine(): OfflineEngine {
+function engine(files: OfflineFs = fsp): OfflineEngine {
 	const created = createOfflineEngine({
 		sdk: offlineSdk,
 		sync,
 		transfers,
 		dir,
-		fs: fsp,
+		fs: files,
 		post: message => posts.push(message),
 		onAuthFailed: () => undefined,
 		now: () => Date.now(),
@@ -272,8 +273,8 @@ function seed(trees: TreeSeed[], standalone: FileSeed[] = [], meta: Partial<Reco
 }
 
 // An engine started on the seeded store, its listener registered.
-async function running(): Promise<OfflineEngine> {
-	const created = engine()
+async function running(files?: OfflineFs): Promise<OfflineEngine> {
+	const created = engine(files)
 
 	await created.start()
 	await until(() => sync.listeners.size === 1, "listener")
@@ -299,6 +300,14 @@ function newDir(name: string, parent = REMOTE_ROOT): Dir {
 
 function newFile(parent: string, name: string, options: { size?: number; stableUuid?: string } = {}): File {
 	return napiFile(randomUUID(), { parent, name, ...options })
+}
+
+function offlineMessages(from = 0): NativeOfflineMessage[] {
+	return posts.slice(from).filter((message): message is NativeOfflineMessage => message.t === "offline")
+}
+
+function uuidCount(message: NativeOfflineMessage): number {
+	return [message.added, message.removed].reduce((sum, side) => sum + side.files.length + side.directories.length + side.roots.length, 0)
 }
 
 function names(offline: OfflineEngine, uuid: string): string[] {
@@ -430,6 +439,69 @@ describe("change detection", () => {
 		expect(offline.list(root.uuid)?.find(entry => entry.uuid === sub.uuid)?.color).toBe("red")
 		expect(offline.list(sub.uuid)?.map(entry => entry.path)).toEqual(["T/b.txt"])
 		expect(offline.search("z.t", 10).map(entry => entry.uuid)).toEqual([a.uuid])
+	})
+
+	test("a rename posts one empty delta round so main re-reads", async () => {
+		const root = newDir("R")
+		const sub = newDir("S", root.uuid)
+		const deep = newDir("U", sub.uuid)
+		const b = newFile(deep.uuid, "b.txt")
+
+		seed([{ root, files: [{ file: b, path: "S/U/b.txt" }], dirs: [sub, { dir: deep, path: "S/U" }] }])
+
+		const offline = await running()
+
+		await advance(1_000)
+
+		const from = posts.length
+
+		sync.emit(
+			drive(1n, { tag: "FolderMetadataChanged", inner: [{ uuid: sub.uuid, meta: { tag: "Decoded", inner: [{ name: "S2" }] } }] })
+		)
+		await advance(1_000)
+
+		const rounds = offlineMessages(from)
+
+		expect(rounds).toHaveLength(1)
+		expect(rounds[0]).toMatchObject({ snapshot: false, final: true })
+		expect(rounds.map(uuidCount)).toEqual([0])
+		expect(offline.list(deep.uuid)?.map(entry => entry.path)).toEqual(["S2/U/b.txt"])
+		expect(offline.list(sub.uuid)?.map(entry => entry.path)).toEqual(["S2/U"])
+
+		// A listing that renames posts one too.
+		sync.listings.set(
+			root.uuid,
+			listingOf(
+				[{ file: napiFile(b.uuid, { parent: deep.uuid, name: "c.txt" }), path: "S2/U/c.txt" }],
+				[napiDir(sub.uuid, { parent: root.uuid, name: "S2" }), { dir: deep, path: "S2/U" }]
+			)
+		)
+
+		const next = posts.length
+
+		offline.retry([root.uuid])
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "listing")
+		await advance(1_000)
+
+		expect(offlineMessages(next).map(uuidCount)).toEqual([0])
+		expect(names(offline, deep.uuid)).toEqual(["c.txt"])
+	})
+
+	test("a rejected listener registration is retried on the reconnect nudge", async () => {
+		seed([{ root: newDir("R"), files: [] }])
+		sync.fail("addEventListener", sdkError(fakeSdk.ErrorKind.Server))
+
+		const offline = engine()
+
+		await offline.start()
+		await settle()
+
+		expect(sync.listeners.size).toBe(0)
+
+		offline.resume()
+		await until(() => sync.listeners.size === 1, "registered")
+
+		expect(count(sync, "addEventListener")).toBe(2)
 	})
 
 	test("a new version next to a standalone file lists its parent once", async () => {
@@ -711,6 +783,41 @@ describe("change detection", () => {
 		expect(offline.list(d.uuid)?.map(entry => [entry.uuid, entry.root, entry.path, entry.stored])).toEqual([
 			[f.uuid, b.uuid, "d/f.txt", true]
 		])
+		expect(names(offline, a.uuid)).toEqual([])
+		expect(stored(f.uuid)).toBe(content(f))
+	})
+
+	test.each([
+		["listed before", "00000000-0000-4000-8000-00000000000a", "ffffffff-0000-4000-8000-00000000000b"],
+		["listed after", "ffffffff-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"]
+	])("an own pass keeps a directory moved into a tree %s the source", async (_order, aUuid, bUuid) => {
+		const a = napiDir(aUuid, { name: "A" })
+		const b = napiDir(bUuid, { name: "B" })
+		const d = newDir("d", a.uuid)
+		const f = newFile(d.uuid, "f.txt")
+
+		seed(
+			[
+				{ root: a, files: [{ file: f, path: "d/f.txt" }], dirs: [d] },
+				{ root: b, files: [] }
+			],
+			[],
+			{ driveMessageId: "4" }
+		)
+
+		const offline = await running()
+		const movedDir = napiDir(d.uuid, { parent: b.uuid, name: "d" })
+
+		// No move event was heard: the gap's own pass lists both trees.
+		sync.listings.set(a.uuid, listingOf([]))
+		sync.listings.set(b.uuid, listingOf([{ file: f, path: "d/f.txt" }], [movedDir]))
+		sync.emit(drive(7n, FAVORITE))
+		await advance(2_000)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 2, "own pass")
+		await advance(1_000)
+
+		expect(transfers.calls).toEqual([])
+		expect(offline.list(d.uuid)?.map(entry => [entry.root, entry.path, entry.stored])).toEqual([[b.uuid, "d/f.txt", true]])
 		expect(names(offline, a.uuid)).toEqual([])
 		expect(stored(f.uuid)).toBe(content(f))
 	})
@@ -1007,6 +1114,39 @@ describe("change detection", () => {
 		expect(filesOnDisk()).toEqual([])
 		expect(sync.listeners.size).toBe(0)
 		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	test("an unmark landing as a download commits leaves no copy", async () => {
+		const root = newDir("R")
+		const a = newFile(root.uuid, "a.txt")
+		const added = newFile(root.uuid, "new.txt")
+		let unmarked: Promise<void> | null = null
+		let offline: OfflineEngine | null = null
+
+		seed([{ root, files: [a] }])
+
+		// The unmark arrives while the commit renames the part: the pass sees its abort only after the copy exists.
+		const files: OfflineFs = {
+			...fsp,
+			link: fsp.link,
+			rename: async (from, to) => {
+				await fsp.rename(from, to)
+
+				if (to === offlineFilePath(dir, added.uuid) && offline !== null) {
+					unmarked = offline.unmark([root.uuid])
+				}
+			}
+		}
+
+		offline = await running(files)
+		sync.listings.set(root.uuid, listingOf([a, added]))
+		offline.retry([root.uuid])
+		await until(() => unmarked !== null, "unmark")
+		await unmarked
+		await settle()
+
+		expect(offline.items()).toEqual([])
+		expect(filesOnDisk()).toEqual([])
 	})
 
 	test("Sync now stats every stored file and downloads a missing one", async () => {

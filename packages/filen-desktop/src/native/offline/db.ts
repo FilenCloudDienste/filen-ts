@@ -73,6 +73,8 @@ export interface OfflineDb {
 	upsertEntries(rows: readonly OfflineEntryRow[]): void
 	updateEntry(uuid: string, patch: OfflineEntryPatch): void
 	deleteEntries(uuids: readonly string[]): void
+	// Every entry of `fromRoot` below the directory at `fromPath` moves below `toPath` in `toRoot`, in one statement.
+	movePaths(fromRoot: string, fromPath: string, toRoot: string, toPath: string): void
 	setPresent(uuid: string, present: boolean): void
 	presentFilesPage(after: string, limit: number): { uuid: string; size: number }[]
 	entryUuids(): Set<string>
@@ -394,6 +396,11 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 		WHERE uuid = $uuid`
 	)
 	const deleteEntry = prepare("DELETE FROM entries WHERE uuid = ?")
+	// Binary prefix compare on path (names may hold LIKE wildcards; case variants are other directories).
+	const moveBelow = prepare(
+		`UPDATE entries SET root = $toRoot, path = $toPath || substr(path, length($fromPath) + 1)
+		WHERE root = $fromRoot AND substr(path, 1, length($fromPath) + 1) = $fromPath || '/'`
+	)
 	const updatePresent = prepare("UPDATE entries SET present = ? WHERE uuid = ?")
 	// A keyset page, fully read per call: no cursor stays open across an await, no read transaction pins the WAL.
 	const presentPage = prepare("SELECT uuid, size FROM entries WHERE kind = 0 AND present = 1 AND uuid > ? ORDER BY uuid LIMIT ?")
@@ -546,6 +553,9 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 					deleteEntry.run(uuid)
 				}
 			})
+		},
+		movePaths: (fromRoot, fromPath, toRoot, toPath) => {
+			moveBelow.run({ fromRoot, fromPath, toRoot, toPath })
 		},
 		setPresent: (uuid, present) => {
 			updatePresent.run(present ? 1 : 0, uuid)
