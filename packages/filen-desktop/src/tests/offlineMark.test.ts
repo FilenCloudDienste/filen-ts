@@ -458,6 +458,31 @@ describe("marking", () => {
 		expect(offline.list(root)?.every(entry => entry.stored && entry.root === root)).toBe(true)
 	})
 
+	test("what the directory download reports at a linked copy's path is never stored under another uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const stored1 = remoteFile(root, "A.txt", "bytes of A")
+		const other = remoteFile(root, "P.txt", "bytes of P")
+		const first = fileItem({ uuid: stored1.uuid, name: "A.txt", size: Number(stored1.size), parent: root })
+
+		offline.mark([first])
+		await settled(first.id)
+
+		// The tree changed before the SDK listed it: P now sits at A's path, same size, and the linked copy is kept.
+		transfers.staged.set(root, [{ path: "A.txt", file: other }])
+
+		const parent = markDir(offline, [stored1, other], root)
+
+		expect(await settled(parent.id)).toEqual({ outcome: "done" })
+		expect(transfers.kept).toEqual([path.join(offlineStagingDir(dir), parent.id, "A.txt")])
+		expect(transfers.of("downloadFileToPath").map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)).toEqual([
+			stored1.uuid,
+			other.uuid
+		])
+		expect(stored(other.uuid)).toBe("bytes of P")
+		expect(stored(stored1.uuid)).toBe("bytes of A")
+	})
+
 	test("a staged file reported outside its staging directory is downloaded by uuid", async () => {
 		const offline = await started()
 		const root = randomUUID()

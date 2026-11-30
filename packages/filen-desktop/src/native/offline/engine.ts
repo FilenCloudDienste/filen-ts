@@ -510,15 +510,33 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		collides: boolean
 	}
 
-	// Moves the staged files the SDK reported to files/<uuid>: only listed, not colliding, of the listed size.
-	async function adopt(run: Run, stagingDir: string, batch: readonly Napi.FileWithPath[], pending: Map<string, Pending>): Promise<void> {
+	// The name key of a staged path relative to staging: one key per file a case-insensitive disk holds there.
+	function stagedKey(stagingDir: string, target: string): string {
+		return nameCollisionKey(path.relative(stagingDir, target))
+	}
+
+	// Moves the staged files the SDK reported to files/<uuid>: only listed, not colliding, of the listed size, and never
+	// from a path a stored copy was linked to (whatever is there is that copy, or what the SDK kept in its place).
+	async function adopt(
+		run: Run,
+		stagingDir: string,
+		batch: readonly Napi.FileWithPath[],
+		pending: Map<string, Pending>,
+		linked: ReadonlySet<string>
+	): Promise<void> {
 		const moved: string[] = []
 
 		for (const staged of batch) {
 			const uuid = staged.file.uuid
 			const wanted = pending.get(uuid)
 
-			if (wanted === undefined || wanted.collides || !inside(stagingDir, staged.path) || !alive(run)) {
+			if (
+				wanted === undefined ||
+				wanted.collides ||
+				!inside(stagingDir, staged.path) ||
+				linked.has(stagedKey(stagingDir, staged.path)) ||
+				!alive(run)
+			) {
 				continue
 			}
 
@@ -673,14 +691,17 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	// Hard links of the stored copies at their listed paths in staging: the SDK keeps a local file that matches the
 	// remote one (its hash, or else its size and a time not older), so it fetches none of them. A link that fails only
 	// costs that download. Never a move: a crash would then let the start sweep delete copies SQLite lists as stored.
-	async function linkStored(run: Run, stagingDir: string, stored: readonly { uuid: string; path: string }[]): Promise<void> {
+	// Returns the stagedKey of every path linked.
+	async function linkStored(run: Run, stagingDir: string, stored: readonly { uuid: string; path: string }[]): Promise<Set<string>> {
+		const linked = new Set<string>()
 		let failed = 0
 
+		// The item is checked once by the caller; per file only what changes without a query.
 		for (const copy of stored) {
 			const target = path.join(stagingDir, copy.path)
 
-			if (!alive(run)) {
-				return
+			if (run.signal.aborted || closing || run.generation !== generation) {
+				break
 			}
 
 			if (!inside(stagingDir, target)) {
@@ -690,6 +711,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			try {
 				await fs.mkdir(path.dirname(target), { recursive: true, mode: OFFLINE_DIR_MODE })
 				await fs.link(offlineFilePath(dir, copy.uuid), target)
+				linked.add(stagedKey(stagingDir, target))
 			} catch {
 				failed += 1
 			}
@@ -698,6 +720,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		if (failed > 0) {
 			log.info(`offline: ${run.root}: ${String(failed)} stored copies not linked into staging`)
 		}
+
+		return linked
 	}
 
 	async function stagedDownload(
@@ -711,7 +735,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		let moving = Promise.resolve()
 		let corrupt: unknown = null
 
-		await linkStored(run, stagingDir, stored)
+		const linked = await linkStored(run, stagingDir, stored)
 
 		if (!alive(run)) {
 			return
@@ -730,10 +754,12 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 						if (downloaded.length > 0) {
 							moving = moving
-								.then(() => adopt(run, stagingDir, downloaded, pending))
+								.then(() => adopt(run, stagingDir, downloaded, pending, linked))
 								.catch((error: unknown) => {
 									if (isCorruptError(error)) {
 										corrupt = error
+										// Nothing more can be stored: stop the download.
+										run.controller.abort()
 
 										return
 									}
