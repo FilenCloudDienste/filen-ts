@@ -23,6 +23,7 @@ import {
 } from "./db.ts"
 import { itemRowOf, type ListedFile, listingRows, markTarget, offlineEntryOf, offlineItemOf } from "./entries.ts"
 import { type DriveMetaPatch, type DriveTouch, driveIdVerdict, OFFLINE_EVENT_TYPES, touchOf } from "./events.ts"
+import { createOfflineExporter, type OfflineExporter } from "./export.ts"
 import { createOfflineFeed } from "./feed.ts"
 import { createOfflineFiles, OFFLINE_DIR_MODE, type OfflineFs } from "./files.ts"
 import { type ReconcileDeps, reconcileOwn, reconcileParent, reconcileShared, reconcileTree, verifyDisk } from "./reconcile.ts"
@@ -42,6 +43,8 @@ export interface OfflineEngineDeps {
 	onAuthFailed(): void
 	now(): number
 	log: { info(message: string): void; warn(message: string): void }
+	// Which names a directory export skips; the host's own by default.
+	platform?: NodeJS.Platform
 }
 
 export interface OfflineEngine {
@@ -61,6 +64,8 @@ export interface OfflineEngine {
 	resume(): void
 	// The tree's last pass ended without an item error and nothing touched it since (in memory, this run).
 	passOk(root: string): boolean
+	// Directory downloads served from the store (the transfer registry's).
+	exporter(): OfflineExporter
 	close(): Promise<void>
 }
 
@@ -1794,6 +1799,79 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
+	// A stored copy found absent: marked so, and its tree listed again.
+	function missingCopy(uuid: string): void {
+		read(current => {
+			const entry = current.entry(uuid)
+
+			if (entry === undefined || entry.kind !== "file") {
+				return
+			}
+
+			const item = current.item(entry.root)
+
+			if (entry.present) {
+				current.transaction(() => {
+					current.setPresent(uuid, false)
+					current.refreshItemTotals(entry.root)
+				})
+				feed.removed({ files: [uuid] })
+				postStatus()
+			}
+
+			if (item !== undefined) {
+				touch(jobFor(item, false))
+			}
+		}, undefined)
+	}
+
+	const exporter = createOfflineExporter({
+		sdk,
+		sync,
+		transfers,
+		fs,
+		platform: deps.platform ?? process.platform,
+		log,
+		store: {
+			ready: () => ready,
+			directory: uuid => {
+				if (unavailable || store === null) {
+					return null
+				}
+
+				try {
+					const entry = store.entry(uuid)
+
+					return entry?.kind === "directory" && store.item(entry.root) !== undefined
+						? { root: entry.root, path: entry.path }
+						: null
+				} catch (error) {
+					if (!isCorruptError(error)) {
+						throw error
+					}
+
+					resetStore()
+
+					return null
+				}
+			},
+			passOk: root => passOk.get(root) === true,
+			lastId: () => lastId,
+			subtree: (root, at) => read(current => current.subtree(root, at), []),
+			touch: root => {
+				read(current => {
+					const item = current.item(root)
+
+					if (item !== undefined) {
+						touch(jobFor(item, false))
+					}
+				}, undefined)
+			},
+			missing: missingCopy,
+			filePath: uuid => offlineFilePath(dir, uuid)
+		}
+	})
+
 	return {
 		start: () => {
 			if (started) {
@@ -1930,34 +2008,14 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			}
 		},
 		missing: uuid => {
-			read(current => {
-				const entry = current.entry(uuid)
-
-				if (entry === undefined || entry.kind !== "file") {
-					return
-				}
-
-				const item = current.item(entry.root)
-
-				if (entry.present) {
-					current.transaction(() => {
-						current.setPresent(uuid, false)
-						current.refreshItemTotals(entry.root)
-					})
-					feed.removed({ files: [uuid] })
-					postStatus()
-				}
-
-				if (item !== undefined) {
-					touch(jobFor(item, false))
-				}
-			}, undefined)
+			missingCopy(uuid)
 		},
 		resume: () => {
 			register()
 			scheduler.resume()
 		},
 		passOk: root => passOk.get(root) === true,
+		exporter: () => exporter,
 		close: async () => {
 			closing = true
 			await scheduler.stop()

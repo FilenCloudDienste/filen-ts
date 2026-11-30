@@ -50,6 +50,9 @@ export interface OfflineService {
 	hasItems(userId: string): Promise<boolean>
 	// For the filen:// route: the stored copy of a file uuid the store holds, else null.
 	localPath(uuid: string): string | null
+	// Whether the store holds the directory uuid (the mirror's directories): its download is then a
+	// downloadOfflineDirectory, which falls back to downloadDirectory in the host when it does not hold it any more.
+	holdsDirectory(uuid: string): boolean
 	// For the filen:// route: a copy the route found missing; sent only to a running host.
 	missing(uuid: string): void
 	// Forgets what it holds of a user (sign-out), once the host stopped: the mirror and the cached status; subscribed
@@ -515,6 +518,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 			mirror !== null && dir?.userId === mirror.userId && dir.path !== null && mirror.sets.files.has(uuid)
 				? offlineFilePath(dir.path, uuid)
 				: null,
+		holdsDirectory: uuid => mirror?.sets.directories.has(uuid) === true,
 		missing: uuid => {
 			if (mirror === null) {
 				return

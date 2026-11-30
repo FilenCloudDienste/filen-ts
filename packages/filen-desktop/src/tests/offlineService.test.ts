@@ -272,6 +272,30 @@ describe("offline service: reads", () => {
 	})
 })
 
+describe("offline service: holdsDirectory", () => {
+	it("holdsDirectory answers from the mirror", async () => {
+		const { service, host } = setup({ status: '{"version":1,"hasItems":true}' })
+		const status = { ...IDLE, items: 1 }
+
+		await service.hasItems("1")
+		expect(service.holdsDirectory(DIR)).toBe(false)
+
+		host({ snapshot: true, final: true, status, added: uuids({ roots: [DIR], directories: [DIR], files: [FILE] }) })
+		expect(service.holdsDirectory(DIR)).toBe(true)
+		// A file or an unknown uuid is no directory of the store.
+		expect(service.holdsDirectory(FILE)).toBe(false)
+		expect(service.holdsDirectory(OTHER)).toBe(false)
+
+		host({ status, removed: uuids({ roots: [DIR], directories: [DIR] }) })
+		expect(service.holdsDirectory(DIR)).toBe(false)
+
+		host({ status, added: uuids({ directories: [DIR] }) })
+		expect(service.holdsDirectory(DIR)).toBe(true)
+		await service.signedOut()
+		expect(service.holdsDirectory(DIR)).toBe(false)
+	})
+})
+
 describe("offline service: rounds", () => {
 	it("a snapshot round replaces the mirror and reaches subscribed pages once, on final; changes follow", async () => {
 		const { service, page, events, host } = setup({ status: '{"version":1,"hasItems":true}' })

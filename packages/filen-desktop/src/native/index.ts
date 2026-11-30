@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { link, mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
+import { copyFile, link, mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import {
 	callIdSchema,
@@ -101,7 +101,7 @@ function isOfflineCall(message: NativeCall): message is OfflineCall {
 
 const commitFs = { link, mkdir, open, rename, stat, unlink }
 
-const offlineFs = { link, mkdir, readdir, rename, rm, stat }
+const offlineFs = { copyFile, link, mkdir, readdir, rename, rm, stat }
 
 // The id of a call that failed validation, so it still gets its one reply.
 const malformedCallSchema = type({ t: "'call'", id: callIdSchema })
@@ -252,25 +252,6 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		notifier.attach(sessionClient)
 		speed = createSpeedApplier(clients, message.speed, log)
 
-		const bindings = transferBindings(addon, clients.transfers)
-
-		if (bindings === null) {
-			log.warn("the addon has no transfer exports: transfers are unavailable")
-		} else {
-			const registry = createTransferRegistry({
-				client: bindings.client,
-				sdk: bindings.sdk,
-				fs: commitFs,
-				quarantine: quarantineFor(message.macAddonPath),
-				platform: process.platform,
-				post,
-				onAuthFailed: authRevoked,
-				log
-			})
-
-			transfers = { registry, ops: transferOps(registry), sdk: bindings.sdk }
-		}
-
 		const offlineClients = offlineBindings(addon, clients.sync, clients.transfers)
 
 		if (offlineClients === null) {
@@ -291,6 +272,26 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			// A store that cannot open (a newer schema, a failed migration) answers hostUnavailable for this run, wiping
 			// nothing.
 			offline = { engine: store, ops: offlineOps(store, store.start()), sdk: offlineClients.sdk }
+		}
+
+		const bindings = transferBindings(addon, clients.transfers)
+
+		if (bindings === null) {
+			log.warn("the addon has no transfer exports: transfers are unavailable")
+		} else {
+			const registry = createTransferRegistry({
+				client: bindings.client,
+				sdk: bindings.sdk,
+				fs: commitFs,
+				quarantine: quarantineFor(message.macAddonPath),
+				offline: offline?.engine.exporter() ?? null,
+				platform: process.platform,
+				post,
+				onAuthFailed: authRevoked,
+				log
+			})
+
+			transfers = { registry, ops: transferOps(registry), sdk: bindings.sdk }
 		}
 
 		mounts = createMountsHost({

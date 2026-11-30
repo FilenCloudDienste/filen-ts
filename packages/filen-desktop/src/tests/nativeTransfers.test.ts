@@ -17,6 +17,7 @@ import type {
 	ManagedFuture,
 	NonRootItem
 } from "@filen/sdk-rs"
+import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
 import {
 	type FromNative,
@@ -67,6 +68,7 @@ function ref(variant: DesktopSdkVariant, value: unknown): DesktopSdkRef {
 const FILE_REF = ref("AnyFile.File", wasmFile(FILE_UUID, 100_000n))
 const PARENT_REF = ref("AnyNormalDir.Dir", wasmDir(DIR_UUID, "parent"))
 const DIR_REF = ref("AnyDirWithContext.Normal.Dir", wasmDir(DIR_UUID, "Projects"))
+const OFFLINE_DIR_REF = { variant: "AnyDirWithContext.Normal.Dir", value: DIR_REF.value } as const
 
 function innerOf(value: unknown): unknown {
 	return (value as { inner: unknown[] }).inner[0]
@@ -87,7 +89,7 @@ function downloadFile(
 	return { id, t: "downloadFile", file: FILE_REF, path: target, conflict }
 }
 
-function setup(options: { platform?: NodeJS.Platform } = {}) {
+function setup(options: { platform?: NodeJS.Platform; offline?: OfflineExporter | null } = {}) {
 	const client = new FakeTransferClient()
 	const { fs, state } = memoryFs()
 	const posts: FromNative[] = []
@@ -99,6 +101,7 @@ function setup(options: { platform?: NodeJS.Platform } = {}) {
 		sdk: fakeTransferSdk,
 		fs,
 		quarantine,
+		offline: options.offline ?? null,
 		platform: options.platform ?? "darwin",
 		post: message => {
 			posts.push(message)
@@ -320,6 +323,69 @@ describe("transfer registry", () => {
 			files: { total: 3, done: 2, failed: 1, failedBytes: 0 }
 		})
 		expect(settled()).toMatchObject({ outcome: "completedWithErrors" })
+	})
+
+	it("downloadOfflineDirectory falls back to downloadDirectory when the exporter answers notOffline", async () => {
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(() => Promise.resolve("notOffline"))
+		const { client, state, registry, settled } = setup({ offline: { exportTree } })
+
+		registry.start([{ id: ID, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Projects") }])
+		await flush()
+
+		expect(exportTree).toHaveBeenCalledOnce()
+		expect(exportTree.mock.calls[0]?.[0]).toMatchObject({ uuid: DIR_UUID, target: at("Projects") })
+
+		// The same free directory: no second "Projects (1)".
+		const download = client.last("downloadDirRecursively")
+
+		expect(download.args[0]).toBe(at("Projects"))
+		expect(state.dirs.has(at("Projects (1)"))).toBe(false)
+		;(download.args[1] as JsDirDownloadCallback).onScanComplete(0n, 1n, 10n)
+		;(download.args[1] as JsDirDownloadCallback).onDownloadUpdate([], [fileAt(at("Projects", "a"))], 10n)
+		download.resolve()
+		await round()
+
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "done", savedPath: at("Projects") })
+	})
+
+	it("downloadOfflineDirectory reports files and bytes like a directory download", async () => {
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(async request => {
+			request.sink.scanned(3, 30)
+			state.files.add(at("Projects", `${FILE_UUID}.filendl`))
+			await request.place(at("Projects", `${FILE_UUID}.filendl`), at("Projects", "a.txt"))
+			request.sink.bytes(10)
+			request.sink.fileDone()
+			request.sink.bytes(10)
+			request.sink.fileDone()
+			request.sink.fileFailed(10)
+			request.placeDirectories([at("Projects", "sub")])
+
+			return "completedWithErrors"
+		})
+		const { state, registry, settled, events, quarantine, client } = setup({ offline: { exportTree } })
+
+		registry.start([{ id: ID, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Projects") }])
+		await round()
+
+		expect(client.calls).toEqual([])
+		expect(state.files.has(at("Projects", "a.txt"))).toBe(true)
+		expect(state.files.has(at("Projects", `${FILE_UUID}.filendl`))).toBe(false)
+		expect(quarantine.mark.mock.calls).toEqual([
+			[[at("Projects", "a.txt")], []],
+			[[], [at("Projects"), at("Projects", "sub")]]
+		])
+		expect(
+			events()
+				.filter(event => event.k === "progress")
+				.at(-1)
+		).toEqual({
+			k: "progress",
+			id: ID,
+			size: 30,
+			bytes: 20,
+			files: { total: 3, done: 2, failed: 1, failedBytes: 10 }
+		})
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "completedWithErrors", savedPath: at("Projects") })
 	})
 
 	it("a directory download whose scan total exceeds done plus failed settles completedWithErrors", async () => {

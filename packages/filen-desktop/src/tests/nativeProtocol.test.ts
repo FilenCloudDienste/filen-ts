@@ -109,6 +109,13 @@ const DIR_REF = { variant: "AnyNormalDir.Dir", value: '{"uuid":"y"}' }
 const SPECS = {
 	downloadFile: { id: TRANSFER_ID, t: "downloadFile", file: FILE_REF, path: "/Users/u/Downloads/a.txt", conflict: "keepBoth" },
 	downloadDirectory: { id: TRANSFER_ID, t: "downloadDirectory", dir: DIR_REF, path: "/Users/u/Downloads/d" },
+	downloadOfflineDirectory: {
+		id: TRANSFER_ID,
+		t: "downloadOfflineDirectory",
+		dir: { variant: "AnyDirWithContext.Normal.Dir", value: '{"uuid":"y"}' },
+		uuid: LISTING_ID,
+		path: "/Users/u/Downloads/d"
+	},
 	downloadListed: { id: TRANSFER_ID, t: "downloadListed", listingId: LISTING_ID, index: 3, path: "/tmp/drag/a.txt" },
 	uploadFile: { id: TRANSFER_ID, t: "uploadFile", path: "/Users/u/a.txt", parent: DIR_REF },
 	uploadDirectory: { id: TRANSFER_ID, t: "uploadDirectory", path: "/Users/u/d", parent: DIR_REF, name: "d" }
@@ -564,6 +571,26 @@ describe("transfers", () => {
 
 		expect(isTransfersOp("pause")).toBe(false)
 		expect(isTransfersOp("mountsApply")).toBe(false)
+	})
+
+	it("downloadOfflineDirectory takes a directory ref and refuses a file ref", () => {
+		for (const variant of ["AnyDirWithContext.Normal.Dir", "AnyDirWithContext.Shared.Dir", "AnyDirWithContext.Shared.Root"]) {
+			expect(spec("downloadOfflineDirectory", { dir: { variant, value: '{"uuid":"y"}' } }), variant).toBe(true)
+		}
+
+		for (const variant of [
+			"AnyFile.File",
+			"AnyFile.Shared",
+			"AnyNormalDir.Dir",
+			"AnyDirWithContext.Normal.Root",
+			"AnyDirWithContext.Linked.Dir"
+		]) {
+			expect(spec("downloadOfflineDirectory", { dir: { variant, value: '{"uuid":"y"}' } }), variant).toBe(false)
+		}
+
+		expect(spec("downloadOfflineDirectory", { uuid: "y" })).toBe(false)
+		expect(spec("downloadOfflineDirectory", { path: "Downloads/d" })).toBe(false)
+		expect(spec("downloadOfflineDirectory", { conflict: "keepBoth" })).toBe(false)
 	})
 
 	it("rejects a relative path, a NUL in a path, an unknown key, a non-uuid id", () => {

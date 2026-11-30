@@ -684,8 +684,16 @@ export const transferErrorSchema = pinned<DesktopTransferError>()(
 
 const transferConflictSchema = type("'replace' | 'keepBoth'")
 
-// downloadDirectory: the host creates a free name (keep both). downloadListed: a file of a held listing, written over
-// what is there (temp directories only).
+// A directory the offline store can hold: an own directory, or one shared with the user.
+const offlineDirRefSchema = type({
+	variant: type.enumerated("AnyDirWithContext.Normal.Dir", "AnyDirWithContext.Shared.Dir", "AnyDirWithContext.Shared.Root"),
+	value: sdkWireSchema,
+	"+": "reject"
+})
+
+// downloadDirectory: the host creates a free name (keep both). downloadOfflineDirectory: the same, copied from the
+// offline store where it holds `uuid` current, else downloadDirectory. downloadListed: a file of a held listing,
+// written over what is there (temp directories only).
 const transferSpecSchema = type.or(
 	{
 		id: transferIdSchema,
@@ -696,6 +704,14 @@ const transferSpecSchema = type.or(
 		"+": "reject"
 	},
 	{ id: transferIdSchema, t: "'downloadDirectory'", dir: sdkRefSchema, path: absolutePathSchema, "+": "reject" },
+	{
+		id: transferIdSchema,
+		t: "'downloadOfflineDirectory'",
+		dir: offlineDirRefSchema,
+		uuid: "string.uuid",
+		path: absolutePathSchema,
+		"+": "reject"
+	},
 	{
 		id: transferIdSchema,
 		t: "'downloadListed'",
@@ -724,6 +740,7 @@ export function specSdkLength(spec: NativeTransferSpec): number {
 		case "downloadFile":
 			return spec.file.value.length
 		case "downloadDirectory":
+		case "downloadOfflineDirectory":
 			return spec.dir.value.length
 		case "downloadListed":
 			return 0

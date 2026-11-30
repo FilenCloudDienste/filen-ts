@@ -16,6 +16,7 @@ import {
 	type TransfersOp
 } from "../shared/nativeProtocol.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
+import type { OfflineExporter } from "./offline/export.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
 import { classifyTransfer, classifyTransferItem, isCancelled, TransferCommitError, type TransferErrorSdk } from "./transferErrors.ts"
@@ -78,6 +79,8 @@ interface Entry {
 	readonly controller: Napi.ManagedAbortController
 	readonly pause: Napi.PauseSignal
 	readonly future: Napi.ManagedFuture
+	// Stops the calls that take an AbortSignal (an offline directory export's listing and lookups).
+	readonly abort: AbortController
 	size: number
 	bytes: number
 	// Directory transfers: counts only, never the items.
@@ -103,7 +106,7 @@ interface Listing {
 	usedAt: number
 }
 
-type Settled = { uploaded?: string | undefined; savedPath?: string | undefined }
+type Settled = { uploaded?: string | undefined; savedPath?: string | undefined; outcome?: DesktopTransferOutcome }
 
 type Obj = Record<string, unknown>
 
@@ -166,6 +169,8 @@ export function createTransferRegistry(
 		sdk: TransferSdk
 		fs: CommitFs
 		quarantine: Quarantine
+		// Serves downloadOfflineDirectory from the offline store; null without one (then it is a downloadDirectory).
+		offline: OfflineExporter | null
 		platform: NodeJS.Platform
 		post(message: FromNative): void
 		onAuthFailed(): void
@@ -368,6 +373,7 @@ export function createTransferRegistry(
 		entry.cancelled = true
 		entry.pause.resume()
 		entry.controller.abort()
+		entry.abort.abort()
 		entry.waiting?.()
 	}
 
@@ -492,6 +498,58 @@ export function createTransferRegistry(
 		)
 	}
 
+	// The SDK's own directory download into `created`.
+	async function downloadDirectory(
+		entry: Entry,
+		target: Napi.AnyDirWithContext,
+		created: string,
+		files: DesktopTransferFiles
+	): Promise<void> {
+		await client.downloadDirRecursively(
+			created,
+			{
+				onQueryDownloadProgress: () => undefined,
+				onScanProgress: (_dirs, knownFiles, knownBytes) => {
+					scanned(entry, files, knownFiles, knownBytes)
+				},
+				onScanErrors: errors => {
+					scanFailed(entry, files, errors)
+				},
+				onScanComplete: (_dirs, totalFiles, totalBytes) => {
+					entry.scanTotal = count(totalFiles)
+					scanned(entry, files, totalFiles, totalBytes)
+				},
+				onDownloadUpdate: (dirs, downloaded, bytes) => {
+					files.done += downloaded.length
+
+					// The SDK reports each entry by its full local path (below `created`).
+					if (dirs.length + downloaded.length > 0) {
+						mark(
+							entry,
+							downloaded.map(item => item.path),
+							dirs.map(item => item.path)
+						)
+					}
+
+					addBytes(entry, bytes)
+				},
+				onDownloadErrors: errors => {
+					failed(
+						entry,
+						files,
+						errors.map(error => ({
+							path: error.path,
+							bytes: count(obj(innerOf(error.item))["size"]),
+							error: error.error
+						}))
+					)
+				}
+			},
+			target,
+			entry.future
+		)
+	}
+
 	async function execute(entry: Entry): Promise<Settled> {
 		const spec = entry.spec
 
@@ -533,51 +591,63 @@ export function createTransferRegistry(
 				// What a failed or cancelled download already wrote stays: it is the user's directory now.
 				const created = await makeFreeDirectory(fs, spec.path)
 
-				await client.downloadDirRecursively(
-					created,
-					{
-						onQueryDownloadProgress: () => undefined,
-						onScanProgress: (_dirs, knownFiles, knownBytes) => {
-							scanned(entry, files, knownFiles, knownBytes)
-						},
-						onScanErrors: errors => {
-							scanFailed(entry, files, errors)
-						},
-						onScanComplete: (_dirs, totalFiles, totalBytes) => {
-							entry.scanTotal = count(totalFiles)
-							scanned(entry, files, totalFiles, totalBytes)
-						},
-						onDownloadUpdate: (dirs, downloaded, bytes) => {
-							files.done += downloaded.length
-
-							// The SDK reports each entry by its full local path (below `created`).
-							if (dirs.length + downloaded.length > 0) {
-								mark(
-									entry,
-									downloaded.map(item => item.path),
-									dirs.map(item => item.path)
-								)
-							}
-
-							addBytes(entry, bytes)
-						},
-						onDownloadErrors: errors => {
-							failed(
-								entry,
-								files,
-								errors.map(error => ({
-									path: error.path,
-									bytes: count(obj(innerOf(error.item))["size"]),
-									error: error.error
-								}))
-							)
-						}
-					},
-					target,
-					entry.future
-				)
+				await downloadDirectory(entry, target, created, files)
 
 				return { savedPath: created }
+			}
+			case "downloadOfflineDirectory": {
+				const target = dirWithContextOf(spec.dir)
+				const files = directoryFiles(entry)
+
+				ensureRunning(entry)
+
+				const created = await makeFreeDirectory(fs, spec.path)
+				const outcome =
+					deps.offline === null
+						? "notOffline"
+						: await deps.offline.exportTree({
+								uuid: spec.uuid,
+								dir: target,
+								target: created,
+								future: entry.future,
+								signal: entry.abort.signal,
+								sink: {
+									scanned: (total, bytes) => {
+										files.total = total
+										entry.scanTotal = total
+										entry.size = bytes
+										touch(entry)
+									},
+									bytes: delta => {
+										entry.bytes += delta
+										touch(entry)
+									},
+									fileDone: () => {
+										files.done += 1
+										touch(entry)
+									},
+									fileFailed: size => {
+										files.failed += 1
+										files.failedBytes += size
+										touch(entry)
+									}
+								},
+								place: async (staging, final) => {
+									ensureRunning(entry)
+									mark(entry, [await commitDownload(fs, staging, final, "keepBoth", platform)], [])
+								},
+								placeDirectories: directories => {
+									mark(entry, [], [created, ...directories])
+								}
+							})
+
+				if (outcome === "notOffline") {
+					await downloadDirectory(entry, target, created, files)
+
+					return { savedPath: created }
+				}
+
+				return { savedPath: created, outcome }
 			}
 			case "uploadFile": {
 				const parent = parentOf(spec.parent)
@@ -664,7 +734,7 @@ export function createTransferRegistry(
 
 		try {
 			settled = await execute(entry)
-			outcome = completed(entry)
+			outcome = settled.outcome ?? completed(entry)
 		} catch (caught) {
 			if ((entry.cancelled && !entry.committing) || caught instanceof Cancelled || isCancelled(sdk, caught)) {
 				outcome = "cancelled"
@@ -722,6 +792,7 @@ export function createTransferRegistry(
 					controller,
 					pause,
 					future: { abortSignal: controller.signal(), pauseSignal: pause },
+					abort: new AbortController(),
 					size: 0,
 					bytes: 0,
 					files: null,

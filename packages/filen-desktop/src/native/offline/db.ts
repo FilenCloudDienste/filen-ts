@@ -68,6 +68,8 @@ export interface OfflineDb {
 	rootOf(uuid: string): string | undefined
 	standaloneByNameKey(parent: string, nameKey: string): OfflineItemRow | undefined
 	treeEntries(root: string): Map<string, OfflineEntryRow>
+	// The root's entries at the directory path `at` and below it ('' is the whole tree), in one statement.
+	subtree(root: string, at: string): OfflineEntryRow[]
 	children(parent: string): OfflineEntryRow[]
 	search(key: string, limit: number): OfflineEntryRow[]
 	upsertEntries(rows: readonly OfflineEntryRow[]): void
@@ -375,6 +377,11 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 		`SELECT ${ITEM_COLUMNS} FROM items i INDEXED BY items_parent JOIN entries e ON e.uuid = i.uuid WHERE i.parent_uuid = ? AND i.kind = 0 AND e.name_key = ? LIMIT 1`
 	)
 	const entriesByRoot = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries WHERE root = ?`)
+	// Binary prefix compare on path, as moveBelow.
+	const entriesBelow = prepare(
+		`SELECT ${ENTRY_COLUMNS} FROM entries WHERE root = $root
+		AND ($at = '' OR path = $at OR substr(path, 1, length($at) + 1) = $at || '/')`
+	)
 	const entriesByParent = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries WHERE parent = ?`)
 	const searchByKey = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries INDEXED BY entries_name WHERE instr(name_key, ?) > 0 LIMIT ?`)
 	const upsertEntry = prepare(
@@ -505,6 +512,7 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 
 			return tree
 		},
+		subtree: (root, at) => entryRows(entriesBelow.all({ root, at })),
 		children: parent => entryRows(entriesByParent.all(parent)),
 		search: (key, limit) => (key === "" ? [] : entryRows(searchByKey.all(key, limit))),
 		upsertEntries: rows => {
