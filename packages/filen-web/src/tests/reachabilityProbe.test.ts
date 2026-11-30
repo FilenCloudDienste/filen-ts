@@ -4,7 +4,7 @@ const { health } = vi.hoisted(() => ({ health: vi.fn<() => Promise<void>>() }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { health } }))
 
-import { classifyProbeError, probeGateway } from "@/lib/sdk/reachabilityProbe"
+import { classifyProbeError, isProbeCallPending, probeGateway } from "@/lib/sdk/reachabilityProbe"
 
 function sdkError(kind: string): { species: "sdk"; kind: string; label: string; message: string } {
 	return { species: "sdk", kind, label: "", message: "" }
@@ -67,30 +67,75 @@ describe("reachability probe", () => {
 		}
 	})
 
-	it("a probe started while an earlier health call is still pending sends no second request", async () => {
+	it("a probe started while the live probe's call is pending shares it", async () => {
 		const call = deferred()
 
 		health.mockReturnValueOnce(call.promise)
 
+		const first = probeGateway(new AbortController().signal)
+		const second = probeGateway(new AbortController().signal)
+
+		expect(health).toHaveBeenCalledTimes(1)
+		expect(isProbeCallPending()).toBe(true)
+
+		call.resolve()
+
+		await expect(first).resolves.toBe("reachable")
+		await expect(second).resolves.toBe("reachable")
+		expect(isProbeCallPending()).toBe(false)
+	})
+
+	it("a probe that gave up abandons its call: the next probe sends a fresh one, never more than two alive", async () => {
+		const calls = [deferred(), deferred(), deferred()]
+
+		for (const call of calls) {
+			health.mockReturnValueOnce(call.promise)
+		}
+
+		// Probe 1 gives up: its call is abandoned, nothing is pending for the live probe.
 		const first = new AbortController()
 		const firstOutcome = probeGateway(first.signal)
 
 		first.abort()
 
 		await expect(firstOutcome).resolves.toBe("inconclusive")
+		expect(isProbeCallPending()).toBe(false)
 
-		const second = probeGateway(new AbortController().signal)
+		// Probe 2 sends a fresh call.
+		const second = new AbortController()
+		const secondOutcome = probeGateway(second.signal)
 
-		expect(health).toHaveBeenCalledTimes(1)
-
-		call.resolve()
-
-		await expect(second).resolves.toBe("reachable")
-
-		// Settled: the next probe sends a request of its own.
-		health.mockResolvedValueOnce(undefined)
-
-		await expect(probeGateway(new AbortController().signal)).resolves.toBe("reachable")
 		expect(health).toHaveBeenCalledTimes(2)
+
+		// Probe 2 gives up while call 1 is still outstanding: call 2 stays shared.
+		second.abort()
+
+		await expect(secondOutcome).resolves.toBe("inconclusive")
+
+		const third = new AbortController()
+		const thirdOutcome = probeGateway(third.signal)
+
+		expect(health).toHaveBeenCalledTimes(2)
+
+		// Call 1 settles: a slot is free again, so the next probe that gives up frees call 2.
+		calls[0]?.reject(sdkError("Reqwest"))
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		third.abort()
+
+		await expect(thirdOutcome).resolves.toBe("inconclusive")
+
+		const fourth = probeGateway(new AbortController().signal)
+
+		expect(health).toHaveBeenCalledTimes(3)
+
+		calls[2]?.resolve()
+
+		await expect(fourth).resolves.toBe("reachable")
+
+		calls[1]?.resolve()
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(isProbeCallPending()).toBe(false)
 	})
 })

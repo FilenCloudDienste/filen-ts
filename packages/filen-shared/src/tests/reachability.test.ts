@@ -658,3 +658,150 @@ describe("reachability: host", () => {
 		expect(reconnect).not.toHaveBeenCalled()
 	})
 })
+
+// A probe that answers only when told to, or "inconclusive" once its signal aborts.
+function heldProbe() {
+	const flights: { signal: AbortSignal; resolve: (outcome: ProbeOutcome) => void }[] = []
+	const probe = vi.fn(
+		(signal: AbortSignal) =>
+			new Promise<ProbeOutcome>(resolve => {
+				flights.push({ signal, resolve })
+				signal.addEventListener("abort", () => resolve("inconclusive"))
+			})
+	)
+
+	return { probe, flights }
+}
+
+describe("reachability: interface change during a probe", () => {
+	async function onlineWithProbeInFlight(reachability: Reachability<AbortSignal>, held: ReturnType<typeof heldProbe>) {
+		reachability.setInterface(true, "wifi")
+		reachability.setProbe(held.probe)
+		reachability.start()
+		await settle()
+		held.flights[0]?.resolve("reachable")
+		await settle()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		reachability.requestProbe()
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+	}
+
+	it("aborts the probe on the old network, ignores its answer and probes the new network at once", async () => {
+		const { reachability, flips } = setup()
+		const held = heldProbe()
+
+		await onlineWithProbeInFlight(reachability, held)
+
+		reachability.setInterface(true, "cellular")
+
+		expect(held.flights[1]?.signal.aborted).toBe(true)
+
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+		expect(reachability.isOnline()).toBe(true)
+
+		held.flights[2]?.resolve("reachable")
+		await settle()
+
+		expect(reachability.isOnline()).toBe(true)
+		expect(flips).toEqual([])
+	})
+
+	it("ignores a late unreachable answer from the old network", async () => {
+		const { reachability } = setup()
+		const flights: ((outcome: ProbeOutcome) => void)[] = []
+		const probe = vi.fn(
+			(_signal: AbortSignal) =>
+				new Promise<ProbeOutcome>(resolve => {
+					flights.push(resolve)
+				})
+		)
+
+		reachability.setInterface(true, "wifi")
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+
+		reachability.setInterface(true, "cellular")
+		flights[0]?.("unreachable")
+		await settle()
+
+		expect(reachability.getReachable()).toBeNull()
+		expect(probe).toHaveBeenCalledTimes(2)
+
+		flights[1]?.("reachable")
+		await settle()
+
+		expect(reachability.getReachable()).toBe(true)
+	})
+
+	it("the web pattern (offline then online with no type) during a probe probes again at once", async () => {
+		const { reachability, flips } = setup()
+		const held = heldProbe()
+
+		await onlineWithProbeInFlight(reachability, held)
+
+		reachability.setInterface(false, null)
+		reachability.setInterface(true, null)
+
+		expect(held.flights[1]?.signal.aborted).toBe(true)
+
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		held.flights[2]?.resolve("reachable")
+		await settle()
+
+		expect(reachability.isOnline()).toBe(true)
+		expect(flips).toEqual([false, true])
+	})
+
+	it("the interface going down during a probe drops its answer and probes nothing until it returns", async () => {
+		const { reachability } = setup()
+		const held = heldProbe()
+
+		await onlineWithProbeInFlight(reachability, held)
+
+		reachability.setInterface(false, null)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs * 4)
+
+		expect(held.probe).toHaveBeenCalledTimes(2)
+		expect(reachability.getReachable()).toBe(true)
+	})
+
+	it("a timeout with no interface change still reads unreachable", async () => {
+		const { reachability } = setup()
+		const held = heldProbe()
+
+		await onlineWithProbeInFlight(reachability, held)
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.timeoutMs)
+
+		expect(reachability.getReachable()).toBe(false)
+		expect(reachability.isOnline()).toBe(false)
+		expect(held.probe).toHaveBeenCalledTimes(2)
+	})
+
+	it("a change with no probe in flight probes as before (spaced)", async () => {
+		const { reachability, probe } = setup()
+
+		reachability.setInterface(true, "wifi")
+		reachability.setProbe(probe)
+		reachability.start()
+		await settle()
+
+		expect(probe).toHaveBeenCalledTimes(1)
+
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(probe).toHaveBeenCalledTimes(1)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(probe).toHaveBeenCalledTimes(2)
+	})
+})

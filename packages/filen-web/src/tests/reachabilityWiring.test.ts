@@ -508,7 +508,8 @@ describe("web reachability wiring", () => {
 		expect(health).toHaveBeenCalledTimes(2)
 	})
 
-	it("a timed-out probe failing late, after the socket proved Filen reachable, asks for nothing", async () => {
+	// The timed-out probe abandoned its call, so its late failure is ordinary evidence: one spaced probe, no flip.
+	it("a timed-out probe failing late, after the socket proved Filen reachable, asks for one spaced probe and stays online", async () => {
 		let fail: (e: unknown) => void = () => undefined
 
 		health.mockReturnValueOnce(
@@ -530,8 +531,12 @@ describe("web reachability wiring", () => {
 		fail(sdkError("Reqwest"))
 		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
 
-		expect(health).toHaveBeenCalledTimes(1)
+		expect(health).toHaveBeenCalledTimes(2)
 		expect(onlineManager.isOnline()).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs * 4)
+
+		expect(health).toHaveBeenCalledTimes(2)
 	})
 
 	it("starting twice adds no second listener", async () => {

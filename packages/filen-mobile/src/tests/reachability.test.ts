@@ -395,6 +395,40 @@ describe("reachability: network interface", () => {
 
 		expect(reachability.getReachable()).toBeNull()
 	})
+
+	// iOS and Android share this path: NetInfo → setInterface → the SDK health call's AbortSignal.
+	it("a wifi to cellular switch mid-probe aborts it, drops its answer and probes the new network at once", async () => {
+		const { reachability, flips } = await setup()
+		const flights: { signal: AbortSignal; resolve: (outcome: ProbeOutcome) => void }[] = []
+		const probe = vi.fn(
+			(signal: AbortSignal) =>
+				new Promise<ProbeOutcome>(resolve => {
+					flights.push({ signal, resolve })
+					signal.addEventListener("abort", () => resolve("inconclusive"))
+				})
+		)
+
+		reachability.setProbe(probe)
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		expect(probe).toHaveBeenCalledTimes(1)
+
+		reachability.setInterface(true, "cellular")
+
+		expect(flights[0]?.signal.aborted).toBe(true)
+
+		await settle()
+
+		expect(probe).toHaveBeenCalledTimes(2)
+		expect(reachability.getReachable()).toBeNull()
+
+		flights[1]?.resolve("reachable")
+		await settle()
+
+		expect(reachability.getReachable()).toBe(true)
+		expect(flips).toEqual([])
+	})
 })
 
 describe("reachability: evidence from real traffic", () => {
