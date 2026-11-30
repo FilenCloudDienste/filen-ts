@@ -293,7 +293,8 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		// Squirrel's errors arrive here too: electron-updater passes them on. One during a check is the check's: an install
 		// never starts while a check runs.
 		engine.on("error", error => {
-			if (!state.checking) {
+			// A cancelled check or download (the watchdog's or an install's abort) is never the installer's failure.
+			if (!state.checking && error.constructor.name !== "CancellationError") {
 				installFailed(error.message)
 			}
 		})
@@ -387,14 +388,18 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	async function run(current: PromiseWithResolvers<UpdateCheckOutcome>): Promise<void> {
 		let settled = false
 
-		// Once the manifest check settled: what it found, and when.
-		function settle(outcome: UpdateCheckOutcome, ok = outcome !== "failed"): void {
+		// Once the manifest check settled: what it found, and when (null: it never asked, so the last check stands).
+		function settle(outcome: UpdateCheckOutcome, ok: boolean | null = outcome !== "failed"): void {
 			if (settled) {
 				return
 			}
 
 			settled = true
-			lastCheck = { at: deps.now(), ok }
+
+			if (ok !== null) {
+				lastCheck = { at: deps.now(), ok }
+			}
+
 			current.resolve(outcome)
 			deps.onChange()
 		}
@@ -407,10 +412,14 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		const stalled = Promise.withResolvers<never>()
 		let engine: UpdaterEngine | null = null
 		let result: Awaited<ReturnType<UpdaterEngine["checkForUpdates"]>> = null
+		// electron-updater's own check, which emits its failure (an abort's too) as an error event before it rejects.
+		let engineCheck: Promise<unknown> | null = null
+		let cancelled = false
 
 		// A stall may come once nothing awaits it any more.
 		stalled.promise.catch(() => undefined)
 		cancelCheck = reason => {
+			cancelled = true
 			stalled.reject(new Error(reason))
 			// First, so the download fails as cancelled rather than as an error.
 			result?.cancellationToken?.cancel()
@@ -421,12 +430,21 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		try {
 			engine = await loading
 
+			// Cancelled while the engine loaded: no request would be there to abort.
+			if (cancelled) {
+				await stalled.promise
+			}
+
 			const waiting = state.ready
 
 			// A waiting update is never fetched again, only replaced by another version (a newer one, or an older one the
 			// feed was rolled back to).
 			engine.autoDownload = waiting === null
-			result = await Promise.race([engine.checkForUpdates(), stalled.promise])
+			const checking = engine.checkForUpdates()
+
+			engineCheck = checking
+			checking.catch(() => undefined)
+			result = await Promise.race([checking, stalled.promise])
 
 			if (result !== null && waiting !== null && state.ready === waiting) {
 				if (!result.isUpdateAvailable) {
@@ -470,7 +488,34 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			settleSquirrel()
 			log.warn(`updater: check failed: ${errorMessage(error)}`)
 		} finally {
-			settle("failed")
+			if (installAfterCheck === null) {
+				settle("failed")
+			} else {
+				// Cancelled for the install, which is no failed check.
+				settle(state.ready === null ? "failed" : "ready", null)
+
+				// The installer's errors are told apart from the check's only once electron-updater's check settled (its
+				// abort is emitted as an error a few microtasks after this). Bounded by the watchdog: an abort that missed
+				// the request (one made after it) is then failed again.
+				if (engineCheck !== null) {
+					const drained = Promise.withResolvers<void>()
+					const engineAtAbort = engine
+
+					cancelCheck = () => {
+						engineAtAbort?.abortRequests()
+						drained.resolve()
+					}
+					stall.arm()
+					await Promise.race([
+						engineCheck.then(
+							() => undefined,
+							() => undefined
+						),
+						drained.promise
+					])
+				}
+			}
+
 			cancelCheck = null
 			stall.disarm()
 			state.checking = false

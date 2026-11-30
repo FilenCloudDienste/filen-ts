@@ -146,22 +146,39 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	private downloading: Promise<string[]> | null = null
 	// The download a check without autoDownload found, started by downloadUpdate.
 	private offered: Promise<string[]> | null = null
-	private readonly inFlight = new Set<(error: Error) => void>()
+	private readonly inFlight = new Set<CancellationToken>()
 
 	setFeedURL(options: { provider: "generic"; url: string }): void {
 		this.feed = options.url
 	}
 
-	// A request that never answers (a stalled connection): only abortRequests ends it.
+	// A request that never answers (a stalled connection): only abortRequests ends it, with a CancellationError as the
+	// patched executor's.
 	request<T>(): Promise<T> {
-		return new Promise<T>((_resolve, reject) => {
-			this.inFlight.add(reject)
-		})
+		const token = new CancellationToken()
+
+		this.inFlight.add(token)
+
+		return token.createPromise<T>(() => undefined)
+	}
+
+	// The manifest request as AppUpdater makes it: GenericProvider.getLatestVersion, getUpdateInfoAndProvider and
+	// doCheckForUpdates each await it, so its failure reaches checkForUpdates several microtasks later.
+	private async doCheckForUpdates(): Promise<CheckResult> {
+		return await this.getUpdateInfoAndProvider()
+	}
+
+	private async getUpdateInfoAndProvider(): Promise<CheckResult> {
+		return await this.getLatestVersion()
+	}
+
+	private async getLatestVersion(): Promise<CheckResult> {
+		return await this.request<CheckResult>()
 	}
 
 	abortRequests(): void {
-		for (const reject of this.inFlight) {
-			reject(new Error("cancelled"))
+		for (const token of this.inFlight) {
+			token.cancel()
 		}
 
 		this.inFlight.clear()
@@ -178,7 +195,7 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 
 		this.nextCheck = null
 
-		const check = (next === null ? this.request<CheckResult>() : next()).then(result => {
+		const check = (next === null ? this.doCheckForUpdates() : next()).then(result => {
 			if (result === null) {
 				return result
 			}
@@ -203,9 +220,20 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 			return { ...result, downloadPromise: this.track(download) }
 		})
 
-		const pending = check.finally(() => {
-			this.pending = null
-		})
+		// As AppUpdater.checkForUpdates: every failure, a cancellation too, is emitted as an error before the check rejects.
+		const pending = check.then(
+			result => {
+				this.pending = null
+
+				return result
+			},
+			(error: unknown) => {
+				this.pending = null
+				this.emit("error", error)
+
+				throw error
+			}
+		)
 
 		this.pending = pending
 
@@ -662,11 +690,17 @@ describe("startUpdater", () => {
 			// The re-check's manifest never answers.
 			const recheck = updater.checkNow()
 
+			await vi.advanceTimersByTimeAsync(0)
+			expect(h.engine.checks).toBe(2)
 			expect(updater.install()).toBe(true)
 			expect(h.engine.installs).toBe(0)
-			expect(await recheck).toBe("failed")
+			// Cancelled for the install: not a failed check, so the last check stands.
+			expect(await recheck).toBe("ready")
+			expect(updater.status().lastCheck).toEqual({ at: 1000, ok: true })
 			await vi.advanceTimersByTimeAsync(0)
 			expect(h.engine.installs).toBe(1)
+			// The aborted manifest's cancellation is the check's, not the installer's.
+			expect(h.onInstallFailed).not.toHaveBeenCalled()
 			expect(h.warnings.some(line => line.includes("check failed: an install started"))).toBe(true)
 
 			// No check starts while the install is pending.
