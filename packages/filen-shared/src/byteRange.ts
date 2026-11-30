@@ -38,3 +38,18 @@ export function parseRange(header: string, total: number): ByteRange | null {
 	}
 	return { start, end, openEnded: startStr !== "" && endStr === "", suffix: startStr === "" }
 }
+
+// Whether a Range header is one well-formed single byte range (RFC 9110 §14.1.2): `bytes=<first>-[<last>]` with
+// first ≤ last, or `bytes=-<n>`. Anything else (multi-range, `bytes=-`, `bytes=5-3`, other units) is ignored by a
+// server, which then answers 200 with the whole representation. Satisfiability is parseRange's job.
+export function isSingleRangeSyntax(header: string): boolean {
+	const match = /^bytes=(\d+-\d*|-\d+)$/.exec(header.trim())
+
+	if (match === null) {
+		return false
+	}
+
+	const [first, last] = (match[1] ?? "").split("-")
+
+	return first === "" || last === "" || Number(first) <= Number(last)
+}
