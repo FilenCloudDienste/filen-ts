@@ -210,6 +210,23 @@ describe("the offline badge", () => {
 		})
 	})
 
+	it("a second marked directory row reads the held items, not the store again", async () => {
+		marks.roots.add(DIRECTORY.data.uuid)
+		marks.directories.add(DIRECTORY.data.uuid)
+		items.mockResolvedValue({ ok: true, value: [offlineItem(DIRECTORY.data.uuid, "ready")] })
+
+		renderRow(DIRECTORY)
+		await itemsSettled()
+		cleanup()
+
+		const again = renderRow(DIRECTORY)
+
+		await act(() => Promise.resolve())
+		expect(badgeOf(again)).not.toBeNull()
+		// Only the store's events refresh it.
+		expect(items).toHaveBeenCalledTimes(1)
+	})
+
 	it("a directory inside a marked tree shows none", async () => {
 		marks.directories.add(DIRECTORY.data.uuid)
 		items.mockResolvedValue({ ok: true, value: [offlineItem(testUuid("root"), "ready")] })

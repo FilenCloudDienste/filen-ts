@@ -1,0 +1,278 @@
+// @vitest-environment jsdom
+
+// The desktop app's Offline section: the marked items as columns, their actions, Sync now, and the route's browser guard.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import type { ReactNode } from "react"
+import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineStatus } from "@filen/shared/desktop"
+import "@/lib/i18n"
+
+const { offline, desktop, online, status, actions, openStored, navigate } = vi.hoisted(() => ({
+	offline: {
+		items: vi.fn(),
+		listDirectory: vi.fn()
+	},
+	desktop: { present: true },
+	online: { current: true },
+	status: { current: null as DesktopOfflineStatus | null },
+	actions: { retryOffline: vi.fn(), unmarkOffline: vi.fn(), syncOfflineNow: vi.fn() },
+	openStored: vi.fn(() => Promise.resolve()),
+	navigate: vi.fn(() => Promise.resolve())
+}))
+
+vi.mock("@/lib/desktop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/desktop")>()),
+	desktopBridge: () => (desktop.present ? { offline } : undefined),
+	isDesktopApp: () => desktop.present
+}))
+vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => online.current }))
+vi.mock("@/features/offline/lib/offlineStore", () => ({
+	useOfflineStatus: () => status.current,
+	useOfflineMarks: () => ({ files: new Set(), directories: new Set(), roots: new Set(["root-dir"]) }),
+	onOfflineChanged: () => () => undefined
+}))
+vi.mock("@/features/offline/lib/offlineActions", () => actions)
+vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: openStored }))
+vi.mock("@tanstack/react-virtual", () => ({
+	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin: number }) => ({
+		getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: scrollMargin + index * 40 })),
+		getTotalSize: () => count * 40
+	})
+}))
+vi.mock("@tanstack/react-router", () => ({
+	createFileRoute: () => (options: object) => ({ options }),
+	redirect: (options: object) => ({ redirect: options }),
+	Outlet: () => null,
+	Link: ({ children }: { children: ReactNode }) => <a href="/offline">{children}</a>,
+	useNavigate: () => navigate
+}))
+
+const { OfflineSection } = await import("@/features/offline/screens/offlineSection")
+const { OfflineEntryList } = await import("@/features/offline/components/offlineEntryList")
+const { offlineRowsOfEntries } = await import("@/features/offline/lib/offlineRows")
+const { Route } = await import("@/routes/_app/offline")
+
+function item(overrides: Partial<DesktopOfflineItem> & Pick<DesktopOfflineItem, "uuid" | "name" | "kind">): DesktopOfflineItem {
+	return {
+		scope: "own",
+		parentUuid: null,
+		markedAt: 0,
+		state: "ready",
+		error: null,
+		size: 0,
+		files: 1,
+		storedFiles: 1,
+		stableUuid: null,
+		...overrides
+	}
+}
+
+const ITEMS: DesktopOfflineItem[] = [
+	item({ uuid: "lease", name: "Lease.pdf", kind: "file", size: 2048, state: "error", error: { code: "storageFull" }, storedFiles: 0 }),
+	item({ uuid: "photos", name: "Photos 2026", kind: "directory", size: 2048, files: 1204, storedFiles: 1180, state: "downloading" }),
+	item({ uuid: "contracts", name: "Contracts", kind: "directory", size: 1024, files: 240, storedFiles: 240 }),
+	item({ uuid: "notes", name: "notes 10.txt", kind: "file", size: 10, stableUuid: "stable" })
+]
+
+function rowOf(name: string): HTMLElement {
+	const row = screen.getByText(name).closest<HTMLElement>('[role="row"]')
+
+	if (row === null) {
+		throw new Error(`no row for ${name}`)
+	}
+
+	return row
+}
+
+async function renderSection(uuid: string | null = null): Promise<void> {
+	const client = new QueryClient()
+
+	render(
+		<QueryClientProvider client={client}>
+			<OfflineSection
+				uuid={uuid}
+				name={uuid === null ? undefined : "Contracts"}
+			/>
+		</QueryClientProvider>
+	)
+	await act(async () => {
+		await new Promise(resolve => setTimeout(resolve, 0))
+	})
+}
+
+beforeEach(() => {
+	desktop.present = true
+	online.current = true
+	status.current = { items: 4, errors: 1, totalBytes: 5130, syncing: false }
+	offline.items.mockResolvedValue({ ok: true, value: ITEMS })
+})
+
+afterEach(() => {
+	cleanup()
+	vi.clearAllMocks()
+})
+
+describe("OfflineSection", () => {
+	it("columns show size, stored files and status; errored roots show Retry, disabled offline", async () => {
+		await renderSection()
+
+		// Directories first, then by name.
+		expect(
+			screen
+				.getAllByRole("row")
+				.slice(1)
+				.map(row => row.dataset["uuid"])
+		).toEqual(["contracts", "photos", "lease", "notes"])
+		expect(within(rowOf("Contracts")).getByText("240 / 240")).toBeTruthy()
+		expect(within(rowOf("Contracts")).getByText("Up to date")).toBeTruthy()
+		expect(within(rowOf("Photos 2026")).getByText("1180 / 1204")).toBeTruthy()
+		expect(within(rowOf("Photos 2026")).getByText("Downloading")).toBeTruthy()
+		expect(within(rowOf("Contracts")).getByText("1 KiB")).toBeTruthy()
+
+		const retry = within(rowOf("Lease.pdf")).getByRole("button", { name: "Retry" })
+
+		fireEvent.click(retry)
+		expect(actions.retryOffline).toHaveBeenCalledWith(["lease"])
+		expect(screen.getByText("Total 5.01 KiB · 4 items")).toBeTruthy()
+
+		cleanup()
+		online.current = false
+		await renderSection()
+		expect(within(rowOf("Lease.pdf")).getByRole("button", { name: "Retry" }).hasAttribute("disabled")).toBe(true)
+	})
+
+	it("a file opens in its default app; a directory opens its level", async () => {
+		await renderSection()
+
+		fireEvent.click(screen.getByRole("button", { name: "notes 10.txt" }))
+		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "notes", stableUuid: "stable", scope: "own" }))
+
+		fireEvent.click(screen.getByRole("button", { name: "Contracts" }))
+		expect(navigate).toHaveBeenCalledWith({ to: "/offline/$uuid", params: { uuid: "contracts" }, search: { name: "Contracts" } })
+		// A file the store has yet to keep has nothing to open.
+		expect(screen.getByRole("button", { name: "Lease.pdf" }).hasAttribute("disabled")).toBe(true)
+	})
+
+	it("Sync now is disabled offline and while syncing", async () => {
+		await renderSection()
+
+		const syncNow = screen.getByRole("button", { name: "Sync now" })
+
+		expect(syncNow.hasAttribute("disabled")).toBe(false)
+		fireEvent.click(syncNow)
+		expect(actions.syncOfflineNow).toHaveBeenCalledTimes(1)
+
+		cleanup()
+		status.current = { items: 4, errors: 1, totalBytes: 5130, syncing: true }
+		await renderSection()
+		expect(screen.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")).toBe(true)
+
+		cleanup()
+		status.current = { items: 4, errors: 1, totalBytes: 5130, syncing: false }
+		online.current = false
+		await renderSection()
+		expect(screen.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")).toBe(true)
+	})
+
+	it("shows the empty state with its hint when nothing is marked", async () => {
+		offline.items.mockResolvedValue({ ok: true, value: [] })
+		await renderSection()
+
+		expect(screen.getByText("Nothing is available offline yet")).toBeTruthy()
+		expect(screen.getByText(/Choose Make available offline/)).toBeTruthy()
+	})
+
+	it("a stored directory lists its children, a marked one removable", async () => {
+		const entry = (uuid: string, name: string, kind: "file" | "directory"): DesktopOfflineEntry => ({
+			uuid,
+			root: "contracts",
+			parentUuid: "contracts",
+			kind,
+			name,
+			path: name,
+			size: 5,
+			mime: null,
+			lastModified: null,
+			created: null,
+			timestamp: 0,
+			color: null,
+			stableUuid: kind === "file" ? `${uuid}-stable` : null,
+			stored: true
+		})
+
+		offline.listDirectory.mockResolvedValue({ ok: true, value: [entry("a", "a.txt", "file"), entry("sub", "Sub", "directory")] })
+		await renderSection("contracts")
+
+		expect(offline.listDirectory).toHaveBeenCalledWith("contracts")
+		expect(
+			screen
+				.getAllByRole("row")
+				.slice(1)
+				.map(row => row.dataset["uuid"])
+		).toEqual(["sub", "a"])
+		fireEvent.click(screen.getByRole("button", { name: "a.txt" }))
+		// The entry's scope comes from its marked item.
+		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "a", scope: "own", stableUuid: "a-stable" }))
+	})
+})
+
+describe("OfflineEntryList", () => {
+	it("a directory calls onOpenDirectory and an empty list shows its title", () => {
+		const onOpenDirectory = vi.fn()
+		const rows = offlineRowsOfEntries(
+			[
+				{
+					uuid: "d",
+					root: "r",
+					parentUuid: "r",
+					kind: "directory",
+					name: "Docs",
+					path: "Docs",
+					size: 0,
+					mime: null,
+					lastModified: null,
+					created: null,
+					timestamp: 0,
+					color: null,
+					stableUuid: null,
+					stored: true
+				}
+			],
+			new Set(),
+			new Map([["r", "shared"]])
+		)
+
+		expect(rows[0]?.scope).toBe("shared")
+		render(
+			<OfflineEntryList
+				rows={rows}
+				emptyTitle="Empty"
+				onOpenDirectory={onOpenDirectory}
+			/>
+		)
+		fireEvent.click(screen.getByRole("button", { name: "Docs" }))
+		expect(onOpenDirectory).toHaveBeenCalledWith(rows[0])
+
+		cleanup()
+		render(
+			<OfflineEntryList
+				rows={[]}
+				emptyTitle="This directory is empty"
+				onOpenDirectory={onOpenDirectory}
+			/>
+		)
+		expect(screen.getByText("This directory is empty")).toBeTruthy()
+	})
+})
+
+describe("/offline", () => {
+	it("the route sends a browser to Drive", () => {
+		const beforeLoad = (Route as unknown as { options: { beforeLoad: () => void } }).options.beforeLoad
+
+		desktop.present = false
+		expect(beforeLoad).toThrow(expect.objectContaining({ redirect: { to: "/drive/$", params: { _splat: "" } } }) as Error)
+		desktop.present = true
+		expect(beforeLoad).not.toThrow()
+	})
+})

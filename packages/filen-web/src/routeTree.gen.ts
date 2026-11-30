@@ -22,6 +22,7 @@ import { Route as AppFavoritesRouteImport } from './routes/_app/favorites'
 import { Route as AppLinksRouteImport } from './routes/_app/links'
 import { Route as AppMountsRouteImport } from './routes/_app/mounts'
 import { Route as AppNotesRouteImport } from './routes/_app/notes'
+import { Route as AppOfflineRouteImport } from './routes/_app/offline'
 import { Route as AppPhotosRouteImport } from './routes/_app/photos'
 import { Route as AppPlaylistsRouteImport } from './routes/_app/playlists'
 import { Route as AppRecentsRouteImport } from './routes/_app/recents'
@@ -41,6 +42,8 @@ import { Route as AppMountsIndexRouteImport } from './routes/_app/mounts.index'
 import { Route as AppMountsRoleRouteImport } from './routes/_app/mounts.$role'
 import { Route as AppNotesIndexRouteImport } from './routes/_app/notes.index'
 import { Route as AppNotesUuidRouteImport } from './routes/_app/notes.$uuid'
+import { Route as AppOfflineIndexRouteImport } from './routes/_app/offline.index'
+import { Route as AppOfflineUuidRouteImport } from './routes/_app/offline.$uuid'
 import { Route as AppPlaylistsIndexRouteImport } from './routes/_app/playlists.index'
 import { Route as AppPlaylistsUuidRouteImport } from './routes/_app/playlists.$uuid'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
@@ -138,6 +141,11 @@ const AppNotesRoute = AppNotesRouteImport.update({
   path: '/notes',
   getParentRoute: () => AppRouteRoute,
 } as any)
+const AppOfflineRoute = AppOfflineRouteImport.update({
+  id: '/offline',
+  path: '/offline',
+  getParentRoute: () => AppRouteRoute,
+} as any)
 const AppPhotosRoute = AppPhotosRouteImport.update({
   id: '/photos',
   path: '/photos',
@@ -232,6 +240,16 @@ const AppNotesUuidRoute = AppNotesUuidRouteImport.update({
   id: '/$uuid',
   path: '/$uuid',
   getParentRoute: () => AppNotesRoute,
+} as any)
+const AppOfflineIndexRoute = AppOfflineIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AppOfflineRoute,
+} as any)
+const AppOfflineUuidRoute = AppOfflineUuidRouteImport.update({
+  id: '/$uuid',
+  path: '/$uuid',
+  getParentRoute: () => AppOfflineRoute,
 } as any)
 const AppPlaylistsIndexRoute = AppPlaylistsIndexRouteImport.update({
   id: '/',
@@ -408,6 +426,7 @@ export interface FileRoutesByFullPath {
   '/links': typeof AppLinksRoute
   '/mounts': typeof AppMountsRouteWithChildren
   '/notes': typeof AppNotesRouteWithChildren
+  '/offline': typeof AppOfflineRouteWithChildren
   '/photos': typeof AppPhotosRoute
   '/playlists': typeof AppPlaylistsRouteWithChildren
   '/recents': typeof AppRecentsRoute
@@ -422,6 +441,7 @@ export interface FileRoutesByFullPath {
   '/drive/$': typeof AppDriveSplatRoute
   '/mounts/$role': typeof AppMountsRoleRoute
   '/notes/$uuid': typeof AppNotesUuidRoute
+  '/offline/$uuid': typeof AppOfflineUuidRoute
   '/playlists/$uuid': typeof AppPlaylistsUuidRoute
   '/settings/account': typeof AppSettingsAccountRoute
   '/settings/advanced': typeof AppSettingsAdvancedRoute
@@ -447,6 +467,7 @@ export interface FileRoutesByFullPath {
   '/contacts/': typeof AppContactsIndexRoute
   '/mounts/': typeof AppMountsIndexRoute
   '/notes/': typeof AppNotesIndexRoute
+  '/offline/': typeof AppOfflineIndexRoute
   '/playlists/': typeof AppPlaylistsIndexRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/sync/': typeof AppSyncIndexRoute
@@ -479,6 +500,7 @@ export interface FileRoutesByTo {
   '/drive/$': typeof AppDriveSplatRoute
   '/mounts/$role': typeof AppMountsRoleRoute
   '/notes/$uuid': typeof AppNotesUuidRoute
+  '/offline/$uuid': typeof AppOfflineUuidRoute
   '/playlists/$uuid': typeof AppPlaylistsUuidRoute
   '/settings/account': typeof AppSettingsAccountRoute
   '/settings/advanced': typeof AppSettingsAdvancedRoute
@@ -502,6 +524,7 @@ export interface FileRoutesByTo {
   '/contacts': typeof AppContactsIndexRoute
   '/mounts': typeof AppMountsIndexRoute
   '/notes': typeof AppNotesIndexRoute
+  '/offline': typeof AppOfflineIndexRoute
   '/playlists': typeof AppPlaylistsIndexRoute
   '/settings': typeof AppSettingsIndexRoute
   '/sync': typeof AppSyncIndexRoute
@@ -530,6 +553,7 @@ export interface FileRoutesById {
   '/_app/links': typeof AppLinksRoute
   '/_app/mounts': typeof AppMountsRouteWithChildren
   '/_app/notes': typeof AppNotesRouteWithChildren
+  '/_app/offline': typeof AppOfflineRouteWithChildren
   '/_app/photos': typeof AppPhotosRoute
   '/_app/playlists': typeof AppPlaylistsRouteWithChildren
   '/_app/recents': typeof AppRecentsRoute
@@ -544,6 +568,7 @@ export interface FileRoutesById {
   '/_app/drive/$': typeof AppDriveSplatRoute
   '/_app/mounts/$role': typeof AppMountsRoleRoute
   '/_app/notes/$uuid': typeof AppNotesUuidRoute
+  '/_app/offline/$uuid': typeof AppOfflineUuidRoute
   '/_app/playlists/$uuid': typeof AppPlaylistsUuidRoute
   '/_app/settings/account': typeof AppSettingsAccountRoute
   '/_app/settings/advanced': typeof AppSettingsAdvancedRoute
@@ -569,6 +594,7 @@ export interface FileRoutesById {
   '/_app/contacts/': typeof AppContactsIndexRoute
   '/_app/mounts/': typeof AppMountsIndexRoute
   '/_app/notes/': typeof AppNotesIndexRoute
+  '/_app/offline/': typeof AppOfflineIndexRoute
   '/_app/playlists/': typeof AppPlaylistsIndexRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/sync/': typeof AppSyncIndexRoute
@@ -597,6 +623,7 @@ export interface FileRouteTypes {
     | '/links'
     | '/mounts'
     | '/notes'
+    | '/offline'
     | '/photos'
     | '/playlists'
     | '/recents'
@@ -611,6 +638,7 @@ export interface FileRouteTypes {
     | '/drive/$'
     | '/mounts/$role'
     | '/notes/$uuid'
+    | '/offline/$uuid'
     | '/playlists/$uuid'
     | '/settings/account'
     | '/settings/advanced'
@@ -636,6 +664,7 @@ export interface FileRouteTypes {
     | '/contacts/'
     | '/mounts/'
     | '/notes/'
+    | '/offline/'
     | '/playlists/'
     | '/settings/'
     | '/sync/'
@@ -668,6 +697,7 @@ export interface FileRouteTypes {
     | '/drive/$'
     | '/mounts/$role'
     | '/notes/$uuid'
+    | '/offline/$uuid'
     | '/playlists/$uuid'
     | '/settings/account'
     | '/settings/advanced'
@@ -691,6 +721,7 @@ export interface FileRouteTypes {
     | '/contacts'
     | '/mounts'
     | '/notes'
+    | '/offline'
     | '/playlists'
     | '/settings'
     | '/sync'
@@ -718,6 +749,7 @@ export interface FileRouteTypes {
     | '/_app/links'
     | '/_app/mounts'
     | '/_app/notes'
+    | '/_app/offline'
     | '/_app/photos'
     | '/_app/playlists'
     | '/_app/recents'
@@ -732,6 +764,7 @@ export interface FileRouteTypes {
     | '/_app/drive/$'
     | '/_app/mounts/$role'
     | '/_app/notes/$uuid'
+    | '/_app/offline/$uuid'
     | '/_app/playlists/$uuid'
     | '/_app/settings/account'
     | '/_app/settings/advanced'
@@ -757,6 +790,7 @@ export interface FileRouteTypes {
     | '/_app/contacts/'
     | '/_app/mounts/'
     | '/_app/notes/'
+    | '/_app/offline/'
     | '/_app/playlists/'
     | '/_app/settings/'
     | '/_app/sync/'
@@ -873,6 +907,13 @@ declare module '@tanstack/react-router' {
       path: '/notes'
       fullPath: '/notes'
       preLoaderRoute: typeof AppNotesRouteImport
+      parentRoute: typeof AppRouteRoute
+    }
+    '/_app/offline': {
+      id: '/_app/offline'
+      path: '/offline'
+      fullPath: '/offline'
+      preLoaderRoute: typeof AppOfflineRouteImport
       parentRoute: typeof AppRouteRoute
     }
     '/_app/photos': {
@@ -1007,6 +1048,20 @@ declare module '@tanstack/react-router' {
       fullPath: '/notes/$uuid'
       preLoaderRoute: typeof AppNotesUuidRouteImport
       parentRoute: typeof AppNotesRoute
+    }
+    '/_app/offline/': {
+      id: '/_app/offline/'
+      path: '/'
+      fullPath: '/offline/'
+      preLoaderRoute: typeof AppOfflineIndexRouteImport
+      parentRoute: typeof AppOfflineRoute
+    }
+    '/_app/offline/$uuid': {
+      id: '/_app/offline/$uuid'
+      path: '/$uuid'
+      fullPath: '/offline/$uuid'
+      preLoaderRoute: typeof AppOfflineUuidRouteImport
+      parentRoute: typeof AppOfflineRoute
     }
     '/_app/playlists/': {
       id: '/_app/playlists/'
@@ -1341,6 +1396,20 @@ const AppNotesRouteWithChildren = AppNotesRoute._addFileChildren(
   AppNotesRouteChildren,
 )
 
+interface AppOfflineRouteChildren {
+  AppOfflineUuidRoute: typeof AppOfflineUuidRoute
+  AppOfflineIndexRoute: typeof AppOfflineIndexRoute
+}
+
+const AppOfflineRouteChildren: AppOfflineRouteChildren = {
+  AppOfflineUuidRoute: AppOfflineUuidRoute,
+  AppOfflineIndexRoute: AppOfflineIndexRoute,
+}
+
+const AppOfflineRouteWithChildren = AppOfflineRoute._addFileChildren(
+  AppOfflineRouteChildren,
+)
+
 interface AppPlaylistsRouteChildren {
   AppPlaylistsUuidRoute: typeof AppPlaylistsUuidRoute
   AppPlaylistsIndexRoute: typeof AppPlaylistsIndexRoute
@@ -1416,6 +1485,7 @@ interface AppRouteRouteChildren {
   AppLinksRoute: typeof AppLinksRoute
   AppMountsRoute: typeof AppMountsRouteWithChildren
   AppNotesRoute: typeof AppNotesRouteWithChildren
+  AppOfflineRoute: typeof AppOfflineRouteWithChildren
   AppPhotosRoute: typeof AppPhotosRoute
   AppPlaylistsRoute: typeof AppPlaylistsRouteWithChildren
   AppRecentsRoute: typeof AppRecentsRoute
@@ -1436,6 +1506,7 @@ const AppRouteRouteChildren: AppRouteRouteChildren = {
   AppLinksRoute: AppLinksRoute,
   AppMountsRoute: AppMountsRouteWithChildren,
   AppNotesRoute: AppNotesRouteWithChildren,
+  AppOfflineRoute: AppOfflineRouteWithChildren,
   AppPhotosRoute: AppPhotosRoute,
   AppPlaylistsRoute: AppPlaylistsRouteWithChildren,
   AppRecentsRoute: AppRecentsRoute,

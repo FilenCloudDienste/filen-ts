@@ -1,8 +1,10 @@
 import { type ComponentType, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router"
-import { FolderClosedIcon, ClockIcon, StarIcon, Trash2Icon, UsersIcon, Share2Icon, Link2Icon } from "lucide-react"
+import { FolderClosedIcon, ClockIcon, StarIcon, Trash2Icon, UsersIcon, Share2Icon, Link2Icon, HardDriveDownloadIcon } from "lucide-react"
 import { cn } from "@filen/shared"
+import { isDesktopApp } from "@/lib/desktop"
+import { useOfflineStatus } from "@/features/offline/lib/offlineStore"
 import { type DriveRouteId, splatToUuids } from "@/features/drive/lib/navigate"
 import { isDriveListingCurrent } from "@/features/drive/queries/drive"
 import { isTreeNodeOpen, TREE_ROOT_KEY, useDirectoryTreeStore } from "@/features/drive/store/useDirectoryTreeStore"
@@ -21,18 +23,20 @@ type IconType = ComponentType<{ className?: string }>
 // The flat listing surfaces, whose routes take no params — they ride NavItem's plain `to`. The splat
 // surfaces (the two shared roots) each take a required `_splat` param, so they can't share this
 // param-less union and render through SplatNavItem instead (see DriveRouteId). `/links` is flat too
-// (listLinkedItems has no nested path of its own), so it joins this union rather than SplatNavItem's.
-type DriveSidebarRoute = "/recents" | "/favorites" | "/trash" | "/links"
+// (listLinkedItems has no nested path of its own), so it joins this union rather than SplatNavItem's, and so does the
+// desktop app's `/offline` (its root; its directories nest below).
+type DriveSidebarRoute = "/recents" | "/favorites" | "/trash" | "/links" | "/offline"
 
 // One entry per virtual-root row: a flat route (plain `to`) or a splat route (`splatTo`, rendered at its
-// root) — discriminated structurally so the whole IA stays one ordered declarative list.
+// root) — discriminated structurally so the whole IA stays one ordered declarative list. `count`: a figure needing the
+// user's attention (failed offline items), shown only above zero.
 type DriveSidebarItem =
-	| { id: string; label: string; icon: IconType; to: DriveSidebarRoute }
+	| { id: string; label: string; icon: IconType; to: DriveSidebarRoute; count?: number }
 	| { id: string; label: string; icon: IconType; splatTo: DriveRouteId }
 
 // TanStack Router stamps `data-status="active"` and `aria-current="page"` on the `<Link>` automatically
 // whenever the current location matches.
-function NavItem({ icon: Icon, label, to }: { icon: IconType; label: string; to: DriveSidebarRoute }) {
+function NavItem({ icon: Icon, label, to, count }: { icon: IconType; label: string; to: DriveSidebarRoute; count?: number | undefined }) {
 	return (
 		<Link
 			to={to}
@@ -40,6 +44,11 @@ function NavItem({ icon: Icon, label, to }: { icon: IconType; label: string; to:
 		>
 			<Icon className="text-muted-foreground group-data-[status=active]:text-primary" />
 			<span className="truncate">{label}</span>
+			{count === undefined || count <= 0 ? null : (
+				<span className="ml-auto shrink-0 rounded-full bg-destructive/10 px-1.5 text-xs font-medium text-destructive tabular-nums">
+					{count}
+				</span>
+			)}
 		</Link>
 	)
 }
@@ -127,6 +136,8 @@ export function DriveSidebar() {
 	const [rootPending, setRootPending] = useState(false)
 	// The tree's virtualizer windows its rows against this scroll area.
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	// The desktop app's offline store; null in a browser and until its first snapshot.
+	const offlineStatus = useOfflineStatus()
 
 	function navigateTo(path: string[]): void {
 		void navigate({ to: "/drive/$", params: { _splat: path.join("/") } })
@@ -154,6 +165,17 @@ export function DriveSidebar() {
 	const otherItems: DriveSidebarItem[] = [
 		{ id: "recents", label: t("driveRecents"), icon: ClockIcon, to: "/recents" },
 		{ id: "favorites", label: t("driveFavorites"), icon: StarIcon, to: "/favorites" },
+		...(isDesktopApp()
+			? [
+					{
+						id: "offline",
+						label: t("driveOffline"),
+						icon: HardDriveDownloadIcon,
+						to: "/offline" as const,
+						count: offlineStatus?.errors ?? 0
+					}
+				]
+			: []),
 		{ id: "trash", label: t("driveTrash"), icon: Trash2Icon, to: "/trash" }
 	]
 	const sharedItems: DriveSidebarItem[] = [
@@ -176,6 +198,7 @@ export function DriveSidebar() {
 				icon={item.icon}
 				label={item.label}
 				to={item.to}
+				count={item.count}
 			/>
 		)
 	}

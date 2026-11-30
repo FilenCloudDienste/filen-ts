@@ -1294,5 +1294,36 @@ export const drive = {
 	driveRenameExtensionChange: "This changes the file type from {{from}} to {{to}}. The file may not open the same way.",
 	/** Rename dialog — how a missing extension is named in driveRenameExtensionChange */
 	driveRenameExtensionNone: "none",
+	// ── Offline section (desktop app) ───────────────────────────────────────
+	/** Sidebar entry and Offline section title — files and directories kept on this device for offline use (desktop app) */
+	driveOffline: "Offline",
+	/** Offline section — empty state title when nothing is kept on this device */
+	driveOfflineEmpty: "Nothing is available offline yet",
+	/** Offline section — empty state hint naming the menu action that keeps an item on this device */
+	driveOfflineEmptyHint: "Choose Make available offline on a file or directory to keep a copy on this device.",
+	/** Offline section header — button re-checking every offline item against the cloud now */
+	driveOfflineSyncNow: "Sync now",
+	/** Offline section — status cell button and row menu item downloading a failed offline item again */
+	driveOfflineRetry: "Retry",
+	/** Offline section — column header: the item's name */
+	driveOfflineColumnName: "Name",
+	/** Offline section — column header: bytes kept on this device */
+	driveOfflineColumnSize: "Size",
+	/** Offline section — column header: a directory's files kept on this device out of its files */
+	driveOfflineColumnFiles: "Files",
+	/** Offline section — column header: whether the item is up to date, downloading or failed */
+	driveOfflineColumnStatus: "Status",
+	/** Offline section — status: the item's copy on this device is current */
+	driveOfflineStatusReady: "Up to date",
+	/** Offline section — status: the item's copy is being downloaded to this device */
+	driveOfflineStatusDownloading: "Downloading",
+	/** Offline section — line under the list; {{size}} = bytes kept, formatted; {{count}} = items listed; singular */
+	driveOfflineTotal_one: "Total {{size}} · {{count}} item",
+	/** Offline section — line under the list; {{size}} = bytes kept, formatted; {{count}} = items listed; plural */
+	driveOfflineTotal_other: "Total {{size}} · {{count}} items",
+	/** Offline section — Files cell of a directory; {{stored}} = files kept on this device, {{total}} = its files */
+	driveOfflineFilesStored: "{{stored}} / {{total}}",
+	/** Offline section — empty state of an offline directory with no children */
+	driveOfflineDirectoryEmpty: "This directory is empty",
 	...driveDownloadAs
 } as const

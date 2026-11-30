@@ -13,7 +13,7 @@ const NO_HEAD = new Set([
 	"_app/settings/index.tsx",
 	// Pathless auth layout; every child declares a title.
 	"_app/route.tsx",
-	// Inherit their notes/chats/videos/sync/mounts/contacts layout title — the deepest declared title wins, and per-item titles are
+	// Inherit their notes/chats/videos/sync/mounts/contacts/offline layout title — the deepest declared title wins, and per-item titles are
 	// deliberately out of scope.
 	"_app/notes.index.tsx",
 	"_app/notes.$uuid.tsx",
@@ -25,7 +25,9 @@ const NO_HEAD = new Set([
 	"_app/sync.$pairId.tsx",
 	"_app/contacts.$section.tsx",
 	"_app/mounts.index.tsx",
-	"_app/mounts.$role.tsx"
+	"_app/mounts.$role.tsx",
+	"_app/offline.index.tsx",
+	"_app/offline.$uuid.tsx"
 ])
 
 function routeFiles(dir: string, prefix = ""): string[] {

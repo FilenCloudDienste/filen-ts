@@ -8,6 +8,8 @@ import { performLogout } from "@/features/shell/lib/performLogout"
 import { loadSync } from "@/features/sync/lib/syncStore"
 import { loadMounts } from "@/features/mounts/lib/mountsStore"
 import { loadOffline } from "@/features/offline/lib/offlineStore"
+import { installOfflineQueryInvalidation } from "@/features/offline/queries/offline"
+import { queryClient } from "@/queries/client"
 import { loadOpenInApp, NEEDS_ATTENTION_ID } from "@/features/openInApp/lib/openInAppStore"
 import { startNativeTransfersFeed } from "@/features/transfers/lib/nativeTransfers"
 import { useHeicUploadConvertPreferenceQuery } from "@/features/drive/queries/drive"
@@ -36,6 +38,9 @@ export function DesktopHost(): null {
 	useEffect(reportMediaTransport, [])
 	useEffect(reportSmoothTransitions, [])
 	useEffect(reportAssistantHidden, [])
+
+	// What shows the offline store's rows is re-read as they change.
+	useEffect(() => installOfflineQueryInvalidation(queryClient), [])
 
 	// Uploads and downloads the desktop app's native host runs, in the transfers store for this page's whole life.
 	useEffect(startNativeTransfersFeed, [])

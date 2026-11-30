@@ -1,6 +1,12 @@
 import { toast } from "sonner"
 import { driveItemName } from "@filen/shared"
-import { markItemVariantValid, type DesktopOfflineMarkItem, type DesktopSdkRef } from "@filen/shared/desktop"
+import {
+	markItemVariantValid,
+	type DesktopOffline,
+	type DesktopOfflineMarkItem,
+	type DesktopOfflineResult,
+	type DesktopSdkRef
+} from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { refuseOffline } from "@/lib/refuseOffline"
@@ -276,16 +282,35 @@ export function runOfflineAction(id: "makeOffline" | "removeOffline", items: rea
 
 // Removes the marked items `uuids` and their copies. Local only, so it runs offline too.
 export async function unmarkOffline(uuids: readonly string[]): Promise<void> {
+	if (uuids.length > 0) {
+		await runStoreCall(offline => offline.unmark([...uuids]), false)
+	}
+}
+
+// Re-checks the marked items `uuids` (the Offline section's Retry). Needs the network.
+export async function retryOffline(uuids: readonly string[]): Promise<void> {
+	if (uuids.length > 0) {
+		await runStoreCall(offline => offline.retry([...uuids]), true)
+	}
+}
+
+// Re-checks every marked item (the Offline section's Sync now). Needs the network.
+export async function syncOfflineNow(): Promise<void> {
+	await runStoreCall(offline => offline.syncNow(), true)
+}
+
+// One store call, its failure toasted. `network`: refused while offline.
+async function runStoreCall(call: (offline: DesktopOffline) => Promise<DesktopOfflineResult<null>>, network: boolean): Promise<void> {
 	const offline = desktopBridge()?.offline
 
-	if (offline === undefined || uuids.length === 0) {
+	if (offline === undefined || (network && refuseOffline())) {
 		return
 	}
 
-	let result: Awaited<ReturnType<typeof offline.unmark>>
+	let result: DesktopOfflineResult<null>
 
 	try {
-		result = await offline.unmark([...uuids])
+		result = await call(offline)
 	} catch (e) {
 		toast.error(errorLabel(e))
 
