@@ -82,8 +82,9 @@ export function asThumbnailResult(result: MakeThumbnailInMemoryResult): SdkThumb
 }
 
 // DTO-at-the-boundary: FilenSdkError clones hollow; Comlink re-throws plain thrown objects intact. An
-// ErrorWithDTO (a report's error) crosses as its own DTO. `label` names the worker in its logs.
-export function exposeWithErrorDTOs(api: object, label: string): void {
+// ErrorWithDTO (a report's error) crosses as its own DTO. `label` names the worker in its logs. `expectedFailures`:
+// methods whose failure is an answer the caller reads (the reachability probe), logged at debug.
+export function exposeWithErrorDTOs(api: object, label: string, expectedFailures: ReadonlySet<PropertyKey> = new Set()): void {
 	Comlink.expose(
 		new Proxy(api, {
 			get(t, p, r) {
@@ -98,7 +99,9 @@ export function exposeWithErrorDTOs(api: object, label: string): void {
 						const dto = asErrorDTO(e)
 						// The method, so a failure the caller swallows still says which call it was. A cancel is the
 						// caller's own doing (a scrolled-away thumbnail, a stopped transfer), not a failure.
-						if (dto.kind !== "Cancelled") {
+						if (expectedFailures.has(p)) {
+							log.debug(label, String(p), e)
+						} else if (dto.kind !== "Cancelled") {
 							log.error(label, String(p), e)
 						}
 						// eslint-disable-next-line @typescript-eslint/only-throw-error -- deliberate: Comlink structured-clones a plain thrown object intact; an Error subclass would lose the DTO's custom fields to Comlink's lossy Error serializer.

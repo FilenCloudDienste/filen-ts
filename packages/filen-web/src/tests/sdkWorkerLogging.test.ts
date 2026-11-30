@@ -11,6 +11,7 @@ const { exposed, fakeClient } = vi.hoisted(() => ({
 	fakeClient: {
 		root: () => ({ uuid: "root" }),
 		releaseLocks: vi.fn<(locks: unknown) => Promise<void>>(),
+		health: vi.fn<() => Promise<void>>(),
 		free: vi.fn()
 	}
 }))
@@ -42,6 +43,7 @@ beforeEach(async () => {
 	await api.injectClient("session" as unknown as StringifiedClient)
 	fakeClient.releaseLocks.mockReset()
 	vi.mocked(log.error).mockClear()
+	vi.mocked(log.debug).mockClear()
 })
 
 describe("sdk worker proxy logging", () => {
@@ -57,6 +59,14 @@ describe("sdk worker proxy logging", () => {
 
 		await expect(api.releaseLocks([])).rejects.toMatchObject({ kind: "Server" })
 		expect(log.error).toHaveBeenCalledWith("sdk.worker", "releaseLocks", expect.anything())
+	})
+
+	it("logs a failed health call (the reachability probe's answer) at debug, not as an error", async () => {
+		fakeClient.health.mockRejectedValue(sdkError("Reqwest"))
+
+		await expect(api.health()).rejects.toMatchObject({ species: "sdk", kind: "Reqwest" })
+		expect(log.error).not.toHaveBeenCalled()
+		expect(log.debug).toHaveBeenCalledWith("sdk.worker", "health", expect.anything())
 	})
 
 	it("hands out this realm's log ring", async () => {

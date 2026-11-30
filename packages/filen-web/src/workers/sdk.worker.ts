@@ -248,6 +248,25 @@ let client: Client | null = null
 // merged in here for every client built after it.
 let clientConfig: JsClientConfig = {}
 
+// Signed out, the reachability probe's unauthed client and its last health call (sdkApi.health); freed on sign-in
+// once that call settled, since freeing a handle mid-call is not verified safe.
+let probeUnauth: UnauthClient | null = null
+let probeUnauthCall: Promise<void> = Promise.resolve()
+
+function releaseProbeUnauth(): void {
+	const prev = probeUnauth
+
+	if (prev === null) {
+		return
+	}
+
+	probeUnauth = null
+
+	void probeUnauthCall.then(() => {
+		prev.free()
+	})
+}
+
 // Single instance for this worker's lifetime — the cache-backed search's own handle registry, token
 // supersession, and configure-once guard (searchEngine.ts).
 const searchEngine = createSearchEngine()
@@ -965,6 +984,7 @@ function adoptClient(next: Client): void {
 	archiveReaders.clear()
 	client?.free()
 	client = next
+	releaseProbeUnauth()
 	clearDirectoryCache()
 	attachLockSink(next)
 }
@@ -3564,10 +3584,22 @@ const api = {
 		await client?.reconnectSocket()
 	},
 	// The reachability probe: one GET v3/health, with no retry. The signed-in client answers it directly;
-	// signed out, a throwaway unauthed client does. Wasm takes no AbortSignal, so a caller that gives up
-	// leaves the request running to its own end.
+	// signed out, one unauthed client kept for it does, reusing its connection. Wasm takes no AbortSignal, so a
+	// caller that gives up leaves the request running to its own end.
 	async health(): Promise<void> {
-		await (client !== null ? client.health() : withUnauth(unauth => unauth.health()))
+		if (client !== null) {
+			await client.health()
+
+			return
+		}
+
+		probeUnauth ??= UnauthClient.from_config(clientConfig)
+
+		const call = probeUnauth.health()
+
+		probeUnauthCall = call.catch(() => undefined)
+
+		await call
 	},
 	searchSetName(name: string): Promise<boolean> {
 		return searchEngine.setName(name)
@@ -3670,4 +3702,5 @@ const api = {
 }
 export type SdkWorkerApi = typeof api
 
-exposeWithErrorDTOs(api, "sdk.worker")
+// A failed health call is the probe's answer, not a fault; the page logs each change of outcome.
+exposeWithErrorDTOs(api, "sdk.worker", new Set(["health"]))
