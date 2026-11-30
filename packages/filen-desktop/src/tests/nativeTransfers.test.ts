@@ -1,8 +1,10 @@
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type { DesktopSdkRef, DesktopSdkVariant } from "@filen/shared/desktop"
 import { ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import { classifyTransfer, TransferCommitError } from "../native/transferErrors.ts"
 import type {
@@ -1016,7 +1018,11 @@ describe("native host", () => {
 		const client = new FakeTransferClient()
 		const listeners: ((message: { data: unknown }) => void)[] = []
 		const posts: FromNative[] = []
+		const offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), "native-transfers-offline-"))
 
+		onTestFinished(() => {
+			fs.rmSync(offlineDir, { recursive: true, force: true })
+		})
 		hoisted.client = client
 
 		const { startHost } = await import("../native/index.ts")
@@ -1048,7 +1054,7 @@ describe("native host", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
-			offlineDir: path.resolve("offline")
+			offlineDir
 		})
 		await flush()
 		send({ t: "call", id: 1, op: "transfersStart", args: { specs: [downloadFile()] } })

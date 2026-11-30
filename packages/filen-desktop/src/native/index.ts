@@ -42,7 +42,7 @@ import { remoteRootGone } from "./rootCheck.ts"
 import { createQuarantine, type MacAddon, type Quarantine } from "./quarantine.ts"
 import { closeWithin } from "./shutdown.ts"
 import { createSpeedApplier, type SpeedApplier } from "./speed.ts"
-import { classifyTransfer } from "./transferErrors.ts"
+import { classifyTransfer, type TransferErrorSdk } from "./transferErrors.ts"
 import {
 	createTransferRegistry,
 	transferBindings,
@@ -288,10 +288,9 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				log
 			})
 
-			offline = { engine: store, ops: offlineOps(store), sdk: offlineClients.sdk }
 			// A store that cannot open (a newer schema, a failed migration) answers hostUnavailable for this run, wiping
 			// nothing.
-			void store.start()
+			offline = { engine: store, ops: offlineOps(store, store.start()), sdk: offlineClients.sdk }
 		}
 
 		mounts = createMountsHost({
@@ -428,14 +427,14 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 
 		// Transfers run as soon as the client exists, whether or not the engine opened.
 		if (isTransfersCall(message)) {
-			await callTransfers(message)
+			await callGroup(message.id, transfers, group => runTransfers(group.ops, message.op, message.args))
 
 			return
 		}
 
 		// The offline store too.
 		if (isOfflineCall(message)) {
-			await callOffline(message)
+			await callGroup(message.id, offline, group => runOffline(group.ops, message.op, message.args))
 
 			return
 		}
@@ -483,10 +482,14 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 	}
 
-	async function callTransfers(message: TransfersCall): Promise<void> {
-		const id = message.id
-
-		if (transfers === null || stopping()) {
+	// A transfers or offline call: answered as soon as its group exists, whether or not the engine opened; failures as
+	// transfer errors.
+	async function callGroup<T extends { sdk: TransferErrorSdk }>(
+		id: number,
+		group: T | null,
+		run: (group: T) => Promise<unknown>
+	): Promise<void> {
+		if (group === null || stopping()) {
 			post({ t: "reply", id, ok: false, error: { code: "hostUnavailable" } })
 
 			return
@@ -499,37 +502,9 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 
 		try {
-			post({ t: "reply", id, ok: true, value: await runTransfers(transfers.ops, message.op, message.args) })
+			post({ t: "reply", id, ok: true, value: await run(group) })
 		} catch (error) {
-			const failure = classifyTransfer(transfers.sdk, error, process.platform)
-
-			if (failure.code === "unauthenticated") {
-				authRevoked()
-			}
-
-			post({ t: "reply", id, ok: false, error: failure })
-		}
-	}
-
-	async function callOffline(message: OfflineCall): Promise<void> {
-		const id = message.id
-
-		if (offline === null || stopping()) {
-			post({ t: "reply", id, ok: false, error: { code: "hostUnavailable" } })
-
-			return
-		}
-
-		if (revoked) {
-			post({ t: "reply", id, ok: false, error: { code: "unauthenticated" } })
-
-			return
-		}
-
-		try {
-			post({ t: "reply", id, ok: true, value: await runOffline(offline.ops, message.op, message.args) })
-		} catch (error) {
-			const failure = classifyTransfer(offline.sdk, error, process.platform)
+			const failure = classifyTransfer(group.sdk, error, process.platform)
 
 			if (failure.code === "unauthenticated") {
 				authRevoked()

@@ -354,20 +354,95 @@ describe("native host: offline", () => {
 		offlineClients()
 
 		const host = setup()
+		const unknown = randomUUID()
 
 		host.send(init())
 		host.send({ t: "call", id: 1, op: "offlineItems", args: {} })
-		host.send({ t: "call", id: 2, op: "offlineList", args: { uuid: randomUUID() } })
-		host.send({ t: "call", id: 3, op: "listPairs", args: {} })
+		host.send({ t: "call", id: 2, op: "listPairs", args: {} })
 
 		await vi.waitFor(() => {
 			expect(host.replyTo(2)).toBeDefined()
 		})
+		expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: false, error: { code: "hostUnavailable" } })
 
-		expect(host.replyTo(1)).toEqual({ t: "reply", id: 1, ok: true, value: { items: [] } })
-		expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: true, value: { missing: true } })
-		expect(host.replyTo(3)).toEqual({ t: "reply", id: 3, ok: false, error: { code: "hostUnavailable" } })
+		// Once the store started (no database here), reads answer from it.
+		let id = 100
+
+		await vi.waitFor(async () => {
+			id += 1
+			host.send({ t: "call", id, op: "offlineItems", args: {} })
+			await new Promise(resolve => setImmediate(resolve))
+			expect(host.replyTo(id)).toEqual({ t: "reply", id, ok: true, value: { items: [] } })
+		})
+
+		host.send({ t: "call", id: 4, op: "offlineList", args: { uuid: unknown } })
+		host.send({ t: "call", id: 5, op: "offlineSearch", args: { query: "a", limit: 10 } })
+		await vi.waitFor(() => {
+			expect(host.replyTo(5)).toBeDefined()
+		})
+
+		expect(host.replyTo(4)).toEqual({ t: "reply", id: 4, ok: true, value: { missing: true } })
+		expect(host.replyTo(5)).toEqual({ t: "reply", id: 5, ok: true, value: { entries: [] } })
 		expect(host.of("ready")).toEqual([])
+	})
+
+	it("offline reads answer hostUnavailable until the store started, never an empty answer", async () => {
+		offlineClients()
+
+		const host = setup()
+
+		host.send(init())
+		// Sent in the same turn as init: the store's start (a stat of offline.db) has not settled.
+		host.send({ t: "call", id: 1, op: "offlineItems", args: {} })
+		host.send({ t: "call", id: 2, op: "offlineList", args: { uuid: randomUUID() } })
+		host.send({ t: "call", id: 3, op: "offlineSearch", args: { query: "a", limit: 10 } })
+
+		await vi.waitFor(() => {
+			expect(host.replyTo(3)).toBeDefined()
+		})
+
+		for (const id of [1, 2, 3]) {
+			expect(host.replyTo(id)).toMatchObject({ t: "reply", id, ok: false, error: { code: "hostUnavailable" } })
+		}
+	})
+
+	it("a group call rejected Unauthenticated posts authRevoked and answers unauthenticated", async () => {
+		const transfers = new FakeTransferClient()
+
+		hoisted.transfersClient = transfers
+
+		const host = setup()
+
+		host.send(init())
+		host.send({
+			t: "call",
+			id: 1,
+			op: "transfersListTree",
+			args: {
+				listingId: randomUUID(),
+				items: [{ ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(randomUUID(), { name: "d" })), name: "d" }],
+				maxEntries: 10
+			}
+		})
+		await vi.waitFor(() => {
+			expect(transfers.of("listDirRecursiveWithPaths")).toHaveLength(1)
+		})
+		transfers.last("listDirRecursiveWithPaths").reject(sdkError(fakeSdk.ErrorKind.Unauthenticated))
+
+		await vi.waitFor(() => {
+			expect(host.replyTo(1)).toMatchObject({ t: "reply", id: 1, ok: false, error: { code: "unauthenticated" } })
+		})
+		expect(host.of("authRevoked")).toHaveLength(1)
+
+		host.send({ t: "call", id: 2, op: "transfersCancel", args: { ids: [TRANSFER] } })
+		host.send({ t: "call", id: 3, op: "offlineItems", args: {} })
+		await vi.waitFor(() => {
+			expect(host.replyTo(3)).toBeDefined()
+		})
+		expect(host.replyTo(2)).toEqual({ t: "reply", id: 2, ok: false, error: { code: "unauthenticated" } })
+		// No offline exports on these fakes: the group is missing, which answers before the revoked check.
+		expect(host.replyTo(3)).toEqual({ t: "reply", id: 3, ok: false, error: { code: "hostUnavailable" } })
+		expect(host.of("authRevoked")).toHaveLength(1)
 	})
 
 	it("offline calls answer hostUnavailable without the offline exports", async () => {

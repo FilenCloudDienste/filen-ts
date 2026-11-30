@@ -213,6 +213,22 @@ describe("createNativeSupervisor", () => {
 		expect(last().sent[0]).toMatchObject({ t: "init", offlineDir: "/data/offline/2" })
 	})
 
+	it("an offline directory that cannot be created forks nothing and retries", async () => {
+		const { supervisor, forks, deps, states } = harness()
+
+		deps.offlineDirFor.mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }))
+		supervisor.ensure("test")
+		await settle()
+
+		expect(forks).toHaveLength(0)
+		expect(deps.log.warn).toHaveBeenCalledWith("native: engine or offline directory, or pair store, unavailable: EACCES")
+		expect(states.at(-1)).toEqual({ state: "restarting", retryAt: Date.now() + backoffDelay(0) })
+
+		await settle(backoffDelay(0))
+		expect(forks).toHaveLength(1)
+		expect(forks[0]?.sent[0]).toMatchObject({ t: "init", offlineDir: "/data/offline/1" })
+	})
+
 	it("a start forks only once its environment is ready", async () => {
 		const { supervisor, forks, deps } = harness()
 		const env = Promise.withResolvers<void>()

@@ -379,23 +379,23 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			return
 		}
 
-		let dir: string
-		let offlineDir: string
+		let dirs: [string, string]
 		let holdRemotes: string[]
 		let storedSpeed: DesktopSpeed
 
 		try {
-			dir = await deps.dirFor(user.userId)
-			offlineDir = await deps.offlineDirFor(user.userId)
+			dirs = await Promise.all([deps.dirFor(user.userId), deps.offlineDirFor(user.userId)])
 			holdRemotes = await deps.holdRemotes(user.userId)
 			await deps.forkReady()
 			storedSpeed = await deps.speed()
 		} catch (error) {
-			deps.log.warn(`native: engine directory or pair store unavailable: ${errorCode(error)}`)
+			deps.log.warn(`native: engine or offline directory, or pair store, unavailable: ${errorCode(error)}`)
 			crashed(null)
 
 			return
 		}
+
+		const [dir, offlineDir] = dirs
 
 		deps.log.info(`native: starting (${reason})`)
 		setState({ state: "starting" })

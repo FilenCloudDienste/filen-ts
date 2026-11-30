@@ -1,11 +1,25 @@
 import type { NativeOpArgs, NativeOpResult, OfflineOp } from "../../shared/nativeProtocol.ts"
+import { TransferCommitError } from "../transferErrors.ts"
 import type { OfflineEngine } from "./engine.ts"
 
 export type OfflineOpHandlers = { [K in OfflineOp]: (args: NativeOpArgs<K>) => Promise<NativeOpResult<K>> }
 
-// The offline calls on the engine. Async throughout, so a synchronous throw (the store unavailable) becomes the
-// call's rejection.
-export function offlineOps(engine: OfflineEngine): OfflineOpHandlers {
+// The offline calls on the engine, `started` being its start(). Async throughout, so a synchronous throw (the store
+// unavailable) becomes the call's rejection. Reads answer hostUnavailable until the start opened the store (or found
+// none), never an empty answer that only means "not read yet"; marks and the rest queue behind the start.
+export function offlineOps(engine: OfflineEngine, started: Promise<void>): OfflineOpHandlers {
+	let readable = false
+
+	void started.then(() => {
+		readable = true
+	})
+
+	function requireStarted(): void {
+		if (!readable) {
+			throw new TransferCommitError("hostUnavailable", "offline store starting")
+		}
+	}
+
 	return {
 		offlineMark: async args => {
 			engine.mark(args.items)
@@ -22,13 +36,23 @@ export function offlineOps(engine: OfflineEngine): OfflineOpHandlers {
 
 			return null
 		},
-		offlineItems: async () => ({ items: engine.items() }),
+		offlineItems: async () => {
+			requireStarted()
+
+			return { items: engine.items() }
+		},
 		offlineList: async args => {
+			requireStarted()
+
 			const entries = engine.list(args.uuid)
 
 			return entries === null ? { missing: true } : { entries }
 		},
-		offlineSearch: async args => ({ entries: engine.search(args.query, args.limit) }),
+		offlineSearch: async args => {
+			requireStarted()
+
+			return { entries: engine.search(args.query, args.limit) }
+		},
 		offlineSyncNow: async () => {
 			engine.syncNow()
 
