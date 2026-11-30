@@ -40,7 +40,6 @@ function native(id: string, overrides: Partial<DesktopTransfer> = {}): DesktopTr
 		parentUuid: testUuid("parent"),
 		size: 10,
 		bytes: 0,
-		files: null,
 		paused: false,
 		startedAt: 5,
 		revealable: false,

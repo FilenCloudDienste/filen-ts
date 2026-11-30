@@ -820,26 +820,30 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 				"D3 the OS drag released back over our own window is ignored: nothing written, nothing uploaded",
 				async () => {
 					const outcome = await expectOutcome(drag, wanted)
-					const nothing = await nothingIn(dir)
-					// Manual uploads run on the page, so a native upload row here is a regression to the old path.
-					const uploads = (await recorded()).added.filter(item => item.direction === "upload" && item.at >= drag.since)
 					const key = (entries: typeof before) =>
 						entries
 							.map(entry => `${entry.path} ${entry.id}`)
 							.sort()
 							.join("\n")
 					const expected = key(before)
+					// The same NOTHING_MS window as the local check, polled alongside it; stops at the first change.
+					const polled = async () => {
+						const deadline = Date.now() + NOTHING_MS
+						let entries = (await cloud.list(cloudDir)) ?? []
+
+						while (key(entries) === expected && Date.now() < deadline) {
+							await sleep(CLOUD_POLL_MS)
+							entries = (await cloud.list(cloudDir)) ?? []
+						}
+
+						return entries
+					}
+					const [nothing, after] = await Promise.all([nothingIn(dir), polled()])
+					// Manual uploads run on the page, so a native upload row here is a regression to the old path.
+					const uploads = (await recorded()).added.filter(item => item.direction === "upload" && item.at >= drag.since)
 
 					if (uploads.length > 0) {
 						fail(`uploads started: ${uploads.map(item => item.name).join(", ")}`)
-					}
-
-					const deadline = Date.now() + NOTHING_MS
-					let after = (await cloud.list(cloudDir)) ?? []
-
-					while (key(after) === expected && Date.now() < deadline) {
-						await sleep(CLOUD_POLL_MS)
-						after = (await cloud.list(cloudDir)) ?? []
 					}
 
 					if (key(after) !== expected) {

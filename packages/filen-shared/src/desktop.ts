@@ -1246,7 +1246,7 @@ export interface DesktopTransferFiles {
 	failedBytes: number
 }
 
-// `group`: the transfers one call started share it. `files`: null for a single file. `startedAt` is epoch ms.
+// `group`: the transfers one call started share it. `startedAt` is epoch ms.
 // `revealable`: a finished download main can show or open (false for drag temp copies and uploads).
 // `itemUuid`: an "offline" row's marked item, which the Offline store's retry takes; absent on every other row.
 export interface DesktopTransfer {
@@ -1259,7 +1259,6 @@ export interface DesktopTransfer {
 	parentUuid: string | null
 	size: number
 	bytes: number
-	files: DesktopTransferFiles | null
 	paused: boolean
 	startedAt: number
 	revealable: boolean
@@ -1308,7 +1307,7 @@ export interface DesktopTransfers {
 	// directory picker ("Download to…").
 	download(items: DesktopDownloadItem[], options?: { ask?: boolean }): Promise<DesktopTransferResult<DesktopTransferStart>>
 	// Runs failed downloads again from what main kept of them (item, destination); a failed row's record is kept until
-	// it is retried, the user signs out or 200 newer ones push it out. `skipped`: indexes of ids main holds no record for.
+	// it is retried, the user signs out or 10,000 newer ones push it out. `skipped`: indexes of ids main holds no record for.
 	retry(ids: string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
 	cancel(ids: string[]): void
 	setPaused(ids: string[], paused: boolean): void

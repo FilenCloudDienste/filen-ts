@@ -587,7 +587,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	}
 
 	function snapshot(): DesktopTransfer[] {
-		return [...rows.values()].map(row => ({ ...row.transfer, files: row.transfer.files === null ? null : { ...row.transfer.files } }))
+		return [...rows.values()].map(row => ({ ...row.transfer }))
 	}
 
 	function byUser(list: readonly Row[]): Map<string, string[]> {
@@ -620,7 +620,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 	): Row {
 		return {
-			transfer: { id: randomUUID(), ...fields, bytes: 0, files: null, paused: false, startedAt: deps.now() },
+			transfer: { id: randomUUID(), ...fields, bytes: 0, paused: false, startedAt: deps.now() },
 			userId,
 			path: extra.path,
 			generation: null,
@@ -1444,7 +1444,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				if (event.k === "progress") {
 					row.transfer.size = event.size
 					row.transfer.bytes = event.bytes
-					row.transfer.files = event.files
 					updates.push({ id: event.id, size: event.size, bytes: event.bytes })
 					row.watch?.onProgress?.(event.id, event.bytes, event.size)
 				} else {

@@ -68,7 +68,6 @@ describe("transferGroupOf", () => {
 			parentUuid: null,
 			size: 10,
 			bytes: 3,
-			files: null,
 			paused: false,
 			startedAt: 1,
 			revealable: false

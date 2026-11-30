@@ -339,7 +339,6 @@ describe("restarting once Filen is reachable again", () => {
 						parentUuid: null,
 						size: 1,
 						bytes: 0,
-						files: null,
 						paused: false,
 						startedAt: 1,
 						revealable: true
@@ -403,7 +402,6 @@ describe("restarting once Filen is reachable again", () => {
 						parentUuid: null,
 						size: 1,
 						bytes: 0,
-						files: null,
 						paused: false,
 						startedAt: 1,
 						revealable: true

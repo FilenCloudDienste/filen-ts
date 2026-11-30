@@ -464,7 +464,6 @@ describe("transfers service: downloads", () => {
 							parentUuid: null,
 							size: 10,
 							bytes: 0,
-							files: null,
 							paused: false,
 							startedAt: 1000,
 							revealable: true
@@ -1478,7 +1477,6 @@ describe("transfers service: external rows", () => {
 						parentUuid: null,
 						size: 10,
 						bytes: 0,
-						files: null,
 						paused: false,
 						startedAt: 1000,
 						revealable: false,

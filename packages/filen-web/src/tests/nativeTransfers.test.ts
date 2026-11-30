@@ -94,7 +94,6 @@ function native(overrides: Partial<DesktopTransfer> = {}): DesktopTransfer {
 		parentUuid: null,
 		size: 100,
 		bytes: 0,
-		files: null,
 		paused: false,
 		startedAt: 5,
 		revealable: true,
