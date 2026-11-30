@@ -9,7 +9,8 @@ import { LoadingState } from "@/components/loadingState"
 import { PendingState } from "@/components/pendingState"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { SETCONFIG_DEBOUNCE_MS } from "@/features/drive/lib/searchStatus.logic"
-import { offlineDirectoryQueryOptions, offlineSearchQueryOptions } from "@/features/offline/queries/offline"
+import { offlineDirectoryQueryOptions, offlineItemsQueryOptions, offlineSearchQueryOptions } from "@/features/offline/queries/offline"
+import { OFFLINE_SECTION_ATTRIBUTE } from "@/features/offline/lib/offlineSection"
 import { useOfflineEntryRows } from "@/features/offline/hooks/useOfflineEntryRows"
 import { pathBelow, storedDirectoryPath, type OfflineListRow } from "@/features/offline/lib/offlineRows"
 import { OfflineEntryList } from "@/features/offline/components/offlineEntryList"
@@ -159,7 +160,7 @@ function OfflineSearchScoped({ scope, ...props }: Omit<OfflineSearchHitsProps, "
 		<OfflineSearchSection
 			{...props}
 			entries={searchQuery.data}
-			path={scope?.path ?? ""}
+			path={scope === null ? null : scope.path}
 		/>
 	)
 }
@@ -176,12 +177,33 @@ function OfflineSearchSection({
 	scrollMargin,
 	scrollPadding,
 	fallback
-}: Omit<OfflineSearchHitsProps, "query" | "within"> & { entries: readonly DesktopOfflineEntry[] | undefined; path: string }) {
+}: Omit<OfflineSearchHitsProps, "query" | "within"> & { entries: readonly DesktopOfflineEntry[] | undefined; path: string | null }) {
 	const { t } = useTranslation("drive")
 	const navigate = useNavigate()
+	// The whole store's hits hide by their marked item's own name too (a marked ".ssh" and all below it): its name from
+	// the items held for the session, no request.
+	const itemsQuery = useQuery({ ...offlineItemsQueryOptions(), enabled: hideHidden && path === null })
+	const rootNames = new Map<string, string>()
+
+	if (hideHidden && path === null) {
+		for (const item of itemsQuery.data ?? []) {
+			rootNames.set(item.uuid, item.name)
+		}
+	}
+
 	// Hidden as Drive's own hits are: by a dot name on the way down from the searched directory.
+	function searchPath(entry: DesktopOfflineEntry): string {
+		if (path !== null) {
+			return pathBelow(entry, path)
+		}
+
+		const rootName = rootNames.get(entry.root)
+
+		return rootName === undefined ? entry.path : entry.path === "" ? rootName : `${rootName}/${entry.path}`
+	}
+
 	const rows = useOfflineEntryRows(
-		hideHidden && entries !== undefined ? entries.filter(entry => !isHiddenSearchPath(pathBelow(entry, path))) : entries
+		hideHidden && entries !== undefined ? entries.filter(entry => !isHiddenSearchPath(searchPath(entry))) : entries
 	)
 	const shown = new Set<string>()
 
@@ -209,6 +231,7 @@ function OfflineSearchSection({
 			className={merged ? undefined : "flex min-h-0 flex-1 flex-col"}
 			onPointerDown={stop}
 			onContextMenu={stop}
+			{...{ [OFFLINE_SECTION_ATTRIBUTE]: "" }}
 		>
 			<h2
 				style={{ height: SECTION_HEADING_HEIGHT }}

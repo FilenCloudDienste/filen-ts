@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, type ReactElement, type ReactNode } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { fromOfflineSection } from "@/features/offline/lib/offlineSection"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { Dir } from "@filen/sdk-rs"
 import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineSearchWithin } from "@filen/shared/desktop"
@@ -384,6 +385,50 @@ describe("DirectoryListing offline", () => {
 		await waitFor(() => {
 			expect(offlineRowUuids()).toEqual(["shown"])
 		})
+	})
+
+	it("whole-store offline search hides a marked hidden item and everything below it by the item's own name", async () => {
+		hiddenPref.current = true
+		offline.items.mockResolvedValue({
+			ok: true,
+			value: [...ITEMS, { ...ITEMS[0], uuid: "ssh", name: ".ssh" } as DesktopOfflineItem]
+		})
+		offline.search.mockImplementation(
+			hostSearch([
+				entry({ uuid: "ssh", name: ".ssh", kind: "directory", root: "ssh", path: "" }),
+				entry({ uuid: "key", name: "id_rsa", kind: "file", root: "ssh", parentUuid: "ssh", path: "id_rsa" }),
+				entry({ uuid: "kept", name: "id_rsa", kind: "file", path: "id_rsa" })
+			])
+		)
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "s", active: true, results: [], total: 0n, status: "settled" }
+		renderListing("drive", "")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["kept"])
+		})
+	})
+
+	it("keys pressed in the merged offline section are the section's, never Drive's selection's", async () => {
+		offline.search.mockResolvedValue({ ok: true, value: [entry({ uuid: "extra", name: "extra.txt", kind: "file" })] })
+		listingQuery.current = { data: [], status: "success", fetchStatus: "paused", isRefetchError: false, error: null }
+		searchState.current = { ...searchState.current, input: "ex", active: true, results: [dir("hit")], total: 1n, status: "settled" }
+		renderListing("drive", "")
+		await waitFor(() => {
+			expect(offlineRowUuids()).toEqual(["extra"])
+		})
+
+		const section = screen.getByRole("region", { name: "Also available offline" })
+		const seen: boolean[] = []
+		const listener = (event: KeyboardEvent): void => {
+			seen.push(fromOfflineSection(event))
+		}
+
+		document.addEventListener("keydown", listener)
+		fireEvent.keyDown(within(section).getAllByRole("option")[0] ?? section, { key: "i", metaKey: true })
+		fireEvent.keyDown(screen.getAllByTestId("drive-row")[0] ?? document.body, { key: "i", metaKey: true })
+		document.removeEventListener("keydown", listener)
+
+		expect(seen).toEqual([true, false])
 	})
 
 	it("offline outside any marked tree shows Unavailable offline", async () => {

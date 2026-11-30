@@ -22,6 +22,7 @@ import { isAnyOverlayOpen } from "@/lib/keymap/dialogGuard"
 import { useDriveClipboardStore } from "@/features/drive/store/useDriveClipboardStore"
 import { useAction } from "@/lib/keymap/useAction"
 import { useLatestRef } from "@/lib/useLatestRef"
+import { fromOfflineSection } from "@/features/offline/lib/offlineSection"
 
 export interface DrivePasteAction {
 	enabled: boolean
@@ -93,8 +94,9 @@ export function useDriveClipboard({
 		)
 	}
 
+	// A key in the merged offline section is the section's, not this selection's.
 	function claims(event: KeyboardEvent, textMatters: boolean): boolean {
-		return shouldHandleClipboardShortcut(clipboardShortcutContext(event, textMatters))
+		return !fromOfflineSection(event) && shouldHandleClipboardShortcut(clipboardShortcutContext(event, textMatters))
 	}
 
 	const onCopy: HotkeyCallback = event => {

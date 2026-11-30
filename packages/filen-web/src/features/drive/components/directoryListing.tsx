@@ -83,6 +83,7 @@ import {
 import { offlineMarks, useOfflineHas } from "@/features/offline/lib/offlineStore"
 import { OfflineDirectoryFallback, OfflineSearchHits } from "@/features/offline/components/driveOfflineFallback"
 import type { OfflineListRow } from "@/features/offline/lib/offlineRows"
+import { fromOfflineSection } from "@/features/offline/lib/offlineSection"
 import { runDriveAction, type DriveActionHandlers } from "@/features/drive/lib/selectionDispatch"
 import {
 	filterDriveItemsByLocalSearch,
@@ -761,8 +762,13 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		return driveSelectionActions(reconciledSelectedItems, variant, { isOnline, offline: offlineMarks(), desktop: isDesktopApp() })
 	}
 
-	// Runs `id` on the selection where its menu offers it enabled.
+	// Runs `id` on the selection where its menu offers it enabled. A key in the merged offline section is the section's:
+	// Drive's selection stays under it untouched.
 	function runOnSelection(keyboardEvent: KeyboardEvent, id: DriveActionId): void {
+		if (fromOfflineSection(keyboardEvent)) {
+			return
+		}
+
 		const descriptor = offersAction(selectionActions(), id)
 
 		if (descriptor !== undefined) {
@@ -789,6 +795,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	}
 
 	function runOnCursor(keyboardEvent: KeyboardEvent, id: DriveActionId): void {
+		if (fromOfflineSection(keyboardEvent)) {
+			return
+		}
+
 		const item = sortedItems[safeActiveIndex]
 		const descriptor = cursorOffers(item, id)
 
@@ -889,6 +899,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		"drive.trash",
 		keyboardEvent => {
 			keyboardEvent.preventDefault()
+
+			if (fromOfflineSection(keyboardEvent)) {
+				return
+			}
 
 			const descriptors = selectionActions()
 			const target = driveDeleteKeyTarget(descriptors)
@@ -1060,7 +1074,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		keyboardEvent => {
 			keyboardEvent.preventDefault()
 
-			if (search.active && isSearchConverging(search.status)) {
+			if ((search.active && isSearchConverging(search.status)) || fromOfflineSection(keyboardEvent)) {
 				return
 			}
 
