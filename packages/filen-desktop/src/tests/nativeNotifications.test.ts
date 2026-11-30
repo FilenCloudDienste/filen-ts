@@ -629,38 +629,45 @@ describe("createNotifier", () => {
 		expect(post).not.toHaveBeenCalled()
 	})
 
-	it("arms no catch-up on a reconnect while chat notifications are off, though a message was read then", async () => {
+	it("reads nothing for chat messages while chat notifications are off, and seeds once they are back on", async () => {
 		const { notifier: n, post } = notifier()
-		const fake = fakeClient()
+		const fake = fakeClient(() => [chat({ lastMessage: message({ message: "while off" }, 400n) })])
 
-		fake.client.listChats.mockResolvedValueOnce([chat({ lastMessage: message({}, 200n) })])
 		n.configure({ ...ON, chat: false })
 		n.attach(fake.client)
 		await flush()
 		fake.emit(messageEvent(message({}, 200n)))
-		await flush()
-		expect(fake.client.listChats).toHaveBeenCalledTimes(1)
-
-		fake.client.listChats.mockResolvedValue([chat({ lastMessage: message({ message: "while off" }, 400n) })])
 		fake.emit({ tag: "Reconnecting" })
 		fake.emit({ tag: "AuthSuccess" })
+		fake.emit(messageEvent(message({}, 300n)))
 		await flush()
+		expect(fake.client.listChats).not.toHaveBeenCalled()
+		expect(fake.client.getBlockedContacts).not.toHaveBeenCalled()
+		expect(post).not.toHaveBeenCalled()
+
 		n.configure(ON)
+		await flush()
+		expect(fake.client.listChats).toHaveBeenCalledTimes(1)
+		expect(post).not.toHaveBeenCalled()
+
+		// Seeded by that read: a reconnect with the same listing owes nothing.
+		fake.emit({ tag: "Reconnecting" })
+		fake.emit({ tag: "AuthSuccess" })
 		await flush()
 		expect(fake.client.listChats).toHaveBeenCalledTimes(2)
 		expect(post).not.toHaveBeenCalled()
 	})
 
-	it("seeds nothing from a read while chat notifications are off", async () => {
+	it("only seeds on a reconnect when the re-enable read failed during an outage", async () => {
 		const { notifier: n, post } = notifier()
 		const fake = fakeClient()
 
-		fake.client.listChats.mockResolvedValueOnce([chat({ lastMessage: message({}, 200n) })])
 		n.configure({ ...ON, chat: false })
 		n.attach(fake.client)
 		await flush()
 		fake.emit(messageEvent(message({}, 200n)))
 		await flush()
+		expect(fake.client.listChats).not.toHaveBeenCalled()
 
 		// The outage spans switching chat on, and the seed read then fails: the reconnect only seeds.
 		fake.emit({ tag: "Reconnecting" })
@@ -670,7 +677,7 @@ describe("createNotifier", () => {
 		fake.client.listChats.mockResolvedValue([chat({ lastMessage: message({ message: "while off" }, 400n) })])
 		fake.emit({ tag: "AuthSuccess" })
 		await flush()
-		expect(fake.client.listChats).toHaveBeenCalledTimes(3)
+		expect(fake.client.listChats).toHaveBeenCalledTimes(2)
 		expect(post).not.toHaveBeenCalled()
 	})
 })

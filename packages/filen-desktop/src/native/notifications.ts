@@ -313,8 +313,8 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 	}
 
 	async function onMessage(current: NotifierClient, message: sdk.ChatMessage): Promise<void> {
-		// Own messages need no chat list: the cheap check first, once the account is known.
-		if (state.userId !== undefined && message.inner.senderId === state.userId) {
+		// Contact-only users never pay for chat reads; own messages need no chat list once the account is known.
+		if (config === null || !config.chat || (state.userId !== undefined && message.inner.senderId === state.userId)) {
 			return
 		}
 
