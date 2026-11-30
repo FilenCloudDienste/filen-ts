@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest"
 import { remoteRootGone } from "../native/rootCheck.ts"
 import { fakeSdk, REMOTE_ROOT, sdkError } from "./nativeFakes.ts"
 
+const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
+
 function dirWith(parent: ParentUuid): Dir {
 	return {
 		uuid: REMOTE_ROOT,
@@ -14,10 +16,12 @@ function dirWith(parent: ParentUuid): Dir {
 	} as Dir
 }
 
+function client(result: () => Promise<Dir | undefined>) {
+	return { getDirOptional: vi.fn(result), root: () => ({ uuid: ACCOUNT_ROOT }) }
+}
+
 describe("remoteRootGone", () => {
 	it("reads a root that is gone or in the trash as gone, one elsewhere as present, and a failed check as unknown", async () => {
-		const client = (result: () => Promise<Dir | undefined>) => ({ getDirOptional: vi.fn(result) })
-
 		expect(
 			await remoteRootGone(
 				client(() => Promise.resolve(undefined)),
@@ -45,9 +49,17 @@ describe("remoteRootGone", () => {
 	})
 
 	it("asks for the root by its uuid", async () => {
-		const client = { getDirOptional: vi.fn(() => Promise.resolve(undefined)) }
+		const checked = client(() => Promise.resolve(undefined))
 
-		await remoteRootGone(client, REMOTE_ROOT)
-		expect(client.getDirOptional).toHaveBeenCalledWith(REMOTE_ROOT)
+		await remoteRootGone(checked, REMOTE_ROOT)
+		expect(checked.getDirOptional).toHaveBeenCalledWith(REMOTE_ROOT)
+	})
+
+	it("never reads a whole-drive pair's root as gone, nor asks for it", async () => {
+		const checked = client(() => Promise.resolve(undefined))
+
+		expect(await remoteRootGone(checked, ACCOUNT_ROOT)).toBe(false)
+		expect(await remoteRootGone(checked, ACCOUNT_ROOT.toUpperCase())).toBe(false)
+		expect(checked.getDirOptional).not.toHaveBeenCalled()
 	})
 })
