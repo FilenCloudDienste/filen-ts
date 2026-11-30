@@ -385,6 +385,18 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 					void onMessage(current, msg)
 				} else {
 					applyChatChange(inner, state)
+
+					// A chat the user was just added to arrives without its last message: what was sent before the
+					// join is history, never a missed message for the catch-up.
+					if (inner.tag === "ConversationsNew" && config.chat) {
+						const chat = inner.inner[0].chat
+
+						see(chat.uuid, chat.created)
+
+						if (refreshing !== null) {
+							heardDuringRead.add(chat.uuid)
+						}
+					}
 				}
 
 				return

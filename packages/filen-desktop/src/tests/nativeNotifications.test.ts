@@ -388,6 +388,39 @@ describe("createNotifier", () => {
 		expect(post).toHaveBeenCalledTimes(1)
 	})
 
+	it("never posts a chat's history from before the user was added to it, only what came after", async () => {
+		for (const [sentTimestamp, posts] of [
+			[999n, 0],
+			[1001n, 1]
+		] as const) {
+			const { notifier: n, post } = notifier()
+			const fake = fakeClient()
+
+			fake.client.listChats.mockResolvedValueOnce([chat({ lastMessage: message({}, 200n) })])
+			n.configure(ON)
+			n.attach(fake.client)
+			await flush()
+			fake.emit({ tag: "AuthSuccess" })
+			await flush()
+			// The SDK builds a joined chat without its last message or last focus.
+			fake.emit(chatEvent({ tag: "ConversationsNew", inner: [{ chat: chat({ uuid: NEW, created: 1000n, lastFocus: undefined }) }] }))
+
+			fake.client.listChats.mockResolvedValue([
+				chat({ lastMessage: message({}, 200n) }),
+				chat({
+					uuid: NEW,
+					created: 1000n,
+					lastFocus: undefined,
+					lastMessage: inChat(NEW, message({ message: "old" }, sentTimestamp))
+				})
+			])
+			fake.emit({ tag: "Reconnecting" })
+			fake.emit({ tag: "AuthSuccess" })
+			await flush()
+			expect(post, String(sentTimestamp)).toHaveBeenCalledTimes(posts)
+		}
+	})
+
 	it("owes the catch-up to the next read when the chats cannot be read after a reconnect", async () => {
 		const { notifier: n, post } = notifier()
 		const fake = fakeClient()
