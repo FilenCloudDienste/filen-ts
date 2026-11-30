@@ -60,10 +60,8 @@ export interface TransferRegistry {
 
 const TRANSFER_METHODS = [
 	"root",
-	"createDir",
 	"uploadFile",
 	"downloadFileToPath",
-	"uploadDirRecursively",
 	"downloadDirRecursively",
 	"listDirRecursiveWithPaths",
 	"getFileByStableUuidOptional",
@@ -607,7 +605,7 @@ export function createTransferRegistry(
 	}
 
 	// The created item as the capped envelope the page holds; left out (with a warning) when it does not convert.
-	function envelopeOf(entry: Entry, kind: "File" | "Dir", value: unknown): string | undefined {
+	function envelopeOf(entry: Entry, kind: "File", value: unknown): string | undefined {
 		try {
 			const envelope = stringifyEnvelope(wasmOf(kind, value))
 
@@ -845,45 +843,6 @@ export function createTransferRegistry(
 				)
 
 				return { uploaded: envelopeOf(entry, "File", file), ...uploadedIdsOf(entry, file) }
-			}
-			case "uploadDirectory": {
-				const parent = normalDirOf(client, spec.parent)
-				const files = directoryFiles(entry)
-
-				ensureRunning(entry)
-
-				const dir = await client.createDir(parent, spec.name)
-
-				ensureRunning(entry)
-				await client.uploadDirRecursively(
-					spec.path,
-					{
-						onScanProgress: (_dirs, knownFiles, knownBytes) => {
-							scanned(entry, files, knownFiles, knownBytes)
-						},
-						onScanErrors: errors => {
-							scanFailed(entry, files, errors)
-						},
-						onScanComplete: (_dirs, totalFiles, totalBytes) => {
-							scanned(entry, files, totalFiles, totalBytes)
-						},
-						onUploadUpdate: (_dirs, uploaded, bytes) => {
-							files.done += uploaded.length
-							addBytes(entry, bytes)
-						},
-						onUploadErrors: errors => {
-							failed(
-								entry,
-								files,
-								errors.map(error => ({ path: error.path, bytes: 0, error: error.error }))
-							)
-						}
-					},
-					dir,
-					entry.future
-				)
-
-				return { uploaded: envelopeOf(entry, "Dir", dir) }
 			}
 		}
 	}

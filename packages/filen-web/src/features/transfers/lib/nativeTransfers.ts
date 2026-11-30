@@ -207,7 +207,8 @@ function leaveGroups(ids: Iterable<string>): { ended: Group[]; runs: string[] } 
 	return { ended, runs }
 }
 
-function decoded(uploaded: string | undefined): unknown {
+// Main reports only a file upload's File (directories upload on the page).
+function decoded(uploaded: string | undefined): SdkFile | undefined {
 	if (uploaded === undefined) {
 		return undefined
 	}
@@ -215,7 +216,9 @@ function decoded(uploaded: string | undefined): unknown {
 	try {
 		const value = parseEnvelope(uploaded)
 
-		return typeof value === "object" && value !== null && "uuid" in value && typeof value.uuid === "string" ? value : undefined
+		return typeof value === "object" && value !== null && "uuid" in value && typeof value.uuid === "string"
+			? (value as SdkFile)
+			: undefined
 	} catch (e) {
 		log.warn("transfers.native", "unreadable uploaded item", e)
 
@@ -263,7 +266,7 @@ function applySnapshot(transfers: readonly DesktopTransfer[]): void {
 	useTransfersStore.getState().applyNativeChange({
 		drop,
 		...planned,
-		progress: known.map(transfer => ({ id: transfer.id, size: transfer.size, bytes: transfer.bytes, files: transfer.files })),
+		progress: known.map(transfer => ({ id: transfer.id, size: transfer.size, bytes: transfer.bytes })),
 		paused: new Map(known.map(transfer => [transfer.id, transfer.paused])),
 		end: runs
 	})
@@ -299,7 +302,7 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const error = event.error === undefined ? undefined : errorDtoOf(event.error)
 	const landed = event.outcome === "done" || event.outcome === "completedWithErrors"
 	const uploaded = row.direction === "upload" && landed ? decoded(event.uploaded) : undefined
-	const item: DriveItem | undefined = uploaded === undefined ? undefined : narrowItem(uploaded as SdkFile)
+	const item: DriveItem | undefined = uploaded === undefined ? undefined : narrowItem(uploaded)
 	const listingParent = row.batch?.parentUuid ?? null
 
 	if (group !== undefined) {
@@ -326,8 +329,8 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 		end: runs
 	})
 
-	if (item !== undefined) {
-		landUpload(defaultUploadDeps, listingParent, uploaded as SdkFile)
+	if (uploaded !== undefined) {
+		landUpload(defaultUploadDeps, listingParent, uploaded)
 	}
 
 	for (const endedGroup of ended) {

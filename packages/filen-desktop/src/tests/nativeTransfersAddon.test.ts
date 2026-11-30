@@ -286,9 +286,7 @@ describe.skipIf(skipped !== null)(`the napi transfer surface${skipped === null ?
 			"downloadFileToPath(file: AnyFile, filePath: string, callback: JsFileDownloadCallback | undefined, managedFuture: ManagedFuture,",
 			"uploadFile(params: FileBuilderParamsOptionalName, filePath: string, callback: JsFileUploadCallback | undefined, managedFuture: ManagedFuture,",
 			"downloadDirRecursively(dirPath: string, callback: JsDirDownloadCallback, target: AnyDirWithContext, managedFuture: ManagedFuture,",
-			"uploadDirRecursively(dirPath: string, callback: JsDirUploadCallback, target: Dir, managedFuture: ManagedFuture,",
 			"listDirRecursiveWithPaths(dir: AnyDirWithContext, listDirProgressCallback: DirContentDownloadProgressCallback | undefined, scanErrorCallback: DirContentDownloadErrorCallback, asyncOpts_?: { signal: AbortSignal }",
-			"createDir(parent: AnyNormalDir, name: string,",
 			"root(): Root"
 		]) {
 			expect(source).toContain(signature)
@@ -340,30 +338,13 @@ describe.skipIf(skipped !== null)(`the napi transfer surface${skipped === null ?
 		for (const name of NORMAL_DIRS) {
 			const wasm = wasmFixture(name)
 			const context = ubrnOf("AnyDirWithContext.Normal.Dir", wasm) as AnyDirWithContext
-			const parent = ubrnOf("AnyNormalDir.Dir", wasm) as Extract<AnyNormalDir, { tag: "Dir" }>
+			const parent = ubrnOf("AnyNormalDir.Dir", wasm) as AnyNormalDir
 
 			expect([
 				name,
 				await outcome(() => transfers.downloadDirRecursively(path.join(directory, name), dirCallback, context, aborted()))
 			]).toEqual([name, "cancelled"])
 			expect([name, await upload(parent)]).toEqual([name, "cancelled"])
-			expect([
-				name,
-				await outcome(() =>
-					transfers.uploadDirRecursively(
-						directory,
-						{
-							onScanProgress: () => undefined,
-							onScanErrors: () => undefined,
-							onScanComplete: () => undefined,
-							onUploadUpdate: () => undefined,
-							onUploadErrors: () => undefined
-						},
-						parent.inner[0],
-						aborted()
-					)
-				)
-			]).toEqual([name, "cancelled"])
 		}
 	})
 

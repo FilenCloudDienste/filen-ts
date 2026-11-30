@@ -118,8 +118,7 @@ const SPECS = {
 	},
 	downloadListed: { id: TRANSFER_ID, t: "downloadListed", listingId: LISTING_ID, index: 3, path: "/tmp/drag/a.txt" },
 	downloadStored: { id: TRANSFER_ID, t: "downloadStored", uuid: LISTING_ID, path: "/tmp/open/s-abc123/a.txt" },
-	uploadFile: { id: TRANSFER_ID, t: "uploadFile", path: "/Users/u/a.txt", parent: DIR_REF },
-	uploadDirectory: { id: TRANSFER_ID, t: "uploadDirectory", path: "/Users/u/d", parent: DIR_REF, name: "d" }
+	uploadFile: { id: TRANSFER_ID, t: "uploadFile", path: "/Users/u/a.txt", parent: DIR_REF }
 }
 
 const TRANSFER_ARGS = {
@@ -596,6 +595,10 @@ describe("transfers", () => {
 		expect(isTransfersOp("mountsApply")).toBe(false)
 	})
 
+	it("refuses an uploadDirectory spec", () => {
+		expect(start([{ id: TRANSFER_ID, t: "uploadDirectory", path: "/Users/u/d", parent: DIR_REF, name: "d" }])).toBe(false)
+	})
+
 	it("downloadOfflineDirectory takes a directory ref and refuses a file ref", () => {
 		for (const variant of ["AnyDirWithContext.Normal.Dir", "AnyDirWithContext.Shared.Dir", "AnyDirWithContext.Shared.Root"]) {
 			expect(spec("downloadOfflineDirectory", { dir: { variant, value: '{"uuid":"y"}' } }), variant).toBe(true)
@@ -629,13 +632,13 @@ describe("transfers", () => {
 
 	it("rejects a relative path, a NUL in a path, an unknown key, a non-uuid id", () => {
 		expect(spec("downloadFile", { path: "Downloads/a.txt" })).toBe(false)
-		expect(spec("uploadDirectory", { path: "./d" })).toBe(false)
+		expect(spec("uploadFile", { path: "./a.txt" })).toBe(false)
 		expect(spec("downloadFile", { path: "/Users/u/a\0.txt" })).toBe(false)
 		expect(spec("uploadFile", { extra: true })).toBe(false)
 		expect(spec("downloadFile", { id: "1" })).toBe(false)
 		expect(spec("downloadListed", { listingId: "l1" })).toBe(false)
 		expect(spec("downloadFile", { conflict: "skip" })).toBe(false)
-		expect(spec("uploadDirectory", { name: "" })).toBe(false)
+		expect(spec("uploadFile", { name: "" })).toBe(false)
 		expect(start([])).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersCancel", { ids: [] }))).toBe(false)
 		expect(accepts(toNativeSchema, call("transfersCancel", { ids: ["x"] }))).toBe(false)

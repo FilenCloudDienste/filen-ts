@@ -33,7 +33,7 @@ import { budgetWatchdog, inventory, json, openChain, pidsOf, SETUP_TIMEOUT_MS } 
 //       macOS with a warning, a hosted-runner limit: the VM's drag session ignores a synthesized Escape and the page
 //       never sees the key (a real Mac passes it)
 //   D3  the OS drag brought back over our own window and released: cancelled (Linux: ended), nothing written, nothing
-//       uploaded (no upload transfer, the cloud directory as it was)
+//       uploaded (no native upload transfer; the cloud directory, polled for a page upload, as it was)
 //   D4  an in-app drag of a file onto a directory row still moves it (the pointer engine), and prepares no drag-out
 //   D5  the transfers screen lists the drag's rows
 // A drag's end is matched by the id the page prepared in that step, and every step starts with no OS drag running: one
@@ -72,6 +72,8 @@ const FILES_TIMEOUT_MS = 3 * 60 * 1000
 const ENDED_TIMEOUT_MS = 60_000
 // How long nothing may appear after a cancelled drag.
 const NOTHING_MS = 15_000
+// How often the cloud directory is listed meanwhile: a page upload of the small seeded file lands well within NOTHING_MS.
+const CLOUD_POLL_MS = 3000
 // The OS drag starts once main prepared the items (Linux: staged copies first); until then the button stays held.
 const HAND_OFF_TIMEOUT_MS = { win: 0, mac: 30_000, linux: 120_000 } as const
 // Windows' DoDragDrop stops main's JS, and CDP with it, so its hand-off is waited out with the button held over the
@@ -819,23 +821,32 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 				async () => {
 					const outcome = await expectOutcome(drag, wanted)
 					const nothing = await nothingIn(dir)
+					// Manual uploads run on the page, so a native upload row here is a regression to the old path.
 					const uploads = (await recorded()).added.filter(item => item.direction === "upload" && item.at >= drag.since)
-					const after = (await cloud.list(cloudDir)) ?? []
 					const key = (entries: typeof before) =>
 						entries
 							.map(entry => `${entry.path} ${entry.id}`)
 							.sort()
 							.join("\n")
+					const expected = key(before)
 
 					if (uploads.length > 0) {
 						fail(`uploads started: ${uploads.map(item => item.name).join(", ")}`)
 					}
 
-					if (key(before) !== key(after)) {
+					const deadline = Date.now() + NOTHING_MS
+					let after = (await cloud.list(cloudDir)) ?? []
+
+					while (key(after) === expected && Date.now() < deadline) {
+						await sleep(CLOUD_POLL_MS)
+						after = (await cloud.list(cloudDir)) ?? []
+					}
+
+					if (key(after) !== expected) {
 						fail(`the cloud directory changed: ${after.map(entry => entry.path).join(", ")}`)
 					}
 
-					return `${outcome}; ${nothing}; no upload; the cloud directory as it was (${String(after.length)} entries)`
+					return `${outcome}; ${nothing}; no upload (${String(NOTHING_MS / 1000)} s); the cloud directory as it was (${String(after.length)} entries)`
 				}
 			)
 		}

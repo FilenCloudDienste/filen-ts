@@ -220,8 +220,8 @@ describe("native transfers feed", () => {
 		applyNativeEvent({
 			t: "progress",
 			updates: [
-				{ id: testUuid("a"), size: 100, bytes: 40, files: null },
-				{ id: testUuid("b"), size: 120, bytes: 10, files: null }
+				{ id: testUuid("a"), size: 100, bytes: 40 },
+				{ id: testUuid("b"), size: 120, bytes: 10 }
 			]
 		})
 		unsubscribe()

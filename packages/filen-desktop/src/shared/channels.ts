@@ -151,12 +151,10 @@ export function mountsChannel(call: MountsCall): string {
 	return `mounts:call:${call}`
 }
 
-// The transfers bridge's requests, each answered on its own channel (transfersChannel). The page's Files reach main as
-// paths (`upload` takes absolute paths); `onEvents` is the subscribe channel.
+// The transfers bridge's requests, each answered on its own channel (transfersChannel); `onEvents` is the subscribe
+// channel.
 export const TRANSFERS_CALLS = [
 	"download",
-	"upload",
-	"pickUpload",
 	"retry",
 	"cancel",
 	"setPaused",

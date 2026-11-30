@@ -1270,13 +1270,12 @@ export interface DesktopTransferProgress {
 	id: string
 	size: number
 	bytes: number
-	files: DesktopTransferFiles | null
 }
 
 // "completedWithErrors": a directory transfer that ended with failed or skipped entries.
 export type DesktopTransferOutcome = "done" | "completedWithErrors" | "error" | "cancelled"
 
-// `uploaded`: the File (file upload) or Dir (directory upload) the upload created.
+// `uploaded`: the File the upload created.
 export type DesktopTransferEvent =
 	| { t: "snapshot"; transfers: DesktopTransfer[] }
 	| { t: "added"; transfers: DesktopTransfer[] }
@@ -1299,7 +1298,7 @@ export interface DesktopUploadParent {
 
 export type DesktopTransferStart = { status: "canceled" } | { status: "started"; ids: string[] }
 
-// `skipped`: indexes of the given Files that have no local path.
+// `skipped`: indexes of the given paths or ids that did not start.
 export type DesktopUploadStart = { status: "canceled" } | { status: "started"; ids: string[]; skipped: number[] }
 
 export type DesktopDownloadDirectoryChoice = { status: "canceled" } | { status: "chosen"; path: string }
@@ -1308,18 +1307,8 @@ export interface DesktopTransfers {
 	// To the download directory pref when set, else a save dialog (one file) or a directory picker. `ask`: always the
 	// directory picker ("Download to…").
 	download(items: DesktopDownloadItem[], options?: { ask?: boolean }): Promise<DesktopTransferResult<DesktopTransferStart>>
-	// Files the page holds (drops, web-input picks). A File whose path is a directory uploads as one directory (main
-	// stats it). `asDirectory`: the Files are one webkitdirectory input's contents; the picked directory uploads as one.
-	upload(
-		files: File[],
-		parent: DesktopUploadParent,
-		options?: { asDirectory?: boolean }
-	): Promise<DesktopTransferResult<DesktopUploadStart>>
-	// Main's own open dialog, the picked paths straight to the host.
-	pickUpload(kind: DesktopTransferKind, parent: DesktopUploadParent): Promise<DesktopTransferResult<DesktopTransferStart>>
-	// Runs failed transfers again from what main kept of them (paths, parent, item, destination); a failed row's
-	// record is kept until it is retried, the user signs out or 200 newer ones push it out. `skipped`: indexes of
-	// ids main holds no record for.
+	// Runs failed downloads again from what main kept of them (item, destination); a failed row's record is kept until
+	// it is retried, the user signs out or 200 newer ones push it out. `skipped`: indexes of ids main holds no record for.
 	retry(ids: string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
 	cancel(ids: string[]): void
 	setPaused(ids: string[], paused: boolean): void

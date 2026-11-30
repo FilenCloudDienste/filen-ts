@@ -63,11 +63,8 @@ export interface NativeDownloadItem {
 	size: number
 }
 
-// What a page row runs again from once it failed: an upload's local source and parent, a download's item and the
-// destination its dialog resolved to (no dialog again).
-type Reissue =
-	| { direction: "upload"; path: string; parent: DesktopUploadParent }
-	| { direction: "download"; item: NativeDownloadItem; destination: ResolvedDestination }
+// What a failed page download runs again from: its item and the destination its dialog resolved to (no dialog again).
+type Reissue = { direction: "download"; item: NativeDownloadItem; destination: ResolvedDestination }
 
 export interface DownloadSettle {
 	id: string
@@ -141,8 +138,7 @@ export interface TransfersService {
 		rows: readonly ExternalRowSpec[]
 		cancel(ids: readonly string[]): void
 	}): ExternalRows
-	// `name`: the cloud name of the one file in `paths` (invalidItem with any other count); a directory path with a name
-	// is skipped.
+	// `name`: the cloud name of the one file in `paths` (invalidItem with any other count); a directory path is skipped.
 	startUpload(request: {
 		paths: readonly string[]
 		parent: DesktopUploadParent
@@ -161,9 +157,8 @@ export interface TransfersService {
 	}): Promise<DesktopTransferResult<DesktopTransferStart>>
 	// Called once for every row that settles done; returns the unsubscribe.
 	onSettledDone(listener: () => void): () => void
-	pickUpload(kind: DesktopTransferKind, parent: DesktopUploadParent): Promise<DesktopTransferResult<DesktopTransferStart>>
-	// Failed page rows of the signed-in user run again as new rows, each record taken once. One upload per parent, one
-	// download per destination; `skipped`: indexes of ids without a record, or whose path is gone.
+	// Failed page downloads of the signed-in user run again as new rows, each record taken once, one start per
+	// destination; `skipped`: indexes of ids without a record.
 	retry(ids: readonly string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
 	cancel(ids: readonly string[]): void
 	setPaused(ids: readonly string[], paused: boolean): void
@@ -221,7 +216,7 @@ interface Row {
 	reservation: string | null
 	// A cancel asked for before the ack; sent with it.
 	cancelled: boolean
-	// What retry re-runs it from once it failed; null for rows not started by the page (drag-outs, external rows).
+	// What retry re-runs it from once it failed; null for every row but a page download.
 	reissue: Reissue | null
 	// An external row's cancel, instead of transfersCancel; null for the host's own transfers.
 	external: ((ids: readonly string[]) => void) | null
@@ -888,8 +883,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		return planned
 	}
 
-	// A row per path that is a file or a directory; `skipped`: the indexes of the rest. `name` (one file only) is the
-	// cloud name.
+	// A row per path that is a file; `skipped`: the indexes of the rest. `name` (one file only) is the cloud name.
 	async function planUpload(
 		userId: string,
 		request: {
@@ -908,17 +902,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		stats.forEach((stat, index) => {
 			const local = request.paths[index] ?? ""
 			const name = path.basename(local)
-			const directory = stat?.isDirectory() === true
-
-			if (stat === null || (!directory && !stat.isFile()) || name.length === 0 || name.length > 255) {
-				log.warn(`transfers: ${local} not uploaded: ${stat === null ? "missing" : "not a file or directory"}`)
-				skipped.push(index)
-
-				return
-			}
-
-			if (directory && request.name !== undefined) {
-				log.warn(`transfers: ${local} not uploaded: a name is for a file`)
+			if (stat === null || !stat.isFile() || name.length === 0 || name.length > 255) {
+				log.warn(`transfers: ${local} not uploaded: ${stat === null ? "missing" : "not a file"}`)
 				skipped.push(index)
 
 				return
@@ -928,32 +913,30 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				userId,
 				{
 					direction: "upload",
-					kind: directory ? "directory" : "file",
+					kind: "file",
 					origin: request.origin,
 					group,
 					name: request.name ?? name,
 					parentUuid: request.parent.uuid,
-					size: directory ? 0 : stat.size,
+					size: stat.size,
 					revealable: false
 				},
 				{
 					path: local,
-					reissue: request.origin === "page" ? { direction: "upload", path: local, parent: request.parent } : null,
+					reissue: null,
 					uploadWatch: request.uploadWatch
 				}
 			)
 			const id = row.transfer.id
 
 			planned.push({
-				spec: directory
-					? { id, t: "uploadDirectory", path: local, parent: request.parent.ref, name }
-					: {
-							id,
-							t: "uploadFile",
-							path: local,
-							parent: request.parent.ref,
-							...(request.name === undefined ? {} : { name: request.name })
-						},
+				spec: {
+					id,
+					t: "uploadFile",
+					path: local,
+					parent: request.parent.ref,
+					...(request.name === undefined ? {} : { name: request.name })
+				},
 				row,
 				staging: null
 			})
@@ -1267,7 +1250,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			const epoch = signOuts
 			const skipped: number[] = []
 			const taken: [string, { userId: string; reissue: Reissue }][] = []
-			const uploads = new Map<string, { parent: DesktopUploadParent; paths: string[]; indexes: number[] }>()
 			// A directory's downloads share one start; an exact path (a save dialog's) is one item's alone.
 			const downloads = new Map<string, { destination: ResolvedDestination; items: NativeDownloadItem[] }>()
 
@@ -1284,17 +1266,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				taken.push([id, record])
 
 				const { reissue } = record
-
-				if (reissue.direction === "upload") {
-					const upload = uploads.get(reissue.parent.uuid) ?? { parent: reissue.parent, paths: [], indexes: [] }
-
-					upload.paths.push(reissue.path)
-					upload.indexes.push(index)
-					uploads.set(reissue.parent.uuid, upload)
-
-					return
-				}
-
 				const key = reissue.destination.kind === "directory" ? `directory\0${reissue.destination.path}` : `exact\0${id}`
 				const download = downloads.get(key) ?? { destination: reissue.destination, items: [] }
 
@@ -1305,20 +1276,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			const starts: { planned: PlannedRow[]; into: string }[] = []
 
 			try {
-				for (const upload of uploads.values()) {
-					const plan = await planUpload(user.userId, { paths: upload.paths, parent: upload.parent, origin: "page" })
-
-					for (const at of plan.skipped) {
-						const index = upload.indexes[at]
-
-						if (index !== undefined) {
-							skipped.push(index)
-						}
-					}
-
-					starts.push({ planned: plan.planned, into: `directory ${upload.parent.uuid}` })
-				}
-
 				for (const { destination, items } of downloads.values()) {
 					const common = { userId: user.userId, group: randomUUID(), origin: "page" as const, revealable: true, watch: undefined }
 
@@ -1360,24 +1317,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				started.push(...planned.map(item => item.row.transfer.id))
 			}
 
-			return { ok: true, value: { status: "started", ids: started, skipped: skipped.sort((a, b) => a - b) } }
-		},
-		pickUpload: async (kind, parent) => {
-			if ((await supervisor.user()) === null) {
-				return UNAUTHENTICATED
-			}
-
-			const paths = await dialogs.open({ properties: [kind === "file" ? "openFile" : "openDirectory", "multiSelections"] })
-
-			if (paths === null || paths.length === 0) {
-				return CANCELED
-			}
-
-			const result = await startUpload({ paths, parent, origin: "page" })
-
-			return result.ok && result.value.status === "started"
-				? { ok: true, value: { status: "started", ids: result.value.ids } }
-				: result
+			return { ok: true, value: { status: "started", ids: started, skipped } }
 		},
 		cancel: ids => {
 			const known = ids.flatMap(id => {
@@ -1505,7 +1445,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 					row.transfer.size = event.size
 					row.transfer.bytes = event.bytes
 					row.transfer.files = event.files
-					updates.push({ id: event.id, size: event.size, bytes: event.bytes, files: event.files })
+					updates.push({ id: event.id, size: event.size, bytes: event.bytes })
 					row.watch?.onProgress?.(event.id, event.bytes, event.size)
 				} else {
 					settled.push(settle(row, event.outcome, event.error, event))

@@ -10,7 +10,6 @@ import type {
 	File,
 	FilenSdkError,
 	JsDirDownloadCallback,
-	JsDirUploadCallback,
 	JsFileDownloadCallback,
 	JsFileUploadCallback,
 	JsRcloneDaemon,
@@ -423,10 +422,6 @@ export class FakeTransferClient implements TransferClient {
 		})
 	}
 
-	createDir(parent: AnyNormalDir, name: string): Promise<Dir> {
-		return this.#call("createDir", [parent, name])
-	}
-
 	uploadFile(
 		params: FileBuilderParamsOptionalName,
 		filePath: string,
@@ -443,10 +438,6 @@ export class FakeTransferClient implements TransferClient {
 		managedFuture: ManagedFuture
 	): Promise<void> {
 		return this.#call("downloadFileToPath", [file, filePath, callback, managedFuture])
-	}
-
-	uploadDirRecursively(dirPath: string, callback: JsDirUploadCallback, target: Dir, managedFuture: ManagedFuture): Promise<void> {
-		return this.#call("uploadDirRecursively", [dirPath, callback, target, managedFuture])
 	}
 
 	downloadDirRecursively(

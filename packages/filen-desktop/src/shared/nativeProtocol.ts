@@ -758,14 +758,6 @@ const transferSpecSchema = type.or(
 		parent: sdkRefSchema,
 		"name?": "0 < string <= 1024",
 		"+": "reject"
-	},
-	{
-		id: transferIdSchema,
-		t: "'uploadDirectory'",
-		path: absolutePathSchema,
-		parent: sdkRefSchema,
-		name: "0 < string <= 255",
-		"+": "reject"
 	}
 )
 
@@ -784,7 +776,6 @@ export function specSdkLength(spec: NativeTransferSpec): number {
 		case "downloadStored":
 			return 0
 		case "uploadFile":
-		case "uploadDirectory":
 			return spec.parent.value.length
 	}
 }

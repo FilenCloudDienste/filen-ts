@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils } from "electron"
+import { contextBridge, ipcRenderer } from "electron"
 import type {
 	DesktopAssistantEvent,
 	DesktopBridge,
@@ -18,9 +18,6 @@ import type {
 	DesktopSyncOverview,
 	DesktopThirdPartyNotices,
 	DesktopTransferEvent,
-	DesktopTransferResult,
-	DesktopTransfers,
-	DesktopUploadStart,
 	WindowState
 } from "@filen/shared/desktop"
 import {
@@ -50,8 +47,6 @@ import { createDragStates } from "./dragStates.ts"
 import { createExplorerCommandRelay } from "./explorerCommands.ts"
 import { createListenerSet } from "./listenerSet.ts"
 import { createOpenInAppListeners } from "./openInApp.ts"
-import { skippedFileIndexes } from "./skippedIndexes.ts"
-import { directoryRootOf, uploadInCalls, uploadPaths } from "./uploadPaths.ts"
 
 // The sandboxed preload's process object carries the platform and argv but no Node typings.
 declare const process: { readonly platform: DesktopPlatform; readonly argv: readonly string[] }
@@ -318,46 +313,6 @@ ipcRenderer.on(CHANNELS.assistantEvent, (_event, event: DesktopAssistantEvent) =
 // A view into a larger buffer would send the whole buffer: only the PNG's own bytes cross.
 function ownBytes(bytes: Uint8Array): Uint8Array {
 	return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
-}
-
-function pathOf(file: File): string {
-	return webUtils.getPathForFile(file)
-}
-
-// Files reach main as their paths. Main answers `skipped` as indexes into the paths, mapped back to the Files here;
-// `asDirectory` sends one path, the picked directory, which stands for every File.
-const upload: DesktopTransfers["upload"] = async (files, parent, options) => {
-	const root = options?.asDirectory === true ? directoryRootOf(files, pathOf) : undefined
-
-	if (root === null) {
-		return { ok: false, error: { code: "invalidItem" } }
-	}
-
-	const { paths, indexes, skipped } = root === undefined ? uploadPaths(files, pathOf) : { paths: [root], indexes: [], skipped: [] }
-
-	if (paths.length === 0) {
-		return { ok: true, value: { status: "started", ids: [], skipped } }
-	}
-
-	const result = await uploadInCalls(
-		paths,
-		chunk => ipcRenderer.invoke(transfersChannel("upload"), chunk, parent) as Promise<DesktopTransferResult<DesktopUploadStart>>,
-		ids => {
-			transfersInvoke("cancel", ids).catch(() => undefined)
-		}
-	)
-
-	if (!result.ok || result.value.status !== "started") {
-		return result
-	}
-
-	return {
-		ok: true,
-		value: {
-			...result.value,
-			skipped: skippedFileIndexes(files.length, indexes, skipped, result.value.skipped, options?.asDirectory === true)
-		}
-	}
 }
 
 const bridge: DesktopBridge = {
@@ -656,8 +611,6 @@ const bridge: DesktopBridge = {
 	transfers: {
 		download: (items, options) =>
 			options === undefined ? transfersInvoke("download", items) : transfersInvoke("download", items, options),
-		upload,
-		pickUpload: (kind, parent) => transfersInvoke("pickUpload", kind, parent),
 		retry: ids => transfersInvoke("retry", ids),
 		// Fire and forget: the page learns the outcome from the events.
 		cancel: ids => {

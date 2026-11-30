@@ -565,8 +565,8 @@ export interface RunFileFailure {
 }
 
 // One event of the desktop app's native transfers (nativeTransfers.ts), applied in one update: rows main no longer lists
-// dropped, runs started, rows added, figures and pause flags moved, one row settled
-// (`item`: what a landed upload made), and runs ended.
+// dropped, runs started, rows added, figures and pause flags moved, one row settled (`item`: what a landed upload made),
+// and runs ended.
 export interface NativeTransfersChange {
 	drop?: ReadonlySet<string>
 	// `transferred`: what a run's rows already moved (a snapshot's).
@@ -866,7 +866,7 @@ function startUploadBatchState(
 	state: TransfersData,
 	ref: UploadBatchRef,
 	totals: UploadBatchTotals,
-	scanning: boolean
+	scanning = false
 ): Partial<TransfersData> {
 	const prev = state.uploadBatches[ref.id]
 	const batch: UploadBatch = {
@@ -1054,7 +1054,7 @@ function applyNativeChangeState(state: TransfersData, change: NativeTransfersCha
 	}
 
 	for (const run of change.runs ?? []) {
-		apply(startUploadBatchState(next, run.ref, run.totals, false))
+		apply(startUploadBatchState(next, run.ref, run.totals))
 
 		const moved = run.transferred ?? 0
 

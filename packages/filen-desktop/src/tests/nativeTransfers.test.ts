@@ -3,21 +3,12 @@ import { Readable, Writable } from "node:stream"
 import os from "node:os"
 import path from "node:path"
 import type { DesktopSdkRef, DesktopSdkVariant } from "@filen/shared/desktop"
-import { ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
+import { ubrnOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import { classifyTransfer, TransferCommitError } from "../native/transferErrors.ts"
-import type {
-	Dir,
-	DirWithPath,
-	File,
-	FileWithPath,
-	JsDirDownloadCallback,
-	JsDirUploadCallback,
-	ManagedFuture,
-	NonRootItem
-} from "@filen/sdk-rs"
+import type { Dir, DirWithPath, File, FileWithPath, JsDirDownloadCallback, ManagedFuture, NonRootItem } from "@filen/sdk-rs"
 import { type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
@@ -256,32 +247,6 @@ describe("transfer registry", () => {
 		expect(posts).toHaveLength(before)
 	})
 
-	it("uploadDirectory creates the directory under the parent, uploads into it and settles with the Dir", async () => {
-		const { client, registry, settled } = setup()
-		const local = path.resolve("Photos")
-
-		registry.start([{ id: ID, t: "uploadDirectory", path: local, parent: PARENT_REF, name: "Photos" }])
-		await flush()
-
-		const create = client.last("createDir")
-
-		expect(create.args).toEqual([ubrnOf("AnyNormalDir.Dir", wasmDir(DIR_UUID, "parent")), "Photos"])
-		create.resolve(ubrnDir())
-		await flush()
-
-		const upload = client.last("uploadDirRecursively")
-
-		expect(upload.args[0]).toBe(local)
-		expect(upload.args[2]).toEqual(ubrnDir())
-		upload.resolve()
-		await round()
-
-		const event = settled()
-
-		expect(event).toMatchObject({ outcome: "done" })
-		expect(parseEnvelope((event as { uploaded: string }).uploaded)).toEqual(wasmOf("Dir", ubrnDir()))
-	})
-
 	it("a root parent uses client.root() without a request", async () => {
 		const { client, state, registry, settled } = setup()
 		const local = path.resolve("b.txt")
@@ -294,7 +259,6 @@ describe("transfer registry", () => {
 		const upload = client.last("uploadFile")
 
 		expect(client.root).toHaveBeenCalledOnce()
-		expect(client.of("createDir")).toEqual([])
 		expect(upload.args[0]).toEqual({
 			parent: { tag: "Root", inner: [{ uuid: REMOTE_ROOT }] },
 			name: undefined,
@@ -374,18 +338,22 @@ describe("transfer registry", () => {
 	it("counts directory files done and failed and settles completedWithErrors", async () => {
 		const { client, registry, events, settled } = setup()
 
-		registry.start([{ id: ID, t: "uploadDirectory", path: path.resolve("Photos"), parent: PARENT_REF, name: "Photos" }])
-		await flush()
-		client.last("createDir").resolve(ubrnDir())
+		registry.start([{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") }])
 		await flush()
 
-		const upload = client.last("uploadDirRecursively")
-		const callback = upload.args[1] as JsDirUploadCallback
+		const download = client.last("downloadDirRecursively")
+		const callback = download.args[1] as JsDirDownloadCallback
 
 		callback.onScanComplete(1n, 3n, 300n)
-		callback.onUploadUpdate([], [ubrnFile(), ubrnFile()], 200n)
-		callback.onUploadErrors([{ path: path.resolve("Photos", "c.jpg"), error: sdkErrorValue(fakeSdk.ErrorKind.Io) }])
-		upload.resolve()
+		callback.onDownloadUpdate([], [fileAt(at("Projects", "a")), fileAt(at("Projects", "b"))], 200n)
+		callback.onDownloadErrors([
+			{
+				path: at("Projects", "c.jpg"),
+				error: sdkErrorValue(fakeSdk.ErrorKind.Io),
+				item: { tag: "File", inner: [ubrnFile()] } as unknown as NonRootItem
+			}
+		])
+		download.resolve()
 		await round()
 
 		expect(events()[0]).toEqual({
@@ -393,7 +361,7 @@ describe("transfer registry", () => {
 			id: ID,
 			size: 300,
 			bytes: 200,
-			files: { total: 3, done: 2, failed: 1, failedBytes: 0 }
+			files: { total: 3, done: 2, failed: 1, failedBytes: 100_000 }
 		})
 		expect(settled()).toMatchObject({ outcome: "completedWithErrors" })
 	})
@@ -570,32 +538,31 @@ describe("transfer registry", () => {
 		expect(warn).not.toHaveBeenCalled()
 	})
 
-	it("logs at most LOGGED_ERRORS directory upload failures, then one line for the rest", async () => {
+	it("logs at most LOGGED_ERRORS directory download failures, then one line for the rest", async () => {
 		const { client, registry, warn } = setup()
 
-		registry.start([{ id: ID, t: "uploadDirectory", path: path.resolve("Photos"), parent: PARENT_REF, name: "Photos" }])
-		await flush()
-		client.last("createDir").resolve(ubrnDir())
+		registry.start([{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") }])
 		await flush()
 
-		const upload = client.last("uploadDirRecursively")
-		const callback = upload.args[1] as JsDirUploadCallback
+		const download = client.last("downloadDirRecursively")
+		const callback = download.args[1] as JsDirDownloadCallback
 
 		callback.onScanErrors([sdkErrorValue(fakeSdk.ErrorKind.Io, "Device busy (os error 16)")])
-		callback.onUploadErrors(
+		callback.onDownloadErrors(
 			Array.from({ length: 24 }, (_, index) => ({
-				path: path.resolve("Photos", `${index}.jpg`),
-				error: sdkErrorValue(fakeSdk.ErrorKind.MaxStorageReached, "full")
+				path: at("Projects", `${String(index)}.jpg`),
+				error: sdkErrorValue(fakeSdk.ErrorKind.Io, "Permission denied (os error 13)"),
+				item: { tag: "File", inner: [ubrnFile()] } as unknown as NonRootItem
 			}))
 		)
-		upload.resolve()
+		download.resolve()
 		await round()
 
 		const lines = warn.mock.calls.map(([line]) => line)
 
 		expect(lines).toHaveLength(21)
 		expect(lines[0]).toBe(`transfer ${ID}: scanning an entry failed: localInUse: Device busy (os error 16)`)
-		expect(lines[1]).toBe(`transfer ${ID}: ${path.resolve("Photos", "0.jpg")} failed: storageFull: full`)
+		expect(lines[1]).toBe(`transfer ${ID}: ${at("Projects", "0.jpg")} failed: localDenied: Permission denied (os error 13)`)
 		expect(lines[20]).toBe(`transfer ${ID}: 5 more failed`)
 	})
 
@@ -1010,20 +977,20 @@ describe("transfer registry", () => {
 	it("abortAll, then calls that resolve, posts nothing", async () => {
 		const { client, state, registry, posts, quarantine } = setup()
 
-		registry.start([
-			downloadFile(),
-			{ id: ID2, t: "uploadDirectory", path: path.resolve("Photos"), parent: PARENT_REF, name: "Photos" }
-		])
+		registry.start([downloadFile(), downloadFile(ID2, at("b.txt"))])
 		await flush()
 		registry.abortAll()
 		state.files.add(at(`${ID}.filendl`))
-		client.last("downloadFileToPath").resolve()
-		client.last("createDir").resolve(ubrnDir())
+		state.files.add(at(`${ID2}.filendl`))
+
+		for (const call of client.of("downloadFileToPath")) {
+			call.resolve()
+		}
+
 		await round()
 		await round()
 
 		expect(posts).toEqual([])
-		expect(client.of("uploadDirRecursively")).toEqual([])
 		expect(quarantine.mark).not.toHaveBeenCalled()
 		expect(vi.getTimerCount()).toBe(0)
 	})

@@ -1,7 +1,7 @@
 import { type } from "arktype"
 import type { DesktopDownloadItem, DesktopTransferKind, DesktopUploadParent } from "@filen/shared/desktop"
 import { CHANNELS, TRANSFER_ITEMS_MAX, type TransfersCall, transfersChannel } from "../../shared/channels.ts"
-import { absolutePathSchema, countSchema, sdkRefSchema, sdkValuesFit, transferIdSchema } from "../../shared/nativeProtocol.ts"
+import { countSchema, sdkRefSchema, sdkValuesFit, transferIdSchema } from "../../shared/nativeProtocol.ts"
 import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import type { TransfersService } from "./service.ts"
@@ -21,6 +21,7 @@ function downloadItemsFit(items: DesktopDownloadItem[]): boolean {
 // Also what a drag-out prepare carries.
 export const downloadItemsSchema = itemSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX).narrow(downloadItemsFit)
 
+// Also what an open-in-app "Upload to Filen…" carries.
 export const uploadParentSchema = pinned<DesktopUploadParent>()(type({ uuid: "string.uuid", ref: sdkRefSchema, "+": "reject" }))
 
 const idsSchema = transferIdSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX)
@@ -38,11 +39,6 @@ const CALLS: Record<TransfersCall, CheckedCall<TransfersService>> = {
 				revealable: true
 			})
 	),
-	upload: call(
-		type([absolutePathSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), uploadParentSchema]),
-		(service, _page, [paths, parent]) => service.startUpload({ paths, parent, origin: "page" })
-	),
-	pickUpload: call(type([kindSchema, uploadParentSchema]), (service, _page, [kind, parent]) => service.pickUpload(kind, parent)),
 	retry: call(type([idsSchema]), (service, _page, [ids]) => service.retry(ids)),
 	cancel: call(type([idsSchema]), (service, _page, [ids]) => {
 		service.cancel(ids)
@@ -56,8 +52,7 @@ const CALLS: Record<TransfersCall, CheckedCall<TransfersService>> = {
 }
 
 // Every transfers request answers the app's own top-level document only, with arguments checked before the service
-// sees them. Paths a page sends are only ever read (uploads); where downloads go only main's dialogs and the stored
-// pref decide.
+// sees them. Where downloads go only main's dialogs and the stored pref decide.
 export function registerTransfersIpc(ipc: IpcMain, service: TransfersService, trusted: (senderUrl: string | undefined) => boolean): void {
 	registerCalls(ipc, CALLS, transfersChannel, service, trusted)
 
