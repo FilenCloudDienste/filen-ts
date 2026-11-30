@@ -18,7 +18,7 @@ afterEach(() => {
 	vi.useRealTimers()
 })
 
-function feed() {
+function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>) {
 	const posted: FromNative[] = []
 	const onAuthFailed = vi.fn()
 	const onPassEnded = vi.fn()
@@ -29,7 +29,8 @@ function feed() {
 		onAuthFailed,
 		onPassEnded,
 		onReachable,
-		onUnreachable
+		onUnreachable,
+		...(checkRootGone === undefined ? {} : { checkRootGone })
 	})
 
 	return {
@@ -829,5 +830,81 @@ describe("a deleted cloud directory", () => {
 		paused.runtime.rootsDeleted([REMOTE_ROOT])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(paused.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null }] })
+	})
+
+	it("after a restart checks a root once on an InvalidState failure, and shows it deleted when it is gone", async () => {
+		const checkRootGone = vi.fn(() => Promise.resolve(true))
+		const { runtime, of } = feed(checkRootGone)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		expect(checkRootGone).toHaveBeenCalledExactlyOnceWith(REMOTE_ROOT)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
+
+		// Marked, a later failure checks nothing.
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(checkRootGone).toHaveBeenCalledOnce()
+	})
+
+	it("checks a present root once per run, and again after a check that failed", async () => {
+		const present = vi.fn(() => Promise.resolve(false))
+		const once = feed(present)
+
+		once.runtime.setPairs([pairInfo()])
+		once.runtime.subscribe(true)
+		once.runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		once.runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(present).toHaveBeenCalledOnce()
+		// The generic error stays.
+		expect(once.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null, lastError: "registering sync root" }] })
+
+		const unknownThenGone = vi.fn<(remoteRoot: string) => Promise<boolean | null>>()
+
+		unknownThenGone.mockResolvedValueOnce(null).mockResolvedValueOnce(true)
+
+		const retried = feed(unknownThenGone)
+
+		retried.runtime.setPairs([pairInfo()])
+		retried.runtime.subscribe(true)
+		retried.runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(retried.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null }] })
+
+		retried.runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(unknownThenGone).toHaveBeenCalledTimes(2)
+		expect(retried.of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "remoteRootDeleted" }] })
+
+		// An offline failure, or a paused pair's, never checks.
+		const never = vi.fn(() => Promise.resolve(true))
+		const offline = feed(never)
+
+		offline.runtime.setPairs([pairInfo(), pairInfo({ id: 2n, paused: true })])
+		offline.runtime.events([
+			failed(fakeSdk.ErrorKind.Reqwest),
+			passEvent({ tag: "PassFailed", inner: { error: "x", kind: fakeSdk.ErrorKind.InvalidState } }, 2n)
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(never).not.toHaveBeenCalled()
+	})
+
+	it("checks a pair re-added after its removal again", async () => {
+		const present = vi.fn(() => Promise.resolve(false))
+		const { runtime } = feed(present)
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.setPairs([])
+		runtime.setPairs([pairInfo()])
+		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(present).toHaveBeenCalledTimes(2)
 	})
 })

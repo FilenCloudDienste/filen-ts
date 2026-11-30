@@ -85,8 +85,8 @@ export interface Reduced {
 	// A pass failed because the server no longer takes the session.
 	authFailed: boolean
 	// The passes that ended, with the report of each that completed and whether it reached the server (null when its
-	// end does not say).
-	ended: { pairId: bigint; report: SyncPassReport | null; reached: boolean | null }[]
+	// end does not say). `failedKind`: the error kind of a pass that failed.
+	ended: { pairId: bigint; report: SyncPassReport | null; reached: boolean | null; failedKind?: ErrorKind }[]
 }
 
 // The server could not be reached, or not trusted, at the pair's last word on it.
@@ -378,7 +378,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.retryingOffline = false
 				runtime.lastError = clip(event.inner.error)
 				runtime.halted = connectionHalt(sdk, event.inner.kind)
-				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted) })
+				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted), failedKind: event.inner.kind })
 				authFailed ||= event.inner.kind === sdk.ErrorKind.Unauthenticated
 				activity.push({ pairId, at, kind: "passFailed", detail: runtime.lastError })
 				break
@@ -483,6 +483,8 @@ export function createRuntimeFeed(
 		onReachable(): void
 		// An outage starts: the first pair that cannot reach the server while none was unreached.
 		onUnreachable?(): void
+		// Whether a pair's cloud directory is gone; null when the check failed.
+		checkRootGone?(remoteRoot: string): Promise<boolean | null>
 	},
 	intervalMs = FEED_INTERVAL_MS
 ): RuntimeFeed {
@@ -497,6 +499,8 @@ export function createRuntimeFeed(
 	// The pairs whose last word was that the server could not be reached; `outage` until the first of them reaches it.
 	const unreached = new Set<string>()
 	let outage = false
+	// The pairs whose cloud directory was checked this run, or is being checked.
+	const rootChecked = new Set<string>()
 
 	function reachedServer(pairId: string, reached: boolean | null): void {
 		if (reached === false) {
@@ -512,6 +516,55 @@ export function createRuntimeFeed(
 			outage = false
 			deps.onReachable()
 		}
+	}
+
+	function markRootsDeleted(roots: readonly string[]): void {
+		const deleted = new Set(roots.map(root => root.toLowerCase()))
+		let marked = false
+
+		// A paused pair runs no pass that would clear it; resumed, its failing pass checks the root.
+		for (const [pairId, info] of infos) {
+			if (!info.paused && deleted.has(info.remoteRoot.toLowerCase())) {
+				runtimeFor(pairId).rootDeleted = true
+				marked = true
+			}
+		}
+
+		if (marked) {
+			dirty = true
+			schedule()
+		}
+	}
+
+	// After a host restart the cache does not tell of a root deleted before it: a pass failing with InvalidState
+	// checks the pair's cloud directory, once per pair and run unless the check itself failed.
+	function checkRoot(pairId: string): void {
+		const check = deps.checkRootGone
+		const info = infos.get(pairId)
+
+		if (
+			check === undefined ||
+			info === undefined ||
+			info.paused ||
+			rootChecked.has(pairId) ||
+			state.get(pairId)?.rootDeleted === true
+		) {
+			return
+		}
+
+		rootChecked.add(pairId)
+
+		check(info.remoteRoot)
+			.then(gone => {
+				if (gone === null) {
+					rootChecked.delete(pairId)
+				} else if (gone && !stopped) {
+					markRootsDeleted([info.remoteRoot])
+				}
+			})
+			.catch(() => {
+				rootChecked.delete(pairId)
+			})
 	}
 
 	function schedule(): void {
@@ -609,6 +662,12 @@ export function createRuntimeFeed(
 				}
 			}
 
+			for (const pairId of rootChecked) {
+				if (!infos.has(pairId)) {
+					rootChecked.delete(pairId)
+				}
+			}
+
 			// A removed pair's outage is no one's.
 			outage &&= unreached.size > 0
 
@@ -640,10 +699,14 @@ export function createRuntimeFeed(
 				deps.onAuthFailed()
 			}
 
-			for (const { pairId, report, reached } of reduced.ended) {
+			for (const { pairId, report, reached, failedKind } of reduced.ended) {
 				deps.post({ t: "passEnded", pairId: pairId.toString() })
 				deps.onPassEnded(pairId, report)
 				reachedServer(pairId.toString(), reached)
+
+				if (failedKind === sdk.ErrorKind.InvalidState) {
+					checkRoot(pairId.toString())
+				}
 			}
 
 			if (reduced.changed) {
@@ -651,23 +714,7 @@ export function createRuntimeFeed(
 				schedule()
 			}
 		},
-		rootsDeleted: roots => {
-			const deleted = new Set(roots.map(root => root.toLowerCase()))
-			let marked = false
-
-			// A paused pair runs no pass that would clear it.
-			for (const [pairId, info] of infos) {
-				if (!info.paused && deleted.has(info.remoteRoot.toLowerCase())) {
-					runtimeFor(pairId).rootDeleted = true
-					marked = true
-				}
-			}
-
-			if (marked) {
-				dirty = true
-				schedule()
-			}
-		},
+		rootsDeleted: markRootsDeleted,
 		watchStatus: (pairId, status) => {
 			const { authFailed, reached } = reduceWatchStatus(sdk, runtimeFor(pairId.toString()), status)
 

@@ -33,6 +33,7 @@ import { createHostEngine, type HostEngine, type OpHandlers, toNativePair } from
 import { createPlanRegistry } from "./plans.ts"
 import { createReachability } from "./reachability.ts"
 import { createRuntimeFeed, type RuntimeFeed } from "./reducer.ts"
+import { remoteRootGone } from "./rootCheck.ts"
 import { createQuarantine, type MacAddon, type Quarantine } from "./quarantine.ts"
 import { closeWithin } from "./shutdown.ts"
 import { createSpeedApplier, type SpeedApplier } from "./speed.ts"
@@ -278,7 +279,16 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				reconnectSocket()
 				reachability.returned()
 			},
-			onUnreachable: reachability.lost
+			onUnreachable: reachability.lost,
+			checkRootGone: async root => {
+				const gone = await remoteRootGone(sessionClient, root)
+
+				if (gone === null) {
+					log.warn("sync: deleted-root check failed")
+				}
+
+				return gone
+			}
 		})
 		const convergence = createConvergence(roots => {
 			runtime.rootsDeleted(roots)
