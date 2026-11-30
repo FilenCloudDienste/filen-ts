@@ -3,7 +3,7 @@ import { DESKTOP_OFFLINE_UUID_RE, type DesktopOpenAttentionKind } from "@filen/s
 import { absolutePathSchema, countSchema, stableUuidSchema } from "../../shared/nativeProtocol.ts"
 import { pinned } from "../../shared/schema.ts"
 import { serialQueue } from "../../shared/serial.ts"
-import { type AtomicFile, readStoreFile } from "../atomicFile.ts"
+import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
 
 // The open copies main watches or still owes the cloud, across restarts: `<userData>/open-copies/journal.json`. Each
 // entry belongs to the user who opened it and is acted on only while that user is signed in. Read once, served from
@@ -47,9 +47,17 @@ export interface OpenJournal {
 	// Resolves once written; a failed write rejects and keeps the journal as it was.
 	put(entry: JournalEntry): Promise<void>
 	remove(id: string): Promise<void>
-	// True when the startup read was corrupt: sweeps then delete nothing but orphans older than 7 days.
-	corrupt(): boolean
+	// ok; corrupt: the file did not parse, was of another version or held invalid entries (for the whole run, even once
+	// a write replaced it); unreadable: reading it failed, so nothing is known yet (no entries, and put and remove
+	// reject until a read succeeds).
+	status(): JournalStatus
+	// Sweeps delete session directories only while the journal is ok: never while it is corrupt or unreadable.
+	sweepAllowed(): boolean
+	// Reads an unreadable journal again; true once it is read (the caller then resumes its entries).
+	reload(): Promise<boolean>
 }
+
+export type JournalStatus = "ok" | "corrupt" | "unreadable"
 
 export const JOURNAL_FILE = "journal.json"
 
@@ -89,16 +97,20 @@ const fileSchema = type({ version: "1", entries: "unknown[]", "+": "delete" })
 
 interface Parsed {
 	entries: Map<string, JournalEntry>
-	corrupt: boolean
+	// Entries that did not validate, as read: never acted on, written back unchanged.
+	invalid: unknown[]
+	// The whole file was unusable (not JSON, another version): it is set aside before the first write replaces it.
+	unusable: boolean
 }
 
-// A missing file is empty. One that is not JSON or of another version is empty and corrupt; an invalid entry is
-// dropped alone and marks it corrupt. One warning per read.
+// A missing file is empty. One that is not JSON or of another version is empty and unusable; an invalid entry is kept
+// raw. One warning per read.
 function parseJournal(data: string | null, warn: (message: string) => void): Parsed {
 	const entries = new Map<string, JournalEntry>()
+	const invalid: unknown[] = []
 
 	if (data === null) {
-		return { entries, corrupt: false }
+		return { entries, invalid, unusable: false }
 	}
 
 	let json: unknown
@@ -106,63 +118,83 @@ function parseJournal(data: string | null, warn: (message: string) => void): Par
 	try {
 		json = JSON.parse(data)
 	} catch {
-		warn("open copies journal is not JSON; starting empty")
+		warn("open copies journal is not JSON; starting empty, sweeping nothing")
 
-		return { entries, corrupt: true }
+		return { entries, invalid, unusable: true }
 	}
 
 	const file = fileSchema(json)
 
 	if (file instanceof type.errors) {
-		warn("open copies journal is invalid or of an unknown version; starting empty")
+		warn("open copies journal is invalid or of an unknown version; starting empty, sweeping nothing")
 
-		return { entries, corrupt: true }
+		return { entries, invalid, unusable: true }
 	}
-
-	let dropped = 0
 
 	for (const raw of file.entries) {
 		const entry = entrySchema(raw)
 
 		if (entry instanceof type.errors) {
-			dropped++
+			invalid.push(raw)
 		} else {
 			entries.set(entry.id, entry)
 		}
 	}
 
-	if (dropped > 0) {
-		warn(`open copies journal: dropped ${dropped} invalid entries`)
+	if (invalid.length > 0) {
+		warn(`open copies journal: ${invalid.length} invalid entries kept as they are, sweeping nothing`)
 	}
 
-	return { entries, corrupt: dropped > 0 }
+	return { entries, invalid, unusable: false }
 }
 
 function sameEntry(a: JournalEntry, b: JournalEntry): boolean {
 	return JSON.stringify(a) === JSON.stringify(b)
 }
 
-// The caller creates the directory. A file that could not be read at startup counts as corrupt; it is read again
-// before the first write and adopted if it reads then (readStoreFile). A corrupt one is kept until a write replaces it.
+// The caller creates the directory. Writes run one at a time (they share the file's temp sibling).
 export async function openJournal(file: AtomicFile, log: { warn(message: string): void }): Promise<OpenJournal> {
 	const warn = (message: string) => {
 		log.warn(message)
 	}
-	const stored = await readStoreFile(
-		file,
-		data => parseJournal(data, warn),
-		{ entries: new Map(), corrupt: true },
-		"open copies journal",
-		warn
-	)
-	const corrupt = stored.value.corrupt
-	let current = stored.value.entries
+	const load = async (): Promise<Parsed | null> => {
+		try {
+			return parseJournal((await file.read())?.toString("utf8") ?? null, warn)
+		} catch (error) {
+			warn(`open copies journal unreadable, acting on nothing until it reads: ${errorCode(error)}`)
+
+			return null
+		}
+	}
+	let status: JournalStatus = "unreadable"
+	let current = new Map<string, JournalEntry>()
+	let invalid: unknown[] = []
+	let setAside = false
+	const adopt = (parsed: Parsed | null) => {
+		if (parsed === null) {
+			return
+		}
+
+		current = parsed.entries
+		invalid = parsed.invalid
+		setAside = parsed.unusable
+		status = parsed.unusable || parsed.invalid.length > 0 ? "corrupt" : "ok"
+	}
 	const serial = serialQueue()
 
-	// Applies `change` to a copy and writes it when it changed anything; memory follows only a written journal.
+	adopt(await load())
+
+	// Applies `change` to a copy and writes it when it changed anything; memory follows only a written journal. An
+	// unreadable journal is read first and never written over; an unusable one is set aside before it is replaced.
 	const update = (change: (entries: Map<string, JournalEntry>) => boolean) =>
 		serial(async () => {
-			current = (await stored.beforeWrite())?.entries ?? current
+			if (status === "unreadable") {
+				adopt(await load())
+
+				if (status === "unreadable") {
+					throw codedError("journalUnreadable")
+				}
+			}
 
 			const next = new Map(current)
 
@@ -170,7 +202,12 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 				return
 			}
 
-			await file.write(Buffer.from(JSON.stringify({ version: 1, entries: [...next.values()] })))
+			if (setAside) {
+				await file.setAside?.("corrupt")
+				setAside = false
+			}
+
+			await file.write(Buffer.from(JSON.stringify({ version: 1, entries: [...next.values(), ...invalid] })))
 			current = next
 		})
 
@@ -190,6 +227,15 @@ export async function openJournal(file: AtomicFile, log: { warn(message: string)
 				return true
 			}),
 		remove: id => update(entries => entries.delete(id)),
-		corrupt: () => corrupt
+		status: () => status,
+		sweepAllowed: () => status === "ok",
+		reload: () =>
+			serial(async () => {
+				if (status === "unreadable") {
+					adopt(await load())
+				}
+
+				return status !== "unreadable"
+			})
 	}
 }

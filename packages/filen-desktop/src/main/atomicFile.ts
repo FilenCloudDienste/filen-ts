@@ -6,9 +6,9 @@ export interface AtomicFile {
 	read(): Promise<Buffer | null>
 	write(data: Buffer): Promise<void>
 	remove(): Promise<void>
-	// Moves the file to `<file>.unreadable`, keeping what could not be read. Every real file has it; in-memory fakes
-	// may leave it out.
-	setAside?(): Promise<void>
+	// Moves the file to `<file>.<suffix>` (default `unreadable`), replacing an older one there, keeping what could not be
+	// read. Every real file has it; in-memory fakes may leave it out.
+	setAside?(suffix?: string): Promise<void>
 }
 
 export function errorCode(error: unknown): string {
@@ -91,7 +91,7 @@ export function atomicFile(file: string, deps: AtomicFileDeps = DEFAULT_DEPS): A
 			}
 		},
 		remove: () => rm(file, { force: true }),
-		setAside: () => deps.rename(file, `${file}.unreadable`)
+		setAside: (suffix = "unreadable") => deps.rename(file, `${file}.${suffix}`)
 	}
 }
 

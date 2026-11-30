@@ -43,25 +43,27 @@ describe("openJournal", () => {
 		expect(journal.entries("2")).toEqual([theirs])
 		expect(journal.entries("3")).toEqual([])
 		expect(journal.all()).toEqual([mine, theirs])
-		expect(journal.corrupt()).toBe(false)
+		expect(journal.status()).toBe("ok")
+		expect(journal.sweepAllowed()).toBe(true)
 
 		const reopened = await openJournal(file, { warn: vi.fn() })
 
 		expect(reopened.entries("1")).toEqual([mine])
 		expect(reopened.entries("2")).toEqual([theirs])
-		expect(reopened.corrupt()).toBe(false)
+		expect(reopened.status()).toBe("ok")
 
 		await reopened.remove("a")
 		expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([theirs])
 	})
 
-	test("a missing journal reads as empty and is not corrupt", async () => {
+	test("a missing journal reads as empty and is ok", async () => {
 		const file = memoryFile()
 		const warn = vi.fn()
 		const journal = await openJournal(file, { warn })
 
 		expect(journal.all()).toEqual([])
-		expect(journal.corrupt()).toBe(false)
+		expect(journal.status()).toBe("ok")
+		expect(journal.sweepAllowed()).toBe(true)
 		expect(warn).not.toHaveBeenCalled()
 	})
 
@@ -70,14 +72,25 @@ describe("openJournal", () => {
 		["an unknown version", stored([entry("a", "1")], 2)],
 		["no entries list", Buffer.from(JSON.stringify({ version: 1 }))]
 	])(
-		"a corrupt or unknown-version journal reads as empty, is marked corrupt and is not overwritten until a put (%s)",
+		"a corrupt or unknown-version journal reads as empty, sweeps nothing and is set aside before a put replaces it (%s)",
 		async (_what, data) => {
 			const file = memoryFile(data)
+			const aside: (Buffer | null)[] = []
+
+			file.setAside = suffix => {
+				expect(suffix).toBe("corrupt")
+				aside.push(file.data)
+				file.data = null
+
+				return Promise.resolve()
+			}
+
 			const warn = vi.fn()
 			const journal = await openJournal(file, { warn })
 
 			expect(journal.all()).toEqual([])
-			expect(journal.corrupt()).toBe(true)
+			expect(journal.status()).toBe("corrupt")
+			expect(journal.sweepAllowed()).toBe(false)
 			expect(warn).toHaveBeenCalledTimes(1)
 
 			await journal.remove("a")
@@ -85,33 +98,80 @@ describe("openJournal", () => {
 			expect(file.data).toBe(data)
 
 			await journal.put(entry("c", "1"))
-			expect(file.writes).toBe(1)
-			expect(journal.corrupt()).toBe(true)
-			expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([entry("c", "1")])
+			await journal.put(entry("d", "1"))
+			expect(aside).toEqual([data])
+			expect(file.writes).toBe(2)
+			// Corrupt for the whole run, even once replaced.
+			expect(journal.sweepAllowed()).toBe(false)
+			expect((await openJournal(file, { warn: vi.fn() })).all()).toEqual([entry("c", "1"), entry("d", "1")])
 		}
 	)
 
-	test("an invalid entry is dropped alone and marks the journal corrupt", async () => {
-		const good = entry("a", "1")
-		const warn = vi.fn()
-		const journal = await openJournal(
-			memoryFile(
-				stored([
-					good,
-					{ ...entry("b", "1"), state: "lost" },
-					{ ...entry("c", "1"), opened: { size: 1, mtimeNs: "12x" } },
-					{ ...entry("d", "1"), path: "relative/report.docx" }
-				])
-			),
-			{ warn }
-		)
+	test("a corrupt journal that cannot be set aside is not written over", async () => {
+		const data = Buffer.from("{")
+		const file = memoryFile(data)
 
-		expect(journal.all()).toEqual([good])
-		expect(journal.corrupt()).toBe(true)
-		expect(warn).toHaveBeenCalledTimes(1)
+		file.setAside = () => Promise.reject(new Error("EPERM"))
+
+		const journal = await openJournal(file, { warn: vi.fn() })
+
+		await expect(journal.put(entry("c", "1"))).rejects.toThrow("EPERM")
+		expect(file.writes).toBe(0)
+		expect(file.data).toBe(data)
+		expect(journal.all()).toEqual([])
 	})
 
-	test("an unreadable journal starts empty and corrupt, and is adopted once it reads before the first write", async () => {
+	test("an invalid entry is kept as it is, never acted on and written back on every write", async () => {
+		const good = entry("a", "1")
+		const invalid = [
+			{ ...entry("b", "2"), state: "lost" },
+			{ ...entry("c", "2"), opened: { size: 1, mtimeNs: "12x" } },
+			{ ...entry("d", "2"), path: "relative/report.docx" }
+		]
+		const file = memoryFile(stored([good, ...invalid]))
+		const warn = vi.fn()
+		const journal = await openJournal(file, { warn })
+
+		expect(journal.all()).toEqual([good])
+		expect(journal.entries("2")).toEqual([])
+		expect(journal.status()).toBe("corrupt")
+		expect(journal.sweepAllowed()).toBe(false)
+		expect(warn).toHaveBeenCalledTimes(1)
+
+		await journal.put(entry("e", "1"))
+		await journal.remove("a")
+
+		expect(JSON.parse(file.text() ?? "")).toEqual({ version: 1, entries: [entry("e", "1"), ...invalid] })
+	})
+
+	test("an unreadable journal knows nothing, sweeps nothing and is never written over until it reads", async () => {
+		const kept = entry("a", "1")
+		const file = memoryFile(stored([kept]))
+		const read = file.read
+		const data = file.data
+
+		file.read = () => Promise.reject(Object.assign(new Error("busy"), { code: "EBUSY" }))
+
+		const journal = await openJournal(file, { warn: vi.fn() })
+
+		expect(journal.all()).toEqual([])
+		expect(journal.status()).toBe("unreadable")
+		expect(journal.sweepAllowed()).toBe(false)
+
+		await expect(journal.put(entry("b", "2"))).rejects.toThrow("journalUnreadable")
+		await expect(journal.remove("a")).rejects.toThrow("journalUnreadable")
+		expect(await journal.reload()).toBe(false)
+		expect(file.writes).toBe(0)
+		expect(file.data).toBe(data)
+
+		file.read = read
+		expect(await journal.reload()).toBe(true)
+		expect(journal.status()).toBe("ok")
+		expect(journal.sweepAllowed()).toBe(true)
+		expect(journal.all()).toEqual([kept])
+	})
+
+	test("an unreadable journal is adopted by a put once it reads", async () => {
 		const kept = entry("a", "1")
 		const file = memoryFile(stored([kept]))
 		const read = file.read
@@ -120,12 +180,10 @@ describe("openJournal", () => {
 
 		const journal = await openJournal(file, { warn: vi.fn() })
 
-		expect(journal.all()).toEqual([])
-		expect(journal.corrupt()).toBe(true)
-
 		file.read = read
 		await journal.put(entry("b", "2"))
 		expect(journal.all()).toEqual([kept, entry("b", "2")])
+		expect(journal.status()).toBe("ok")
 	})
 
 	test("writes are atomic and only on change", async () => {
