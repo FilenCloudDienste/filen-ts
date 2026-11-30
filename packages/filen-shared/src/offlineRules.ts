@@ -10,8 +10,10 @@ import { nameCollisionKey } from "./driveItem"
 // - A degraded listing never deletes. A trashed or deleted item, or a revoked share, removes its copy.
 // - Trash containment is one level: the item's parent directory's own parent tag.
 
-// Callers outside the root index import subpaths only, so the name key is reachable here as well (same binding).
+// Callers outside the root index import subpaths only, so the name key and the network error kinds are reachable here
+// as well (same bindings).
 export { nameCollisionKey } from "./driveItem"
+export { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "./sdkRetryPolicy"
 
 export interface ParentTagLike {
 	tag: string
