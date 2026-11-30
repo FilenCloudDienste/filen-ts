@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { notFound, noStore, serveObject } from "../serve.ts"
+import { SIZE_MEMO_CAP, notFound, noStore, serveObject } from "../serve.ts"
 import { FakeBucket } from "./fakeBucket.ts"
 
 const KEY = "desktop/releases/4.0.1/Filen_win.exe"
@@ -45,7 +45,9 @@ describe("range matrix", () => {
 	it.each([
 		["bytes=0-99", 0, 99],
 		["bytes=-500", 500, 999],
-		["bytes=900-5000", 900, 999]
+		["bytes=900-5000", 900, 999],
+		["bytes=-5000", 0, 999],
+		["Bytes=0-9", 0, 9]
 	])("serves %s as a 206", async (range, start, end) => {
 		const bucket = setup()
 		const response = await serveObject(bucket, KEY, request({ Range: range }), CACHE)
@@ -122,6 +124,46 @@ describe("conditionals", () => {
 	})
 })
 
+describe("precondition order", () => {
+	it("a failed if-match wins over a matching if-none-match", async () => {
+		const bucket = setup()
+		const response = await serveObject(bucket, KEY, request({ "If-Match": '"etag-0"', "If-None-Match": '"etag-1"' }), CACHE)
+
+		expect(response.status).toBe(412)
+		expect(response.headers.get("Cache-Control")).toBe("no-store")
+	})
+
+	it("a matching if-none-match on an unsatisfiable range returns 304", async () => {
+		const bucket = setup()
+		const response = await serveObject(bucket, KEY, request({ "If-None-Match": '"etag-1"', Range: "bytes=5000-" }), CACHE)
+
+		expect(response.status).toBe(304)
+		expect(response.headers.get("ETag")).toBe('"etag-1"')
+	})
+
+	it("a memoised size still evaluates preconditions before 416", async () => {
+		const bucket = setup()
+
+		await (await serveObject(bucket, KEY, request({ Range: "bytes=0-9" }), CACHE)).arrayBuffer()
+
+		const response = await serveObject(bucket, KEY, request({ "If-Match": '"etag-0"', Range: "bytes=5000-" }), CACHE)
+
+		expect(response.status).toBe(412)
+		expect(bucket.calls).toEqual([`head ${KEY}`, `get ${KEY}`, `head ${KEY}`])
+	})
+
+	it("an unconditional unsatisfiable range on a memoised size needs no request", async () => {
+		const bucket = setup()
+
+		await (await serveObject(bucket, KEY, request({ Range: "bytes=0-9" }), CACHE)).arrayBuffer()
+
+		const response = await serveObject(bucket, KEY, request({ Range: "bytes=5000-" }), CACHE)
+
+		expect(response.status).toBe(416)
+		expect(bucket.calls).toEqual([`head ${KEY}`, `get ${KEY}`])
+	})
+})
+
 describe("HEAD", () => {
 	it("answers with the headers and no body, from head alone", async () => {
 		const bucket = setup()
@@ -141,6 +183,14 @@ describe("HEAD", () => {
 
 		expect(response.status).toBe(304)
 		expect(response.headers.get("ETag")).toBe('"etag-1"')
+	})
+
+	it("answers a failed if-match with 412", async () => {
+		const bucket = setup()
+		const response = await serveObject(bucket, KEY, request({ "If-Match": '"etag-0"' }, "HEAD"), CACHE)
+
+		expect(response.status).toBe(412)
+		expect(response.headers.get("Cache-Control")).toBe("no-store")
 	})
 })
 
@@ -179,6 +229,29 @@ describe("size memo", () => {
 		await (await serveObject(bucket, KEY, request({ Range: "bytes=0-9" }), CACHE)).arrayBuffer()
 
 		expect(bucket.calls).toEqual([`get ${KEY}`, `get ${KEY}`])
+	})
+})
+
+describe("size memo cap", () => {
+	it(`keeps at most ${SIZE_MEMO_CAP} sizes and evicts the oldest`, async () => {
+		const bucket = new FakeBucket()
+		const keys = Array.from({ length: SIZE_MEMO_CAP + 1 }, (_, i) => `desktop/releases/4.0.1/file-${i}`)
+
+		for (const key of keys) {
+			bucket.put(key, "0123456789")
+			await serveObject(bucket, key, request({}, "HEAD"), CACHE)
+		}
+
+		bucket.calls.length = 0
+
+		const newest = keys[SIZE_MEMO_CAP] ?? ""
+		const oldest = keys[0] ?? ""
+
+		await (await serveObject(bucket, newest, request({ Range: "bytes=0-0" }), CACHE)).arrayBuffer()
+		await (await serveObject(bucket, oldest, request({ Range: "bytes=0-0" }), CACHE)).arrayBuffer()
+
+		expect(SIZE_MEMO_CAP).toBe(512)
+		expect(bucket.calls).toEqual([`get ${newest}`, `head ${oldest}`, `get ${oldest}`])
 	})
 })
 

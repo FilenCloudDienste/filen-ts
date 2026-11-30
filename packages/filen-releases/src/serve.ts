@@ -1,8 +1,11 @@
 import { isSingleRangeSyntax, parseRange } from "@filen/shared/byteRange"
 import type { ReleasesBucket, StoredObject, StoredObjectBody } from "./bucket.ts"
 
-// Object sizes per bucket, so a ranged GET skips the head round trip after the first request in an isolate. Served
-// keys are immutable release objects (a pointer rewrite names other keys), and only keys that exist are kept.
+// The most object sizes kept per bucket; the oldest entry goes first when full.
+export const SIZE_MEMO_CAP = 512
+
+// Object sizes per bucket, so a ranged GET skips the head round trip after the first request in an isolate. Only valid
+// because served keys are immutable release objects (a pointer rewrite names other keys); only keys that exist are kept.
 const sizes = new WeakMap<ReleasesBucket, Map<string, number>>()
 
 function sizeMemo(bucket: ReleasesBucket): Map<string, number> {
@@ -14,6 +17,18 @@ function sizeMemo(bucket: ReleasesBucket): Map<string, number> {
 	}
 
 	return memo
+}
+
+function rememberSize(memo: Map<string, number>, key: string, size: number): void {
+	if (!memo.has(key) && memo.size >= SIZE_MEMO_CAP) {
+		const oldest = memo.keys().next()
+
+		if (oldest.done !== true) {
+			memo.delete(oldest.value)
+		}
+	}
+
+	memo.set(key, size)
 }
 
 // The Headers constructor's input; the node typings the package compiles against have no global HeadersInit.
@@ -65,23 +80,61 @@ function objectHeaders(object: StoredObject, cacheControl: string, length: numbe
 	return headers
 }
 
-// HEAD reads metadata only, so it evaluates the 304 conditionals here (RFC 9110 §13.2.2) instead of in R2.
-function headNotModified(object: StoredObject, request: Request): boolean {
-	const ifNoneMatch = request.headers.get("If-None-Match")
+const CONDITIONAL_HEADERS = ["If-Match", "If-Unmodified-Since", "If-None-Match", "If-Modified-Since"] as const
 
-	if (ifNoneMatch !== null) {
-		return ifNoneMatch
-			.split(",")
-			.map(tag => tag.trim().replace(/^W\//, ""))
-			.some(tag => tag === "*" || tag === object.httpEtag)
-	}
-
-	const since = Date.parse(request.headers.get("If-Modified-Since") ?? "")
-
-	// HTTP dates have whole-second precision.
-	return !Number.isNaN(since) && Math.floor(object.uploaded.getTime() / 1000) * 1000 <= since
+function entityTags(header: string): string[] {
+	return header.split(",").map(tag => tag.trim())
 }
 
+// HTTP dates have whole-second precision.
+function uploadedSeconds(object: StoredObject): number {
+	return Math.floor(object.uploaded.getTime() / 1000) * 1000
+}
+
+// The RFC 9110 §13.2.2 precondition order for GET/HEAD: If-Match (strong), else If-Unmodified-Since, fail with 412;
+// then If-None-Match (weak), else If-Modified-Since, answer 304.
+function evaluatePreconditions(object: StoredObject, headers: Headers): 200 | 304 | 412 {
+	const ifMatch = headers.get("If-Match")
+
+	if (ifMatch !== null) {
+		const tags = entityTags(ifMatch)
+
+		if (!tags.includes("*") && !tags.includes(object.httpEtag)) {
+			return 412
+		}
+	} else {
+		const since = Date.parse(headers.get("If-Unmodified-Since") ?? "")
+
+		if (!Number.isNaN(since) && uploadedSeconds(object) > since) {
+			return 412
+		}
+	}
+
+	const ifNoneMatch = headers.get("If-None-Match")
+
+	if (ifNoneMatch !== null) {
+		const tags = entityTags(ifNoneMatch).map(tag => tag.replace(/^W\//, ""))
+
+		return tags.includes("*") || tags.includes(object.httpEtag) ? 304 : 200
+	}
+
+	const since = Date.parse(headers.get("If-Modified-Since") ?? "")
+
+	return !Number.isNaN(since) && uploadedSeconds(object) <= since ? 304 : 200
+}
+
+// A response for a failed precondition, or null when the request proceeds.
+function preconditionResponse(object: StoredObject, request: Request, cacheControl: string): Response | null {
+	const outcome = evaluatePreconditions(object, request.headers)
+
+	if (outcome === 304) {
+		return new Response(null, { status: 304, headers: validators(object, cacheControl) })
+	}
+
+	return outcome === 412 ? noStore(412) : null
+}
+
+// HEAD reads metadata only, so it evaluates the preconditions here instead of in R2.
 async function serveHead(bucket: ReleasesBucket, key: string, request: Request, cacheControl: string): Promise<Response> {
 	const object = await bucket.head(key)
 
@@ -89,17 +142,17 @@ async function serveHead(bucket: ReleasesBucket, key: string, request: Request, 
 		return notFound()
 	}
 
-	sizeMemo(bucket).set(key, object.size)
+	rememberSize(sizeMemo(bucket), key, object.size)
 
-	if (headNotModified(object, request)) {
-		return new Response(null, { status: 304, headers: validators(object, cacheControl) })
-	}
-
-	return new Response(null, { status: 200, headers: objectHeaders(object, cacheControl, object.size) })
+	return (
+		preconditionResponse(object, request, cacheControl) ??
+		new Response(null, { status: 200, headers: objectHeaders(object, cacheControl, object.size) })
+	)
 }
 
 // GET or HEAD of one bucket object with a single byte range, conditionals and cache headers. Range is ignored on HEAD
-// (RFC 9110 §14.2 defines it for GET only).
+// (RFC 9110 §14.2 defines it for GET only). Preconditions come before Range (§13.2.2): R2's onlyIf evaluates them on
+// the get, and an unsatisfiable range evaluates them on the head metadata before answering 416.
 export async function serveObject(bucket: ReleasesBucket, key: string, request: Request, cacheControl: string): Promise<Response> {
 	if (request.method === "HEAD") {
 		return serveHead(bucket, key, request, cacheControl)
@@ -111,22 +164,37 @@ export async function serveObject(bucket: ReleasesBucket, key: string, request: 
 
 	if (rangeHeader !== null && isSingleRangeSyntax(rangeHeader)) {
 		let size = memo.get(key)
+		let meta: StoredObject | null = null
 
 		if (size === undefined) {
-			const object = await bucket.head(key)
+			meta = await bucket.head(key)
 
-			if (object === null) {
+			if (meta === null) {
 				return notFound()
 			}
 
-			size = object.size
-			memo.set(key, size)
+			size = meta.size
+			rememberSize(memo, key, size)
 		}
 
-		const parsed = parseRange(rangeHeader, size)
+		// parseRange matches the unit in lowercase only.
+		const parsed = parseRange(`bytes=${rangeHeader.trim().slice("bytes=".length)}`, size)
 
 		if (parsed === null) {
-			return noStore(416, { "Content-Range": `bytes */${size}` })
+			// Rare: only a conditional unsatisfiable range on a memoised size costs a head here.
+			if (meta === null && CONDITIONAL_HEADERS.some(name => request.headers.has(name))) {
+				meta = await bucket.head(key)
+
+				if (meta === null) {
+					memo.delete(key)
+
+					return notFound()
+				}
+			}
+
+			const precondition = meta === null ? null : preconditionResponse(meta, request, cacheControl)
+
+			return precondition ?? noStore(416, { "Content-Range": `bytes */${size}` })
 		}
 
 		range = { start: parsed.start, end: parsed.end, size }
@@ -145,14 +213,19 @@ export async function serveObject(bucket: ReleasesBucket, key: string, request: 
 		return notFound()
 	}
 
-	memo.set(key, object.size)
+	rememberSize(memo, key, object.size)
 
 	if (!hasBody(object)) {
-		if (request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")) {
-			return new Response(null, { status: 304, headers: validators(object, cacheControl) })
+		// R2 withheld the body, so a precondition failed; the local evaluation says which status (412 before 304).
+		const precondition = preconditionResponse(object, request, cacheControl)
+
+		if (precondition !== null) {
+			return precondition
 		}
 
-		return noStore(412)
+		return request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")
+			? new Response(null, { status: 304, headers: validators(object, cacheControl) })
+			: noStore(412)
 	}
 
 	if (range === null) {
@@ -161,6 +234,7 @@ export async function serveObject(bucket: ReleasesBucket, key: string, request: 
 
 	const headers = objectHeaders(object, cacheControl, range.end - range.start + 1)
 
+	// The memoised size equals object.size under the immutable-key invariant.
 	headers.set("Content-Range", `bytes ${range.start}-${range.end}/${range.size}`)
 
 	return new Response(object.body, { status: 206, headers })

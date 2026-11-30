@@ -40,10 +40,11 @@ export function parseRange(header: string, total: number): ByteRange | null {
 }
 
 // Whether a Range header is one well-formed single byte range (RFC 9110 §14.1.2): `bytes=<first>-[<last>]` with
-// first ≤ last, or `bytes=-<n>`. Anything else (multi-range, `bytes=-`, `bytes=5-3`, other units) is ignored by a
-// server, which then answers 200 with the whole representation. Satisfiability is parseRange's job.
+// first ≤ last, or `bytes=-<n>`, the unit matched case-insensitively (§14.1). Anything else (multi-range, `bytes=-`,
+// `bytes=5-3`, other units) is ignored by a server, which then answers 200 with the whole representation.
+// Satisfiability is parseRange's job; parseRange matches the unit in lowercase only.
 export function isSingleRangeSyntax(header: string): boolean {
-	const match = /^bytes=(\d+-\d*|-\d+)$/.exec(header.trim())
+	const match = /^bytes=(\d+-\d*|-\d+)$/i.exec(header.trim())
 
 	if (match === null) {
 		return false
