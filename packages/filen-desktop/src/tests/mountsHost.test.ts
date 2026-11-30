@@ -26,25 +26,29 @@ const DESIRED: NativeMountsDesired = {
 
 const NOTHING: NativeMountsDesired = { ...DESIRED, drive: null, serves: [] }
 
-function harness(options: { verified?: boolean } = {}) {
+function harness(options: { verified?: boolean; verifyBinary?: () => Promise<boolean>; post?: (message: FromNative) => void } = {}) {
 	const rclone = fakeRclone()
 	const posted: FromNative[] = []
 	const onAuthFailed = vi.fn()
+	const warn = vi.fn()
 	const host = createMountsHost({
 		sdk: rclone.nativeSdk,
 		client: rclone.client as never,
 		platform: "darwin",
 		userAgent: "filen-desktop/4.0.0",
-		verifyBinary: () => Promise.resolve(options.verified ?? true),
-		post: message => posted.push(message),
+		verifyBinary: options.verifyBinary ?? (() => Promise.resolve(options.verified ?? true)),
+		post: message => {
+			options.post?.(message)
+			posted.push(message)
+		},
 		now: Date.now,
 		onAuthFailed,
-		log: { info: () => undefined, warn: () => undefined }
+		log: { info: () => undefined, warn }
 	})
 	const statuses = () => posted.flatMap(message => (message.t === "mounts" ? [message.status] : []))
 	const stats = () => posted.filter(message => message.t === "mountsStats")
 
-	return { ...rclone, host, posted, statuses, stats, onAuthFailed, daemon: (at = -1) => rclone.daemons.at(at) }
+	return { ...rclone, host, posted, statuses, stats, onAuthFailed, warn, daemon: (at = -1) => rclone.daemons.at(at) }
 }
 
 const states = (status: { roles: { role: string; state: string }[] }) =>
@@ -151,39 +155,118 @@ describe("mountsHost", () => {
 		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
 	})
 
-	it("retryFailed re-applies the roles in error, and nothing while none is", async () => {
-		const { host, daemons, statuses } = harness()
+	// The webdav role in error (its port taken), the drive running.
+	async function failedServe(h: ReturnType<typeof harness>) {
+		await h.host.ops.mountsApply({ desired: { ...DESIRED, drive: null } })
 
-		await host.ops.mountsApply({ desired: { ...DESIRED, drive: null } })
-
-		const running = daemons[0]
+		const running = h.daemons[0]
 
 		running?.daemon.startServe.mockRejectedValueOnce(rcloneError({ tag: "PortInUse", inner: { port: 1900 } }))
-		await host.ops.mountsApply({ desired: { ...DESIRED, serves: [{ ...WEBDAV, port: 1901 }] } })
+		await h.host.ops.mountsApply({ desired: { ...DESIRED, serves: [{ ...WEBDAV, port: 1901 }] } })
 
-		await host.retryFailed()
+		return running
+	}
 
-		const last = statuses().at(-1)
+	it("retryFailed re-applies the roles in error", async () => {
+		const h = harness()
+		const running = await failedServe(h)
+
+		await h.host.retryFailed()
+
+		const last = h.statuses().at(-1)
 
 		expect(last === undefined ? undefined : states(last)).toEqual({ drive: "running", webdav: "running" })
 		expect(running?.daemon.mount).toHaveBeenCalledTimes(1)
+	})
+
+	it("retryFailed does nothing while no role is in error", async () => {
+		const h = harness()
+		const running = await failedServe(h)
+
+		await h.host.retryFailed()
 
 		const serves = running?.daemon.startServe.mock.calls.length
 
-		await host.retryFailed()
+		await h.host.retryFailed()
 		expect(running?.daemon.startServe.mock.calls.length).toBe(serves)
+	})
 
-		const fresh = harness()
-
-		await expect(fresh.host.retryFailed()).resolves.toBeUndefined()
-		expect(fresh.client.startRcloneDaemon).not.toHaveBeenCalled()
-
-		await host.shutdown()
-
-		const starts = daemons.length
+	it("retryFailed does nothing before the first apply", async () => {
+		const { host, client } = harness()
 
 		await expect(host.retryFailed()).resolves.toBeUndefined()
-		expect(daemons).toHaveLength(starts)
+		expect(client.startRcloneDaemon).not.toHaveBeenCalled()
+	})
+
+	it("retryFailed does nothing after shutdown", async () => {
+		const h = harness()
+
+		await failedServe(h)
+		await h.host.shutdown()
+
+		const starts = h.daemons.length
+
+		await expect(h.host.retryFailed()).resolves.toBeUndefined()
+		expect(h.daemons).toHaveLength(starts)
+	})
+
+	it("a retry queued behind an apply that fixed the errors starts nothing", async () => {
+		const h = harness()
+		const running = await failedServe(h)
+		const serves = running?.daemon.startServe.mock.calls.length ?? 0
+		const fixed = h.host.ops.mountsApply({ desired: { ...DESIRED, serves: [{ ...WEBDAV, port: 1902 }] } })
+		const retry = h.host.retryFailed()
+
+		await Promise.all([fixed, retry])
+
+		// The apply started webdav on its new port; the retry found nothing in error.
+		expect(running?.daemon.startServe).toHaveBeenCalledTimes(serves + 1)
+		expect(h.daemons).toHaveLength(1)
+	})
+
+	it("a failed retry is logged and still resolves", async () => {
+		let failing = false
+		const h = harness({
+			post: () => {
+				if (failing) {
+					throw new Error("port closed")
+				}
+			}
+		})
+
+		await failedServe(h)
+		failing = true
+
+		await expect(h.host.retryFailed()).resolves.toBeUndefined()
+		expect(h.warn).toHaveBeenCalledWith("mounts: retry after reconnect failed: port closed")
+	})
+
+	it("a shutdown during the retry is not logged as a failed retry", async () => {
+		let verified: ((ok: boolean) => void) | undefined
+		let calls = 0
+		const h = harness({
+			verifyBinary: () => {
+				calls++
+
+				return calls === 1 ? Promise.resolve(true) : new Promise<boolean>(resolve => (verified = resolve))
+			}
+		})
+
+		h.client.startRcloneDaemon.mockRejectedValueOnce(rcloneError({ tag: "UnsupportedVersion", inner: { found: "1.60.0" } }))
+		await h.host.ops.mountsApply({ desired: DESIRED })
+
+		const retry = h.host.retryFailed()
+
+		await vi.waitFor(() => {
+			expect(verified).toBeDefined()
+		})
+		await h.host.shutdown()
+		verified?.(true)
+
+		await expect(retry).resolves.toBeUndefined()
+		// The daemon it started after the shutdown was stopped again.
+		expect(h.daemon()?.daemon.stop).toHaveBeenCalledTimes(1)
+		expect(h.warn).not.toHaveBeenCalledWith(expect.stringContaining("retry after reconnect failed"))
 	})
 
 	it("tuning change restarts roles", async () => {

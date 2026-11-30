@@ -16,13 +16,36 @@ describe("createNetworkNudge", () => {
 		const nudge = vi.fn()
 		const watch = createNetworkNudge({ isOnline, nudge })
 
+		// Baseline: offline, no nudge for it.
 		watch.setWatching(true)
-		vi.advanceTimersByTime(NET_POLL_MS * 5)
-		expect(nudge).toHaveBeenCalledTimes(2)
+		expect(isOnline).toHaveBeenCalledOnce()
+		expect(nudge).not.toHaveBeenCalled()
+
+		const nudgesAfterEachPoll = [0, 1, 1, 1, 2]
+
+		for (const expected of nudgesAfterEachPoll) {
+			vi.advanceTimersByTime(NET_POLL_MS)
+			expect(nudge).toHaveBeenCalledTimes(expected)
+		}
+
 		watch.setWatching(false)
 		isOnline.mockClear()
 		vi.advanceTimersByTime(NET_POLL_MS * 3)
 		expect(isOnline).not.toHaveBeenCalled()
+	})
+
+	it("watching again reads a fresh baseline: a flip while unwatched is no nudge", () => {
+		const online = [false, true, true]
+		const isOnline = vi.fn(() => online.shift() ?? true)
+		const nudge = vi.fn()
+		const watch = createNetworkNudge({ isOnline, nudge })
+
+		watch.setWatching(true)
+		watch.setWatching(false)
+		watch.setWatching(true)
+		expect(isOnline).toHaveBeenCalledTimes(2)
+		vi.advanceTimersByTime(NET_POLL_MS * 3)
+		expect(nudge).not.toHaveBeenCalled()
 	})
 
 	it("a resume nudges now and once more after the repeat delay", () => {

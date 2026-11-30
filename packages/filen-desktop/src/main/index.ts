@@ -2735,7 +2735,7 @@ if (!instanceLock.held) {
 			powerMonitor.on("resume", lockInactivity.check)
 			// The network comes back after a sleep: the sync engine's socket reconnects now instead of waiting out its
 			// backoff, and again after 10 s, so a wake before the network is up is not lost. The page's `online` events
-			// reach it through CHANNELS.networkOnline.
+			// reach it through CHANNELS.networkOnline; with no window, main polls instead (networkNudge.ts).
 			powerMonitor.on("resume", networkNudge.resumed)
 			powerMonitor.on("unlock-screen", lockInactivity.check)
 			powerMonitor.on("lock-screen", lockNow)
