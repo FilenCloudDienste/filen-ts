@@ -44,6 +44,18 @@ export function pairNeedsAttention(pair: Pick<DesktopSyncPair, "phase" | "issues
 	)
 }
 
+// A pair the shell is still preparing, waiting on or refusing is paused and resumed only from its own round. A running
+// pair whose cloud directory was deleted keeps retrying, which is what resumes it after a restore from the trash; pausing
+// would stop that. A paused one can still be resumed.
+export function pauseBlocked(pair: Pick<DesktopSyncPair, "phase" | "paused">): boolean {
+	return (
+		pair.phase === "preparing" ||
+		pair.phase === "waitingForRoot" ||
+		pair.phase === "unsupported" ||
+		(!pair.paused && pair.phase === "remoteRootDeleted")
+	)
+}
+
 // null before the first overview (and always in a browser).
 export function aggregateSyncState(overview: DesktopSyncOverview | null): SyncAggregate | null {
 	if (overview === null) {

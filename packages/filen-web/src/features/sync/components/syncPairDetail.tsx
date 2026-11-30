@@ -9,7 +9,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { syncApi } from "@/features/sync/lib/syncStore"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
-import { issueTotal } from "@/features/sync/lib/syncStatus.logic"
+import { issueTotal, pauseBlocked } from "@/features/sync/lib/syncStatus.logic"
 import type { SyncTab } from "@/features/sync/lib/syncTabs"
 import { PairHero } from "@/features/sync/components/pairHero"
 import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
@@ -245,14 +245,7 @@ export function SyncPairDetail({ pair, tab }: { pair: DesktopSyncPair; tab: Sync
 	const [refreshing, setRefreshing] = useState(false)
 	const [removing, setRemoving] = useState(false)
 	// One gate per control, shared by its button and its key.
-	// A running pair whose cloud directory was deleted keeps retrying, which is what resumes it after a restore from the
-	// trash; pausing would stop that. A paused one can still be resumed.
-	const pauseDisabled =
-		toggling ||
-		pair.phase === "preparing" ||
-		pair.phase === "waitingForRoot" ||
-		pair.phase === "unsupported" ||
-		(!pair.paused && pair.phase === "remoteRootDeleted")
+	const pauseDisabled = toggling || pauseBlocked(pair)
 	const syncNowDisabled = refreshing || pair.paused || pair.phase === "syncing" || pair.phase === "preparing"
 
 	async function togglePause(): Promise<void> {

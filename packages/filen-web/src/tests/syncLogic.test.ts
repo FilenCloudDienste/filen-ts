@@ -36,6 +36,7 @@ import {
 	pairNeedsAttention,
 	pathBasename,
 	pathParent,
+	pauseBlocked,
 	PHASE_KEY,
 	PLAN_LIST_KEY,
 	planListsWithEntries,
@@ -289,6 +290,18 @@ describe("aggregateSyncState", () => {
 
 		for (const hold of ["driveRoot", "ruleFileUnwritable", "ruleFileUndecodable"] as const) {
 			expect(aggregateSyncState(overview([{ ...PAIR, phase: "preparing", holds: [hold] }]))).toBe("attention")
+		}
+	})
+})
+
+describe("pauseBlocked", () => {
+	it("keeps a running pair on a deleted cloud directory retrying, and lets a paused one resume", () => {
+		expect(pauseBlocked({ ...PAIR, phase: "remoteRootDeleted", paused: false })).toBe(true)
+		expect(pauseBlocked({ ...PAIR, phase: "remoteRootDeleted", paused: true })).toBe(false)
+		expect(pauseBlocked(PAIR)).toBe(false)
+
+		for (const phase of ["preparing", "waitingForRoot", "unsupported"] as const) {
+			expect(pauseBlocked({ ...PAIR, phase })).toBe(true)
 		}
 	})
 })

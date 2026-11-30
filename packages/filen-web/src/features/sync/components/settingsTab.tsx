@@ -10,7 +10,7 @@ import { SettingsGroup, SettingsRow } from "@/features/settings/components/setti
 import { SettingsSelectRow } from "@/features/settings/components/settingRows"
 import { syncApi, useSyncStore } from "@/features/sync/lib/syncStore"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
-import { MODE_DESCRIPTION_KEY, MODE_KEY, MODES, modeChangeNeedsBacklog } from "@/features/sync/lib/syncStatus.logic"
+import { MODE_DESCRIPTION_KEY, MODE_KEY, MODES, modeChangeNeedsBacklog, pauseBlocked } from "@/features/sync/lib/syncStatus.logic"
 import { useRemoteDirectoryName } from "@/features/sync/hooks/useRemoteDirectoryName"
 import { BacklogDialog } from "@/features/sync/components/backlogDialog"
 import { RemovePairDialog } from "@/features/sync/components/removePairDialog"
@@ -161,7 +161,7 @@ export function SettingsTab({ pairId }: { pairId: string }) {
 					label={t("settingsPause")}
 					description={t("settingsPauseDescription")}
 					action={pair.paused ? t("settingsResumeAction") : t("settingsPauseAction")}
-					disabled={shellOwned}
+					disabled={pauseBlocked(pair)}
 					run={() => runSyncAction(() => (pair.paused ? syncApi().resumePair(pairId) : syncApi().pausePair(pairId)))}
 				/>
 				<ActionRow
