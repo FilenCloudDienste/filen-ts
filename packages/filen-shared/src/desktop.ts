@@ -1417,9 +1417,13 @@ export interface DesktopOfflineUuids {
 	roots: string[]
 }
 
+// snapshot: everything the store holds, replacing what the page has; re-read what it shows. changed: `added`/`removed`
+// apply to the uuid sets; `rows` true when the store's rows changed (a uuid added or removed, or a row changed in place:
+// a rename, a move, a re-root), so re-read what it shows; false when only `status` changed (a pass starting or ending),
+// so nothing need be re-read.
 export type DesktopOfflineEvent =
 	| { t: "snapshot"; status: DesktopOfflineStatus; local: DesktopOfflineUuids }
-	| { t: "changed"; status: DesktopOfflineStatus; added: DesktopOfflineUuids; removed: DesktopOfflineUuids }
+	| { t: "changed"; status: DesktopOfflineStatus; added: DesktopOfflineUuids; removed: DesktopOfflineUuids; rows: boolean }
 
 export type DesktopOfflineResult<T> = DesktopTransferResult<T>
 

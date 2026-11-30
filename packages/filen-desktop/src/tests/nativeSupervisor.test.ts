@@ -888,6 +888,7 @@ describe("createNativeSupervisor", () => {
 			t: "offline",
 			snapshot: true,
 			final: true,
+			rows: true,
 			status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
 			added: uuids,
 			removed: uuids

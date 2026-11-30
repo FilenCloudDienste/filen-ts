@@ -535,6 +535,7 @@ describe("native host: offline", () => {
 					t: "offline",
 					snapshot: true,
 					final: true,
+					rows: true,
 					status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
 					added: { files: [], directories: [], roots: [] },
 					removed: { files: [], directories: [], roots: [] }

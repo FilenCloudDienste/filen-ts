@@ -1160,22 +1160,30 @@ export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "ope
 // A round never spans host processes: main drops a round it holds in part when the host exits or a new one starts, so a
 // new host's first message starts a round. A host never changes the flag mid-round; main drops the pending round when
 // one does (a snapshot message drops a pending delta, a delta message a pending snapshot). A starting host may post
-// before `ready`; main takes those messages like any other.
+// before `ready`; main takes those messages like any other. `rows`: the store's rows changed (a uuid added or removed,
+// or a row changed in place: a rename, a move, a re-root), so a page re-reads what it shows; false when only the status
+// changed. The same on every message of a round, and true on every message of a snapshot round.
 export interface NativeOfflineMessage {
 	t: "offline"
 	snapshot: boolean
 	final: boolean
+	rows: boolean
 	status: DesktopOfflineStatus
 	added: DesktopOfflineUuids
 	removed: DesktopOfflineUuids
 }
 
 // Takes the message alone, as specsFit does.
-function offlineMessageFits(message: { snapshot: boolean; added: DesktopOfflineUuids; removed: DesktopOfflineUuids }): boolean {
+function offlineMessageFits(message: {
+	snapshot: boolean
+	rows: boolean
+	added: DesktopOfflineUuids
+	removed: DesktopOfflineUuids
+}): boolean {
 	const { added, removed } = message
 	const removedCount = removed.files.length + removed.directories.length + removed.roots.length
 
-	if (message.snapshot && removedCount > 0) {
+	if (message.snapshot && (removedCount > 0 || !message.rows)) {
 		return false
 	}
 
@@ -1187,6 +1195,7 @@ const offlineMessageSchema = pinned<NativeOfflineMessage>()(
 		t: "'offline'",
 		snapshot: "boolean",
 		final: "boolean",
+		rows: "boolean",
 		status: offlineStatusSchema,
 		added: offlineUuidsSchema,
 		removed: offlineUuidsSchema,

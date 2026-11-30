@@ -658,6 +658,7 @@ describe("cancel and unmark", () => {
 				t: "offline",
 				snapshot: true,
 				final: true,
+				rows: true,
 				status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
 				added: { files: [], directories: [], roots: [] },
 				removed: { files: [], directories: [], roots: [] }
@@ -1009,6 +1010,57 @@ describe("lifecycle", () => {
 })
 
 describe("feed", () => {
+	test("feed: a round says whether rows changed; a status change alone does not", () => {
+		vi.useFakeTimers()
+
+		try {
+			const messages: FromNative[] = []
+			const feed = createOfflineFeed(message => messages.push(message), 250)
+			const status = { items: 1, errors: 0, totalBytes: 10, syncing: false }
+			const rounds = (): [boolean, boolean][] => {
+				const posted = messages.flatMap(message =>
+					message.t === "offline" ? [[message.snapshot, message.rows] as [boolean, boolean]] : []
+				)
+
+				messages.length = 0
+
+				return posted
+			}
+
+			feed.status(status)
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[false, false]])
+
+			feed.status({ ...status, syncing: true })
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[false, false]])
+
+			// A rename: no uuid set changes.
+			feed.touched()
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[false, true]])
+
+			feed.added({ files: ["a"] })
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[false, true]])
+
+			// Removed, then stored again within one round: the sets are as before, the row may not be.
+			feed.removed({ files: ["a"] })
+			feed.added({ files: ["a"] })
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[false, true]])
+
+			// Rows touched before a snapshot are part of it.
+			feed.touched()
+			feed.snapshot({ files: ["a"], directories: [], roots: ["a"] })
+			vi.advanceTimersByTime(250)
+			expect(rounds()).toEqual([[true, true]])
+			feed.stop()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	test("feed: one final offline message per round, at most 20 000 uuids each", () => {
 		vi.useFakeTimers()
 
@@ -1024,9 +1076,9 @@ describe("feed", () => {
 
 			const snapshot = messages.filter((message): message is NativeOfflineMessage => message.t === "offline")
 
-			expect(snapshot.map(message => [message.snapshot, message.final])).toEqual([
-				[true, false],
-				[true, true]
+			expect(snapshot.map(message => [message.snapshot, message.final, message.rows])).toEqual([
+				[true, false, true],
+				[true, true, true]
 			])
 			expect(
 				snapshot.every(
@@ -1057,10 +1109,10 @@ describe("feed", () => {
 
 			const delta = messages.filter((message): message is NativeOfflineMessage => message.t === "offline")
 
-			expect(delta.map(message => [message.snapshot, message.final])).toEqual([
-				[false, false],
-				[false, false],
-				[false, true]
+			expect(delta.map(message => [message.snapshot, message.final, message.rows])).toEqual([
+				[false, false, true],
+				[false, false, true],
+				[false, true, true]
 			])
 			expect(delta.reduce((sum, message) => sum + message.added.files.length, 0)).toBe(30_000)
 			expect(delta.reduce((sum, message) => sum + message.removed.files.length, 0)).toBe(15_000)

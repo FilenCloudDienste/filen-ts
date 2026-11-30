@@ -25,7 +25,7 @@ function uuids(partial: Partial<DesktopOfflineUuids> = {}): DesktopOfflineUuids 
 }
 
 function message(fields: Partial<NativeOfflineMessage> = {}): NativeOfflineMessage {
-	return { t: "offline", snapshot: false, final: true, status: IDLE, added: uuids(), removed: uuids(), ...fields }
+	return { t: "offline", snapshot: false, final: true, rows: false, status: IDLE, added: uuids(), removed: uuids(), ...fields }
 }
 
 type Answer = (args: unknown) => Promise<unknown>
@@ -319,13 +319,15 @@ describe("offline service: rounds", () => {
 
 		const next = { ...status, items: 1 }
 
-		host({ status: next, removed: uuids({ files: [FILE], roots: [FILE] }), final: false })
+		// `rows` holds when any message of the round set it.
+		host({ status: next, removed: uuids({ files: [FILE], roots: [FILE] }), final: false, rows: true })
 		host({ status: next, added: uuids({ files: [OTHER] }) })
 		expect(events.at(-1)).toEqual({
 			t: "changed",
 			status: next,
 			added: uuids({ files: [OTHER] }),
-			removed: uuids({ files: [FILE], roots: [FILE] })
+			removed: uuids({ files: [FILE], roots: [FILE] }),
+			rows: true
 		})
 		expect(events).toHaveLength(3)
 		expect(service.localPath(FILE)).toBeNull()
@@ -350,10 +352,29 @@ describe("offline service: rounds", () => {
 		await service.hasItems("1")
 		service.subscribe(page, true)
 		await flush()
-		host({ status: { ...IDLE, items: 5 }, final: false, added: uuids({ roots: [DIR] }) })
-		host({ status: { ...IDLE, items: 1 } })
+		host({ status: { ...IDLE, items: 5 }, final: false, rows: true, added: uuids({ roots: [DIR] }) })
+		host({ status: { ...IDLE, items: 1 }, rows: true })
 
-		expect(events.at(-1)).toEqual({ t: "changed", status: { ...IDLE, items: 1 }, added: uuids({ roots: [DIR] }), removed: uuids() })
+		expect(events.at(-1)).toEqual({
+			t: "changed",
+			status: { ...IDLE, items: 1 },
+			added: uuids({ roots: [DIR] }),
+			removed: uuids(),
+			rows: true
+		})
+	})
+
+	it("a status-only round reaches pages as a change without rows; a round of rows changed in place with them", async () => {
+		const { service, page, events, host } = setup()
+
+		await service.hasItems("1")
+		service.subscribe(page, true)
+		await flush()
+		host({ status: { ...IDLE, syncing: true } })
+		expect(events.at(-1)).toEqual({ t: "changed", status: { ...IDLE, syncing: true }, added: uuids(), removed: uuids(), rows: false })
+
+		host({ rows: true })
+		expect(events.at(-1)).toEqual({ t: "changed", status: IDLE, added: uuids(), removed: uuids(), rows: true })
 	})
 
 	it("a round never spans host instances", async () => {
@@ -382,8 +403,8 @@ describe("offline service: rounds", () => {
 		expect(events.at(-1)).toEqual({ t: "snapshot", status: IDLE, local: uuids({ files: [OTHER] }) })
 
 		host({ snapshot: true, final: false, added: uuids({ files: [FILE] }) })
-		host({ added: uuids({ roots: [DIR] }) })
-		expect(events.at(-1)).toEqual({ t: "changed", status: IDLE, added: uuids({ roots: [DIR] }), removed: uuids() })
+		host({ added: uuids({ roots: [DIR] }), rows: true })
+		expect(events.at(-1)).toEqual({ t: "changed", status: IDLE, added: uuids({ roots: [DIR] }), removed: uuids(), rows: true })
 		expect(service.localPath(FILE)).toBeNull()
 		expect(log.warn).toHaveBeenCalledTimes(2)
 	})

@@ -24,7 +24,7 @@ export interface OfflineFeed {
 	// Everything the store holds, replacing what main has; deltas recorded before it are part of it.
 	snapshot(local: DesktopOfflineUuids): void
 	status(status: DesktopOfflineStatus): void
-	// Rows changed without a uuid set changing (a rename, a move, a re-root): an empty delta round tells main to re-read.
+	// Rows changed without a uuid set changing (a rename, a move, a re-root): a delta round with `rows` set, empty or not.
 	touched(): void
 	// Drops what waits and posts nothing from then on.
 	stop(): void
@@ -60,7 +60,7 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 	let postedStatus: DesktopOfflineStatus | null = null
 	// A status differing from the last one posted waits.
 	let statusDirty = false
-	// Rows changed in place: a delta round is owed even with no uuids.
+	// Rows changed (a delta, or in place) since the last round: the next delta round says so, owed even with no uuids.
 	let rowsDirty = false
 	let timer: ReturnType<typeof setTimeout> | null = null
 	let stopped = false
@@ -88,7 +88,7 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 			const local = snapshot
 
 			snapshot = null
-			postRound(true, local, emptyUuids())
+			postRound(true, true, local, emptyUuids())
 		}
 
 		const deltas = KINDS.some(kind => added[kind].size + removed[kind].size > 0)
@@ -101,6 +101,7 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 			removed = emptySets()
 			postRound(
 				false,
+				rowsDirty,
 				{ files: [...adds.files], directories: [...adds.directories], roots: [...adds.roots] },
 				{ files: [...removes.files], directories: [...removes.directories], roots: [...removes.roots] }
 			)
@@ -108,11 +109,12 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 	}
 
 	// A round of messages of at most OFFLINE_UUIDS_MAX uuids each, the last one final; at least one message.
-	function postRound(isSnapshot: boolean, adds: DesktopOfflineUuids, removes: DesktopOfflineUuids): void {
+	function postRound(isSnapshot: boolean, rows: boolean, adds: DesktopOfflineUuids, removes: DesktopOfflineUuids): void {
 		let message: NativeOfflineMessage = {
 			t: "offline",
 			snapshot: isSnapshot,
 			final: false,
+			rows,
 			status,
 			added: emptyUuids(),
 			removed: emptyUuids()
@@ -129,7 +131,15 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 				for (let start = 0; start < list.length;) {
 					if (size === OFFLINE_UUIDS_MAX) {
 						post(message)
-						message = { t: "offline", snapshot: isSnapshot, final: false, status, added: emptyUuids(), removed: emptyUuids() }
+						message = {
+							t: "offline",
+							snapshot: isSnapshot,
+							final: false,
+							rows,
+							status,
+							added: emptyUuids(),
+							removed: emptyUuids()
+						}
 						size = 0
 					}
 
@@ -166,7 +176,9 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 			}
 		}
 
+		// Even one that cancels out: the row may differ from the one before (removed, then stored again).
 		if (changed) {
+			rowsDirty = true
 			arm()
 		}
 	}
@@ -206,6 +218,8 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 			snapshot = { files: [...local.files], directories: [...local.directories], roots: [...local.roots] }
 			added = emptySets()
 			removed = emptySets()
+			// Pages re-read on the snapshot: rows changed before it need no delta of their own.
+			rowsDirty = false
 			arm()
 		},
 		status: next => {

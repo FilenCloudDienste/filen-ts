@@ -718,6 +718,7 @@ describe("offline", () => {
 		t: "offline",
 		snapshot: true,
 		final: true,
+		rows: true,
 		status: STATUS,
 		added,
 		removed
@@ -839,6 +840,15 @@ describe("offline", () => {
 		expect(accepts(fromNativeSchema, { ...offline(UUIDS, { ...UUIDS, roots: [UUID] }), final: false })).toBe(false)
 		expect(accepts(fromNativeSchema, { ...offline({ ...UUIDS, files: [UUID] }), final: false })).toBe(true)
 		expect(accepts(fromNativeSchema, { ...offline(UUIDS, { ...UUIDS, files: [UUID] }), snapshot: false })).toBe(true)
+	})
+
+	it("every offline message says whether rows changed; a snapshot always does", () => {
+		const { rows: _rows, ...withoutRows } = offline(UUIDS)
+
+		expect(accepts(fromNativeSchema, withoutRows)).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS), rows: false })).toBe(false)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS), snapshot: false, rows: false })).toBe(true)
+		expect(accepts(fromNativeSchema, { ...offline(UUIDS), snapshot: false, rows: true })).toBe(true)
 	})
 
 	it("offlineSearch refuses an empty query and a limit above 500", () => {

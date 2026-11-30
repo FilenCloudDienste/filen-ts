@@ -68,6 +68,8 @@ type Mirror = Record<(typeof KINDS)[number], Set<string>>
 interface Round {
 	userId: string
 	snapshot: boolean
+	// Any message of the round said its rows changed.
+	rows: boolean
 	added: DesktopOfflineUuids
 	removed: DesktopOfflineUuids
 }
@@ -285,7 +287,7 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 				}
 			}
 
-			send({ t: "changed", status, added: done.added, removed: done.removed })
+			send({ t: "changed", status, added: done.added, removed: done.removed, rows: done.rows })
 		}
 
 		// A mark the host has not counted yet keeps the items.
@@ -497,7 +499,8 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 				round = null
 			}
 
-			round ??= { userId, snapshot: message.snapshot, added: emptyUuids(), removed: emptyUuids() }
+			round ??= { userId, snapshot: message.snapshot, rows: false, added: emptyUuids(), removed: emptyUuids() }
+			round.rows ||= message.rows
 			append(round.added, message.added)
 			append(round.removed, message.removed)
 
