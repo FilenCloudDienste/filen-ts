@@ -435,7 +435,8 @@ const APP_HELP_ROWS = [
 		section: "desktop",
 		titleKey: "desktop:settingsLogsExport",
 		descriptionKey: "desktop:settingsLogsExportDescription"
-	}
+	},
+	{ id: "checkForUpdates", section: "desktop", titleKey: "desktop:settingsUpdatesTitle", descriptionKey: "desktop:settingsUpdatesAuto" }
 ] as const satisfies readonly AppHelpRow[]
 
 export type AppHelpId = (typeof APP_HELP_ROWS)[number]["id"]

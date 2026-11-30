@@ -18,6 +18,7 @@ import type {
 	DesktopSyncOverview,
 	DesktopThirdPartyNotices,
 	DesktopTransferEvent,
+	DesktopUpdateState,
 	WindowState
 } from "@filen/shared/desktop"
 import {
@@ -47,6 +48,7 @@ import { createDragStates } from "./dragStates.ts"
 import { createExplorerCommandRelay } from "./explorerCommands.ts"
 import { createListenerSet } from "./listenerSet.ts"
 import { createOpenInAppListeners } from "./openInApp.ts"
+import { createReminderListeners, createUpdateStateListeners } from "./updateState.ts"
 
 // The sandboxed preload's process object carries the platform and argv but no Node typings.
 declare const process: { readonly platform: DesktopPlatform; readonly argv: readonly string[] }
@@ -90,16 +92,14 @@ ipcRenderer.on(CHANNELS.notificationOpen, (_event, target: DesktopNotificationTa
 	}
 })
 
-// Main sends a ready update when the page loads, possibly before the page subscribes, so it is kept like the state.
-let updateReady: string | null = null
-const updateReadyListeners = new Set<(version: string) => void>()
+const updateState = createUpdateStateListeners()
+const updateReminders = createReminderListeners()
 
-ipcRenderer.on(CHANNELS.updateReady, (_event, version: string) => {
-	updateReady = version
-
-	for (const listener of updateReadyListeners) {
-		listener(version)
-	}
+ipcRenderer.on(CHANNELS.updateState, (_event, state: DesktopUpdateState) => {
+	updateState.receive(state)
+})
+ipcRenderer.on(CHANNELS.updateReminder, (_event, version: string) => {
+	updateReminders.receive(version)
 })
 
 const lockListeners = new Set<(status: DesktopLockStatus) => void>()
@@ -412,16 +412,10 @@ const bridge: DesktopBridge = {
 				menuActionListeners.delete(callback)
 			}
 		},
-		onUpdateReady: callback => {
-			updateReadyListeners.add(callback)
-
-			if (updateReady !== null) {
-				callback(updateReady)
-			}
-
-			return () => {
-				updateReadyListeners.delete(callback)
-			}
+		onUpdateState: callback => updateState.subscribe(callback),
+		onUpdateReminder: callback => updateReminders.subscribe(callback),
+		checkForUpdates: async () => {
+			await ipcRenderer.invoke(CHANNELS.checkForUpdates)
 		},
 		onOpenNotification: callback => {
 			notificationListeners.add(callback)

@@ -39,7 +39,11 @@ export const CHANNELS = {
 	setShellStrings: "app:set-shell-strings",
 	menuReady: "app:menu-ready",
 	menuAction: "app:menu-action",
-	updateReady: "app:update-ready",
+	// Payload: DesktopUpdateState, on the page's load and every change.
+	updateState: "app:update-state",
+	// Payload: the waiting version, at most once a day while the window is in use.
+	updateReminder: "app:update-reminder",
+	checkForUpdates: "app:check-for-updates",
 	// Payload: DesktopNotificationTarget, what a clicked chat or contact notification opens.
 	notificationOpen: "app:notification-open",
 	installUpdate: "app:install-update",

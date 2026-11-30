@@ -1,6 +1,5 @@
 import { useEffect } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { toast } from "sonner"
 import { desktopBridge } from "@/lib/desktop"
 import { loadDesktopPrefs } from "@/features/desktop/lib/prefs"
 import { reportAssistantHidden, reportMediaTransport, reportSmoothTransitions } from "@/features/desktop/lib/mediaTransport"
@@ -13,14 +12,11 @@ import { queryClient } from "@/queries/client"
 import { loadOpenInApp, NEEDS_ATTENTION_ID } from "@/features/openInApp/lib/openInAppStore"
 import { startNativeTransfersFeed } from "@/features/transfers/lib/nativeTransfers"
 import { installDragOut } from "@/features/drive/lib/dragOut"
-import { i18n } from "@/lib/i18n"
-
-// One prompt however often main reports the same download (each page load hears it again).
-const UPDATE_TOAST_ID = "desktop-update"
+import { followUpdateToast } from "@/features/desktop/lib/updateState"
 
 // Desktop-only duties of the authed shell: opening what a clicked chat, contact or open-in-app notification names (the
 // native host raises them, with or without this page), the sync overview, the offline store, the open copies and the
-// sign-out after a revoked session, and the prompt to restart into a downloaded update. Mounted by appShell only with the
+// sign-out after a revoked session, and the daily reminder to restart into a downloaded update. Mounted by appShell only with the
 // desktop bridge. Renders nothing.
 export function DesktopHost(): null {
 	const navigate = useNavigate()
@@ -79,19 +75,7 @@ export function DesktopHost(): null {
 	useEffect(() => {
 		const bridge = desktopBridge()
 
-		return bridge?.app.onUpdateReady(version => {
-			toast(i18n.t("desktop:updateReadyTitle"), {
-				id: UPDATE_TOAST_ID,
-				description: i18n.t("desktop:updateReadyBody", { version }),
-				duration: Infinity,
-				action: {
-					label: i18n.t("desktop:updateRestart"),
-					onClick: () => {
-						bridge.app.installUpdate()
-					}
-				}
-			})
-		})
+		return bridge === undefined ? undefined : followUpdateToast(bridge.app)
 	}, [])
 
 	useEffect(() => {

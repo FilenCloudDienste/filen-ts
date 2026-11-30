@@ -42,6 +42,7 @@ import type {
 	DesktopNotificationTarget,
 	DesktopPlatform,
 	DesktopSyncHostState,
+	DesktopUpdateState,
 	WindowState
 } from "@filen/shared/desktop"
 import { desktopPinSchema } from "@filen/shared/desktopLock"
@@ -53,7 +54,7 @@ import { JOURNAL_FILE, openCopiesRoot } from "../shared/tempLayout.ts"
 import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
-import { atomicFile, codedError, errorCode, errorMessage } from "./atomicFile.ts"
+import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead } from "./atomicFile.ts"
 import { autostartFile, setAutostart } from "./autostart.ts"
 import { BADGE_DOT_SIZE, badgeDotBitmap } from "./badge.ts"
 import { parseHeaders } from "./headers.ts"
@@ -209,12 +210,14 @@ import {
 	trayIconFile,
 	type TrayState,
 	trayTooltip,
+	trayUpdateLabel,
 	type TrayView
 } from "./tray.ts"
 import { registerTransfersIpc } from "./transfers/ipc.ts"
 import { createStagingJournal } from "./transfers/journal.ts"
 import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
 import { startUpdater, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
+import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
 import { drawsOwnBorder, initialColors, titleBarColorsSchema, windowOptions } from "./window.ts"
 
 // Payloads from the renderer are untrusted input.
@@ -1558,7 +1561,8 @@ const sessionEnd = createSessionEnd(source => {
 // confirm), and a cancel could not stop the installer anyway.
 let installingUpdate = false
 
-// Restart into the downloaded update: the page's prompt, or right away under the install tests' feed.
+// Restart into the downloaded update: what the user asked for, or right away under the install tests' feed. Nothing
+// else ever restarts the app; an update otherwise installs on the next quit.
 function installUpdateNow(): void {
 	if (updater === null || installingUpdate) {
 		return
@@ -1567,18 +1571,38 @@ function installUpdateNow(): void {
 	// The window's close handler would otherwise only hide it, and the install waits for every window to close.
 	quitting = true
 	installingUpdate = true
+	applyTrayMenu()
 
 	if (!updater.install()) {
 		warn("updater: nothing to install")
 		quitting = false
 		installingUpdate = false
+		applyTrayMenu()
 	}
+}
+
+// The page's Restart (the toast, Settings) and the tray's item: asked here, before the installer starts (Windows and
+// Linux launch it before quitting, so the page's own unload confirm would come too late). A cancel installs nothing;
+// the update still installs on the next quit.
+function restartToUpdate(window: BrowserWindow | null): void {
+	if (updater === null || updater.ready() === null || installingUpdate) {
+		return
+	}
+
+	const busy = busyNow()
+
+	if (shouldConfirmRestart(busy) && !confirmUnload(window, shellText("shellBusyRestart"), shellText(busyDetailKey(busy)))) {
+		return
+	}
+
+	installUpdateNow()
 }
 
 // The installer did not start (a declined elevation, Squirrel's error): the app keeps running and says so.
 function updateInstallFailed(): void {
 	quitting = false
 	installingUpdate = false
+	applyTrayMenu()
 
 	const options = {
 		type: "warning" as const,
@@ -1587,6 +1611,66 @@ function updateInstallFailed(): void {
 	}
 
 	void (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+}
+
+function currentUpdateState(): DesktopUpdateState {
+	return updater === null
+		? { available: false, ready: null, checking: false, downloading: null, lastCheck: null }
+		: { available: true, ...updater.status() }
+}
+
+function pushUpdateState(): void {
+	mainWindow?.webContents.send(CHANNELS.updateState, currentUpdateState())
+}
+
+// When the update toast last showed (UPDATE_REMINDER_FILE): read once, then kept here and written behind, one write
+// after the other. Null until read, and no reminder before.
+const reminderFile = atomicFile(path.join(userDataPath, UPDATE_REMINDER_FILE))
+let reminderStore: StoreFileRead<UpdateReminderRecord | null> | null = null
+let reminderRecord: UpdateReminderRecord | null = null
+let reminderWrite = Promise.resolve()
+// The main window's page finished loading and has not started another since.
+let pageLoaded = false
+
+void readStoreFile(reminderFile, parseUpdateReminder, null, "update reminder", warn).then(stored => {
+	reminderStore = stored
+	reminderRecord = stored.value
+	maybeRemind()
+})
+
+// The page's "Update ready" toast, at most once a day across versions and only while the window is in use. Asked only
+// when the window is focused or shown, its page loaded, or an update became ready: no timer.
+function maybeRemind(): void {
+	const version = updater?.ready() ?? null
+	const window = mainWindow
+	const store = reminderStore
+
+	if (version === null || window === null || store === null || installingUpdate) {
+		return
+	}
+
+	const now = Date.now()
+
+	if (
+		!windowInUse({ visible: window.isVisible(), minimized: window.isMinimized(), focused: window.isFocused(), loaded: pageLoaded }) ||
+		!reminderDue(reminderRecord, now)
+	) {
+		return
+	}
+
+	window.webContents.send(CHANNELS.updateReminder, version)
+
+	const record: UpdateReminderRecord = { version: 1, shownAt: now }
+
+	reminderRecord = record
+	reminderWrite = reminderWrite
+		.then(async () => {
+			await store.beforeWrite()
+			await reminderFile.write(Buffer.from(JSON.stringify(record)))
+		})
+		.catch((error: unknown) => {
+			warn(`update reminder not saved: ${errorCode(error)}`)
+		})
 }
 
 // The window needs the app protocol and the migration; a show asked for before (activate, second-instance, the
@@ -1608,6 +1692,7 @@ let pendingMenuActions: readonly DesktopMenuAction[] = []
 
 function resetPageState(): void {
 	unloadHolds = 0
+	pageLoaded = false
 	audioPlaying = false
 	menuReady = false
 	setSmoothTransitions(false)
@@ -1877,6 +1962,10 @@ function createWindow(): void {
 	const contentsId = window.webContents.id
 
 	window.webContents.on("did-finish-load", () => {
+		pageLoaded = true
+		pushUpdateState()
+		maybeRemind()
+
 		if (pendingOpenPair !== null) {
 			window.webContents.send(CHANNELS.syncOpenPair, pendingOpenPair)
 			pendingOpenPair = null
@@ -1916,15 +2005,8 @@ function createWindow(): void {
 	// Before the old document goes: its unbegun drag sessions (and their downloads) end at once.
 	window.webContents.on("did-start-navigation", details => {
 		if (details.isMainFrame && !details.isSameDocument) {
+			pageLoaded = false
 			dragOut.pageGone(contentsId)
-		}
-	})
-
-	window.webContents.on("dom-ready", () => {
-		const version = updater?.ready() ?? null
-
-		if (version !== null) {
-			window.webContents.send(CHANNELS.updateReady, version)
 		}
 	})
 
@@ -2026,7 +2108,9 @@ function createWindow(): void {
 	window.on("show", () => {
 		scheduleIdleDestroy()
 		lockInactivity.check()
+		maybeRemind()
 	})
+	window.on("focus", maybeRemind)
 	window.on("restore", () => {
 		lockInactivity.check()
 	})
@@ -2281,7 +2365,13 @@ function notifyMountsFailed(roles: readonly DesktopMountsRole[]): void {
 
 function applyTray(): void {
 	const host = nativeSupervisor.state()
-	const update = nextTray(trayView, { syncAggregate, syncHeld, host, mounts: mountsService.trayView(), update: null })
+	const update = nextTray(trayView, {
+		syncAggregate,
+		syncHeld,
+		host,
+		mounts: mountsService.trayView(),
+		update: updater?.ready() ?? null
+	})
 
 	trayView = update.view
 
@@ -2306,8 +2396,22 @@ function canLock(): boolean {
 }
 
 function applyTrayMenu(): void {
+	const updateLabel = trayUpdateLabel(trayView.update, installingUpdate)
+
 	tray?.setContextMenu(
 		Menu.buildFromTemplate([
+			// First while an update waits; the dot on the icon points here.
+			...(updateLabel === null
+				? []
+				: [
+						{
+							label: updateLabel,
+							click: () => {
+								restartToUpdate(mainWindow)
+							}
+						},
+						{ type: "separator" as const }
+					]),
 			...trayView.lines.map(label => ({ label, enabled: false })),
 			...(trayView.drive === null
 				? []
@@ -2843,19 +2947,15 @@ if (!instanceLock.held) {
 	ipcMain.on(CHANNELS.installUpdate, event => {
 		const window = BrowserWindow.fromWebContents(event.sender)
 
-		if (!isTrusted(event.senderFrame) || updater === null || updater.ready() === null || installingUpdate || window === null) {
+		if (!isTrusted(event.senderFrame) || window === null) {
 			return
 		}
 
-		// Asked here, before the installer starts (Windows and Linux launch it before quitting, so the page's own
-		// unload confirm would come too late). A cancel installs nothing; the update still installs on the next quit.
-		const busy = busyNow()
+		restartToUpdate(window)
+	})
 
-		if (shouldConfirmRestart(busy) && !confirmUnload(window, shellText("shellBusyRestart"), shellText(busyDetailKey(busy)))) {
-			return
-		}
-
-		installUpdateNow()
+	handle(CHANNELS.checkForUpdates, async () => {
+		await updater?.checkNow()
 	})
 
 	handle(CHANNELS.lockStatus, async () => {
@@ -2971,6 +3071,9 @@ if (!instanceLock.held) {
 			if (app.isPackaged) {
 				const testFeed = testUpdateFeed(process.env["FILEN_DESKTOP_TEST_UPDATE_FEED"])
 
+				// What the tray and the page last heard: a change of the waiting update may remind.
+				let lastReady: string | null = null
+
 				updater = startUpdater({
 					log: { info, warn },
 					testFeed,
@@ -2987,14 +3090,22 @@ if (!instanceLock.held) {
 								}
 							: null,
 					now: Date.now,
-					onChange: () => undefined,
+					onChange: () => {
+						pushUpdateState()
+						applyTray()
+
+						const ready = updater?.ready() ?? null
+
+						if (ready !== lastReady) {
+							lastReady = ready
+							maybeRemind()
+						}
+					},
 					onReady: version => {
 						info(`updater: ${version} is ready to install`)
 
 						if (testFeed !== null) {
 							installUpdateNow()
-						} else {
-							mainWindow?.webContents.send(CHANNELS.updateReady, version)
 						}
 					},
 					onInstallFailed: updateInstallFailed

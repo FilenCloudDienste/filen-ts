@@ -127,13 +127,37 @@ export const desktop = {
 	/** Toast when the logs could not be saved */
 	logsExportFailed: "Couldn't save the logs",
 
-	// ── Update prompt ───────────────────────────────────────────────────
+	// ── Updates (toast and Settings row) ────────────────────────────────
 	/** Update toast — title once a new desktop version is downloaded */
 	updateReadyTitle: "Update ready",
 	/** Update toast — body; {{version}} is the downloaded version */
 	updateReadyBody: "Filen {{version}} has been downloaded. Restart to install it.",
 	/** Update toast — action that quits, installs and relaunches */
 	updateRestart: "Restart",
+	/** Settings > Desktop — group title over the update row */
+	settingsUpdatesTitle: "Updates",
+	/** Settings > Desktop — update row label; {{version}} is the installed version */
+	settingsUpdatesVersion: "Filen {{version}}",
+	/** Settings > Desktop — update row status before any check, and the help entry's description */
+	settingsUpdatesAuto: "Filen checks for updates every hour and downloads them in the background.",
+	/** Settings > Desktop — update row status while the update feed is checked */
+	settingsUpdatesChecking: "Checking for updates…",
+	/** Settings > Desktop — update row status while an update downloads; {{version}} is the new version */
+	settingsUpdatesDownloadingStatus: "Downloading Filen {{version}}…",
+	/** Settings > Desktop — disabled update row button while an update downloads; {{percent}} is a whole number */
+	settingsUpdatesDownloadingButton: "Downloading {{percent}}%",
+	/** Settings > Desktop — update row status once an update is downloaded; {{version}} is the new version */
+	settingsUpdatesReady: "Filen {{version}} is ready. It installs when Filen restarts.",
+	/** Settings > Desktop — update row status after a check found nothing new; {{time}} is a relative time ("5 minutes ago") */
+	settingsUpdatesUpToDate: "You're up to date. Checked {{time}}",
+	/** Settings > Desktop — update row status when the last check could not reach the update feed */
+	settingsUpdatesCheckFailed: "Couldn't check for updates. Filen tries again within the hour.",
+	/** Settings > Desktop — update row status in a build without an updater (development builds) */
+	settingsUpdatesUnavailable: "This build does not update itself.",
+	/** Settings > Desktop — update row button that checks for an update now */
+	settingsUpdatesCheckNow: "Check now",
+	/** Settings > Desktop — update row button that quits, installs the downloaded update and relaunches */
+	settingsUpdatesRestartNow: "Restart now",
 
 	// ── File Explorer (Windows) ────────────────────────────────────────
 	/** Toast — an item chosen in File Explorer (Share, Version history) was trashed or deleted since */

@@ -138,6 +138,19 @@ export interface DesktopThirdPartyNotices {
 // `openInAppAttention`: an open-in-app problem, shown in the Needs attention group.
 export type DesktopNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequests" } | { kind: "openInAppAttention" }
 
+// What the page shows of the updater (Settings > Desktop, the toast).
+export interface DesktopUpdateState {
+	// False: this build has no updater (not packaged).
+	available: boolean
+	// The downloaded version waiting for a restart.
+	ready: string | null
+	checking: boolean
+	// A download in flight: its version and whole percent.
+	downloading: { version: string; percent: number } | null
+	// The last check that settled: when, and whether it reached the feed (not whether an update was found).
+	lastCheck: { at: number; ok: boolean } | null
+}
+
 export interface DesktopApp {
 	readonly version: string
 	// Unread chat messages, shown on the dock / taskbar.
@@ -162,14 +175,19 @@ export interface DesktopApp {
 	setShellStrings(payload: DesktopShellStringsPayload): void
 	// Subscribing tells main the page can take menu actions, so it delivers the ones clicked while the page loaded.
 	onMenuAction(callback: (action: DesktopMenuAction) => void): () => void
-	// A downloaded update waiting to be installed: calls back with its version right away when one is ready, and when
-	// one becomes ready. Returns the unsubscribe.
-	onUpdateReady(callback: (version: string) => void): () => void
+	// The updater's state: calls back with the last one main sent right away, and on every change (a download's progress
+	// only when its whole percent changes). Returns the unsubscribe.
+	onUpdateState(callback: (state: DesktopUpdateState) => void): () => void
+	// Main's at most daily reminder that an update waits, while the window is in use: its version. One sent before the
+	// page subscribed goes to the first subscriber only. Returns the unsubscribe.
+	onUpdateReminder(callback: (version: string) => void): () => void
+	// Checks the feed now, or joins the check that runs; resolves when it settled (a download it starts goes on).
+	checkForUpdates(): Promise<void>
 	// A clicked chat or contact request notification (the native host raises them): the chat or the contact requests to
 	// show. Calls back with the last one clicked before subscribing.
 	onOpenNotification(callback: (target: DesktopNotificationTarget) => void): () => void
-	// Quits and installs the downloaded update, then relaunches. Without one, nothing happens. A quit the page's unload
-	// guard cancels installs on the next quit instead.
+	// Quits and installs the downloaded update, then relaunches; never without this call or the tray's item. Without one,
+	// nothing happens. While something would be interrupted main asks first; a cancel installs on the next quit instead.
 	installUpdate(): void
 	// Quits the app, through the same unload guard as the tray's Quit.
 	quit(): void

@@ -327,8 +327,6 @@ export const settings = {
 	settingsDesktopNotificationsTitle: "Notifications",
 	/** Desktop settings — toast when a desktop setting could not be saved */
 	settingsDesktopSaveFailed: "Couldn't save this setting",
-	/** Desktop settings — About group row label next to the installed app version */
-	settingsDesktopVersion: "Version",
 
 	// ── Advanced: about / legal ────────────────────────────────────────────────
 	settingsAboutTitle: "About",

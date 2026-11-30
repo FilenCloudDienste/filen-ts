@@ -18,7 +18,8 @@ const { openInApp, app, navigate, platform, location } = vi.hoisted(() => {
 		},
 		app: {
 			onOpenNotification: vi.fn<(callback: (target: DesktopNotificationTarget) => void) => () => void>(() => () => undefined),
-			onUpdateReady: vi.fn(() => () => undefined)
+			onUpdateState: vi.fn(() => () => undefined),
+			onUpdateReminder: vi.fn(() => () => undefined)
 		},
 		navigate: vi.fn(() => Promise.resolve()),
 		platform: { current: "darwin" },

@@ -102,7 +102,10 @@ describe("app_help registry drift", () => {
 	})
 
 	it("holds no entry or exclusion the settings pages no longer render", () => {
-		expect(APP_HELP.map(entry => bareKey(entry.descriptionKey)).filter(key => !rendered.has(key))).toEqual([])
+		// An entry may also borrow a row's status line, which need not end in "Description" (the update row's).
+		expect(
+			APP_HELP.map(entry => bareKey(entry.descriptionKey)).filter(key => !rendered.has(key) && !corpus.includes(`"${key}"`))
+		).toEqual([])
 		expect([...HELP_EXCLUDED].filter(key => !rendered.has(key))).toEqual([])
 		expect(APP_HELP.filter(entry => HELP_EXCLUDED.has(bareKey(entry.descriptionKey))).map(entry => entry.id)).toEqual([])
 	})

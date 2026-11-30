@@ -11,6 +11,7 @@ import { loadDesktopPrefs, setDesktopPref, useDesktopPrefs } from "@/features/de
 import { AppLockSettings } from "@/features/desktop/components/appLockSettings"
 import { DownloadDirectorySettings } from "@/features/desktop/components/downloadDirectorySettings"
 import { SpeedSettings } from "@/features/desktop/components/speedSettings"
+import { UpdateSettings } from "@/features/desktop/components/updateSettings"
 import { collectLogs, formatLogEntries } from "@/features/settings/lib/logs"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -138,11 +139,7 @@ function DesktopPage() {
 					</Button>
 				</SettingsRow>
 			</SettingsGroup>
-			<SettingsGroup title={t("settingsAboutTitle")}>
-				<SettingsRow label={t("settingsDesktopVersion")}>
-					<span className="text-sm text-muted-foreground tabular-nums">{bridge?.app.version}</span>
-				</SettingsRow>
-			</SettingsGroup>
+			<UpdateSettings />
 		</SettingsPage>
 	)
 }
