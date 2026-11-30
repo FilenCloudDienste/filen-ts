@@ -100,3 +100,21 @@ export function storedDirectoryPath(children: readonly DesktopOfflineEntry[]): s
 export function pathBelow(entry: DesktopOfflineEntry, path: string): string {
 	return path === "" ? entry.path : entry.path.slice(path.length + 1)
 }
+
+// A stored directory's current name, from the store alone: a marked directory's own (`items`), else the last name of its
+// path read off its children. null when neither tells it (an empty directory below a marked one).
+export function storedDirectoryName(
+	uuid: string,
+	children: readonly DesktopOfflineEntry[] | null | undefined,
+	items: readonly DesktopOfflineItem[] | undefined
+): string | null {
+	const marked = items?.find(item => item.uuid === uuid)
+
+	if (marked !== undefined) {
+		return marked.name
+	}
+
+	const path = children === undefined || children === null ? null : storedDirectoryPath(children)
+
+	return path === null || path === "" ? null : path.slice(path.lastIndexOf("/") + 1)
+}

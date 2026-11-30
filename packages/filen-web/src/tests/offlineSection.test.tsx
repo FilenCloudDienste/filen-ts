@@ -85,14 +85,19 @@ function rowOf(name: string): HTMLElement {
 	return row
 }
 
-async function renderSection(uuid: string | null = null): Promise<void> {
-	const client = new QueryClient()
+let client: QueryClient
+
+async function renderSection(
+	uuid: string | null = null,
+	name: string | undefined = uuid === null ? undefined : "Contracts"
+): Promise<void> {
+	client = new QueryClient()
 
 	render(
 		<QueryClientProvider client={client}>
 			<OfflineSection
 				uuid={uuid}
-				name={uuid === null ? undefined : "Contracts"}
+				name={name}
 			/>
 		</QueryClientProvider>
 	)
@@ -229,6 +234,48 @@ describe("OfflineSection", () => {
 		fireEvent.click(screen.getByRole("button", { name: "a.txt" }))
 		// The entry's scope comes from its marked item.
 		expect(openStored).toHaveBeenCalledWith(expect.objectContaining({ uuid: "a", scope: "own", stableUuid: "a-stable" }))
+	})
+
+	it("the title is the store's name, not the link's, which goes stale after a rename", async () => {
+		const child = (uuid: string, name: string, path: string): DesktopOfflineEntry => ({
+			uuid,
+			root: "contracts",
+			parentUuid: "x",
+			kind: "file",
+			name,
+			path,
+			size: 1,
+			mime: null,
+			lastModified: null,
+			created: null,
+			timestamp: 0,
+			color: null,
+			stableUuid: null,
+			stored: true
+		})
+		const heading = () => screen.getByRole("heading", { level: 1 }).textContent
+
+		// A marked directory: its item's name.
+		offline.listDirectory.mockResolvedValue({ ok: true, value: [] })
+		await renderSection("contracts", "Old name")
+		expect(heading()).toBe("OfflineContracts")
+
+		// Below it: the last name of its path, read off its children.
+		cleanup()
+		offline.listDirectory.mockResolvedValue({ ok: true, value: [child("f", "f.txt", "2026/Renamed/f.txt")] })
+		await renderSection("sub", "Old name")
+		expect(heading()).toBe("OfflineRenamed")
+
+		// An empty directory below it tells nothing: the link's name.
+		cleanup()
+		offline.listDirectory.mockResolvedValue({ ok: true, value: [] })
+		await renderSection("sub", "Old name")
+		expect(heading()).toBe("OfflineOld name")
+	})
+
+	it("the marked items read no directory", async () => {
+		await renderSection()
+		expect(client.getQueryCache().findAll({ queryKey: ["offline", "directory"] })).toEqual([])
 	})
 
 	it("a directory the store no longer holds goes back to the marked items", async () => {

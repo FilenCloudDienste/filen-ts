@@ -9,7 +9,7 @@ import { useIsOnline } from "@/lib/useIsOnline"
 import { useOfflineStatus } from "@/features/offline/lib/offlineStore"
 import { syncOfflineNow } from "@/features/offline/lib/offlineActions"
 import { offlineDirectoryQueryOptions, offlineItemsQueryOptions } from "@/features/offline/queries/offline"
-import { offlineRowsOfItems, type OfflineListRow } from "@/features/offline/lib/offlineRows"
+import { offlineRowsOfItems, storedDirectoryName, type OfflineListRow } from "@/features/offline/lib/offlineRows"
 import { useOfflineEntryRows } from "@/features/offline/hooks/useOfflineEntryRows"
 import { OfflineEntryList } from "@/features/offline/components/offlineEntryList"
 import { Button } from "@/components/ui/button"
@@ -17,24 +17,38 @@ import { Spinner } from "@/components/ui/spinner"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 
 // The desktop app's Offline section: the marked items (`uuid` null) or a stored directory's children, read from the
-// offline store, so it works offline. `name`: the directory's, for its title.
+// offline store, so it works offline. `name`: the directory's as the link gave it, its title until the store tells it.
 export function OfflineSection({ uuid, name }: { uuid: string | null; name: string | undefined }) {
-	const { t } = useTranslation("drive")
-	const navigate = useNavigate()
-	const isOnline = useIsOnline()
-	const status = useOfflineStatus()
+	return uuid === null ? (
+		<OfflineItemsLevel />
+	) : (
+		<OfflineDirectoryLevel
+			uuid={uuid}
+			name={name}
+		/>
+	)
+}
+
+function OfflineItemsLevel() {
 	const itemsQuery = useQuery(offlineItemsQueryOptions())
-	const directoryQuery = useQuery({ ...offlineDirectoryQueryOptions(uuid ?? ""), enabled: uuid !== null })
-	const entryRows = useOfflineEntryRows(uuid === null ? undefined : directoryQuery.data)
-	const query = uuid === null ? itemsQuery : directoryQuery
-	let rows: OfflineListRow[] | null = entryRows
 
-	if (uuid === null) {
-		rows = itemsQuery.data === undefined ? null : offlineRowsOfItems(itemsQuery.data)
-	}
+	return (
+		<OfflineLevel
+			directory={null}
+			rows={itemsQuery.data === undefined ? null : offlineRowsOfItems(itemsQuery.data)}
+			error={itemsQuery.isError ? itemsQuery.error : null}
+		/>
+	)
+}
 
+function OfflineDirectoryLevel({ uuid, name }: { uuid: string; name: string | undefined }) {
+	const navigate = useNavigate()
+	const directoryQuery = useQuery(offlineDirectoryQueryOptions(uuid))
+	// Held for the session already (the sidebar's): a marked directory's name, no further read.
+	const itemsQuery = useQuery(offlineItemsQueryOptions())
+	const rows = useOfflineEntryRows(directoryQuery.data)
 	// The store holds the directory no longer (its offline copy removed, or the tree dropped): back to the marked items.
-	const gone = uuid !== null && directoryQuery.data === null
+	const gone = directoryQuery.data === null
 
 	useEffect(() => {
 		if (gone) {
@@ -42,6 +56,31 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 		}
 	}, [gone, navigate])
 
+	return (
+		<OfflineLevel
+			// Renamed since the link was made, the store has the name now.
+			directory={{ title: storedDirectoryName(uuid, directoryQuery.data, itemsQuery.data) ?? name }}
+			rows={rows}
+			error={directoryQuery.isError ? directoryQuery.error : null}
+		/>
+	)
+}
+
+// One level of the section: `directory` null for the marked items, else a stored directory titled `title` (undefined
+// when not known: the way back alone).
+function OfflineLevel({
+	directory,
+	rows,
+	error
+}: {
+	directory: { title: string | undefined } | null
+	rows: OfflineListRow[] | null
+	error: Error | null
+}) {
+	const { t } = useTranslation("drive")
+	const navigate = useNavigate()
+	const isOnline = useIsOnline()
+	const status = useOfflineStatus()
 	// This level's bytes: a marked item's own, and its files'. A directory entry's children are another level's.
 	const total = rows === null ? 0 : rows.reduce((sum, row) => (row.root || row.kind === "file" ? sum + row.size : sum), 0)
 
@@ -53,7 +92,7 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 		<>
 			<header className="flex h-14 shrink-0 items-center gap-3 px-4 app-region-chrome">
 				<h1 className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium">
-					{uuid === null ? (
+					{directory === null ? (
 						t("driveOffline")
 					) : (
 						<>
@@ -63,14 +102,13 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 							>
 								{t("driveOffline")}
 							</Link>
-							{/* A link without the name (typed or shared) shows the way back alone. */}
-							{name === undefined ? null : (
+							{directory.title === undefined ? null : (
 								<>
 									<ChevronRightIcon
 										aria-hidden="true"
 										className="size-4 shrink-0 text-muted-foreground"
 									/>
-									<span className="truncate">{name}</span>
+									<span className="truncate">{directory.title}</span>
 								</>
 							)}
 						</>
@@ -93,18 +131,18 @@ export function OfflineSection({ uuid, name }: { uuid: string | null; name: stri
 				</Button>
 			</header>
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-				{query.isError ? (
+				{error !== null ? (
 					<Empty>
 						<EmptyHeader>
 							<EmptyTitle>{t("driveLoadError")}</EmptyTitle>
-							<EmptyDescription>{errorLabel(query.error)}</EmptyDescription>
+							<EmptyDescription>{errorLabel(error)}</EmptyDescription>
 						</EmptyHeader>
 					</Empty>
 				) : rows === null ? (
 					<div className="flex flex-1 items-center justify-center">
 						<Spinner />
 					</div>
-				) : uuid === null && rows.length === 0 ? (
+				) : directory === null && rows.length === 0 ? (
 					<Empty>
 						<EmptyHeader>
 							<EmptyMedia>
