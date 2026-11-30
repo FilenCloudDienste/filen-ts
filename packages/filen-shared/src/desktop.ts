@@ -1209,8 +1209,9 @@ export type DesktopTransferDirection = "upload" | "download"
 
 export type DesktopTransferKind = "file" | "directory"
 
-// "drag": a drag out of the window started it.
-export type DesktopTransferOrigin = "page" | "drag"
+// "drag": a drag out of the window started it. "offline": a marked item's first download into the offline store;
+// cancelling it unmarks the item. Never paused.
+export type DesktopTransferOrigin = "page" | "drag" | "offline"
 
 export type DesktopTransferErrorCode =
 	| "hostUnavailable"
@@ -1324,6 +1325,105 @@ export interface DesktopTransfers {
 	open(id: string): Promise<DesktopTransferResult<null>>
 	// Main's directory picker for the download directory pref; a chosen path is stored before this resolves.
 	chooseDownloadDirectory(): Promise<DesktopDownloadDirectoryChoice>
+}
+
+// Drive items kept on this machine for offline use, in the native host's offline store. Same errors as transfers.
+
+export type DesktopOfflineScope = "own" | "shared"
+
+export type DesktopOfflineItemState = "downloading" | "ready" | "error"
+
+// ref: AnyFile.File | AnyFile.Shared (file), AnyDirWithContext.Normal.Dir | .Shared.Dir | .Shared.Root (directory).
+// parent: an AnyFile.Shared's listing (AnyDirWithContext.Shared.Dir | .Shared.Root); null for own items and for files
+// at the shared-with-me root.
+export interface DesktopOfflineMarkItem {
+	kind: DesktopTransferKind
+	ref: DesktopSdkRef
+	name: string
+	size: number
+	parent: DesktopSdkRef | null
+}
+
+// size: bytes stored; files: files in the item (1 for a file); storedFiles: those on disk.
+// stableUuid: a file item's whole-life id, read from its root entry; null for directories and shared-in files.
+export interface DesktopOfflineItem {
+	uuid: string
+	kind: DesktopTransferKind
+	scope: DesktopOfflineScope
+	name: string
+	parentUuid: string | null
+	markedAt: number
+	state: DesktopOfflineItemState
+	error: DesktopTransferError | null
+	size: number
+	files: number
+	storedFiles: number
+	stableUuid: string | null
+}
+
+// root: the marked item it belongs to; path: relative to that item ("" for the item itself). color: wasm DirColor.
+// stored: a file's copy is on disk (always true for directories). Times are epoch ms. Plain metadata, no SDK value.
+// stableUuid: a file's whole-life id, null for directories and files shared with the user.
+export interface DesktopOfflineEntry {
+	uuid: string
+	root: string
+	parentUuid: string | null
+	kind: DesktopTransferKind
+	name: string
+	path: string
+	size: number
+	mime: string | null
+	lastModified: number | null
+	created: number | null
+	timestamp: number
+	color: string | null
+	stableUuid: string | null
+	stored: boolean
+}
+
+export interface DesktopOfflineStatus {
+	items: number
+	errors: number
+	totalBytes: number
+	syncing: boolean
+}
+
+// files: stored file copies; directories: every directory of a marked tree; roots: the marked items.
+export interface DesktopOfflineUuids {
+	files: string[]
+	directories: string[]
+	roots: string[]
+}
+
+export type DesktopOfflineEvent =
+	| { t: "snapshot"; status: DesktopOfflineStatus; local: DesktopOfflineUuids }
+	| { t: "changed"; status: DesktopOfflineStatus; added: DesktopOfflineUuids; removed: DesktopOfflineUuids }
+
+export type DesktopOfflineResult<T> = DesktopTransferResult<T>
+
+// The most entries one search returns.
+export const DESKTOP_OFFLINE_SEARCH_MAX = 500
+
+// The longest search query, in UTF-16 code units.
+export const OFFLINE_QUERY_MAX = 255
+
+export interface DesktopOffline {
+	// Needs the network. One transfers row per item (origin "offline"); an item already offline settles done.
+	mark(items: DesktopOfflineMarkItem[]): Promise<DesktopOfflineResult<DesktopTransferStart>>
+	// Local only; works offline.
+	unmark(uuids: string[]): Promise<DesktopOfflineResult<null>>
+	items(): Promise<DesktopOfflineResult<DesktopOfflineItem[]>>
+	// null: the store holds no such directory.
+	listDirectory(uuid: string): Promise<DesktopOfflineResult<DesktopOfflineEntry[] | null>>
+	// Substring of the NFC-lowercased name; query at most OFFLINE_QUERY_MAX long, limit 1..DESKTOP_OFFLINE_SEARCH_MAX.
+	search(query: string, limit: number): Promise<DesktopOfflineResult<DesktopOfflineEntry[]>>
+	// Re-checks every item, own and shared, and stats every stored file first.
+	syncNow(): Promise<DesktopOfflineResult<null>>
+	// Re-checks the given items (the Offline section's Retry).
+	retry(uuids: string[]): Promise<DesktopOfflineResult<null>>
+	removeAll(): Promise<DesktopOfflineResult<null>>
+	// A snapshot first (again whenever the host restarts), then every change. Returns the unsubscribe.
+	onEvents(callback: (event: DesktopOfflineEvent) => void): () => void
 }
 
 // The drag image: a PNG of at most 640×160 CSS px, `scale` (at most 3) device pixels per CSS px.
