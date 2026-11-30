@@ -8,6 +8,7 @@ import {
 	type IpcMainInvokeEvent,
 	Menu,
 	type NativeImage,
+	net,
 	nativeImage,
 	type OpenDialogOptions,
 	type OpenDialogReturnValue,
@@ -144,6 +145,7 @@ import { createMountsService } from "./mounts/service.ts"
 import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
+import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
 import { classifyNavigation, isTrustedSender } from "./navigation.ts"
@@ -600,6 +602,19 @@ const { fuseInstaller } = fuseContext
 // environment.
 let hostProxy: HostProxy | null = null
 
+// Lazy closures: the supervisor is declared below.
+const networkNudge = createNetworkNudge({
+	isOnline: () => net.isOnline(),
+	nudge: () => {
+		nativeSupervisor.reconnectSocket()
+	}
+})
+
+// With no window the page's reachability is gone; main watches the network itself while the host runs.
+function watchNetwork(): void {
+	networkNudge.setWatching(mainWindow === null && nativeSupervisor.state().state === "running")
+}
+
 const nativeSupervisor = createNativeSupervisor({
 	fork: () =>
 		utilityProcess.fork(path.join(import.meta.dirname, "native.js"), [], {
@@ -666,6 +681,7 @@ const nativeSupervisor = createNativeSupervisor({
 		mountsService.hostChanged(state)
 		transfersService.hostChanged(state, nativeSupervisor.generation())
 		applyTray()
+		watchNetwork()
 	},
 	onRevoked: userId => {
 		info("session revoked by the server; signed out")
@@ -1742,12 +1758,14 @@ function createWindow(): void {
 	window.on("closed", () => {
 		if (mainWindow === window) {
 			mainWindow = null
+			watchNetwork()
 			resetPageState()
 			lockInactivity.rearm()
 		}
 	})
 
 	mainWindow = window
+	watchNetwork()
 	// The input listener moves to the new contents.
 	lockInactivity.rearm()
 	void window.loadURL(reopenUrl(lastPageUrl, APP_ORIGIN))
@@ -2233,6 +2251,7 @@ if (!instanceLock.held) {
 		// the host stops; their temp goes once it has. The assistant's engine holds nothing to close.
 		dragOut.quit()
 		assistantService.stop()
+		networkNudge.stop()
 
 		if (
 			stopBeforeQuit({
@@ -2715,10 +2734,9 @@ if (!instanceLock.held) {
 			// A sleep stops the inactivity timer; the screen lock is a moment to lock too, under Never as well.
 			powerMonitor.on("resume", lockInactivity.check)
 			// The network comes back after a sleep: the sync engine's socket reconnects now instead of waiting out its
-			// backoff. The page's `online` events reach it through CHANNELS.networkOnline.
-			powerMonitor.on("resume", () => {
-				nativeSupervisor.reconnectSocket()
-			})
+			// backoff, and again after 10 s, so a wake before the network is up is not lost. The page's `online` events
+			// reach it through CHANNELS.networkOnline.
+			powerMonitor.on("resume", networkNudge.resumed)
 			powerMonitor.on("unlock-screen", lockInactivity.check)
 			powerMonitor.on("lock-screen", lockNow)
 			sessionEnd.watchPowerMonitor(powerMonitor)
