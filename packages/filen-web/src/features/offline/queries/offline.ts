@@ -13,6 +13,8 @@ import { onOfflineChanged } from "@/features/offline/lib/offlineStore"
 const OFFLINE_SEARCH_LIMIT = 200
 // While the store syncs, its rows are re-read at most this often.
 const SYNCING_INVALIDATE_MS = 1000
+// A directory level or a search term left behind is dropped this soon: reading it again is a local call.
+const TRANSIENT_GC_MS = 60_000
 
 async function read<T>(call: (offline: DesktopOffline) => Promise<DesktopOfflineResult<T>>): Promise<T> {
 	const offline = desktopBridge()?.offline
@@ -37,7 +39,7 @@ const LOCAL = {
 	staleTime: Infinity
 } as const
 
-// The marked items.
+// The marked items, held for the session (the sidebar and the rows read them).
 export function offlineItemsQueryOptions() {
 	return queryOptions({
 		...LOCAL,
@@ -51,6 +53,7 @@ export function offlineItemsQueryOptions() {
 export function offlineDirectoryQueryOptions(uuid: string) {
 	return queryOptions({
 		...LOCAL,
+		gcTime: TRANSIENT_GC_MS,
 		queryKey: ["offline", "directory", uuid] as const,
 		queryFn: () => read(offline => offline.listDirectory(uuid)),
 		persister: noDiskPersister
@@ -63,6 +66,7 @@ export function offlineSearchQueryOptions(query: string) {
 
 	return queryOptions({
 		...LOCAL,
+		gcTime: TRANSIENT_GC_MS,
 		queryKey: ["offline", "search", clamped] as const,
 		queryFn: () => read(offline => offline.search(clamped, OFFLINE_SEARCH_LIMIT)),
 		persister: noDiskPersister

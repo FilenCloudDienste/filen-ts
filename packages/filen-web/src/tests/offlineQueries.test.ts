@@ -65,6 +65,12 @@ describe("offline query options", () => {
 		}
 	})
 
+	it("a directory level or a search term is dropped soon after its last reader; the marked items stay", () => {
+		expect(offlineDirectoryQueryOptions("d").gcTime).toBe(60_000)
+		expect(offlineSearchQueryOptions("q").gcTime).toBe(60_000)
+		expect(offlineItemsQueryOptions().gcTime).toBeUndefined()
+	})
+
 	it("search queries are clamped to the host's limit", async () => {
 		const client = new QueryClient()
 
