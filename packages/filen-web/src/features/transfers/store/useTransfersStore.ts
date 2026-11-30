@@ -72,8 +72,11 @@ export interface Transfer {
 	// A native download the desktop app can show in its directory and open once it finished.
 	revealable?: true
 	// A native download keeping a drive item offline (the desktop app's offline store): it can be cancelled, never
-	// paused, and fails without a retry payload (the Offline section retries it through the store).
+	// paused, and fails without a retry payload; its Retry re-checks `offlineItem` through the store, as the Offline
+	// section's does.
 	offline?: true
+	// That row's marked item.
+	offlineItem?: string
 	// A failed row's way to run again (features/transfers/lib/retry.ts), gone with the row.
 	retry?: TransferRetry
 	// When it failed on the network with a source to run again from; lib/autoRestart.ts restarts it once Filen is

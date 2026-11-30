@@ -205,11 +205,15 @@ describe("native transfers feed", () => {
 	})
 
 	it("an offline-origin download is flagged offline", () => {
-		emit({ t: "added", transfers: [native({ origin: "offline", revealable: false })] } satisfies DesktopTransferEvent)
+		emit({
+			t: "added",
+			transfers: [native({ origin: "offline", revealable: false, itemUuid: testUuid("item") })]
+		} satisfies DesktopTransferEvent)
 		emit({ t: "added", transfers: [native({ id: testUuid("b") })] } satisfies DesktopTransferEvent)
 
-		expect(rows().find(row => row.id === testUuid("a"))?.offline).toBe(true)
+		expect(rows().find(row => row.id === testUuid("a"))).toMatchObject({ offline: true, offlineItem: testUuid("item") })
 		expect(rows().find(row => row.id === testUuid("b"))?.offline).toBeUndefined()
+		expect(rows().find(row => row.id === testUuid("b"))?.offlineItem).toBeUndefined()
 	})
 
 	it("a drag's download says it started", () => {

@@ -7,8 +7,9 @@ import { isDirectoryRunRow, useTransfersStore, type Transfer } from "@/features/
 
 export type StartFileUploads = (files: File[], parentUuid: string | null) => void
 
+// A failed offline-store row retries through the store by its item (nativeTransfers.ts's retryOfflineRows).
 export function canRetry(transfer: Transfer): boolean {
-	return transfer.status === "error" && transfer.retry !== undefined
+	return transfer.status === "error" && (transfer.retry !== undefined || transfer.offlineItem !== undefined)
 }
 
 // A failed file upload whose File is gone (a desktop app native upload reads paths the page never held): the picker

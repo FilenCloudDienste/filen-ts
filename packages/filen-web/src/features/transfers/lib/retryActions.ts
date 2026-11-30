@@ -3,7 +3,7 @@ import { startUploads } from "@/features/drive/lib/upload"
 import { startDownloads } from "@/features/drive/lib/download"
 import { heicUploadConvertPreferenceCached } from "@/features/drive/queries/drive"
 import { nativeTransfersAvailable } from "@/features/transfers/lib/nativeHost"
-import { pickNativeUpload, retryNativeTransfers, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
+import { pickNativeUpload, retryNativeTransfers, retryOfflineRows, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
 import { retryUploadRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
@@ -41,6 +41,12 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 
 	if (native.length > 0) {
 		void retryNativeTransfers(native, origin)
+	}
+
+	const offline = rows.filter(row => row.status === "error" && row.offlineItem !== undefined)
+
+	if (offline.length > 0) {
+		void retryOfflineRows(offline)
 	}
 }
 

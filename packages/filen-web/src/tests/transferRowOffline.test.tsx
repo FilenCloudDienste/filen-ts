@@ -59,6 +59,22 @@ describe("TransferRow offline", () => {
 		expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
 	})
 
+	it("a failed offline-store row offers Retry", () => {
+		renderRow(
+			makeTransfer({
+				id: "o",
+				direction: "download",
+				status: "error",
+				error: plainErrorDTO("nope"),
+				native: true,
+				offline: true,
+				offlineItem: "item"
+			})
+		)
+
+		expect(screen.getByRole("button", { name: "Retry" })).toBeDefined()
+	})
+
 	it("disables Retry and Upload again offline with the offline reason", () => {
 		onlineManager.setOnline(false)
 		renderRow(retryable)

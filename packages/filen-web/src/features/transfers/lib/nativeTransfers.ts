@@ -487,6 +487,43 @@ export async function retryNativeTransfers(rows: readonly Transfer[], origin?: R
 	}
 }
 
+// Failed offline-store rows: the store re-checks their items (DesktopOffline.retry, the Offline section's Retry), and the
+// rows leave the list once it took them; main kept nothing to re-issue them from.
+export async function retryOfflineRows(rows: readonly Transfer[]): Promise<void> {
+	const offline = desktopBridge()?.offline
+	const ids = new Set<string>()
+	const uuids = new Set<string>()
+
+	for (const row of rows) {
+		if (row.status === "error" && row.offlineItem !== undefined) {
+			ids.add(row.id)
+			uuids.add(row.offlineItem)
+		}
+	}
+
+	if (offline === undefined || uuids.size === 0) {
+		return
+	}
+
+	let result: Awaited<ReturnType<typeof offline.retry>>
+
+	try {
+		result = await offline.retry([...uuids])
+	} catch (e) {
+		toast.error(errorLabel(e))
+
+		return
+	}
+
+	if (!result.ok) {
+		toastNativeFailure(result.error)
+
+		return
+	}
+
+	useTransfersStore.getState().removeMany(ids)
+}
+
 // ---------------------------------------------------------------------------
 // Entry points: uploads, the upload menu's pickers and drops (downloads: nativeHost.ts). What stays on the page's own
 // path: HEIC files, and picked or dropped directories holding one, while they convert on upload.

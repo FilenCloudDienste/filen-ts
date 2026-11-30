@@ -9,6 +9,9 @@ const { bridge, toastError } = vi.hoisted(() => ({
 		transfers: {
 			onEvents: () => () => undefined,
 			retry: vi.fn<(ids: string[]) => Promise<unknown>>()
+		},
+		offline: {
+			retry: vi.fn<(uuids: string[]) => Promise<unknown>>()
 		}
 	},
 	toastError: vi.fn()
@@ -96,12 +99,42 @@ describe("native rows' retry payload", () => {
 		expect(row("local")?.retry).toEqual({ kind: "native", id: "local" })
 	})
 
-	it("gives an offline-store row no retry and no network flag: the Offline section retries it", () => {
-		failed("kept", NETWORK, { direction: "download", origin: "offline", parentUuid: null })
+	it("gives an offline-store row no retry payload and no network flag, and Retry for its item", () => {
+		failed("kept", NETWORK, { direction: "download", origin: "offline", parentUuid: null, itemUuid: testUuid("item") })
 
-		expect(row("kept")).toMatchObject({ status: "error", offline: true })
-		expect(row("kept")?.retry).toBeUndefined()
-		expect(row("kept")?.networkFailedAt).toBeUndefined()
+		const transfer = row("kept")
+
+		expect(transfer).toMatchObject({ status: "error", offline: true, offlineItem: testUuid("item") })
+		expect(transfer?.retry).toBeUndefined()
+		expect(transfer?.networkFailedAt).toBeUndefined()
+		expect(transfer !== undefined && canRetry(transfer)).toBe(true)
+	})
+
+	it("an offline-store row's Retry re-checks its item through the store and leaves the list", async () => {
+		bridge.offline.retry.mockResolvedValue({ ok: true, value: null })
+		failed("one", NETWORK, { direction: "download", origin: "offline", parentUuid: null, itemUuid: testUuid("item") })
+		failed("two", NETWORK, { direction: "download", origin: "offline", parentUuid: null, itemUuid: testUuid("item") })
+
+		retryTransfers([row("one"), row("two")].filter(transfer => transfer !== undefined))
+
+		await vi.waitFor(() => {
+			expect(row("one")).toBeUndefined()
+		})
+		expect(row("two")).toBeUndefined()
+		expect(bridge.offline.retry.mock.calls).toEqual([[[testUuid("item")]]])
+		expect(bridge.transfers.retry).not.toHaveBeenCalled()
+	})
+
+	it("an offline-store row the store refused to retry keeps its error and says why", async () => {
+		bridge.offline.retry.mockResolvedValue({ ok: false, error: { code: "hostUnavailable" } })
+		failed("one", NETWORK, { direction: "download", origin: "offline", parentUuid: null, itemUuid: testUuid("item") })
+
+		retryTransfers([row("one")].filter(transfer => transfer !== undefined))
+
+		await vi.waitFor(() => {
+			expect(toastError).toHaveBeenCalled()
+		})
+		expect(row("one")).toMatchObject({ status: "error" })
 	})
 
 	it("gives a drag-out row no retry", () => {
