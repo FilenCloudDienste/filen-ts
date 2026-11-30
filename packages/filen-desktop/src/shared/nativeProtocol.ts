@@ -42,6 +42,7 @@ import {
 	type DesktopTransferKind,
 	type DesktopVfsTuning,
 	DESKTOP_OFFLINE_SEARCH_MAX,
+	DESKTOP_OFFLINE_UUID_RE,
 	markItemVariantValid,
 	OFFLINE_QUERY_MAX
 } from "@filen/shared/desktop"
@@ -708,7 +709,7 @@ const transferSpecSchema = type.or(
 		id: transferIdSchema,
 		t: "'downloadOfflineDirectory'",
 		dir: offlineDirRefSchema,
-		uuid: "string.uuid",
+		uuid: type(DESKTOP_OFFLINE_UUID_RE),
 		path: absolutePathSchema,
 		"+": "reject"
 	},
@@ -822,7 +823,8 @@ export const TRANSFER_OPS = {
 // All uuids of one `offline` message together.
 export const OFFLINE_UUIDS_MAX = 20_000
 
-const storeUuidSchema = type("string.uuid")
+// What the SDK accepts as a uuid; uploaded by another client, it need not be RFC 4122.
+const storeUuidSchema = type(DESKTOP_OFFLINE_UUID_RE)
 
 const storeUuidsSchema = storeUuidSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX)
 

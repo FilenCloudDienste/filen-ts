@@ -1456,7 +1456,11 @@ export interface DesktopOffline {
 // The app protocol's route to a stored file's bytes: one lowercase uuid segment and an optional `type` query.
 export const DESKTOP_OFFLINE_ROUTE = "/__offline/"
 
-const DESKTOP_OFFLINE_PATH_RE = /^\/__offline\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
+// An offline item's uuid as the SDK accepts it: any 128 bits of lowercase hex, not only RFC 4122 versions and variants
+// (another client may have made it). Every check of an offline uuid uses this.
+export const DESKTOP_OFFLINE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+const DESKTOP_OFFLINE_PATH_RE = new RegExp(`^\\/__offline\\/(${DESKTOP_OFFLINE_UUID_RE.source.slice(1, -1)})$`)
 
 export function desktopOfflineUrl(uuid: string, contentType?: string): string {
 	const url = DESKTOP_OFFLINE_ROUTE + uuid

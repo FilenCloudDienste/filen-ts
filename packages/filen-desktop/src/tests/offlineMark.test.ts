@@ -12,6 +12,7 @@ import { createOfflineEngine, type OfflineEngine } from "../native/offline/engin
 import { createOfflineFeed } from "../native/offline/feed.ts"
 import {
 	type FromNative,
+	fromNativeSchema,
 	type NativeOfflineMessage,
 	type NativeOpArgs,
 	type NativeTransferEvent,
@@ -884,6 +885,56 @@ describe("reads", () => {
 		})
 		expect(offline.search("s.txt", 10)[0]?.stableUuid).toBeNull()
 		expect(stored(sharedUuid)).toBe("shared")
+	})
+})
+
+describe("values other clients made", () => {
+	test("an off-spec uuid and a 2^60 size in a shared tree never make main refuse a message, across a restart", async () => {
+		const first = await started()
+		const root = randomUUID()
+		// Version and variant digits RFC 4122 does not know; the SDK accepts any 128 bits.
+		const offSpec = napiFile("0123abcd-0000-0000-0000-00000000000f", { parent: root, name: "odd.txt", size: 5 })
+		const huge = napiFile(randomUUID(), { parent: root, name: "huge.bin", size: 2 ** 60 })
+		const valid = (): boolean => posts.every(message => message.t !== "offline" || !(fromNativeSchema(message) instanceof type.errors))
+
+		transfers.contents.set(offSpec.uuid, "hello")
+		transfers.contents.set(huge.uuid, "x")
+		sync.listings.set(root, listingOf([offSpec, huge]))
+
+		const item: MarkItem = {
+			id: randomUUID(),
+			kind: "directory",
+			ref: wasmRef("AnyDirWithContext.Shared.Dir", wasmSharedDir(root, { name: "Shared" })),
+			name: "Shared",
+			size: 0,
+			parent: null
+		}
+
+		first.mark([item])
+		await settled(item.id)
+		await until(() => offlineMessages().some(message => message.added.files.includes(offSpec.uuid)))
+
+		expect(valid()).toBe(true)
+		expect(OFFLINE_OPS.offlineList.result({ entries: first.list(root) ?? [] })).not.toBeInstanceOf(type.errors)
+		expect(
+			first
+				.list(root)
+				?.map(entry => entry.uuid)
+				.sort()
+		).toEqual([offSpec.uuid, huge.uuid].sort())
+		expect(OFFLINE_OPS.offlineItems.result({ items: first.items() })).not.toBeInstanceOf(type.errors)
+		expect(stored(offSpec.uuid)).toBe("hello")
+
+		await first.close()
+		posts = []
+
+		const second = await started()
+
+		await until(() => offlineMessages().some(message => message.snapshot && message.final))
+
+		expect(valid()).toBe(true)
+		expect(offlineMessages().find(message => message.snapshot)?.added.files).toContain(offSpec.uuid)
+		expect(OFFLINE_OPS.offlineList.result({ entries: second.list(root) ?? [] })).not.toBeInstanceOf(type.errors)
 	})
 })
 

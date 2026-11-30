@@ -5,7 +5,7 @@ import { SdkShapeError, ubrnOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import { TEXT_MAX } from "../../shared/nativeProtocol.ts"
 import type { OfflineEntryRow, OfflineItemRow, OfflineKind, OfflineScope } from "./db.ts"
-import { decodedDirMeta, decodedFileMeta, napiTime, parentUuidOf, wasmColor } from "./events.ts"
+import { decodedDirMeta, decodedFileMeta, napiSize, napiTime, parentUuidOf, wasmColor } from "./events.ts"
 
 // SDK values as the store's rows: plain metadata only, never a key. Sizes and times become numbers here.
 
@@ -66,7 +66,7 @@ function fileEntry(
 		name,
 		nameKey: nameCollisionKey(name),
 		path,
-		size: Number(size),
+		size: napiSize(size),
 		mime: decoded?.mime ?? null,
 		lastModified: decoded === null ? null : napiTime(decoded.modified),
 		created: decoded?.created === undefined ? null : napiTime(decoded.created),
@@ -354,6 +354,11 @@ function protocolTime(value: number | null): number | null {
 	return value !== null && value >= 0 && Number.isSafeInteger(value) ? value : null
 }
 
+// A stored count main's protocol carries, else 0.
+function protocolCount(value: number): number {
+	return value >= 0 && Number.isSafeInteger(value) ? value : 0
+}
+
 // Rows as main's protocol carries them: text clipped to its limits (the store keeps it whole, for the name key).
 export function offlineItemOf(row: OfflineItemRow): DesktopOfflineItem {
 	return {
@@ -365,9 +370,9 @@ export function offlineItemOf(row: OfflineItemRow): DesktopOfflineItem {
 		markedAt: row.markedAt,
 		state: row.state,
 		error: row.error,
-		size: row.size,
-		files: row.files,
-		storedFiles: row.storedFiles,
+		size: protocolCount(row.size),
+		files: protocolCount(row.files),
+		storedFiles: protocolCount(row.storedFiles),
 		stableUuid: row.stableUuid
 	}
 }
@@ -380,7 +385,7 @@ export function offlineEntryOf(row: OfflineEntryRow): DesktopOfflineEntry {
 		kind: row.kind,
 		name: clipped(row.name, TEXT_MAX),
 		path: clipped(row.path, PATH_MAX),
-		size: row.size,
+		size: protocolCount(row.size),
 		mime: clippedOrNull(row.mime),
 		lastModified: protocolTime(row.lastModified),
 		created: protocolTime(row.created),

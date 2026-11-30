@@ -37,6 +37,12 @@ export function napiTime(value: bigint): number | null {
 	return value >= 0n && value <= TIME_MAX ? Number(value) : null
 }
 
+// A napi size as a number: an unsigned 64-bit value past what a number holds exactly (only crafted metadata) is 0,
+// so it never reaches main as a count its protocol refuses. No copy of that size can be stored.
+export function napiSize(value: bigint): number {
+	return value >= 0n && value <= TIME_MAX ? Number(value) : 0
+}
+
 // What a drive event asks of the offline store.
 // items: directories whose children changed (`parents`, a move's destination; meant to be handled before `uuids`) and
 // items that changed themselves (`uuids`; a move's source directory is reached through the item's stored parent).

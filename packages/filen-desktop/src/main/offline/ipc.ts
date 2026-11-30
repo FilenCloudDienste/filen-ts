@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { DESKTOP_OFFLINE_SEARCH_MAX, type DesktopOfflineMarkItem, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
+import { DESKTOP_OFFLINE_SEARCH_MAX, DESKTOP_OFFLINE_UUID_RE, type DesktopOfflineMarkItem, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
 import { CHANNELS, type OfflineCall, offlineChannel, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
 import { markItemSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
@@ -15,7 +15,7 @@ function markItemsFit(items: DesktopOfflineMarkItem[]): boolean {
 
 const markItemsSchema = markItemSchema.array().atMostLength(TRANSFER_ITEMS_MAX).narrow(markItemsFit)
 
-const uuidSchema = type("string.uuid")
+const uuidSchema = type(DESKTOP_OFFLINE_UUID_RE)
 
 const uuidsSchema = uuidSchema.array().atMostLength(TRANSFER_ITEMS_MAX)
 

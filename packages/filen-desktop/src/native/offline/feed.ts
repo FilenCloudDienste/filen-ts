@@ -44,6 +44,10 @@ function emptyUuids(): DesktopOfflineUuids {
 	return { files: [], directories: [], roots: [] }
 }
 
+function clampCount(value: number): number {
+	return Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : 0
+}
+
 const IDLE_STATUS: DesktopOfflineStatus = { items: 0, errors: 0, totalBytes: 0, syncing: false }
 
 function sameStatus(a: DesktopOfflineStatus, b: DesktopOfflineStatus): boolean {
@@ -227,7 +231,13 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 				return
 			}
 
-			status = { ...next }
+			// Clamped: a total past what a number holds exactly would fail main's check of every round.
+			status = {
+				items: clampCount(next.items),
+				errors: clampCount(next.errors),
+				totalBytes: clampCount(next.totalBytes),
+				syncing: next.syncing
+			}
 			statusDirty = postedStatus === null || !sameStatus(status, postedStatus)
 
 			if (statusDirty) {
