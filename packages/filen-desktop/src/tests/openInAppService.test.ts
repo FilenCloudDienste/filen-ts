@@ -991,6 +991,26 @@ describe("open in app: startup, sweeps and sessions", () => {
 		expect(await context.service.retry("t1")).toMatchObject({ ok: false, error: { code: "invalidItem" } })
 	})
 
+	test("another account's waiting copies never make focus or a finished transfer read the session", async () => {
+		const theirs = entryOf({ id: "t1", sessionId: "t1", userId: OTHER, path: copyPath("s-oth000"), state: "waiting" })
+		const mine = entryOf({ state: "waiting" })
+		const context = await resumed(setup({ entries: [theirs], files: [[theirs.path, V1]] }))
+		const user = vi.spyOn(context.deps, "user")
+
+		context.service.activated()
+		context.service.networkBack()
+		await context.flush()
+		expect(user).not.toHaveBeenCalled()
+
+		context.entries.set(mine.id, mine)
+		context.files.set(mine.path, V1)
+		context.service.activated()
+		await context.flush()
+		expect(user).toHaveBeenCalled()
+		expect(context.resolve).toHaveBeenCalledWith({ stableUuid: STABLE, openedUuid: UUID })
+		expect(context.resolve).toHaveBeenCalledTimes(1)
+	})
+
 	test("the sweep keeps waiting and ask copies and other users' copies; with a corrupt journal nothing is swept", async () => {
 		const old = NOW - 3 * DAY
 		const idle = entryOf({ id: "idle", sessionId: "idle", path: copyPath("s-idl000"), state: "idle", openedAt: old })

@@ -1272,9 +1272,9 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	// Evidence the network or the host works: every waiting save of the signed-in user is checked once. Nothing is read
-	// while nothing waits.
+	// while nothing of theirs waits (another account's copies wait for that account, never uploaded meanwhile).
 	function retryWaiting(): void {
-		if (waiting() === 0) {
+		if (waiting(signedIn ?? undefined) === 0) {
 			return
 		}
 
