@@ -275,8 +275,8 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 					}
 
 					// A listing not judged while a reconnect armed the catch-up may hold missed messages: the read
-					// chained after it seeds.
-					if (owed || !rearmed) {
+					// chained after it seeds. Without chat notifications nothing seeds, as nothing is owed.
+					if ((owed || !rearmed) && config?.chat === true) {
 						// Deleted or left chats go; one heard live during the read may postdate this listing.
 						for (const uuid of seen.keys()) {
 							if (!state.chats.has(uuid) && !heardDuringRead.has(uuid)) {
