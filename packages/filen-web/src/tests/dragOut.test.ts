@@ -14,12 +14,17 @@ import {
 	type DropTargetHandlers
 } from "@/features/drive/lib/pointerDrag"
 
-const { toast, startNativeDownloads } = vi.hoisted(() => ({
-	toast: vi.fn(),
-	startNativeDownloads: vi.fn((_items: unknown[], _options?: { ask?: boolean }) => Promise.resolve())
+const { toast, startNativeDownloads, isStoredFile } = vi.hoisted(() => ({
+	toast: Object.assign(vi.fn(), { error: vi.fn() }),
+	startNativeDownloads: vi.fn((_items: unknown[], _options?: { ask?: boolean }) => Promise.resolve()),
+	isStoredFile: vi.fn((_uuid: string) => false)
 }))
 
 vi.mock("sonner", () => ({ toast }))
+vi.mock("@/features/offline/lib/offlineStore", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/offline/lib/offlineStore")>()),
+	isStoredFile
+}))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ startNativeDownloads }))
 vi.mock("@/features/transfers/lib/nativeTransfers.logic", () => ({
 	downloadItemOf: (item: { data: { uuid: string } }) => ({ uuid: item.data.uuid })
@@ -167,6 +172,7 @@ beforeEach(() => {
 	vi.setSystemTime(0)
 	document.elementFromPoint = () => hit
 	onlineManager.setOnline(true)
+	isStoredFile.mockReturnValue(false)
 })
 
 afterEach(() => {
@@ -381,6 +387,28 @@ describe("drag-out hand-off", () => {
 		expect(options.action.label).toBe("Download to…")
 
 		options.action.onClick()
+		expect(startNativeDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { ask: true })
+	})
+
+	it("Download to… on a notice that outlived the connection refuses offline, unless every item is stored", async () => {
+		const fake = install()
+
+		press()
+		move(-5, 30)
+		fake.prepares[0]?.resolve({ refused: { reason: "tooLarge", bytes: 2, limit: 1 } })
+		await settle()
+
+		const [, options] = toast.mock.calls[0] as [string, { action: { onClick: () => void } }]
+
+		onlineManager.setOnline(false)
+		options.action.onClick()
+
+		expect(startNativeDownloads).not.toHaveBeenCalled()
+		expect(toast.error).toHaveBeenCalledOnce()
+
+		isStoredFile.mockReturnValue(true)
+		options.action.onClick()
+
 		expect(startNativeDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { ask: true })
 	})
 

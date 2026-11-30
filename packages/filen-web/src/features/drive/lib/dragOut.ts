@@ -18,6 +18,7 @@ import {
 	resumePointerDrag,
 	setPointerDragHooks
 } from "@/features/drive/lib/pointerDrag"
+import { nativeDownloadRefusedOffline } from "@/features/drive/lib/download"
 import { startNativeDownloads } from "@/features/transfers/lib/nativeHost"
 import { downloadItemOf } from "@/features/transfers/lib/nativeTransfers.logic"
 
@@ -332,6 +333,11 @@ function notify(
 		action: {
 			label: i18n.t("drive:driveDragOutDownloadTo"),
 			onClick: () => {
+				// The notice can outlive the connection: the action is gated like every other download.
+				if (nativeDownloadRefusedOffline(current.items)) {
+					return
+				}
+
 				void startNativeDownloads([...current.items], { ask: true })
 			}
 		}

@@ -201,6 +201,12 @@ export function needsZip(items: DriveItem[]): boolean {
 	return items.length > 1 || items.some(item => isDirectoryItem(item))
 }
 
+// The offline gate of a download the desktop app's host runs: true, after the offline toast, unless every item is a
+// file the offline store holds (main copies those from the store). Every native download entry point passes it.
+export function nativeDownloadRefusedOffline(items: readonly DriveItem[]): boolean {
+	return !items.every(item => !isDirectoryItem(item) && isStoredFile(item.data.uuid)) && refuseOffline()
+}
+
 // The one call a download entry point makes. Mirrors startUploads' partial-failure toast
 // (features/drive/lib/upload.ts) on error, but deliberately drops the success toast: runDownload's return is
 // the shared 2-state VoidActionOutcome, so a user cancelling the save picker (a clean no-op) is
@@ -218,11 +224,7 @@ export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): 
 	// offline store holds (main copies them from the store).
 	const held = isHeldPreview(items)
 
-	if (
-		!held &&
-		!(nativeTransfersAvailable() && items.every(item => !isDirectoryItem(item) && isStoredFile(item.data.uuid))) &&
-		refuseOffline()
-	) {
+	if (!held && (nativeTransfersAvailable() ? nativeDownloadRefusedOffline(items) : refuseOffline())) {
 		return
 	}
 
