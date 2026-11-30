@@ -81,6 +81,22 @@ export interface DownloadWatch {
 	onSettled(settle: DownloadSettle): void
 }
 
+export interface ExternalRowSpec {
+	kind: DesktopTransferKind
+	name: string
+	parentUuid: string | null
+	size: number
+}
+
+// Rows another service runs on the host: direction "download", one group per call, revealable false; shown,
+// progressed and settled from host events like the host's own; never paused (setPaused leaves them out before it
+// pushes); a cancel goes to `cancel`. `acked`: the host took them; `failed`: it did not, which ends them.
+export interface ExternalRows {
+	ids: string[]
+	acked(): void
+	failed(error: DesktopTransferError): void
+}
+
 export interface TransfersService {
 	startDownload(request: {
 		items: readonly NativeDownloadItem[]
@@ -101,6 +117,13 @@ export interface TransfersService {
 		watch: DownloadWatch
 	}): Promise<DesktopTransferResult<DesktopTransferStart>>
 	releaseTree(listingId: string): void
+	// Rows only, nothing sent: the caller starts them on the host and reports the answer.
+	startExternal(request: {
+		userId: string
+		origin: "offline"
+		rows: readonly ExternalRowSpec[]
+		cancel(ids: readonly string[]): void
+	}): ExternalRows
 	startUpload(request: {
 		paths: readonly string[]
 		parent: DesktopUploadParent
@@ -160,8 +183,10 @@ interface Row {
 	reservation: string | null
 	// A cancel asked for before the ack; sent with it.
 	cancelled: boolean
-	// What retry re-runs it from once it failed; null for rows not started by the page (drag-outs).
+	// What retry re-runs it from once it failed; null for rows not started by the page (drag-outs, external rows).
 	reissue: Reissue | null
+	// An external row's cancel, instead of transfersCancel; null for the host's own transfers.
+	external: ((ids: readonly string[]) => void) | null
 }
 
 interface Listing {
@@ -492,6 +517,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			watch?: DownloadWatch | undefined
 			temp?: string | null
 			reservation?: string | null
+			external?: (ids: readonly string[]) => void
 		}
 	): Row {
 		return {
@@ -503,7 +529,8 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			temp: extra.temp ?? null,
 			reservation: extra.reservation ?? null,
 			cancelled: false,
-			reissue: extra.reissue
+			reissue: extra.reissue,
+			external: extra.external ?? null
 		}
 	}
 
@@ -947,6 +974,61 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 
 			return result.ok ? { ok: true, value: { status: "started", ids: result.value } } : result
 		},
+		startExternal: request => {
+			const group = randomUUID()
+			const own = request.rows.map(spec =>
+				newRow(
+					request.userId,
+					{
+						direction: "download",
+						kind: spec.kind,
+						origin: request.origin,
+						group,
+						name: spec.name,
+						parentUuid: spec.parentUuid,
+						size: spec.size,
+						revealable: false
+					},
+					{ path: null, reissue: null, external: request.cancel }
+				)
+			)
+
+			for (const row of own) {
+				rows.set(row.transfer.id, row)
+			}
+
+			if (own.length > 0) {
+				push([{ t: "added", transfers: own.map(row => ({ ...row.transfer })) }])
+			}
+
+			// Rows a settle, a sign-out or a host stop ended meanwhile are gone.
+			const live = () => own.filter(row => rows.get(row.transfer.id) === row)
+
+			return {
+				ids: own.map(row => row.transfer.id),
+				acked: () => {
+					const generation = supervisor.generation()
+					const cancelled: string[] = []
+
+					for (const row of live()) {
+						row.generation = generation
+
+						if (row.cancelled) {
+							cancelled.push(row.transfer.id)
+						}
+					}
+
+					// Asked for before the host knew the rows.
+					if (cancelled.length > 0) {
+						request.cancel(cancelled)
+					}
+				},
+				failed: error => {
+					endLocally(live(), "error", error)
+					idle("transfers settled", request.userId)
+				}
+			}
+		},
 		releaseTree: listingId => {
 			const listing = listings.get(listingId)
 
@@ -1104,13 +1186,35 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			})
 
 			// Not yet acked: sent with the ack.
-			sendIfRunning("transfersCancel", byUser(known.filter(row => row.generation !== null)))
+			const acked = known.filter(row => row.generation !== null)
+			const external = new Map<(ids: readonly string[]) => void, string[]>()
+
+			for (const row of acked) {
+				if (row.external === null) {
+					continue
+				}
+
+				const ids = external.get(row.external)
+
+				if (ids === undefined) {
+					external.set(row.external, [row.transfer.id])
+				} else {
+					ids.push(row.transfer.id)
+				}
+			}
+
+			sendIfRunning("transfersCancel", byUser(acked.filter(row => row.external === null)))
+
+			for (const [cancel, cancelled] of external) {
+				cancel(cancelled)
+			}
 		},
 		setPaused: (ids, paused) => {
 			const changed = ids.flatMap(id => {
 				const row = rows.get(id)
 
-				if (row === undefined || row.transfer.paused === paused) {
+				// External rows never pause.
+				if (row === undefined || row.external !== null || row.transfer.paused === paused) {
 					return []
 				}
 

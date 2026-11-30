@@ -47,6 +47,7 @@ import type {
 import { desktopPinSchema } from "@filen/shared/desktopLock"
 import { CHANNELS } from "../shared/channels.ts"
 import type { FromNative, NativeAggregate } from "../shared/nativeProtocol.ts"
+import { offlineStatusPath } from "../shared/offlineLayout.ts"
 import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
@@ -146,6 +147,7 @@ import { loadMountsStore, type MountsStore } from "./mounts/store.ts"
 import { ensureCertificate } from "./mounts/tls.ts"
 import { anyDemand, createNativeSupervisor, notificationsDemand } from "./native/supervisor.ts"
 import { offlineRoot } from "./offline/paths.ts"
+import { createOfflineService } from "./offline/service.ts"
 import { createNetworkNudge } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
@@ -652,6 +654,7 @@ const nativeSupervisor = createNativeSupervisor({
 		anyDemand([
 			() => transfersService.active(userId) > 0,
 			() => dragOut.live() > 0,
+			() => offlineService.hasItems(userId),
 			async () => (await syncStoreFor(userId)).hasPairs(),
 			async () => (await migrationStash.pending(userId, "sync")) !== undefined,
 			async () => (await mountsStoreFor(userId)).anyEnabled(),
@@ -669,6 +672,12 @@ const nativeSupervisor = createNativeSupervisor({
 
 		if (message.t === "transfers") {
 			transfersService.nativeEvent(message, userId)
+
+			return
+		}
+
+		if (message.t === "offline") {
+			offlineService.nativeEvent(message, userId)
 
 			return
 		}
@@ -691,6 +700,9 @@ const nativeSupervisor = createNativeSupervisor({
 		syncService.nativeEvent(message, userId).catch((error: unknown) => {
 			warn(`sync: ${message.t} not applied: ${errorCode(error)}`)
 		})
+	},
+	onHostReset: () => {
+		offlineService.hostReset()
 	},
 	onState: state => {
 		if (state.state !== "running") {
@@ -773,6 +785,15 @@ const transfersService = createTransfersService({
 	downloadsDir: () => app.getPath("downloads"),
 	platform: process.platform,
 	now: Date.now,
+	log: { info, warn }
+})
+
+// Items kept for offline use, in the host's store; their marks show as transfers rows.
+const offlineService = createOfflineService({
+	supervisor: nativeSupervisor,
+	transfers: transfersService,
+	dirFor: offlineDirFor,
+	statusFile: dir => atomicFile(offlineStatusPath(dir)),
 	log: { info, warn }
 })
 
@@ -1640,6 +1661,7 @@ function createWindow(): void {
 		syncService.pageGone(contentsId)
 		mountsService.pageGone(contentsId)
 		transfersService.pageGone(contentsId)
+		offlineService.pageGone(contentsId)
 		foregroundRendering.pageGone(contentsId)
 	})
 	window.webContents.on("destroyed", () => {
@@ -1647,6 +1669,7 @@ function createWindow(): void {
 		syncService.pageGone(contentsId)
 		mountsService.pageGone(contentsId)
 		transfersService.pageGone(contentsId)
+		offlineService.pageGone(contentsId)
 		dragOut.pageGone(contentsId)
 		foregroundRendering.pageGone(contentsId)
 	})

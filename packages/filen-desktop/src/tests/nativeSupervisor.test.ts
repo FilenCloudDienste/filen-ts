@@ -101,6 +101,7 @@ function harness(read: SessionRead = { status: "present", blob: SESSION_OF("1") 
 		speed: vi.fn<NativeSupervisorDeps["speed"]>(() => Promise.resolve(SPEED)),
 		log: { info: vi.fn(), warn: vi.fn() },
 		onMessage: vi.fn<NativeSupervisorDeps["onMessage"]>(),
+		onHostReset: vi.fn<NativeSupervisorDeps["onHostReset"]>(),
 		onState: (state: DesktopSyncHostState) => {
 			states.push(state)
 		},
@@ -817,6 +818,88 @@ describe("createNativeSupervisor", () => {
 		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: null })
 		expect(await result).toEqual({ ok: true, value: null })
 		expect(last().calls()).toHaveLength(1)
+	})
+
+	it("callOfflineIfRunning never starts a host", async () => {
+		const { supervisor, deps, forks, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+
+		expect(await supervisor.callOfflineIfRunning("offlineMissing", { uuid: ROOT })).toEqual({
+			ok: false,
+			error: { code: "hostUnavailable" }
+		})
+		await settle()
+		expect(forks).toEqual([])
+
+		deps.demand.mockResolvedValue(true)
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+
+		const result = supervisor.callOfflineIfRunning("offlineMissing", { uuid: ROOT })
+
+		expect(await supervisor.callOfflineIfRunning("offlineMissing", { uuid: ROOT }, "2")).toEqual({
+			ok: false,
+			error: { code: "hostUnavailable" }
+		})
+		expect(last().calls()).toEqual([{ t: "call", id: last().calls()[0]?.id, op: "offlineMissing", args: { uuid: ROOT } }])
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: null })
+		expect(await result).toEqual({ ok: true, value: null })
+	})
+
+	it("callOffline starts the host and takes the transfer errors", async () => {
+		const { supervisor, deps, forks, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+
+		const result = supervisor.callOffline("offlineItems", {}, "1")
+
+		await settle()
+		expect(forks).toHaveLength(1)
+		ready(last())
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: false, error: { code: "localFull" } })
+
+		expect(await result).toEqual({ ok: false, error: { code: "localFull" } })
+	})
+
+	it("offline messages a starting host posts before ready reach onMessage", async () => {
+		const { supervisor, deps, last } = harness()
+		const uuids = { files: [], directories: [], roots: [] }
+		const message = {
+			t: "offline",
+			snapshot: true,
+			final: true,
+			status: { items: 0, errors: 0, totalBytes: 0, syncing: false },
+			added: uuids,
+			removed: uuids
+		} as const
+
+		supervisor.ensure("launch")
+		await settle()
+		expect(supervisor.state()).toEqual({ state: "starting" })
+		last().reply(message)
+
+		expect(deps.onMessage).toHaveBeenLastCalledWith(message, "1")
+	})
+
+	it("a host that starts or exits resets what its rounds held, once per process", async () => {
+		const { supervisor, deps, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		expect(deps.onHostReset.mock.calls).toEqual([["1"]])
+		ready(last())
+		last().crash()
+		expect(deps.onHostReset.mock.calls).toEqual([["1"], ["1"]])
+		await settle(BACKOFF_BASE_MS)
+		expect(deps.onHostReset.mock.calls).toEqual([["1"], ["1"], ["1"]])
+
+		// A stop resets at once; the exit that follows is the same process's.
+		await supervisor.signedOut()
+		await settle()
+		expect(deps.onHostReset.mock.calls).toEqual([["1"], ["1"], ["1"], ["1"]])
 	})
 
 	it("generation increments on each running entry", async () => {

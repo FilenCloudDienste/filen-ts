@@ -10,6 +10,7 @@ import {
 	type NativeNotificationsConfig,
 	type NativeOp,
 	type NativeOpArgs,
+	type OfflineOp,
 	type SyncOp,
 	type ToNative,
 	type TransfersOp
@@ -22,6 +23,7 @@ import {
 	CALL_TIMEOUT_MS,
 	createRpc,
 	type NativeMountsResult,
+	type NativeOfflineResult,
 	type NativeResult,
 	type NativeRpc,
 	type NativeTransfersResult
@@ -90,6 +92,9 @@ export interface NativeSupervisorDeps {
 	speed(): Promise<DesktopSpeed>
 	log: { info(message: string): void; warn(message: string): void }
 	onMessage(message: NativeEvent, userId: string): void
+	// A host process of `userId` started or ended: whatever it sent of a round of offline messages is void (a round
+	// never spans processes). Once per start and once per end.
+	onHostReset(userId: string): void
 	onState(state: DesktopSyncHostState): void
 	// The server rejected the session of `userId`; the vault is cleared already and the host has exited.
 	onRevoked(userId: string): void
@@ -116,6 +121,10 @@ export interface NativeSupervisor {
 	): Promise<NativeTransfersResult<K>>
 	// A transfers call to a host that is ready now (cancel, pause, release): never starts, waits for or keeps one.
 	callTransfersIfRunning<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeTransfersResult<K>>
+	// The same for the offline store.
+	callOffline<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeOfflineResult<K>>
+	// An offline call to a host that is ready now: never starts, waits for or keeps one.
+	callOfflineIfRunning<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeOfflineResult<K>>
 	// Counts the host's entries into `running`: what a running host acked belongs to the generation it ran in.
 	generation(): number
 	// A page shows the overview (or the mounts stats): a ready host streams it. Only the mounts stats keep a host up;
@@ -291,6 +300,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		if (current === child) {
 			current = null
 			clearIdle()
+			deps.onHostReset(child.userId)
 		}
 	}
 
@@ -425,6 +435,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		}
 
 		current = child
+		deps.onHostReset(child.userId)
 		pipeLines(proc.stdout, deps.log.info)
 		pipeLines(proc.stderr, deps.log.warn)
 		proc.on("message", message => {
@@ -586,6 +597,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 
 		current = null
 		clearIdle()
+		deps.onHostReset(child.userId)
 
 		if (asked) {
 			return
@@ -628,6 +640,15 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 				ensure("call settled")
 			}
 		}
+	}
+
+	// Calls a host that is ready now, for `userId` when given; never starts, waits for or keeps one.
+	function ifRunning<R>(userId: string | undefined, through: (rpc: NativeRpc) => Promise<R>): Promise<R | typeof UNAVAILABLE> {
+		const child = current
+
+		return child?.ready === true && !child.revoked && (userId === undefined || child.userId === userId)
+			? through(child.rpc)
+			: Promise.resolve(UNAVAILABLE)
 	}
 
 	function waitReady(): Promise<boolean> {
@@ -680,13 +701,9 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		call: (op, args, userId) => invoke(op, userId, rpc => rpc.call(op, args)),
 		callMounts: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.callMounts(op, args, timeoutMs)),
 		callTransfers: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.callTransfers(op, args, timeoutMs)),
-		callTransfersIfRunning: (op, args, userId) => {
-			const child = current
-
-			return child?.ready === true && !child.revoked && (userId === undefined || child.userId === userId)
-				? child.rpc.callTransfers(op, args)
-				: Promise.resolve(UNAVAILABLE)
-		},
+		callTransfersIfRunning: (op, args, userId) => ifRunning(userId, rpc => rpc.callTransfers(op, args)),
+		callOffline: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.callOffline(op, args, timeoutMs)),
+		callOfflineIfRunning: (op, args, userId) => ifRunning(userId, rpc => rpc.callOffline(op, args)),
 		generation: () => generation,
 		subscribe: (on, topic = "overview") => {
 			if (on === topics[topic]) {

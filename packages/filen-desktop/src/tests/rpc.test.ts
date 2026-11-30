@@ -91,4 +91,25 @@ describe("createRpc", () => {
 		expect(await second).toEqual({ ok: false, error: { code: "pairNotFound" } })
 		expect(vi.getTimerCount()).toBe(0)
 	})
+	it("callOffline replies are checked against the op's result", async () => {
+		const { rpc, sent } = harness()
+		const items = rpc.callOffline("offlineItems", {})
+		const wrong = rpc.callOffline("offlineItems", {})
+		const failed = rpc.callOffline("offlineSyncNow", {})
+		const syncCode = rpc.callOffline("offlineSyncNow", {})
+		const [itemsId = -1, wrongId = -1, failedId = -1, syncCodeId = -1] = sent.map(call => call.id)
+
+		expect(sent[0]).toEqual({ t: "call", id: itemsId, op: "offlineItems", args: {} })
+		expect(rpc.settle({ t: "reply", id: itemsId, ok: true, value: { items: [] } })).toBe(true)
+		expect(rpc.settle({ t: "reply", id: wrongId, ok: true, value: { entries: [] } })).toBe(false)
+		expect(rpc.settle({ t: "reply", id: failedId, ok: false, error: { code: "storageFull" } })).toBe(true)
+		// A sync engine code is no transfer error an offline call can report.
+		expect(rpc.settle({ t: "reply", id: syncCodeId, ok: false, error: { code: "pairNotFound" } })).toBe(false)
+
+		expect(await items).toEqual({ ok: true, value: { items: [] } })
+		expect(await wrong).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+		expect(await failed).toEqual({ ok: false, error: { code: "storageFull" } })
+		expect(await syncCode).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+		expect(vi.getTimerCount()).toBe(0)
+	})
 })

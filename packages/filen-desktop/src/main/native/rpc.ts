@@ -2,6 +2,7 @@ import { type, type Type } from "arktype"
 import type {
 	DesktopMountsError,
 	DesktopMountsResult,
+	DesktopOfflineResult,
 	DesktopSyncError,
 	DesktopSyncResult,
 	DesktopTransferError,
@@ -14,6 +15,7 @@ import {
 	type NativeOp,
 	type NativeOpArgs,
 	type NativeOpResult,
+	type OfflineOp,
 	opError,
 	opResult,
 	type SyncOp,
@@ -33,6 +35,8 @@ export type NativeMountsResult<K extends MountsOp> = DesktopMountsResult<NativeO
 
 export type NativeTransfersResult<K extends TransfersOp> = DesktopTransferResult<NativeOpResult<K>>
 
+export type NativeOfflineResult<K extends OfflineOp> = DesktopOfflineResult<NativeOpResult<K>>
+
 // Any family's result, before it is narrowed to the op's own.
 type AnyResult = { ok: true; value: unknown } | { ok: false; error: DesktopSyncError | DesktopMountsError | DesktopTransferError }
 
@@ -40,6 +44,7 @@ export interface NativeRpc {
 	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeResult<K>>
 	callMounts<K extends MountsOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeMountsResult<K>>
 	callTransfers<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeTransfersResult<K>>
+	callOffline<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeOfflineResult<K>>
 	// false: the value is not what the call returns, so the host is broken. A reply nothing waits for (its call timed
 	// out) is dropped.
 	settle(reply: NativeReply): boolean
@@ -88,6 +93,8 @@ export function createRpc(send: (call: NativeCall) => void): NativeRpc {
 			request(op, args, timeoutMs) as Promise<NativeMountsResult<K>>,
 		callTransfers: <K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs = CALL_TIMEOUT_MS) =>
 			request(op, args, timeoutMs) as Promise<NativeTransfersResult<K>>,
+		callOffline: <K extends OfflineOp>(op: K, args: NativeOpArgs<K>, timeoutMs = CALL_TIMEOUT_MS) =>
+			request(op, args, timeoutMs) as Promise<NativeOfflineResult<K>>,
 		settle: reply => {
 			const entry = waiting.get(reply.id)
 

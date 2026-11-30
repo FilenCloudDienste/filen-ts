@@ -1140,6 +1140,10 @@ export type NativeFatalReason = "addonLoad" | "session" | "baselineInUse" | "ope
 // message starts the next round. Main applies a round only at its final message, with that message's status, so a
 // round over OFFLINE_UUIDS_MAX spans messages whichever kind it is. `snapshot: true` on every message of a snapshot round
 // (replace everything with the round's `added`; never a `removed`); `snapshot: false` on every message of a delta round.
+// A round never spans host processes: main drops a round it holds in part when the host exits or a new one starts, so a
+// new host's first message starts a round. A host never changes the flag mid-round; main drops the pending round when
+// one does (a snapshot message drops a pending delta, a delta message a pending snapshot). A starting host may post
+// before `ready`; main takes those messages like any other.
 export interface NativeOfflineMessage {
 	t: "offline"
 	snapshot: boolean

@@ -1328,3 +1328,131 @@ describe("transfers service: retry", () => {
 		expect(started(await harness.service.retry([id]))).toHaveLength(1)
 	})
 })
+
+describe("transfers service: external rows", () => {
+	const ROWS = [
+		{ kind: "file" as const, name: "a.txt", parentUuid: null, size: 10 },
+		{ kind: "directory" as const, name: "Projects", parentUuid: PARENT_UUID, size: 0 }
+	]
+
+	it("external rows show as non-revealable downloads, progress and settle from host events, and count as active", async () => {
+		const { service, supervisor, page, sent, host } = setup()
+		const cancel = vi.fn()
+
+		service.subscribe(page, true)
+
+		const external = service.startExternal({ userId: "1", origin: "offline", rows: ROWS, cancel })
+		const [file = "", dir = ""] = external.ids
+
+		expect(external.ids).toHaveLength(2)
+		expect(sent[1]).toEqual([
+			{
+				t: "added",
+				transfers: [
+					{
+						id: file,
+						direction: "download",
+						kind: "file",
+						origin: "offline",
+						group: expect.stringMatching(UUID) as string,
+						name: "a.txt",
+						parentUuid: null,
+						size: 10,
+						bytes: 0,
+						files: null,
+						paused: false,
+						startedAt: 1000,
+						revealable: false
+					},
+					expect.objectContaining({ id: dir, kind: "directory", origin: "offline", parentUuid: PARENT_UUID, revealable: false })
+				]
+			}
+		])
+
+		const [first, second] = (sent[1]?.[0] as { transfers: { group: string }[] }).transfers
+
+		expect(first?.group).toBe(second?.group)
+		expect(service.active("1")).toBe(2)
+		external.acked()
+
+		host([
+			{ k: "progress", id: file, size: 10, bytes: 5, files: null },
+			{ k: "settled", id: file, outcome: "done" }
+		])
+		expect(sent.at(-1)).toEqual([
+			{ t: "progress", updates: [{ id: file, size: 10, bytes: 5, files: null }] },
+			{ t: "settled", id: file, outcome: "done" }
+		])
+		expect(service.active("1")).toBe(1)
+
+		host([{ k: "settled", id: dir, outcome: "error", error: { code: "storageFull" } }])
+		expect(service.active()).toBe(0)
+		expect(supervisor.ensure).toHaveBeenCalledWith("transfers settled")
+		// A failed offline row keeps no record for the transfers retry (its Retry is the offline store's).
+		expect(started(await service.retry([dir]))).toEqual([])
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+		expect(cancel).not.toHaveBeenCalled()
+	})
+
+	it("cancelling an external row calls its cancel; setPaused leaves it out of the paused push", async () => {
+		const { service, supervisor, page, sent } = setup({ downloadDirectory: FIXED })
+		const cancel = vi.fn()
+		const [own = ""] = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
+		const external = service.startExternal({ userId: "1", origin: "offline", rows: ROWS, cancel })
+		const [early = "", late = ""] = external.ids
+
+		service.subscribe(page, true)
+		// Before the ack the host does not know the row: the cancel waits for it.
+		service.cancel([early])
+		expect(cancel).not.toHaveBeenCalled()
+		external.acked()
+		expect(cancel.mock.calls).toEqual([[[early]]])
+
+		service.setPaused([own, late], true)
+		expect(sent.at(-1)).toEqual([{ t: "paused", ids: [own], paused: true }])
+		expect(service.list().find(row => row.id === late)?.paused).toBe(false)
+		service.setPaused([late], true)
+		expect(sent.at(-1)).toEqual([{ t: "paused", ids: [own], paused: true }])
+
+		service.cancel([late, own])
+		service.cancel([late])
+		expect(cancel.mock.calls).toEqual([[[early]], [[late]]])
+		expect(supervisor.callTransfersIfRunning.mock.calls).toEqual([
+			["transfersPause", { ids: [own], paused: true }, "1"],
+			["transfersCancel", { ids: [own] }, "1"]
+		])
+	})
+
+	it("a failed external start ends its rows with the error", () => {
+		const { service, page, sent, supervisor } = setup()
+		const external = service.startExternal({ userId: "1", origin: "offline", rows: ROWS, cancel: vi.fn() })
+		const [file = "", dir = ""] = external.ids
+
+		service.subscribe(page, true)
+		external.failed({ code: "hostUnavailable" })
+
+		expect(sent.at(-1)).toEqual([
+			{ t: "settled", id: file, outcome: "error", error: { code: "hostUnavailable" } },
+			{ t: "settled", id: dir, outcome: "error", error: { code: "hostUnavailable" } }
+		])
+		expect(service.active()).toBe(0)
+		expect(supervisor.ensure).toHaveBeenCalledWith("transfers settled")
+	})
+
+	it("a host exit interrupts acked external rows", () => {
+		const { service, page, sent } = setup()
+
+		service.hostChanged({ state: "running" }, 1)
+
+		const acked = service.startExternal({ userId: "1", origin: "offline", rows: ROWS.slice(0, 1), cancel: vi.fn() })
+		const pending = service.startExternal({ userId: "1", origin: "offline", rows: ROWS.slice(1), cancel: vi.fn() })
+
+		acked.acked()
+		service.subscribe(page, true)
+		service.hostChanged({ state: "off" }, 1)
+
+		expect(sent.at(-1)).toEqual([{ t: "settled", id: acked.ids[0], outcome: "error", error: { code: "interrupted" } }])
+		// Not acked yet: its own call's answer ends it.
+		expect(service.list().map(row => row.id)).toEqual(pending.ids)
+	})
+})
