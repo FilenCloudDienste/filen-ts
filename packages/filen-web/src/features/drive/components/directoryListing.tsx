@@ -77,6 +77,7 @@ import {
 	type DriveActionDescriptor,
 	type DriveActionId
 } from "@/features/drive/lib/selectionActions"
+import { offlineMarks } from "@/features/offline/lib/offlineStore"
 import { runDriveAction, type DriveActionHandlers } from "@/features/drive/lib/selectionDispatch"
 import {
 	filterDriveItemsByLocalSearch,
@@ -751,7 +752,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// The selection's entries (the bar's, and a right-click's inside it), computed when a key asks rather than on every
 	// render.
 	function selectionActions(): DriveActionDescriptor[] {
-		return driveSelectionActions(reconciledSelectedItems, variant, { isOnline })
+		return driveSelectionActions(reconciledSelectedItems, variant, { isOnline, offline: offlineMarks() })
 	}
 
 	// Runs `id` on the selection where its menu offers it enabled.
@@ -769,7 +770,15 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	function cursorOffers(item: DriveItem | undefined, id: DriveActionId): DriveActionDescriptor | undefined {
 		return item === undefined
 			? undefined
-			: offersAction(driveSelectionActions([item], variant, { isOnline, open: true, searchHit: isSearchHitRow(item) }), id)
+			: offersAction(
+					driveSelectionActions([item], variant, {
+						isOnline,
+						offline: offlineMarks(),
+						open: true,
+						searchHit: isSearchHitRow(item)
+					}),
+					id
+				)
 	}
 
 	function runOnCursor(keyboardEvent: KeyboardEvent, id: DriveActionId): void {

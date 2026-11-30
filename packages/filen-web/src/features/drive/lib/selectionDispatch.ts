@@ -13,6 +13,7 @@ import { runBulkActivity } from "@/lib/activity/activity"
 import { copyText } from "@/lib/copyText"
 import { i18n } from "@/lib/i18n"
 import { queueDriveSongs } from "@/features/audio/lib/queueActions"
+import { runOfflineAction } from "@/features/offline/lib/offlineActions"
 
 export type DriveDialogAction = (kind: DriveActionDialogKind, items: DriveItem[], startPath?: readonly string[]) => void
 
@@ -77,6 +78,10 @@ export function runDriveAction(descriptor: DriveActionDescriptor, items: DriveIt
 				void runOpenContainingDirectory(defaultRevealDeps, single, handlers.navigate)
 			}
 
+			return
+		case "makeOffline":
+		case "removeOffline":
+			runOfflineAction(descriptor.id, items)
 			return
 		case "playNext":
 			queueDriveSongs(items, "next")

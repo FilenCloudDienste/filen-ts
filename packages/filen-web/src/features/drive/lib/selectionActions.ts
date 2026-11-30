@@ -5,6 +5,8 @@ import { canShareVariant, isReadOnlySharedVariant } from "@/features/drive/lib/s
 import { resolveDriveNavigationTarget } from "@/features/drive/lib/navigate"
 import { canOpenAsText, canPreview, previewType } from "@/features/drive/lib/preview.logic"
 import { aggregateDriveSelectionFlags } from "@/features/drive/lib/selectionFlags"
+import { offlineMarkItemOf, offlineMarkState } from "@/features/offline/lib/offlineActions"
+import { type OfflineMarks } from "@/features/offline/lib/offlineStore"
 import { OFFLINE_REASON_KEY, type ActionDescriptor } from "@/lib/actionDescriptor"
 import { type DriveKey } from "@/lib/i18n"
 
@@ -27,6 +29,8 @@ export type DriveActionId =
 	| "openContainingDirectory"
 	| "download"
 	| "downloadAs"
+	| "makeOffline"
+	| "removeOffline"
 	| "playNext"
 	| "addToQueue"
 	| "addToPlaylist"
@@ -131,6 +135,7 @@ const OFFLINE_GATED_IDS: ReadonlySet<DriveActionId> = new Set([
 	"openContainingDirectory",
 	"download",
 	"downloadAs",
+	"makeOffline",
 	"copy",
 	"compress",
 	"extract",
@@ -150,6 +155,8 @@ export interface DriveSelectionOptions {
 	// One item only: the caller can open it (a listing row, tile or the selection bar); the preview has it open already.
 	open?: boolean | undefined
 	shortcuts?: DriveActionShortcuts | undefined
+	// The desktop app's offline store as the page mirrors it; undefined in a browser, which offers no offline entry.
+	offline?: OfflineMarks | undefined
 }
 
 // Whether opening the item (double-click, Enter, the menu's Open) does anything: a directory the listing
@@ -262,6 +269,20 @@ function gatedActions(items: readonly DriveItem[], variant: DriveVariant, option
 		}
 	}
 
+	// Each acts on its own part of a selection: Make available offline on the free items the store takes, Remove on the
+	// marked ones. An item inside a marked tree has neither: its tree keeps it.
+	const marks = options.offline
+
+	if (marks !== undefined) {
+		if (items.some(item => offlineMarkState(item, marks) === "free" && offlineMarkItemOf(item) !== null)) {
+			actions.push(entry("makeOffline", "makeOffline"))
+		}
+
+		if (items.some(item => marks.roots.has(item.data.uuid))) {
+			actions.push(entry("removeOffline", "removeOffline"))
+		}
+	}
+
 	// Any playable song in the selection; the rest is skipped by the queue inserts and the add.
 	if (flags.includesPlaylistSong) {
 		actions.push(entry("playNext", "playNext"), entry("addToQueue", "addToQueue"), entry("addToPlaylist", "addToPlaylist"))
@@ -304,6 +325,11 @@ function gatedActions(items: readonly DriveItem[], variant: DriveVariant, option
 	return actions
 }
 
+// Whether every item is a file the offline store holds a copy of, which the desktop app downloads without the network.
+function everyStoredFile(items: readonly DriveItem[], marks: OfflineMarks | undefined): boolean {
+	return marks !== undefined && items.every(item => !isDirectoryItem(item) && marks.files.has(item.data.uuid))
+}
+
 export type DriveDeleteKeyTarget = Extract<DriveActionId, "unshare" | "disableLink" | "trash">
 
 // What the Delete key does to a selection offered `descriptors`: what takes the items out of the listing on screen. A
@@ -333,10 +359,11 @@ export function driveSelectionActions(
 	const gated = gatedActions(items, variant, options)
 	const shortcuts = options.shortcuts
 	const deleteTarget = shortcuts?.deleteKey === undefined ? null : driveDeleteKeyTarget(gated)
+	const storedDownload = !options.isOnline && everyStoredFile(items, options.offline)
 
 	return gated.map(descriptor => {
 		const kbdAction = shortcuts?.entries[descriptor.id] ?? (descriptor.id === deleteTarget ? shortcuts?.deleteKey : undefined)
-		const offline = !options.isOnline && OFFLINE_GATED_IDS.has(descriptor.id)
+		const offline = !options.isOnline && OFFLINE_GATED_IDS.has(descriptor.id) && !(descriptor.id === "download" && storedDownload)
 
 		return {
 			...descriptor,

@@ -27,6 +27,7 @@ import {
 import { previewType } from "@/features/drive/lib/preview.logic"
 import { parentNavigationTarget } from "@/features/drive/lib/navigate"
 import { driveSelectionActions } from "@/features/drive/lib/selectionActions"
+import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
 import { readImageDetails } from "@/features/drive/lib/imageDetails"
 import { imageDetailsQueryKey } from "@/features/drive/lib/imageDetails.logic"
 import { useFileKindVerdict } from "@/features/drive/hooks/useFileKindVerdict"
@@ -709,7 +710,8 @@ export function SelectionDetails({ items, variant, remoteReady }: { items: Drive
 	const totals = selectionTotals(items, uuid => sizes.get(uuid))
 	const known = formatBytes(totals.knownBytes)
 	const fetching = sizeQueries.some(query => query.fetchStatus === "fetching")
-	const actions = driveSelectionActions(items, variant, { isOnline }).filter(action => action.enabled !== false)
+	const offline = useOfflineMarks()
+	const actions = driveSelectionActions(items, variant, { isOnline, offline }).filter(action => action.enabled !== false)
 
 	return (
 		<>

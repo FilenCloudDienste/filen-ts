@@ -10,6 +10,7 @@ import { type ParentNaming } from "@/features/drive/lib/archiveTargets"
 import { cachedDirectoryName, driveNamesQueryKey } from "@/features/drive/queries/drive"
 import { photosListingQueryKey, type PhotosListing } from "@/features/photos/queries/photos"
 import { queryClient } from "@/queries/client"
+import { offlineMarks, type OfflineMarks } from "@/features/offline/lib/offlineStore"
 
 // Photos items are always owned, decryptable files, so drive's own item menu applies as is (tile and
 // preview alike) minus Move: mobile hides it from its photos context too, and a flat cross-tree
@@ -34,8 +35,13 @@ export const PHOTOS_ITEM_SHORTCUTS: DriveActionShortcuts = {
 
 // What the menus offer for photos, and so what the grid's keys may run on them. Photos are always owned, decryptable,
 // non-shared-root files, so the drive variant yields exactly the photos set once the hidden ids are dropped.
-export function photosActions(items: readonly PhotoItem[], isOnline: boolean): DriveActionDescriptor[] {
-	return driveSelectionActions(items, "drive", { isOnline, shortcuts: PHOTOS_ITEM_SHORTCUTS }).filter(
+// `offline`: the offline store's marks a render subscribed to; a key reads them when it runs.
+export function photosActions(
+	items: readonly PhotoItem[],
+	isOnline: boolean,
+	offline: OfflineMarks | undefined = offlineMarks()
+): DriveActionDescriptor[] {
+	return driveSelectionActions(items, "drive", { isOnline, offline, shortcuts: PHOTOS_ITEM_SHORTCUTS }).filter(
 		descriptor => !PHOTOS_HIDDEN_ACTION_IDS.has(descriptor.id)
 	)
 }

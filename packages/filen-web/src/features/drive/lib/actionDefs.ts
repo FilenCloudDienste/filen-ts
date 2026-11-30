@@ -1,5 +1,6 @@
 import {
 	ArchiveIcon,
+	CloudOffIcon,
 	CopyIcon,
 	CopyPlusIcon,
 	DownloadIcon,
@@ -8,6 +9,7 @@ import {
 	FileTextIcon,
 	FolderInputIcon,
 	FolderOpenIcon,
+	HardDriveDownloadIcon,
 	HashIcon,
 	HistoryIcon,
 	InfoIcon,
@@ -53,6 +55,9 @@ export const ACTION_DEFS = {
 	download: { labelKey: "driveActionDownload", icon: DownloadIcon },
 	// A submenu of export formats (downloadAsSubmenu.tsx), offered beside Download.
 	downloadAs: { labelKey: "driveActionDownloadAs", icon: FileDownIcon },
+	// The desktop app's offline store (features/offline): keep a copy on this computer, or drop it.
+	makeOffline: { labelKey: "driveActionMakeOffline", icon: HardDriveDownloadIcon },
+	removeOffline: { labelKey: "driveActionRemoveOffline", icon: CloudOffIcon },
 	// A submenu of the user's playlists (addToPlaylistSubmenu.tsx), offered only where a playable song is picked.
 	// The play queue's two inserts, offered where Add to playlist is.
 	playNext: { labelKey: "driveActionPlayNext", icon: ListStartIcon },

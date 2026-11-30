@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient } from "@tanstack/react-query"
+import { QueryClient, onlineManager } from "@tanstack/react-query"
 import type { AnyFile, UuidStr } from "@filen/sdk-rs"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { ErrorDTO } from "@/lib/sdk/errors"
@@ -61,6 +61,11 @@ const { nativeTransfersAvailable, startNativeDownloads } = vi.hoisted(() => ({
 }))
 
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable, startNativeDownloads }))
+
+// The desktop app's offline store: the files it holds a copy of.
+const { storedFiles } = vi.hoisted(() => ({ storedFiles: new Set<string>() }))
+
+vi.mock("@/features/offline/lib/offlineStore", () => ({ isStoredFile: (uuid: string) => storedFiles.has(uuid) }))
 
 import {
 	runDownload,
@@ -715,5 +720,55 @@ describe("startDownloads on desktop", () => {
 
 		expect(startNativeDownloads).not.toHaveBeenCalled()
 		expect(startZipDownloadMock).toHaveBeenCalled()
+	})
+})
+
+describe("startDownloads offline, of files the offline store holds", () => {
+	afterEach(() => {
+		nativeTransfersAvailable.mockReturnValue(false)
+		onlineManager.setOnline(true)
+		storedFiles.clear()
+	})
+
+	it("a stored file downloads offline", async () => {
+		const items = [fileItem(), fileItem()]
+
+		nativeTransfersAvailable.mockReturnValue(true)
+		onlineManager.setOnline(false)
+
+		for (const item of items) {
+			storedFiles.add(item.data.uuid)
+		}
+
+		await startDownloads(items)
+
+		expect(startNativeDownloads).toHaveBeenCalledWith(items)
+		expect(toastError).not.toHaveBeenCalled()
+	})
+
+	it("a selection with one file not stored is still refused offline", async () => {
+		const stored = fileItem()
+		const directory = dirItem()
+
+		nativeTransfersAvailable.mockReturnValue(true)
+		onlineManager.setOnline(false)
+		storedFiles.add(stored.data.uuid)
+		storedFiles.add(directory.data.uuid)
+
+		await startDownloads([stored, fileItem()])
+		await startDownloads([stored, directory])
+
+		expect(startNativeDownloads).not.toHaveBeenCalled()
+		expect(toastError.mock.calls).toEqual([["Unavailable while offline"], ["Unavailable while offline"]])
+	})
+
+	it("in a browser a stored uuid changes nothing", async () => {
+		const item = fileItem()
+
+		onlineManager.setOnline(false)
+		storedFiles.add(item.data.uuid)
+		await startDownloads([item])
+
+		expect(toastError).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
 	})
 })

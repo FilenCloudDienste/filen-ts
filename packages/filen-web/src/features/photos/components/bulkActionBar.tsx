@@ -5,6 +5,8 @@ import { runPhotosBulkFavorite } from "@/features/photos/lib/bulkFavorite"
 import { usePhotosStore } from "@/features/photos/store/usePhotosStore"
 import { type PhotoItem } from "@/features/photos/lib/captureSort"
 import { photosActions, photosParentNaming } from "@/features/photos/lib/itemActions"
+import { runOfflineAction } from "@/features/offline/lib/offlineActions"
+import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { DROPDOWN_TREE_MENU_FAMILY } from "@/features/drive/components/directoryTreeSubmenu"
 import { CompressMenuEntries } from "@/features/drive/components/archiveSubmenus"
@@ -21,13 +23,18 @@ export interface PhotosBulkActionBarProps {
 export function PhotosBulkActionBar({ rootUuids, selectedItems, onDialogAction }: PhotosBulkActionBarProps) {
 	const { t } = useTranslation(["drive", "photos", "common"])
 	const isOnline = useIsOnline()
-	const descriptors = photosActions(selectedItems, isOnline)
+	const descriptors = photosActions(selectedItems, isOnline, useOfflineMarks())
 
 	// download is checked first — startDownloads' FSA save picker needs this click's own live user
 	// gesture (mirrors drive's identical ordering rationale), so nothing here may yield ahead of it.
 	function runDescriptor(descriptor: DriveActionDescriptor): void {
 		if (descriptor.id === "download") {
 			void startDownloads(selectedItems)
+			return
+		}
+
+		if (descriptor.id === "makeOffline" || descriptor.id === "removeOffline") {
+			runOfflineAction(descriptor.id, selectedItems)
 			return
 		}
 

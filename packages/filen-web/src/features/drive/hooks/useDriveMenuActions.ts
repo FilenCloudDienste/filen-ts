@@ -7,6 +7,7 @@ import {
 	type DriveActionShortcuts
 } from "@/features/drive/lib/selectionActions"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
 
 export interface DriveMenuActionsParams {
 	items: DriveItem[]
@@ -20,9 +21,11 @@ export interface DriveMenuActionsParams {
 // The entries a menu over `items` lists, as every drive surface builds them.
 export function useDriveMenuActions(params: DriveMenuActionsParams): DriveActionDescriptor[] {
 	const isOnline = useIsOnline()
+	const offline = useOfflineMarks()
 
 	return driveSelectionActions(params.items, params.variant, {
 		isOnline,
+		offline,
 		searchHit: params.searchHit,
 		open: params.onOpen !== undefined,
 		shortcuts: params.shortcuts

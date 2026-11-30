@@ -28,7 +28,7 @@ import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
 import type { DriveItemLinkStatus } from "@/features/drive/queries/drive"
 import { TEXT_MAX_BYTES } from "@/features/drive/lib/preview.logic"
-import { mockSharedFile, mockSharedRootDir, sharerRole } from "@/tests/fixtures/sdk"
+import { linkedFileItem, mockSharedFile, mockSharedRootDir, sharerRole } from "@/tests/fixtures/sdk"
 
 // selectionActions.ts's imports reach the query client — unwanted under node vitest.
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
@@ -54,13 +54,14 @@ import {
 	type DriveActionDescriptor,
 	type DriveActionId
 } from "@/features/drive/lib/selectionActions"
+import type { OfflineMarks } from "@/features/offline/lib/offlineStore"
 import { resolveCopyLinkAction } from "@/features/drive/components/itemMenu.logic"
 
 // One item's menu, as the item menus build it.
 function driveItemActions(
 	item: DriveItem,
 	variant: DriveVariant,
-	options: { searchHit?: boolean; open?: boolean; isOnline?: boolean } = {}
+	options: { searchHit?: boolean; open?: boolean; isOnline?: boolean; offline?: OfflineMarks } = {}
 ): DriveActionDescriptor[] {
 	return driveSelectionActions([item], variant, { isOnline: true, ...options })
 }
@@ -930,6 +931,9 @@ describe("offline gating", () => {
 		download: "gated",
 		// Exports read the file over the network as Download does.
 		downloadAs: "gated",
+		// Marking downloads the item into the offline store; removing deletes local copies only.
+		makeOffline: "gated",
+		removeOffline: "readOnly",
 		// Only the local play queue changes, as the double-click's handoff does.
 		playNext: "readOnly",
 		addToQueue: "readOnly",
@@ -949,6 +953,7 @@ describe("offline gating", () => {
 		deletePermanently: "gated"
 	}
 
+	const EMPTY_MARKS: OfflineMarks = { files: new Set(), directories: new Set(), roots: new Set() }
 	const VARIANTS: DriveVariant[] = ["drive", "recents", "favorites", "trash", "links", "sharedIn", "sharedOut"]
 	const ITEMS: (() => DriveItem)[] = [
 		dirItem,
@@ -966,7 +971,15 @@ describe("offline gating", () => {
 	]
 	const EVERY_DESCRIPTOR = VARIANTS.flatMap(variant =>
 		ITEMS.flatMap(item =>
-			[true, false].flatMap(searchHit => driveItemActions(item(), variant, { searchHit, open: true, isOnline: false }))
+			[true, false].flatMap(searchHit => {
+				const each = item()
+				// Unmarked (Make available offline), then marked itself (Remove offline copy).
+				const marked = { files: new Set<string>(), directories: new Set<string>(), roots: new Set([each.data.uuid]) }
+
+				return [EMPTY_MARKS, marked].flatMap(offline =>
+					driveItemActions(each, variant, { searchHit, open: true, isOnline: false, offline })
+				)
+			})
 		)
 	)
 
@@ -1047,5 +1060,27 @@ describe("resolveCopyLinkAction", () => {
 		const outcome = await resolveCopyLinkAction(item, fileLinkStatus(), writeClipboard)
 
 		expect(outcome).toEqual({ action: "clipboardError", error: clipboardError })
+	})
+})
+
+describe("one item's offline entries on desktop", () => {
+	const NONE = { files: new Set<string>(), directories: new Set<string>(), roots: new Set<string>() }
+
+	function offered(item: DriveItem, variant: DriveVariant): DriveActionId[] {
+		return driveSelectionActions([item], variant, { isOnline: true, offline: NONE }).map(descriptor => descriptor.id)
+	}
+
+	it("every markable arm offers Make available offline", () => {
+		expect(offered(fileItem(), "drive")).toContain("makeOffline")
+		expect(offered(dirItem(), "drive")).toContain("makeOffline")
+		expect(offered(sharedRootFileItem(), "sharedIn")).toContain("makeOffline")
+		expect(offered(sharedRootDirItem(), "sharedIn")).toContain("makeOffline")
+		expect(offered(sharedDirItem(), "sharedIn")).toContain("makeOffline")
+	})
+
+	it("a file in a shared directory whose listing is not cached, an undecryptable item and a linked embed offer none", () => {
+		expect(offered(sharedFileItem(), "sharedIn")).not.toContain("makeOffline")
+		expect(offered(fileItem({ meta: { type: "encrypted", data: "ciphertext" } }), "drive")).not.toContain("makeOffline")
+		expect(offered(linkedFileItem("a.bin"), "drive")).not.toContain("makeOffline")
 	})
 })

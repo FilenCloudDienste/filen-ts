@@ -410,6 +410,10 @@ export const drive = {
 	driveActionOpenContainingDirectory: "Open containing directory",
 	/** Item menu — download the selected item(s) to disk; a directory or a multi-selection downloads as one zip */
 	driveActionDownload: "Download",
+	/** Item menu (desktop app) — keep a copy of the selected file(s) or directory(ies) on this computer so they open without a connection */
+	driveActionMakeOffline: "Make available offline",
+	/** Item menu (desktop app) — delete this computer's copy of an item made available offline; the item itself stays in the drive */
+	driveActionRemoveOffline: "Remove offline copy",
 	/** Item menu — copy the selected item(s) into your own drive: a submenu in the item menus (driveMoveChooseDestination plus a directory tree), the destination picker (driveCopyDialogTitle) from the bulk bar; offered wherever the item can be read */
 	driveActionCopy: "Copy",
 	/** Item menu — submenu packing the selected item(s) into one archive: ZIP, 7-Zip and tarball at once, or every format and option in the compress dialog */

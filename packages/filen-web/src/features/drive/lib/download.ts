@@ -25,6 +25,7 @@ import { startZipDownload } from "@/features/drive/lib/downloadZip"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { openProgressChannel } from "@/features/transfers/lib/progressChannel"
 import { nativeTransfersAvailable, startNativeDownloads } from "@/features/transfers/lib/nativeHost"
+import { isStoredFile } from "@/features/offline/lib/offlineStore"
 
 // Extracts the SDK AnyFile a download op wants from a DriveItem's file arm. A directory item is a
 // contract violation here — startDownloads below routes any directory to the zip path instead — so
@@ -213,10 +214,15 @@ export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): 
 		return
 	}
 
-	// Offline, only a lone file the preview holds whole can still save (from those bytes).
+	// Offline, only a lone file the preview holds whole can still save (from those bytes), and on desktop files the
+	// offline store holds (main copies them from the store).
 	const held = isHeldPreview(items)
 
-	if (!held && refuseOffline()) {
+	if (
+		!held &&
+		!(nativeTransfersAvailable() && items.every(item => !isDirectoryItem(item) && isStoredFile(item.data.uuid))) &&
+		refuseOffline()
+	) {
 		return
 	}
 

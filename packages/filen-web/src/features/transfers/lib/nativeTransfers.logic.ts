@@ -78,7 +78,7 @@ export function errorDtoOf(error: DesktopTransferError): ErrorDTO {
 	return { species: "plain", ...(kind === undefined ? {} : { kind }), label: message, message }
 }
 
-function refOf(variant: DesktopSdkVariant, value: unknown): DesktopSdkRef {
+export function refOf(variant: DesktopSdkVariant, value: unknown): DesktopSdkRef {
 	return { variant, value: stringifyEnvelope(value) }
 }
 

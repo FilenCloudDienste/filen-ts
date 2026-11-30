@@ -7,6 +7,7 @@ import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
 import { mockDirItem, mockFileItem, mockSharedFile, mockSharedRootDir } from "@/tests/fixtures/sdk"
 import { testUuid } from "@/tests/support/uuid"
+import type { OfflineMarks } from "@/features/offline/lib/offlineStore"
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("sonner", () => ({ toast: Object.assign(toast, { success: toastSuccess, error: toastError, dismiss: vi.fn() }) }))
@@ -19,7 +20,8 @@ const {
 	queueDriveSongsMock,
 	toast,
 	toastSuccess,
-	toastError
+	toastError,
+	runOfflineActionMock
 } = vi.hoisted(() => ({
 	setFavoritedItemsMock: vi.fn(),
 	queueDriveSongsMock: vi.fn(),
@@ -28,7 +30,8 @@ const {
 	copyTextMock: vi.fn(),
 	toast: vi.fn(),
 	toastSuccess: vi.fn(),
-	toastError: vi.fn()
+	toastError: vi.fn(),
+	runOfflineActionMock: vi.fn()
 }))
 
 vi.mock("@/features/drive/lib/actions", async importOriginal => {
@@ -43,6 +46,10 @@ vi.mock("@/features/drive/lib/download", async importOriginal => {
 
 vi.mock("@/features/drive/lib/favorite", () => ({ toggleItemFavorite: toggleFavoriteMock }))
 vi.mock("@/features/audio/lib/queueActions", () => ({ queueDriveSongs: queueDriveSongsMock }))
+vi.mock("@/features/offline/lib/offlineActions", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/offline/lib/offlineActions")>()),
+	runOfflineAction: runOfflineActionMock
+}))
 vi.mock("@/lib/copyText", async importOriginal => {
 	const actual = await importOriginal<typeof import("@/lib/copyText")>()
 	return { ...actual, copyText: copyTextMock }
@@ -460,5 +467,105 @@ describe("runBulkFavorite", () => {
 		expect(toastSuccess).toHaveBeenCalledExactlyOnceWith(`Removed ${driveItemName(item)} from favorites`, expect.anything())
 		expect(toast).toHaveBeenCalled()
 		expect(toastError).not.toHaveBeenCalled()
+	})
+})
+
+describe("driveSelectionActions — offline copies on desktop", () => {
+	function marks(roots: readonly DriveItem[] = [], files: readonly DriveItem[] = []): OfflineMarks {
+		const rootUuids = roots.map(item => item.data.uuid)
+		const directories = roots.flatMap(item => (item.type === "directory" ? [item.data.uuid] : []))
+
+		return {
+			roots: new Set(rootUuids),
+			directories: new Set(directories),
+			files: new Set([...files, ...roots.filter(item => item.type === "file")].map(item => item.data.uuid))
+		}
+	}
+
+	function offline(items: DriveItem[], offlineMarks: OfflineMarks | undefined, isOnline = true, variant: DriveVariant = "drive") {
+		return driveSelectionActions(items, variant, { isOnline, offline: offlineMarks })
+	}
+
+	it("a browser gets no offline entries", () => {
+		const offered = offline([file(), dir()], undefined).map(descriptor => descriptor.id)
+
+		expect(offered).not.toContain("makeOffline")
+		expect(offered).not.toContain("removeOffline")
+	})
+
+	it("a free item offers Make available offline, disabled offline", () => {
+		const online = offline([file()], marks())
+		const index = online.findIndex(descriptor => descriptor.id === "makeOffline")
+
+		expect(online[index]).toMatchObject({ labelKey: "driveActionMakeOffline", run: "direct" })
+		expect(online[index]?.enabled).toBeUndefined()
+		expect(online[index - 1]?.id).toBe("download")
+		expect(online.map(descriptor => descriptor.id)).not.toContain("removeOffline")
+		expect(offline([file()], marks(), false).find(descriptor => descriptor.id === "makeOffline")).toMatchObject({
+			enabled: false,
+			disabledReasonKey: "common:offlineActionDisabled"
+		})
+	})
+
+	it("a marked root offers Remove offline copy, enabled offline", () => {
+		const root = dir()
+		const descriptors = offline([root], marks([root]), false)
+
+		expect(descriptors.find(descriptor => descriptor.id === "removeOffline")).toMatchObject({ labelKey: "driveActionRemoveOffline" })
+		expect(descriptors.find(descriptor => descriptor.id === "removeOffline")?.enabled).toBeUndefined()
+		expect(descriptors.map(descriptor => descriptor.id)).not.toContain("makeOffline")
+	})
+
+	it("children of a marked tree offer neither", () => {
+		const root = dir()
+		const children = [file("a", { parent: root.data.uuid }), dir("b", { parent: root.data.uuid })]
+		const offered = offline(children, marks([root])).map(descriptor => descriptor.id)
+
+		expect(offered).not.toContain("makeOffline")
+		expect(offered).not.toContain("removeOffline")
+	})
+
+	it("a mixed selection marks only the free items and removes only the roots", () => {
+		const root = dir("root")
+		const free = file("free")
+		const inside = file("inside", { parent: root.data.uuid })
+		const items = [root, free, inside]
+		const descriptors = offline(items, marks([root]))
+		const handlers: DriveActionHandlers = { variant: "drive", onDialogAction: vi.fn(), navigate: vi.fn() }
+
+		for (const id of ["makeOffline", "removeOffline"] as const) {
+			const descriptor = descriptors.find(each => each.id === id)
+
+			expect(descriptor).toBeDefined()
+
+			if (descriptor !== undefined) {
+				runDriveAction(descriptor, items, handlers)
+			}
+		}
+
+		// Each keeps its own part of the selection (offlineActions.test.ts).
+		expect(runOfflineActionMock.mock.calls).toEqual([
+			["makeOffline", items],
+			["removeOffline", items]
+		])
+	})
+
+	it("download stays enabled offline when every item is a stored file", () => {
+		const a = file("a")
+		const b = file("b")
+		const stored = offline([a, b], marks([], [a, b]), false).find(descriptor => descriptor.id === "download")
+		const partly = offline([a, b], marks([], [a]), false).find(descriptor => descriptor.id === "download")
+
+		expect(stored?.enabled).toBeUndefined()
+		expect(partly?.enabled).toBe(false)
+		expect(offline([a], undefined, false).find(descriptor => descriptor.id === "download")?.enabled).toBe(false)
+	})
+
+	it("the trash offers no offline entries", () => {
+		const root = file("root")
+		const offered = offline([root, file()], marks([root]), true, "trash").map(descriptor => descriptor.id)
+
+		expect(offered).not.toContain("makeOffline")
+		expect(offered).not.toContain("removeOffline")
 	})
 })
