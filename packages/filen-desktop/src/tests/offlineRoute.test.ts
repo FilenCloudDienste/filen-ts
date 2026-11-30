@@ -173,10 +173,89 @@ describe("serveOffline", () => {
 			expect(response.headers.get("cache-control")).toBe("no-store")
 			expect(response.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'")
 			expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+			expect(response.headers.get("cross-origin-resource-policy")).toBe("same-origin")
 		}
 
 		expect(deps.opened).toEqual([])
 		expect(deps.statted).toEqual([])
+	})
+
+	test("the normalized type is the one sent", async () => {
+		for (const raw of ["%EF%BB%BFimage%2Fpng", "Image%2FPNG", "%20image%2Fpng%20"]) {
+			const response = await serveOffline(request(`/__offline/${UUID}?type=${raw}`), fakeDeps(), false)
+
+			expect(response.status).toBe(200)
+			expect(response.headers.get("content-type")).toBe("image/png")
+			expect(response.headers.get("content-disposition")).toBeNull()
+		}
+	})
+
+	test("a cross-site request is refused before the store is asked; every answer carries CORP", async () => {
+		const deps = fakeDeps()
+		const localPath = vi.spyOn(deps, "localPath")
+		const crossSite = await serveOffline(request(`/__offline/${GONE}`, { headers: { "sec-fetch-site": "cross-site" } }), deps, false)
+
+		expect(crossSite.status).toBe(404)
+		expect(crossSite.headers.get("cross-origin-resource-policy")).toBe("same-origin")
+		expect(localPath).not.toHaveBeenCalled()
+		expect(deps.statted).toEqual([])
+		expect(deps.missing).not.toHaveBeenCalled()
+
+		const sameOrigin = await serveOffline(request(`/__offline/${UUID}`, { headers: { "sec-fetch-site": "same-origin" } }), deps, false)
+
+		expect(sameOrigin.status).toBe(200)
+
+		const unsatisfiable = await serveOffline(request(`/__offline/${UUID}`, { headers: { range: "bytes=10-" } }), deps, false)
+
+		expect(unsatisfiable.headers.get("cross-origin-resource-policy")).toBe("same-origin")
+		expect((await serveOffline(request(`/__offline/${OTHER}`), deps, false)).headers.get("cross-origin-resource-policy")).toBe(
+			"same-origin"
+		)
+	})
+
+	test("a copy that goes or shrinks after its stat errors the body and is reported missing", async () => {
+		const failing: OfflineRouteDeps["open"] = () =>
+			new ReadableStream<Uint8Array>({
+				start: controller => {
+					controller.error(new Error("ENOENT"))
+				}
+			})
+		const short: OfflineRouteDeps["open"] = () =>
+			new ReadableStream<Uint8Array>({
+				start: controller => {
+					controller.enqueue(new TextEncoder().encode("0123"))
+					controller.close()
+				}
+			})
+
+		for (const open of [failing, short]) {
+			const deps = { ...fakeDeps(), open }
+			const response = await serveOffline(request(`/__offline/${UUID}`), deps, false)
+
+			expect(response.status).toBe(200)
+			await expect(response.text()).rejects.toThrow()
+			expect(deps.missing).toHaveBeenCalledExactlyOnceWith(UUID)
+		}
+
+		const deps = fakeDeps()
+		const whole = await serveOffline(request(`/__offline/${UUID}`, { headers: { range: "bytes=3-" } }), deps, false)
+
+		expect(await whole.text()).toBe("3456789")
+		expect(deps.missing).not.toHaveBeenCalled()
+	})
+
+	test("cancelling the body cancels the file stream", async () => {
+		const cancel = vi.fn()
+		const deps = {
+			...fakeDeps(),
+			open: () => new ReadableStream<Uint8Array>({ pull: controller => controller.enqueue(new Uint8Array(1)), cancel })
+		}
+		const response = await serveOffline(request(`/__offline/${UUID}`), deps, false)
+
+		await response.body?.cancel("gone")
+
+		expect(cancel).toHaveBeenCalledExactlyOnceWith("gone")
+		expect(deps.missing).not.toHaveBeenCalled()
 	})
 
 	test("a uuid the store does not hold answers 404 without touching the disk", async () => {

@@ -19,6 +19,7 @@ export interface OfflineRouteDeps {
 const BASE_HEADERS: Readonly<Record<string, string>> = {
 	"cache-control": "no-store",
 	"content-security-policy": "sandbox; default-src 'none'",
+	"cross-origin-resource-policy": "same-origin",
 	"x-content-type-options": "nosniff"
 }
 
@@ -27,6 +28,56 @@ const DOCUMENT_DESTINATIONS: ReadonlySet<string> = new Set(["document", "iframe"
 
 export function isOfflineRequest(pathname: string): boolean {
 	return pathname.startsWith(DESKTOP_OFFLINE_ROUTE)
+}
+
+// The opened range as a stream that reports the copy missing when the file went or shrank after its stat: the answer
+// is already committed by then, so the body errors and the store re-checks the item.
+function guardedBody(
+	deps: OfflineRouteDeps,
+	uuid: string,
+	path: string,
+	range: { start: number; end: number }
+): ReadableStream<Uint8Array> {
+	const reader = deps.open(path, range).getReader()
+	let remaining = range.end - range.start + 1
+
+	const fail = (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
+		deps.missing(uuid)
+		controller.error(error)
+	}
+
+	return new ReadableStream<Uint8Array>(
+		{
+			pull: async controller => {
+				let chunk: Awaited<ReturnType<typeof reader.read>>
+
+				try {
+					chunk = await reader.read()
+				} catch (error) {
+					fail(controller, error)
+
+					return
+				}
+
+				if (chunk.done) {
+					if (remaining > 0) {
+						fail(controller, new Error("offline copy shorter than its stat"))
+
+						return
+					}
+
+					controller.close()
+
+					return
+				}
+
+				remaining -= chunk.value.byteLength
+				controller.enqueue(chunk.value)
+			},
+			cancel: reason => reader.cancel(reason)
+		},
+		{ highWaterMark: 0 }
+	)
 }
 
 function answer(status: number, extra: Record<string, string> = {}, body: ReadableStream<Uint8Array> | null = null): Response {
@@ -42,7 +93,13 @@ export async function serveOffline(request: Request, deps: OfflineRouteDeps, nav
 	const url = new URL(request.url)
 	const uuid = desktopOfflineUuidOf(url.pathname)
 
-	if (uuid === null || navigation || DOCUMENT_DESTINATIONS.has(request.headers.get("sec-fetch-dest") ?? "")) {
+	if (
+		uuid === null ||
+		navigation ||
+		DOCUMENT_DESTINATIONS.has(request.headers.get("sec-fetch-dest") ?? "") ||
+		// A cross-origin frame must not learn which uuids are stored, nor make main stat them.
+		request.headers.get("sec-fetch-site") === "cross-site"
+	) {
 		return answer(404)
 	}
 
@@ -61,17 +118,18 @@ export async function serveOffline(request: Request, deps: OfflineRouteDeps, nav
 	}
 
 	const { size } = stats
-	const type = url.searchParams.get("type")
+	// The allowlist checks the normalized value, so that is the one sent: the raw query may hold characters a header refuses.
+	const type = url.searchParams.get("type")?.toLowerCase().trim() ?? null
 	const typeHeaders: Record<string, string> =
 		type !== null && isAllowedInlineContentType(type)
 			? { "content-type": type }
 			: { "content-type": "application/octet-stream", "content-disposition": "attachment" }
-	const served = { ...typeHeaders, "accept-ranges": "bytes", "cross-origin-resource-policy": "same-origin" }
+	const served = { ...typeHeaders, "accept-ranges": "bytes" }
 	const head = request.method === "HEAD"
 	const rangeHeader = request.headers.get("range")
 
 	if (rangeHeader === null) {
-		const body = head || size === 0 ? null : deps.open(localPath, { start: 0, end: size - 1 })
+		const body = head || size === 0 ? null : guardedBody(deps, uuid, localPath, { start: 0, end: size - 1 })
 
 		return answer(200, { ...served, "content-length": String(size) }, body)
 	}
@@ -87,7 +145,7 @@ export async function serveOffline(request: Request, deps: OfflineRouteDeps, nav
 	return answer(
 		206,
 		{ ...served, "content-length": String(end - start + 1), "content-range": `bytes ${start}-${end}/${size}` },
-		head ? null : deps.open(localPath, { start, end })
+		head ? null : guardedBody(deps, uuid, localPath, { start, end })
 	)
 }
 
