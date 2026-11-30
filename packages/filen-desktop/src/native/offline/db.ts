@@ -81,6 +81,7 @@ export interface OfflineDb {
 	getMeta(key: OfflineMetaKey): string | undefined
 	setMeta(key: OfflineMetaKey, value: string): void
 	deleteMeta(key: OfflineMetaKey): void
+	// `run` must be synchronous: a promise would commit before its work.
 	transaction<T>(run: () => T): T
 	clear(): void
 	close(): void
@@ -108,8 +109,8 @@ CREATE TABLE items (
 CREATE INDEX items_parent ON items(parent_uuid) WHERE parent_uuid IS NOT NULL;
 -- parent: the directory holding the entry (a root's is its remote parent). path: relative to the root, '' for the root
 -- and standalone files. name '' and name_key '' only for an entry never decrypted. color: the wasm DirColor string.
--- stable_uuid: a file's whole-life id (survives content edits), NULL for directories and shared-in files; what the
--- open-in-app plan resolves store-only rows by.
+-- stable_uuid: a file's whole-life id (survives content edits), NULL for directories and shared-in files; what a
+-- stored copy is found by across content edits.
 CREATE TABLE entries (
 	uuid TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES items(uuid) ON DELETE CASCADE, parent TEXT,
 	kind INTEGER NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
@@ -281,7 +282,11 @@ function migrate(db: DatabaseSync, from: number, options: OfflineDbOptions): voi
 
 		db.exec("COMMIT")
 	} catch (error) {
-		db.exec("ROLLBACK")
+		// SQLite already rolled back on some errors (SQLITE_FULL, some IOERR and CORRUPT); a second ROLLBACK would throw
+		// and hide the original error.
+		if (db.isTransaction) {
+			db.exec("ROLLBACK")
+		}
 
 		throw error
 	}
@@ -357,8 +362,9 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 		FROM entries WHERE root = ? AND kind = 0`
 	)
 	const updateTotals = prepare("UPDATE items SET files = ?, stored_files = ?, size = ? WHERE uuid = ?")
-	// deleteItem cascades to the entries; dropItemRow's callers re-root them first, so it finds none.
+	// deleteItem cascades to the entries. dropItemRow's callers re-root them first; one still rooted there refuses it.
 	const deleteItemRow = prepare("DELETE FROM items WHERE uuid = ?")
+	const dropEmptyItemRow = prepare("DELETE FROM items WHERE uuid = ?1 AND NOT EXISTS (SELECT 1 FROM entries WHERE root = ?1)")
 	const entryByUuid = prepare(`SELECT ${ENTRY_COLUMNS} FROM entries WHERE uuid = ?`)
 	const rootByUuid = prepare("SELECT root FROM entries WHERE uuid = ?")
 	const standaloneByKey = prepare(
@@ -399,7 +405,7 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 	const upsertMeta = prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
 	const deleteMetaRow = prepare("DELETE FROM meta WHERE key = ?")
 
-	// Joins a running transaction instead of nesting one.
+	// Synchronous `run` only: a promise would commit before its work. Joins a running transaction instead of nesting one.
 	const transaction = <T>(run: () => T): T => {
 		if (db.isTransaction) {
 			return run()
@@ -414,7 +420,9 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 
 			return result
 		} catch (error) {
-			db.exec("ROLLBACK")
+			if (db.isTransaction) {
+				db.exec("ROLLBACK")
+			}
 
 			throw error
 		}
@@ -458,7 +466,9 @@ function createOfflineDb(db: DatabaseSync): OfflineDb {
 			deleteItemRow.run(uuid)
 		},
 		dropItemRow: uuid => {
-			deleteItemRow.run(uuid)
+			if (dropEmptyItemRow.run(uuid).changes === 0 && itemByUuid.get(uuid) !== undefined) {
+				throw new Error("offline: dropItemRow on an item that still roots entries")
+			}
 		},
 		entry: uuid => {
 			const row = entryByUuid.get(uuid)

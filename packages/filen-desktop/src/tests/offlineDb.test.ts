@@ -253,6 +253,18 @@ describe("OfflineDb", () => {
 		expect(db.entry("a")?.root).toBe("b")
 	})
 
+	test("dropItemRow refuses an item that still roots entries", () => {
+		const db = openDb()
+
+		putTree(db, "a")
+		db.upsertEntries([entry("f", "a")])
+
+		expect(() => db.dropItemRow("a")).toThrow("still roots entries")
+		expect(db.item("a")?.uuid).toBe("a")
+		expect(db.entry("f")?.root).toBe("a")
+		expect(() => db.dropItemRow("missing")).not.toThrow()
+	})
+
 	test("rootOf finds the tree of any entry; itemsWithParent finds roots and standalone files by remote parent", () => {
 		const db = openDb()
 
@@ -400,6 +412,65 @@ describe("OfflineDb", () => {
 		expect(db.getMeta("driveMessageId")).toBe("12345678901234567891")
 		db.deleteMeta("driveMessageId")
 		expect(db.getMeta("driveMessageId")).toBeUndefined()
+	})
+
+	test("a full database surfaces SQLITE_FULL from a transaction, not a failed rollback", () => {
+		openDb().close()
+		open = []
+
+		// A cap on this connection's database size, set through the test-only migration seam.
+		const cap = (db: DatabaseSync) => db.exec("PRAGMA max_page_count = 20")
+		const opened = openOfflineDb(file, log, { migrations: [...OFFLINE_MIGRATIONS, cap], version: 2 })
+
+		if (!opened.ok) {
+			throw new Error(opened.reason)
+		}
+
+		open.push(opened.db)
+		putTree(opened.db, "d")
+
+		const rows = Array.from({ length: 2000 }, (_, index) => entry(`f${index}`, "d", { name: "x".repeat(200) }))
+		const failure: unknown = (() => {
+			try {
+				opened.db.upsertEntries(rows)
+			} catch (error) {
+				return error
+			}
+
+			return undefined
+		})()
+
+		expect(failure).toMatchObject({ errcode: 13 })
+		expect(opened.db.entry("f0")).toBeUndefined()
+		expect(opened.db.transaction(() => 7)).toBe(7)
+	})
+
+	test("a full database during a migration surfaces SQLITE_FULL and keeps the old version", () => {
+		openDb().close()
+		open = []
+
+		const fill = (db: DatabaseSync) => {
+			db.exec("PRAGMA max_page_count = 20; CREATE TABLE filler (value TEXT)")
+
+			const insert = db.prepare("INSERT INTO filler VALUES (?)")
+
+			for (let index = 0; index < 2000; index++) {
+				insert.run("x".repeat(200))
+			}
+		}
+		const failure: unknown = (() => {
+			try {
+				openOfflineDb(file, log, { migrations: [...OFFLINE_MIGRATIONS, fill], version: 2 })
+			} catch (error) {
+				return error
+			}
+
+			return undefined
+		})()
+
+		expect(failure).toMatchObject({ errcode: 13 })
+		expect(probe("PRAGMA user_version")).toBe(OFFLINE_SCHEMA_VERSION)
+		expect(probe("SELECT COUNT(*) FROM sqlite_master WHERE name = 'filler'")).toBe(0)
 	})
 
 	test("a throwing transaction rolls back", () => {
