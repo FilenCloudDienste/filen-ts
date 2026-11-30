@@ -252,6 +252,26 @@ describe("open in app: opening a copy", () => {
 		expect(openPath).toHaveBeenCalledWith(live.path)
 	})
 
+	test("a writable open of a version open read-only makes that copy writable before it opens it, with no download", async () => {
+		const readOnly = entryOf({ writable: false, stableUuid: null, state: "idle" })
+		const { deps, startDownload, openPath, entries } = setup({ entries: [readOnly], existing: [readOnly.path] })
+		const opened = valueOf(await openCopy(deps, USER, item()))
+
+		expect(opened).toEqual({ ...readOnly, writable: true, stableUuid: STABLE, state: "idle" })
+		expect(entries.get(readOnly.id)).toEqual(opened)
+		expect(startDownload).not.toHaveBeenCalled()
+		expect(openPath).toHaveBeenCalledWith(readOnly.path)
+	})
+
+	test("a read-only open of a version open writable reuses that copy as it is", async () => {
+		const live = entryOf()
+		const { deps, startDownload, entries } = setup({ entries: [live], existing: [live.path] })
+
+		expect(valueOf(await openCopy(deps, USER, item({ writable: false, stableUuid: null })))).toEqual(live)
+		expect(entries.get(live.id)).toEqual(live)
+		expect(startDownload).not.toHaveBeenCalled()
+	})
+
 	test("re-opening never reuses another user's copy", async () => {
 		const other = entryOf({ userId: "2" })
 		const { deps, startDownload } = setup({ entries: [other], existing: [other.path] })

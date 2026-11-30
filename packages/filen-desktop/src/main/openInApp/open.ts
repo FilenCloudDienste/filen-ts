@@ -171,7 +171,10 @@ export async function openCopy(
 
 	// The live copy of this version first; then any copy of the file's lineage (an older version, a stale one) that holds
 	// an edit not uploaded yet: reopened rather than a second document, its edit then going up as an edited copy.
+	// A read-only copy of this version reused by an open that can save back is made writable first (upgradable): its
+	// edits then sync back too.
 	const exact = (entry: JournalEntry) => entry.uuid === item.uuid && entry.state !== "stale"
+	const upgradable = (entry: JournalEntry) => exact(entry) && !entry.writable && item.writable && item.stableUuid !== null
 	const candidates = journal
 		.entries(userId)
 		.filter(entry => exact(entry) || (item.stableUuid !== null && entry.stableUuid === item.stableUuid))
@@ -209,10 +212,23 @@ export async function openCopy(
 			return SIGNED_OUT
 		}
 
-		// A refusal keeps the copy: it may hold an edit not uploaded yet.
-		const refused = await deps.openPath(entry.path)
+		let reused = entry
 
-		return refused === "" ? { ok: true, value: entry } : OPEN_REFUSED
+		// Written before the app sees it: a copy whose saves could not be followed is never opened.
+		if (upgradable(entry) && item.stableUuid !== null) {
+			reused = { ...entry, writable: true, stableUuid: item.stableUuid, state: "idle" }
+
+			try {
+				await journal.put(reused)
+			} catch (error) {
+				return failed("unknown", errorCode(error))
+			}
+		}
+
+		// A refusal keeps the copy: it may hold an edit not uploaded yet.
+		const refused = await deps.openPath(reused.path)
+
+		return refused === "" ? { ok: true, value: reused } : OPEN_REFUSED
 	}
 
 	const cloud = executable([item.name], options)

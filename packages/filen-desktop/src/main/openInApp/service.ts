@@ -1394,6 +1394,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 				// By lineage: an open of the version a save just made and one of the version before it never race.
 				const key = `${userId}\n${item.stableUuid ?? item.uuid}`
+				// The read-only entries before the open: one it reuses writable was made writable by it.
+				let readOnly = new Set<string>()
 				const run = (opening.get(key) ?? Promise.resolve()).then(async () => {
 					// A save of this copy in flight settles first: the reuse decision reads the uuid it leaves.
 					await Promise.all(
@@ -1401,6 +1403,13 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 							.entries(userId)
 							.filter(entry => entry.uuid === item.uuid || (item.stableUuid !== null && entry.stableUuid === item.stableUuid))
 							.map(entry => lives.get(entry.id)?.queue(() => Promise.resolve()))
+					)
+
+					readOnly = new Set(
+						journal
+							.entries(userId)
+							.filter(entry => !entry.writable)
+							.map(entry => entry.id)
 					)
 
 					return openCopy(deps, userId, item, options, signedInStill)
@@ -1444,6 +1453,12 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 				}
 
 				watch(entry)
+
+				// A read-only copy made writable: what was edited in it meanwhile goes up now (an unchanged copy needs nothing).
+				if (readOnly.has(entry.id) && syncsBack(entry)) {
+					void check(liveOf(entry))
+				}
+
 				void sweepOnce(userId)
 
 				return { ok: true, value: { watching: (lives.get(entry.id)?.watcher ?? null) !== null } }

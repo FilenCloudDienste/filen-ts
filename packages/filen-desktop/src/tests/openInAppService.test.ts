@@ -989,6 +989,32 @@ describe("open in app: saving copies back", () => {
 		expect(context.service.saving(USER)).toBe(0)
 	})
 
+	test("a writable open of a copy open read-only watches it; an edit made meanwhile goes up as a version", async () => {
+		const readOnly = entryOf({ writable: false, stableUuid: null, state: "idle" })
+		const item: DesktopOpenItem = {
+			uuid: UUID,
+			stableUuid: STABLE,
+			name: "report.docx",
+			size: 5,
+			file: { variant: "AnyFile.File", value: `{"uuid":"${UUID}"}` },
+			writable: true
+		}
+		const unchanged = await resumed(setup({ entries: [readOnly] }))
+
+		expect(await unchanged.service.open(item)).toEqual({ ok: true, value: { watching: true } })
+		await unchanged.flush()
+		expect(unchanged.entries.get("e1")).toMatchObject({ writable: true, stableUuid: STABLE, state: "watching" })
+		expect(unchanged.resolve).not.toHaveBeenCalled()
+
+		const edited = await resumed(setup({ entries: [readOnly], files: [[readOnly.path, V1]] }))
+
+		expect(await edited.service.open(item)).toEqual({ ok: true, value: { watching: true } })
+		await edited.flush()
+		expect(edited.resolve).toHaveBeenCalledWith({ stableUuid: STABLE, openedUuid: UUID })
+		expect(edited.uploads[0]?.request).toMatchObject({ paths: [readOnly.path], name: "report.docx" })
+		expect(edited.freeName).not.toHaveBeenCalled()
+	})
+
 	test("an invalid cloud file keeps the copy and asks, never waits", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 
