@@ -30,7 +30,8 @@ import { budgetWatchdog, inventory, json, LIVE_UPLOAD_MS, openChain, pidsOf, rea
 //   O5  N cut off (offlineBlock.ts), a save (the journal: waiting), the quit through the quit prompt for open copies'
 //       edits (main's message box, answered Quit), N started again still cut off, the block lifted: the edit lands
 //   O6  the followed file trashed (rclone), then a save: no upload and a Needs attention entry (read through CDP);
-//       Upload to Filen… into the chain's directory (the directory picker): a new file under a keep-both name
+//       Upload to Filen… into the chain's directory (the directory picker): a new file under the drive's keep-both
+//       name, which is the name itself (the trashed file no longer holds it)
 //   O7  the sign-out, the chain's last step, with an edit not saved (its file trashed again): main's confirm answered
 //       Sign out anyway, the edit in <Downloads>/Filen unsaved edits
 // The confirm before opening an executable is main's own message box and is not driven here: no executable is opened
@@ -548,7 +549,9 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 			return `the journal asks (fileGone); Needs attention lists "${(await listedEntry.first().innerText()).replace(/\s+/g, " ")}"; the cloud directory as it was ${String(NOTHING_MS / 1000)} s later`
 		})
 
-		await findings.must(`O6 ${UPLOAD_TO} into ${cloudDir}: a new file under a keep-both name`, async () => {
+		// The drive's keep-both name (driveKeepBothName, the SDK's naming) is the name itself while it is free, and the
+		// trash freed it: the first half saw it gone from the directory.
+		await findings.must(`O6 ${UPLOAD_TO} into ${cloudDir}: a new file under the keep-both name, its own`, async () => {
 			await page()
 				.locator(`#${NEEDS_ATTENTION} li`)
 				.filter({ hasText: attentionName })
@@ -589,8 +592,8 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 				fail(`${errorMessage(error)}; the directory: ${(await listed()).map(item => item.path).join(", ")}`)
 			)
 
-			if (added.length !== 1 || added[0] === attentionName) {
-				fail(`uploaded as ${added.join(", ")}`)
+			if (added.length !== 1 || added[0] !== attentionName) {
+				fail(`uploaded as ${added.join(", ")}, not ${attentionName}`)
 			}
 
 			await shot("o6-uploaded")
