@@ -112,6 +112,18 @@ public static class FilenE2eDialog {
 		}, IntPtr.Zero);
 		return found.ToArray();
 	}
+	// Every visible top-level #32770 window of one of the processes, owned windows included (EnumWindows lists them).
+	public static IntPtr[] DialogsOf(int[] pids) {
+		var found = new System.Collections.Generic.List<IntPtr>();
+		EnumWindows((hwnd, param) => {
+			if (!IsWindowVisible(hwnd) || Class(hwnd) != "#32770") return true;
+			uint pid;
+			GetWindowThreadProcessId(hwnd, out pid);
+			if (Array.IndexOf(pids, (int)pid) >= 0) found.Add(hwnd);
+			return true;
+		}, IntPtr.Zero);
+		return found.ToArray();
+	}
 	const uint BM_GETCHECK = 0x00F0;
 	// The check state (0 off, 1 on) of the first Button among the dialog's descendants whose text, without its &
 	// accelerator, starts with the prefix; -1 when there is none.
@@ -184,10 +196,12 @@ throw 'the dialog was not answered; cancelled'
 `
 }
 
-// A message box main shows (dialog.showMessageBox: a task dialog, a #32770 window, top-level or owned by the app's
-// window), found through UI Automation among the windows of `pids`: its button whose name, without its & accelerator,
-// is `button` (a command link's name may go on with its note on a line of its own) is invoked. Waits up to `seconds`
-// for it; when none came, the visible windows are listed.
+// A message box main shows (dialog.showMessageBox: a task dialog, a #32770 window owned by the app's window or
+// top-level), found by its window handle among the windows of `pids` (EnumWindows: walking UI Automation's tree from the
+// desktop did not reach the quit prompt owned by the app's window), then read through UI Automation from that handle:
+// its invokable element, of any control type, whose name, without its & accelerator, is `button` (a custom label is a
+// command link, whose name may go on with its note on a line of its own) is invoked. Waits up to `seconds` for it; when
+// none came, the invokable elements each box of `pids` showed and the visible windows are listed.
 function messageBoxScript(button: string, pids: readonly number[], seconds: number): string {
 	return `
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -195,40 +209,35 @@ Add-Type -TypeDefinition @'
 ${WIN32}
 '@
 $label = ${psQuote(button)}
-$pids = @(${pids.map(String).join(", ")})
+$pids = [int[]]@(${pids.map(String).join(", ")})
 $A = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
-$dialogClass = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
-$buttonType = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+$invokable = New-Object System.Windows.Automation.PropertyCondition($A::IsInvokePatternAvailableProperty, $true)
+$seen = @{}
 $deadline = (Get-Date).AddSeconds(${String(seconds)})
 while ((Get-Date) -lt $deadline) {
-	$dialogs = @()
-	foreach ($top in $A::RootElement.FindAll($scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
-		try {
-			if ($pids -notcontains $top.Current.ProcessId) { continue }
-			if ($top.Current.ClassName -eq '#32770') { $dialogs += $top }
-			foreach ($owned in $top.FindAll($scope::Children, $dialogClass)) { $dialogs += $owned }
-		} catch [System.Windows.Automation.ElementNotAvailableException] {
-			"a window closed while it was read"
-		}
-	}
-	foreach ($dialog in $dialogs) {
+	foreach ($hwnd in [FilenE2eDialog]::DialogsOf($pids)) {
 		# A window that closes meanwhile (ElementNotAvailable) is passed over; the next round looks again.
 		try {
-			foreach ($candidate in $dialog.FindAll($scope::Descendants, $buttonType)) {
+			$dialog = $A::FromHandle($hwnd)
+			$names = @()
+			foreach ($candidate in $dialog.FindAll($scope::Descendants, $invokable)) {
 				$name = $candidate.Current.Name.Replace('&', '').Trim()
+				$names += "$($candidate.Current.ControlType.ProgrammaticName) '$name'"
 				if ($name -eq $label -or $name.StartsWith($label + [char]10) -or $name.StartsWith($label + [char]13)) {
 					$candidate.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-					"clicked '$label' on '$($dialog.Current.Name)' (#32770 of process $($dialog.Current.ProcessId))"
+					"clicked '$label' on '$($dialog.Current.Name)' (#32770 hwnd $hwnd of process $($dialog.Current.ProcessId))"
 					exit 0
 				}
 			}
+			$seen["$hwnd"] = "box hwnd $hwnd '$([FilenE2eDialog]::Text($hwnd))': $($names -join ', ')"
 		} catch [System.Windows.Automation.ElementNotAvailableException] {
 			"a window closed while it was read"
 		}
 	}
 	Start-Sleep -Milliseconds 500
 }
+$seen.Values | ForEach-Object { $_ }
 [FilenE2eDialog]::Windows() | ForEach-Object { "window $_" }
 throw ${psQuote(`no message box with a "${button}" button on the app's windows within ${String(seconds)} s`)}
 `
