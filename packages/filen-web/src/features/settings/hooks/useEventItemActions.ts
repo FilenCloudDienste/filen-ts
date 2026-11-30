@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { defaultRevealDeps } from "@/features/drive/lib/reveal"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import type { EventItemRef } from "@/features/settings/lib/eventModel"
@@ -25,7 +26,7 @@ export const eventItemLookupDeps: EventItemLookupDeps = {
 export type EventItemStatus = "idle" | "pending" | "gone"
 
 // Show in Cloud Drive and Open location, each looked up on click. Leaving for the drive closes the dialog with
-// the settings route; a lookup that finds nothing marks the item gone instead.
+// the settings route; a lookup that finds nothing marks the item gone instead. Offline, neither looks anything up.
 export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | undefined; rootUuid: string | undefined }) {
 	const { t } = useTranslation("events")
 	const navigate = useNavigate()
@@ -58,7 +59,7 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 	}
 
 	async function showInDrive(): Promise<void> {
-		if (item === undefined || itemStatus !== "idle") {
+		if (item === undefined || itemStatus !== "idle" || refuseOffline()) {
 			return
 		}
 
@@ -82,7 +83,7 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 	}
 
 	async function openLocation(uuid: string): Promise<void> {
-		if (locationPending) {
+		if (locationPending || refuseOffline()) {
 			return
 		}
 

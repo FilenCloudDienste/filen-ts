@@ -426,6 +426,8 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 							<TooltipIconButton
 								label={t("transfersRowShowInDirectory")}
 								className={ROW_ACTION_CLASS}
+								disabled={!isOnline}
+								title={isOnline ? undefined : t("common:offlineActionDisabled")}
 								onClick={() => {
 									onShowInDirectory(revealItem)
 								}}

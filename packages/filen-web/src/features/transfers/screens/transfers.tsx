@@ -46,6 +46,7 @@ import {
 	type TransferRowCommand
 } from "@/features/transfers/lib/rowKeys.logic"
 import { showJobToast } from "@/features/transfers/lib/jobToast"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { clampListboxIndex, listboxKeyTarget, resolveCursorIndex } from "@/features/drive/lib/listbox"
 import { hasCommandModifier } from "@/lib/rowKeys"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
@@ -373,6 +374,7 @@ function TransfersList({
 	onShowInDirectory: (item: DriveItem) => void
 }) {
 	const { t } = useTranslation("transfers")
+	const isOnline = useIsOnline()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const scrollRef = useRef<HTMLDivElement | null>(null)
 	const { rows, activeEnd } = list
@@ -535,6 +537,7 @@ function TransfersList({
 		ROW_KEYS,
 		[rowIds, onRequestCancel]
 	)
+	// The item's path is read from the server: offline, as its button, not at all.
 	const revealRef = useAction(
 		"transfers.rowShowInDirectory",
 		event => {
@@ -546,7 +549,7 @@ function TransfersList({
 				onShowInDirectory(item)
 			}
 		},
-		ROW_KEYS,
+		{ ...ROW_KEYS, enabled: isOnline },
 		[onShowInDirectory]
 	)
 	const detailsRef = useAction(

@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
 import { useAction } from "@/lib/keymap/useAction"
+import { useIsOnline } from "@/lib/useIsOnline"
 import type { Options } from "react-hotkeys-hook"
 
 // Add selected fires from the filter box as well as from the rows.
@@ -83,7 +84,8 @@ function AddTrackRow({ item, alreadyAdded, selected, disabled, alreadyAddedLabel
 // disabled with an inline hint instead of being hidden — addTracksToPlaylistAction's own dedup against
 // the freshest copy would silently no-op it anyway, so this is purely a click-saving affordance.
 export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracksDialogProps) {
-	const { t } = useTranslation(["audio", "drive"])
+	const { t } = useTranslation(["audio", "drive", "common"])
+	const isOnline = useIsOnline()
 	const { pathStack, listingQuery, items: rows, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
 	const [filter, setFilter] = useDirectoryPickerFilter(pathStack)
 	const [selected, setSelected] = useState<Map<string, DriveItem>>(new Map())
@@ -156,7 +158,8 @@ export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracks
 			event.currentTarget.querySelector<HTMLInputElement>('input[type="search"]')?.focus()
 		}
 	})
-	// From the filter box too, where a user who just narrowed the list is.
+	// From the filter box too, where a user who just narrowed the list is. Adding writes the playlist: offline, neither
+	// the key nor the button.
 	const confirmRef = useAction(
 		"playlists.pickerConfirm",
 		event => {
@@ -166,7 +169,7 @@ export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracks
 				void handleAdd()
 			}
 		},
-		PICKER_CONFIRM_KEYS,
+		{ ...PICKER_CONFIRM_KEYS, enabled: isOnline },
 		[pending, selected]
 	)
 
@@ -239,7 +242,8 @@ export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracks
 				/>
 				<DialogFooter>
 					<Button
-						disabled={pending || selected.size === 0}
+						disabled={pending || selected.size === 0 || !isOnline}
+						title={isOnline ? undefined : t("common:offlineActionDisabled")}
 						onClick={() => {
 							void handleAdd()
 						}}

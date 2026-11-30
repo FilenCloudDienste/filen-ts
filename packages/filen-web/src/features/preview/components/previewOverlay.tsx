@@ -982,7 +982,6 @@ export function PreviewOverlay({
 				editable ||
 				anyEditing ||
 				keyboardEvent.repeat ||
-				!isOnline ||
 				isAnyMenuOpen() ||
 				driveItem === undefined ||
 				!previewDownloadable(downloadable, variant)
@@ -990,11 +989,11 @@ export function PreviewOverlay({
 				return
 			}
 
-			// As the header's Download.
+			// As the header's Download: offline too, where startDownloads saves bytes the preview holds and refuses the rest.
 			void startDownloads([driveItem])
 		},
 		IN_EDITORS_AND_FIELDS,
-		[editable, anyEditing, isOnline, driveItem, downloadable, variant]
+		[editable, anyEditing, driveItem, downloadable, variant]
 	)
 
 	// Another file in this slot (File ▸ New presentation, made by `make` once allowed) drops the buffer: asked about
@@ -1479,8 +1478,6 @@ export function PreviewOverlay({
 									{download !== null ? (
 										<TooltipIconButton
 											label={t("previewDownloadAction")}
-											disabled={!isOnline}
-											title={!isOnline ? t("common:offlineActionDisabled") : undefined}
 											shortcut={<Kbd action="preview.download" />}
 											onClick={download}
 										>

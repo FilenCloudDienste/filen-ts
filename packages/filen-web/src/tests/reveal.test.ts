@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient } from "@tanstack/react-query"
+import { QueryClient, onlineManager } from "@tanstack/react-query"
 import type { Dir, File, GetItemPathResult } from "@filen/sdk-rs"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 
@@ -23,6 +23,7 @@ import {
 	type RevealDeps
 } from "@/features/drive/lib/reveal"
 import { testUuid } from "@/tests/support/uuid"
+import "@/lib/i18n"
 
 function ancestor(uuid: string): Dir {
 	return {
@@ -159,5 +160,22 @@ describe("runOpenContainingDirectory", () => {
 		expect(useDriveStore.getState().pendingReveal).toBeNull()
 		expect(navigate).not.toHaveBeenCalled()
 		expect(toastError).toHaveBeenCalledExactlyOnceWith("walk failed")
+	})
+
+	it("offline, refuses with the offline toast and walks nothing", async () => {
+		const navigate = vi.fn()
+		const fetchPath = vi.fn(() => Promise.resolve(pathResult(["a"])))
+
+		onlineManager.setOnline(false)
+
+		try {
+			expect(await runOpenContainingDirectory(deps(fetchPath), hitItem(), navigate)).toBeNull()
+		} finally {
+			onlineManager.setOnline(true)
+		}
+
+		expect(fetchPath).not.toHaveBeenCalled()
+		expect(navigate).not.toHaveBeenCalled()
+		expect(toastError).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
 	})
 })

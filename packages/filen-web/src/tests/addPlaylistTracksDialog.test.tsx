@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { onlineManager } from "@tanstack/react-query"
 import type { File as SdkFile, UuidStr } from "@filen/sdk-rs"
 import type { Playlist } from "@filen/shared"
 import "@/lib/i18n"
@@ -35,6 +36,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 const { AddPlaylistTracksDialog } = await import("@/features/audio/components/addPlaylistTracksDialog")
 const { registerAllActions } = await import("@/lib/keymap/actions")
+const { liveActionIds } = await import("@/lib/keymap/liveActions")
 
 registerAllActions()
 
@@ -61,6 +63,7 @@ const PLAYLIST = { uuid: "playlist", name: "Mix", files: [] } as unknown as Play
 afterEach(() => {
 	cleanup()
 	vi.clearAllMocks()
+	onlineManager.setOnline(true)
 })
 
 describe("AddPlaylistTracksDialog", () => {
@@ -97,5 +100,34 @@ describe("AddPlaylistTracksDialog", () => {
 			picker.items[2]?.data.uuid,
 			picker.items[4999]?.data.uuid
 		])
+	})
+
+	it("playlists.pickerConfirm is not offered by the palette while offline, and is again once online", () => {
+		mockViewportHeight(element => element.classList.contains("overflow-y-auto"), 400)
+		picker.items = [track(1)]
+
+		render(
+			<AddPlaylistTracksDialog
+				playlist={PLAYLIST}
+				onClose={vi.fn()}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "track00001.mp3" }))
+
+		const focus = screen.getByRole("button", { name: "track00001.mp3" })
+
+		expect(liveActionIds(focus)).toContain("playlists.pickerConfirm")
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+		expect(liveActionIds(focus)).not.toContain("playlists.pickerConfirm")
+		expect(screen.getByRole("button", { name: "Add 1 track" }).hasAttribute("disabled")).toBe(true)
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+		expect(liveActionIds(focus)).toContain("playlists.pickerConfirm")
 	})
 })

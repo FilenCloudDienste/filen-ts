@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { mockViewportHeight } from "@/tests/support/viewport"
 import { act, render, screen, cleanup, fireEvent, within } from "@testing-library/react"
 import { createElement } from "react"
+import { onlineManager } from "@tanstack/react-query"
 import "@/lib/i18n"
 import type { Transfer } from "@/features/transfers/store/useTransfersStore"
+import type { DriveItem } from "@/features/drive/lib/item"
 
 // Same mock boundary as transfersControl.test.ts's own: the real sdk client module touches a Vite
 // `?worker`, unresolvable/unwanted under this node/jsdom vitest run — TransfersScreen's Cancel-all
@@ -21,6 +23,7 @@ const { useDriveJobsStore } = await import("@/features/transfers/store/useDriveJ
 const { createCopyJob } = await import("@/features/drive/lib/copy.logic")
 const { TransfersScreen } = await import("@/features/transfers/screens/transfers")
 const { registerAllActions } = await import("@/lib/keymap/actions")
+const { liveActionIds } = await import("@/lib/keymap/liveActions")
 
 // The screen binds the transfers keys.
 registerAllActions()
@@ -391,5 +394,39 @@ describe("TransfersScreen — order by state", () => {
 
 		expect(rowNames(container)).toEqual(["second.txt", "waiting.txt", "paused.txt", "failed.txt", "done.txt", "moving.txt"])
 		expect(animate).not.toHaveBeenCalled()
+	})
+})
+
+// Only its identity is read here.
+const LANDED = { type: "file", data: { uuid: "f" } } as unknown as DriveItem
+
+// Show in directory reads the item's path from the server.
+describe("TransfersScreen — offline", () => {
+	afterEach(() => {
+		onlineManager.setOnline(true)
+	})
+
+	it("transfers.rowShowInDirectory is not offered by the palette while offline, and is again once online", () => {
+		mockListViewport()
+		useTransfersStore.setState({
+			transfers: [transfer({ status: "done", bytesTransferred: 100, item: LANDED })]
+		})
+
+		const { container } = render(createElement(TransfersScreen))
+		const row = container.querySelector("[data-transfer-id]")
+
+		expect(row).not.toBeNull()
+		expect(liveActionIds(row)).toContain("transfers.rowShowInDirectory")
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+		expect(liveActionIds(row)).not.toContain("transfers.rowShowInDirectory")
+		expect(screen.getByRole("button", { name: "Show in directory" }).getAttribute("aria-disabled")).toBe("true")
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+		expect(liveActionIds(row)).toContain("transfers.rowShowInDirectory")
 	})
 })

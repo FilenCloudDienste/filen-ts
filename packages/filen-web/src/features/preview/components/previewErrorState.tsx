@@ -6,7 +6,6 @@ import { Button } from "@/components/ui/button"
 import { LoadingState } from "@/components/loadingState"
 import { CARD_SURFACE_CLASS } from "@/components/ui/surface"
 import { errorLabel } from "@/lib/i18n/errorLabel"
-import { useIsOnline } from "@/lib/useIsOnline"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import { usePreviewDownload } from "@/features/preview/lib/accessMode"
 import { ImagePlaceholderContext } from "@/features/preview/lib/imageDisplay"
@@ -37,11 +36,11 @@ export function PreviewErrorState({ message, onRetry, action }: { message: strin
 }
 
 // The host's Download (see PreviewDownloadableProvider), offered where the preview cannot show the file;
-// nothing where the host offers none. Disabled offline, like the header's own.
+// nothing where the host offers none. Offline too, like the header's own: the host's download saves bytes already held
+// and refuses what needs the network.
 export function PreviewDownloadButton({ variant, size }: Pick<ComponentProps<typeof Button>, "variant" | "size">) {
-	const { t } = useTranslation(["preview", "common"])
+	const { t } = useTranslation("preview")
 	const download = usePreviewDownload()
-	const isOnline = useIsOnline()
 
 	if (download === null) {
 		return null
@@ -51,8 +50,6 @@ export function PreviewDownloadButton({ variant, size }: Pick<ComponentProps<typ
 		<Button
 			variant={variant ?? "outline"}
 			size={size}
-			disabled={!isOnline}
-			title={!isOnline ? t("common:offlineActionDisabled") : undefined}
 			onClick={download}
 		>
 			<DownloadIcon data-icon="inline-start" />

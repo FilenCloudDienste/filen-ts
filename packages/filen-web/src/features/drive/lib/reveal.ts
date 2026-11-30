@@ -3,6 +3,7 @@ import type { GetItemPathResult } from "@filen/sdk-rs"
 import { queryNow } from "@/queries/queryNow"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { errorLabel } from "@/lib/i18n/errorLabel"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 import { parentNavigationTarget, type DriveNavigationTarget } from "@/features/drive/lib/navigate"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
@@ -57,6 +58,12 @@ export async function runOpenContainingDirectory(
 	item: DriveItem,
 	navigate: (target: DriveNavigationTarget) => void
 ): Promise<DriveNavigationTarget | null> {
+	// The walk reads the path from the server (no held chain offline, above): refused with the offline toast instead of
+	// the network error it would end in.
+	if (refuseOffline()) {
+		return null
+	}
+
 	const outcome = await resolveContainingDirectoryTarget(deps, item)
 
 	if (outcome.status === "error") {

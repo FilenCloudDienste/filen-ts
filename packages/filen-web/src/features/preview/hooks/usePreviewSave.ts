@@ -1,6 +1,7 @@
 import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
+import { onlineManager } from "@tanstack/react-query"
 import type { DriveItem } from "@/features/drive/lib/item"
 import {
 	isUnresolvableParentError,
@@ -27,6 +28,7 @@ import type { VideoEditorCommands } from "@/features/preview/videoEdit/component
 import type { VideoEditState } from "@/features/preview/videoEdit/useVideoEditMode"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { log } from "@/lib/log"
+import { refuseOffline } from "@/lib/refuseOffline"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { useLatestRef } from "@/lib/useLatestRef"
@@ -140,6 +142,11 @@ export function usePreviewSave({
 		// Nor under a dialog: over the remote-change question it would decide it for the user, and a save
 		// from the unsaved-changes prompt or a menu dialog would act behind it.
 		if (!editable || !dirty || targetItem === undefined || targetRawItem === undefined || saveBlocked) {
+			return false
+		}
+
+		// A save uploads: offline, one the user asked for says why and an autosave waits, the edits kept either way.
+		if (auto ? !onlineManager.isOnline() : refuseOffline()) {
 			return false
 		}
 
@@ -259,7 +266,8 @@ export function usePreviewSave({
 			!dirty ||
 			saving ||
 			(target.kind === "inPlace" && !editable) ||
-			saveBlocked
+			saveBlocked ||
+			refuseOffline()
 		) {
 			return false
 		}

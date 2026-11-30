@@ -240,6 +240,7 @@ function EventDetailContent({
 	const nameQuery = useEventLocationNameQuery(unresolved ? locationUuid : undefined)
 	const lookupRef = eventLookupRef(description)
 	const actions = useEventItemActions({ item: lookupRef, rootUuid: ctx.rootUuid })
+	const isOnline = useIsOnline()
 
 	let location: EventDetailLocation | undefined
 
@@ -280,6 +281,7 @@ function EventDetailContent({
 		[description, when, view]
 	)
 
+	// The lookup reads the item from the server: offline, neither the key nor the button.
 	useAction(
 		"settings.showEventInDrive",
 		event => {
@@ -290,7 +292,7 @@ function EventDetailContent({
 			event.preventDefault()
 			void actions.showInDrive()
 		},
-		keyOptions,
+		{ ...keyOptions, enabled: isOnline },
 		[lookupRef, actions]
 	)
 
@@ -368,7 +370,8 @@ function EventDetailContent({
 				</Button>
 				{lookupRef === undefined ? null : (
 					<Button
-						disabled={actions.itemStatus !== "idle"}
+						disabled={actions.itemStatus !== "idle" || !isOnline}
+						title={isOnline ? undefined : tCommon("offlineActionDisabled")}
 						onClick={() => {
 							void actions.showInDrive()
 						}}

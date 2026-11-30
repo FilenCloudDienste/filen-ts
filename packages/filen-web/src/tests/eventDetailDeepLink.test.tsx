@@ -23,6 +23,8 @@ import { queryClient } from "@/queries/client"
 import { EventDetailDialog } from "@/features/settings/components/events/eventDetailDialog"
 import { testUuid } from "@/tests/support/uuid"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { liveActionIds } from "@/lib/keymap/liveActions"
+import type { EventEntry } from "@/features/settings/lib/eventsPagination"
 
 // The dialog binds the event keys.
 registerAllActions()
@@ -100,5 +102,65 @@ describe("EventDetailDialog deep link", () => {
 		renderDeepLink()
 
 		expect(screen.getByText("You're offline. This event loads once you're back online.")).toBeTruthy()
+	})
+})
+
+// An uploaded file's event, which offers Show in Cloud Drive.
+function uploadedEntry(): EventEntry {
+	const kind = {
+		type: "fileUploaded",
+		ip: "203.0.113.7",
+		userAgent: "test",
+		metadata: {
+			type: "decoded",
+			data: { name: "report.pdf", mime: "application/pdf", modified: 0n, size: 1n, key: "key", version: 2 }
+		},
+		uuid: testUuid("file"),
+		stableUuid: undefined,
+		newUuid: undefined,
+		parent: testUuid("docs"),
+		bucket: undefined,
+		region: undefined,
+		rm: undefined,
+		chunks: 1n,
+		version: 2,
+		favorited: undefined,
+		timestamp: 0n,
+		currentUuid: undefined
+	} as const
+
+	return {
+		type: "ok",
+		key: "1",
+		timestamp: 1_700_000_000_000n,
+		event: { type: "ok", id: 1n, timestamp: 1_700_000_000_000n, uuid: UUID, kind }
+	}
+}
+
+describe("EventDetailDialog offline", () => {
+	it("settings.showEventInDrive is not offered by the palette while offline, and is again once online", () => {
+		const view = () => (
+			<QueryClientProvider client={queryClient}>
+				<EventDetailDialog
+					eventUuid={UUID}
+					entry={uploadedEntry()}
+					waitForList={false}
+					onClose={() => undefined}
+					onStep={() => undefined}
+				/>
+			</QueryClientProvider>
+		)
+		const { rerender } = render(view())
+
+		expect(liveActionIds(null)).toContain("settings.showEventInDrive")
+
+		online.value = false
+		rerender(view())
+		expect(liveActionIds(null)).not.toContain("settings.showEventInDrive")
+		expect(screen.getByRole("button", { name: "Show in Cloud Drive" }).hasAttribute("disabled")).toBe(true)
+
+		online.value = true
+		rerender(view())
+		expect(liveActionIds(null)).toContain("settings.showEventInDrive")
 	})
 })
