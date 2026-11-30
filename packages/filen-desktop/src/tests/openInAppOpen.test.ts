@@ -4,7 +4,8 @@ import type { LocalPlatform } from "@filen/shared/localName"
 import { describe, expect, test, vi } from "vitest"
 import { codedError } from "../main/atomicFile.ts"
 import type { CopySnapshot, JournalEntry, JournalStatus, OpenJournal } from "../main/openInApp/journal.ts"
-import { localCopyName, openCopiesRoot, openCopy, type OpenCopyDeps, unconfirmedExecutableName } from "../main/openInApp/open.ts"
+import { localCopyName, openCopy, type OpenCopyDeps, unconfirmedExecutableName } from "../main/openInApp/open.ts"
+import { openCopiesRoot } from "../shared/tempLayout.ts"
 import type { DownloadWatch, TransfersService } from "../main/transfers/service.ts"
 
 const ROOT = path.resolve("open-copies")

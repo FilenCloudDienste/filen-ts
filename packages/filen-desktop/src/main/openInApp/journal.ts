@@ -62,8 +62,6 @@ export interface OpenJournal {
 
 export type JournalStatus = "ok" | "corrupt" | "unreadable"
 
-export const JOURNAL_FILE = "journal.json"
-
 const idSchema = type("0 < string <= 64")
 
 const snapshotSchema = pinned<CopySnapshot>()(type({ size: countSchema, mtimeNs: /^(?:0|[1-9]\d{0,29})$/, "+": "delete" }))

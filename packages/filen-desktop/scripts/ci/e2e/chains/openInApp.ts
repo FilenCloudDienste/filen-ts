@@ -5,8 +5,7 @@ import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { DesktopOpenAttention } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
-import { openCopiesRoot } from "../../../../src/main/openInApp/open.ts"
-import { TEMP_SESSION_NAME } from "../../../../src/shared/tempLayout.ts"
+import { JOURNAL_FILE, openCopiesRoot, TEMP_SESSION_NAME } from "../../../../src/shared/tempLayout.ts"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import type { Arch, Target } from "../../targets.ts"
 import { APP_ORIGIN, clearDialogs, desktop, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
@@ -101,7 +100,7 @@ const HOOK = `(() => {
 	return true
 })()`
 
-// What the harness reads of main's journal (<userData>/open-copies/journal.json): ids, paths, states, kinds.
+// What the harness reads of main's journal (<open-copies root>/journal.json): ids, paths, states, kinds.
 interface JournalEntry {
 	id: string
 	path: string
@@ -128,7 +127,8 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 		path.basename(target.userData)
 	)
 	const root = openCopiesRoot({ platform: process.platform, userData: target.userData, localBase })
-	const journalFile = path.join(target.userData, "open-copies", "journal.json")
+	// Main's journal lives in the root: under LOCALAPPDATA on Windows, not the roaming userData.
+	const journalFile = path.join(root, JOURNAL_FILE)
 	const unsavedDir = path.join(homedir(), "Downloads", UNSAVED_DIR)
 	let copy = ""
 	let entryId = ""

@@ -20,13 +20,6 @@ export const ORPHAN_MAX_AGE_MS = 7 * 86_400_000
 // MAX_PATH less its terminating NUL.
 const WIN32_MAX_PATH = 259
 
-// macOS and Linux: in userData; Windows: under LOCALAPPDATA, never the roaming userData. The journal lives in it.
-export function openCopiesRoot(options: { platform: NodeJS.Platform; userData: string; localBase: string }): string {
-	return options.platform === "win32"
-		? path.win32.join(options.localBase, "open-copies")
-		: path.posix.join(options.userData, "open-copies")
-}
-
 function isHighSurrogate(code: number): boolean {
 	return code >= 0xd800 && code <= 0xdbff
 }

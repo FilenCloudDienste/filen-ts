@@ -11,3 +11,13 @@ export function isTempSessionFile(root: string, target: string): boolean {
 
 	return path.dirname(dir) === path.resolve(root) && TEMP_SESSION_NAME.test(path.basename(dir)) && path.basename(resolved) !== ""
 }
+
+// The open-in-app temp root: macOS and Linux in userData; Windows under LOCALAPPDATA, never the roaming userData. The
+// journal (JOURNAL_FILE) lives in it. Node-loadable as it is: the e2e harness imports it.
+export function openCopiesRoot(options: { platform: NodeJS.Platform; userData: string; localBase: string }): string {
+	return options.platform === "win32"
+		? path.win32.join(options.localBase, "open-copies")
+		: path.posix.join(options.userData, "open-copies")
+}
+
+export const JOURNAL_FILE = "journal.json"
