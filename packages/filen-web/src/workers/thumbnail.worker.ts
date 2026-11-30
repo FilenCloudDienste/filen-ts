@@ -3,7 +3,7 @@ import { UnauthClient, type AnyFile, type Client, type JsClientConfig, type Stri
 import { asByteStream, imageSniffStream } from "@/lib/media/imageSniff"
 import { toErrorDTO } from "@/lib/sdk/errors"
 import { EarlyCancels } from "@/workers/earlyCancels"
-import { offlineFiles, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
+import { isOfflineReadable, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { openLocalStream } from "@/workers/localRead"
 import { log } from "@/lib/log"
 import { THUMB_PDF_READ_MAX } from "@/features/drive/lib/thumbnails.logic"
@@ -77,7 +77,7 @@ async function fromBlob(
 // A stored file's thumbnail or art reads its local copy only while offline and within the SDK's 64 MiB
 // `max_source_bytes`: the from-stream decode buffers the whole source, where online the SDK reads a chunk or two.
 function readsStoredCopy(file: AnyFile): boolean {
-	return offline.mode && Number(file.size) <= THUMB_PDF_READ_MAX && offlineFiles.has(file.uuid)
+	return offline.mode && Number(file.size) <= THUMB_PDF_READ_MAX && isOfflineReadable(file.uuid)
 }
 
 // The route's body, with whether reading it failed: told apart from a decoder that rejected bytes the route served.
@@ -109,7 +109,7 @@ function trackedBody(body: ReadableStream<Uint8Array>): { stream: ReadableStream
 }
 
 // `consume` over the stored copy ([start, end) when given), as `{ value }`. Null when the route failed (not served,
-// refused, or its body broke) short of an abort: the uuid is suspended (offlineFiles.ts) and the caller runs its SDK
+// refused twice, or its body broke) short of an abort: the uuid is suspended (offlineFiles.ts) and the caller runs its SDK
 // call once. A decoder that rejects bytes the route served throws: the copy is the file, so the network would not help.
 async function fromStoredCopy<T>(
 	uuid: string,
@@ -117,22 +117,32 @@ async function fromStoredCopy<T>(
 	signal: AbortSignal,
 	consume: (body: ReadableStream<Uint8Array>) => Promise<T>
 ): Promise<{ value: T } | null> {
-	let body: ReturnType<typeof trackedBody> | null = null
+	// A route that failed before any byte reached the decoder is tried once more: a transient error must not cost a
+	// download. One that broke mid-body is not (the decoder already took part of it).
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let body: ReturnType<typeof trackedBody> | null = null
 
-	try {
-		const opened = await openLocalStream(fetch, uuid, range, signal)
+		try {
+			const opened = await openLocalStream(fetch, uuid, range, signal)
 
-		if (opened !== null) {
+			if (opened === null) {
+				break
+			}
+
 			body = trackedBody(opened)
 
 			return { value: await consume(body.stream) }
-		}
-	} catch (error) {
-		if (signal.aborted || (body !== null && !body.failed())) {
-			throw error
-		}
+		} catch (error) {
+			if (signal.aborted || (body !== null && !body.failed())) {
+				throw error
+			}
 
-		log.warn("thumbnail.worker", "stored copy unreadable; reading through the SDK", error)
+			log.warn("thumbnail.worker", "stored copy unreadable", error)
+
+			if (body !== null) {
+				break
+			}
+		}
 	}
 
 	suspendOfflineFile(uuid)

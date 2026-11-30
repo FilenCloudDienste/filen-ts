@@ -85,7 +85,7 @@ import {
 	type LockEvent,
 	type LockId
 } from "@filen/sdk-rs"
-import { offlineFiles, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
+import { isOfflineReadable, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { readLocalRange } from "@/workers/localRead"
 import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
@@ -662,8 +662,9 @@ type FileRangeRead = (
 ) => Promise<Uint8Array>
 
 // readRemoteRange for a session's file, from the desktop offline store's copy when it holds one: the same bytes, with
-// no download or decrypt. A copy the route does not serve, or a read that failed short of an abort, is suspended until
-// the store's next change (offlineFiles.ts) and read through the SDK once. Anonymous reads (public links, linked items) never come here.
+// no download or decrypt. A copy the route does not serve, or a read that failed twice short of an abort, is suspended
+// until the store's next change or OFFLINE_SUSPEND_MS (offlineFiles.ts) and read through the SDK meanwhile. Anonymous
+// reads (public links, linked items) never come here.
 async function readFileRange(
 	c: Pick<Client, "downloadFileToWriter">,
 	file: AnyFile,
@@ -672,20 +673,37 @@ async function readFileRange(
 	signal: AbortSignal,
 	progress?: PreviewProgress
 ): Promise<Uint8Array> {
-	if (offlineFiles.has(file.uuid)) {
-		try {
-			// A window past the end reads what the copy has, as the SDK's read does.
-			const local = await readLocalRange(fetch, file.uuid, start, Math.min(end, Math.max(start, Number(file.size))), signal, progress)
+	if (isOfflineReadable(file.uuid)) {
+		// A failed read is tried once more before the SDK: a transient route error must not cost a download.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				// A window past the end reads what the copy has, as the SDK's read does.
+				const local = await readLocalRange(
+					fetch,
+					file.uuid,
+					start,
+					Math.min(end, Math.max(start, Number(file.size))),
+					signal,
+					progress
+				)
 
-			if (local !== null) {
-				return local
-			}
-		} catch (error) {
-			if (signal.aborted) {
-				throw error
-			}
+				if (local !== null) {
+					return local
+				}
 
-			log.warn("sdk.worker", "stored copy unreadable; reading through the SDK", error)
+				// Not served (the route's 404): no retry.
+				break
+			} catch (error) {
+				if (signal.aborted) {
+					throw error
+				}
+
+				log.warn("sdk.worker", "stored copy unreadable", error)
+
+				if (progress !== undefined) {
+					progress.received = 0
+				}
+			}
 		}
 
 		suspendOfflineFile(file.uuid)

@@ -2,14 +2,39 @@
 // page (features/offline/lib/offlineStore.ts) posts the whole set once, then only what changed.
 export const offlineFiles = new Set<string>()
 
-// Stored files whose route read failed: read through the SDK until the store's next snapshot or delta, which puts them
-// back unless it removes them (a copy reported missing leaves the store; a transient error does not outlive a delta).
-const suspended = new Set<string>()
+// How long a stored file whose route read failed is read through the SDK instead. The store's next snapshot or delta
+// ends it sooner; offline the host makes none, so a transient error must not outlast this either.
+export const OFFLINE_SUSPEND_MS = 30_000
+
+// Stored files whose route read failed, with when.
+const suspended = new Map<string, number>()
 
 export function suspendOfflineFile(uuid: string): void {
-	if (offlineFiles.delete(uuid)) {
-		suspended.add(uuid)
+	if (offlineFiles.has(uuid)) {
+		suspended.set(uuid, Date.now())
 	}
+}
+
+// Whether a read of `uuid` goes to the stored copy: the store holds it and no failed read suspended it in the last
+// OFFLINE_SUSPEND_MS.
+export function isOfflineReadable(uuid: string): boolean {
+	if (!offlineFiles.has(uuid)) {
+		return false
+	}
+
+	const at = suspended.get(uuid)
+
+	if (at === undefined) {
+		return true
+	}
+
+	if (Date.now() - at < OFFLINE_SUSPEND_MS) {
+		return false
+	}
+
+	suspended.delete(uuid)
+
+	return true
 }
 
 export const offlineFilesApi = {
@@ -22,10 +47,6 @@ export const offlineFilesApi = {
 		}
 	},
 	changeOfflineFiles(added: string[], removed: string[]): void {
-		for (const uuid of suspended) {
-			offlineFiles.add(uuid)
-		}
-
 		suspended.clear()
 
 		for (const uuid of removed) {

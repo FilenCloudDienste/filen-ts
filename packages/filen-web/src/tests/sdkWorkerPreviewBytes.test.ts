@@ -481,20 +481,53 @@ describe("sdk worker range reads of stored offline files", () => {
 		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
 	})
 
-	it("a transient route error reads through the SDK and reads locally again after the store's next delta", async () => {
+	it("a route error is read again once before the SDK", async () => {
+		fetchMock.mockRejectedValueOnce(new TypeError("fetch failed"))
+		fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([4, 5]), { status: 206 }))
+
+		expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s4"))).toEqual([4, 5])
+		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fakeClient.downloadFileToWriter).not.toHaveBeenCalled()
+	})
+
+	it("a route failing twice reads through the SDK and reads locally again after the store's next delta", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
 		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
 		fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([4, 5]), { status: 206 }))
 		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
 
 		await api.readFileBytesRange(stored, 3, 5, "s5")
 		await api.readFileBytesRange(stored, 3, 5, "s6")
-		expect(fetchMock).toHaveBeenCalledTimes(1)
+		expect(fetchMock).toHaveBeenCalledTimes(2)
 		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
 
 		await api.changeOfflineFiles([], [])
 		expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s7"))).toEqual([4, 5])
-		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fetchMock).toHaveBeenCalledTimes(3)
 		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
+	})
+
+	it("offline, with no delta coming, a suspended copy is read locally again after 30 s", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		try {
+			fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+			fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+			fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([4, 5]), { status: 206 }))
+			fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
+
+			await api.readFileBytesRange(stored, 3, 5, "s8")
+			vi.advanceTimersByTime(29_999)
+			await api.readFileBytesRange(stored, 3, 5, "s9")
+			expect(fetchMock).toHaveBeenCalledTimes(2)
+
+			vi.advanceTimersByTime(1)
+			expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s10"))).toEqual([4, 5])
+			expect(fetchMock).toHaveBeenCalledTimes(3)
+			expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 
 	it("a window past the end reads what the copy has, as the SDK does", async () => {

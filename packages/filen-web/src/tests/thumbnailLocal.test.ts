@@ -166,7 +166,19 @@ describe("thumbnail worker, stored offline files", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2)
 	})
 
+	test("a route error is read again once before the SDK", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+		fakeClient.makeThumbnailFromStream.mockResolvedValue(THUMBNAIL)
+
+		await api.makeThumbnail(fileOf(3), 384, 768, 80)
+
+		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fakeClient.makeThumbnailFromStream).toHaveBeenCalledTimes(1)
+		expect(fakeClient.makeThumbnailInMemory).not.toHaveBeenCalled()
+	})
+
 	test("a suspended uuid reads locally again after the store's next delta", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
 		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
 		fakeClient.makeThumbnailFromStream.mockResolvedValue(THUMBNAIL)
 
@@ -176,7 +188,7 @@ describe("thumbnail worker, stored offline files", () => {
 		await api.changeOfflineFiles(["ffffffff-0000-4000-8000-000000000000"], [])
 		await api.makeThumbnail(fileOf(3), 384, 768, 80)
 
-		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fetchMock).toHaveBeenCalledTimes(3)
 		expect(fakeClient.makeThumbnailFromStream).toHaveBeenCalledTimes(1)
 	})
 
