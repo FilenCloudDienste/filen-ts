@@ -1,7 +1,17 @@
 import * as FileSystem from "expo-file-system"
 import logger from "@/lib/logger"
 import type { DriveItem } from "@/types"
-import { run, runOrThrow, Semaphore, KeyedSemaphores, dirnameOf, errorMessage, validateUuid, type DeferFn } from "@filen/shared"
+import {
+	run,
+	runOrThrow,
+	Semaphore,
+	KeyedSemaphores,
+	dirnameOf,
+	errorMessage,
+	validateUuid,
+	isListingDegraded,
+	type DeferFn
+} from "@filen/shared"
 import transfers from "@/features/transfers/transfers"
 import { serialize, deserialize, serializeEquals } from "@/lib/serializer"
 import auth from "@/lib/auth"
@@ -1489,7 +1499,10 @@ export class Offline {
 			// deletions for this pass (moves and downloads still apply; deletions resume once the
 			// listing is clean). The pass is marked DEGRADED: the commit below still advances using
 			// the verified union so a permanent scan error can never block the meta forever.
-			const listingDegraded = scanErrors.length > 0 || unreadableListedFiles > 0
+			const listingDegraded = isListingDegraded({
+				scanErrors: scanErrors.length,
+				unreadableListedFiles
+			})
 			const plan = planTreeReconcile({
 				remote,
 				local,

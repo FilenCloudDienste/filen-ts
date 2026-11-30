@@ -863,6 +863,83 @@ describe("offlineSync — standalone files", () => {
 		expect(syncErrors()).toEqual([])
 	})
 
+	it("adopts a new version whose name differs only in Unicode form", async () => {
+		const oldItem = makeFileItem("file-old", "Café.txt")
+		const order: string[] = []
+
+		givenFiles([
+			{
+				item: oldItem,
+				parent: makeNormalParent("parent-1")
+			}
+		])
+		client.listDir.mockResolvedValue({
+			dirs: [],
+			files: [makeRemoteFile("file-new", "Café.txt", uuidParent("parent-1"))]
+		})
+		vi.mocked(offline.storeFile).mockImplementation(async () => {
+			order.push("storeFile")
+
+			return true
+		})
+		vi.mocked(offline.removeItem).mockImplementation(async () => {
+			order.push("removeItem")
+		})
+
+		await runManualPass()
+
+		expect(order).toEqual(["storeFile", "removeItem"])
+		expect(vi.mocked(offline.storeFile).mock.calls[0]?.[0]?.file.data.uuid).toBe("file-new")
+		expect(vi.mocked(offline.removeItem)).toHaveBeenCalledWith(oldItem)
+		expect(client.getFileOptional).not.toHaveBeenCalled()
+	})
+
+	it("keeps a vanished standalone file when its parent listing held an unreadable file", async () => {
+		givenFiles([
+			{
+				item: makeFileItem("file-1", "doc.txt"),
+				parent: makeSharedParent("shared-parent")
+			}
+		])
+		client.listSharedDir.mockResolvedValue({
+			dirs: [],
+			files: [
+				{
+					uuid: "file-unreadable",
+					parent: uuidParent("shared-parent"),
+					meta: {
+						tag: "Encrypted",
+						inner: ["ciphertext"]
+					}
+				}
+			]
+		})
+
+		await runManualPass()
+
+		expect(vi.mocked(offline.removeItem)).not.toHaveBeenCalled()
+		expect(vi.mocked(offline.storeFile)).not.toHaveBeenCalled()
+		expect(client.getFileOptional).not.toHaveBeenCalled()
+	})
+
+	it("does not adopt across a trailing space", async () => {
+		givenFiles([
+			{
+				item: makeFileItem("file-old", "a.txt"),
+				parent: makeNormalParent("parent-1")
+			}
+		])
+		client.listDir.mockResolvedValue({
+			dirs: [],
+			files: [makeRemoteFile("file-new", "a.txt ", uuidParent("parent-1"))]
+		})
+
+		await runManualPass()
+
+		expect(vi.mocked(offline.storeFile)).not.toHaveBeenCalled()
+		expect(client.getFileOptional).toHaveBeenCalledWith("file-old", expect.anything())
+	})
+
 	it("11. moved (absent, no name match, getFileOptional → other parent) → renameStandaloneFile re-anchor, NOT removed", async () => {
 		givenFiles([
 			{

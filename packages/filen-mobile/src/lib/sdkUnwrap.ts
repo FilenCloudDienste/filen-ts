@@ -24,7 +24,7 @@ import {
 } from "@filen/sdk-rs"
 import { FILE_PUBLIC_LINK_URL_PREFIX, DIRECTORY_PUBLIC_LINK_URL_PREFIX } from "@/constants"
 import type { DriveItem } from "@/types"
-import { type Prettify } from "@filen/shared"
+import { isTrashParent as isTrashParentTag, type Prettify } from "@filen/shared"
 import cache from "@/lib/cache"
 import type { DrivePath } from "@/hooks/useDrivePath"
 
@@ -73,7 +73,7 @@ export function normalParentUuidOf(item: DriveItem): string | null {
 // resolve to undefined instead), so this single tag check is the trash discriminator for both Dir
 // and File lookup results.
 export function isTrashParent(parent: ParentUuid): boolean {
-	return parent.tag === ParentUuid_Tags.Trash
+	return isTrashParentTag(parent)
 }
 
 export type UnwrapDirMetaBase = {

@@ -1,4 +1,16 @@
-import { run, Semaphore, driveItemName, errorMessage } from "@filen/shared"
+import {
+	run,
+	Semaphore,
+	driveItemName,
+	errorMessage,
+	isGoneOrTrashed as isGoneOrTrashedShared,
+	isGoneListingErrorKind,
+	isListingDegraded,
+	isSyncableContextTag,
+	classifyParentLookup,
+	filesByNameKey,
+	vanishedFileVerdict
+} from "@filen/shared"
 import logger from "@/lib/logger"
 import { onlineManager } from "@tanstack/react-query"
 import NetInfo from "@react-native-community/netinfo"
@@ -27,7 +39,6 @@ import {
 	unwrappedDirIntoDriveItem,
 	unwrappedFileIntoDriveItem,
 	unwrapParentUuid,
-	isTrashParent,
 	type UnwrapDirMetaResult,
 	type UnwrapFileMetaResult
 } from "@/lib/sdkUnwrap"
@@ -114,10 +125,13 @@ type ParentListingState =
 				// byUuid intentionally includes undecryptable entries — existence needs no decrypted
 				// name, and an undecryptable meta alone must never cause a deletion (design §5.4).
 				byUuid: Map<string, UnwrapFileMetaResult>
-				// byName requires a decrypted name; keys are trim().toLowerCase() (backend names are
+				// byName requires a decrypted name; keys are nameCollisionKey (backend names are
 				// case-insensitively unique per directory).
 				byName: Map<string, UnwrapFileMetaResult>
 			}
+			// Scan errors or listed files with unreadable metadata: an unread file may be the new
+			// version of a vanished one, so a degraded listing never deletes.
+			degraded: boolean
 			dirs: {
 				byUuid: Map<string, UnwrapDirMetaResult>
 			}
@@ -136,7 +150,7 @@ type SyncItemArgs = {
 	listingState: ParentListingState | undefined
 }
 
-// Trash policy (shared isTrashParent from @/lib/sdkUnwrap): a getDirOptional / getFileOptional
+// Trash policy (shared isGoneOrTrashed from @filen/shared): a getDirOptional / getFileOptional
 // result whose parent tag is Trash means the item is trashed ⇒ remove the local copy, same as a
 // deleted (undefined) result. Permanently deleted items resolve to undefined instead of a Trash tag.
 
@@ -144,7 +158,7 @@ type SyncItemArgs = {
 // unsupported for sync and by-uuid lookups only work on user-owned items. Storing from linked
 // contexts keeps working — the stored bytes are simply a snapshot.
 function isLinkedParent(parent: OfflineParent): boolean {
-	return typeof parent !== "string" && parent.tag === AnyDirWithContext_Tags.Linked
+	return typeof parent !== "string" && !isSyncableContextTag(parent.tag)
 }
 
 // Own-cloud items (Normal-tagged parent context) support getDirOptional/getFileOptional fallbacks
@@ -156,7 +170,7 @@ function isOwnCloudParent(parent: OfflineParent): boolean {
 // Trash policy: a remote that no longer resolves, or resolves with a Trash parent-tag, loses its
 // local copy. The predicate's narrowing is only meaningful on the false branch.
 function isGoneOrTrashed(remote: { parent: ParentUuid } | undefined): remote is undefined {
-	return remote === undefined || isTrashParent(remote.parent)
+	return isGoneOrTrashedShared(remote)
 }
 
 // A listing failure that is positive evidence the parent itself is remotely gone (FolderNotFound)
@@ -164,13 +178,8 @@ function isGoneOrTrashed(remote: { parent: ParentUuid } | undefined): remote is 
 function isGoneListingError(error: unknown): boolean {
 	const unwrappedSdkError = unwrapSdkError(error)
 
-	if (!unwrappedSdkError) {
-		return false
-	}
-
-	const kind = unwrappedSdkError.kind()
-
-	return kind === ErrorKind.FolderNotFound || kind === ErrorKind.WrongPassword
+	// uniffi ErrorKind is numeric; the reverse map gives the name the shared rule compares.
+	return isGoneListingErrorKind(unwrappedSdkError ? ErrorKind[unwrappedSdkError.kind()] : undefined)
 }
 
 // Top-level offline sync orchestrator. Decides WHAT changed remotely (pure uuid decisions — file
@@ -320,14 +329,16 @@ export class OfflineSync {
 			}
 
 			const parentDir = parentLookup.data
+			const verdict = classifyParentLookup(parentDir, false)
 
-			if (parentDir === undefined) {
+			// With isAccountRoot false, "alive" implies a defined parentDir; the undefined check only narrows.
+			if (verdict === "unresolvable" || parentDir === undefined) {
 				return {
 					status: "unresolvable"
 				}
 			}
 
-			if (isTrashParent(parentDir.parent)) {
+			if (verdict === "trashContained") {
 				return {
 					status: "trashContained"
 				}
@@ -424,18 +435,19 @@ export class OfflineSync {
 					return
 				}
 
+				const unwrappedFiles = listResult.data.files.map(file => unwrapFileMeta(file))
 				const filesByUuid = new Map<string, UnwrapFileMetaResult>()
-				const filesByName = new Map<string, UnwrapFileMetaResult>()
+				let unreadableListedFiles = 0
 
-				for (const file of listResult.data.files) {
-					const unwrapped = unwrapFileMeta(file)
-
+				for (const unwrapped of unwrappedFiles) {
 					filesByUuid.set(unwrapped.file.uuid, unwrapped)
 
-					if (unwrapped.meta) {
-						filesByName.set(unwrapped.meta.name.trim().toLowerCase(), unwrapped)
+					if (!unwrapped.meta) {
+						unreadableListedFiles++
 					}
 				}
+
+				const filesByName = filesByNameKey(unwrappedFiles, unwrapped => unwrapped.meta?.name ?? null)
 
 				const dirsByUuid = new Map<string, UnwrapDirMetaResult>()
 
@@ -451,6 +463,10 @@ export class OfflineSync {
 						byUuid: filesByUuid,
 						byName: filesByName
 					},
+					degraded: isListingDegraded({
+						scanErrors: 0,
+						unreadableListedFiles
+					}),
 					dirs: {
 						byUuid: dirsByUuid
 					}
@@ -797,13 +813,23 @@ export class OfflineSync {
 			return
 		}
 
-		// Vanished from a clean listing. (a) Same name under a different uuid ⇒ new version of this
+		// Vanished from the listing. (a) Same name key under a different uuid ⇒ new version of this
 		// file: adopt the new uuid FIRST, drop the old copy only once the new one is durably stored.
-		const normalizedName = item.data.decryptedMeta?.name.trim().toLowerCase()
-		const nameMatch = normalizedName ? listingState.files.byName.get(normalizedName) : undefined
+		const verdict = vanishedFileVerdict(
+			{
+				uuid: item.data.uuid,
+				name: item.data.decryptedMeta?.name ?? null
+			},
+			listingState.files.byName,
+			match => match.file.uuid,
+			{
+				followable: isOwnCloudParent(parent),
+				degraded: listingState.degraded
+			}
+		)
 
-		if (nameMatch && nameMatch.file.uuid !== item.data.uuid) {
-			const newItem = unwrappedFileIntoDriveItem(nameMatch)
+		if (verdict.kind === "adopt") {
+			const newItem = unwrappedFileIntoDriveItem(verdict.match)
 			const adoption = await run(async () =>
 				offline.storeFile({
 					file: newItem,
@@ -831,10 +857,16 @@ export class OfflineSync {
 			return
 		}
 
-		// (b) No name match. Shared-in items support no by-uuid fallback — vanished from a clean
-		// listing is positive evidence the item is gone for us. Own-cloud items get the by-uuid
-		// move-follow/trash/delete decision.
-		if (!isOwnCloudParent(parent)) {
+		// (b) No name match. A degraded listing (scan errors or unreadable listed files) never
+		// deletes: an unread file may be the new version, so the copy stays for the next pass.
+		if (verdict.kind === "keep") {
+			return
+		}
+
+		// Shared-in items support no by-uuid fallback — vanished from a clean listing is positive
+		// evidence the item is gone for us. Own-cloud items get the by-uuid move-follow/trash/delete
+		// decision.
+		if (verdict.kind === "remove") {
 			await offline.removeItem(item)
 
 			return

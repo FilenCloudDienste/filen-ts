@@ -122,5 +122,14 @@ export const {
 	dotFilenSubdirRename,
 	isDotFilenName,
 	isRootDotFilen,
-	filterHiddenItems
+	filterHiddenItems,
+	nameCollisionKey,
+	isTrashParent,
+	isGoneOrTrashed,
+	isGoneListingErrorKind,
+	isListingDegraded,
+	isSyncableContextTag,
+	classifyParentLookup,
+	filesByNameKey,
+	vanishedFileVerdict
 } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
