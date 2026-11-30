@@ -56,6 +56,7 @@ import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
 import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead } from "./atomicFile.ts"
 import { autostartFile, setAutostart } from "./autostart.ts"
+import { BUSY_CONFIRM_PROCEED, busyConfirmOptions, openCopiesSignOutOptions, SIGN_OUT_ANYWAY } from "./confirmDialogs.ts"
 import { BADGE_DOT_SIZE, badgeDotBitmap } from "./badge.ts"
 import { parseHeaders } from "./headers.ts"
 import { createFileLog } from "./fileLog.ts"
@@ -922,17 +923,10 @@ function notifyOpenCopiesMoved(dir: string): void {
 }
 
 async function confirmOpenCopiesSignOut(unsynced: number): Promise<boolean> {
-	const options = {
-		type: "warning" as const,
-		buttons: [shellText("shellWait"), shellText("shellOpenInAppSignOutAnyway")],
-		defaultId: 0,
-		cancelId: 0,
-		message: shellText("shellOpenInAppSignOutTitle"),
-		detail: shellPlural("shellOpenInAppSignOutDetail", unsynced)
-	}
+	const options = openCopiesSignOutOptions(shellPlural("shellOpenInAppSignOutDetail", unsynced))
 	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
 
-	return response === 1
+	return response === SIGN_OUT_ANYWAY
 }
 
 // Asked on the window of the page that opened it, by main alone: a page cannot skip it.
@@ -1903,16 +1897,9 @@ function confirmUnload(window: BrowserWindow | null, action: string, detail = sh
 		window.show()
 	}
 
-	const options = {
-		type: "warning" as const,
-		buttons: [action, shellText("shellCancel")],
-		defaultId: 1,
-		cancelId: 1,
-		message: shellText("shellBusyTitle"),
-		detail
-	}
+	const options = busyConfirmOptions(action, detail)
 
-	return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === 0
+	return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === BUSY_CONFIRM_PROCEED
 }
 
 let badgeCount = 0
