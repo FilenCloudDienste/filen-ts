@@ -95,6 +95,8 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellTraySyncStopped: "Sync stopped",
 	/** Tray status line: a sync pair waits for the user (a conflict, held deletions). */
 	shellTraySyncAttention: "Sync needs attention",
+	/** Tray status line: every running sync pair waits for the server to be reachable again. */
+	shellTraySyncOffline: "Sync offline",
 	/** Tray status line while files are syncing. */
 	shellTraySyncing: "Syncing…",
 	/** Tray status line when every sync pair is in sync. */
