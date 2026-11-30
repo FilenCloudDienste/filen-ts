@@ -1,18 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 
-const { releasePreviewStream, previewStreamUrl, openDecodedAudioStream, audioMediaSource, streaming, alive } = vi.hoisted(() => ({
-	alive: { held: 0 },
-	releasePreviewStream: vi.fn<(id: string) => void>(),
-	previewStreamUrl: vi.fn((_file: unknown, _name: string, _type: string, id: string) => Promise.resolve(`/sw/download/${id}`)),
-	openDecodedAudioStream: vi.fn(),
-	audioMediaSource: vi.fn(),
-	streaming: { value: true }
-}))
+const { releasePreviewStream, previewStreamUrl, previewStreamStatus, openDecodedAudioStream, audioMediaSource, streaming, alive } =
+	vi.hoisted(() => ({
+		previewStreamStatus: vi.fn((_id: string) => Promise.resolve("present")),
+		alive: { held: 0 },
+		releasePreviewStream: vi.fn<(id: string) => void>(),
+		previewStreamUrl: vi.fn((_file: unknown, _name: string, _type: string, id: string) => Promise.resolve(`/sw/download/${id}`)),
+		openDecodedAudioStream: vi.fn(),
+		audioMediaSource: vi.fn(),
+		streaming: { value: true }
+	}))
 
 vi.mock("@/features/preview/lib/previewStream", () => ({
 	isMediaStreamAvailable: () => streaming.value,
 	previewStreamUrl,
+	previewStreamStatus,
+	isOfflineStreamUrl: (url: string) => url.startsWith("/__offline/"),
 	releasePreviewStream,
 	holdPreviewStreamAlive: () => {
 		alive.held++
@@ -51,6 +55,34 @@ afterEach(() => {
 })
 
 describe("resolveTrackSource", () => {
+	it("falls back from a stored copy only once the route no longer serves it", async () => {
+		const local = (_file: unknown, _name: string, _type: string, id: string) => Promise.resolve(`/__offline/a#${id}`)
+
+		previewStreamUrl.mockImplementationOnce(local).mockImplementationOnce(local)
+
+		const served = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+
+		// Still served: the failure is classified as before (a 404 of the first block is the stream's).
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(() => Promise.resolve(new Response(new Uint8Array(1024), { status: 206 })))
+		)
+		expect(await served.classify(4)).toBe("format")
+		expect(served.fallback?.()).toBe(false)
+
+		const unserved = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+		const id = (previewStreamUrl.mock.calls[1] as unknown[])[3]
+
+		previewStreamStatus.mockResolvedValueOnce("missing")
+		expect(await unserved.classify(4)).toBe("other")
+		expect(previewStreamStatus).toHaveBeenLastCalledWith(id)
+		expect(unserved.fallback?.()).toBe(true)
+
+		// A stream from the service worker has none.
+		expect((await resolveTrackSource(track("b.mp3"), new AbortController().signal)).fallback).toBeUndefined()
+		vi.unstubAllGlobals()
+	})
+
 	it("streams a file the browser plays as it is, and demotes it to its decoded stream on a format failure", async () => {
 		const source = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
 

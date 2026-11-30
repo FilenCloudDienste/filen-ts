@@ -108,9 +108,8 @@ async function startDecoder(data: ImageBufferSource, type: string, signal: Abort
 // `held`: the file's whole bytes when already in memory (the decoder copies them). `url`: the image's service worker
 // stream URL otherwise, whose head the worker hands over from the <img>'s own response (previewStreamHead; a local
 // stream's is read by range): a still costs no read beyond the <img>'s, and only an animation is fetched again, for
-// the decoder. A blob: URL is never
-// fetched (the CSP's connect-src refuses it). Aborting `signal` closes the decoder and stops the download; after a
-// resolution the caller owns both and closes the decoder itself.
+// the decoder. A blob: URL is never fetched (the CSP's connect-src refuses it). Aborting `signal` closes the decoder
+// and stops the download; after a resolution the caller owns both and closes the decoder itself.
 export async function openAnimation(
 	held: Uint8Array | undefined,
 	url: string,

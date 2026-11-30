@@ -434,6 +434,72 @@ describe("format demotion", () => {
 	})
 })
 
+describe("stored copy fallback", () => {
+	// A track served from the desktop offline store's copy until it fails as unserved; then through the service worker.
+	function storedThenNetwork(h: Harness): { fellBack: string[] } {
+		const fellBack: string[] = []
+
+		h.resolveSource.mockImplementation(t =>
+			Promise.resolve(
+				fellBack.includes(t.uuid)
+					? urlSource(`sw:${t.uuid}`, released)
+					: {
+							...urlSource(`local:${t.uuid}`, released),
+							fallback: () => {
+								fellBack.push(t.uuid)
+
+								return true
+							}
+						}
+			)
+		)
+
+		return { fellBack }
+	}
+
+	it("plays a track whose stored copy is not served at its start through the service worker", async () => {
+		const h = makeHarness()
+		const { fellBack } = storedThenNetwork(h)
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		// The route answered 404 before anything played: position 0, where a broken stream is not retried.
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+
+		expect(fellBack).toEqual(["a"])
+		expect(h.fake.calls.load).toEqual(["local:a", "sw:a"])
+		expect(released).toEqual(["local:a"])
+		expect(useAudioStore.getState().currentIndex).toBe(0)
+		expect(useAudioStore.getState().status).toBe("playing")
+		expect(useAudioStore.getState().lastError).toBeNull()
+	})
+
+	it("plays on through the service worker from where it stood when the stored copy fails mid-play", async () => {
+		const h = makeHarness()
+
+		storedThenNetwork(h)
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		h.setNow(2_000)
+		h.fake.setSample({ currentTimeMs: 90_000, durationMs: 240_000, paused: false, ended: false })
+		h.events().onTimeUpdate()
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+
+		expect(h.fake.calls.load).toEqual(["local:a", "sw:a"])
+		expect(h.fake.calls.seek).toEqual([90])
+		expect(useAudioStore.getState().currentIndex).toBe(0)
+
+		// The network route has no fallback of its own: its failure is handled as before.
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("format")))
+		await flush()
+		expect(useAudioStore.getState().currentIndex).toBe(1)
+	})
+})
+
 describe("bounded auto-skip", () => {
 	it("settles (paused) at the queue end rather than spinning when every track fails, loop off", async () => {
 		const h = makeHarness()

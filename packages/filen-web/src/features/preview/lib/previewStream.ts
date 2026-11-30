@@ -52,6 +52,12 @@ export async function previewStreamUrl(
 	// A linked file is a public link's, read without the session: never from the store.
 	if (options.access !== "anon" && !("linkedTag" in file) && isStoredFile(file.uuid) && !suspendedLocal.has(file.uuid)) {
 		followStore()
+
+		// Registered with the worker before (a prewarm, a revisit's id): it lets go of that registration and its key.
+		if (workerStreams.delete(id) && "serviceWorker" in navigator) {
+			navigator.serviceWorker.controller?.postMessage({ type: SW_MSG_RELEASE_PREVIEW, id })
+		}
+
 		localStreams.set(id, file.uuid)
 
 		return `${desktopOfflineUrl(file.uuid, contentType)}#${id}`
@@ -79,6 +85,7 @@ export async function previewStreamUrl(
 			}
 		)
 	} else {
+		workerStreams.add(id)
 		await registerWithSw(SW_MSG_REGISTER_PREVIEW, {
 			id,
 			file,
@@ -157,6 +164,9 @@ const localStreams = new Map<string, string>()
 // Stored files whose copy the route did not serve: streamed through the service worker until the store's next change of
 // its files, which puts them back unless it removes them (a copy reported missing leaves the store).
 const suspendedLocal = new Set<string>()
+// Ids registered with the service worker under the session (not yet released), so an id that turns local releases
+// that registration once.
+const workerStreams = new Set<string>()
 let followingStore = false
 
 function followStore(): void {
@@ -177,13 +187,9 @@ export function isOfflineStreamUrl(url: string): boolean {
 	return url.startsWith(DESKTOP_OFFLINE_ROUTE)
 }
 
-// Whether the route still serves stored file `uuid`, asked with a one-byte range: a copy it does not serve is suspended,
-// so the next registration of its file goes to the service worker.
-async function localStatus(uuid: string): Promise<PreviewStreamStatus> {
-	if (!isStoredFile(uuid) || suspendedLocal.has(uuid)) {
-		return "missing"
-	}
-
+// One probe of the route for stored file `uuid`: "served", "gone" (404: no copy on disk, which the route also reports
+// to the store) or "failed" (any other answer, or no answer).
+async function probeLocal(uuid: string): Promise<"served" | "gone" | "failed"> {
 	try {
 		const response = await fetch(desktopOfflineUrl(uuid), { headers: { Range: "bytes=0-0" } })
 
@@ -191,10 +197,31 @@ async function localStatus(uuid: string): Promise<PreviewStreamStatus> {
 
 		// 416: an empty file, which has no byte 0.
 		if (response.ok || response.status === 416) {
-			return "present"
+			return "served"
 		}
+
+		return response.status === 404 ? "gone" : "failed"
 	} catch {
-		// Not served: suspended below.
+		return "failed"
+	}
+}
+
+// Whether the route still serves stored file `uuid`, asked with a one-byte range. A copy it does not serve (a 404, or a
+// failure asked again once) is suspended, so the next registration of its file goes to the service worker.
+async function localStatus(uuid: string): Promise<PreviewStreamStatus> {
+	if (!isStoredFile(uuid) || suspendedLocal.has(uuid)) {
+		return "missing"
+	}
+
+	let probe = await probeLocal(uuid)
+
+	// A transient failure must not send the file to the network until the store next changes.
+	if (probe === "failed") {
+		probe = await probeLocal(uuid)
+	}
+
+	if (probe === "served") {
+		return "present"
 	}
 
 	suspendedLocal.add(uuid)
@@ -342,6 +369,8 @@ export function releasePreviewStream(id: string): void {
 	if (localStreams.delete(id)) {
 		return
 	}
+
+	workerStreams.delete(id)
 
 	const controller = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
 	const registration = cancelPortRegistration(id)

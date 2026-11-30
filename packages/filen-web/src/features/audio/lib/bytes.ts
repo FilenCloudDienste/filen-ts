@@ -1,6 +1,8 @@
 import {
 	holdPreviewStreamAlive,
 	isMediaStreamAvailable,
+	isOfflineStreamUrl,
+	previewStreamStatus,
 	previewStreamUrl,
 	releasePreviewStream
 } from "@/features/preview/lib/previewStream"
@@ -64,11 +66,24 @@ export async function resolveTrackSource(track: QueueTrack, signal: AbortSignal)
 
 			const bytes = new BlockSource(Number(track.file.size), urlReadRange(url))
 			const alive = holdPreviewStreamAlive()
+			// The desktop offline store's copy: one its route no longer serves (asked only once the element failed, which
+			// suspends it) has the track resolved again, through the service worker.
+			const local = isOfflineStreamUrl(url)
+			let unserved = false
 
 			return {
 				media: { kind: "url", url },
 				route: "direct",
-				classify: code => classifyMediaError(code, bytes),
+				classify: async code => {
+					if (local && (await previewStreamStatus(id)) !== "present") {
+						unserved = true
+
+						return "other"
+					}
+
+					return await classifyMediaError(code, bytes)
+				},
+				...(local ? { fallback: () => unserved } : {}),
 				release: () => {
 					releasePreviewStream(id)
 					alive()

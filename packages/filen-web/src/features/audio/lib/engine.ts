@@ -149,6 +149,9 @@ export interface TrackSource {
 	// Present when a format failure of this source has another route to try: records the failure, so the
 	// file resolves to that route from now on.
 	demote?: () => void
+	// Present for a stored local copy: true once its failure was the copy's (classify found it unserved), so the track
+	// resolves again, through the network route, from where it stood.
+	fallback?: () => boolean
 }
 
 // Smooth transitions (crossfades, smart edges, loudness matching). Opt-in by presence like prefetch: without it,
@@ -259,6 +262,8 @@ export class AudioEngine {
 	// Sources already demoted: a format failure after that (the other route cannot decode the file either) is
 	// final, never another retry.
 	private readonly demoted = new WeakSet<TrackSource>()
+	// Sources already fallen back from (TrackSource.fallback): once each.
+	private readonly fellBack = new WeakSet<TrackSource>()
 	// The uuid of the track whose bytes the main element currently holds. Identity is the uuid, not the
 	// queue index, because indices shift under queue mutations. `null` means the element holds nothing
 	// playable, so anything that would resume/replay "what is loaded" must load first.
@@ -2027,7 +2032,7 @@ export class AudioEngine {
 	// guard, and once a full pass over the queue is exhausted settle instead of spinning. Otherwise
 	// advance to the next track and try it.
 	private onPlaybackFailure(error: ErrorDTO): void {
-		if (this.retryDemoted(error)) {
+		if (this.retryDemoted(error) || this.retryFallback()) {
 			return
 		}
 
@@ -2162,12 +2167,39 @@ export class AudioEngine {
 		this.demoted.add(source)
 		source.demote()
 
+		return this.reloadCurrent(this.loadedTrackUuid)
+	}
+
+	// The current track's stored copy failed under it: loaded again (resolving to the network route now), from where it
+	// stood, at any position. Once per source.
+	private retryFallback(): boolean {
+		const source = this.currentSource
+		const state = useAudioStore.getState()
+
+		if (
+			source?.fallback === undefined ||
+			this.fellBack.has(source) ||
+			state.queue[state.currentIndex]?.uuid !== this.loadedTrackUuid ||
+			!source.fallback()
+		) {
+			return false
+		}
+
+		this.fellBack.add(source)
+		log.warn("audio", "the stored copy failed, playing through the network", { uuid: this.loadedTrackUuid })
+
+		return this.reloadCurrent(this.loadedTrackUuid)
+	}
+
+	// Loads the current track (`uuid`, which the element holds) again from where it stood, which its failed source no
+	// longer plays.
+	private reloadCurrent(uuid: string): boolean {
+		const state = useAudioStore.getState()
 		const resumeAt = this.element?.sample().currentTimeMs ?? 0
 
-		// The reload starts from where the track stood, seeked before play(): never heard or shown from 0:00 first. The
-		// guard above leaves loadedTrackUuid naming the current track.
+		// The reload starts from where the track stood, seeked before play(): never heard or shown from 0:00 first.
 		if (resumeAt > 0) {
-			this.pendingResume = { uuid: this.loadedTrackUuid, ms: resumeAt }
+			this.pendingResume = { uuid, ms: resumeAt }
 		}
 
 		// Paused (the user paused while the track loaded): nothing plays now; the element no longer counts as

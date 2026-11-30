@@ -751,14 +751,22 @@ describe("local streams (desktop offline store)", () => {
 	})
 
 	it("a public link's file never streams locally", async () => {
-		vi.stubGlobal("navigator", { serviceWorker: Object.assign(new EventTarget(), { controller: null }) })
+		const controller = { postMessage: vi.fn() }
+
+		vi.stubGlobal("navigator", { serviceWorker: Object.assign(new EventTarget(), { controller }) })
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(() => Promise.resolve(Response.json({ v: SW_PROTOCOL_VERSION })))
+		)
+		sdk.openLinkedRangePortAnon.mockResolvedValue(undefined)
+		sendToSw.mockResolvedValue(undefined)
 
 		const { previewStreamUrl } = await import("@/features/preview/lib/previewStream")
 
-		// The anon path needs a controlling worker: refused here, never answered from the store.
-		await expect(previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1", { access: "anon" })).rejects.toThrow(
-			"the service worker cannot serve this preview"
-		)
+		// Stored, yet read through the unauthenticated range port the service worker serves.
+		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1", { access: "anon" })).toBe(`${SW_DOWNLOAD_PREFIX}id-1`)
+		expect(sdk.openLinkedRangePortAnon).toHaveBeenCalledOnce()
+		expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining("/__offline/"), expect.anything())
 
 		// A linked file read with the session's client takes the service worker's route too.
 		const linked = testFile({ linkedTag: true })
@@ -771,6 +779,19 @@ describe("local streams (desktop offline store)", () => {
 
 		expect(previewStreamIdOf(LOCAL)).toBe("id-1")
 		expect(previewStreamIdOf(`${SW_DOWNLOAD_PREFIX}id-2`)).toBe("id-2")
+	})
+
+	it("an id registered with the service worker that turns local releases that registration once", async () => {
+		const controller = controllerSpy()
+		const { previewStreamUrl } = await import("@/features/preview/lib/previewStream")
+
+		offline.files.clear()
+		await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+		offline.files.add("file-uuid")
+		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")).toBe(LOCAL)
+		await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-1")
+
+		expect(controller.postMessage.mock.calls).toEqual([[{ type: SW_MSG_RELEASE_PREVIEW, id: "id-1" }]])
 	})
 
 	it("releasing a local stream by its caller id posts nothing", async () => {
@@ -874,5 +895,13 @@ describe("local streams (desktop offline store)", () => {
 		// A change of the store's files lets the copy be tried again.
 		storeChanged(["other-uuid"], [])
 		expect(await previewStreamUrl(testFile(), "clip.mp4", "video/mp4", "id-3")).toBe("/__offline/file-uuid?type=video%2Fmp4#id-3")
+
+		// A transient failure is asked again once; one that holds suspends the copy too.
+		vi.mocked(fetch).mockRejectedValueOnce(new TypeError("failed to fetch"))
+		await expect(previewStreamStatus("id-3")).resolves.toBe("present")
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }))
+		vi.mocked(fetch).mockRejectedValueOnce(new TypeError("failed to fetch"))
+		await expect(previewStreamStatus("id-3")).resolves.toBe("missing")
+		expect(fetch).toHaveBeenCalledTimes(6)
 	})
 })
