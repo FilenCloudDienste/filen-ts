@@ -93,6 +93,12 @@ export interface Reduced {
 }
 
 // The server could not be reached, or not trusted, at the pair's last word on it.
+// A pass that read the cloud directory whole: not paused (it read nothing), not failed and not halted. It clears a
+// deleted root and re-arms its check.
+function readCloudDirectory(report: SyncPassReport): boolean {
+	return report.passError === undefined && report.halted === undefined && !report.paused
+}
+
 function unreachable(halted: DesktopSyncHalt | null): boolean {
 	return halted === "offline" || halted === "certificateUnverified"
 }
@@ -342,8 +348,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.halted = passHalt(sdk, report)
 				runtime.refused = refusal(sdk, report.refused)
 
-				// A paused pass read nothing, so it says nothing of the cloud directory.
-				if (report.passError === undefined && !report.paused) {
+				if (readCloudDirectory(report)) {
 					runtime.rootDeleted = false
 					runtime.rootGeneration++
 				}
@@ -506,7 +511,7 @@ export function createRuntimeFeed(
 	// The pairs whose last word was that the server could not be reached; `outage` until the first of them reaches it.
 	const unreached = new Set<string>()
 	let outage = false
-	// The pairs whose cloud directory was checked this run, or is being checked.
+	// The pairs whose cloud directory was checked since their last pass that read it, or is being checked.
 	const rootChecked = new Set<string>()
 
 	function reachedServer(pairId: string, reached: boolean | null): void {
@@ -544,8 +549,8 @@ export function createRuntimeFeed(
 	}
 
 	// After a host restart the cache does not tell of a root deleted before it: a pass failing with InvalidState
-	// checks the pair's cloud directory, once per pair and run (and once more after each resume) unless the check
-	// itself failed. An answer that arrives after a pass succeeded, or the pair was removed, is dropped.
+	// checks the pair's cloud directory, once until a pass reads it again (and once more after each resume) unless
+	// the check itself failed. An answer that arrives after a pass succeeded, or the pair was removed, is dropped.
 	function checkRoot(pairId: string): void {
 		const check = deps.checkRootGone
 		const info = infos.get(pairId)
@@ -723,7 +728,11 @@ export function createRuntimeFeed(
 				deps.onPassEnded(pairId, report)
 				reachedServer(pairId.toString(), reached)
 
-				if (failedKind === sdk.ErrorKind.InvalidState) {
+				// The directory was there for that pass: a deletion after it, whose cache message was lost or cleared by
+				// a pass already in flight, is checked again on the next InvalidState failure.
+				if (report !== null && readCloudDirectory(report)) {
+					rootChecked.delete(pairId.toString())
+				} else if (failedKind === sdk.ErrorKind.InvalidState) {
 					checkRoot(pairId.toString())
 				}
 			}
