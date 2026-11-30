@@ -700,6 +700,11 @@ async function exportOne(item: DriveItem, target: DownloadAsTarget, context: Dow
 		if (edited.kind === "file") {
 			return convertDocument(item, edited.bytes, true, edited.format ?? format, target, context, run, edited.lossy)
 		}
+
+		// The entry gate let this through as served live; reading the saved file needs the network unless it is held.
+		if (getPreviewBytes(context.cacheScope, item.data.uuid) === undefined && refuseOffline()) {
+			return { kind: "skipped" }
+		}
 	}
 
 	run.show({ kind: "downloading" })

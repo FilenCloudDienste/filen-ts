@@ -180,6 +180,31 @@ describe("downloads offline", () => {
 		expect(mocks.sdkCall).not.toHaveBeenCalled()
 	})
 
+	it("an open document with no edit whose bytes are not held gets the offline toast, reading nothing", async () => {
+		const liveFile = vi.fn((_target: "docx" | "odt", _signal: AbortSignal) => Promise.resolve({ kind: "saved" as const }))
+
+		await startDownloadAs([A], "odt", { accessMode: "authed", cacheScope: "authed", liveFile })
+
+		expect(liveFile).toHaveBeenCalledWith("odt", expect.any(AbortSignal))
+		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(OFFLINE)
+		expect(mocks.joinPreviewBytes).not.toHaveBeenCalled()
+		expect(mocks.downloadBlob).not.toHaveBeenCalled()
+		expect(mocks.sdkCall).not.toHaveBeenCalled()
+	})
+
+	it("an open document with no edit whose bytes are held still exports offline", async () => {
+		const liveFile = vi.fn((_target: "docx" | "odt", _signal: AbortSignal) => Promise.resolve({ kind: "saved" as const }))
+
+		mocks.getPreviewBytes.mockReturnValue(HELD)
+		mocks.joinPreviewBytes.mockImplementation(() => Promise.resolve(HELD))
+		mocks.docxConvert.convert.mockResolvedValue({ kind: "converted", bytes: new TextEncoder().encode("odt"), lossy: [] })
+		await startDownloadAs([A], "odt", { accessMode: "authed", cacheScope: "authed", liveFile })
+
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+		expect(mocks.downloadBlob).toHaveBeenCalledExactlyOnceWith("a.odt", expect.any(Blob))
+		expect(mocks.sdkCall).not.toHaveBeenCalled()
+	})
+
 	it("an archive entry's download refuses offline before its picker, adding no row", async () => {
 		const store = { add: vi.fn(), setProgress: vi.fn(), setWaitingForSlot: vi.fn(), settle: vi.fn(), remove: vi.fn() }
 		const download = vi.fn()
