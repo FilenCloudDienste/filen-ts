@@ -4,7 +4,7 @@ import type { LocalPlatform } from "@filen/shared/localName"
 import { describe, expect, test, vi } from "vitest"
 import { codedError } from "../main/atomicFile.ts"
 import type { CopySnapshot, JournalEntry, JournalStatus, OpenJournal } from "../main/openInApp/journal.ts"
-import { localCopyName, openCopiesRoot, openCopy, type OpenCopyDeps } from "../main/openInApp/open.ts"
+import { localCopyName, openCopiesRoot, openCopy, type OpenCopyDeps, unconfirmedExecutableName } from "../main/openInApp/open.ts"
 import type { DownloadWatch, TransfersService } from "../main/transfers/service.ts"
 
 const ROOT = path.resolve("open-copies")
@@ -442,6 +442,13 @@ describe("open in app: opening a copy", () => {
 
 		expect(await openCopy(reused.deps, USER, item({ name: "run.bat" }))).toMatchObject({ ok: false, error: { code: "invalidItem" } })
 		expect(reused.openPath).not.toHaveBeenCalled()
+
+		// Asked by the name that was refused: the copy the OS opens, when only it is executable.
+		const renamed = setup({ entries: [live], existing: [live.path] })
+
+		expect(unconfirmedExecutableName(await openCopy(renamed.deps, USER, item({ name: "notes.txt" })))).toBe("run.bat")
+		expect(unconfirmedExecutableName(await openCopy(setup().deps, USER, item({ name: "setup.exe" })))).toBe("setup.exe")
+		expect(unconfirmedExecutableName(await openCopy(setup().deps, USER, item()))).toBeNull()
 	})
 
 	test("a target outside the temp root is refused before any download", async () => {

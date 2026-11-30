@@ -80,16 +80,27 @@ function failed(code: DesktopTransferError["code"], message: string): { ok: fals
 	return { ok: false, error: { code, message } }
 }
 
-const NOT_CONFIRMED = failed("invalidItem", "executable not confirmed")
+// The name an unconfirmed executable was refused by, kept beside its error (never in it: the message is logged).
+const unconfirmed = new WeakMap<DesktopTransferError, string>()
 
-// The open was refused for an executable the user has not confirmed yet: main asks, then opens again.
-export function isUnconfirmedExecutable(result: DesktopTransferResult<unknown>): boolean {
-	return !result.ok && result.error.code === NOT_CONFIRMED.error.code && result.error.message === NOT_CONFIRMED.error.message
+export function notConfirmed(name: string): { ok: false; error: DesktopTransferError } {
+	const result = failed("invalidItem", "executable not confirmed")
+
+	unconfirmed.set(result.error, name)
+
+	return result
 }
 
-// Asked before every open, whatever the page said: by the cloud name and by the name the OS opens.
-function executable(names: readonly string[], options: OpenCopyOptions): boolean {
-	return options.confirmedExecutable !== true && names.some(isExecutableName)
+// The name an open was refused by, as an executable the user has not confirmed yet (main asks, then opens again):
+// the cloud name, or the name the OS would open when only that one is executable. null for any other result.
+export function unconfirmedExecutableName(result: DesktopTransferResult<unknown>): string | null {
+	return result.ok ? null : (unconfirmed.get(result.error) ?? null)
+}
+
+// Asked before every open, whatever the page said: by the cloud name and by the name the OS opens. The first executable
+// one, or null.
+function executable(names: readonly string[], options: OpenCopyOptions): string | null {
+	return options.confirmedExecutable === true ? null : (names.find(isExecutableName) ?? null)
 }
 
 // Resolves with the row's settle; a refused start answers at once.
@@ -175,8 +186,10 @@ export async function openCopy(
 			continue
 		}
 
-		if (executable([item.name, path.basename(entry.path)], options)) {
-			return NOT_CONFIRMED
+		const asked = executable([item.name, path.basename(entry.path)], options)
+
+		if (asked !== null) {
+			return notConfirmed(asked)
 		}
 
 		// A refusal keeps the copy: it may hold an edit not uploaded yet.
@@ -185,8 +198,10 @@ export async function openCopy(
 		return refused === "" ? { ok: true, value: entry } : failed("unknown", refused)
 	}
 
-	if (executable([item.name], options)) {
-		return NOT_CONFIRMED
+	const cloud = executable([item.name], options)
+
+	if (cloud !== null) {
+		return notConfirmed(cloud)
 	}
 
 	const id = randomUUID()
@@ -200,10 +215,19 @@ export async function openCopy(
 
 	const target = path.join(dir, localCopyName(item.name, dir, deps.platform))
 
-	if (!isTempSessionFile(deps.root, target) || executable([path.basename(target)], options)) {
+	if (!isTempSessionFile(deps.root, target)) {
 		await deps.temp.deleteNow(id)
 
 		return failed("invalidItem", "not an open copy path")
+	}
+
+	// The cloud name is not executable but the name made for this OS is: asked by that name.
+	const local = executable([path.basename(target)], options)
+
+	if (local !== null) {
+		await deps.temp.deleteNow(id)
+
+		return notConfirmed(local)
 	}
 
 	const downloaded = await download(deps, item, target)

@@ -1,4 +1,5 @@
 import { type } from "arktype"
+import { withoutFormatControls } from "@filen/shared/formatControls"
 import { DESKTOP_OFFLINE_UUID_RE, type DesktopOpenItem, type DesktopSdkRef, type DesktopTransferResult } from "@filen/shared/desktop"
 import { CHANNELS, type OpenInAppCall, openInAppChannel } from "../../shared/channels.ts"
 import { countSchema, sdkRefSchema, stableUuidSchema } from "../../shared/nativeProtocol.ts"
@@ -6,7 +7,7 @@ import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import { uploadParentSchema } from "../transfers/ipc.ts"
 import { fileUuidOf } from "../transfers/service.ts"
-import { isUnconfirmedExecutable } from "./open.ts"
+import { unconfirmedExecutableName } from "./open.ts"
 import type { OpenInAppService } from "./service.ts"
 
 // An own file or one shared with the user; a linked (anonymous) file is never opened this way.
@@ -36,26 +37,52 @@ const openItemSchema = pinned<DesktopOpenItem>()(
 // An open copy's id (randomUUID).
 const idSchema = type("string.uuid")
 
+// Controls (a line break) taken out of a name shown in the prompt, beside format and bidi controls.
+const CONTROLS = /\p{Cc}/gu
+
 const DECLINED = { ok: false, error: { code: "interrupted", message: "cancelled" } } as const satisfies DesktopTransferResult<never>
 
 export interface OpenInAppIpcDeps {
 	// Main's own prompt on the sender's window, never the page's: true once the user chose to open the executable.
+	// `name` is shown as is: controls, format and bidi controls are already taken out.
 	confirmExecutable(pageId: number, name: string): Promise<boolean>
 }
 
 const call = checkedCalls<OpenInAppService>("openInApp")
 
 function calls(deps: OpenInAppIpcDeps): Record<OpenInAppCall, CheckedCall<OpenInAppService>> {
+	// One prompt per page and item at a time: an open repeated while it shows takes the same answer.
+	const prompts = new Map<string, Promise<boolean>>()
+
+	function confirm(pageId: number, uuid: string, name: string): Promise<boolean> {
+		const key = `${pageId}\n${uuid}\n${name}`
+		const pending = prompts.get(key)
+
+		if (pending !== undefined) {
+			return pending
+		}
+
+		const prompt = deps.confirmExecutable(pageId, withoutFormatControls(name).replace(CONTROLS, "")).finally(() => {
+			prompts.delete(key)
+		})
+
+		prompts.set(key, prompt)
+
+		return prompt
+	}
+
 	return {
-		// The service refuses an executable (by the cloud name or the name the OS opens) until main asked the user.
+		// The service refuses an executable (by the cloud name or the name the OS opens) until main asked the user, by
+		// the name that was refused.
 		open: call(type([openItemSchema]), async (service, page, [item]) => {
 			const result = await service.open(item)
+			const name = unconfirmedExecutableName(result)
 
-			if (!isUnconfirmedExecutable(result)) {
+			if (name === null) {
 				return result
 			}
 
-			return (await deps.confirmExecutable(page.id, item.name)) ? service.open(item, { confirmedExecutable: true }) : DECLINED
+			return (await confirm(page.id, item.uuid, name)) ? service.open(item, { confirmedExecutable: true }) : DECLINED
 		}),
 		attention: call(type([]), service => service.attention()),
 		uploadTo: call(type([idSchema, uploadParentSchema]), (service, _page, [id, parent]) => service.uploadTo(id, parent)),

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { registerOpenInAppIpc } from "../main/openInApp/ipc.ts"
+import { notConfirmed } from "../main/openInApp/open.ts"
 import type { OpenInAppService } from "../main/openInApp/service.ts"
 import type { IpcEvent } from "../main/pages.ts"
 import { CHANNELS, OPEN_IN_APP_CALLS, type OpenInAppCall, openInAppChannel } from "../shared/channels.ts"
@@ -14,11 +15,14 @@ const FILE_REF = { variant: "AnyFile.File", value: `{"uuid":"${UUID}","meta":{}}
 const ITEM = { uuid: UUID, stableUuid: "lineage-1", name: "a.txt", size: 10, file: FILE_REF, writable: true }
 const PARENT = { uuid: ID, ref: { variant: "AnyDirWithContext.Normal.Dir", value: `{"uuid":"${ID}"}` } }
 const REFUSED = "invalid openInApp payload"
-const UNCONFIRMED = { ok: false, error: { code: "invalidItem", message: "executable not confirmed" } }
 const WATCHING = { ok: true, value: { watching: true } }
 
 function setup(
-	options: { senderUrl?: string; confirm?: boolean; open?: (item: unknown, options?: { confirmedExecutable?: boolean }) => unknown } = {}
+	options: {
+		senderUrl?: string
+		confirm?: () => Promise<boolean>
+		open?: (item: unknown, options?: { confirmedExecutable?: boolean }) => unknown
+	} = {}
 ) {
 	const { ipc, handlers, listeners } = fakeIpc()
 	const ok = () => Promise.resolve({ ok: true, value: null })
@@ -31,7 +35,7 @@ function setup(
 		discard: vi.fn(ok),
 		subscribe: vi.fn()
 	}
-	const confirmExecutable = vi.fn(() => Promise.resolve(options.confirm ?? false))
+	const confirmExecutable = vi.fn((_pageId: number, _name: string) => (options.confirm ?? (() => Promise.resolve(false)))())
 	const event: IpcEvent = {
 		senderFrame: { url: options.senderUrl ?? APP },
 		sender: { id: 3, send: vi.fn(), isDestroyed: () => false }
@@ -117,25 +121,62 @@ describe("open in app ipc", () => {
 	})
 
 	it("an executable opens only once main's own prompt was confirmed", async () => {
+		// Refused by the name the OS would open, as a reused copy downloaded as an executable.
 		const opened = (_item: unknown, options?: { confirmedExecutable?: boolean }) =>
-			Promise.resolve(options?.confirmedExecutable === true ? WATCHING : UNCONFIRMED)
-		const declined = setup({ open: opened, confirm: false })
-		const item = { ...ITEM, name: "setup.exe" }
+			Promise.resolve(options?.confirmedExecutable === true ? WATCHING : notConfirmed("tool.exe"))
+		const declined = setup({ open: opened })
 
-		await expect(declined.invoke("open", item)).resolves.toEqual({ ok: false, error: { code: "interrupted", message: "cancelled" } })
-		expect(declined.confirmExecutable).toHaveBeenCalledExactlyOnceWith(3, "setup.exe")
-		expect(declined.service.open.mock.calls).toEqual([[item]])
+		await expect(declined.invoke("open", ITEM)).resolves.toEqual({ ok: false, error: { code: "interrupted", message: "cancelled" } })
+		expect(declined.confirmExecutable).toHaveBeenCalledExactlyOnceWith(3, "tool.exe")
+		expect(declined.service.open.mock.calls).toEqual([[ITEM]])
 
-		const confirmed = setup({ open: opened, confirm: true })
+		const confirmed = setup({ open: opened, confirm: () => Promise.resolve(true) })
 
-		await expect(confirmed.invoke("open", item)).resolves.toEqual(WATCHING)
-		expect(confirmed.service.open.mock.calls).toEqual([[item], [item, { confirmedExecutable: true }]])
+		await expect(confirmed.invoke("open", ITEM)).resolves.toEqual(WATCHING)
+		expect(confirmed.service.open.mock.calls).toEqual([[ITEM], [ITEM, { confirmedExecutable: true }]])
 
-		// Any other answer is the page's, unprompted.
-		const other = setup({ open: () => Promise.resolve({ ok: false, error: { code: "invalidItem", message: "other" } }) })
+		// Any other answer, even one that reads the same, goes back unprompted.
+		for (const answer of [
+			{ ok: false, error: { code: "invalidItem", message: "other" } },
+			{ ok: false, error: { code: "invalidItem", message: "executable not confirmed" } }
+		]) {
+			const other = setup({ open: () => Promise.resolve(answer) })
 
-		await other.invoke("open", ITEM)
-		expect(other.confirmExecutable).not.toHaveBeenCalled()
+			await expect(other.invoke("open", ITEM)).resolves.toEqual(answer)
+			expect(other.confirmExecutable).not.toHaveBeenCalled()
+		}
+	})
+
+	it("the prompt shows the name without controls, once for opens repeated while it shows", async () => {
+		let answer: (confirmed: boolean) => void = () => undefined
+		const { invoke, service, confirmExecutable } = setup({
+			open: (_item, options) =>
+				Promise.resolve(options?.confirmedExecutable === true ? WATCHING : notConfirmed("invoice\u202egpj.exe\n")),
+			confirm: () =>
+				new Promise<boolean>(resolve => {
+					answer = resolve
+				})
+		})
+		const first = invoke("open", ITEM)
+		const second = invoke("open", ITEM)
+
+		await vi.waitFor(() => {
+			expect(service.open).toHaveBeenCalledTimes(2)
+		})
+		answer(true)
+
+		await expect(first).resolves.toEqual(WATCHING)
+		await expect(second).resolves.toEqual(WATCHING)
+		expect(confirmExecutable).toHaveBeenCalledExactlyOnceWith(3, "invoicegpj.exe")
+
+		// Settled: the next open asks again.
+		const third = invoke("open", ITEM)
+
+		await vi.waitFor(() => {
+			expect(confirmExecutable).toHaveBeenCalledTimes(2)
+		})
+		answer(false)
+		await expect(third).resolves.toMatchObject({ ok: false, error: { code: "interrupted" } })
 	})
 
 	it("uploadTo takes an id and a parent; the other calls an id or nothing", async () => {
