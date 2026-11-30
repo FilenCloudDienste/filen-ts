@@ -18,7 +18,7 @@ import {
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
-import { classifyTransfer, isCancelled, TransferCommitError, type TransferErrorSdk } from "./transferErrors.ts"
+import { classifyTransfer, classifyTransferItem, isCancelled, TransferCommitError, type TransferErrorSdk } from "./transferErrors.ts"
 
 // Drive uploads and downloads on real paths, run on the napi client. Every call carries a ManagedFuture (abort and
 // pause); the SDK caps concurrency client-wide (open files, request limiter), so each transfer is one call and there
@@ -277,20 +277,8 @@ export function createTransferRegistry(
 		}
 	}
 
-	// A directory transfer's per-item error is the SDK error itself, not thrown: classified as if it were.
-	const itemErrorSdk: TransferErrorSdk = {
-		ErrorKind: sdk.ErrorKind,
-		FilenSdkError: { hasInner: () => true, getInner: error => error as ReturnType<TransferErrorSdk["FilenSdkError"]["getInner"]> }
-	}
-
 	function itemError(error: unknown): DesktopTransferError {
-		const record = obj(error)
-
-		return classifyTransfer(
-			typeof record["kind"] === "function" && typeof record["message"] === "function" ? itemErrorSdk : sdk,
-			error,
-			platform
-		)
+		return classifyTransferItem(sdk, error, platform)
 	}
 
 	function failed(entry: Entry, files: DesktopTransferFiles, items: readonly { path?: string; bytes: number; error?: unknown }[]): void {

@@ -73,6 +73,30 @@ function kindName(sdk: TransferErrorSdk, kind: number): string {
 	return String(kind)
 }
 
+type SdkErrorValue = ReturnType<TransferErrorSdk["FilenSdkError"]["getInner"]>
+
+// A directory transfer's per-item error is the FilenSdkError itself, not thrown.
+function isSdkErrorValue(error: unknown): error is SdkErrorValue {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"kind" in error &&
+		typeof error.kind === "function" &&
+		"message" in error &&
+		typeof error.message === "function"
+	)
+}
+
+// The SDK error kind's name of a thrown SDK error or a per-item FilenSdkError; undefined for anything else. napi's
+// ErrorKind has no reverse map.
+export function errorKindName(sdk: TransferErrorSdk, error: unknown): string | undefined {
+	if (sdk.FilenSdkError.hasInner(error)) {
+		return kindName(sdk, sdk.FilenSdkError.getInner(error).kind())
+	}
+
+	return isSdkErrorValue(error) ? kindName(sdk, error.kind()) : undefined
+}
+
 export function isCancelled(sdk: TransferErrorSdk, error: unknown): boolean {
 	return sdk.FilenSdkError.hasInner(error) && sdk.FilenSdkError.getInner(error).kind() === sdk.ErrorKind.Cancelled
 }
@@ -113,4 +137,19 @@ export function classifyTransfer(
 	}
 
 	return { code: (kind === sdk.ErrorKind.Io ? ioCode(message, platform) : undefined) ?? "unknown", ...named }
+}
+
+// classifyTransfer for a directory transfer's per-item error, which is the FilenSdkError itself, not thrown.
+export function classifyTransferItem(
+	sdk: TransferErrorSdk,
+	error: unknown,
+	platform: NodeJS.Platform = process.platform
+): DesktopTransferError {
+	if (!isSdkErrorValue(error)) {
+		return classifyTransfer(sdk, error, platform)
+	}
+
+	const itemSdk: TransferErrorSdk = { ErrorKind: sdk.ErrorKind, FilenSdkError: { hasInner: () => true, getInner: () => error } }
+
+	return classifyTransfer(itemSdk, error, platform)
 }

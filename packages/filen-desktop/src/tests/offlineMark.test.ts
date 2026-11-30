@@ -1,0 +1,800 @@
+import { randomUUID } from "node:crypto"
+import fs from "node:fs"
+import fsp from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import type { File } from "@filen/sdk-rs"
+import type { DesktopTransferError, DesktopTransferOutcome } from "@filen/shared/desktop"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { createOfflineEngine, type OfflineEngine } from "../native/offline/engine.ts"
+import { createOfflineFeed } from "../native/offline/feed.ts"
+import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
+import { offlineDbPath, offlineFilePath, offlineFilesDir, offlinePartPath, offlineStagingDir } from "../shared/offlineLayout.ts"
+import { fakeSdk, sdkError, sdkErrorValue } from "./nativeFakes.ts"
+import {
+	FakeOfflineClient,
+	listingOf,
+	napiDir,
+	napiFile,
+	offlineSdk,
+	REMOTE_ROOT,
+	wasmDir,
+	wasmFile,
+	wasmRef,
+	wasmSharedDir
+} from "./offlineFakes.ts"
+
+type MarkItem = NativeOpArgs<"offlineMark">["items"][number]
+
+let dir = ""
+let sync: FakeOfflineClient
+let transfers: FakeOfflineClient
+let posts: FromNative[] = []
+let engines: OfflineEngine[] = []
+const onAuthFailed = vi.fn<() => void>()
+
+beforeEach(() => {
+	dir = fs.mkdtempSync(path.join(os.tmpdir(), "offline-mark-"))
+	sync = new FakeOfflineClient()
+	transfers = new FakeOfflineClient()
+	posts = []
+	engines = []
+	onAuthFailed.mockReset()
+})
+
+afterEach(async () => {
+	for (const engine of engines) {
+		await engine.close()
+	}
+
+	fs.rmSync(dir, { recursive: true, force: true })
+})
+
+function engine(): OfflineEngine {
+	const created = createOfflineEngine({
+		sdk: offlineSdk,
+		sync,
+		transfers,
+		dir,
+		fs: fsp,
+		post: message => posts.push(message),
+		onAuthFailed,
+		now: () => 1_000,
+		log: { info: () => undefined, warn: () => undefined }
+	})
+
+	engines.push(created)
+
+	return created
+}
+
+async function started(): Promise<OfflineEngine> {
+	const created = engine()
+
+	await created.start()
+
+	return created
+}
+
+function events(): NativeTransferEvent[] {
+	return posts.flatMap(message => (message.t === "transfers" ? message.events : []))
+}
+
+function offlineMessages(): NativeOfflineMessage[] {
+	return posts.filter((message): message is NativeOfflineMessage => message.t === "offline")
+}
+
+function settledOf(id: string): Extract<NativeTransferEvent, { k: "settled" }> | undefined {
+	return events().find((event): event is Extract<NativeTransferEvent, { k: "settled" }> => event.k === "settled" && event.id === id)
+}
+
+async function settled(id: string): Promise<{ outcome: DesktopTransferOutcome; error?: DesktopTransferError }> {
+	return vi.waitFor(
+		() => {
+			const event = settledOf(id)
+
+			if (event === undefined) {
+				throw new Error(`${id} not settled`)
+			}
+
+			return { outcome: event.outcome, ...(event.error === undefined ? {} : { error: event.error }) }
+		},
+		{ timeout: 3_000, interval: 20 }
+	)
+}
+
+async function until(check: () => boolean): Promise<void> {
+	await vi.waitFor(
+		() => {
+			if (!check()) {
+				throw new Error("not yet")
+			}
+		},
+		{ timeout: 3_000, interval: 10 }
+	)
+}
+
+function fileItem(
+	file: { uuid: string; name: string; size: number; parent?: string; stableUuid?: string | null },
+	parent: MarkItem["parent"] = null
+): MarkItem {
+	return {
+		id: randomUUID(),
+		kind: "file",
+		ref: wasmRef("AnyFile.File", wasmFile(file.uuid, file)),
+		name: file.name,
+		size: file.size,
+		parent
+	}
+}
+
+function dirItem(uuid: string, name = `dir-${uuid}`): MarkItem {
+	return {
+		id: randomUUID(),
+		kind: "directory",
+		ref: wasmRef("AnyDirWithContext.Normal.Dir", wasmDir(uuid, { name })),
+		name,
+		size: 0,
+		parent: null
+	}
+}
+
+// A remote file with its content on the transfers client.
+function remoteFile(parent: string, name: string, content = `content of ${name}`): File {
+	const uuid = randomUUID()
+
+	transfers.contents.set(uuid, content)
+
+	return napiFile(uuid, { parent, name, size: Buffer.byteLength(content) })
+}
+
+function stored(uuid: string): string | null {
+	try {
+		return fs.readFileSync(offlineFilePath(dir, uuid), "utf8")
+	} catch {
+		return null
+	}
+}
+
+function filesOnDisk(): string[] {
+	try {
+		return fs.readdirSync(offlineFilesDir(dir)).sort()
+	} catch {
+		return []
+	}
+}
+
+function markFile(target: OfflineEngine, name = "a.txt", content = "hello"): { item: MarkItem; uuid: string } {
+	const uuid = randomUUID()
+
+	transfers.contents.set(uuid, content)
+
+	const item = fileItem({ uuid, name, size: Buffer.byteLength(content) })
+
+	target.mark([item])
+
+	return { item, uuid }
+}
+
+function markDir(target: OfflineEngine, files: File[], uuid = randomUUID()): MarkItem {
+	sync.listings.set(uuid, listingOf(files))
+	// What the directory download writes by default.
+	transfers.listings.set(uuid, listingOf(files))
+	sync.dirs.set(uuid, napiDir(uuid))
+
+	const item = dirItem(uuid)
+
+	target.mark([item])
+
+	return item
+}
+
+describe("marking", () => {
+	test("marking a file stores it as files/<uuid> on the transfers client and settles its row done", async () => {
+		const offline = await started()
+		const { item, uuid } = markFile(offline)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(transfers.of("downloadFileToPath")[0]?.args[1]).toBe(offlinePartPath(dir, uuid))
+		expect(stored(uuid)).toBe("hello")
+		expect(filesOnDisk()).toEqual([uuid])
+		expect(sync.calls).toHaveLength(0)
+
+		const rowEvents = events().filter(event => event.id === item.id)
+
+		expect(rowEvents.map(event => event.k)).toContain("progress")
+		expect(rowEvents.at(-1)?.k).toBe("settled")
+		await until(() => offlineMessages().some(message => message.added.files.includes(uuid)))
+
+		const added = offlineMessages().find(message => message.added.files.includes(uuid))
+
+		expect(added?.added.roots).toContain(uuid)
+		expect(added?.snapshot).toBe(false)
+	})
+
+	test("marking a directory lists it on sync once and moves each staged file to files/<uuid>", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "one.txt"), remoteFile(root, "two.txt")]
+		const item = markDir(offline, files, root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(1)
+		expect(transfers.of("listDirRecursiveWithPaths")).toHaveLength(0)
+		expect(transfers.of("downloadDirRecursively")).toHaveLength(1)
+		expect(sync.of("downloadDirRecursively")).toHaveLength(0)
+		expect(transfers.of("downloadFileToPath")).toHaveLength(0)
+
+		for (const file of files) {
+			expect(stored(file.uuid)).toBe(transfers.contents.get(file.uuid))
+		}
+
+		expect(fs.existsSync(path.join(offlineStagingDir(dir), item.id))).toBe(false)
+		expect(filesOnDisk()).toEqual(files.map(file => file.uuid).sort())
+	})
+
+	test("colliding names are downloaded by uuid, never taken from staging", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const upper = remoteFile(root, "A.txt", "upper case")
+		const lower = remoteFile(root, "a.txt", "lower case")
+
+		// One file on a case-insensitive disk: the second write lands on the first.
+		transfers.staged.set(root, [{ path: "a.txt", file: upper, content: "lower case" }])
+
+		const item = markDir(offline, [upper, lower], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(
+			transfers
+				.of("downloadFileToPath")
+				.map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)
+				.sort()
+		).toEqual([upper.uuid, lower.uuid].sort())
+		expect(stored(upper.uuid)).toBe("upper case")
+		expect(stored(lower.uuid)).toBe("lower case")
+	})
+
+	test("a listed file the directory download skipped is downloaded by uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const kept = remoteFile(root, "kept.txt")
+		const skipped = remoteFile(root, "con")
+
+		transfers.staged.set(root, [{ path: "kept.txt", file: kept }])
+
+		const item = markDir(offline, [kept, skipped], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadFileToPath").map(call => (call.args[0] as { inner: [File] }).inner[0].uuid)).toEqual([skipped.uuid])
+		expect(stored(skipped.uuid)).toBe(transfers.contents.get(skipped.uuid))
+	})
+
+	test("a staged file whose size differs from the listing is downloaded by uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const file = remoteFile(root, "a.txt", "12345")
+
+		transfers.staged.set(root, [{ path: "a.txt", file, content: "123" }])
+
+		const item = markDir(offline, [file], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(stored(file.uuid)).toBe("12345")
+	})
+
+	test("a full disk fails only its item after one download", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt"), remoteFile(root, "b.txt")]
+
+		transfers.staged.set(root, [])
+		transfers.downloadErrors.set(root, [
+			{
+				error: sdkErrorValue(fakeSdk.ErrorKind.Io, "No space left on device (os error 28)"),
+				path: path.join(dir, "x"),
+				item: { tag: "File", inner: [files[0] as File] }
+			}
+		])
+
+		const full = markDir(offline, files, root)
+		const other = markFile(offline)
+
+		expect(await settled(full.id)).toMatchObject({ outcome: "error", error: { code: "localFull" } })
+		expect(await settled(other.item.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadDirRecursively")).toHaveLength(1)
+		// Only the other item's file.
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(filesOnDisk().filter(name => name.endsWith(".part"))).toEqual([])
+
+		const items = offline.items()
+
+		expect(items.find(entry => entry.uuid === root)).toMatchObject({ state: "error", error: { code: "localFull" } })
+		expect(items.find(entry => entry.uuid === other.uuid)).toMatchObject({ state: "ready", error: null })
+	})
+
+	test("a mark interrupted by the network finishes after resume", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt")]
+
+		sync.fail("listDirRecursiveWithPaths", sdkError(fakeSdk.ErrorKind.Reqwest, "offline"))
+
+		const item = markDir(offline, files, root)
+
+		await until(() => sync.of("listDirRecursiveWithPaths").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(settledOf(item.id)).toBeUndefined()
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "downloading", error: null }])
+		expect(transfers.calls).toHaveLength(0)
+
+		offline.resume()
+
+		expect(await settled(item.id)).toEqual({ outcome: "done" })
+		expect(sync.of("listDirRecursiveWithPaths")).toHaveLength(2)
+		expect(stored(files[0]?.uuid ?? "")).toBe(transfers.contents.get(files[0]?.uuid ?? ""))
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "ready" }])
+	})
+
+	test("marks run one at a time", async () => {
+		const offline = await started()
+
+		transfers.held.add("downloadFileToPath")
+
+		const first = markFile(offline, "a.txt")
+		const second = markFile(offline, "b.txt")
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+
+		transfers.of("downloadFileToPath")[0]?.resolve()
+		expect(await settled(first.item.id)).toEqual({ outcome: "done" })
+		await until(() => transfers.of("downloadFileToPath").length === 2)
+		transfers.of("downloadFileToPath")[1]?.resolve()
+		expect(await settled(second.item.id)).toEqual({ outcome: "done" })
+	})
+
+	test("marking an item already offline settles its row done without a request", async () => {
+		const offline = await started()
+		const { item, uuid } = markFile(offline)
+
+		await settled(item.id)
+
+		const again = { ...item, id: randomUUID() }
+
+		offline.mark([again])
+		expect(await settled(again.id)).toEqual({ outcome: "done" })
+		expect(transfers.calls).toHaveLength(1)
+		expect(offline.items().map(entry => entry.uuid)).toEqual([uuid])
+	})
+
+	test("marking an ancestor of a marked item absorbs it without downloading it again", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const child = remoteFile(root, "child.txt")
+		const first = fileItem({ uuid: child.uuid, name: "child.txt", size: Number(child.size), parent: root })
+
+		offline.mark([first])
+		await settled(first.id)
+
+		const parent = markDir(offline, [child], root)
+
+		expect(await settled(parent.id)).toEqual({ outcome: "done" })
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(transfers.of("downloadDirRecursively")).toHaveLength(0)
+		expect(offline.items().map(entry => entry.uuid)).toEqual([root])
+		expect(offline.list(root)?.map(entry => ({ uuid: entry.uuid, root: entry.root, stored: entry.stored }))).toEqual([
+			{ uuid: child.uuid, root, stored: true }
+		])
+		expect(stored(child.uuid)).toBe(transfers.contents.get(child.uuid))
+		await until(() => offlineMessages().some(message => message.removed.roots.includes(child.uuid)))
+	})
+})
+
+describe("cancel and unmark", () => {
+	test("cancelling a queued mark before it runs settles cancelled and inserts nothing", async () => {
+		const offline = await started()
+
+		transfers.held.add("downloadFileToPath")
+
+		const first = markFile(offline, "a.txt")
+		const queued = markFile(offline, "b.txt")
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+		offline.cancel([queued.item.id])
+		expect(await settled(queued.item.id)).toEqual({ outcome: "cancelled" })
+
+		transfers.of("downloadFileToPath")[0]?.resolve()
+		await settled(first.item.id)
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(offline.items().map(entry => entry.uuid)).toEqual([first.uuid])
+	})
+
+	test("cancelling a running mark aborts the download, removes the item and settles cancelled", async () => {
+		const offline = await started()
+
+		transfers.held.add("downloadFileToPath")
+
+		const { item, uuid } = markFile(offline)
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+
+		const call = transfers.of("downloadFileToPath")[0]
+		const future = call?.args[3] as { abortSignal: { aborted(): boolean } }
+
+		offline.cancel([item.id])
+		await until(() => future.abortSignal.aborted())
+		call?.reject(sdkError(fakeSdk.ErrorKind.Cancelled, "cancelled"))
+
+		expect(await settled(item.id)).toEqual({ outcome: "cancelled" })
+		expect(offline.items()).toEqual([])
+		expect(stored(uuid)).toBeNull()
+		expect(filesOnDisk()).toEqual([])
+	})
+
+	test("unmark removes entries and files and posts the removed uuids", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const sub = napiDir(randomUUID(), { parent: root, name: "sub" })
+		const top = remoteFile(root, "top.txt")
+		const deep = remoteFile(sub.uuid, "deep.txt")
+
+		sync.listings.set(root, listingOf([top, { file: deep, path: "sub/deep.txt" }], [sub]))
+
+		const item = dirItem(root)
+
+		offline.mark([item])
+		await settled(item.id)
+		await offline.unmark([root])
+
+		expect(offline.items()).toEqual([])
+		expect(offline.list(root)).toBeNull()
+		expect(filesOnDisk()).toEqual([])
+		await until(() => offlineMessages().some(message => message.removed.roots.includes(root)))
+
+		const removed = offlineMessages().find(message => message.removed.roots.includes(root))
+
+		expect(removed?.removed.files.sort()).toEqual([top.uuid, deep.uuid].sort())
+		expect(removed?.removed.directories.sort()).toEqual([root, sub.uuid].sort())
+	})
+
+	test("removeAll empties the store", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const dirMark = markDir(offline, [remoteFile(root, "a.txt")], root)
+		const fileMark = markFile(offline)
+
+		await settled(dirMark.id)
+		await settled(fileMark.item.id)
+		fs.mkdirSync(path.join(offlineStagingDir(dir), "left"), { recursive: true })
+		await offline.removeAll()
+
+		expect(offline.items()).toEqual([])
+		expect(filesOnDisk()).toEqual([])
+		expect(fs.existsSync(offlineStagingDir(dir))).toBe(false)
+	})
+})
+
+describe("reads", () => {
+	test("list answers a directory's children from SQLite and null for an unknown uuid", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const sub = napiDir(randomUUID(), { parent: root, name: "sub" })
+		const top = remoteFile(root, "top.txt")
+		const deep = remoteFile(sub.uuid, "deep.txt")
+
+		sync.listings.set(root, listingOf([top, { file: deep, path: "sub/deep.txt" }], [sub]))
+
+		const item = dirItem(root, "Root")
+
+		offline.mark([item])
+		await settled(item.id)
+
+		const calls = sync.calls.length + transfers.calls.length
+
+		expect(
+			offline
+				.list(root)
+				?.map(entry => ({ name: entry.name, kind: entry.kind, path: entry.path, stored: entry.stored }))
+				.sort((a, b) => a.name.localeCompare(b.name))
+		).toEqual([
+			{ name: "sub", kind: "directory", path: "sub", stored: true },
+			{ name: "top.txt", kind: "file", path: "top.txt", stored: true }
+		])
+		expect(offline.list(sub.uuid)?.map(entry => entry.path)).toEqual(["sub/deep.txt"])
+		expect(offline.list(randomUUID())).toBeNull()
+		expect(offline.list(top.uuid)).toBeNull()
+		expect(sync.calls.length + transfers.calls.length).toBe(calls)
+	})
+
+	test("search matches an NFC-lowercased substring and honours the limit", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "Ärger.txt"), remoteFile(root, "ÄRGERLICH.md"), remoteFile(root, "other.txt")]
+		const item = markDir(offline, files, root)
+
+		await settled(item.id)
+
+		// NFD query, upper case.
+		expect(new Set(offline.search("A\u0308RGER", 10).map(entry => entry.name))).toEqual(
+			new Set(["\u00c4rger.txt", "\u00c4RGERLICH.md"])
+		)
+		expect(offline.search("ärger", 1)).toHaveLength(1)
+		expect(offline.search("missing", 10)).toEqual([])
+	})
+
+	test("items reports size, files, storedFiles and a file item's stableUuid (null for directories)", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt", "12345"), remoteFile(root, "b.txt", "123")]
+		const dirMark = markDir(offline, files, root)
+		const fileUuid = randomUUID()
+
+		transfers.contents.set(fileUuid, "1234567")
+
+		const fileMark = fileItem({ uuid: fileUuid, name: "f.txt", size: 7, stableUuid: "stable-1" })
+
+		offline.mark([fileMark])
+		await settled(dirMark.id)
+		await settled(fileMark.id)
+
+		const items = offline.items()
+
+		expect(items.find(entry => entry.uuid === root)).toMatchObject({
+			kind: "directory",
+			scope: "own",
+			state: "ready",
+			size: 8,
+			files: 2,
+			storedFiles: 2,
+			stableUuid: null,
+			markedAt: 1_000
+		})
+		expect(items.find(entry => entry.uuid === fileUuid)).toMatchObject({
+			kind: "file",
+			scope: "own",
+			parentUuid: REMOTE_ROOT,
+			size: 7,
+			files: 1,
+			storedFiles: 1,
+			stableUuid: "stable-1"
+		})
+	})
+
+	test("a marked own file stores its stableUuid; a file inside a shared directory stores null", async () => {
+		const offline = await started()
+		const own = markFile(offline)
+		const sharedParent = randomUUID()
+		const sharedUuid = randomUUID()
+
+		transfers.contents.set(sharedUuid, "shared")
+
+		const shared = fileItem(
+			{ uuid: sharedUuid, name: "s.txt", size: 6, parent: sharedParent, stableUuid: null },
+			wasmRef("AnyDirWithContext.Shared.Dir", wasmSharedDir(sharedParent))
+		)
+
+		offline.mark([shared])
+		await settled(own.item.id)
+		expect(await settled(shared.id)).toEqual({ outcome: "done" })
+
+		const items = offline.items()
+
+		expect(items.find(entry => entry.uuid === own.uuid)?.stableUuid).toBe(`s-${own.uuid}`)
+		expect(items.find(entry => entry.uuid === sharedUuid)).toMatchObject({
+			scope: "shared",
+			parentUuid: sharedParent,
+			stableUuid: null
+		})
+		expect(offline.search("s.txt", 10)[0]?.stableUuid).toBeNull()
+		expect(stored(sharedUuid)).toBe("shared")
+	})
+})
+
+describe("lifecycle", () => {
+	test("start sweeps part files, SDK temps, staging and unnamed copies", async () => {
+		const first = await started()
+		const { item, uuid: kept } = markFile(first)
+
+		await settled(item.id)
+		await first.close()
+
+		const a = randomUUID()
+		const orphan = randomUUID()
+
+		fs.writeFileSync(offlinePartPath(dir, a), "part")
+		fs.writeFileSync(path.join(offlineFilesDir(dir), `${a}.filendl`), "temp")
+		fs.writeFileSync(offlineFilePath(dir, orphan), "orphan")
+		fs.mkdirSync(path.join(offlineStagingDir(dir), "x"), { recursive: true })
+		fs.writeFileSync(path.join(offlineStagingDir(dir), "x", "y"), "staged")
+
+		await started()
+
+		expect(filesOnDisk()).toEqual([kept])
+		expect(fs.existsSync(offlineStagingDir(dir))).toBe(false)
+	})
+
+	test("start queues an item left downloading by a crash and completes it", async () => {
+		const first = await started()
+		const root = randomUUID()
+		const files = [remoteFile(root, "a.txt"), remoteFile(root, "b.txt")]
+
+		sync.fail("listDirRecursiveWithPaths", sdkError(fakeSdk.ErrorKind.Reqwest, "offline"))
+		markDir(first, files, root)
+		await until(() => sync.of("listDirRecursiveWithPaths").length === 1)
+		await first.close()
+
+		posts = []
+
+		const second = await started()
+
+		await until(() => second.items()[0]?.state === "ready")
+		expect(second.items()[0]).toMatchObject({ uuid: root, files: 2, storedFiles: 2 })
+
+		for (const file of files) {
+			expect(stored(file.uuid)).toBe(transfers.contents.get(file.uuid))
+		}
+
+		await until(() => offlineMessages().some(message => message.snapshot))
+
+		const snapshot = offlineMessages().find(message => message.snapshot)
+
+		expect(snapshot?.added.roots).toEqual([root])
+		expect(snapshot?.final).toBe(true)
+	})
+
+	test("start opens nothing when no database exists", async () => {
+		await started()
+		await new Promise(resolve => setTimeout(resolve, 350))
+
+		expect(fs.existsSync(offlineDbPath(dir))).toBe(false)
+		expect(posts).toEqual([])
+		expect(sync.calls).toEqual([])
+		expect(transfers.calls).toEqual([])
+	})
+
+	test("a newer store schema makes offline unavailable without touching the store", async () => {
+		const db = new DatabaseSync(offlineDbPath(dir))
+
+		db.exec("PRAGMA user_version = 99")
+		db.close()
+		fs.mkdirSync(offlineFilesDir(dir))
+		fs.writeFileSync(offlineFilePath(dir, "kept"), "kept")
+
+		const before = fs.readFileSync(offlineDbPath(dir))
+		const offline = await started()
+
+		expect(() => offline.items()).toThrow(expect.objectContaining({ code: "hostUnavailable" }))
+
+		const item = fileItem({ uuid: randomUUID(), name: "a.txt", size: 1 })
+
+		offline.mark([item])
+		expect(await settled(item.id)).toMatchObject({ outcome: "error", error: { code: "hostUnavailable" } })
+		expect(filesOnDisk()).toEqual(["kept"])
+		expect(fs.readFileSync(offlineDbPath(dir))).toEqual(before)
+		expect(transfers.calls).toEqual([])
+	})
+
+	test("close during a mark aborts it and closes the store", async () => {
+		const offline = await started()
+		const root = randomUUID()
+
+		sync.held.add("listDirRecursiveWithPaths")
+
+		const item = markDir(offline, [remoteFile(root, "a.txt")], root)
+
+		await until(() => sync.of("listDirRecursiveWithPaths").length === 1)
+
+		const signal = (sync.of("listDirRecursiveWithPaths")[0]?.args[3] as { signal: AbortSignal }).signal
+
+		await offline.close()
+
+		expect(signal.aborted).toBe(true)
+		expect(settledOf(item.id)).toBeUndefined()
+		expect(transfers.calls).toEqual([])
+		// The store is closed: a second connection can take an exclusive lock.
+		const probe = new DatabaseSync(offlineDbPath(dir))
+
+		probe.exec("BEGIN EXCLUSIVE; COMMIT")
+		probe.close()
+	})
+
+	test("an Unauthenticated failure reports the session revoked", async () => {
+		const offline = await started()
+
+		transfers.fail("downloadFileToPath", sdkError(fakeSdk.ErrorKind.Unauthenticated, "revoked"))
+
+		const { item } = markFile(offline)
+
+		expect(await settled(item.id)).toMatchObject({ outcome: "error", error: { code: "unauthenticated" } })
+		expect(onAuthFailed).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("feed", () => {
+	test("feed: one final offline message per round, at most 20 000 uuids each", () => {
+		vi.useFakeTimers()
+
+		try {
+			const messages: FromNative[] = []
+			const feed = createOfflineFeed(message => messages.push(message), 250)
+			const status = { items: 1, errors: 0, totalBytes: 10, syncing: false }
+			const uuids = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => `${prefix}-${String(i)}`)
+
+			feed.status(status)
+			feed.snapshot({ files: uuids(25_000, "f"), directories: uuids(10, "d"), roots: ["r"] })
+			vi.advanceTimersByTime(250)
+
+			const snapshot = messages.filter((message): message is NativeOfflineMessage => message.t === "offline")
+
+			expect(snapshot.map(message => [message.snapshot, message.final])).toEqual([
+				[true, false],
+				[true, true]
+			])
+			expect(
+				snapshot.every(
+					message => message.removed.files.length + message.removed.directories.length + message.removed.roots.length === 0
+				)
+			).toBe(true)
+			expect(snapshot.reduce((sum, message) => sum + message.added.files.length, 0)).toBe(25_000)
+
+			for (const message of snapshot) {
+				expect(message.added.files.length + message.added.directories.length + message.added.roots.length).toBeLessThanOrEqual(
+					20_000
+				)
+			}
+
+			messages.length = 0
+
+			// A delta over the cap spans messages too; an add then remove of one uuid cancels out.
+			feed.added({ files: uuids(30_000, "g") })
+			feed.removed({ files: uuids(15_000, "f") })
+			feed.added({ roots: ["gone"] })
+			feed.removed({ roots: ["gone"] })
+			feed.progress("row", 10, 5, null)
+			vi.advanceTimersByTime(249)
+			expect(messages).toEqual([])
+			vi.advanceTimersByTime(1)
+
+			expect(messages[0]?.t).toBe("transfers")
+
+			const delta = messages.filter((message): message is NativeOfflineMessage => message.t === "offline")
+
+			expect(delta.map(message => [message.snapshot, message.final])).toEqual([
+				[false, false],
+				[false, false],
+				[false, true]
+			])
+			expect(delta.reduce((sum, message) => sum + message.added.files.length, 0)).toBe(30_000)
+			expect(delta.reduce((sum, message) => sum + message.removed.files.length, 0)).toBe(15_000)
+			expect(delta.some(message => message.added.roots.includes("gone") || message.removed.roots.includes("gone"))).toBe(false)
+
+			for (const message of delta) {
+				const count =
+					message.added.files.length +
+					message.added.directories.length +
+					message.added.roots.length +
+					message.removed.files.length +
+					message.removed.directories.length +
+					message.removed.roots.length
+
+				expect(count).toBeLessThanOrEqual(20_000)
+				expect(message.status).toEqual(status)
+			}
+
+			// Idle: nothing timed.
+			messages.length = 0
+			vi.advanceTimersByTime(10_000)
+			expect(messages).toEqual([])
+			expect(vi.getTimerCount()).toBe(0)
+			feed.stop()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+})

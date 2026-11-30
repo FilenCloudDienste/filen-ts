@@ -183,7 +183,8 @@ const ITEM_SELECT = `SELECT ${ITEM_COLUMNS} FROM items i LEFT JOIN entries e ON 
 const ENTRY_COLUMNS =
 	"uuid, root, parent, kind, name, name_key, path, size, mime, last_modified, created, timestamp, color, stable_uuid, present"
 
-function isCorrupt(error: unknown): boolean {
+// A SQLite error saying the database file is damaged or not a database.
+export function isCorruptError(error: unknown): boolean {
 	if (typeof error !== "object" || error === null || !("errcode" in error) || typeof error.errcode !== "number") {
 		return false
 	}
@@ -257,7 +258,8 @@ function entryRows(rows: readonly unknown[]): OfflineEntryRow[] {
 	return rows.map(row => entryOf(row as RawEntry))
 }
 
-function wipe(file: string): void {
+// Deletes the database (with its -wal and -shm), files/ and staging/ of the store at `file`.
+export function wipeOfflineStore(file: string): void {
 	const dir = path.dirname(file)
 
 	for (const target of [file, file + "-wal", file + "-shm", offlineFilesDir(dir), offlineStagingDir(dir)]) {
@@ -332,12 +334,12 @@ export function openOfflineDb(
 	try {
 		return openOnce(file, options)
 	} catch (error) {
-		if (!isCorrupt(error)) {
+		if (!isCorruptError(error)) {
 			throw error
 		}
 	}
 
-	wipe(file)
+	wipeOfflineStore(file)
 	log.warn("offline: store reset (corrupt)")
 
 	return openOnce(file, options)
