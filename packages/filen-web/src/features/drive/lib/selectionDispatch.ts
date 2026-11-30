@@ -14,6 +14,7 @@ import { copyText } from "@/lib/copyText"
 import { i18n } from "@/lib/i18n"
 import { queueDriveSongs } from "@/features/audio/lib/queueActions"
 import { runOfflineAction } from "@/features/offline/lib/offlineActions"
+import { openInDefaultApp } from "@/features/openInApp/lib/openInApp"
 
 export type DriveDialogAction = (kind: DriveActionDialogKind, items: DriveItem[], startPath?: readonly string[]) => void
 
@@ -76,6 +77,12 @@ export function runDriveAction(descriptor: DriveActionDescriptor, items: DriveIt
 		case "openContainingDirectory":
 			if (single !== undefined) {
 				void runOpenContainingDirectory(defaultRevealDeps, single, handlers.navigate)
+			}
+
+			return
+		case "openInDefaultApp":
+			if (single !== undefined) {
+				void openInDefaultApp(single, handlers.variant)
 			}
 
 			return

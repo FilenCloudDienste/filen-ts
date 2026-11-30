@@ -404,6 +404,12 @@ export const drive = {
 	driveActionOpen: "Open",
 	/** Item menu — shown for a file of a type nothing can preview: opens it read-only in the text viewer */
 	driveActionOpenAsText: "Open as text",
+	/** Item menu (desktop app) — open the file in the app this computer opens its type with; edits of an own file are saved back to Filen */
+	driveActionOpenInDefaultApp: "Open in default app",
+	/** Toast (desktop app) — an edit of a file opened in its default app was saved back to Filen */
+	driveOpenInAppSaved: "Saved to Filen: {{name}}",
+	/** Toast (desktop app) — a file shared with the user opened in its default app; edits there stay on this computer */
+	driveOpenInAppReadOnly: "Opened read-only: changes to this file are not saved to Filen",
 	/** Item menu — copy the item's ID (its uuid) to the clipboard, e.g. for a support request */
 	driveActionCopyId: "Copy ID",
 	/** Item menu — toast after Copy ID wrote the item's ID to the clipboard */

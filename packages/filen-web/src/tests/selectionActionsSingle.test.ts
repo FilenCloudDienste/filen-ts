@@ -19,6 +19,7 @@ import {
 	RotateCcwIcon,
 	DownloadIcon,
 	CopyPlusIcon,
+	ExternalLinkIcon,
 	EyeIcon,
 	FileTextIcon,
 	FolderOpenIcon
@@ -56,12 +57,13 @@ import {
 } from "@/features/drive/lib/selectionActions"
 import type { OfflineMarks } from "@/features/offline/lib/offlineStore"
 import { resolveCopyLinkAction } from "@/features/drive/components/itemMenu.logic"
+import { previewMenuHiddenActionIds } from "@/features/preview/components/previewOverlay.logic"
 
 // One item's menu, as the item menus build it.
 function driveItemActions(
 	item: DriveItem,
 	variant: DriveVariant,
-	options: { searchHit?: boolean; open?: boolean; isOnline?: boolean; offline?: OfflineMarks } = {}
+	options: { searchHit?: boolean; open?: boolean; isOnline?: boolean; offline?: OfflineMarks; desktop?: boolean } = {}
 ): DriveActionDescriptor[] {
 	return driveSelectionActions([item], variant, { isOnline: true, ...options })
 }
@@ -919,6 +921,8 @@ describe("offline gating", () => {
 		open: "readOnly",
 		// The same preview overlay, in its text mode.
 		openAsText: "readOnly",
+		// Downloads the file first; a stored file is exempt (checked on its own below).
+		openInDefaultApp: "gated",
 		rename: "gated",
 		move: "gated",
 		favorite: "gated",
@@ -977,7 +981,7 @@ describe("offline gating", () => {
 				const marked = { files: new Set<string>(), directories: new Set<string>(), roots: new Set([each.data.uuid]) }
 
 				return [EMPTY_MARKS, marked].flatMap(offline =>
-					driveItemActions(each, variant, { searchHit, open: true, isOnline: false, offline })
+					driveItemActions(each, variant, { searchHit, open: true, isOnline: false, offline, desktop: true })
 				)
 			})
 		)
@@ -1085,5 +1089,60 @@ describe("one item's offline entries on desktop", () => {
 		expect(offered(sharedFileItem(), "sharedIn")).not.toContain("makeOffline")
 		expect(offered(fileItem({ meta: { type: "encrypted", data: "ciphertext" } }), "drive")).not.toContain("makeOffline")
 		expect(offered(linkedFileItem("a.bin"), "drive")).not.toContain("makeOffline")
+	})
+})
+
+describe("Open in default app", () => {
+	const ownFile = () => fileItem({ stableUUID: "44444444-4444-4444-4444-444444444444" })
+
+	it("a browser gets no Open in default app", () => {
+		expect(ids(ownFile(), "drive")).not.toContain("openInDefaultApp")
+	})
+
+	it("a file offers Open in default app in the item menu and the preview menu; offline only a stored one is enabled", () => {
+		const menu = driveItemActions(ownFile(), "drive", { open: true, desktop: true })
+
+		expect(menu.map(descriptor => descriptor.id).slice(0, 2)).toEqual(["open", "openInDefaultApp"])
+		expect(menu[1]).toMatchObject({ labelKey: "driveActionOpenInDefaultApp", icon: ExternalLinkIcon })
+		expect(menu[1]?.enabled).toBeUndefined()
+		// The rule after the open group falls after it.
+		expect(separatorBefore(menu, 1)).toBe(false)
+		expect(separatorBefore(menu, 2)).toBe(true)
+
+		const preview = driveItemActions(ownFile(), "drive", { desktop: true }).filter(
+			descriptor => !previewMenuHiddenActionIds().has(descriptor.id)
+		)
+
+		expect(preview[0]?.id).toBe("openInDefaultApp")
+
+		const empty: OfflineMarks = { files: new Set(), directories: new Set(), roots: new Set() }
+		const stored: OfflineMarks = { files: new Set([ownFile().data.uuid]), directories: new Set(), roots: new Set() }
+		const offline = (marks: OfflineMarks) =>
+			driveItemActions(ownFile(), "drive", { isOnline: false, offline: marks, desktop: true }).find(
+				descriptor => descriptor.id === "openInDefaultApp"
+			)
+
+		expect(offline(empty)).toMatchObject({ enabled: false, disabledReasonKey: "common:offlineActionDisabled" })
+		expect(offline(stored)?.enabled).toBeUndefined()
+	})
+
+	it("is offered for one decryptable file only, never in the trash", () => {
+		const offered = (item: DriveItem, variant: DriveVariant) =>
+			driveItemActions(item, variant, { desktop: true }).some(descriptor => descriptor.id === "openInDefaultApp")
+
+		expect(offered(fileItem(), "drive")).toBe(true)
+		expect(offered(sharedFileItem(), "sharedIn")).toBe(true)
+		expect(offered(narrowItem(mockSharedFile({ uuid: "88888888-8888-8888-8888-888888888888" })), "sharedIn")).toBe(true)
+		// An id main would refuse is never offered.
+		expect(offered(sharedRootFileItem(), "sharedIn")).toBe(false)
+		expect(offered(ownFile(), "trash")).toBe(false)
+		expect(offered(dirItem(), "drive")).toBe(false)
+		expect(offered(fileItem({ meta: { type: "encrypted", data: "ciphertext" } }), "drive")).toBe(false)
+		expect(
+			driveSelectionActions([ownFile(), fileItem({ uuid: "55555555-5555-5555-5555-555555555555" })], "drive", {
+				isOnline: true,
+				desktop: true
+			}).some(descriptor => descriptor.id === "openInDefaultApp")
+		).toBe(false)
 	})
 })

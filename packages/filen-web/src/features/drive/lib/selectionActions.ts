@@ -7,6 +7,7 @@ import { canOpenAsText, canPreview, previewType } from "@/features/drive/lib/pre
 import { aggregateDriveSelectionFlags } from "@/features/drive/lib/selectionFlags"
 import { offersOfflineMark, offlineMarkLookup } from "@/features/offline/lib/offlineActions"
 import { type OfflineMarks } from "@/features/offline/lib/offlineStore"
+import { openItemOf } from "@/features/openInApp/lib/openInApp"
 import { OFFLINE_REASON_KEY, type ActionDescriptor } from "@/lib/actionDescriptor"
 import { type DriveKey } from "@/lib/i18n"
 
@@ -16,6 +17,7 @@ import { type DriveKey } from "@/lib/i18n"
 export type DriveActionId =
 	| "open"
 	| "openAsText"
+	| "openInDefaultApp"
 	| "extract"
 	| "rename"
 	| "move"
@@ -136,6 +138,8 @@ const OFFLINE_GATED_IDS: ReadonlySet<DriveActionId> = new Set([
 	"download",
 	"downloadAs",
 	"makeOffline",
+	// Downloads the file first; a stored file opens from the offline store.
+	"openInDefaultApp",
 	"copy",
 	"compress",
 	"extract",
@@ -157,6 +161,8 @@ export interface DriveSelectionOptions {
 	shortcuts?: DriveActionShortcuts | undefined
 	// The desktop app's offline store as the page mirrors it; undefined in a browser, which offers no offline entry.
 	offline?: OfflineMarks | undefined
+	// The desktop app (isDesktopApp): offers Open in default app.
+	desktop?: boolean | undefined
 }
 
 // Whether opening the item (double-click, Enter, the menu's Open) does anything: a directory the listing
@@ -195,6 +201,10 @@ function gatedActions(items: readonly DriveItem[], variant: DriveVariant, option
 		} else if (canOpenAsText(single)) {
 			actions.push(entry("openAsText", "openAsText", "openAsText"))
 		}
+	}
+
+	if (options.desktop === true && variant !== "trash" && single !== undefined && openItemOf(single, variant) !== null) {
+		actions.push(entry("openInDefaultApp", "openInDefaultApp"))
 	}
 
 	// The trash offers only the two pure-uuid dispositions (no decrypted metadata needed, so undecryptable items too). One
@@ -362,11 +372,15 @@ export function driveSelectionActions(
 	const gated = gatedActions(items, variant, options)
 	const shortcuts = options.shortcuts
 	const deleteTarget = shortcuts?.deleteKey === undefined ? null : driveDeleteKeyTarget(gated)
-	const storedDownload = !options.isOnline && everyStoredFile(items, options.offline)
+	// Download and Open in default app read a stored file from the offline store.
+	const stored = !options.isOnline && everyStoredFile(items, options.offline)
 
 	return gated.map(descriptor => {
 		const kbdAction = shortcuts?.entries[descriptor.id] ?? (descriptor.id === deleteTarget ? shortcuts?.deleteKey : undefined)
-		const offline = !options.isOnline && OFFLINE_GATED_IDS.has(descriptor.id) && !(descriptor.id === "download" && storedDownload)
+		const offline =
+			!options.isOnline &&
+			OFFLINE_GATED_IDS.has(descriptor.id) &&
+			!((descriptor.id === "download" || descriptor.id === "openInDefaultApp") && stored)
 
 		return {
 			...descriptor,
@@ -382,10 +396,10 @@ export function offersAction(descriptors: readonly DriveActionDescriptor[], id: 
 	return descriptors.find(descriptor => descriptor.id === id && descriptor.enabled !== false)
 }
 
-// Groups the list for readability: a rule after the open group (Open or Open as text, then Extract), before the
-// reference group (Info) and before whichever removal closes the list.
+// Groups the list for readability: a rule after the open group (Open or Open as text, Open in default app, then
+// Extract), before the reference group (Info) and before whichever removal closes the list.
 const SEPARATOR_BEFORE: ReadonlySet<DriveActionId> = new Set(["info", "trash", "deletePermanently"])
-const OPEN_GROUP_IDS: ReadonlySet<DriveActionId> = new Set(["open", "openAsText", "extract"])
+const OPEN_GROUP_IDS: ReadonlySet<DriveActionId> = new Set(["open", "openAsText", "openInDefaultApp", "extract"])
 
 export function separatorBefore(descriptors: readonly Pick<DriveActionDescriptor, "id">[], index: number): boolean {
 	const previous = descriptors[index - 1]

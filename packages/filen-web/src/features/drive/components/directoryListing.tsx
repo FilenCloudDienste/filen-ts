@@ -134,6 +134,7 @@ import { PendingUploads, PendingUploadsBar } from "@/features/drive/components/p
 import { pendingRowCount } from "@/features/drive/lib/pendingUploads.logic"
 import { useScrolledAway } from "@/lib/useScrolledAway"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { isDesktopApp } from "@/lib/desktop"
 
 // Grid-view inset between the tiles and the pane's edges. A CSS padding on the listbox, not a
 // virtualizer padding, because the marquee reads the listbox's computed paddings for its hit math.
@@ -752,7 +753,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// The selection's entries (the bar's, and a right-click's inside it), computed when a key asks rather than on every
 	// render.
 	function selectionActions(): DriveActionDescriptor[] {
-		return driveSelectionActions(reconciledSelectedItems, variant, { isOnline, offline: offlineMarks() })
+		return driveSelectionActions(reconciledSelectedItems, variant, { isOnline, offline: offlineMarks(), desktop: isDesktopApp() })
 	}
 
 	// Runs `id` on the selection where its menu offers it enabled.
@@ -774,6 +775,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 					driveSelectionActions([item], variant, {
 						isOnline,
 						offline: offlineMarks(),
+						desktop: isDesktopApp(),
 						open: true,
 						searchHit: isSearchHitRow(item)
 					}),

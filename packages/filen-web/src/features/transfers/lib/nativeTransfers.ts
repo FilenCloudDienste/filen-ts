@@ -201,8 +201,12 @@ function toastDragStarts(transfers: readonly DesktopTransfer[]): void {
 }
 
 // The group's end, after the store update: its sizes, storage and summary, as the page's own uploads end. Downloads
-// say only that some failed.
+// say only that some failed. An open-in-app copy's download says nothing: its open answers for it.
 function endGroup(group: Group): void {
+	if (group.origin === "open") {
+		return
+	}
+
 	if (group.direction === "download") {
 		if (group.failed > 0) {
 			toast.error(
@@ -530,7 +534,7 @@ export async function retryOfflineRows(rows: readonly Transfer[]): Promise<void>
 // ---------------------------------------------------------------------------
 
 // The directory uploads land in, null for the root (the account's root directory); null, said, while that is unknown.
-function uploadParent(parentUuid: string | null): DesktopUploadParent | null {
+export function uploadParent(parentUuid: string | null): DesktopUploadParent | null {
 	const uuid = parentUuid ?? accountQueryGet()?.rootDirUuid
 
 	if (uuid === undefined) {

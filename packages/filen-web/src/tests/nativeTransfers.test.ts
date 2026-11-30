@@ -373,6 +373,24 @@ describe("native transfers feed", () => {
 		expect(toastError).toHaveBeenCalledOnce()
 	})
 
+	it("open-origin rows get no group toasts, no reissue and no auto-restart", () => {
+		applyNativeEvent({
+			t: "added",
+			transfers: [native({ origin: "open", revealable: false }), native({ id: testUuid("b"), origin: "open", revealable: false })]
+		})
+		applyNativeEvent({ t: "settled", id: testUuid("a"), outcome: "error", error: { code: "timeout", kind: "Reqwest" } })
+		applyNativeEvent({ t: "settled", id: testUuid("b"), outcome: "error", error: { code: "localFull" } })
+
+		expect(toastTransferStarted).not.toHaveBeenCalled()
+		expect(toastError).not.toHaveBeenCalled()
+		expect(rows().find(row => row.id === testUuid("a"))).toMatchObject({ status: "error" })
+
+		for (const row of rows()) {
+			expect(row.retry).toBeUndefined()
+			expect(row.networkFailedAt).toBeUndefined()
+		}
+	})
+
 	it("after the feed restarts, a snapshot's known rows end their group as before", () => {
 		const group = testUuid("g")
 

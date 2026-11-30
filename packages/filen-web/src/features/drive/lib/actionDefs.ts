@@ -4,6 +4,7 @@ import {
 	CopyIcon,
 	CopyPlusIcon,
 	DownloadIcon,
+	ExternalLinkIcon,
 	EyeIcon,
 	FileDownIcon,
 	FileTextIcon,
@@ -39,6 +40,8 @@ export const ACTION_DEFS = {
 	openDirectory: { labelKey: "driveActionOpen", icon: FolderOpenIcon },
 	openFile: { labelKey: "driveActionOpen", icon: EyeIcon },
 	openAsText: { labelKey: "driveActionOpenAsText", icon: FileTextIcon },
+	// The desktop app: a temp copy opened by the OS, its edits saved back (features/openInApp).
+	openInDefaultApp: { labelKey: "driveActionOpenInDefaultApp", icon: ExternalLinkIcon },
 	rename: { labelKey: "driveActionRename", icon: PencilIcon },
 	move: { labelKey: "driveActionMove", icon: FolderInputIcon },
 	// Not CopyIcon: that one already means "Copy link".

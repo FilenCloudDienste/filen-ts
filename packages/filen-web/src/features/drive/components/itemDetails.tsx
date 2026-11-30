@@ -61,6 +61,7 @@ import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
+import { isDesktopApp } from "@/lib/desktop"
 
 // An item's details, one source for both places that show them: the listing's details panel and the Info dialog of
 // every surface without one (the preview, photos). Synchronous rows come from the item; every remote read (location,
@@ -711,7 +712,9 @@ export function SelectionDetails({ items, variant, remoteReady }: { items: Drive
 	const known = formatBytes(totals.knownBytes)
 	const fetching = sizeQueries.some(query => query.fetchStatus === "fetching")
 	const offline = useOfflineMarks()
-	const actions = driveSelectionActions(items, variant, { isOnline, offline }).filter(action => action.enabled !== false)
+	const actions = driveSelectionActions(items, variant, { isOnline, offline, desktop: isDesktopApp() }).filter(
+		action => action.enabled !== false
+	)
 
 	return (
 		<>

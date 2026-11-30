@@ -495,6 +495,47 @@ export const transfers = {
 	/** Extract cancel dialog — default button; stops the extract and keeps what was extracted */
 	transfersExtractCancelKeep: "Stop and keep extracted items",
 
+	// ── Needs attention (desktop app: edits of files opened in their default app) ──
+	/** Transfers screen section title (desktop app) — edits of files opened from Filen in another app that need the user */
+	transfersNeedsAttention: "Needs attention",
+	/** Needs attention entry — the file was deleted or trashed in Filen while it was open; the edit stays on this computer */
+	transfersAttentionFileGone: "{{name}} was removed from Filen. Your edits are kept on this device.",
+	/** Needs attention entry — the file's directory was deleted or trashed in Filen; the edit stays on this computer */
+	transfersAttentionParentGone: "The directory of {{name}} was removed from Filen. Your edits are kept on this device.",
+	/** Needs attention entry — the edit could not be uploaded because the account's storage is full */
+	transfersAttentionStorageFull: "{{name}} could not be saved: your storage is full.",
+	/** Needs attention entry — Filen refused the upload of the edit */
+	transfersAttentionRefused: "{{name}} could not be saved to Filen.",
+	/** Needs attention entry — the file in Filen could not be read (it did not decrypt), so the edit was not saved over it; it stays on this computer */
+	transfersAttentionUnreadable: "{{name}} could not be read in Filen. Your edits are kept on this device.",
+	/** Needs attention entry — the file changed in Filen while it was open, so the edit was uploaded beside it under a new name (copyName) */
+	transfersAttentionEditedCopy: "{{name}} changed in Filen while it was open, so your changes were saved as {{copyName}}.",
+	/** Needs attention entry — the file changed in Filen while it was open and a file named copyName appeared meanwhile, so the edit became a new version of copyName (earlier versions stay in its version history) */
+	transfersAttentionSavedAsVersion:
+		"{{name}} changed in Filen while it was open, so your changes were saved as a new version of {{copyName}}.",
+	/** Needs attention button — upload the edited copy as a new file into a directory the user picks */
+	transfersAttentionUploadTo: "Upload to Filen…",
+	/** Directory picker title after Upload to Filen… — where the edited copy of name is uploaded to as a new file */
+	transfersAttentionUploadTitle: "Upload “{{name}}” to",
+	/** Directory picker confirm button after Upload to Filen… */
+	transfersAttentionUploadConfirm: "Upload here",
+	/** Needs attention button (macOS) — reveal the edited copy in Finder */
+	transfersAttentionShowFinder: "Show in Finder",
+	/** Needs attention button (Windows) — reveal the edited copy in File Explorer */
+	transfersAttentionShowExplorer: "Show in Explorer",
+	/** Needs attention button (Linux) — reveal the edited copy in the file manager */
+	transfersAttentionShowFiles: "Show in Files",
+	/** Needs attention button — try saving the edit to Filen again */
+	transfersAttentionRetry: "Retry",
+	/** Needs attention button — delete the edited copy on this computer (asks first) */
+	transfersAttentionDiscard: "Discard",
+	/** Needs attention button — remove a notice about an edit that was already saved */
+	transfersAttentionDismiss: "Dismiss",
+	/** Confirm dialog title before deleting an edited copy that was not saved to Filen */
+	transfersAttentionDiscardTitle: "Discard your edits?",
+	/** Confirm dialog body before deleting an edited copy that was not saved to Filen */
+	transfersAttentionDiscardBody: "The edited copy of {{name}} on this device is deleted. This cannot be undone.",
+
 	// ── Zip download (startZipDownload) ───────────────────────────────────────
 	/** Suggested filename for a zip download of a multi-item selection (no single item to name it after) — a save-dialog/transfer-row filename, not a sentence; keep the .zip extension */
 	transfersZipDownloadDefaultName: "Filen.zip",

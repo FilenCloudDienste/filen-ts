@@ -130,6 +130,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { dialogLayerOf, isAnyMenuOpen } from "@/lib/keymap/dialogGuard"
 import { PreviewAssistantPane } from "@/features/assistant/components/assistantPanel"
 import { PreviewAssistantToggle } from "@/features/assistant/components/assistantToggle"
+import { isDesktopApp } from "@/lib/desktop"
 
 const IS_MAC = isMacPlatform()
 // The two actions an Escape the dialog dismisses on may be: closing, and leaving the image editor.
@@ -244,9 +245,11 @@ export function PreviewOverlay({
 	function offeredMenuActions(item: DriveItem) {
 		const hidden = previewMenuHiddenActionIds(hiddenMenuActionIds, previewDownloadable(downloadable, variant))
 
-		return driveSelectionActions([item], variant, { isOnline, offline: access === "authed" ? offlineMarks() : undefined }).filter(
-			descriptor => !hidden.has(descriptor.id)
-		)
+		return driveSelectionActions([item], variant, {
+			isOnline,
+			offline: access === "authed" ? offlineMarks() : undefined,
+			desktop: access === "authed" && isDesktopApp()
+		}).filter(descriptor => !hidden.has(descriptor.id))
 	}
 
 	// The open editor's unsaved edits: encoded, for a deck (never held here as bytes, it may be gigabytes) a save its

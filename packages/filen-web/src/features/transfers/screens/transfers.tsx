@@ -72,6 +72,8 @@ import { KeyTooltip } from "@/lib/keymap/kbdHints"
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
+import { isDesktopApp } from "@/lib/desktop"
+import { NeedsAttention } from "@/features/openInApp/components/needsAttention"
 
 // The desktop app's sync and mounts transfers (externalTransfers.logic.ts), live: empty in a browser, where both
 // overviews stay null. rclone's stats are followed only while this screen is mounted and a role runs, which is what
@@ -269,6 +271,8 @@ export function TransfersScreen() {
 				</div>
 			</header>
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+				{/* The desktop app's open copies whose edits need the user, above the transfers. */}
+				{isDesktopApp() ? <NeedsAttention /> : null}
 				{list.rows.length === 0 ? (
 					<div className="flex flex-1 overflow-y-auto">
 						<Empty>

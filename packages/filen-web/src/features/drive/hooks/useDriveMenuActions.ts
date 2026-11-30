@@ -8,6 +8,7 @@ import {
 } from "@/features/drive/lib/selectionActions"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
+import { isDesktopApp } from "@/lib/desktop"
 
 export interface DriveMenuActionsParams {
 	items: DriveItem[]
@@ -26,6 +27,7 @@ export function useDriveMenuActions(params: DriveMenuActionsParams): DriveAction
 	return driveSelectionActions(params.items, params.variant, {
 		isOnline,
 		offline,
+		desktop: isDesktopApp(),
 		searchHit: params.searchHit,
 		open: params.onOpen !== undefined,
 		shortcuts: params.shortcuts

@@ -11,6 +11,7 @@ import { cachedDirectoryName, driveNamesQueryKey } from "@/features/drive/querie
 import { photosListingQueryKey, type PhotosListing } from "@/features/photos/queries/photos"
 import { queryClient } from "@/queries/client"
 import { offlineMarks, type OfflineMarks } from "@/features/offline/lib/offlineStore"
+import { isDesktopApp } from "@/lib/desktop"
 
 // Photos items are always owned, decryptable files, so drive's own item menu applies as is (tile and
 // preview alike) minus Move: mobile hides it from its photos context too, and a flat cross-tree
@@ -41,7 +42,7 @@ export function photosActions(
 	isOnline: boolean,
 	offline: OfflineMarks | undefined = offlineMarks()
 ): DriveActionDescriptor[] {
-	return driveSelectionActions(items, "drive", { isOnline, offline, shortcuts: PHOTOS_ITEM_SHORTCUTS }).filter(
+	return driveSelectionActions(items, "drive", { isOnline, offline, desktop: isDesktopApp(), shortcuts: PHOTOS_ITEM_SHORTCUTS }).filter(
 		descriptor => !PHOTOS_HIDDEN_ACTION_IDS.has(descriptor.id)
 	)
 }
