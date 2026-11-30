@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { type BoundedResult, fail, powershellBounded, psQuote } from "../support.ts"
-import type { DesktopOs } from "./os.ts"
+import type { DesktopOs, MessageBoxButton } from "./os.ts"
 
 // Windows pieces of the deep chains, all through bounded PowerShell: the folder chooser (the common IFileDialog in
 // pick-folders mode) driven with UI Automation, the drive as a WinFsp letter, DPAPI for secure storage (no store items:
@@ -124,6 +124,15 @@ public static class FilenE2eDialog {
 		}, IntPtr.Zero);
 		return found.ToArray();
 	}
+	const uint TDM_CLICK_BUTTON = 0x0466;
+	// A task dialog's button pressed by its id (TDM_CLICK_BUTTON), as the dialog's own click would.
+	public static bool ClickTaskButton(IntPtr dialog, int id) { return PostMessage(dialog, TDM_CLICK_BUTTON, (IntPtr)id, IntPtr.Zero); }
+	// The classes of the window's descendants, in order, for the log.
+	public static string ChildClasses(IntPtr parent) {
+		var found = new System.Collections.Generic.List<string>();
+		EnumChildWindows(parent, (hwnd, param) => { found.Add(Class(hwnd)); return true; }, IntPtr.Zero);
+		return string.Join(" ", found);
+	}
 	const uint BM_GETCHECK = 0x00F0;
 	// The check state (0 off, 1 on) of the first Button among the dialog's descendants whose text, without its &
 	// accelerator, starts with the prefix; -1 when there is none.
@@ -196,27 +205,43 @@ throw 'the dialog was not answered; cancelled'
 `
 }
 
+// Electron's task dialog gives the button at index i of showMessageBox's `buttons` the id 100 + i (kIDStart in
+// shell/browser/ui/message_box_win.cc; a common label such as Cancel is mapped to its IDCANCEL-like id instead, so only
+// a custom label is pressed by id).
+const TASK_DIALOG_FIRST_ID = 100
+
+// UI Automation rounds (500 ms apart) a lone box must read as no invokable element at all before it is pressed by id.
+const UNREADABLE_ROUNDS = 4
+
 // A message box main shows (dialog.showMessageBox: a task dialog, a #32770 window owned by the app's window or
 // top-level), found by its window handle among the windows of `pids` (EnumWindows: walking UI Automation's tree from the
 // desktop did not reach the quit prompt owned by the app's window), then read through UI Automation from that handle:
-// its invokable element, of any control type, whose name, without its & accelerator, is `button` (a custom label is a
-// command link, whose name may go on with its note on a line of its own) is invoked. Waits up to `seconds` for it; when
-// none came, the invokable elements each box of `pids` showed and the visible windows are listed.
-function messageBoxScript(button: string, pids: readonly number[], seconds: number): string {
+// its invokable element, of any control type, whose name, without its & accelerator, is the label (a custom label is a
+// command link, whose name may go on with its note on a line of its own) is invoked. On the runners UI Automation reads
+// the task dialog's buttons (DirectUIHWND, no window of their own) as nothing at all; when the only box of `pids` stays
+// so for UNREADABLE_ROUNDS rounds, the button is pressed by its id (TDM_CLICK_BUTTON, 100 + its index in main's
+// `buttons`), once, and counts only once the box is gone. Waits up to `seconds`; when nothing was pressed, what each box
+// of `pids` showed (its invokable elements and its child windows' classes) and the visible windows are listed.
+function messageBoxScript(button: MessageBoxButton, pids: readonly number[], seconds: number): string {
+	const id = TASK_DIALOG_FIRST_ID + button.index
+
 	return `
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -TypeDefinition @'
 ${WIN32}
 '@
-$label = ${psQuote(button)}
+$label = ${psQuote(button.label)}
 $pids = [int[]]@(${pids.map(String).join(", ")})
 $A = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
 $invokable = New-Object System.Windows.Automation.PropertyCondition($A::IsInvokePatternAvailableProperty, $true)
 $seen = @{}
+$unread = @{}
+$pressed = $false
 $deadline = (Get-Date).AddSeconds(${String(seconds)})
 while ((Get-Date) -lt $deadline) {
-	foreach ($hwnd in [FilenE2eDialog]::DialogsOf($pids)) {
+	$boxes = @([FilenE2eDialog]::DialogsOf($pids))
+	foreach ($hwnd in $boxes) {
 		# A window that closes meanwhile (ElementNotAvailable) is passed over; the next round looks again.
 		try {
 			$dialog = $A::FromHandle($hwnd)
@@ -230,16 +255,29 @@ while ((Get-Date) -lt $deadline) {
 					exit 0
 				}
 			}
-			$seen["$hwnd"] = "box hwnd $hwnd '$([FilenE2eDialog]::Text($hwnd))': $($names -join ', ')"
+			$unread["$hwnd"] = if ($names.Count -eq 0) { 1 + [int]$unread["$hwnd"] } else { 0 }
+			$seen["$hwnd"] = "box hwnd $hwnd '$([FilenE2eDialog]::Text($hwnd))': invokable [$($names -join ', ')]; child windows [$([FilenE2eDialog]::ChildClasses($hwnd))]"
 		} catch [System.Windows.Automation.ElementNotAvailableException] {
 			"a window closed while it was read"
 		}
+	}
+	if (-not $pressed -and $boxes.Count -eq 1 -and [int]$unread["$($boxes[0])"] -ge ${String(UNREADABLE_ROUNDS)}) {
+		$pressed = $true
+		$box = $boxes[0]
+		$posted = [FilenE2eDialog]::ClickTaskButton($box, ${String(id)})
+		$until = (Get-Date).AddSeconds(5)
+		while ([FilenE2eDialog]::IsWindow($box) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 250 }
+		if (-not [FilenE2eDialog]::IsWindow($box)) {
+			"pressed '$label' on '$([FilenE2eDialog]::Text($box))' by its id ${String(id)} (TDM_CLICK_BUTTON; UI Automation read no buttons on #32770 hwnd $box); the box closed"
+			exit 0
+		}
+		"TDM_CLICK_BUTTON ${String(id)} on hwnd $box (posted: $posted) left the box open"
 	}
 	Start-Sleep -Milliseconds 500
 }
 $seen.Values | ForEach-Object { $_ }
 [FilenE2eDialog]::Windows() | ForEach-Object { "window $_" }
-throw ${psQuote(`no message box with a "${button}" button on the app's windows within ${String(seconds)} s`)}
+throw ${psQuote(`no message box with a "${button.label}" button on the app's windows within ${String(seconds)} s`)}
 `
 }
 
@@ -364,7 +402,7 @@ Set-ItemProperty -Path $key -Name DumpCount -Value 10 -Type DWord
 			await windowsOs.screenDump(`${evidence}-failed.png`)
 		}
 
-		return output(result, `the "${button}" message box`).split(/\r?\n/).at(-1) ?? ""
+		return output(result, `the "${button.label}" message box`).split(/\r?\n/).at(-1) ?? ""
 	},
 
 	driveRoot: drive => (drive.driveLetter === null ? null : `${drive.driveLetter}:\\`),

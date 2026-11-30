@@ -279,7 +279,7 @@ export const macOs: DesktopOs = {
 
 	async answerMessageBox(button, _pids, timeoutMs, evidence) {
 		const seconds = Math.ceil(timeoutMs / 1000)
-		const result = await runBounded("osascript", ["-", button, String(seconds)], timeoutMs + 60_000, { input: MESSAGE_BOX })
+		const result = await runBounded("osascript", ["-", button.label, String(seconds)], timeoutMs + 60_000, { input: MESSAGE_BOX })
 
 		if (result.status !== 0) {
 			await macOs.screenDump(`${evidence}-failed.png`)

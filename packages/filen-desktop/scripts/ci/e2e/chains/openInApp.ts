@@ -10,6 +10,7 @@ import { errorMessage, fail, waitFor } from "../../support.ts"
 import type { Arch, Target } from "../../targets.ts"
 import { APP_ORIGIN, clearDialogs, desktop, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
 import type { CloudEntry } from "../cloud.ts"
+import type { MessageBoxButton } from "../os.ts"
 import { appPids, offlineBlockFor, relaunchThrough, startThrough } from "../offlineBlock.ts"
 import { seedSession } from "../seed.ts"
 import { installFrom, START_TIMEOUT_MS, tail } from "../update.ts"
@@ -59,8 +60,10 @@ const UPLOAD_TO = "Upload to Filen…"
 const UPLOAD_HERE = "Upload here"
 const NEEDS_ATTENTION = "needs-attention"
 // Main's message boxes and the directory a sign-out moves unsaved edits to.
-const QUIT = DESKTOP_SHELL_STRINGS.shellBusyQuit
-const SIGN_OUT_ANYWAY = DESKTOP_SHELL_STRINGS.shellOpenInAppSignOutAnyway
+// Main's boxes, each button with its index in the box's `buttons`: the quit prompt is [Quit, Cancel] (confirmUnload),
+// the sign-out confirm [Wait, Sign out anyway].
+const QUIT: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellBusyQuit, index: 0 }
+const SIGN_OUT_ANYWAY: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellOpenInAppSignOutAnyway, index: 1 }
 const UNSAVED_DIR = DESKTOP_SHELL_STRINGS.shellOpenInAppUnsavedDirectory
 // How long an open (download, then the default app) and a save's journal state may take.
 const OPEN_TIMEOUT_MS = 2 * 60 * 1000
@@ -206,7 +209,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 	const mainPids = () => target.mainProcesses().map(item => item.pid)
 
-	const answer = async (button: string, label: string, timeoutMs = BOX_TIMEOUT_MS): Promise<string> => {
+	const answer = async (button: MessageBoxButton, label: string, timeoutMs = BOX_TIMEOUT_MS): Promise<string> => {
 		const answerBox = os.answerMessageBox ?? fail(`no message box driver on ${target.platform}`)
 
 		return answerBox(button, mainPids(), timeoutMs, path.join(artifacts, `${NAME}-${label}`))
@@ -529,8 +532,11 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 				fail(`the cloud directory changed: ${after.map(item => item.path).join(", ")}`)
 			}
 
+			// By address, not the rail: its transfers link renders only while there are transfers to list, and the
+			// restart in O5 left none. The section reads main's list, so a load shows it.
+			await page().goto(`${APP_ORIGIN}/transfers#${NEEDS_ATTENTION}`, { timeout: 60_000 })
+			await putOffKeysReminder(page(), 5000).catch(() => false)
 			await clearDialogs(page(), findings, seen)
-			await page().locator('a[href="/transfers"]').first().click({ timeout: 30_000 })
 
 			const listedEntry = page().locator(`#${NEEDS_ATTENTION} li`).filter({ hasText: asked.name })
 

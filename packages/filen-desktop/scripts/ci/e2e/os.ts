@@ -30,6 +30,13 @@ export interface DriveLocation {
 	driveLetter: string | null
 }
 
+// A message box's button: its label, and its index in the `buttons` main passes to dialog.showMessageBox (Windows
+// presses it by that when UI Automation reads the box as empty).
+export interface MessageBoxButton {
+	label: string
+	index: number
+}
+
 export interface DesktopOs {
 	// Whether the old client (3.0.55) can mount its drive here: it mounts with FUSE-T on macOS, which needs an installer
 	// run as an administrator and is not on hosted runners. Where it cannot, its drive settings are migrated all the same.
@@ -62,10 +69,10 @@ export interface DesktopOs {
 	legacyDrive(base: string): { setting: string; root: string }
 	// The quarantine attribute on the installed app, or null without one; absent where the OS has no such thing.
 	quarantine?(target: Target): Promise<string | null>
-	// Clicks the button labelled `button` on a message box main shows (dialog.showMessageBox: the quit prompt, the
-	// sign-out confirm) on a window of `pids`, waiting up to `timeoutMs` for it; says what it clicked. Evidence files
-	// start with `evidence`. Absent where no chain needs it (Linux).
-	answerMessageBox?(button: string, pids: readonly number[], timeoutMs: number, evidence: string): Promise<string>
+	// Clicks the button `button` on a message box main shows (dialog.showMessageBox: the quit prompt, the sign-out
+	// confirm) on a window of `pids`, waiting up to `timeoutMs` for it; says what it clicked. Evidence files start with
+	// `evidence`. Absent where no chain needs it (Linux).
+	answerMessageBox?(button: MessageBoxButton, pids: readonly number[], timeoutMs: number, evidence: string): Promise<string>
 }
 
 const linuxOs: DesktopOs = {
