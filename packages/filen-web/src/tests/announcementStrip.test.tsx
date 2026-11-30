@@ -152,6 +152,15 @@ describe("AnnouncementStrip", () => {
 		expect(outer?.className.split(" ")).not.toContain("pt-2")
 	})
 
+	it("keeps a 0.5rem gap before the panel row, whose top padding it tops up", async () => {
+		serve(cfg({}))
+		await renderStrip()
+
+		const outer = (await screen.findByRole("status", { name: "announcementRegionLabel" })).parentElement
+
+		expect(outer?.className.split(" ")).toContain("pb-[calc(0.5rem-var(--shell-row-pad-top))]")
+	})
+
 	it("renders nothing when the config cannot be read", async () => {
 		vi.stubGlobal("fetch", () => Promise.reject(new TypeError("offline")))
 

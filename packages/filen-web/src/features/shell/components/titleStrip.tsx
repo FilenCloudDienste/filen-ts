@@ -2,7 +2,8 @@ import type { ReactElement } from "react"
 import { desktopPlatform } from "@/lib/desktop"
 
 // The bridge never appears or disappears mid-session. macOS keeps its traffic lights and shows no band.
-const SHOWS_WORDMARK = desktopPlatform() === "win32" || desktopPlatform() === "linux"
+const PLATFORM = desktopPlatform()
+const SHOWS_WORDMARK = PLATFORM === "win32" || PLATFORM === "linux"
 
 // The band the desktop shell's window-controls overlay reserves on Windows and Linux (titlebar-area-height); 0 in a
 // browser, on macOS and in fullscreen. It drags the window. The wordmark is decorative: the window title already names

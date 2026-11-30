@@ -78,8 +78,9 @@ function StripFrame(props: {
 
 	return (
 		// The outer row is window chrome on desktop (drags the window, the button stays clickable); on macOS it leaves
-		// the traffic lights' corner free.
-		<div className="flex shrink-0 ps-[max(0.5rem,var(--window-inset-left))] pe-2 pt-(--shell-row-pad-top) app-region-chrome">
+		// the traffic lights' corner free. Flush under the title strip; the bottom padding tops the row's own top padding
+		// (--shell-row-pad-top, 0 under the strip) up to a 0.5rem gap before the panels.
+		<div className="flex shrink-0 ps-[max(0.5rem,var(--window-inset-left))] pe-2 pt-(--shell-row-pad-top) pb-[calc(0.5rem-var(--shell-row-pad-top))] app-region-chrome">
 			<section
 				role="status"
 				aria-label={props.label}
