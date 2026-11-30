@@ -25,7 +25,14 @@ const { subscribe, retryTransfers, fsaAvailable, nativeAvailable, listeners } = 
 vi.mock("@/lib/reachability", () => ({ reachability: { subscribe } }))
 vi.mock("@/features/transfers/lib/retryActions", () => ({ retryTransfers }))
 vi.mock("@/features/drive/lib/saveDownload", () => ({ isFsaAvailable: fsaAvailable }))
-vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
+vi.mock("@/features/transfers/lib/nativeHost", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/transfers/lib/nativeHost")>()),
+	nativeTransfersAvailable: nativeAvailable
+}))
+
+const { bridgeRetry } = vi.hoisted(() => ({ bridgeRetry: vi.fn<(ids: string[]) => Promise<unknown>>() }))
+
+vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ transfers: { onEvents: () => () => undefined, retry: bridgeRetry } }) }))
 
 import { useTransfersStore, type Transfer, type TransferRetry } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
@@ -195,6 +202,59 @@ describe("restarting once Filen is reachable again", () => {
 		await Promise.resolve()
 
 		expect(retryTransfers).toHaveBeenCalledExactlyOnceWith([row("dl")], { autoRestarted: true })
+	})
+
+	it("restarts a network-failed native row through the bridge once Filen is reachable again", async () => {
+		const actual = await vi.importActual<typeof import("@/features/transfers/lib/retryActions")>(
+			"@/features/transfers/lib/retryActions"
+		)
+		const { applyNativeEvent } = await import("@/features/transfers/lib/nativeTransfers")
+
+		function nativeFailure(id: string): void {
+			applyNativeEvent({
+				t: "added",
+				transfers: [
+					{
+						id,
+						direction: "download",
+						kind: "file",
+						origin: "page",
+						group: `group-${id}`,
+						name: "a.txt",
+						parentUuid: null,
+						size: 1,
+						bytes: 0,
+						files: null,
+						paused: false,
+						startedAt: 1,
+						revealable: true
+					}
+				]
+			})
+			applyNativeEvent({ t: "settled", id, outcome: "error", error: { code: "unknown", kind: "Reqwest" } })
+		}
+
+		retryTransfers.mockImplementationOnce(actual.retryTransfers)
+		bridgeRetry.mockResolvedValue({ ok: true, value: { status: "started", ids: ["n1"], skipped: [] } })
+		stop = startTransferAutoRestart()
+		nativeFailure("n0")
+
+		flip(false)
+		flip(true)
+		await vi.waitFor(() => {
+			expect(row("n0")).toBeUndefined()
+		})
+
+		expect(bridgeRetry).toHaveBeenCalledExactlyOnceWith(["n0"])
+
+		// The re-issued row fails on the network again: the next outage's end restarts nothing.
+		nativeFailure("n1")
+		flip(false)
+		flip(true)
+		await Promise.resolve()
+
+		expect(row("n1")).toMatchObject({ status: "error", retry: { kind: "native", id: "n1", autoRestarted: true } })
+		expect(bridgeRetry).toHaveBeenCalledOnce()
 	})
 
 	it("starting twice subscribes once", () => {

@@ -17,11 +17,12 @@ export function canUploadAgain(transfer: Transfer): boolean {
 	return transfer.direction === "upload" && transfer.status === "error" && transfer.retry === undefined && !isDirectoryRunRow(transfer)
 }
 
-// Takes the retryable rows out of the list and re-runs their uploads into the directory each went to, one run per
-// directory. Returns the download rows among them, for the caller to start.
+// Re-runs the retryable upload rows into the directory each went to, one run per directory, and takes them and the
+// download rows out of the list. Returns the download and native rows among them, for the caller to start (a native
+// row leaves the list once main re-issued it).
 export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploads): Transfer[] {
 	const uploads = new Map<string | null, File[]>()
-	const downloads: Transfer[] = []
+	const others: Transfer[] = []
 	const retried = new Set<string>()
 
 	for (const row of rows) {
@@ -29,10 +30,16 @@ export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploa
 			continue
 		}
 
+		if (row.retry.kind === "native") {
+			others.push(row)
+
+			continue
+		}
+
 		retried.add(row.id)
 
 		if (row.retry.kind === "download") {
-			downloads.push(row)
+			others.push(row)
 
 			continue
 		}
@@ -54,11 +61,12 @@ export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploa
 		start(files, parentUuid)
 	}
 
-	return downloads
+	return others
 }
 
 // The summary toast's "Retry failed" for the upload runs `batchIds`: the retryable failed rows they left, read again
-// when clicked (one removed meanwhile stays removed). Undefined when none can be retried.
+// when clicked (one removed meanwhile stays removed). Undefined when none can be retried. Only the page's own runs
+// offer it, whose rows are never native (a native group's summary has no Retry).
 export function retryFailedRuns(batchIds: ReadonlySet<string>, start: StartFileUploads): (() => void) | undefined {
 	function failedRows(): Transfer[] {
 		return useTransfersStore

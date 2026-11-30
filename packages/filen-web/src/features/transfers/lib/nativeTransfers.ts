@@ -9,9 +9,10 @@ import type {
 	DesktopUploadParent
 } from "@filen/shared/desktop"
 import { parseEnvelope } from "@filen/shared/session"
-import { sumBytes } from "@filen/shared"
+import { isNetworkClassErrorKind, sumBytes } from "@filen/shared"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
+import { noteConnectivityEvidence } from "@/lib/sdk/sessionHealth"
 import { i18n } from "@/lib/i18n"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { toastSummary } from "@/lib/actions/bulkToast"
@@ -42,7 +43,9 @@ import {
 	transferById,
 	useTransfersStore,
 	type NativeTransfersChange,
+	type RetryOrigin,
 	type Transfer,
+	type TransferRetry,
 	type UploadBatchRef
 } from "@/features/transfers/store/useTransfersStore"
 
@@ -53,6 +56,8 @@ import {
 
 interface Group {
 	direction: DesktopTransfer["direction"]
+	// One call's rows share it; only the page's own ("page") can be retried, main keeps nothing for the rest.
+	origin: DesktopTransfer["origin"]
 	// The listing's parent, null for the root.
 	listingParent: string | null
 	// The plain run of the group's files.
@@ -68,6 +73,8 @@ interface Group {
 const groups = new Map<string, Group>()
 // Row id → its group.
 const groupOf = new Map<string, string>()
+// Rows main re-issued for lib/autoRestart.ts's restart, until they settle: a failure of theirs is not restarted again.
+const autoRestartedNative = new Set<string>()
 let unsubscribe: (() => void) | null = null
 
 function stop(): void {
@@ -76,6 +83,7 @@ function stop(): void {
 	nativeFeedChanged(false)
 	groups.clear()
 	groupOf.clear()
+	autoRestartedNative.clear()
 }
 
 // Idempotent; the returned stop ends the feed for whoever started it.
@@ -103,6 +111,7 @@ function joinGroup(transfer: DesktopTransfer): Group {
 	if (group === undefined) {
 		group = {
 			direction: transfer.direction,
+			origin: transfer.origin,
 			listingParent: newUploadBatchRef(transfer.parentUuid).parentUuid,
 			run: undefined,
 			pending: new Set(),
@@ -327,12 +336,24 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const row = storeRow(event.id)
 	const groupId = groupOf.get(event.id)
 	const group = groupId === undefined ? undefined : groups.get(groupId)
+	const autoRestarted = autoRestartedNative.delete(event.id)
+
+	// An SDK failure is news about the network; one of the host's own (a local path, a stopped host) is not.
+	if (event.outcome === "error" && event.error?.kind !== undefined) {
+		noteConnectivityEvidence({ ...errorDtoOf(event.error), species: "sdk", kind: event.error.kind })
+	}
 
 	if (row === undefined || !isActiveTransfer(row.status)) {
 		leaveGroups([event.id])
 
 		return
 	}
+
+	const retry: TransferRetry | undefined =
+		event.outcome === "error" && group?.origin === "page"
+			? { kind: "native", id: event.id, ...(autoRestarted ? { autoRestarted: true as const } : {}) }
+			: undefined
+	const networkFailedAt = retry !== undefined && !autoRestarted && isNetworkClassErrorKind(event.error?.kind) ? Date.now() : undefined
 
 	const error = event.error === undefined ? undefined : errorDtoOf(event.error)
 	const landed = event.outcome === "done" || event.outcome === "completedWithErrors"
@@ -365,7 +386,14 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const { ended, runs } = leaveGroups([event.id])
 
 	useTransfersStore.getState().applyNativeChange({
-		settle: { id: event.id, status: event.outcome, ...(error === undefined ? {} : { error }), ...(item === undefined ? {} : { item }) },
+		settle: {
+			id: event.id,
+			status: event.outcome,
+			...(error === undefined ? {} : { error }),
+			...(item === undefined ? {} : { item }),
+			...(retry === undefined ? {} : { retry }),
+			...(networkFailedAt === undefined ? {} : { networkFailedAt })
+		},
 		end: runs
 	})
 
@@ -404,6 +432,73 @@ export function applyNativeEvent(event: DesktopTransferEvent): void {
 		case "settled":
 			applySettled(event)
 			break
+	}
+}
+
+// Runs failed native rows again through main, which kept their sources; the new rows arrive as events. A re-issued row
+// leaves the list, one main kept nothing for keeps its error without Retry. `origin`: lib/autoRestart.ts's restart,
+// whose new rows are not restarted again.
+export async function retryNativeTransfers(rows: readonly Transfer[], origin?: RetryOrigin): Promise<void> {
+	const bridge = desktopBridge()
+	const ids = rows.flatMap(row => (row.status === "error" && row.retry?.kind === "native" ? [row.retry.id] : []))
+
+	if (bridge === undefined || ids.length === 0) {
+		return
+	}
+
+	let result: Awaited<ReturnType<typeof bridge.transfers.retry>>
+
+	try {
+		result = await bridge.transfers.retry(ids)
+	} catch (e) {
+		toast.error(errorLabel(e))
+
+		return
+	}
+
+	if (!result.ok) {
+		toastNativeFailure(result.error)
+
+		return
+	}
+
+	if (result.value.status !== "started") {
+		return
+	}
+
+	const skipped = new Set(result.value.skipped.flatMap(index => ids[index] ?? []))
+	const retried = new Set(ids.filter(id => !skipped.has(id)))
+	const store = useTransfersStore.getState()
+
+	// A directory upload's row goes with its run.
+	if (retried.size > 0) {
+		store.discardUploadBatches(retried)
+	}
+
+	if (skipped.size > 0) {
+		store.dropRetry(skipped)
+	}
+
+	if (origin?.autoRestarted !== true) {
+		return
+	}
+
+	// A new row that already failed before main answered is marked here instead.
+	const settled = new Set<string>()
+
+	for (const id of result.value.ids) {
+		const row = storeRow(id)
+
+		if (row === undefined || isActiveTransfer(row.status)) {
+			autoRestartedNative.add(id)
+		} else if (row.retry?.kind === "native") {
+			settled.add(id)
+			store.setRetry(id, { ...row.retry, autoRestarted: true })
+		}
+	}
+
+	if (settled.size > 0) {
+		store.clearNetworkFailed(settled)
 	}
 }
 

@@ -3,7 +3,7 @@ import { startUploads } from "@/features/drive/lib/upload"
 import { startDownloads } from "@/features/drive/lib/download"
 import { heicUploadConvertPreferenceCached } from "@/features/drive/queries/drive"
 import { nativeTransfersAvailable } from "@/features/transfers/lib/nativeHost"
-import { pickNativeUpload, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
+import { pickNativeUpload, retryNativeTransfers, startNativeUploads } from "@/features/transfers/lib/nativeTransfers"
 import { retryUploadRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
@@ -14,8 +14,9 @@ function startFileUploads(files: File[], parentUuid: string | null): void {
 	void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid))
 }
 
-// Re-runs the rows that can be: their uploads into the directory each went to, and each download as it was asked for.
-// `origin` is how the re-run started (lib/autoRestart.ts); a manual Retry passes none, so its run may restart once.
+// Re-runs the rows that can be: their uploads into the directory each went to, each download as it was asked for, and
+// the desktop app's native rows through main, in one call. `origin` is how the re-run started (lib/autoRestart.ts); a
+// manual Retry passes none, so its run may restart once.
 export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin): void {
 	if (refuseOffline()) {
 		return
@@ -28,10 +29,18 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 					void (nativeTransfersAvailable() ? startNativeUploads(files, parentUuid) : startUploads(files, parentUuid, origin))
 				}
 
+	const native: Transfer[] = []
+
 	for (const row of retryUploadRows(rows, start)) {
 		if (row.retry?.kind === "download") {
 			void (origin === undefined ? startDownloads(row.retry.items) : startDownloads(row.retry.items, origin))
+		} else if (row.retry?.kind === "native") {
+			native.push(row)
 		}
+	}
+
+	if (native.length > 0) {
+		void retryNativeTransfers(native, origin)
 	}
 }
 

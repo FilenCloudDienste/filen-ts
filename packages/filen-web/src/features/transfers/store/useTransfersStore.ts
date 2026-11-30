@@ -74,11 +74,14 @@ export interface Transfer {
 }
 
 // What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
-// made them, a converted HEIC) into the row's parentUuid, or the items a download saved. `autoRestarted` marks the run
-// lib/autoRestart.ts started, which is not restarted again; it rides on the row's own payload, never on the shared
-// File or DriveItem (query-cache objects a later, unrelated transfer of the same item would inherit it from).
+// made them, a converted HEIC) into the row's parentUuid, the items a download saved, or (`native`) the desktop app's
+// row id, whose source main kept. `autoRestarted` marks the run lib/autoRestart.ts started, which is not restarted
+// again; it rides on the row's own payload, never on the shared File or DriveItem (query-cache objects a later,
+// unrelated transfer of the same item would inherit it from).
 export type TransferRetry =
-	{ kind: "upload"; file: File; autoRestarted?: true } | { kind: "download"; items: DriveItem[]; autoRestarted?: true }
+	| { kind: "upload"; file: File; autoRestarted?: true }
+	| { kind: "download"; items: DriveItem[]; autoRestarted?: true }
+	| { kind: "native"; id: string; autoRestarted?: true }
 
 // How a re-run started: by lib/autoRestart.ts. A manual Retry passes none, so each manual attempt may restart once.
 export interface RetryOrigin {
@@ -568,7 +571,8 @@ export interface NativeTransfersChange {
 	progress?: readonly DesktopTransferProgress[]
 	// Row id → paused.
 	paused?: ReadonlyMap<string, boolean>
-	settle?: { id: string; status: TerminalStatus; error?: ErrorDTO; item?: DriveItem }
+	// `retry` and `networkFailedAt` land on a row that settled as an error.
+	settle?: { id: string; status: TerminalStatus; error?: ErrorDTO; item?: DriveItem; retry?: TransferRetry; networkFailedAt?: number }
 	end?: readonly string[]
 }
 
@@ -614,6 +618,8 @@ export interface TransfersStore {
 	setRetry: (id: string, retry: TransferRetry, networkFailedAt?: number) => void
 	// Drops networkFailedAt from these rows in one update.
 	clearNetworkFailed: (ids: ReadonlySet<string>) => void
+	// Drops retry and networkFailedAt from these rows in one update: nothing is left to run them again from.
+	dropRetry: (ids: ReadonlySet<string>) => void
 	remove: (id: string) => void
 	// remove for many rows in one update.
 	removeMany: (ids: ReadonlySet<string>) => void
@@ -1095,6 +1101,20 @@ function settleNativeRunState(
 	return { ...ended, ...draft.result() }
 }
 
+function setRetryState(state: TransfersData, id: string, retry: TransferRetry, networkFailedAt?: number): Partial<TransfersData> {
+	const draft = new RowsDraft(state.transfers)
+	const position = draft.position(id)
+	const target = draft.rows[position]
+
+	if (target?.status !== "error") {
+		return state
+	}
+
+	draft.replace(position, { ...target, retry, ...(networkFailedAt === undefined ? {} : { networkFailedAt }) })
+
+	return draft.result()
+}
+
 function applyNativeChangeState(state: TransfersData, change: NativeTransfersChange): TransfersData {
 	let next = state
 
@@ -1170,6 +1190,10 @@ function applyNativeChangeState(state: TransfersData, change: NativeTransfersCha
 
 		if (settled.item !== undefined) {
 			apply(setItemState(next, settled.id, settled.item))
+		}
+
+		if (settled.retry !== undefined) {
+			apply(setRetryState(next, settled.id, settled.retry, settled.networkFailedAt))
 		}
 	}
 
@@ -1389,18 +1413,28 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 		set(state => setItemState(state, id, item, name))
 	},
 	setRetry: (id, retry, networkFailedAt) => {
+		set(state => setRetryState(state, id, retry, networkFailedAt))
+	},
+	dropRetry: ids => {
 		set(state => {
 			const draft = new RowsDraft(state.transfers)
-			const position = draft.position(id)
-			const target = draft.rows[position]
 
-			if (target?.status !== "error") {
-				return state
+			for (const id of ids) {
+				const position = draft.position(id)
+				const target = draft.rows[position]
+
+				if (target === undefined || (target.retry === undefined && target.networkFailedAt === undefined)) {
+					continue
+				}
+
+				const next = { ...target }
+
+				delete next.retry
+				delete next.networkFailedAt
+				draft.replace(position, next)
 			}
 
-			draft.replace(position, { ...target, retry, ...(networkFailedAt === undefined ? {} : { networkFailedAt }) })
-
-			return draft.result()
+			return draft.changed ? draft.result() : state
 		})
 	},
 	clearNetworkFailed: ids => {
