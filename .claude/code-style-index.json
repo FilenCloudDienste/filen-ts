@@ -2,7 +2,7 @@
 	"_meta": {
 		"created": "2026-03-02",
 		"updated": "2026-10-30",
-		"note": "Covers all packages: filen-mobile, filen-web, filen-desktop, filen-shared, filen-office, filen-spellcheck, filen-assistant-eval. Every rule is read from the configs below or observed in the code. Edit only to fix a rule the code contradicts.",
+		"note": "Covers all packages: filen-mobile, filen-web, filen-desktop, filen-shared, filen-office, filen-spellcheck, filen-assistant-eval, filen-releases. Every rule is read from the configs below or observed in the code. Edit only to fix a rule the code contradicts.",
 		"configSources": [
 			".prettierrc",
 			"packages/filen-web/.prettierrc",
@@ -16,7 +16,8 @@
 			"packages/filen-spellcheck/eslint.config.mjs",
 			"packages/filen-assistant-eval/eslint.config.mjs",
 			"packages/filen-web/eslint.config.js",
-			"packages/filen-desktop/eslint.config.js"
+			"packages/filen-desktop/eslint.config.js",
+			"packages/filen-releases/eslint.config.js"
 		]
 	},
 	"indentation": {
@@ -51,7 +52,7 @@
 	"endOfLine": "lf",
 	"prettier": {
 		"configs": {
-			".prettierrc": "Root config; applies to filen-mobile, filen-shared, filen-office, filen-spellcheck and filen-assistant-eval (none has its own)",
+			".prettierrc": "Root config; applies to filen-mobile, filen-shared, filen-office, filen-spellcheck, filen-assistant-eval and filen-releases (none has its own)",
 			"packages/filen-web/.prettierrc": "Root options plus prettier-plugin-tailwindcss (sorts classes in className and in cn()/cva() calls; stylesheet src/index.css)",
 			"packages/filen-desktop/.prettierrc": "Root options minus the JSX-only ones (singleAttributePerLine, bracketSameLine, jsxSingleQuote); same output for .ts, and desktop has no .tsx"
 		},
@@ -61,10 +62,11 @@
 			"filen-office": "src/**/*.{ts,tsx,css}",
 			"filen-spellcheck": "{src,scripts}/**/*.{ts,mjs}",
 			"filen-assistant-eval": "src/**/*.ts and models.json",
+			"filen-releases": "**/*.ts",
 			"filen-mobile": "not checked by lint; format with the root .prettierrc",
 			"filen-shared": "not checked by lint; format with the root .prettierrc"
 		},
-		"eslintConfigPrettier": "filen-web and filen-desktop end their ESLint config with eslint-config-prettier, so prettier alone owns formatting there"
+		"eslintConfigPrettier": "filen-web, filen-desktop and filen-releases end their ESLint config with eslint-config-prettier, so prettier alone owns formatting there"
 	},
 	"packageManager": "pnpm",
 	"typescript": {
@@ -79,7 +81,7 @@
 		"groupSeparator": "none",
 		"notes": [
 			"filen-mobile and filen-web: relative imports (./foo) are FORBIDDEN by ESLint; always use @/ aliases",
-			"filen-desktop, filen-office, filen-spellcheck and filen-assistant-eval: relative imports, no alias; filen-shared: './' siblings only",
+			"filen-desktop, filen-office, filen-spellcheck, filen-assistant-eval and filen-releases: relative imports, no alias; filen-shared: './' siblings only",
 			"Import specifiers carry no file extension",
 			"No blank line between external and @/ imports (web lists externals first; mobile interleaves). Match the file being edited",
 			"Type-only import form: see typescript.notes"
@@ -194,6 +196,16 @@
 			],
 			"rust": "cargo fmt + clippy -D warnings (pnpm run lint:rust)",
 			"testFiles": "src/tests/*.test.ts (vitest, node environment)"
+		},
+		"filen-releases": {
+			"relativeImports": "allowed",
+			"framework": "Cloudflare Worker serving the release bucket (src/) plus plain-Node release scripts (scripts/)",
+			"tsconfig": "verbatimModuleSyntax, exactOptionalPropertyTypes, noUncheckedIndexedAccess on",
+			"lint": "typescript-eslint recommended + eslint-config-prettier; prettier --check is part of pnpm run lint",
+			"restrictions": [
+				"src/** (except src/tests) runs in the Workers runtime: no node:* imports"
+			],
+			"testFiles": "src/tests/**/*.test.ts (vitest, node environment)"
 		},
 		"filen-assistant-eval": {
 			"relativeImports": "allowed",

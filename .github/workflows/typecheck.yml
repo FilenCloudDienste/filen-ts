@@ -12,6 +12,7 @@ on:
       - 'packages/filen-office/**'
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
+      - 'packages/filen-releases/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
@@ -27,6 +28,7 @@ on:
       - 'packages/filen-office/**'
       - 'packages/filen-spellcheck/**'
       - 'packages/filen-encoding-detect/**'
+      - 'packages/filen-releases/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'patches/**'
@@ -47,6 +49,7 @@ jobs:
       filen-office: ${{ steps.filter.outputs.filen-office }}
       filen-spellcheck: ${{ steps.filter.outputs.filen-spellcheck }}
       filen-encoding-detect: ${{ steps.filter.outputs.filen-encoding-detect }}
+      filen-releases: ${{ steps.filter.outputs.filen-releases }}
       filen-desktop: ${{ steps.filter.outputs.filen-desktop }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -106,6 +109,14 @@ jobs:
             filen-encoding-detect:
               - '.github/workflows/typecheck.yml'
               - 'packages/filen-encoding-detect/**'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'patches/**'
+              - 'package.json'
+            filen-releases:
+              - '.github/workflows/typecheck.yml'
+              - 'packages/filen-releases/**'
+              - 'packages/filen-shared/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'
@@ -253,4 +264,24 @@ jobs:
         run: pnpm install --frozen-lockfile --filter @filen/encoding-detect...
       - name: Typecheck
         working-directory: packages/filen-encoding-detect
+        run: pnpm run typecheck
+  typecheck-releases:
+    needs: changes
+    if: needs.changes.outputs.filen-releases == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        working-directory: packages/filen-releases
+        run: pnpm install --frozen-lockfile --filter @filen/releases...
+      - name: Typecheck
+        working-directory: packages/filen-releases
         run: pnpm run typecheck

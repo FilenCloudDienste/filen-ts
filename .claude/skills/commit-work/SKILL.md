@@ -8,7 +8,7 @@ description: >
 
 # Commit Work
 
-- **Conventional Commits** `type(scope): summary`. Scopes are package names without `filen-`: `mobile`, `web`, `desktop`, `shared`, `office`, `spellcheck`, `assistant-eval`, plus `deps`. CI changes use the `ci` type (`ci(desktop): …`); a bare type (`build: …`) for cross-package changes.
+- **Conventional Commits** `type(scope): summary`. Scopes are package names without `filen-`: `mobile`, `web`, `desktop`, `shared`, `office`, `spellcheck`, `assistant-eval`, `releases`, plus `deps`. CI changes use the `ci` type (`ci(desktop): …`); a bare type (`build: …`) for cross-package changes.
 - Commit directly on `main`; no branches or PRs unless asked.
 - Split by logical change (feature vs refactor, behaviour vs formatting, dependency bump vs code). Each commit leaves the package green.
 - Stage by path (`git add <paths>`). For hunk-level splits, write the wanted hunks to a patch and `git apply --cached <patch>`; never `git add -p` or `-i` (interactive git is unsupported here).

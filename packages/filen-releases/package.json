@@ -1,0 +1,32 @@
+{
+	"name": "@filen/releases",
+	"version": "0.0.1",
+	"description": "Filen release downloads served from Cloudflare R2",
+	"license": "AGPLv3",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"lint": "eslint . && prettier --check \"**/*.ts\"",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"bundle": "wrangler deploy --dry-run --outdir .wrangler/bundle"
+	},
+	"engines": {
+		"node": ">=24"
+	},
+	"dependencies": {
+		"@filen/shared": "workspace:*",
+		"arktype": "^2.2.9"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"@types/node": "^24.19.2",
+		"eslint": "^10.13.0",
+		"eslint-config-prettier": "^10.1.8",
+		"prettier": "^3.9.10",
+		"typescript": "6.0.3",
+		"typescript-eslint": "^8.72.0",
+		"vitest": "^5.0.5",
+		"wrangler": "4.144.0"
+	}
+}
