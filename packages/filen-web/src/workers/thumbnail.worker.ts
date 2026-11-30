@@ -3,7 +3,7 @@ import { UnauthClient, type AnyFile, type Client, type JsClientConfig, type Stri
 import { asByteStream, imageSniffStream } from "@/lib/media/imageSniff"
 import { toErrorDTO } from "@/lib/sdk/errors"
 import { EarlyCancels } from "@/workers/earlyCancels"
-import { offlineFiles, offlineFilesApi } from "@/workers/offlineFiles"
+import { offlineFiles, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { openLocalStream } from "@/workers/localRead"
 import { log } from "@/lib/log"
 import { THUMB_PDF_READ_MAX } from "@/features/drive/lib/thumbnails.logic"
@@ -80,29 +80,62 @@ function readsStoredCopy(file: AnyFile): boolean {
 	return offline.mode && Number(file.size) <= THUMB_PDF_READ_MAX && offlineFiles.has(file.uuid)
 }
 
-// `consume` over the stored copy ([start, end) when given), as `{ value }`. Null when the route does not serve it or the
-// read failed short of an abort: the uuid leaves the set and the caller runs its SDK call once.
+// The route's body, with whether reading it failed: told apart from a decoder that rejected bytes the route served.
+function trackedBody(body: ReadableStream<Uint8Array>): { stream: ReadableStream<Uint8Array>; failed: () => boolean } {
+	const reader = body.getReader()
+	let failed = false
+	const stream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			try {
+				const chunk = await reader.read()
+
+				if (chunk.done) {
+					controller.close()
+				} else {
+					controller.enqueue(chunk.value)
+				}
+			} catch (error) {
+				failed = true
+
+				throw error
+			}
+		},
+		cancel(reason) {
+			return reader.cancel(reason)
+		}
+	})
+
+	return { stream, failed: () => failed }
+}
+
+// `consume` over the stored copy ([start, end) when given), as `{ value }`. Null when the route failed (not served,
+// refused, or its body broke) short of an abort: the uuid is suspended (offlineFiles.ts) and the caller runs its SDK
+// call once. A decoder that rejects bytes the route served throws: the copy is the file, so the network would not help.
 async function fromStoredCopy<T>(
 	uuid: string,
 	range: { start: number; end: number } | null,
 	signal: AbortSignal,
 	consume: (body: ReadableStream<Uint8Array>) => Promise<T>
 ): Promise<{ value: T } | null> {
-	try {
-		const body = await openLocalStream(fetch, uuid, range, signal)
+	let body: ReturnType<typeof trackedBody> | null = null
 
-		if (body !== null) {
-			return { value: await consume(body) }
+	try {
+		const opened = await openLocalStream(fetch, uuid, range, signal)
+
+		if (opened !== null) {
+			body = trackedBody(opened)
+
+			return { value: await consume(body.stream) }
 		}
 	} catch (error) {
-		if (signal.aborted) {
+		if (signal.aborted || (body !== null && !body.failed())) {
 			throw error
 		}
 
 		log.warn("thumbnail.worker", "stored copy unreadable; reading through the SDK", error)
 	}
 
-	offlineFiles.delete(uuid)
+	suspendOfflineFile(uuid)
 
 	return null
 }
@@ -300,6 +333,11 @@ const api = {
 	// container in wasm memory, which this idle-terminated worker gives back. The unauthed handle only runs the local
 	// transform. Null when the copy is not served or the read failed short of an abort; cancelled through cancel(token).
 	async makeLocalRawPreview(uuid: string, size: number, token: string): Promise<RawPreviewResult | null> {
+		// Past the SDK's `max_source_bytes` the from-stream call fails anyway: the ranged SDK read is the one to take.
+		if (size > THUMB_PDF_READ_MAX) {
+			return null
+		}
+
 		const controller = registerAbort(token)
 
 		try {

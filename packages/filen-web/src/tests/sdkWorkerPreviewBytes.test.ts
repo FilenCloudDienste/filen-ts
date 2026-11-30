@@ -481,6 +481,31 @@ describe("sdk worker range reads of stored offline files", () => {
 		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
 	})
 
+	it("a transient route error reads through the SDK and reads locally again after the store's next delta", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+		fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([4, 5]), { status: 206 }))
+		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
+
+		await api.readFileBytesRange(stored, 3, 5, "s5")
+		await api.readFileBytesRange(stored, 3, 5, "s6")
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
+
+		await api.changeOfflineFiles([], [])
+		expect(Array.from(await api.readFileBytesRange(stored, 3, 5, "s7"))).toEqual([4, 5])
+		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(2)
+	})
+
+	it("a window past the end reads what the copy has, as the SDK does", async () => {
+		fetchMock.mockResolvedValue(new Response(new Uint8Array([8, 9]), { status: 206 }))
+
+		expect(Array.from(await api.readFileBytesRange(stored, 8, 20, "s8"))).toEqual([8, 9])
+		expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("range")).toBe("bytes=8-9")
+		expect(Array.from(await api.readFileBytesRange(stored, 12, 20, "s9"))).toEqual([])
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+	})
+
 	it("a public link's range never reads the local copy", async () => {
 		fakeUnauth.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[4, 5]]))
 

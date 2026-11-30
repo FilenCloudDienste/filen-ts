@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest"
 import type { Remote } from "comlink"
 import type { AnyFile, StringifiedClient } from "@filen/sdk-rs"
 import type { ThumbnailWorkerApi } from "@/workers/thumbnail.worker"
@@ -72,6 +72,10 @@ async function drain(reader: ReadableStream<Uint8Array>): Promise<number[]> {
 
 const fetchMock = vi.fn<typeof fetch>()
 
+beforeAll(async () => {
+	await api.adoptSession({ apiKey: "k" } as unknown as StringifiedClient, {})
+})
+
 beforeEach(async () => {
 	vi.stubGlobal("fetch", fetchMock)
 	fetchMock.mockReset()
@@ -90,10 +94,6 @@ afterEach(() => {
 })
 
 describe("thumbnail worker, stored offline files", () => {
-	test("adopts the session", async () => {
-		await api.adoptSession({ apiKey: "k" } as unknown as StringifiedClient, {})
-	})
-
 	test("online thumbnails of stored files keep the SDK's ranged read", async () => {
 		await api.setOfflineMode(false)
 
@@ -123,12 +123,68 @@ describe("thumbnail worker, stored offline files", () => {
 	})
 
 	test("a throw from the local decode falls back to the SDK once", async () => {
-		fakeClient.makeThumbnailFromStream.mockRejectedValue(new Error("corrupt"))
+		// The route broke mid-body: the read fails, not the decode, and the SDK reads it once.
+		fetchMock.mockImplementation(() =>
+			Promise.resolve(
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							controller.error(new Error("EIO"))
+						}
+					}),
+					{ status: 200 }
+				)
+			)
+		)
+		fakeClient.makeThumbnailFromStream.mockImplementation(async params => {
+			await drain(params.reader)
+
+			return THUMBNAIL
+		})
 
 		await expect(api.makeThumbnail(fileOf(3), 384, 768, 80)).resolves.toMatchObject({ type: "thumbnail" })
 		expect(fakeClient.makeThumbnailInMemory).toHaveBeenCalledTimes(1)
 
-		// The uuid left the set: the next read goes straight to the SDK.
+		// Suspended: the next read goes straight to the SDK.
+		await api.makeThumbnail(fileOf(3), 384, 768, 80)
+
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+		expect(fakeClient.makeThumbnailInMemory).toHaveBeenCalledTimes(2)
+	})
+
+	test("a decoder rejecting bytes the route served throws, keeps the uuid and reads no network", async () => {
+		fakeClient.makeThumbnailFromStream.mockImplementation(async params => {
+			await drain(params.reader)
+
+			throw new Error("corrupt")
+		})
+
+		await expect(api.makeThumbnail(fileOf(3), 384, 768, 80)).rejects.toMatchObject({ label: "corrupt" })
+		expect(fakeClient.makeThumbnailInMemory).not.toHaveBeenCalled()
+
+		await expect(api.makeThumbnail(fileOf(3), 384, 768, 80)).rejects.toMatchObject({ label: "corrupt" })
+		expect(fetchMock).toHaveBeenCalledTimes(2)
+	})
+
+	test("a suspended uuid reads locally again after the store's next delta", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+		fakeClient.makeThumbnailFromStream.mockResolvedValue(THUMBNAIL)
+
+		await api.makeThumbnail(fileOf(3), 384, 768, 80)
+		expect(fakeClient.makeThumbnailInMemory).toHaveBeenCalledTimes(1)
+
+		await api.changeOfflineFiles(["ffffffff-0000-4000-8000-000000000000"], [])
+		await api.makeThumbnail(fileOf(3), 384, 768, 80)
+
+		expect(fetchMock).toHaveBeenCalledTimes(2)
+		expect(fakeClient.makeThumbnailFromStream).toHaveBeenCalledTimes(1)
+	})
+
+	test("a delta that removes a suspended uuid keeps it out", async () => {
+		fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
+
+		await api.makeThumbnail(fileOf(3), 384, 768, 80)
+		await api.changeOfflineFiles([], [UUID])
 		await api.makeThumbnail(fileOf(3), 384, 768, 80)
 
 		expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -196,6 +252,11 @@ describe("thumbnail worker, stored offline files", () => {
 
 		await expect(api.makeLocalRawPreview(UUID, 3, "raw")).resolves.toBeNull()
 		expect(fakeUnauth.writeEmbeddedPreviewFromStream).not.toHaveBeenCalled()
+	})
+
+	test("a RAW past 64 MiB answers null without reading the copy", async () => {
+		await expect(api.makeLocalRawPreview(UUID, THUMB_PDF_READ_MAX + 1, "big")).resolves.toBeNull()
+		expect(fetchMock).not.toHaveBeenCalled()
 	})
 
 	test("a RAW cancelled before it starts rejects without a fallback", async () => {

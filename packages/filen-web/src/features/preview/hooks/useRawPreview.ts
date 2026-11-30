@@ -36,6 +36,8 @@ async function localRawPreview(file: AnyFile, token: string, signal: AbortSignal
 		thumbnailSdk.cancel(token)
 	}
 
+	// A load already gone sends nothing.
+	signal.throwIfAborted()
 	signal.addEventListener("abort", cancel, { once: true })
 
 	try {
