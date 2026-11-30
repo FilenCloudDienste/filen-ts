@@ -25,6 +25,15 @@ export function shouldConfirmRestart(state: { unloadHolds: number; nativeTransfe
 	return state.unloadHolds + state.nativeTransfers + state.openCopies > 0
 }
 
+// The confirm's body: the open copies' edits by name when they are all that is pending, else the general one.
+export function busyDetailKey(state: {
+	unloadHolds: number
+	nativeTransfers: number
+	openCopies: number
+}): "shellBusyDetail" | "shellBusyOpenCopiesDetail" {
+	return state.unloadHolds + state.nativeTransfers === 0 && state.openCopies > 0 ? "shellBusyOpenCopiesDetail" : "shellBusyDetail"
+}
+
 // The page's unload guard asks the user, except where shouldConfirmQuit would not either.
 export function unloadGuardAsks(state: { installingUpdate: boolean; sessionEnding: boolean }): boolean {
 	return !state.installingUpdate && !state.sessionEnding

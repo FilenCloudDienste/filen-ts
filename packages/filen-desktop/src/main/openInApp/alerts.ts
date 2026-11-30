@@ -51,10 +51,16 @@ export function createOpenInAppAlerts(deps: OpenInAppAlertsDeps): OpenInAppAlert
 		}
 
 		const [first] = pending
+		const copies = pending.filter(raised => raised.kind === "editedCopy").length
+		const unsaved = pending.length - copies
+		// The edits that went up as copies first, then those that wait for the user.
 		const body =
 			pending.length === 1 && first?.kind === "editedCopy" && first.copyName !== null
 				? deps.text("shellOpenInAppEditedCopyBody", { name: first.name, copyName: first.copyName })
-				: deps.plural("shellOpenInAppAttentionBody", pending.length)
+				: [
+						...(copies > 0 ? [deps.plural("shellOpenInAppEditedCopiesBody", copies)] : []),
+						...(unsaved > 0 ? [deps.plural("shellOpenInAppAttentionBody", unsaved)] : [])
+					].join(" ")
 
 		lastShown = now
 		pending.length = 0

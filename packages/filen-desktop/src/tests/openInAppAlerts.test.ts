@@ -97,4 +97,22 @@ describe("open in app: alerts", () => {
 		advance(ALERT_BATCH_MS)
 		expect(shown[1]?.body).toBe("1 edited file could not be saved to Filen. Open Filen to choose what to do.")
 	})
+
+	test("a batch says which edits went up as copies and which need the user", () => {
+		const { alerts, shown, advance } = setup()
+
+		alerts.raise("editedCopy", "a.docx", "a (edited copy).docx")
+		alerts.raise("editedCopy", "b.docx", "b (edited copy).docx")
+		advance(ALERT_BATCH_MS)
+		expect(shown[0]?.body).toBe("2 edited files changed in Filen while they were open, so your changes were saved as copies.")
+
+		advance(ALERT_GAP_MS)
+		alerts.raise("editedCopy", "c.docx", "c (edited copy).docx")
+		alerts.raise("fileGone", "d.docx")
+		alerts.raise("storageFull", "e.docx")
+		advance(ALERT_BATCH_MS)
+		expect(shown[1]?.body).toBe(
+			"1 edited file changed in Filen while it was open, so your changes were saved as a copy. 2 edited files could not be saved to Filen. Open Filen to choose what to do."
+		)
+	})
 })

@@ -165,7 +165,7 @@ import { isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { registerAppProtocol, registerDevProxy } from "./serve.ts"
-import { createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
+import { busyDetailKey, createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "./quitConfirm.ts"
 import { redact } from "./redact.ts"
 import { registerSessionRecoveryIpc, sessionDiscarder, type VaultDependent } from "./sessionRecovery.ts"
 import { registerBrowserCacheIpc, sessionBrowserCache } from "./browserCache.ts"
@@ -1800,8 +1800,9 @@ function hideWindow(window: BrowserWindow): void {
 }
 
 // The page's beforeunload asks to stay only while lib/unloadGuard.ts holds something (transfers, unsaved changes);
-// main asks the same before quitting while native transfers run (no window when the idle one was destroyed).
-function confirmUnload(window: BrowserWindow | null, action: string): boolean {
+// main asks the same before quitting while native transfers run (no window when the idle one was destroyed). `detail`:
+// the body, the general one unless main knows only open copies' edits are pending.
+function confirmUnload(window: BrowserWindow | null, action: string, detail = shellText("shellBusyDetail")): boolean {
 	if (window !== null && !window.isVisible()) {
 		window.show()
 	}
@@ -1812,7 +1813,7 @@ function confirmUnload(window: BrowserWindow | null, action: string): boolean {
 		defaultId: 1,
 		cancelId: 1,
 		message: shellText("shellBusyTitle"),
-		detail: shellText("shellBusyDetail")
+		detail
 	}
 
 	return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === 0
@@ -2483,17 +2484,10 @@ if (!instanceLock.held) {
 			return
 		}
 
-		if (
-			shouldConfirmQuit({
-				unloadHolds,
-				nativeTransfers: transfersService.active(),
-				openCopies: openInAppService.unsynced(),
-				installingUpdate,
-				confirmed: quitting,
-				sessionEnding: sessionEnd.ending()
-			})
-		) {
-			if (!confirmUnload(mainWindow, shellText("shellBusyQuit"))) {
+		const busy = { unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }
+
+		if (shouldConfirmQuit({ ...busy, installingUpdate, confirmed: quitting, sessionEnding: sessionEnd.ending() })) {
+			if (!confirmUnload(mainWindow, shellText("shellBusyQuit"), shellText(busyDetailKey(busy)))) {
 				event.preventDefault()
 				info("quit: canceled while native transfers run")
 
@@ -2831,10 +2825,9 @@ if (!instanceLock.held) {
 
 		// Asked here, before the installer starts (Windows and Linux launch it before quitting, so the page's own
 		// unload confirm would come too late). A cancel installs nothing; the update still installs on the next quit.
-		if (
-			shouldConfirmRestart({ unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }) &&
-			!confirmUnload(window, shellText("shellBusyRestart"))
-		) {
+		const busy = { unloadHolds, nativeTransfers: transfersService.active(), openCopies: openInAppService.unsynced() }
+
+		if (shouldConfirmRestart(busy) && !confirmUnload(window, shellText("shellBusyRestart"), shellText(busyDetailKey(busy)))) {
 			return
 		}
 

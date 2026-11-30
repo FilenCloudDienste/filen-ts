@@ -2,7 +2,14 @@ import { EventEmitter } from "node:events"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createCloudFilesHelper, KILL_WAIT_MS } from "../main/fileProvider/cloudFiles/helper.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
-import { createSessionEnd, shouldConfirmQuit, shouldConfirmRestart, stopBeforeQuit, unloadGuardAsks } from "../main/quitConfirm.ts"
+import {
+	busyDetailKey,
+	createSessionEnd,
+	shouldConfirmQuit,
+	shouldConfirmRestart,
+	stopBeforeQuit,
+	unloadGuardAsks
+} from "../main/quitConfirm.ts"
 import { FakeHelperProcess } from "./cloudFilesFakes.ts"
 
 const idle = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, installingUpdate: false, confirmed: false, sessionEnding: false }
@@ -35,6 +42,15 @@ describe("shouldConfirmQuit", () => {
 		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 1 })).toBe(true)
 		expect(shouldConfirmRestart({ unloadHolds: 0, nativeTransfers: 0, openCopies: 0 })).toBe(false)
 		expect(shouldConfirmRestart({ unloadHolds: 1, nativeTransfers: 0, openCopies: 0 })).toBe(true)
+	})
+})
+
+describe("busyDetailKey", () => {
+	it("names the open copies' edits when they are all that is pending, else speaks of transfers", () => {
+		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 0, openCopies: 2 })).toBe("shellBusyOpenCopiesDetail")
+		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 1, openCopies: 2 })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ unloadHolds: 1, nativeTransfers: 0, openCopies: 2 })).toBe("shellBusyDetail")
+		expect(busyDetailKey({ unloadHolds: 0, nativeTransfers: 3, openCopies: 0 })).toBe("shellBusyDetail")
 	})
 })
 
