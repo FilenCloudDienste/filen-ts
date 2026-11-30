@@ -220,7 +220,7 @@ import { createStagingJournal } from "./transfers/journal.ts"
 import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
 import { startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
-import { drawsOwnBorder, initialColors, titleBarColorsSchema, windowOptions } from "./window.ts"
+import { drawsOwnBorder, initialColors, titleBarColorsSchema, trafficLightPosition, windowOptions } from "./window.ts"
 import {
 	captureState,
 	LEGACY_WINDOW_STATE_FILE,
@@ -2783,6 +2783,14 @@ if (!instanceLock.held) {
 	// The app outlives its window everywhere: macOS in the dock, Windows and Linux in the tray (minimize to tray, idle
 	// destroy). Quitting is always explicit.
 	app.on("window-all-closed", () => undefined)
+
+	ipcMain.on(CHANNELS.setWindowLayer, (event, open: unknown) => {
+		if (!isTrusted(event.senderFrame) || PLATFORM !== "darwin" || typeof open !== "boolean") {
+			return
+		}
+
+		BrowserWindow.fromWebContents(event.sender)?.setWindowButtonPosition(trafficLightPosition(open))
+	})
 
 	ipcMain.on(CHANNELS.setTitleBarColors, (event, payload: unknown) => {
 		if (!isTrusted(event.senderFrame) || PLATFORM === "darwin") {

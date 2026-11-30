@@ -24,7 +24,12 @@ describe("holdForegroundRendering", () => {
 
 		Object.defineProperty(window, "desktop", {
 			configurable: true,
-			value: { platform: "darwin", app: { setForegroundRenderingHolds }, onWindowState: () => () => undefined }
+			value: {
+				platform: "darwin",
+				app: { setForegroundRenderingHolds },
+				setWindowLayerOpen: vi.fn(),
+				onWindowState: () => () => undefined
+			}
 		})
 
 		const { holdForegroundRendering } = await import("@/lib/desktop")

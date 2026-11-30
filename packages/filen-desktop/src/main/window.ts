@@ -28,7 +28,14 @@ export function drawsOwnBorder(platform: DesktopPlatform, systemVersion: string)
 export const TITLE_BAR_OVERLAY_HEIGHT = 32
 
 // macOS: the lights sit centred over the web's icon rail (iconRail.tsx), their top level with the panels' top edge.
-const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }
+export const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }
+
+// While a full-window layer is open the lights centre vertically on its 56 px header.
+export const LAYER_TRAFFIC_LIGHT_POSITION = { x: 10, y: 21 }
+
+export function trafficLightPosition(layerOpen: boolean): { x: number; y: number } {
+	return layerOpen ? LAYER_TRAFFIC_LIGHT_POSITION : TRAFFIC_LIGHT_POSITION
+}
 
 export function windowOptions(
 	platform: DesktopPlatform,
@@ -51,7 +58,7 @@ export function windowOptions(
 		backgroundColor: colors.color,
 		titleBarStyle: "hidden",
 		...(platform === "darwin"
-			? { trafficLightPosition: TRAFFIC_LIGHT_POSITION }
+			? { trafficLightPosition: trafficLightPosition(false) }
 			: { titleBarOverlay: { color: colors.color, symbolColor: colors.symbolColor, height: TITLE_BAR_OVERLAY_HEIGHT } }),
 		...(platform === "win32" ? { accentColor: colors.border } : {}),
 		webPreferences: {

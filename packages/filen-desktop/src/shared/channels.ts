@@ -13,6 +13,7 @@ import type {
 // IPC channel names shared by main and the preload; the renderer never sees them.
 export const CHANNELS = {
 	setTitleBarColors: "window:set-title-bar-colors",
+	setWindowLayer: "window:set-layer",
 	windowState: "window:state",
 	showWindow: "window:show",
 	networkOnline: "app:network-online",

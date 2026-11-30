@@ -67,6 +67,92 @@ export function holdForegroundRendering(): () => void {
 	}
 }
 
+// The window chrome's surface while a full-window layer (a preview, an editor) covers the shell: the layer's background
+// token, or plain black, in its own theme (a dark layer stays dark under a light app).
+export interface WindowLayerSurface {
+	readonly background: "--background" | "--canvas" | "black"
+	readonly dark: boolean
+}
+
+export interface WindowLayer {
+	update(surface: WindowLayerSurface): void
+	remove(): void
+}
+
+// Open layers in stacking order; the last one owns the chrome.
+const windowLayers: { surface: WindowLayerSurface }[] = []
+
+// macOS: the layer state main last heard. A reloaded or crash-recovered page has no layer, so main hears that first.
+let windowLayerOpenSent = false
+
+if (bridge?.platform === "darwin") {
+	bridge.setWindowLayerOpen(false)
+}
+
+function applyWindowLayers(): void {
+	if (bridge === undefined) {
+		return
+	}
+
+	if (bridge.platform !== "darwin") {
+		syncTitleBarColors()
+
+		return
+	}
+
+	const open = windowLayers.length > 0
+
+	if (open !== windowLayerOpenSent) {
+		windowLayerOpenSent = open
+		bridge.setWindowLayerOpen(open)
+	}
+}
+
+const noWindowLayer: WindowLayer = {
+	update: () => undefined,
+	remove: () => undefined
+}
+
+// Declares a full-window layer for the window chrome until removed. Only the top layer counts, so changing or removing
+// a layer below it leaves the chrome alone. Removing twice counts once; layers may be removed in any order.
+export function pushWindowLayer(surface: WindowLayerSurface): WindowLayer {
+	if (bridge === undefined) {
+		return noWindowLayer
+	}
+
+	const entry = { surface }
+
+	windowLayers.push(entry)
+	applyWindowLayers()
+
+	return {
+		update: next => {
+			if (!windowLayers.includes(entry)) {
+				return
+			}
+
+			entry.surface = next
+
+			if (windowLayers.at(-1) === entry) {
+				applyWindowLayers()
+			}
+		},
+		remove: () => {
+			const index = windowLayers.indexOf(entry)
+
+			if (index === -1) {
+				return
+			}
+
+			windowLayers.splice(index, 1)
+
+			if (index === windowLayers.length) {
+				applyWindowLayers()
+			}
+		}
+	}
+}
+
 // The theme tokens are oklch() and some are translucent, which window chrome cannot take: resolve each token to
 // opaque rgb by painting one pixel over the canvas colour.
 function resolveColor(context: CanvasRenderingContext2D, styles: CSSStyleDeclaration, token: string): string {
@@ -78,27 +164,56 @@ function resolveColor(context: CanvasRenderingContext2D, styles: CSSStyleDeclara
 	return `rgb(${Array.from(context.getImageData(0, 0, 1, 1).data.subarray(0, 3)).join(", ")})`
 }
 
+let titleBarContext: CanvasRenderingContext2D | null | undefined
+
+// The colours last sent, so a sync that resolves the same ones sends nothing.
+let sentTitleBarColors = ""
+
 // Windows and Linux draw minimize/maximize/close over the top band, and Windows 11 a border around the window;
-// keep them on the theme's colours.
+// keep them on the colours of the top full-window layer, or the shell's canvas while none is open.
 export function syncTitleBarColors(): void {
 	if (bridge === undefined || bridge.platform === "darwin") {
 		return
 	}
 
-	const canvas = document.createElement("canvas")
-	canvas.width = 1
-	canvas.height = 1
-	const context = canvas.getContext("2d", { willReadFrequently: true })
+	if (titleBarContext === undefined) {
+		const canvas = document.createElement("canvas")
 
-	if (context === null) {
+		canvas.width = 1
+		canvas.height = 1
+		titleBarContext = canvas.getContext("2d", { willReadFrequently: true })
+	}
+
+	if (titleBarContext === null) {
 		return
 	}
 
-	const styles = getComputedStyle(document.documentElement)
+	const surface = windowLayers.at(-1)?.surface
+	const root = document.documentElement
+	// A dark layer under a light theme reads the dark tokens from a probe element in the .dark scope.
+	const probe = surface?.dark === true && !root.classList.contains("dark") ? document.createElement("div") : null
 
-	bridge.setTitleBarColors({
-		color: resolveColor(context, styles, "--canvas"),
-		symbolColor: resolveColor(context, styles, "--muted-foreground"),
-		border: resolveColor(context, styles, "--shell-border")
-	})
+	if (probe !== null) {
+		probe.className = "dark"
+		probe.hidden = true
+		document.body.append(probe)
+	}
+
+	const styles = getComputedStyle(probe ?? root)
+	const colors = {
+		color: surface?.background === "black" ? "rgb(0, 0, 0)" : resolveColor(titleBarContext, styles, surface?.background ?? "--canvas"),
+		symbolColor: resolveColor(titleBarContext, styles, "--muted-foreground"),
+		border: resolveColor(titleBarContext, styles, "--shell-border")
+	}
+
+	probe?.remove()
+
+	const sent = JSON.stringify(colors)
+
+	if (sent === sentTitleBarColors) {
+		return
+	}
+
+	sentTitleBarColors = sent
+	bridge.setTitleBarColors(colors)
 }

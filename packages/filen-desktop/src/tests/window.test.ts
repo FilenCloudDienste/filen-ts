@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { type } from "arktype"
-import { drawsOwnBorder, initialColors, TITLE_BAR_OVERLAY_HEIGHT, titleBarColorsSchema, windowOptions } from "../main/window.ts"
+import {
+	drawsOwnBorder,
+	initialColors,
+	TITLE_BAR_OVERLAY_HEIGHT,
+	titleBarColorsSchema,
+	trafficLightPosition,
+	windowOptions
+} from "../main/window.ts"
 
 const colors = initialColors(true)
 const placement = { width: 1280, height: 800, maximized: false }
@@ -40,6 +47,16 @@ describe("windowOptions", () => {
 			contextIsolation: true,
 			nodeIntegration: false
 		})
+	})
+})
+
+describe("trafficLightPosition", () => {
+	it("centres the lights on a layer's 56 px header and restores them", () => {
+		expect(trafficLightPosition(true)).toEqual({ x: 10, y: 21 })
+		expect(trafficLightPosition(false)).toEqual({ x: 10, y: 8 })
+		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false, placement).trafficLightPosition).toEqual(
+			trafficLightPosition(false)
+		)
 	})
 })
 
