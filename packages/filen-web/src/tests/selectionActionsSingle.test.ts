@@ -1097,6 +1097,8 @@ describe("Open in default app", () => {
 
 	it("a browser gets no Open in default app", () => {
 		expect(ids(ownFile(), "drive")).not.toContain("openInDefaultApp")
+		// What a browser's callers pass (isDesktopApp() is false there).
+		expect(driveItemActions(ownFile(), "drive", { desktop: false }).map(descriptor => descriptor.id)).not.toContain("openInDefaultApp")
 	})
 
 	it("a file offers Open in default app in the item menu and the preview menu; offline only a stored one is enabled", () => {

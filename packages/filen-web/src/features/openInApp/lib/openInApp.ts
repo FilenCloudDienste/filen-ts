@@ -30,7 +30,7 @@ const READ_ONLY_TOAST_ID = "open-in-app-read-only"
 // items and linked embeds. No parent is sent: main finds it from the lineage. A Shared by me root opens as the own file
 // behind it when a cached listing holds it, else read-only through the share.
 export function openItemOf(item: DriveItem, variant: DriveVariant = "drive"): DesktopOpenItem | null {
-	if (item.data.undecryptable || isLinkedEmbedItem(item) || !DESKTOP_OFFLINE_UUID_RE.test(item.data.uuid)) {
+	if (!opensInApp(item)) {
 		return null
 	}
 
@@ -52,13 +52,30 @@ export function openItemOf(item: DriveItem, variant: DriveVariant = "drive"): De
 		case "sharedRootFile": {
 			const own = variant === "sharedOut" ? offlineMarkLookup().ownRow(uuid) : undefined
 
-			return own?.type === "file"
-				? openItemOf(own, "drive")
-				: { uuid, stableUuid: null, name, size, file: refOf("AnyFile.Shared", item.data.shareSource), writable: false }
+			return (
+				(own?.type === "file" ? openItemOf(own, "drive") : null) ?? {
+					uuid,
+					stableUuid: null,
+					name,
+					size,
+					file: refOf("AnyFile.Shared", item.data.shareSource),
+					writable: false
+				}
+			)
 		}
 		default:
 			return null
 	}
+}
+
+// Whether openItemOf maps the item, without building it (the menus ask on every build).
+export function opensInApp(item: DriveItem): boolean {
+	return (
+		(item.type === "file" || item.type === "sharedFile" || item.type === "sharedRootFile") &&
+		!item.data.undecryptable &&
+		!isLinkedEmbedItem(item) &&
+		DESKTOP_OFFLINE_UUID_RE.test(item.data.uuid)
+	)
 }
 
 // main's executable prompt, declined: nothing to say.

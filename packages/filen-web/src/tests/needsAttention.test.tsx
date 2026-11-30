@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { DesktopNotificationTarget, DesktopOpenAttention } from "@filen/shared/desktop"
 
-const { openInApp, app, navigate, platform } = vi.hoisted(() => {
+const { openInApp, app, navigate, platform, location } = vi.hoisted(() => {
 	const done = () => Promise.resolve({ ok: true, value: null })
 
 	return {
@@ -21,7 +21,8 @@ const { openInApp, app, navigate, platform } = vi.hoisted(() => {
 			onUpdateReady: vi.fn(() => () => undefined)
 		},
 		navigate: vi.fn(() => Promise.resolve()),
-		platform: { current: "darwin" }
+		platform: { current: "darwin" },
+		location: { hash: "" }
 	}
 })
 
@@ -62,7 +63,10 @@ vi.mock("@/features/drive/components/moveTargetDialog", () => ({
 		</button>
 	)
 }))
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }))
+vi.mock("@tanstack/react-router", () => ({
+	useNavigate: () => navigate,
+	useLocation: ({ select }: { select: (value: { hash: string }) => string }) => select(location)
+}))
 vi.mock("@/features/desktop/lib/prefs", () => ({ loadDesktopPrefs: () => Promise.resolve() }))
 vi.mock("@/features/desktop/lib/mediaTransport", () => ({
 	reportAssistantHidden: () => undefined,
@@ -107,9 +111,13 @@ function buttons(text: RegExp): string[] {
 	return Array.from(row(text).querySelectorAll("button"), button => button.textContent)
 }
 
+const scrollIntoView = vi.fn()
+
 beforeEach(() => {
 	vi.clearAllMocks()
 	platform.current = "darwin"
+	location.hash = ""
+	HTMLElement.prototype.scrollIntoView = scrollIntoView
 })
 
 afterEach(() => {
@@ -153,7 +161,11 @@ describe("Needs attention", () => {
 
 		// Discard asks first; cancelling deletes nothing.
 		fireEvent.click(element(screen.getAllByRole("button", { name: "Discard" })[2]))
-		expect(screen.getByText("The edited copy of gone.docx on this device is deleted. This cannot be undone.")).toBeTruthy()
+		expect(
+			screen.getByText(
+				"Your edits to gone.docx were not saved to Filen. Discarding deletes them from this device. This cannot be undone."
+			)
+		).toBeTruthy()
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
 		expect(openInApp.discard).not.toHaveBeenCalled()
 
@@ -188,6 +200,48 @@ describe("Needs attention", () => {
 			await Promise.resolve()
 		})
 		expect(openInApp.uploadTo).toHaveBeenCalledExactlyOnceWith("gone", { uuid: "root", ref: expect.anything() as unknown })
+	})
+
+	it("a picker or confirm whose entry left the list closes and never reopens on its own", () => {
+		useOpenInAppStore.setState({ attention: [entry("gone", "fileGone", 2), entry("full", "storageFull", 1)] })
+		render(<NeedsAttention />)
+
+		fireEvent.click(element(row(/gone\.docx/).querySelector("button:last-child")))
+		expect(screen.getByRole("alertdialog")).toBeTruthy()
+
+		// A retry moved it out of the list, then it failed again under the same id.
+		act(() => {
+			useOpenInAppStore.setState({ attention: [entry("full", "storageFull", 1)] })
+		})
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+		act(() => {
+			useOpenInAppStore.setState({ attention: [entry("gone", "fileGone", 3), entry("full", "storageFull", 1)] })
+		})
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+
+		fireEvent.click(element(row(/gone\.docx/).querySelector("button")))
+		expect(screen.getByRole("button", { name: "Upload “gone.docx” to" })).toBeTruthy()
+		act(() => {
+			useOpenInAppStore.setState({ attention: [entry("full", "storageFull", 1)] })
+		})
+		act(() => {
+			useOpenInAppStore.setState({ attention: [entry("gone", "fileGone", 3), entry("full", "storageFull", 1)] })
+		})
+		expect(screen.queryByRole("button", { name: "Upload “gone.docx” to" })).toBeNull()
+		expect(openInApp.uploadTo).not.toHaveBeenCalled()
+		expect(openInApp.discard).not.toHaveBeenCalled()
+	})
+
+	it("comes into view on #needs-attention once it has entries", () => {
+		location.hash = "needs-attention"
+		render(<NeedsAttention />)
+		expect(scrollIntoView).not.toHaveBeenCalled()
+
+		act(() => {
+			useOpenInAppStore.setState({ attention: [entry("gone", "fileGone", 1)] })
+		})
+		expect(scrollIntoView).toHaveBeenCalledOnce()
+		expect(scrollIntoView.mock.contexts[0]).toBe(document.getElementById("needs-attention"))
 	})
 
 	it("names the file manager of the platform", () => {

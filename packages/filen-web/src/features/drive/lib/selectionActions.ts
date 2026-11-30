@@ -7,7 +7,7 @@ import { canOpenAsText, canPreview, previewType } from "@/features/drive/lib/pre
 import { aggregateDriveSelectionFlags } from "@/features/drive/lib/selectionFlags"
 import { offersOfflineMark, offlineMarkLookup } from "@/features/offline/lib/offlineActions"
 import { type OfflineMarks } from "@/features/offline/lib/offlineStore"
-import { openItemOf } from "@/features/openInApp/lib/openInApp"
+import { opensInApp } from "@/features/openInApp/lib/openInApp"
 import { OFFLINE_REASON_KEY, type ActionDescriptor } from "@/lib/actionDescriptor"
 import { type DriveKey } from "@/lib/i18n"
 
@@ -203,7 +203,7 @@ function gatedActions(items: readonly DriveItem[], variant: DriveVariant, option
 		}
 	}
 
-	if (options.desktop === true && variant !== "trash" && single !== undefined && openItemOf(single, variant) !== null) {
+	if (options.desktop === true && variant !== "trash" && single !== undefined && opensInApp(single)) {
 		actions.push(entry("openInDefaultApp", "openInDefaultApp"))
 	}
 

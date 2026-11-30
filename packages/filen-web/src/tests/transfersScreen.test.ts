@@ -22,6 +22,7 @@ const { useTransfersStore } = await import("@/features/transfers/store/useTransf
 const { useDriveJobsStore } = await import("@/features/transfers/store/useDriveJobsStore")
 const { createCopyJob } = await import("@/features/drive/lib/copy.logic")
 const { TransfersScreen } = await import("@/features/transfers/screens/transfers")
+const { useOpenInAppStore } = await import("@/features/openInApp/lib/openInAppStore")
 const { registerAllActions } = await import("@/lib/keymap/actions")
 const { liveActionIds } = await import("@/lib/keymap/liveActions")
 
@@ -428,5 +429,19 @@ describe("TransfersScreen — offline", () => {
 			onlineManager.setOnline(true)
 		})
 		expect(liveActionIds(row)).toContain("transfers.rowShowInDirectory")
+	})
+})
+
+describe("TransfersScreen — Needs attention", () => {
+	it("a browser never shows it", () => {
+		useOpenInAppStore.setState({ attention: [{ id: "a", kind: "fileGone", name: "a.docx", copyName: null, at: 1 }] })
+		onTestFinished(() => {
+			useOpenInAppStore.setState({ attention: [] })
+		})
+
+		render(createElement(TransfersScreen))
+
+		expect(screen.queryByText("Needs attention")).toBeNull()
+		expect(screen.queryByText(/a\.docx/)).toBeNull()
 	})
 })

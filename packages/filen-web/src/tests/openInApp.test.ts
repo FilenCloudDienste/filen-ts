@@ -47,7 +47,7 @@ vi.mock("@/features/transfers/lib/nativeTransfers", () => ({
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { DRIVE_LISTING_KEY_PREFIX } from "@/features/drive/queries/drive"
-import { openInDefaultApp, openItemOf, openStoredInDefaultApp } from "@/features/openInApp/lib/openInApp"
+import { openInDefaultApp, openItemOf, opensInApp, openStoredInDefaultApp } from "@/features/openInApp/lib/openInApp"
 import { loadOpenInApp, uploadAttentionTo, useOpenInAppStore } from "@/features/openInApp/lib/openInAppStore"
 import { mockSharedFile, sharerRole } from "@/tests/fixtures/sdk"
 
@@ -109,6 +109,12 @@ describe("openItemOf", () => {
 		queryClient.current?.setQueryData([...DRIVE_LISTING_KEY_PREFIX, { variant: "drive" }, "x"], [own()])
 
 		expect(openItemOf(sharedRoot(), "sharedOut")).toMatchObject({ writable: true, file: { variant: "AnyFile.File" } })
+	})
+
+	it("the menus' cheap check agrees with the mapping", () => {
+		for (const item of [own(), own({ stableUUID: undefined }), shared(), sharedRoot(), own({ parent: UUID as UuidStr })]) {
+			expect(opensInApp(item)).toBe(openItemOf(item) !== null)
+		}
 	})
 
 	it("maps nothing for directories, undecryptable files, linked embeds or ids main refuses", () => {
@@ -199,6 +205,14 @@ describe("events", () => {
 		expect(toast.error).not.toHaveBeenCalled()
 		expect(toast.info).not.toHaveBeenCalled()
 		expect(toast.success).toHaveBeenCalledTimes(2)
+	})
+
+	it("an empty list from main (sign-out, another account) clears the page's", () => {
+		loadOpenInApp()
+		emit({ t: "attention", entries: [entry("a", 1)] } satisfies DesktopOpenEvent)
+		emit({ t: "attention", entries: [] } satisfies DesktopOpenEvent)
+
+		expect(useOpenInAppStore.getState().attention).toEqual([])
 	})
 
 	it("Upload to Filen sends the picked directory, the root as the account's", async () => {

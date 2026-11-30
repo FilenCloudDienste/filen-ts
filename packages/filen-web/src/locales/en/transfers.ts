@@ -534,7 +534,8 @@ export const transfers = {
 	/** Confirm dialog title before deleting an edited copy that was not saved to Filen */
 	transfersAttentionDiscardTitle: "Discard your edits?",
 	/** Confirm dialog body before deleting an edited copy that was not saved to Filen */
-	transfersAttentionDiscardBody: "The edited copy of {{name}} on this device is deleted. This cannot be undone.",
+	transfersAttentionDiscardBody:
+		"Your edits to {{name}} were not saved to Filen. Discarding deletes them from this device. This cannot be undone.",
 
 	// ── Zip download (startZipDownload) ───────────────────────────────────────
 	/** Suggested filename for a zip download of a multi-item selection (no single item to name it after) — a save-dialog/transfer-row filename, not a sentence; keep the .zip extension */

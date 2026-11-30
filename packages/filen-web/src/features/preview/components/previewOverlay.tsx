@@ -248,7 +248,8 @@ export function PreviewOverlay({
 		return driveSelectionActions([item], variant, {
 			isOnline,
 			offline: access === "authed" ? offlineMarks() : undefined,
-			desktop: access === "authed" && isDesktopApp()
+			// As the header menu (useDriveMenuActions): the overlay only ever shows an authed user's items.
+			desktop: isDesktopApp()
 		}).filter(descriptor => !hidden.has(descriptor.id))
 	}
 

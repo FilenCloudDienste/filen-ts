@@ -1,6 +1,7 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
-import type { DesktopOpenAttention, DesktopOpenAttentionKind, DesktopPlatform } from "@filen/shared/desktop"
+import { useLocation } from "@tanstack/react-router"
+import type { DesktopOpenAttentionKind, DesktopPlatform } from "@filen/shared/desktop"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
@@ -48,17 +49,38 @@ function showKey(platform: DesktopPlatform | undefined): TransfersKey {
 export function NeedsAttention() {
 	const { t } = useTranslation(["transfers", "common"])
 	const entries = useOpenAttention()
-	const [uploadTarget, setUploadTarget] = useState<DesktopOpenAttention | null>(null)
+	const hash = useLocation({ select: location => location.hash })
+	const sectionRef = useRef<HTMLElement | null>(null)
+	const [uploadId, setUploadId] = useState<string | null>(null)
 	const [discardId, setDiscardId] = useState<string | null>(null)
-	// Re-resolved every render: an entry main dropped meanwhile closes its confirm.
+	// Re-resolved every render: an entry main dropped meanwhile closes its picker or confirm, and neither opens again
+	// on its own should main list the same id later.
+	const uploadTarget = uploadId === null ? undefined : entries.find(entry => entry.id === uploadId)
 	const discardTarget = discardId === null ? undefined : entries.find(entry => entry.id === discardId)
+	const shown = entries.length > 0
 
-	if (entries.length === 0) {
+	if (uploadId !== null && uploadTarget === undefined) {
+		setUploadId(null)
+	}
+
+	if (discardId !== null && discardTarget === undefined) {
+		setDiscardId(null)
+	}
+
+	// A notification's click lands here (#needs-attention): the section comes into view once it has entries.
+	useEffect(() => {
+		if (shown && hash === NEEDS_ATTENTION_ID) {
+			sectionRef.current?.scrollIntoView({ block: "nearest" })
+		}
+	}, [shown, hash])
+
+	if (!shown) {
 		return null
 	}
 
 	return (
 		<section
+			ref={sectionRef}
 			id={NEEDS_ATTENTION_ID}
 			aria-labelledby={`${NEEDS_ATTENTION_ID}-title`}
 			className="max-h-[40%] shrink-0 overflow-y-auto px-2"
@@ -84,7 +106,7 @@ export function NeedsAttention() {
 									variant="outline"
 									size="sm"
 									onClick={() => {
-										setUploadTarget(entry)
+										setUploadId(entry.id)
 									}}
 								>
 									{t("transfersAttentionUploadTo")}
@@ -135,7 +157,7 @@ export function NeedsAttention() {
 					</li>
 				))}
 			</ul>
-			{uploadTarget === null ? null : (
+			{uploadTarget === undefined ? null : (
 				<MoveTargetDialog
 					items={[]}
 					mode="pick"
@@ -148,7 +170,7 @@ export function NeedsAttention() {
 						void uploadAttentionTo(uploadTarget.id, destination)
 					}}
 					onClose={() => {
-						setUploadTarget(null)
+						setUploadId(null)
 					}}
 				/>
 			)}
@@ -166,8 +188,8 @@ export function NeedsAttention() {
 					}
 				}}
 				onConfirm={() => {
-					if (discardId !== null) {
-						void discardAttention(discardId)
+					if (discardTarget !== undefined) {
+						void discardAttention(discardTarget.id)
 					}
 
 					setDiscardId(null)
