@@ -151,10 +151,10 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 		})
 	)
 	const rm = vi.fn<OpenInAppDeps["rm"]>(() => Promise.resolve())
-	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(() => Promise.resolve())
+	const rmdir = vi.fn<OpenInAppDeps["rmdir"]>(dir => Promise.resolve(![...files.keys()].some(file => path.dirname(file) === dir)))
 	const failWatch = { value: 0 }
 	const moveToDownloads = vi.fn<OpenInAppDeps["moveToDownloads"]>(paths =>
-		Promise.resolve({ dir: "/Downloads/Filen unsaved edits", moved: [...paths] })
+		Promise.resolve({ dir: "/Downloads/Filen unsaved edits", moved: paths.filter(file => files.has(file)) })
 	)
 	const confirmSignOut = vi.fn(() => Promise.resolve(true))
 	const raise = vi.fn()
@@ -551,6 +551,65 @@ describe("open in app: saving copies back", () => {
 		context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
 		await context.flush()
 		expect(context.entries.get("e1")).toMatchObject({ uuid: UUID, state: "stale" })
+	})
+
+	test("an adopted head's modification time may differ from the copy's by the SDK's millisecond rounding only", async () => {
+		const cases: [string, number, string][] = [
+			["1000600000", 1001, "watching"],
+			["1000400000", 1000, "watching"],
+			["1000400000", 1002, "stale"]
+		]
+
+		for (const [mtimeNs, modified, state] of cases) {
+			const context = await resumed(setup({ entries: [entryOf()] }))
+			const saved = { size: 8, mtimeNs }
+
+			context.write(copyPath("s-abc000"), saved)
+			await context.advance(SAVE_DEBOUNCE_MS)
+			context.resolveResults.push({
+				ok: true,
+				value: { verdict: "newer", uuid: HEAD, name: "report.docx", size: 8, modified, parent: ROOT_PARENT }
+			})
+			context.uploads[0]?.settle({ uploadedUuid: null, uploadedStableUuid: null })
+			await context.flush()
+			expect(context.entries.get("e1")?.state).toBe(state)
+		}
+	})
+
+	test("a gone copy whose directory cannot be listed is kept at sign-out, never deleted unseen", async () => {
+		const entry = entryOf({ state: "idle" })
+		const context = setup({ entries: [entry], files: [] })
+
+		context.deps.listDir = () => Promise.reject(codedError("EACCES"))
+		await context.service.signedOut(USER)()
+		expect(context.rm).not.toHaveBeenCalled()
+		expect(context.entries.has("e1")).toBe(true)
+	})
+
+	test("a gone copy's entry goes only once its directory is removed", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		// An app writes into the directory between the listing and the removal.
+		context.rmdir.mockResolvedValueOnce(false)
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS * 2)
+		expect(context.entries.has("e1")).toBe(true)
+		expect(context.rmdir).toHaveBeenCalledTimes(1)
+	})
+
+	test("a gone copy with files left beside it stops counting at quit once its watch ends", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+
+		context.files.set(path.join(path.dirname(file), "~$report.docx"), V1)
+		context.write(file, null)
+		await context.advance(SAVE_DEBOUNCE_MS * 2)
+		expect(context.service.unsynced()).toBe(1)
+
+		await context.advance(DAY)
+		expect(context.service.unsynced()).toBe(0)
+		expect(context.entries.has("e1")).toBe(true)
 	})
 
 	test("a copy gone while its session directory holds files keeps its entry, watched and counted; it comes back as a change", async () => {

@@ -948,13 +948,22 @@ const openInAppService = createOpenInAppService({
 	},
 	rm: target => rm(target, { recursive: true, force: true }),
 	rmdir: target =>
-		rmdir(target).catch((error: unknown) => {
-			const code = errorCode(error)
+		rmdir(target).then(
+			() => true,
+			(error: unknown) => {
+				const code = errorCode(error)
 
-			if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
+				if (code === "ENOENT") {
+					return true
+				}
+
+				if (code === "ENOTEMPTY" || code === "EEXIST") {
+					return false
+				}
+
 				throw error
 			}
-		}),
+		),
 	listDir: target => readdir(target),
 	moveToDownloads: paths =>
 		moveIntoDirectory(

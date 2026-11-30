@@ -48,8 +48,8 @@ export interface OpenInAppDeps extends Omit<OpenCopyDeps, "temp" | "transfers" |
 	watch(dir: string, listener: (filename: string | null) => void, onError: (error: unknown) => void): { close(): void }
 	// A session directory, recursively.
 	rm(path: string): Promise<void>
-	// A session directory only when it is empty; one that is not stays (for the orphan sweep).
-	rmdir(path: string): Promise<void>
+	// A session directory only when it is empty: true once it is gone (or was), false when it is not empty.
+	rmdir(path: string): Promise<boolean>
 	// The names in a session directory.
 	listDir(path: string): Promise<string[]>
 	// Into <Downloads>/<shellOpenInAppUnsavedDirectory>/ under keep-both names: that directory and the paths moved (a
@@ -195,7 +195,9 @@ function provablyOurs(cloud: CloudState, copy: CopySnapshot): boolean {
 	return (
 		(cloud.verdict === "same" || cloud.verdict === "newer") &&
 		cloud.size === copy.size &&
-		cloud.modified === Number(BigInt(copy.mtimeNs) / 1_000_000n)
+		cloud.modified !== undefined &&
+		// sdk-rs rounds the mtime to the millisecond on macOS and Linux and floors it on Windows.
+		Math.abs(cloud.modified - Number(BigInt(copy.mtimeNs) / 1_000_000n)) <= 1
 	)
 }
 
@@ -459,9 +461,13 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	// 24 h after the open: the last change is saved, then the copy is no longer watched.
+	// A copy that was gone or unwatched stops counting at quit then: what is left is read by the sweep and sign-out.
 	async function expire(live: Live): Promise<void> {
 		unwatch(live)
 		await check(live)
+		await live.queue(() => Promise.resolve())
+		live.absent = false
+		live.unwatched = false
 		await change(live.id, entry => (entry.state === "watching" ? { state: "idle" } : {}))
 	}
 
@@ -470,9 +476,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		return live.watcher !== null ? "watching" : "idle"
 	}
 
-	// "all": the session directory and what is in it; "ifEmpty": only an empty one (the copy vanished: whatever an app
-	// left beside it may be its replacement, kept for the 7-day orphan sweep).
-	async function deleteSession(entry: JournalEntry, session: "all" | "ifEmpty"): Promise<void> {
+	// "all": the session directory and what is in it; "none": nothing (already removed).
+	async function deleteSession(entry: JournalEntry, session: "all" | "none"): Promise<void> {
 		if (!isTempSessionFile(deps.root, entry.path)) {
 			log.warn(`open-in-app: ${entry.id} is not in a session directory; not deleted`)
 
@@ -481,11 +486,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 		const dir = path.dirname(entry.path)
 
-		if (session === "ifEmpty") {
-			await deps.rmdir(dir).catch((error: unknown) => {
-				log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
-			})
-
+		if (session === "none") {
 			return
 		}
 
@@ -496,7 +497,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 	}
 
 	// The entry goes, with its session directory as `session` says.
-	async function drop(entry: JournalEntry, session: "all" | "ifEmpty" = "all"): Promise<void> {
+	async function drop(entry: JournalEntry, session: "all" | "none" = "all"): Promise<void> {
 		const live = lives.get(entry.id)
 		const hadAttention = entry.attention !== null
 
@@ -542,15 +543,31 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		}
 	}
 
+	// True once the copy's empty session directory is gone (or never was there).
+	async function removeEmptySession(entry: JournalEntry): Promise<boolean> {
+		if (!isTempSessionFile(deps.root, entry.path)) {
+			return false
+		}
+
+		try {
+			return await deps.rmdir(path.dirname(entry.path))
+		} catch (error) {
+			log.warn(`open-in-app: ${entry.id} session not deleted: ${errorCode(error)}`)
+
+			return false
+		}
+	}
+
 	// The copy is gone. Its entry goes only with an empty session directory; while anything is left there (an app's
 	// replacement or lock file) it stays idle, still watched, counted at quit and sign-out and never swept, and the
 	// copy coming back is a change.
 	async function vanished(entry: JournalEntry): Promise<void> {
 		const files = await sessionFiles(entry)
 
-		if (files !== null && files.length === 0) {
+		// The directory goes first: an entry is never removed while its directory may still hold something.
+		if (files !== null && files.length === 0 && (await removeEmptySession(entry))) {
 			log.info(`open-in-app: ${entry.id} deleted; dropped`)
-			await drop(entry, "ifEmpty")
+			await drop(entry, "none")
 
 			return
 		}
@@ -561,7 +578,8 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			log.info(`open-in-app: ${entry.id} gone, its directory not empty; kept`)
 		}
 
-		live.absent = true
+		// Counted at quit while it is watched; after that the sweep and sign-out read what is left.
+		live.absent = deps.now() - entry.openedAt < WATCH_MS
 		await change(entry.id, current => (current.state === "watching" || current.state === "waiting" ? { state: "idle" } : {}))
 	}
 
@@ -1111,8 +1129,9 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			return [entry.path]
 		}
 
+		// Gone: what is left beside it; a directory that cannot be listed counts as an edit (never deleted unseen).
 		if (snapshot === null) {
-			return (await sessionFiles(entry)) ?? []
+			return (await sessionFiles(entry)) ?? [entry.path]
 		}
 
 		return (syncsBack(entry) && (entry.state === "waiting" || isUnsavedAsk(entry))) || copyState(entry, snapshot) === "changed"
