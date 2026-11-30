@@ -1,0 +1,95 @@
+import { nameCollisionKey } from "./driveItem"
+
+// What counts as "gone" or "changed" for an offline copy, shared by every app that keeps one. SDK-agnostic:
+// parent tags and error kinds are compared as strings, as sdkRetryPolicy.ts and sharingRole.ts do.
+// Rules the predicates below do not encode, which every caller keeps:
+// - Identity is the uuid. A content change gives a file a new uuid under the same name key in the same parent.
+// - An adopted new version is stored before the old copy is dropped, so a failed download never loses the copy.
+// - Undecryptable metadata never deletes: an item whose name cannot be read is neither matched nor removed by it.
+// - A degraded listing never deletes. A trashed or deleted item, or a revoked share, removes its copy.
+// - Trash containment is one level: the item's parent directory's own parent tag.
+
+// Callers outside the root index import subpaths only, so the name key is reachable here as well (same binding).
+export { nameCollisionKey } from "./driveItem"
+
+export interface ParentTagLike {
+	tag: string
+}
+
+export function isTrashParent(parent: ParentTagLike): boolean {
+	return parent.tag === "Trash"
+}
+
+export function isGoneOrTrashed(remote: { parent: ParentTagLike } | undefined): boolean {
+	return remote === undefined || isTrashParent(remote.parent)
+}
+
+// A listing that failed with one of these kinds means the directory is gone or no longer readable by this
+// account. The names are the same on napi, uniffi and wasm.
+export function isGoneListingErrorKind(kind: string | undefined): boolean {
+	return kind === "FolderNotFound" || kind === "WrongPassword"
+}
+
+export function isListingDegraded(counts: { scanErrors: number; unreadableListedFiles: number }): boolean {
+	return counts.scanErrors > 0 || counts.unreadableListedFiles > 0
+}
+
+export function isSyncableContextTag(tag: string): boolean {
+	return tag !== "Linked"
+}
+
+// A lookup that threw and a missing parent uuid stay with the caller.
+export type ParentLookupVerdict = "alive" | "trashContained" | "unresolvable"
+
+// The account root is never trashed, so it is alive whatever the lookup returned.
+export function classifyParentLookup(parentDir: { parent: ParentTagLike } | undefined, isAccountRoot: boolean): ParentLookupVerdict {
+	if (isAccountRoot) {
+		return "alive"
+	}
+
+	if (parentDir === undefined) {
+		return "unresolvable"
+	}
+
+	return isTrashParent(parentDir.parent) ? "trashContained" : "alive"
+}
+
+// Files with an unreadable name are left out. On a key collision the last file wins.
+export function filesByNameKey<T>(files: Iterable<T>, nameOf: (file: T) => string | null): Map<string, T> {
+	const byName = new Map<string, T>()
+
+	for (const file of files) {
+		const name = nameOf(file)
+
+		if (name !== null) {
+			byName.set(nameCollisionKey(name), file)
+		}
+	}
+
+	return byName
+}
+
+export type VanishedFile<T> = { kind: "adopt"; match: T } | { kind: "followByUuid" } | { kind: "remove" } | { kind: "keep" }
+
+// A stored file its parent's listing no longer holds. `followable`: the file can still be looked up by uuid
+// (own drive). `degraded`: the listing missed entries, so an unread file may be the new version.
+export function vanishedFileVerdict<T>(
+	file: { uuid: string; name: string | null },
+	byName: ReadonlyMap<string, T>,
+	uuidOf: (match: T) => string,
+	options: { followable: boolean; degraded: boolean }
+): VanishedFile<T> {
+	if (file.name !== null) {
+		const match = byName.get(nameCollisionKey(file.name))
+
+		if (match !== undefined && uuidOf(match) !== file.uuid) {
+			return { kind: "adopt", match }
+		}
+	}
+
+	if (options.degraded) {
+		return { kind: "keep" }
+	}
+
+	return options.followable ? { kind: "followByUuid" } : { kind: "remove" }
+}
