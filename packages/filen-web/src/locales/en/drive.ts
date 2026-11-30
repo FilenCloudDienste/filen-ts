@@ -1327,5 +1327,9 @@ export const drive = {
 	driveOfflineDirectoryEmpty: "This directory is empty",
 	/** Drive search while offline — heading over the offline items the search found that its other results leave out */
 	driveOfflineSearchSection: "Also available offline",
+	/** Sidebar Offline entry — screen-reader text of the badge counting failed offline items; {{count}} = failed items; singular */
+	driveOfflineFailedCount_one: "{{count}} failed",
+	/** Sidebar Offline entry — screen-reader text of the badge counting failed offline items; {{count}} = failed items; plural */
+	driveOfflineFailedCount_other: "{{count}} failed",
 	...driveDownloadAs
 } as const

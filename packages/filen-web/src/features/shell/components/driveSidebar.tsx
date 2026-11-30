@@ -29,14 +29,24 @@ type DriveSidebarRoute = "/recents" | "/favorites" | "/trash" | "/links" | "/off
 
 // One entry per virtual-root row: a flat route (plain `to`) or a splat route (`splatTo`, rendered at its
 // root) — discriminated structurally so the whole IA stays one ordered declarative list. `count`: a figure needing the
-// user's attention (failed offline items), shown only above zero.
+// user's attention (failed offline items), shown only above zero; its label says what it counts to a screen reader.
 type DriveSidebarItem =
-	| { id: string; label: string; icon: IconType; to: DriveSidebarRoute; count?: number }
+	| { id: string; label: string; icon: IconType; to: DriveSidebarRoute; count?: { value: number; label: string } }
 	| { id: string; label: string; icon: IconType; splatTo: DriveRouteId }
 
 // TanStack Router stamps `data-status="active"` and `aria-current="page"` on the `<Link>` automatically
 // whenever the current location matches.
-function NavItem({ icon: Icon, label, to, count }: { icon: IconType; label: string; to: DriveSidebarRoute; count?: number | undefined }) {
+function NavItem({
+	icon: Icon,
+	label,
+	to,
+	count
+}: {
+	icon: IconType
+	label: string
+	to: DriveSidebarRoute
+	count?: { value: number; label: string } | undefined
+}) {
 	return (
 		<Link
 			to={to}
@@ -44,9 +54,10 @@ function NavItem({ icon: Icon, label, to, count }: { icon: IconType; label: stri
 		>
 			<Icon className="text-muted-foreground group-data-[status=active]:text-primary" />
 			<span className="truncate">{label}</span>
-			{count === undefined || count <= 0 ? null : (
+			{count === undefined || count.value <= 0 ? null : (
 				<span className="ml-auto shrink-0 rounded-full bg-destructive/10 px-1.5 text-xs font-medium text-destructive tabular-nums">
-					{count}
+					<span aria-hidden="true">{count.value}</span>
+					<span className="sr-only">{count.label}</span>
 				</span>
 			)}
 		</Link>
@@ -172,7 +183,10 @@ export function DriveSidebar() {
 						label: t("driveOffline"),
 						icon: HardDriveDownloadIcon,
 						to: "/offline" as const,
-						count: offlineStatus?.errors ?? 0
+						count: {
+							value: offlineStatus?.errors ?? 0,
+							label: t("driveOfflineFailedCount", { count: offlineStatus?.errors ?? 0 })
+						}
 					}
 				]
 			: []),

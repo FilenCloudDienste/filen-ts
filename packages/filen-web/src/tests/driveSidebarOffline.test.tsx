@@ -2,7 +2,7 @@
 
 // The drive sidebar's Offline entry: the desktop app only, with the offline store's error count.
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen } from "@testing-library/react"
+import { cleanup, render, screen, within } from "@testing-library/react"
 import type { ReactNode } from "react"
 import type { DesktopOfflineStatus } from "@filen/shared/desktop"
 import "@/lib/i18n"
@@ -52,7 +52,10 @@ describe("DriveSidebar Offline entry", () => {
 		const entry = screen.getByRole("link", { name: /Offline/ })
 
 		expect(entry.getAttribute("href")).toBe("/offline")
-		expect(entry.textContent).toBe("Offline3")
+		expect(entry.textContent).toBe("Offline33 failed")
+		// A screen reader hears what the figure counts, not a bare number.
+		expect(within(entry).getByText("3").getAttribute("aria-hidden")).toBe("true")
+		expect(within(entry).getByText("3 failed").className).toContain("sr-only")
 
 		cleanup()
 		status.current = { items: 5, errors: 0, totalBytes: 0, syncing: false }
