@@ -102,11 +102,11 @@ vi.mock("@/features/preview/hooks/useTextPagerSession", async () => {
 	}
 })
 // Every row laid out (jsdom has no layout for the virtualizer to measure).
-vi.mock("@tanstack/react-virtual", () => ({
-	useVirtualizer: ({ count }: { count: number }) => ({
-		getVirtualItems: () => Array.from({ length: Math.min(count, view.current) }, (_, index) => ({ index, start: index * 56 })),
-		getTotalSize: () => count * 56,
-		scrollToIndex: () => undefined
+vi.mock("@/lib/virtualList", () => ({
+	useVirtualList: ({ count }: { count: number }) => ({
+		virtualItems: Array.from({ length: Math.min(count, view.current) }, (_, index) => ({ index, start: index * 56 })),
+		totalSize: count * 56,
+		handle: { scrollToIndex: () => undefined }
 	})
 }))
 vi.mock("@/features/preview/lib/accessMode", async importOriginal => ({

@@ -1,6 +1,6 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { XIcon } from "lucide-react"
 import type { RedactionFinding, RedactionPreset, RedactionQuery } from "@filen/office/core/pdfedit/redactVerify"
 import { Button } from "@/components/ui/button"
@@ -8,7 +8,6 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { addTerm, canSearch, DEFAULT_FIND_FORM, findQuery, togglePreset, type FindRedactForm } from "@/features/pdf/redact/redaction.logic"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // Find & redact: literal words or phrases (never patterns) with case and whole-word options, and ready-made searches
 // for email addresses and phone numbers. The results arrive from the engine as a review list, all selected; the
@@ -233,8 +232,7 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 	)
 }
 
-// The results as a window over fixed-height rows. Its own component, as useVirtualizer opts its host out of the React
-// Compiler (the panel stays compiled).
+// The results as a window over fixed-height rows. Its own component, so a scroll step re-renders only this.
 function FindingRows({
 	id,
 	findings,
@@ -248,10 +246,9 @@ function FindingRows({
 }) {
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: findings.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: OVERSCAN
 	})
@@ -263,9 +260,9 @@ function FindingRows({
 		>
 			<ul
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => {
+				{list.virtualItems.map(row => {
 					const finding = findings[row.index]
 
 					if (finding === undefined) return null

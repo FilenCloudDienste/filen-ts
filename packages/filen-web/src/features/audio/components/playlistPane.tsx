@@ -1,7 +1,7 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react"
+import { useId, useLayoutEffect, useRef, useState, type DragEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { formatBytes, formatSecondsToMediaClock } from "@filen/shared"
 import {
 	AudioLinesIcon,
@@ -44,7 +44,6 @@ import { REVEAL_CLASS } from "@/components/rowReveal"
 import { Skeleton } from "@/components/ui/skeleton"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { TRACK_ROW_ATTRIBUTE, trackMoveTarget, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
 import type { Options } from "react-hotkeys-hook"
@@ -296,9 +295,8 @@ export function PlaylistPane({ playlist }: { playlist: Playlist }) {
 	)
 }
 
-// The virtualized rows, in their own component: the React Compiler skips any component that calls
-// useVirtualizer, so keeping it here leaves the pane around it compiled, and each row (compiled, with
-// props that stay stable across scrolls) re-renders only when its own state changes.
+// The virtualized rows, in their own component, so the renders a scroll causes stay here; each row (with props that
+// stay stable across scrolls) re-renders only when its own state changes.
 function TrackTableBody({
 	playlist,
 	scrollElement,
@@ -356,49 +354,42 @@ function TrackTableBody({
 		[playlist, disabled]
 	)
 	// One ref for the body: the layout measure below reads it, and both moves listen on it.
-	const setTbody = useCallback(
-		(element: HTMLTableSectionElement | null) => {
-			tbodyRef.current = element
+	const setTbody = (element: HTMLTableSectionElement | null) => {
+		tbodyRef.current = element
 
-			const releaseUp = moveUpRef(element)
-			const releaseDown = moveDownRef(element)
+		const releaseUp = moveUpRef(element)
+		const releaseDown = moveDownRef(element)
 
-			return () => {
-				tbodyRef.current = null
+		return () => {
+			tbodyRef.current = null
 
-				if (typeof releaseUp === "function") {
-					releaseUp()
-				}
-
-				if (typeof releaseDown === "function") {
-					releaseDown()
-				}
+			if (typeof releaseUp === "function") {
+				releaseUp()
 			}
-		},
-		[moveUpRef, moveDownRef]
-	)
+
+			if (typeof releaseDown === "function") {
+				releaseDown()
+			}
+		}
+	}
 	// Where the first row sits within the scrolled content (hero plus table head), so the virtualizer
 	// measures rows from there. Re-measured when the hero reflows (a wrapping name, a narrow window).
 	const [rowsOffset, setRowsOffset] = useState(0)
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): the virtualizer
-	// re-lays every row when its key function changes, so it must change with the tracks and nothing else.
-	const getItemKey = useCallback((index: number) => playlist.files[index]?.uuid ?? index, [playlist.files])
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: playlist.files.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => TRACK_ROW_HEIGHT,
 		overscan: TRACK_ROW_OVERSCAN,
 		scrollMargin: rowsOffset,
-		getItemKey,
+		getItemKey: index => playlist.files[index]?.uuid ?? index,
 		// Rows to render before the scroller has been measured (first paint, and jsdom, which never lays out).
 		initialRect: { width: 0, height: INITIAL_VIEWPORT_HEIGHT }
 	})
-	const virtualRows = virtualizer.getVirtualItems()
+	const virtualRows = list.virtualItems
 	const firstRow = virtualRows.at(0)
 	const lastRow = virtualRows.at(-1)
 	const paddingTop = firstRow !== undefined ? firstRow.start - rowsOffset : 0
-	const paddingBottom = lastRow !== undefined ? virtualizer.getTotalSize() - (lastRow.end - rowsOffset) : 0
+	const paddingBottom = lastRow !== undefined ? list.totalSize - (lastRow.end - rowsOffset) : 0
 
 	useLayoutEffect(() => {
 		const tbody = tbodyRef.current

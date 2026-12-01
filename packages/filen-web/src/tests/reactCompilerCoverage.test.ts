@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { readdirSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { transformFileSync } from "@babel/core"
 
@@ -356,13 +356,16 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	it("compiles QueueRow, so a track change re-renders only the queue rows whose props changed, leaving only QueueList to the virtualizer", () => {
+	it("compiles QueueList and QueueRow, so a track change re-renders only the queue rows whose props changed", () => {
 		const events = compile("src/features/audio/components/nowPlayingPanel.tsx")
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
-		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "QueueRow" && (event.memoSlots ?? 0) > 0)).toBe(
-			true
-		)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+
+		for (const fnName of ["QueueList", "QueueRow"]) {
+			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
+				true
+			)
+		}
 	})
 
 	it("compiles the password prompts, the protected-document boundary and its badge", () => {
@@ -450,8 +453,7 @@ describe("React Compiler coverage", () => {
 		expect(unguardedCalls(code, fnName, derivations)).toEqual([])
 	})
 
-	// useVirtualizer opts its host out, so it lives in shortcutsRows.tsx; the list, its rows and the key chips compile,
-	// so a keystroke in the search field re-filters without rebuilding the catalog or re-rendering unchanged rows.
+	// The list, its virtualized rows and the key chips compile, so a keystroke in the search field re-filters without rebuilding the catalog or re-rendering unchanged rows.
 	it.each([
 		["src/lib/keymap/shortcutsList.tsx", "ShortcutsList"],
 		["src/lib/keymap/shortcutRow.tsx", "ShortcutRow"],
@@ -465,14 +467,14 @@ describe("React Compiler coverage", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
 
-	// useVirtualizer opts its host out, so an opened thread's window lives in ThreadComments; the pane, its rows, its
-	// comments and each editor's adapter compile, so a scroll step or a field keystroke skips unchanged rows.
-	it("compiles the comment thread list and its adapters, leaving only ThreadComments to the virtualizer", () => {
+	// The pane, its rows, an opened thread's window of comments and each editor's adapter compile, so a scroll step or a
+	// field keystroke skips unchanged rows.
+	it("compiles the comment thread list, an opened thread's comments and the adapters", () => {
 		const events = compile("src/features/office/components/commentThreads.tsx")
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 
-		for (const fnName of ["ThreadRow", "CommentItem", "ThreadView", "CommentThreads"]) {
+		for (const fnName of ["ThreadRow", "CommentItem", "ThreadView", "ThreadComments", "CommentThreads"]) {
 			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
 				true
 			)
@@ -492,9 +494,9 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	// useVirtualizer opts its host out, so it lives in eventsTimeline.tsx; a scroll render must not reach the
-	// list, and a keystroke or minute tick must not rebuild the describer or the rows.
-	it("compiles EventsList, leaving only EventsTimeline to the virtualizer", () => {
+	// The virtualized timeline lives in eventsTimeline.tsx, so a scroll render does not reach the list, and a keystroke or
+	// minute tick must not rebuild the describer or the rows.
+	it("compiles EventsList and its timeline", () => {
 		const { events, code } = compileWithCode("src/features/settings/components/events/eventsList.tsx")
 
 		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
@@ -511,7 +513,7 @@ describe("React Compiler coverage", () => {
 		expect(unguardedCalls(code, "useTimelineRows", ["groupEventsByDay(", "filterEvents("])).toEqual([])
 		expect(
 			compile("src/features/settings/components/events/eventsTimeline.tsx").filter(event => event.kind !== "CompileSuccess")
-		).toHaveLength(1)
+		).toEqual([])
 	})
 
 	// Every drop target of a drive item drag registers through a ref callback; a ref-like name read in
@@ -598,7 +600,7 @@ describe("React Compiler coverage", () => {
 	// that child, and each card or row is compiled on its own.
 	it.each([
 		["src/features/videos/components/videoGrid.tsx", ["VideoGrid", "GridCard"]],
-		["src/features/videos/components/player/episodesPanel.tsx", ["EpisodesPanel", "EpisodeRow"]]
+		["src/features/videos/components/player/episodesPanel.tsx", ["EpisodesPanel", "EpisodeRows", "EpisodeRow"]]
 	])("compiles %s, leaving only its rows to the virtualizer", (file, fnNames) => {
 		const events = compile(file)
 
@@ -608,7 +610,7 @@ describe("React Compiler coverage", () => {
 			)
 		}
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(file.endsWith("videoGrid.tsx") ? 1 : 0)
 	})
 
 	// useVirtualizer opts its host out, so it lives in PhotoGridRows; its scroll-driven renders must not reach PhotoGrid.
@@ -927,21 +929,43 @@ describe("React Compiler coverage of the spreadsheet grid and its shell", () => 
 	})
 })
 
-// Find & redact's results are a window over their rows: useVirtualizer opts its host out, so it lives in FindingRows;
-// the panel itself compiles, so a scroll step reaches only the rows.
+// Find & redact's results are a window over their rows in FindingRows, so a scroll step reaches only the rows.
 describe("React Compiler coverage of Find & redact", () => {
-	it("compiles FindRedactPanel, leaving only FindingRows to the virtualizer", () => {
+	it("compiles FindRedactPanel and FindingRows", () => {
 		const events = compile("src/features/pdf/redact/findRedactPanel.tsx")
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 
-		for (const fnName of ["FindRedactPanel", "Option"]) {
+		for (const fnName of ["FindRedactPanel", "Option", "FindingRows"]) {
 			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
 				true
 			)
 		}
+	})
+})
 
-		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "FindingRows")).toBe(false)
+// Every virtualized list renders from useVirtualList's immutable snapshot, so its host compiles like any component.
+describe("React Compiler coverage of virtualized lists", () => {
+	function sources(dir: string): string[] {
+		return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+			const path = join(dir, entry.name)
+
+			if (entry.isDirectory()) {
+				return entry.name === "tests" ? [] : sources(path)
+			}
+
+			return /\.tsx?$/.test(entry.name) && readFileSync(path, "utf8").includes("useVirtualList(") ? [path] : []
+		})
+	}
+
+	const hosts = sources("src").filter(path => path !== join("src", "lib", "virtualList.ts"))
+
+	it("finds the hosts", () => {
+		expect(hosts.length).toBeGreaterThan(0)
+	})
+
+	it.each(hosts)("compiles every function in %s", { timeout: 60_000 }, path => {
+		expect(compile(path).filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 })
 

@@ -1,7 +1,6 @@
-import { useCallback, useState, type ReactNode } from "react"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useState, type ReactNode } from "react"
+import { useVirtualList } from "@/lib/virtualList"
 import { LIST_DIALOG_BODY_CLASS } from "@/components/dialogs/listDialog"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 export interface DialogListRowsProps<T> {
 	items: readonly T[]
@@ -17,29 +16,20 @@ const ROW_GAP = 2
 const OVERSCAN = 8
 
 // A LIST_DIALOG_CLASS dialog's scrolling list of rows as a window over its items: a history of hundreds mounts what is
-// in view. Its own component, as useVirtualizer opts its host out of the React Compiler; a scroll step re-renders only
-// this.
+// in view. Its own component, so a scroll step re-renders only this.
 export function DialogListRows<T>({ items, itemKey, estimateSize, renderItem }: DialogListRowsProps<T>) {
-	"use no memo"
-
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	// Memoized by hand: the virtualizer re-lays every row when its key function changes, so it changes with the items.
-	const getItemKey = useCallback(
-		(index: number) => {
-			const item = items[index]
-
-			return item === undefined ? index : itemKey(item)
-		},
-		[items, itemKey]
-	)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: items.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => estimateSize,
 		gap: ROW_GAP,
 		overscan: OVERSCAN,
-		getItemKey
+		getItemKey: index => {
+			const item = items[index]
+
+			return item === undefined ? index : itemKey(item)
+		}
 	})
 
 	return (
@@ -49,15 +39,15 @@ export function DialogListRows<T>({ items, itemKey, estimateSize, renderItem }: 
 		>
 			<ul
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => {
+				{list.virtualItems.map(row => {
 					const item = items[row.index]
 
 					return item === undefined ? null : (
 						<li
 							key={row.key}
-							ref={virtualizer.measureElement}
+							ref={list.handle.measureElement}
 							data-index={row.index}
 							aria-posinset={row.index + 1}
 							aria-setsize={items.length}

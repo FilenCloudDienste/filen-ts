@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList } from "@/lib/virtualList"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 import { ArrowLeftIcon, CheckIcon, MoreHorizontalIcon, PlusIcon, RotateCcwIcon, XIcon } from "lucide-react"
 import { cn } from "@filen/shared"
@@ -21,7 +22,6 @@ import {
 	type ThreadComment
 } from "@/features/office/components/commentThreads.logic"
 import { useElementSize } from "@/lib/useElementSize"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // A comments pane any editor shows beside its document: a list of threads, each with its first comment, its replies'
 // count and its state; one opened shows every comment with reply, edit (one's own), resolve and delete. The editor
@@ -276,8 +276,7 @@ const COMMENT_OVERSCAN = 6
 
 // The opened thread's comments: a window over rows measured as they mount, so a thread of a thousand replies draws
 // what is in view. `keep`: rows that stay mounted out of view (the one being edited, the one whose menu is open).
-// `focus`: a row to bring into view and focus (onFocused once it has). useVirtualizer keeps this component out of the
-// React Compiler (its derived values are memoized here by hand); the rows themselves are compiled components.
+// `focus`: a row to bring into view and focus (onFocused once it has).
 function ThreadComments<C extends ThreadComment>({
 	comments,
 	scroller,
@@ -293,29 +292,20 @@ function ThreadComments<C extends ThreadComment>({
 	onFocused: () => void
 	item: (comment: C, index: number) => ReactNode
 }) {
-	const keepKey = keep.join(",")
-	const rangeExtractor = useCallback(
-		(range: Range) => {
-			const out = defaultRangeExtractor(range)
-			const extra = keepKey === "" ? [] : keepKey.split(",").map(Number)
-
-			for (const index of extra) if (index < range.count && !out.includes(index)) out.push(index)
-
-			return extra.length === 0 ? out : out.sort((a, b) => a - b)
-		},
-		[keepKey]
-	)
-	const getItemKey = useCallback((index: number) => comments[index]?.id ?? index, [comments])
-	const estimateSize = useCallback(() => COMMENT_ESTIMATE_PX, [])
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: comments.length,
 		getScrollElement: () => scroller,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize,
+		estimateSize: () => COMMENT_ESTIMATE_PX,
 		overscan: COMMENT_OVERSCAN,
 		paddingStart: 8,
-		getItemKey,
-		rangeExtractor,
+		getItemKey: index => comments[index]?.id ?? index,
+		rangeExtractor: range => {
+			const out = defaultRangeExtractor(range)
+
+			for (const index of keep) if (index < range.count && !out.includes(index)) out.push(index)
+
+			return keep.length === 0 ? out : out.sort((a, b) => a - b)
+		},
 		// Rows measured in the next frame, not inside the ResizeObserver callback (a resize there is a loop error).
 		useAnimationFrameWithResizeObserver: true
 	})
@@ -327,7 +317,7 @@ function ThreadComments<C extends ThreadComment>({
 		const row = rows.current.querySelector<HTMLElement>(`[data-index="${String(focus)}"]`)
 
 		if (row === null) {
-			virtualizer.scrollToIndex(focus, { align: "auto" })
+			list.handle.scrollToIndex(focus, { align: "auto" })
 
 			return
 		}
@@ -341,15 +331,15 @@ function ThreadComments<C extends ThreadComment>({
 		<div
 			ref={rows}
 			className="relative"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: list.totalSize }}
 		>
-			{virtualizer.getVirtualItems().map(row => {
+			{list.virtualItems.map(row => {
 				const comment = comments[row.index]
 
 				return comment === undefined ? null : (
 					<div
 						key={row.key}
-						ref={virtualizer.measureElement}
+						ref={list.handle.measureElement}
 						data-index={row.index}
 						tabIndex={-1}
 						className={cn(

@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 import type { CalendarEntry, CalendarFile, CalendarRecurrence, CalendarTime } from "@filen/shared/calendarFile"
 import { codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
@@ -24,7 +24,6 @@ import {
 } from "@/features/preview/lib/calendarAgenda.logic"
 import { readCalendarFile } from "@/features/preview/lib/textFamilyClient"
 import { useTextFamilyReading } from "@/features/preview/hooks/useTextFamilyReading"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { i18n, singleOrCountKey } from "@/lib/i18n"
 
 // Wall times are formatted from epoch ms read as UTC, so they show exactly as written.
@@ -301,10 +300,9 @@ function AgendaRows({ rows, zones }: { rows: readonly Row[]; zones: ZoneTable })
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const [open, setOpen] = useState<ReadonlySet<number>>(() => new Set())
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: index => (rows[index]?.kind === "day" ? 36 : 56),
 		overscan: 8
 	})
@@ -316,15 +314,15 @@ function AgendaRows({ rows, zones }: { rows: readonly Row[]; zones: ZoneTable })
 		>
 			<div
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(virtualRow => {
+				{list.virtualItems.map(virtualRow => {
 					const row = rows[virtualRow.index]
 
 					return (
 						<div
 							key={virtualRow.key}
-							ref={virtualizer.measureElement}
+							ref={list.handle.measureElement}
 							data-index={virtualRow.index}
 							className="absolute top-0 left-0 w-full"
 							style={{ transform: `translateY(${String(virtualRow.start)}px)` }}

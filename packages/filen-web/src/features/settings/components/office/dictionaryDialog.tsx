@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { BookXIcon } from "lucide-react"
+import { BookXIcon, XIcon } from "lucide-react"
 import { userDictionary } from "@/features/spellcheck/lib/userDictionary"
 import { ListFilterInput } from "@/components/listFilterInput"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -9,7 +9,8 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "@/components/u
 import { LoadingState } from "@/components/loadingState"
 import { log } from "@/lib/log"
 import { compareIds } from "@filen/shared"
-import { DictionaryWords } from "@/features/settings/components/office/dictionaryWords"
+import { useVirtualList } from "@/lib/virtualList"
+import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 
 const COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" })
 
@@ -132,5 +133,60 @@ export function DictionaryDialog({
 				)}
 			</DialogContent>
 		</Dialog>
+	)
+}
+
+const ROW_HEIGHT = 40
+const OVERSCAN = 10
+
+// The custom dictionary's words as a window over fixed-height rows: a dictionary of thousands draws what is in view.
+function DictionaryWords({ words, online, onRemove }: { words: readonly string[]; online: boolean; onRemove: (word: string) => void }) {
+	const { t } = useTranslation("settings")
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const list = useVirtualList({
+		count: words.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		overscan: OVERSCAN,
+		getItemKey: index => words[index] ?? index
+	})
+
+	return (
+		<div
+			ref={setScrollElement}
+			className="h-80 scrollbar-gutter-stable overflow-y-auto"
+		>
+			<ul
+				className="relative w-full"
+				style={{ height: list.totalSize }}
+			>
+				{list.virtualItems.map(row => {
+					const word = words[row.index]
+
+					if (word === undefined) {
+						return null
+					}
+
+					return (
+						<li
+							key={row.key}
+							className="absolute top-0 left-0 flex w-full items-center justify-between gap-2 pr-1 pl-3"
+							style={{ height: ROW_HEIGHT, transform: `translateY(${String(row.start)}px)` }}
+						>
+							<span className="min-w-0 truncate text-sm select-text">{word}</span>
+							<TooltipIconButton
+								disabled={!online}
+								label={t("settingsOfficeDictionaryRemove", { word })}
+								onClick={() => {
+									onRemove(word)
+								}}
+							>
+								<XIcon />
+							</TooltipIconButton>
+						</li>
+					)
+				})}
+			</ul>
+		</div>
 	)
 }

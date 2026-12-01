@@ -1,12 +1,12 @@
-import { useEffect, useId, useRef, useState, type RefObject } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { XIcon } from "lucide-react"
 import type { RedactionMark } from "@filen/office/core/pdfedit/redactVerify"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { markLabel } from "@/features/pdf/redact/redaction.logic"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // "Marked for redaction (n)": every pending mark in document order, each removable with ✕ (nothing is redacted until
 // Apply redactions…), and the button opening the Apply redactions dialog. A removed mark hands focus to the mark now
@@ -23,11 +23,23 @@ export interface RedactionMarksListProps {
 // The mark removed from its ✕ and where it was: focus moves on once the list no longer has it.
 type RemovedMark = { readonly id: number; readonly index: number } | null
 
+// The list's hold on the removed mark, kept by RedactionMarksList (which focuses the heading once the last one is gone).
+interface Removal {
+	peek: () => RemovedMark
+	note: (mark: RemovedMark) => void
+}
+
 export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disabled }: RedactionMarksListProps) {
 	const { t } = useTranslation("preview")
 	const id = useId()
 	const headingRef = useRef<HTMLHeadingElement | null>(null)
 	const removed = useRef<RemovedMark>(null)
+	const removal: Removal = {
+		peek: () => removed.current,
+		note: mark => {
+			removed.current = mark
+		}
+	}
 
 	// The last mark gone: the list unmounts, so the heading takes focus. A removal with marks left is the list's own.
 	useEffect(() => {
@@ -58,7 +70,7 @@ export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disable
 					onSelect={onSelect}
 					onRemove={onRemove}
 					disabled={disabled}
-					removed={removed}
+					removal={removal}
 				/>
 			)}
 			<Button
@@ -76,28 +88,25 @@ const MARK_ROW_HEIGHT = 44
 const OVERSCAN = 8
 
 // Applying a search's findings marks each of them, thousands in a long document: the list is a window over fixed-height
-// rows. Its own component, as useVirtualizer opts its host out of the React Compiler; a scroll step re-renders only this.
+// rows. Its own component, so a scroll step re-renders only this.
 function MarkRows({
 	marks,
 	onSelect,
 	onRemove,
 	disabled,
-	removed
+	removal
 }: {
 	marks: readonly RedactionMark[]
 	onSelect: ((mark: RedactionMark) => void) | undefined
 	onRemove: (mark: RedactionMark) => void
 	disabled: boolean | undefined
-	removed: RefObject<RemovedMark>
+	removal: Removal
 }) {
-	"use no memo"
-
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: marks.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => MARK_ROW_HEIGHT,
 		overscan: OVERSCAN,
 		getItemKey: index => marks[index]?.id ?? index
@@ -108,21 +117,8 @@ function MarkRows({
 		return scrollElement?.querySelector<HTMLElement>(`li[data-index="${String(index)}"] [data-mark-remove]`) ?? null
 	}
 
-	// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-	function focusRemoveButton(index: number, framesLeft: number): void {
-		const button = removeButton(index)
-
-		if (button !== null) {
-			button.focus()
-		} else if (framesLeft > 0) {
-			requestAnimationFrame(() => {
-				focusRemoveButton(index, framesLeft - 1)
-			})
-		}
-	}
-
 	useEffect(() => {
-		const gone = removed.current
+		const gone = removal.peek()
 
 		if (gone === null || marks.length === 0 || marks.some(mark => mark.id === gone.id)) {
 			return
@@ -130,13 +126,14 @@ function MarkRows({
 
 		const index = Math.min(gone.index, marks.length - 1)
 
-		removed.current = null
+		removal.note(null)
 
 		if (removeButton(index) === null) {
-			virtualizer.scrollToIndex(index)
+			list.handle.scrollToIndex(index)
 		}
 
-		focusRemoveButton(index, 3)
+		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
+		focusWhenMounted(() => removeButton(index), 3)
 	})
 
 	return (
@@ -146,9 +143,9 @@ function MarkRows({
 		>
 			<ul
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => {
+				{list.virtualItems.map(row => {
 					const mark = marks[row.index]
 
 					if (mark === undefined) {
@@ -190,7 +187,7 @@ function MarkRows({
 											aria-label={removeLabel}
 											disabled={disabled === true}
 											onClick={() => {
-												removed.current = { id: mark.id, index }
+												removal.note({ id: mark.id, index })
 												onRemove(mark)
 											}}
 										>

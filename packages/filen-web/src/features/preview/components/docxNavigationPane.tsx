@@ -1,7 +1,7 @@
 import { isImeKeydown } from "@filen/shared/keymap"
 import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, SearchIcon, XIcon } from "lucide-react"
 import type { DocumentMatch, StorySearch } from "@filen/office/core/docx/edit"
 import {
@@ -32,7 +32,6 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // Word's Navigation pane, docked left of the pages: a search box (Ctrl+F lands there; its matches are the find's,
 // marked on the pages), and three tabs. Headings: the outline from heading and outline-level paragraphs, collapsible,
@@ -427,8 +426,7 @@ function NO_ROWS_MOVABLE(): boolean {
 	return false
 }
 
-// useVirtualizer opts this component out of the React Compiler: it takes the rows worked out above and draws those
-// in view.
+// Takes the rows worked out above and draws those in view.
 function HeadingList({
 	rows,
 	keys,
@@ -452,10 +450,9 @@ function HeadingList({
 	const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 	const [drop, setDrop] = useState<{ row: number; lower: boolean } | null>(null)
 	const dragRef = useRef<number | null>(null)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scroller,
-		observeElementOffset: observeElementOffsetFromAttach,
 		initialRect: INITIAL_RECT,
 		estimateSize: () => HEADING_ROW,
 		overscan: OVERSCAN
@@ -483,9 +480,9 @@ function HeadingList({
 			<ul
 				aria-label={t("previewDocxNavigationHeadings")}
 				className="relative"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(item => {
+				{list.virtualItems.map(item => {
 					const row = rows[item.index]
 
 					if (row === undefined) {
@@ -583,15 +580,33 @@ function isUnder(rows: readonly HeadingRow[], row: number, current: number): boo
 	return next === undefined || current < next.index
 }
 
+// The editor's pages as last laid out: a new object on each "pages" event, so what a compiled render reads from the
+// editor through it (the count, a page) is read again then rather than kept from the first render.
+interface PagesLayout {
+	readonly editor: PagedEditor
+	readonly count: number
+}
+
+function pagesLayout(editor: PagedEditor): PagesLayout {
+	return { editor, count: editor.pageCount }
+}
+
+// A thumbnail's height: a page not laid out yet takes the last one's size.
+function thumbnailSize(layout: PagesLayout, index: number): number {
+	const page = layout.editor.page(index) ?? layout.editor.page(layout.count - 1)
+
+	return page === undefined ? THUMB_WIDTH : thumbnailHeight(page.width, page.height, THUMB_WIDTH)
+}
+
 function PageThumbnail({
-	editor,
+	layout,
 	index,
 	width,
 	height,
 	current,
 	onGo
 }: {
-	editor: PagedEditor
+	layout: PagesLayout
 	index: number
 	width: number
 	height: number
@@ -600,7 +615,7 @@ function PageThumbnail({
 }) {
 	const { t } = useTranslation("preview")
 	const canvasRef = useRef<HTMLCanvasElement | null>(null)
-	const page = editor.page(index)
+	const page = layout.editor.page(index)
 
 	// Painted again only when the page was laid out again (a new display list).
 	useEffect(() => {
@@ -637,21 +652,15 @@ function PageThumbnail({
 
 function PagesTab({ editor, handleRef, pages, focusEditor }: TabProps & { pages: DocxPageStore }) {
 	const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
-	// Bumped (once a frame at most) as pages are laid out: the thumbnails in view read their pages again.
-	const [, setVersion] = useState(0)
+	// Taken again (once a frame at most) as pages are laid out: the sizes and the thumbnails in view read them again.
+	const [laidOut, setLaidOut] = useState(() => pagesLayout(editor))
+	const layout = laidOut.editor === editor ? laidOut : pagesLayout(editor)
 	const { page: inView } = useSyncExternalStore(pages.subscribe, pages.get)
-	const count = editor.pageCount
-	const sizeOf = (index: number): number => {
-		const page = editor.page(index) ?? editor.page(count - 1)
-
-		return page === undefined ? THUMB_WIDTH : thumbnailHeight(page.width, page.height, THUMB_WIDTH)
-	}
-	const virtualizer = useVirtualizer({
-		count,
+	const list = useVirtualList({
+		count: layout.count,
 		getScrollElement: () => scroller,
-		observeElementOffset: observeElementOffsetFromAttach,
 		initialRect: INITIAL_RECT,
-		estimateSize: index => sizeOf(index) + THUMB_LABEL,
+		estimateSize: index => thumbnailSize(layout, index) + THUMB_LABEL,
 		overscan: 2
 	})
 
@@ -661,7 +670,7 @@ function PagesTab({ editor, handleRef, pages, focusEditor }: TabProps & { pages:
 			if (event.type === "pages" && frame === 0) {
 				frame = requestAnimationFrame(() => {
 					frame = 0
-					setVersion(version => version + 1)
+					setLaidOut(pagesLayout(editor))
 				})
 			}
 		})
@@ -687,19 +696,19 @@ function PagesTab({ editor, handleRef, pages, focusEditor }: TabProps & { pages:
 		>
 			<div
 				className="relative"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(item => (
+				{list.virtualItems.map(item => (
 					<div
 						key={item.index}
 						className="absolute inset-x-0 flex justify-center"
 						style={{ top: item.start, height: item.size }}
 					>
 						<PageThumbnail
-							editor={editor}
+							layout={layout}
 							index={item.index}
 							width={THUMB_WIDTH}
-							height={sizeOf(item.index)}
+							height={thumbnailSize(layout, item.index)}
 							current={item.index === inView}
 							onGo={go}
 						/>
@@ -727,10 +736,9 @@ function ResultsTab({
 	const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 	const { stories, matches } = results
 	const searched = stories.length > 0
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: searched ? matches.length : 0,
 		getScrollElement: () => scroller,
-		observeElementOffset: observeElementOffsetFromAttach,
 		initialRect: INITIAL_RECT,
 		estimateSize: () => RESULT_ROW,
 		overscan: OVERSCAN
@@ -738,9 +746,9 @@ function ResultsTab({
 	// The current match's row stays in view as Enter and the arrows step through them.
 	useEffect(() => {
 		if (active >= 0) {
-			virtualizer.scrollToIndex(active, { align: "auto" })
+			list.handle.scrollToIndex(active, { align: "auto" })
 		}
-	}, [active, virtualizer])
+	}, [active, list.handle])
 
 	if (query.length === 0 || !searched) {
 		return <p className="px-3 py-4 text-xs text-muted-foreground">{t("previewDocxNavigationSearchHint")}</p>
@@ -758,9 +766,9 @@ function ResultsTab({
 			<ul
 				aria-label={t("previewDocxNavigationResults")}
 				className="relative"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(item => {
+				{list.virtualItems.map(item => {
 					const match = matches[item.index]
 					// A few stories: found by a scan, for the rows in view only.
 					const doc = match === undefined ? undefined : stories.find(entry => entry.story === match.story)?.doc

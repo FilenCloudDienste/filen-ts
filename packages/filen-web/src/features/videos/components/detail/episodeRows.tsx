@@ -1,9 +1,10 @@
-import { useCallback, useContext, useLayoutEffect, useState, type KeyboardEvent, type ReactNode } from "react"
-import { measureElement, useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual"
+import { useContext, useLayoutEffect, useState, type KeyboardEvent, type ReactNode } from "react"
+import { measureElement } from "@tanstack/virtual-core"
+import { useVirtualList, type VirtualItem } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { isImeKeydown } from "@filen/shared/keymap"
 import { cn } from "@filen/shared"
 import { hasCommandModifier } from "@/lib/rowKeys"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { recallRowSize, rememberRowSize } from "@/features/videos/lib/scrollMemory"
 import { TitleScrollContext } from "@/features/videos/lib/titleScroll"
 
@@ -24,11 +25,18 @@ function focusables(row: Element): HTMLElement[] {
 	return [...row.querySelectorAll<HTMLElement>("a[href], button:not([tabindex='-1'])")]
 }
 
+// The control in `slot` of the row at `index` (its last, in a row with fewer).
+function rowControl(list: HTMLElement, index: number, slot: number): HTMLElement | undefined {
+	const row = list.querySelector(`li[data-index="${String(index)}"]`)
+	const controls = row === null ? [] : focusables(row)
+
+	return controls[Math.min(slot, controls.length - 1)]
+}
+
 // A season's episodes as a window over the title page's scroller: a long-running show mounts what is in view. Row
 // heights are measured and remembered for the session, so a page come back to lays out as it was left and its scroll
 // position lands on the same row. The arrow keys move between rows, keeping the control they are on; a row outside
-// the window is scrolled in first, as Tab's focus scrolls the next row in. Its own file, as useVirtualizer opts it out
-// of the React Compiler (the series page stays compiled).
+// the window is scrolled in first, as Tab's focus scrolls the next row in.
 export function EpisodeRows({ count, rowKey, renderRow }: EpisodeRowsProps) {
 	const scrollElement = useContext(TitleScrollContext)
 	const [listElement, setListElement] = useState<HTMLUListElement | null>(null)
@@ -65,10 +73,11 @@ export function EpisodeRows({ count, rowKey, renderRow }: EpisodeRowsProps) {
 		}
 	}, [scrollElement, listElement])
 
-	// Memoized by hand: the virtualizer re-lays every row when these change, so they change with the rows only.
-	const estimateSize = useCallback((index: number) => recallRowSize(rowKey(index)) ?? ROW_ESTIMATE, [rowKey])
-	const measure = useCallback(
-		(element: Element, entry: ResizeObserverEntry | undefined, instance: Virtualizer<HTMLElement, Element>) => {
+	const virtualList = useVirtualList({
+		count,
+		getScrollElement: () => scrollElement,
+		estimateSize: index => recallRowSize(rowKey(index)) ?? ROW_ESTIMATE,
+		measureElement: (element, entry, instance) => {
 			const size = measureElement(element, entry, instance)
 			const index = instance.indexFromElement(element)
 
@@ -78,34 +87,10 @@ export function EpisodeRows({ count, rowKey, renderRow }: EpisodeRowsProps) {
 
 			return size
 		},
-		[rowKey, count]
-	)
-
-	const virtualizer = useVirtualizer({
-		count,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize,
-		measureElement: measure,
 		scrollMargin,
 		overscan: OVERSCAN,
 		getItemKey: rowKey
 	})
-
-	// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-	function focusIn(list: HTMLElement, index: number, slot: number, framesLeft: number): void {
-		const row = list.querySelector(`li[data-index="${String(index)}"]`)
-		const controls = row === null ? [] : focusables(row)
-		const target = controls[Math.min(slot, controls.length - 1)]
-
-		if (target !== undefined) {
-			target.focus()
-		} else if (framesLeft > 0) {
-			requestAnimationFrame(() => {
-				focusIn(list, index, slot, framesLeft - 1)
-			})
-		}
-	}
 
 	function handleKeyDown(event: KeyboardEvent<HTMLUListElement>): void {
 		const list = event.currentTarget
@@ -149,25 +134,26 @@ export function EpisodeRows({ count, rowKey, renderRow }: EpisodeRowsProps) {
 		const slot = Math.max(0, focusables(row).indexOf(event.target))
 
 		if (list.querySelector(`li[data-index="${String(to)}"]`) === null) {
-			virtualizer.scrollToIndex(to)
+			virtualList.handle.scrollToIndex(to)
 		}
 
-		focusIn(list, to, slot, 3)
+		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
+		focusWhenMounted(() => rowControl(list, to, slot), 3)
 	}
 
-	const virtualItems = virtualizer.getVirtualItems()
+	const virtualItems = virtualList.virtualItems
 
 	return (
 		<ul
 			ref={setListElement}
 			className="relative w-full"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: virtualList.totalSize }}
 			onKeyDown={handleKeyDown}
 		>
 			{virtualItems.map((virtualRow: VirtualItem) => (
 				<li
 					key={virtualRow.key}
-					ref={virtualizer.measureElement}
+					ref={virtualList.handle.measureElement}
 					data-index={virtualRow.index}
 					aria-posinset={virtualRow.index + 1}
 					aria-setsize={count}

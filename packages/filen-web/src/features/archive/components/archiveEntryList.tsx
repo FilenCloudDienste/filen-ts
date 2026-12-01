@@ -1,22 +1,10 @@
-import {
-	useCallback,
-	useContext,
-	useEffect,
-	useEffectEvent,
-	useMemo,
-	useRef,
-	useState,
-	type KeyboardEvent,
-	type MouseEvent,
-	type ReactNode
-} from "react"
+import { useContext, useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { type ContextMenu as ContextMenuPrimitive } from "@base-ui/react/context-menu"
 import { ArrowDownIcon, ArrowUpIcon, CheckIcon, MinusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { ENTRY_FLAG, skipReasonOf } from "@/lib/sdk/archiveListing"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
 import { isImeKeydown } from "@filen/shared/keymap"
@@ -103,8 +91,9 @@ const SORT_LABEL_KEYS = {
 // editing and stop the overlay's Left/Right paging). Keys are taken here, before the overlay's own
 // handler: each handled one is stopped there, Left/Right never are.
 //
-// useVirtualizer opts this component out of the React Compiler, so what the rows get is memoized by
-// hand: the row handlers never change identity, and every row's props are primitives.
+// The row handlers read the latest callbacks, so they keep their identity, and every row's props are primitives.
+// The entry store is mutable; `rows` is a new view with every listing notification, which is what the rows'
+// reads of the store are memoized on.
 export function ArchiveEntryList({
 	listId,
 	escapeLeaves,
@@ -138,40 +127,29 @@ export function ArchiveEntryList({
 	const menuPending = useRef(false)
 	const handlers = useLatestRef({ onPointer, onOpen, onCheck })
 	const store = snapshot.store
-	const getItemKey = useCallback((index: number) => rows.at(index), [rows])
-	const cursorIndex = useMemo(() => positionIndex(rows, cursor), [rows, cursor])
+	const cursorIndex = positionIndex(rows, cursor)
 	const bindings = useBindings()
 	const menuHost = useContext(EntryMenuContext)
 	// What the open context menu offers; set as it opens.
 	const [rowMenu, setRowMenu] = useState<RowMenu | null>(null)
-	const handlePointer = useCallback(
-		(index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>) => {
-			handlers.current.onPointer(index, ref, event)
-		},
-		[handlers]
-	)
-	const handleOpen = useCallback(
-		(ref: RowRef) => {
-			handlers.current.onOpen(ref)
-		},
-		[handlers]
-	)
-	const handleCheck = useCallback(
-		(index: number, ref: RowRef) => {
-			handlers.current.onCheck(index, ref)
-		},
-		[handlers]
-	)
+	const handlePointer = (index: number, ref: RowRef, event: MouseEvent<HTMLDivElement>) => {
+		handlers.current.onPointer(index, ref, event)
+	}
+	const handleOpen = (ref: RowRef) => {
+		handlers.current.onOpen(ref)
+	}
+	const handleCheck = (index: number, ref: RowRef) => {
+		handlers.current.onCheck(index, ref)
+	}
 
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows.count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ARCHIVE_ROW_HEIGHT,
 		overscan: ARCHIVE_LIST_OVERSCAN,
-		getItemKey
+		getItemKey: index => rows.at(index)
 	})
-	const virtualRows = virtualizer.getVirtualItems()
+	const virtualRows = list.virtualItems
 	const cursorShown = virtualRows.some(row => row.index === cursorIndex)
 	// Rubber-band selection, as in the drive listing, by row index over the browser's own selection: the
 	// rows are store refs, none of which is handed over as an item. Rows are no drag sources, so a press on
@@ -189,7 +167,7 @@ export function ArchiveEntryList({
 	})
 
 	const revealCursor = useEffectEvent(() => {
-		virtualizer.scrollToIndex(Math.max(cursorIndex, 0), {
+		list.handle.scrollToIndex(Math.max(cursorIndex, 0), {
 			align: "auto"
 		})
 	})
@@ -236,7 +214,7 @@ export function ArchiveEntryList({
 
 		if (!openOptionContextMenu(document.getElementById(rowElementId(listId, rows.at(cursorIndex))))) {
 			menuPending.current = true
-			virtualizer.scrollToIndex(cursorIndex, {
+			list.handle.scrollToIndex(cursorIndex, {
 				align: "auto"
 			})
 		}
@@ -297,7 +275,7 @@ export function ArchiveEntryList({
 		const next = onKeyAction(action, pageSize)
 
 		if (next !== null) {
-			virtualizer.scrollToIndex(next, {
+			list.handle.scrollToIndex(next, {
 				align: "auto"
 			})
 		}
@@ -428,7 +406,7 @@ export function ArchiveEntryList({
 					) : (
 						<div
 							className="relative w-full"
-							style={{ height: virtualizer.getTotalSize() + (reading === null ? 0 : ARCHIVE_ROW_HEIGHT) }}
+							style={{ height: list.totalSize + (reading === null ? 0 : ARCHIVE_ROW_HEIGHT) }}
 						>
 							<MarqueeRect store={marquee.rectStore} />
 							{virtualRows.map(virtualRow => {
@@ -474,7 +452,7 @@ export function ArchiveEntryList({
 							{reading === null ? null : (
 								<ArchiveReadingRow
 									{...reading}
-									start={virtualizer.getTotalSize()}
+									start={list.totalSize}
 								/>
 							)}
 						</div>

@@ -1,11 +1,10 @@
-import { type ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 import { AddContactDialog } from "@/features/contacts/components/addContactDialog"
 import { useTranslation } from "react-i18next"
-import { UsersIcon } from "lucide-react"
+import { CheckIcon, UsersIcon } from "lucide-react"
 import type { UseQueryResult } from "@tanstack/react-query"
 import type { ContactsQueryData } from "@/features/contacts/queries/contacts"
 import { contactsNotIn, filterContactsBySearch, sortContactsByDisplayName } from "@/features/contacts/components/contactsList.logic"
-import { ContactPickerRows } from "@/features/contacts/components/contactPickerRows"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { blockingQueryError } from "@/queries/blockingError"
 import { Button } from "@/components/ui/button"
@@ -14,6 +13,9 @@ import { PendingState } from "@/components/pendingState"
 import { EmptyMessage, NoResultsMessage } from "@/components/emptyMessage"
 import { SURFACE_RING } from "@/components/ui/surface"
 import { LIST_DIALOG_BODY_CLASS } from "@/components/dialogs/listDialog"
+import { useVirtualList } from "@/lib/virtualList"
+import type { Contact } from "@filen/sdk-rs"
+import { ContactRow } from "@/features/contacts/components/contactRow"
 
 export interface ContactPickerListProps {
 	contactsQuery: UseQueryResult<ContactsQueryData>
@@ -118,5 +120,88 @@ export function ContactPickerList({
 			) : null}
 			<div className={`flex flex-col overflow-hidden rounded-xl ${SURFACE_RING} ${LIST_DIALOG_BODY_CLASS}`}>{renderBody()}</div>
 		</>
+	)
+}
+
+// A ContactRow (h-14) and the 2px gap below it.
+const ROW_HEIGHT = 58
+// The list's p-2, inside the scroll box.
+const LIST_PADDING = 8
+const OVERSCAN = 8
+
+// The picker's multi-select listbox as a window over fixed-height rows: an account with hundreds of contacts mounts what
+// is in view. Every row stays its own Tab stop; focusing one scrolls it into view, which mounts the next.
+export function ContactPickerRows({
+	contacts,
+	selected,
+	onToggle,
+	ariaLabel
+}: {
+	contacts: readonly Contact[]
+	selected: ReadonlySet<string>
+	onToggle: (uuid: string) => void
+	ariaLabel: string
+}) {
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const list = useVirtualList({
+		count: contacts.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		paddingStart: LIST_PADDING,
+		paddingEnd: LIST_PADDING - 2,
+		overscan: OVERSCAN,
+		getItemKey: index => contacts[index]?.uuid ?? index
+	})
+
+	return (
+		<div
+			ref={setScrollElement}
+			role="listbox"
+			aria-multiselectable="true"
+			aria-label={ariaLabel}
+			className="flex-1 scrollbar-gutter-stable overflow-y-auto px-2"
+		>
+			<div
+				role="none"
+				className="relative w-full"
+				style={{ height: list.totalSize }}
+			>
+				{list.virtualItems.map(row => {
+					const contact = contacts[row.index]
+
+					if (contact === undefined) {
+						return null
+					}
+
+					const isSelected = selected.has(contact.uuid)
+
+					return (
+						<div
+							key={row.key}
+							role="none"
+							className="absolute top-0 left-0 w-full"
+							style={{ transform: `translateY(${String(row.start)}px)` }}
+						>
+							<ContactRow
+								contact={contact}
+								selected={isSelected}
+								posInSet={row.index + 1}
+								setSize={contacts.length}
+								onToggleSelect={() => {
+									onToggle(contact.uuid)
+								}}
+							>
+								{isSelected ? (
+									<CheckIcon
+										aria-hidden="true"
+										className="size-4 shrink-0 text-primary"
+									/>
+								) : null}
+							</ContactRow>
+						</div>
+					)
+				})}
+			</div>
+		</div>
 	)
 }

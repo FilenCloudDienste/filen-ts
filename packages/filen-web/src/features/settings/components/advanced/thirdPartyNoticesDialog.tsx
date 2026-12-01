@@ -1,7 +1,7 @@
-import { useCallback, useMemo, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import type { DesktopApp } from "@filen/shared/desktop"
 import { ArrowLeftIcon, PackageSearchIcon } from "lucide-react"
 import {
@@ -20,7 +20,6 @@ import { ListFilterInput } from "@/components/listFilterInput"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "@/components/ui/empty"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 export interface ThirdPartyNoticesDialogProps {
 	open: boolean
@@ -65,28 +64,19 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 	const [query, setQuery] = useState("")
 	const [selected, setSelected] = useState<ThirdPartyNotice | null>(null)
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): the virtualizer
-	// re-lays every row when its key function changes, so the filtered list and its key function must
-	// change with the query (and the desktop shell's notices arriving) and nothing else, not on every scroll render.
 	const payload = useThirdPartyNotices(open)
-	const notices = useMemo(() => filterThirdPartyNotices(payload.notices, query), [payload, query])
+	const notices = filterThirdPartyNotices(payload.notices, query)
 	const repositoryHref = noticeRepositoryHref(selected?.repository ?? null)
-	const getItemKey = useCallback(
-		(index: number) => {
+	const list = useVirtualList({
+		count: notices.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		overscan: OVERSCAN,
+		getItemKey: index => {
 			const notice = notices[index]
 
 			return notice === undefined ? index : `${notice.ecosystem}:${notice.name}@${notice.version}`
-		},
-		[notices]
-	)
-
-	const virtualizer = useVirtualizer({
-		count: notices.length,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize: () => ROW_HEIGHT,
-		overscan: OVERSCAN,
-		getItemKey
+		}
 	})
 
 	return (
@@ -127,9 +117,9 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 							>
 								<div
 									className="relative w-full"
-									style={{ height: virtualizer.getTotalSize() }}
+									style={{ height: list.totalSize }}
 								>
-									{virtualizer.getVirtualItems().map(virtualRow => {
+									{list.virtualItems.map(virtualRow => {
 										const notice = notices[virtualRow.index]
 
 										if (!notice) {

@@ -1,12 +1,11 @@
 import { useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { CopyIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { copyText } from "@/lib/copyText"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import type { MetadataField, MetadataSectionData, MetadataTableData } from "@/features/preview/lib/metadataCard.types"
 
 // A field's value as the page draws it; undefined keeps the default text.
@@ -88,10 +87,9 @@ function columnTemplate(columns: number): string {
 // Only the rows in view are mounted, so a torrent's hundred thousand files cost a screenful of nodes.
 function MetadataTable({ table }: { table: MetadataTableData }) {
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: table.rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: OVERSCAN
 	})
@@ -132,9 +130,9 @@ function MetadataTable({ table }: { table: MetadataTableData }) {
 				>
 					<div
 						className="relative w-full"
-						style={{ height: virtualizer.getTotalSize() }}
+						style={{ height: list.totalSize }}
 					>
-						{virtualizer.getVirtualItems().map(virtualRow => {
+						{list.virtualItems.map(virtualRow => {
 							const row = table.rows[virtualRow.index]
 
 							if (row === undefined) {

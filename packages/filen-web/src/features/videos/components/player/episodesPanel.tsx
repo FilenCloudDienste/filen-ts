@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { CheckIcon, XIcon } from "lucide-react"
 import { deriveWatchState, itemKey, type ItemRec, type WatchStateDoc } from "@filen/shared/videos"
 import { cn } from "@filen/shared"
@@ -8,11 +8,10 @@ import { Button } from "@/components/ui/button"
 import { MediaTooltip } from "@/components/media/video/stageButton"
 import { STAGE_POPUP_TONE_CLASS, useRestoreStageFocus } from "@/components/media/video/stageContext"
 import { episodeCode, type WatchItemTarget } from "@/features/videos/lib/player/watchTarget.logic"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // The episodes side sheet: seasons as toggle buttons, the season's episodes as a virtualized list with progress,
-// all from the local index and the watch state already in memory. Picking one plays it on the same element. Only
-// EpisodeRows holds the virtualizer (the React Compiler skips a component that does): the panel and each row compile.
+// all from the local index and the watch state already in memory. Picking one plays it on the same element. EpisodeRows
+// holds the virtualized list, so the renders a scroll causes stay there.
 
 const ROW_HEIGHT = 56
 
@@ -120,25 +119,24 @@ function EpisodeRows({
 	onPick: (target: WatchItemTarget) => void
 }) {
 	const scrollRef = useRef<HTMLDivElement>(null)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollRef.current,
 		estimateSize: () => ROW_HEIGHT,
-		overscan: 6,
-		observeElementOffset: observeElementOffsetFromAttach
+		overscan: 6
 	})
 	const currentIndex = rows.findIndex(episode => episode.key === currentKey)
 
 	// A season without the playing episode starts at its top, not at the previous season's offset.
 	useEffect(() => {
 		if (currentIndex >= 0) {
-			virtualizer.scrollToIndex(currentIndex, { align: "center" })
+			list.handle.scrollToIndex(currentIndex, { align: "center" })
 		} else if (scrollRef.current !== null) {
 			scrollRef.current.scrollTop = 0
 		}
 
 		panelRef.current?.querySelector<HTMLElement>("[aria-current='true'], [aria-pressed='true']")?.focus({ preventScroll: true })
-	}, [season, currentIndex, virtualizer, panelRef])
+	}, [season, currentIndex, list.handle, panelRef])
 
 	return (
 		<div
@@ -147,9 +145,9 @@ function EpisodeRows({
 		>
 			<ul
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => {
+				{list.virtualItems.map(row => {
 					const episode = rows[row.index]
 
 					return episode === undefined ? null : (

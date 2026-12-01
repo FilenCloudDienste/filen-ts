@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
-import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList } from "@/lib/virtualList"
 import { cn } from "@filen/shared"
 import type { Contact, ContactFile, ContactValue } from "@filen/shared/contactFile"
 import { codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
@@ -12,7 +13,6 @@ import { PreviewErrorState, PreviewLoading } from "@/features/preview/components
 import type { MetadataField, MetadataSectionData } from "@/features/preview/lib/metadataCard.types"
 import { readContactFile } from "@/features/preview/lib/textFamilyClient"
 import { useTextFamilyReading } from "@/features/preview/hooks/useTextFamilyReading"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { clampListboxIndex, listboxKeyTarget, listboxPageStep } from "@/features/drive/lib/listbox"
 import { withActiveRow } from "@/features/videos/lib/videoGrid.logic"
 
@@ -74,10 +74,9 @@ function ContactList({ file, selected, onSelect }: { file: ContactFile; selected
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const count = file.contacts.length
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: 8,
 		// The selected option stays mounted, so the list keeps its tab stop when scrolled away from it.
@@ -117,7 +116,7 @@ function ContactList({ file, selected, onSelect }: { file: ContactFile; selected
 
 		const next = clampListboxIndex(target, count)
 
-		virtualizer.scrollToIndex(next)
+		list.handle.scrollToIndex(next)
 
 		// A key that keeps the selection commits no render, so a pending focus would fire on some later, unrelated render.
 		if (next === selected) {
@@ -145,9 +144,9 @@ function ContactList({ file, selected, onSelect }: { file: ContactFile; selected
 			>
 				<div
 					className="relative w-full"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
-					{virtualizer.getVirtualItems().map(virtualRow => {
+					{list.virtualItems.map(virtualRow => {
 						const contact = file.contacts[virtualRow.index]
 
 						if (contact === undefined) {

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import type { EventDescriber, EventListRow } from "@/features/settings/lib/eventModel"
 import type { EventEntry } from "@/features/settings/lib/eventsPagination"
 import {
@@ -12,7 +12,6 @@ import {
 import { EventRow } from "@/features/settings/components/events/eventRow"
 import { EventDayHeader } from "@/features/settings/components/events/eventDayHeader"
 import { SettingsPanel } from "@/features/settings/components/settingsLayout"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 const OVERSCAN = 10
 // The log is newest first: older pages load once the reader nears the bottom.
@@ -38,9 +37,7 @@ function nearEnd(element: HTMLElement): boolean {
 	return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range
-// change while scrolling; split out so EventsList compiles and those renders stay here. Memoized by hand.
-// The pinned day header is one overlay at the top of the panel, its day and push read from the fixed row
+// Owns the virtualized list, so the renders a scroll causes stay here rather than reaching EventsList. The pinned day header is one overlay at the top of the panel, its day and push read from the fixed row
 // heights on scroll rather than from per-row sticky positioning, which absolute rows can't use.
 export function EventsTimeline({
 	rows,
@@ -57,22 +54,24 @@ export function EventsTimeline({
 	const { t } = useTranslation("settings")
 	const overlayRef = useRef<HTMLDivElement>(null)
 	const [pinnedIndex, setPinnedIndex] = useState(0)
-	const layout = useMemo(() => dayHeaderLayout(rows), [rows])
-	// The virtualizer re-lays every row when its key function changes, so it changes with the rows only.
-	const getItemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows])
-	const estimateSize = useCallback((index: number) => (rows[index]?.type === "day" ? DAY_HEADER_HEIGHT : EVENT_ROW_HEIGHT), [rows])
-
-	const virtualizer = useVirtualizer({
+	const layout = dayHeaderLayout(rows)
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize,
+		estimateSize: index => (rows[index]?.type === "day" ? DAY_HEADER_HEIGHT : EVENT_ROW_HEIGHT),
 		overscan: OVERSCAN,
-		getItemKey
+		getItemKey: index => rows[index]?.key ?? index
 	})
 
-	const syncPinned = useCallback(
-		(element: HTMLElement) => {
+	// The pinned header follows the panel's scroll position, read on each scroll and whenever the rows change.
+	useLayoutEffect(() => {
+		if (scrollElement === null) {
+			return
+		}
+
+		const element = scrollElement
+
+		function syncPinned(): void {
 			const { index, push } = stickyDayHeaderAt(layout, element.scrollTop)
 
 			if (overlayRef.current !== null) {
@@ -80,15 +79,15 @@ export function EventsTimeline({
 			}
 
 			setPinnedIndex(index)
-		},
-		[layout]
-	)
-
-	useLayoutEffect(() => {
-		if (scrollElement !== null) {
-			syncPinned(scrollElement)
 		}
-	}, [scrollElement, syncPinned])
+
+		syncPinned()
+		element.addEventListener("scroll", syncPinned, { passive: true })
+
+		return () => {
+			element.removeEventListener("scroll", syncPinned)
+		}
+	}, [scrollElement, layout])
 
 	// Rows that leave the panel unfilled (a narrow filter, a short page) load the next page right away.
 	useEffect(() => {
@@ -108,8 +107,6 @@ export function EventsTimeline({
 			aria-label={t("settingsSectionEvents")}
 			className="min-h-0 w-full scroll-pt-8 scrollbar-gutter-stable overflow-y-auto px-1.5 pb-1.5"
 			onScroll={event => {
-				syncPinned(event.currentTarget)
-
 				if (nearEnd(event.currentTarget)) {
 					onNearEnd("scroll")
 				}
@@ -130,9 +127,9 @@ export function EventsTimeline({
 			</div>
 			<div
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(virtualRow => {
+				{list.virtualItems.map(virtualRow => {
 					const row = rows[virtualRow.index]
 
 					if (row === undefined) {

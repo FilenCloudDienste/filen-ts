@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Trash2, X, AlertCircle } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { audioEngine } from "@/features/audio/lib/audioEngine"
 import { clearQueueWithUndo } from "@/features/audio/lib/queueActions"
 import { useAudioStore, useAudioQueue } from "@/features/audio/store/useAudioStore"
@@ -15,7 +15,6 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { LazyTooltip } from "@/components/lazyTooltip"
 import { Spinner } from "@/components/ui/spinner"
 import { useCoarsePointer } from "@/features/office/components/ribbon/phoneMedia"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { cn } from "@filen/shared"
 
 // Row heights pinned on the row itself (h-8, and h-11 where the remove button grows to a touch target), so the
@@ -87,39 +86,34 @@ function QueueList({
 	coverUrlsByUuid: Readonly<Record<string, string>>
 	removeLabel: string
 }) {
-	// Kept out of the React Compiler: the virtualizer is one mutable instance, so row JSX memoized on it
-	// would go stale on scroll. QueueRow and QueueTrackTitle still compile.
-	"use no memo"
-
 	const listRef = useRef<HTMLUListElement>(null)
 	const coarse = useCoarsePointer()
 	const rowHeight = coarse ? COARSE_ROW_HEIGHT : ROW_HEIGHT
 	// The track playing when the popover opened (the panel mounts on open): scrolled to once, not on every
 	// track change, so a reader scrolling the queue is left where they are.
 	const [openIndex] = useState(currentIndex)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: queue.length,
 		getScrollElement: () => listRef.current,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => rowHeight,
 		overscan: ROW_OVERSCAN,
 		initialRect: { width: 0, height: INITIAL_VIEWPORT_HEIGHT }
 	})
-	const virtualRows = virtualizer.getVirtualItems()
+	const virtualRows = list.virtualItems
 	const firstRow = virtualRows.at(0)
 	const lastRow = virtualRows.at(-1)
 
 	// After mount: the popover has no size on its first pass, so this runs once the list is attached.
 	useEffect(() => {
-		if (openIndex < virtualizer.options.count) {
-			virtualizer.scrollToIndex(openIndex, { align: "center" })
+		if (openIndex < list.handle.options.count) {
+			list.handle.scrollToIndex(openIndex, { align: "center" })
 		}
-	}, [openIndex, virtualizer])
+	}, [openIndex, list.handle])
 
 	// The pointer type can change under a hybrid device: re-lay the rows at the new height.
 	useEffect(() => {
-		virtualizer.measure()
-	}, [rowHeight, virtualizer])
+		list.handle.measure()
+	}, [rowHeight, list.handle])
 
 	return (
 		<ul
@@ -127,7 +121,7 @@ function QueueList({
 			className="-mx-1 min-h-0 scrollbar-gutter-stable overflow-y-auto"
 			style={{
 				paddingTop: firstRow?.start ?? 0,
-				paddingBottom: lastRow !== undefined ? virtualizer.getTotalSize() - lastRow.end : 0
+				paddingBottom: lastRow !== undefined ? list.totalSize - lastRow.end : 0
 			}}
 		>
 			{virtualRows.map(virtualRow => {

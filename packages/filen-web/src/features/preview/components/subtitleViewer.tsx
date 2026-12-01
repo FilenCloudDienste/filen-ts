@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { asDirectoryOrFile } from "@/features/drive/lib/item"
 import { SUBTITLE_TABLE_MAX_BYTES, codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
 import { RenderedSourceViewer, type RenderedSource } from "@/features/preview/components/renderedSourceViewer"
@@ -16,7 +16,6 @@ import {
 	type SubtitleReading
 } from "@/features/preview/lib/subtitleCues.logic"
 import { encodingShortName } from "@/features/preview/lib/textFile"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { Input } from "@/components/ui/input"
 import { log } from "@/lib/log"
 
@@ -56,10 +55,9 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const count = matches === null ? cues.texts.length : matches.length
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_ESTIMATE,
 		overscan: OVERSCAN
 	})
@@ -102,9 +100,9 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 			>
 				<div
 					className="relative w-full"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
-					{virtualizer.getVirtualItems().map(virtualRow => {
+					{list.virtualItems.map(virtualRow => {
 						const index = matches === null ? virtualRow.index : (matches[virtualRow.index] ?? 0)
 						const start = cues.starts[index] ?? 0
 						const end = cues.ends[index] ?? 0
@@ -112,7 +110,7 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 						return (
 							<div
 								key={virtualRow.key}
-								ref={virtualizer.measureElement}
+								ref={list.handle.measureElement}
 								data-index={virtualRow.index}
 								role="row"
 								aria-rowindex={virtualRow.index + 2}

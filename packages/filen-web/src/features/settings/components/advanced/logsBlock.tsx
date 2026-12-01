@@ -3,14 +3,15 @@ import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { RotateCwIcon } from "lucide-react"
 import { log, type LogEntry } from "@/lib/log"
-import { collectLogs, logsExportFilename, logsExportText } from "@/features/settings/lib/logs"
+import { collectLogs, formatLogEntry, logsExportFilename, logsExportText } from "@/features/settings/lib/logs"
 import { buildLabel } from "@/lib/buildId"
 import { sdkApi } from "@/lib/sdk/client"
 import { storage } from "@/lib/storage/adapter"
 import { downloadTextFile } from "@/features/settings/lib/downloadTextFile"
 import { Button } from "@/components/ui/button"
-import { LogsList } from "@/features/settings/components/advanced/logsList"
 import { SettingsBlock } from "@/features/settings/components/settingsLayout"
+import { useVirtualList } from "@/lib/virtualList"
+import { cn } from "@filen/shared"
 
 // Renders this tab's ring merged with the SDK worker's, the db worker's and the service worker's (collectLogs, see
 // features/settings/lib/logs.ts). The page's own entries show at once; the pull fills in the rest. No live
@@ -81,4 +82,60 @@ function LogsBlock() {
 	)
 }
 
-export { LogsBlock }
+export { LogsBlock, LogsList }
+
+// text-xs's line height: every entry is one truncated line.
+const ROW_HEIGHT = 16
+// The panel's vertical p-3, kept in the virtualizer's coordinates so the window lines up with what is drawn.
+const PANEL_PADDING = 12
+const OVERSCAN = 20
+
+const LEVEL_CLASS: Record<string, string> = {
+	debug: "text-muted-foreground",
+	info: "text-foreground",
+	warn: "text-yellow-500",
+	error: "text-destructive"
+}
+
+// Every realm's ring merged runs to a few thousand lines, drawn as a window over fixed-height rows.
+function LogsList({ entries }: { entries: readonly LogEntry[] }) {
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const list = useVirtualList({
+		count: entries.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		paddingStart: PANEL_PADDING,
+		paddingEnd: PANEL_PADDING,
+		overscan: OVERSCAN
+	})
+
+	return (
+		<div
+			ref={setScrollElement}
+			className="max-h-72 scrollbar-gutter-stable overflow-y-auto rounded-2xl bg-muted/40 px-3 font-mono text-xs"
+		>
+			<div
+				className="relative w-full"
+				style={{ height: list.totalSize }}
+			>
+				{list.virtualItems.map(row => {
+					const entry = entries[row.index]
+
+					if (entry === undefined) {
+						return null
+					}
+
+					return (
+						<p
+							key={row.key}
+							className={cn("absolute top-0 left-0 w-full truncate", LEVEL_CLASS[entry.level] ?? "text-foreground")}
+							style={{ height: ROW_HEIGHT, transform: `translateY(${String(row.start)}px)` }}
+						>
+							{formatLogEntry(entry)}
+						</p>
+					)
+				})}
+			</div>
+		</div>
+	)
+}

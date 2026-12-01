@@ -1,7 +1,7 @@
-import { useCallback, useMemo, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, FolderSearchIcon, RotateCcwIcon, TriangleAlertIcon } from "lucide-react"
 import {
 	cn,
@@ -30,7 +30,6 @@ import { canRetryExtract } from "@/features/drive/lib/archiveJobs.logic"
 import { retryFailedExtract } from "@/features/drive/lib/archiveJobs"
 import { defaultRevealDeps, runOpenContainingDirectory } from "@/features/drive/lib/reveal"
 import type { ErrorDTO } from "@/lib/sdk/errors"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { MiddleEllipsis } from "@/components/middleEllipsis"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
@@ -122,35 +121,23 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 	const { t: tTransfers } = useTranslation("transfers")
 	const navigate = useNavigate()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): sections are built
-	// once per job object, flattened once per toggle, and the virtualizer's callbacks change only with them.
-	const sections = useMemo(() => reportSections(job), [job])
+	const sections = reportSections(job)
 	const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => defaultCollapsedSections(sections))
-	const lines = useMemo(() => flattenReportSections(sections, collapsed), [sections, collapsed])
-	const getItemKey = useCallback(
-		(index: number) => {
-			const line = lines[index]
-
-			return line === undefined ? index : lineKey(line)
-		},
-		[lines]
-	)
-	const estimateSize = useCallback(
-		(index: number) => {
+	const lines = flattenReportSections(sections, collapsed)
+	const list = useVirtualList({
+		count: lines.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: index => {
 			const line = lines[index]
 
 			return line === undefined ? 0 : lineHeight(line)
 		},
-		[lines]
-	)
-
-	const virtualizer = useVirtualizer({
-		count: lines.length,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize,
 		overscan: OVERSCAN,
-		getItemKey
+		getItemKey: index => {
+			const line = lines[index]
+
+			return line === undefined ? index : lineKey(line)
+		}
 	})
 
 	const title = reportTitle(job)
@@ -159,7 +146,7 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 	const retryable = job.kind === "extract" && canRetryExtract(job)
 	const misleading = sections.some(section => section.kind === "misleadingNames")
 
-	const toggle = useCallback((key: string) => {
+	function toggle(key: string): void {
 		setCollapsed(previous => {
 			const next = new Set(previous)
 
@@ -169,9 +156,9 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 
 			return next
 		})
-	}, [])
+	}
 	// A new job takes over the failures, and its card the place of this one's.
-	const retryFailed = useCallback(() => {
+	function retryFailed(): void {
 		const retryJobId = retryFailedExtract(job.id)
 
 		if (retryJobId === null) {
@@ -181,7 +168,7 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 		onClose()
 		hideJobToast(job.id)
 		showJobToast(retryJobId)
-	}, [job.id, onClose])
+	}
 
 	return (
 		<>
@@ -209,9 +196,9 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 			>
 				<div
 					className="relative w-full"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
-					{virtualizer.getVirtualItems().map(virtualRow => {
+					{list.virtualItems.map(virtualRow => {
 						const line = lines[virtualRow.index]
 
 						if (line === undefined) {

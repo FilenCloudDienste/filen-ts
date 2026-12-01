@@ -1,12 +1,11 @@
 import { useEffect, useEffectEvent, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, CopyIcon } from "lucide-react"
 import { cn, formatBytes } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { LazyTooltip } from "@/components/lazyTooltip"
 import { copyText, copyTextLater } from "@/lib/copyText"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import type { DicomTagLevel, DicomTagRow } from "@/features/preview/lib/dicom/protocol"
 
 const ROW_HEIGHT = 44
@@ -60,7 +59,6 @@ function TagValue({ row }: { row: DicomTagRow }) {
 
 // The file's tags, as the worker names and reads them, one level at a time: sequences and items collapsed until opened,
 // a window of rows drawn however many there are. One value at a time is copied, whole even when its row shows it cut.
-// Its own file, as useVirtualizer opts it out of the React Compiler.
 export function DicomTagTree({
 	load,
 	loadValue
@@ -94,10 +92,9 @@ export function DicomTagTree({
 	}, [])
 
 	const rows = visibleRows(levels, expanded, [])
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: OVERSCAN,
 		getItemKey: index => rows[index]?.key ?? index
@@ -128,9 +125,9 @@ export function DicomTagTree({
 			<ul
 				role="none"
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(item => {
+				{list.virtualItems.map(item => {
 					const shown = rows[item.index]
 
 					if (shown === undefined) return null

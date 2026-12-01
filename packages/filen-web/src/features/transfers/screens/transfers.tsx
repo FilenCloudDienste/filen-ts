@@ -1,16 +1,9 @@
-import {
-	useCallback,
-	useLayoutEffect,
-	useRef,
-	useState,
-	type FocusEvent as ReactFocusEvent,
-	type KeyboardEvent as ReactKeyboardEvent
-} from "react"
+import { useLayoutEffect, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import type { Options } from "react-hotkeys-hook"
 import { useTranslation } from "react-i18next"
 import { useShallow } from "zustand/shallow"
 import { useNavigate } from "@tanstack/react-router"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ArrowDownUpIcon, BrushCleaningIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react"
 import { formatBytesPerSecond } from "@filen/shared"
 import {
@@ -71,7 +64,6 @@ import { Kbd } from "@/lib/keymap/kbd"
 import { KeyTooltip } from "@/lib/keymap/kbdHints"
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { isDesktopApp } from "@/lib/desktop"
 import { NeedsAttention } from "@/features/openInApp/components/needsAttention"
 
@@ -398,14 +390,13 @@ function TransfersList({
 
 	useGroupMoves(scrollRef)
 
-	const virtualizer = useVirtualizer({
+	const virtualList = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: index => (headings.includes(index) ? SECTION_HEADING_HEIGHT : ROW_STRIDE),
 		overscan: LIST_OVERSCAN
 	})
-	const virtualItems = virtualizer.getVirtualItems()
+	const virtualItems = virtualList.virtualItems
 	const first = virtualItems[0]?.index ?? 0
 	const last = virtualItems.at(-1)?.index ?? -1
 
@@ -429,9 +420,8 @@ function TransfersList({
 
 	// Roving cursor: the one row in the Tab order, tracked by id so a row settling (and moving to the finished
 	// section) keeps it, and by its last index for when that row is removed.
-	const [cursorId, setCursorId] = useState<string | null>(null)
-	const cursorIndexRef = useRef(0)
-	const cursorIndex = resolveCursorIndex(cursorId, rowIds, cursorIndexRef.current)
+	const [cursor, setCursor] = useState<{ id: string | null; index: number }>({ id: null, index: 0 })
+	const cursorIndex = resolveCursorIndex(cursor.id, rowIds, cursor.index)
 	const tabStopId = rowIds[cursorIndex]
 	// A row the cursor moved to that the virtualizer has yet to mount, focused once it has.
 	const pendingFocusRef = useRef<string | null>(null)
@@ -460,10 +450,9 @@ function TransfersList({
 			return
 		}
 
-		cursorIndexRef.current = index
-		setCursorId(id)
+		setCursor({ id, index })
 		pendingFocusRef.current = id
-		virtualizer.scrollToIndex(rowRunIndex[index] ?? 0)
+		virtualList.handle.scrollToIndex(rowRunIndex[index] ?? 0)
 		focusPending()
 	}
 
@@ -488,8 +477,7 @@ function TransfersList({
 		const index = id === null ? -1 : rowIds.indexOf(id)
 
 		if (id !== null && index !== -1) {
-			cursorIndexRef.current = index
-			setCursorId(id)
+			setCursor({ id, index })
 		}
 	}
 
@@ -532,8 +520,7 @@ function TransfersList({
 				const neighbour = rowIds[index + 1] ?? rowIds[index - 1]
 
 				pendingFocusRef.current = neighbour ?? null
-				cursorIndexRef.current = index
-				setCursorId(neighbour ?? null)
+				setCursor({ id: neighbour ?? null, index })
 				useTransfersStore.getState().remove(row.transfer.id)
 				pruneSettledDriveJobs()
 			}
@@ -568,26 +555,23 @@ function TransfersList({
 		ROW_KEYS
 	)
 	// One ref for the scroller: the virtualizer reads it, and the row keys listen on it.
-	const setScroller = useCallback(
-		(element: HTMLDivElement | null) => {
-			setScrollElement(element)
-			scrollRef.current = element
+	const setScroller = (element: HTMLDivElement | null) => {
+		setScrollElement(element)
+		scrollRef.current = element
 
-			const releases = [pauseRef(element), cancelRef(element), revealRef(element), detailsRef(element)]
+		const releases = [pauseRef(element), cancelRef(element), revealRef(element), detailsRef(element)]
 
-			return () => {
-				setScrollElement(null)
-				scrollRef.current = null
+		return () => {
+			setScrollElement(null)
+			scrollRef.current = null
 
-				for (const release of releases) {
-					if (typeof release === "function") {
-						release()
-					}
+			for (const release of releases) {
+				if (typeof release === "function") {
+					release()
 				}
 			}
-		},
-		[pauseRef, cancelRef, revealRef, detailsRef]
-	)
+		}
+	}
 
 	return (
 		<div

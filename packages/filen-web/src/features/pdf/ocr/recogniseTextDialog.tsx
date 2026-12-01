@@ -1,5 +1,5 @@
 import { useId, useState } from "react"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { useTranslation } from "react-i18next"
 import { formatBytes } from "@filen/shared"
 import { Button } from "@/components/ui/button"
@@ -19,7 +19,6 @@ import {
 	type OcrPageState,
 	type OcrPagesForm
 } from "@/features/pdf/ocr/recogniseText.logic"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 export interface RecogniseTextDialogProps {
 	pageCount: number
@@ -63,17 +62,14 @@ const PAGE_ROW_HEIGHT = 28
 const PAGE_ROW_DIVIDER = 1
 
 // A scan of a thousand pages lists a thousand rows, each re-rendered as its page progresses: a window over fixed-height
-// rows. Its own component, as useVirtualizer opts its host out of the React Compiler.
+// rows. Its own component, so a scroll step re-renders only this.
 function PageRows({ pages }: { pages: readonly OcrPageState[] }) {
-	"use no memo"
-
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	// divide-y's hairline: below every row but the last, inside its box.
 	const rowHeight = (index: number): number => PAGE_ROW_HEIGHT + (index < pages.length - 1 ? PAGE_ROW_DIVIDER : 0)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: pages.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: rowHeight,
 		overscan: 10,
 		getItemKey: index => pages[index]?.page ?? index
@@ -86,9 +82,9 @@ function PageRows({ pages }: { pages: readonly OcrPageState[] }) {
 		>
 			<ul
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => {
+				{list.virtualItems.map(row => {
 					const state = pages[row.index]
 
 					return state === undefined ? null : (

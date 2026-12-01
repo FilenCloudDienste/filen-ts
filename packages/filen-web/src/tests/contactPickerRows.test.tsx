@@ -5,7 +5,7 @@ import { createElement } from "react"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { Contact } from "@filen/sdk-rs"
 import "@/lib/i18n"
-import { ContactPickerRows } from "@/features/contacts/components/contactPickerRows"
+import { ContactPickerRows } from "@/features/contacts/components/contactPickerList"
 import { testUuid } from "@/tests/support/uuid"
 import { stubElementSize } from "@/tests/stubElementSize"
 

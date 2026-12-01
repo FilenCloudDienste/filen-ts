@@ -1,9 +1,8 @@
-import { useCallback, useMemo, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ArrowRightIcon, ChevronRightIcon, FileIcon, FolderClosedIcon, FolderPlusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import type { AssistantKey } from "@/lib/i18n"
 import type { AssistantBatchPlan, AssistantBatchSkipReason } from "@/features/assistant/types"
 import { batchChangeCount } from "@/features/assistant/components/assistant.logic"
@@ -196,8 +195,7 @@ function RowContent({ row, onToggle }: { row: Row; onToggle: (directory: string)
 }
 
 // A batch card's plan: the summary line, then every change as a window over fixed-height rows, so a plan of 500
-// files draws what is in view. A sort's groups open and close. Its own file, as useVirtualizer opts it out of the
-// React Compiler (the card stays compiled).
+// files draws what is in view. A sort's groups open and close.
 export function AssistantBatchPlanList({ plan }: { plan: AssistantBatchPlan }) {
 	const { t } = useTranslation("assistant")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
@@ -209,25 +207,19 @@ export function AssistantBatchPlanList({ plan }: { plan: AssistantBatchPlan }) {
 					: []
 			)
 	)
-	const list = useMemo(() => rows(plan, open), [plan, open])
-	// Memoized by hand: the virtualizer re-lays every row when its key function changes, so it changes with the rows.
-	const getItemKey = useCallback(
-		(index: number) => {
-			const row = list[index]
+	const planRows = rows(plan, open)
+	const list = useVirtualList({
+		count: planRows.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		overscan: OVERSCAN,
+		getItemKey: index => {
+			const row = planRows[index]
 
 			return row === undefined
 				? index
 				: `${String(index)}:${row.kind === "group" ? row.directory : row.kind === "skip" ? row.name : row.from}`
-		},
-		[list]
-	)
-	const virtualizer = useVirtualizer({
-		count: list.length,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize: () => ROW_HEIGHT,
-		overscan: OVERSCAN,
-		getItemKey
+		}
 	})
 
 	function toggle(directory: string): void {
@@ -252,10 +244,10 @@ export function AssistantBatchPlanList({ plan }: { plan: AssistantBatchPlan }) {
 				<ul
 					aria-label={t("assistantProposalChanges")}
 					className="relative w-full"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
-					{virtualizer.getVirtualItems().map(item => {
-						const row = list[item.index]
+					{list.virtualItems.map(item => {
+						const row = planRows[item.index]
 
 						if (row === undefined) {
 							return null

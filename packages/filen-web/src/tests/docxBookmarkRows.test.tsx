@@ -3,7 +3,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
-import { DocxBookmarkRows } from "@/features/preview/components/docxBookmarkRows"
+import { DocxBookmarkRows } from "@/features/preview/components/docxInsertDialogs"
 import { stubElementSize } from "@/tests/stubElementSize"
 
 const COUNT = 3_000

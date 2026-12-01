@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { cleanup, render } from "@testing-library/react"
 import { createElement } from "react"
 import type { LogEntry } from "@/lib/log"
-import { LogsList } from "@/features/settings/components/advanced/logsList"
+import { LogsList } from "@/features/settings/components/advanced/logsBlock"
 import { stubElementSize } from "@/tests/stubElementSize"
 
 let restore: () => void = () => undefined

@@ -1,7 +1,7 @@
 import { useContext, useEffect, useEffectEvent, useState } from "react"
 import { useTranslation } from "react-i18next"
 import * as Comlink from "comlink"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ArrowLeftIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { EmailViewer } from "@/features/preview/components/emailViewer"
@@ -17,7 +17,6 @@ import { bytesOrigin } from "@/lib/sdk/byteOrigin"
 import { originServesRanges } from "@/features/drive/lib/preview.logic"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { formatDateTime } from "@/lib/formatDate"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { log } from "@/lib/log"
 import { settleGuard } from "@/lib/workers/settleGuard"
 import { Button } from "@/components/ui/button"
@@ -197,14 +196,13 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 	// While a query is active the list is its matches, in file order.
 	const shown = search === null ? count.count : search.matches.length
 	const messageAt = (row: number): number => (search === null ? row : (search.matches[row] ?? -1))
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: shown,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: OVERSCAN
 	})
-	const range = virtualizer.getVirtualItems()
+	const range = list.virtualItems
 	const first = range[0]?.index ?? 0
 	const last = range.at(-1)?.index ?? 0
 	// Messages wanted found: the rows in view and SCAN_AHEAD beyond.
@@ -346,7 +344,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 	}
 	// Brings row `row` into view and focuses it once it is laid out.
 	const focusRow = (row: number): void => {
-		virtualizer.scrollToIndex(row)
+		list.handle.scrollToIndex(row)
 		requestAnimationFrame(() => {
 			scrollElement?.querySelector<HTMLElement>(`[data-row="${String(row)}"] button`)?.focus()
 		})
@@ -493,7 +491,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 				>
 					<div
 						className="relative w-full"
-						style={{ height: virtualizer.getTotalSize() }}
+						style={{ height: list.totalSize }}
 					>
 						{range.map(entry => {
 							const index = messageAt(entry.index)
