@@ -214,26 +214,13 @@ function isDirectoryGone(dto: ErrorDTO): boolean {
 	return dto.kind === "FolderNotFound" || (dto.species === "plain" && dto.message.startsWith(DIRECTORY_NOT_FOUND_PREFIX))
 }
 
-// A reconnect's refetch silently cancels a read under way to start its own, and query-core moves only the
-// cancelled read's starter on to the new one: a lookup that joined it asks again, which joins the new read.
-const MAX_REJOINS = 3
-
-async function readRows(params: DriveListingParams, rejoins = 0): Promise<DriveItem[]> {
-	try {
-		return await queryNow(driveListingQueryOptions(params.variant, params.uuid))
-	} catch (e) {
-		if (e instanceof CancelledError && e.silent === true && rejoins < MAX_REJOINS) {
-			return readRows(params, rejoins + 1)
-		}
-
-		throw e
-	}
-}
-
-// A listing's rows, read cache-first. null once its directory is gone, and with it everything it held.
+// A listing's rows, read cache-first. null once its directory is gone, and with it everything it held. A
+// lookup that joined a read a reconnect's refetch silently cancels goes on to that refetch (query-core hands
+// every caller of the cancelled read the one that replaced it); a read cancelled with no replacement, as
+// logout's wipe removes the query, rejects.
 async function listingRows(params: DriveListingParams): Promise<ListingRows | null> {
 	try {
-		return indexRows(await readRows(params))
+		return indexRows(await queryNow(driveListingQueryOptions(params.variant, params.uuid)))
 	} catch (e) {
 		if (isDirectoryGone(asErrorDTO(e))) {
 			return null
