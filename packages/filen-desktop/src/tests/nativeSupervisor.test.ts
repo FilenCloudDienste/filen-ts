@@ -743,6 +743,28 @@ describe("createNativeSupervisor", () => {
 		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
 	})
 
+	it("an idle stop held by a sign-out whose clear failed comes again once released", async () => {
+		const { supervisor, deps, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+
+		const result = supervisor.call("listPairs", {})
+
+		await settle()
+		ready(last())
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: [] })
+		await result
+		await settle()
+		supervisor.signingOut(true)
+		await settle(IDLE_STOP_MS)
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+
+		supervisor.signingOut(false)
+		await settle(IDLE_STOP_MS)
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+	})
+
 	it("a sign-out's call with no host running answers unavailable and starts none", async () => {
 		const { supervisor, vault, forks } = harness()
 

@@ -721,6 +721,11 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		},
 		signingOut: on => {
 			signingOut = on
+
+			// An idle stop that fired during the hold left the host up: decided again.
+			if (!on) {
+				ensure("sign-out released")
+			}
 		},
 		signedOut: () => {
 			clearTimeout(sessionTimer)
