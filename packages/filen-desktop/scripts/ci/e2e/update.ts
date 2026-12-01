@@ -570,26 +570,6 @@ export async function runUpdate({
 			closeSync(fd)
 		}
 
-		await updateLaunch?.started()
-
-		// The override must be provably in effect early; otherwise the app polls the real feed for the whole timeout.
-		if (pin !== null && !pin.hasE2eHook) {
-			await waitFor(`${fromVersion}'s updater to ask the local feed`, START_TIMEOUT_MS, () =>
-				served.server.requests.some(request => request.path === target.manifest) ? true : null
-			)
-		} else if (legacy) {
-			await waitFor(`${fromVersion} to log its E2E updater banner`, START_TIMEOUT_MS, () =>
-				logHas(legacyLog, LEGACY_E2E_BANNER) ? true : null
-			)
-		} else {
-			await waitFor(`${fromVersion} to start`, START_TIMEOUT_MS, () =>
-				logSince(target, mark).includes(` INFO Filen ${fromVersion} starting (`) ? true : null
-			)
-			await waitFor(`${fromVersion} to take the test feed`, START_TIMEOUT_MS, () =>
-				logSince(target, mark).includes(TEST_FEED_LOG) ? true : null
-			)
-		}
-
 		// The old app running, or already gone because its updater fetched the whole update and quit to install it (a
 		// fast start, as when nothing but the updater runs, can get there before the first look). Each look is kept for
 		// the failure.
@@ -610,13 +590,38 @@ export async function runUpdate({
 
 			return seen
 		}
-		const before = await waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, () => {
-			look()
+		const oldProcesses = () =>
+			waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, () => {
+				look()
 
-			const found = processesAt(from)
+				const found = processesAt(from)
 
-			return found.length > 0 ? found : fetched() ? [] : null
-		}).catch((error: unknown) => fail(`${errorMessage(error)}; last seen: ${seen}`))
+				return found.length > 0 ? found : fetched() ? [] : null
+			}).catch((error: unknown) => fail(`${errorMessage(error)}; last seen: ${seen}`))
+		// A chain's hooked launch may start the install itself (P18's Restart now), after which N runs from the same path
+		// (an AppImage): N-1's main process is taken before the hook runs.
+		const hookedBefore = hooks?.updateLaunch === undefined ? null : await oldProcesses()
+		await updateLaunch?.started()
+
+		// The override must be provably in effect early; otherwise the app polls the real feed for the whole timeout.
+		if (pin !== null && !pin.hasE2eHook) {
+			await waitFor(`${fromVersion}'s updater to ask the local feed`, START_TIMEOUT_MS, () =>
+				served.server.requests.some(request => request.path === target.manifest) ? true : null
+			)
+		} else if (legacy) {
+			await waitFor(`${fromVersion} to log its E2E updater banner`, START_TIMEOUT_MS, () =>
+				logHas(legacyLog, LEGACY_E2E_BANNER) ? true : null
+			)
+		} else {
+			await waitFor(`${fromVersion} to start`, START_TIMEOUT_MS, () =>
+				logSince(target, mark).includes(` INFO Filen ${fromVersion} starting (`) ? true : null
+			)
+			await waitFor(`${fromVersion} to take the test feed`, START_TIMEOUT_MS, () =>
+				logSince(target, mark).includes(TEST_FEED_LOG) ? true : null
+			)
+		}
+
+		const before = hookedBefore ?? (await oldProcesses())
 		const userDataBefore = readdirSync(target.userData).sort()
 
 		console.log(
