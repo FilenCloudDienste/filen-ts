@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
 import { MANIFEST_TOP_LINE as topLine, manifestLines, unquoteManifestScalar as unquote } from "../../filen-shared/src/manifestLines.ts"
-import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
+import { compareStableVersions, withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
@@ -265,26 +265,6 @@ export type RolloutMode = "percentage" | "pause" | "rollback"
 
 const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/
 
-// Negative when a is older than b, compared numerically per part (4.0.9 is older than 4.0.10).
-function compareVersions(a: string, b: string): number {
-	const left = stableVersion.exec(a)
-	const right = stableVersion.exec(b)
-
-	if (!left || !right) {
-		return Number.NaN
-	}
-
-	for (let part = 1; part <= 3; part++) {
-		const difference = Number(left[part]) - Number(right[part])
-
-		if (difference !== 0) {
-			return difference
-		}
-	}
-
-	return 0
-}
-
 /**
  * Why a rollout must not touch the feed, or null. Every local manifest must be `version`; the live copy of each must
  * serve it (percentage, pause) or something strictly newer (rollback, which re-points to an older stored release).
@@ -313,7 +293,7 @@ export function rolloutRefusal(mode: RolloutMode, version: string, local: readon
 	for (const feed of live) {
 		const served = feed.top.get("version") ?? "missing"
 
-		if (mode === "rollback" && !(compareVersions(version, served) < 0)) {
+		if (mode === "rollback" && !(compareStableVersions(version, served) < 0)) {
 			return `the live feed serves ${served}; a rollback needs a version older than it, got ${version}`
 		}
 

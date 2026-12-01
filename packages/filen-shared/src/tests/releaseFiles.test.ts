@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { isObjectName, withVersionedFileUrls } from "@filen/shared/releaseFiles"
+import { compareStableVersions, isObjectName, withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 
 const manifest = [
@@ -96,5 +96,19 @@ describe("withVersionedFileUrls", () => {
 	it("refuses a version that is not one path segment", () => {
 		expect(() => withVersionedFileUrls(manifest, "../x")).toThrow('Invalid release version: "../x"')
 		expect(() => withVersionedFileUrls(manifest, "")).toThrow("Invalid release version")
+	})
+})
+
+describe("compareStableVersions", () => {
+	it("orders each part numerically", () => {
+		expect(compareStableVersions("4.0.9", "4.0.10")).toBeLessThan(0)
+		expect(compareStableVersions("4.10.0", "4.9.9")).toBeGreaterThan(0)
+		expect(compareStableVersions("10.0.0", "9.99.99")).toBeGreaterThan(0)
+		expect(compareStableVersions("4.0.1", "4.0.1")).toBe(0)
+	})
+
+	it("is NaN for anything but x.y.z", () => {
+		expect(compareStableVersions("4.0", "4.0.1")).toBeNaN()
+		expect(compareStableVersions("4.0.1", "4.0.1-beta")).toBeNaN()
 	})
 })

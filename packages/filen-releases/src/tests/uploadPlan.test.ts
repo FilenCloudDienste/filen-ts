@@ -170,6 +170,36 @@ describe("uploadPlan pointer", () => {
 		expect(result.stdout).toBe("")
 	})
 
+	it("full mode with a newer version live asks to upload without the pointer", () => {
+		release()
+
+		const result = pointer('{"version":"4.0.10"}\n')
+
+		expect(result.status).toBe(11)
+		expect(result.stdout).toBe("")
+	})
+
+	it("full mode compares versions numerically, not as text", () => {
+		release()
+
+		const result = pointer('{"version":"4.0.0"}\n')
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1"}\n')
+		expect(pointer('{"version":"3.99.99"}\n').status).toBe(0)
+		expect(pointer('{"version":"10.0.0"}\n').status).toBe(11)
+	})
+
+	it("invalid manifests are refused before the live version is compared", () => {
+		release({ mac: "4.0.0" })
+
+		const result = pointer('{"version":"4.0.2"}\n')
+
+		expect(result.status).toBe(1)
+		expect(result.stdout).toBe("")
+		expect(result.stderr).toContain("::error::")
+	})
+
 	it("full mode replaces another live version", () => {
 		release()
 

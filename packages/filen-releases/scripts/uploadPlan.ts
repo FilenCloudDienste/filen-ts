@@ -3,6 +3,7 @@ import path from "node:path"
 import { parseArgs } from "node:util"
 // Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
 import { MANIFEST_TOP_LINE, manifestLines, unquoteManifestScalar } from "../../filen-shared/src/manifestLines.ts"
+import { compareStableVersions } from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"
 
@@ -12,13 +13,16 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 //     One "<file>\t<key>" line per object, artifacts before manifests.
 //   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--manifests-only | --rollback]
 //     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
-//     in <file> (empty: none). Exit 10 in full mode when <version> is already live: the R2 leg is a no-op.
+//     in <file> (empty: none). In full mode, exit 10 when <version> is already live (the R2 leg is a no-op) and 11
+//     when the live version is newer than <version> (upload the version's objects, leave the pointer), printing
+//     nothing for either.
 //
 // Every refusal exits 1 with an ::error:: line.
 
 const usage =
 	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--manifests-only | --rollback]"
 const ALREADY_LIVE = 10
+const OLDER_THAN_LIVE = 11
 
 function fail(message: string): never {
 	console.error(`::error::${message}`)
@@ -181,6 +185,9 @@ if (command === "files") {
 		}
 	} else if (current === version) {
 		process.exit(ALREADY_LIVE)
+	} else if (current !== null && compareStableVersions(current, version) > 0) {
+		// Builds of two tags can overlap, so an older tag may publish after a newer one: it must not take the feed back.
+		process.exit(OLDER_THAN_LIVE)
 	}
 
 	process.stdout.write(pointer)

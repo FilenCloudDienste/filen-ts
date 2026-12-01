@@ -1,7 +1,7 @@
 /**
- * Release file names and the file URLs of the desktop update manifests the release Worker serves. Shared by the Worker,
- * its plain-Node release scripts and the desktop feed scripts (plain Node, imported relatively), so it stays
- * import-free and free of Node-only APIs.
+ * Release file names, stable-version order and the file URLs of the desktop update manifests the release Worker serves.
+ * Shared by the Worker, its plain-Node release scripts and the desktop feed scripts (plain Node, imported relatively),
+ * so it stays import-free and free of Node-only APIs.
  */
 
 /** A single path segment that cannot escape or split its version directory. */
@@ -69,4 +69,29 @@ export function withVersionedFileUrls(text: string, version: string): string {
 			return `${match[1] ?? ""}${parsed.quote}${prefix}${parsed.inner}${parsed.quote}`
 		})
 		.join("\n")
+}
+
+const STABLE_VERSION_PARTS = /^(\d+)\.(\d+)\.(\d+)$/
+
+/**
+ * Negative when stable version `a` is older than `b`, compared numerically per part (4.0.9 is older than 4.0.10); NaN
+ * when either is not x.y.z.
+ */
+export function compareStableVersions(a: string, b: string): number {
+	const left = STABLE_VERSION_PARTS.exec(a)
+	const right = STABLE_VERSION_PARTS.exec(b)
+
+	if (!left || !right) {
+		return Number.NaN
+	}
+
+	for (let part = 1; part <= 3; part++) {
+		const difference = Number(left[part]) - Number(right[part])
+
+		if (difference !== 0) {
+			return difference
+		}
+	}
+
+	return 0
 }
