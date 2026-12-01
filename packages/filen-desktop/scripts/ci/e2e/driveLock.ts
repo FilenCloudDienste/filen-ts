@@ -186,14 +186,18 @@ export async function acquireDriveLock(
 }
 
 // What N's native host logged about drive-write (its lines in the chain's app output, or in main.log). Each line
-// carries the host's own UTC timestamp, from the same clock as the harness's. sdk-rs's acquire_lock span also closes
-// on a failed acquire and, on some paths, before its request answered (both with an idle time in µs), so a grant is a
-// close that waited on the network (an idle time in ms or s) right after a lock request that answered: the poll the
-// server granted. The watchdog reports an acquire still waiting, and a pair's pass backoff names its wait.
+// carries the host's own UTC timestamp, from the same clock as the harness's. A wait's polls go over the socket once
+// sdk-rs has one for lock requests, which logs no request, so a grant is read from the acquire_lock span's close alone:
+// one that waited on the network (an idle time in ms or s; a close in µs answered before any poll) and that no failure
+// marks (the lock request that failed just before it, the release an acquire whose answer was lost sends just before
+// it, the caller's failure right after it), nor a shutdown cancelled (after the host began shutting down). The watchdog
+// reports an acquire still waiting, and a pair's pass backoff names its wait.
 const NATIVE_TIME = String.raw`native: (\d{4}-\d\d-\d\dT[\d:.]+Z)\s+`
-const ACQUIRE_CLOSE = new RegExp(
-	String.raw`${NATIVE_TIME}INFO acquire_lock\{resource="drive-write"\}: \S+ close .*time\.idle=[\d.]+(µs|ns|ms|s)\b`
+// An acquire of drive-write returning, with its span's busy and idle times.
+const ACQUIRE_TIMES = new RegExp(
+	String.raw`${NATIVE_TIME}INFO acquire_lock\{resource="drive-write"\}: \S+ close time\.busy=([\d.]+)(µs|ns|ms|s) time\.idle=([\d.]+)(µs|ns|ms|s)\b`
 )
+const UNIT_MS: Readonly<Record<string, number>> = { ns: 1e-6, µs: 1e-3, ms: 1, s: 1000 }
 // A lock request's span: its id, and whether this line is its close or its failure.
 const LOCK_REQUEST = new RegExp(
 	String.raw`${NATIVE_TIME}(?:INFO|WARN) (?:\S+:)?http_request\{endpoint=v3/user/lock request_id=(\d+)\}: \S+ (close |request failed)(?: elapsed_ms=(\d+))?`
@@ -209,8 +213,8 @@ const RELEASE_STOPPED = new RegExp(
 const PASS_BACKOFF = new RegExp(
 	String.raw`${NATIVE_TIME}WARN \S+: sync pair \S+: \d+ consecutive failure\(s\); waiting (\d+)s before the next pass`
 )
-// How close after the granting poll's answer the acquire returns.
-const GRANT_AFTER_POLL_MS = 50
+// How close to an acquire's close a failed poll before it or its caller's failure after it lands.
+const FAILURE_WINDOW_MS = 50
 
 function matches(output: string, pattern: RegExp): RegExpExecArray[] {
 	return output.split("\n").flatMap(line => {
@@ -239,14 +243,51 @@ function answeredLockRequests(output: string): number[] {
 		.map(request => request.at)
 }
 
+// A lock request that failed, the release an acquire's failure sends, and what the acquire's caller logs on failure.
+const LOCK_REQUEST_FAILED = new RegExp(
+	String.raw`${NATIVE_TIME}WARN (?:\S+:)?http_request\{endpoint=v3/user/lock request_id=\d+\}: \S+ request failed`
+)
+const RELEASE_UNSEEN = "Releasing lock drive-write in case a poll whose answer was lost got it"
+const ACQUIRE_FAILED = new RegExp(String.raw`${NATIVE_TIME}WARN .*(?:lock acquisition failed|v3/user/lock)`)
+// The host's first and last lines of a launch (main's, untimed): an acquire closing in between is cancelled.
+const HOST_STARTING = "native: starting"
+const HOST_SHUTTING_DOWN = "native: shutting down"
+
 // When N got drive-write, in the order logged (epoch ms).
 export function driveWriteGrants(output: string): number[] {
-	const answered = answeredLockRequests(output)
+	const failed = matches(output, LOCK_REQUEST_FAILED).map(match => Date.parse(match[1] ?? ""))
+	const lines = output.split("\n")
+	const grants: number[] = []
+	let stopping = false
 
-	return matches(output, ACQUIRE_CLOSE)
-		.filter(match => match[2] === "ms" || match[2] === "s")
-		.map(match => Date.parse(match[1] ?? ""))
-		.filter(at => answered.some(poll => poll <= at && at - poll <= GRANT_AFTER_POLL_MS))
+	for (const [index, line] of lines.entries()) {
+		if (line.includes(HOST_STARTING)) {
+			stopping = false
+		} else if (line.includes(HOST_SHUTTING_DOWN)) {
+			stopping = true
+		}
+
+		const match = ACQUIRE_TIMES.exec(line)
+
+		if (match === null || stopping || (match[5] !== "ms" && match[5] !== "s")) {
+			continue
+		}
+
+		const at = Date.parse(match[1] ?? "")
+		const next = ACQUIRE_FAILED.exec(lines[index + 1] ?? "")
+
+		if ((lines[index - 1] ?? "").includes(RELEASE_UNSEEN) || (next !== null && Date.parse(next[1] ?? "") - at <= FAILURE_WINDOW_MS)) {
+			continue
+		}
+
+		const failedPoll = failed.some(failure => failure <= at && at - failure <= FAILURE_WINDOW_MS)
+
+		if (!failedPoll) {
+			grants.push(at)
+		}
+	}
+
+	return grants
 }
 
 // Why N has no drive-write yet: its acquire still running after its last grant (the watchdog's report), or nothing.
@@ -259,12 +300,6 @@ export function lockWaitNote(output: string): string {
 		? "N's log shows no acquire of drive-write still running"
 		: `N still waiting for drive-write (acquire_lock running ${String(Math.round(Number(last[2]) / 1000))} s at ${last[1] ?? ""}): another client holds it`
 }
-
-// An acquire of drive-write returning, with its span's busy and idle times.
-const ACQUIRE_TIMES = new RegExp(
-	String.raw`${NATIVE_TIME}INFO acquire_lock\{resource="drive-write"\}: \S+ close time\.busy=([\d.]+)(µs|ns|ms|s) time\.idle=([\d.]+)(µs|ns|ms|s)\b`
-)
-const UNIT_MS: Readonly<Record<string, number>> = { ns: 1e-6, µs: 1e-3, ms: 1, s: 1000 }
 
 // Whether the last acquire of drive-write the watchdog reported still running has not returned: no acquire closed
 // after the report that took at least as long as the report says it had run. A wait's polls can go over the socket,

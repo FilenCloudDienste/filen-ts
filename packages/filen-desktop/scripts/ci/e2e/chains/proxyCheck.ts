@@ -35,8 +35,8 @@ import type { Chain } from "./common.ts"
 //                      256 KiB/s with an 8 MiB upload; F5 the gateway's first reply bytes held 20 s; F6 every ingest
 //                      tunnel reset for 60 s from N's first new one.
 //                      F1-F5 never offline, never error or attention, the file byte for byte; F6 offline, no attention,
-//                      back online within 60 s of the end of the outage, N at drive-write or ingest again within its
-//                      leftover pass backoff plus the lock's cap, and the file uploaded within 60 s of that
+//                      back online within 60 s of the end of the outage, N at drive-write again within its leftover
+//                      pass backoff plus the lock's cap, and the file uploaded within 60 s of that
 // Every upload's window starts when N gets the account's drive-write, not when the file is written: every deep entry of
 // a run shares the lock and it has no queue, so N's wait for it can be a chain of other entries' holds (each up to 60 s,
 // PASS_LOCK_MAX_HOLD, or a lease another entry's lost network left for its 60 s TTL), bounded by the lock's cap (150 s)
@@ -115,7 +115,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 	// A local file of `bytes` uploads byte for byte: N gets drive-write within the lock's cap of the edit, and the file
 	// is in the cloud within `timeoutMs` of that grant. A file already in the cloud before a grant is seen (uploaded under
-	// a hold N took before the edit, or a grant line the log does not show) counts from when it was found. Its name, the
+	// a hold N took before the edit) counts from when it was found. Its name, the
 	// lock wait and the time from grant to upload.
 	const upload = async (label: string, bytes: number, timeoutMs: number): Promise<string> => {
 		const name = `${label}-${randomBytes(4).toString("hex")}.bin`
@@ -487,12 +487,13 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 					// What the resets' pass backoff still had to run at the lift (the last one logged before it).
 					const backoff = residualBackoff(outputSince(chain.appOutput, mark), lifted, BACKOFF_CAP_MS)
 					const recovered = await sampler.watch(RECOVER_MS, sample => sample.offline === 0 && sample.errors === 0)
-					// N's next try after the lift: a drive-write grant, or a new ingest tunnel when it held the lock through the
-					// outage. A hold of another client (a lease its lost network left included) delays it up to the lock's cap.
+					// N's next try after the lift: its next drive-write grant. The outage fails the pass, which ends it and lets the lock
+					// go, so the retry takes the lock again; a hold of another client (a lease its lost network left included)
+					// delays it up to the lock's cap. A new ingest tunnel does not show N took the lock again.
 					const retried = await waitFor(
-						`N at drive-write or ${INGEST} after the lift`,
+						"N's drive-write after the lift",
 						backoff + DRIVE_LOCK_TIMING.capMs,
-						() => nextTry(driveWriteGrants(outputSince(chain.appOutput, mark)), proxy.tunnels(), INGEST, lifted),
+						() => nextTry(driveWriteGrants(outputSince(chain.appOutput, mark)), lifted),
 						500
 					).catch(onTimeout(null))
 					const uploaded =
@@ -502,7 +503,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						).catch(onTimeout(false)))
 					const uploadedAt = Date.now()
 					const seen = await watching.stop()
-					const timing = `residual backoff ${seconds(0, backoff)}; from the lift to N's next drive-write or ${INGEST} ${retried === null ? "never" : seconds(lifted, retried)}`
+					const timing = `residual backoff ${seconds(0, backoff)}; from the lift to N's next drive-write ${retried === null ? "never" : seconds(lifted, retried)}`
 
 					if (armed.fired === 0) {
 						fail("the fault never fired")
@@ -518,7 +519,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 					if (retried === null) {
 						fail(
-							`N neither got drive-write nor reached ${INGEST} within ${seconds(0, backoff + DRIVE_LOCK_TIMING.capMs)} of the lift (${timing}): ${lockWaitNote(outputSince(chain.appOutput, mark))}`
+							`N did not get drive-write within ${seconds(0, backoff + DRIVE_LOCK_TIMING.capMs)} of the lift (${timing}): ${lockWaitNote(outputSince(chain.appOutput, mark))}`
 						)
 					}
 
@@ -597,17 +598,9 @@ export function sdkSocket(log: string): SdkSocket {
 	return "silent"
 }
 
-// N's first try after `since`: its first drive-write grant (driveWriteGrants) or its first new tunnel to `host`,
-// whichever came first; null before either.
-export function nextTry(
-	grants: readonly number[],
-	tunnels: readonly Pick<Tunnel, "host" | "openedAt">[],
-	host: string,
-	since: number
-): number | null {
-	const first = Math.min(...grants.filter(at => at >= since), firstNewTunnel(tunnels, host, since) ?? Number.POSITIVE_INFINITY)
-
-	return Number.isFinite(first) ? first : null
+// N's first try after `since`: its first drive-write grant (driveWriteGrants); null before one.
+export function nextTry(grants: readonly number[], since: number): number | null {
+	return grants.find(at => at >= since) ?? null
 }
 
 // Whether `reset`, an SDK tunnel (no User-Agent) reset in a reply, was followed within `withinMs` by the SDK's retry:

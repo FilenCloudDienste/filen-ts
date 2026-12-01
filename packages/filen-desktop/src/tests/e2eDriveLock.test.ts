@@ -233,10 +233,17 @@ describe("e2e drive-write in N's log", () => {
 		expect(driveWriteGrants(attempt)).toEqual([])
 	})
 
-	it("never takes for a grant a close in µs, one with no answered poll before it, or one after a failed poll", () => {
-		// Closes before any request answered (a launch's), and the close of an acquire whose poll failed offline.
+	it("reads a grant whose polls went over the socket, which logs no lock request", () => {
+		expect(driveWriteGrants(grant("2026-12-01T09:21:44.620111Z", "19.9s"))).toEqual([Date.parse("2026-12-01T09:21:44.620Z")])
+		expect(
+			driveWriteGrants([poll("2026-11-03T12:57:10.000000Z", 3), grant("2026-11-03T12:57:13.925182Z", "10.6ms")].join("\n"))
+		).toEqual([Date.parse("2026-11-03T12:57:13.925Z")])
+	})
+
+	it("never takes for a grant a close in µs, a failed acquire's or one the host's shutdown cancelled", () => {
+		// Answered before any poll.
 		expect(driveWriteGrants(grant("2026-11-03T12:57:13.483845Z", "27.4µs"))).toEqual([])
-		expect(driveWriteGrants(grant("2026-11-03T12:57:13.925182Z", "10.6ms"))).toEqual([])
+		// Its poll failed offline.
 		expect(
 			driveWriteGrants(
 				[
@@ -246,10 +253,34 @@ describe("e2e drive-write in N's log", () => {
 				].join("\n")
 			)
 		).toEqual([])
-		// An answered poll too long before the close is another request's.
+		// The release sent in case a lost answer granted it, and the caller's failure.
 		expect(
-			driveWriteGrants([poll("2026-11-03T12:57:10.000000Z", 3), grant("2026-11-03T12:57:13.925182Z", "10.6ms")].join("\n"))
+			driveWriteGrants(
+				[
+					'native: 2026-12-01T09:13:10.544428Z  WARN acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: Releasing lock drive-write in case a poll whose answer was lost got it: Error of kind Reqwest',
+					grant("2026-12-01T09:13:10.544445Z", "1.47s")
+				].join("\n")
+			)
 		).toEqual([])
+		expect(
+			driveWriteGrants(
+				[
+					grant("2026-12-01T09:14:08.849651Z", "16.5s"),
+					"native: 2026-12-01T09:14:08.849657Z  WARN filen_sdk_rs::cache::state: resync: drive lock acquisition failed (Error of kind Reqwest: context: v3/user/lock); retrying in 5s"
+				].join("\n")
+			)
+		).toEqual([])
+		// Cancelled by the quit; the next launch's grant counts again.
+		expect(
+			driveWriteGrants(
+				[
+					"native: shutting down",
+					grant("2026-12-01T09:09:17.181144Z", "124s"),
+					"native: starting (notifications off)",
+					grant("2026-12-01T09:11:18.728674Z", "117s")
+				].join("\n")
+			)
+		).toEqual([Date.parse("2026-12-01T09:11:18.728Z")])
 	})
 
 	it("finds a lease N's lost network left, while the server still keeps it", () => {

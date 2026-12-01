@@ -388,16 +388,10 @@ describe("e2e CONNECT proxy", () => {
 		expect(firstNewTunnel(tunnels, "egest.filen.io", 0)).toBeNull()
 	})
 
-	it("takes F6's next try at N's first drive-write grant or new ingest tunnel after the lift, whichever came first", () => {
-		const tunnels = [
-			{ host: "ingest.filen.io", openedAt: 900 },
-			{ host: "ingest.filen.io", openedAt: 1500 }
-		]
-
-		expect(nextTry([800, 1200], tunnels, "ingest.filen.io", 1000)).toBe(1200)
-		expect(nextTry([800], tunnels, "ingest.filen.io", 1000)).toBe(1500)
-		expect(nextTry([1100], [], "ingest.filen.io", 1000)).toBe(1100)
-		expect(nextTry([800], [{ host: "ingest.filen.io", openedAt: 900 }], "ingest.filen.io", 1000)).toBeNull()
+	it("takes F6's next try at N's first drive-write grant after the lift, never at an ingest tunnel", () => {
+		expect(nextTry([800, 1200, 1500], 1000)).toBe(1200)
+		expect(nextTry([800], 1000)).toBeNull()
+		expect(nextTry([1000], 1000)).toBe(1000)
 	})
 
 	it("finds the SDK's retry of F3's reset on another of its gateway tunnels", () => {
