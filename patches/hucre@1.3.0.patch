@@ -1,0 +1,45 @@
+diff --git a/dist/xls/reader.mjs b/dist/xls/reader.mjs
+index f029a607e4998f089709353a6d06bd76a0ee0227..163555b92a60577f99369bbae8c3d9a265cef418 100644
+--- a/dist/xls/reader.mjs
++++ b/dist/xls/reader.mjs
+@@ -224,9 +224,25 @@ function parseSheet(cursor, name, globals, cellLimit) {
+ 		if (!r) r = rows[row] = [];
+ 		placeCell(r, col, value);
+ 	};
+-	cursor.skip();
++	// A chart sheet ([MS-XLS] §2.4.21 BOF dt 0x0020) holds no cells: its NUMBER/LABEL records are series caches.
++	const bof = cursor.next();
++	if (bof && bof.data.length >= 4 && (bof.data[2] | bof.data[3] << 8) === 32) {
++		return {
++			name,
++			rows: []
++		};
++	}
+ 	for (let rec = cursor.next(); rec; rec = cursor.next()) {
+ 		if (rec.id === SID.EOF) break;
++		// A substream nested in the sheet (an embedded chart's BOF…EOF) is skipped whole, nested ones included.
++		if (rec.id === SID.BOF) {
++			let depth = 1;
++			for (let inner = cursor.next(); inner; inner = cursor.next()) {
++				if (inner.id === SID.BOF) depth++;
++				else if (inner.id === SID.EOF && --depth === 0) break;
++			}
++			continue;
++		}
+ 		if (rec.id !== SID.MERGECELLS) {
+ 			decodeCells(rec, cursor, globals, setCell);
+ 			continue;
+@@ -334,7 +350,12 @@ export function decodeCells(rec, cursor, globals, set) {
+ 				else if (kind === 2) set(row, col, ERROR_TEXT[b[2]] ?? "#ERR!");
+ 				else if (kind === 0) {
+ 					
+-					const next = cursor.peek();
++					// FORMULA [ShrFmla | Array | Table] [String] ([MS-XLS] §2.1.7.20.6): the text follows those.
++					let next = cursor.peek();
++					while (next && (next.id === 1212 || next.id === 545 || next.id === 566)) {
++						cursor.skip();
++						next = cursor.peek();
++					}
+ 					if (next && next.id === SID.STRING) set(row, col, strings.long(new Reader(next.data)));
+ 				}
+ 			} else {

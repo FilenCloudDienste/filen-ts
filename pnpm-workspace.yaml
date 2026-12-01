@@ -163,10 +163,10 @@ patchedDependencies:
   # Reached through music-metadata on mobile: removes a regex v flag and a Node-only dynamic import(), which
   # Hermes rejects at compile time. Drop once file-type compiles on Hermes.
   file-type@22.2.0: patches/file-type@22.2.0.patch
-  # Spreadsheet reader/writer keep what common workbooks carry (print areas, dxf fills, conditional formats,
-  # validation and name flags, note rich text, row formats) so an unedited save round-trips, which filen-web
-  # requires before a sheet becomes editable. Drop each hunk once a hucre release preserves it.
-  hucre@1.2.0: patches/hucre@1.2.0.patch
+  # The .xls reader (filen-web converts .xls to .xlsx with it) gives a chart sheet no cells, skips an embedded
+  # chart's substream inside a sheet, and finds a formula's string result past the shared, array or table formula
+  # record before it. Drop each hunk once a hucre release does the same.
+  hucre@1.3.0: patches/hucre@1.3.0.patch
   # Matroska demuxer reads attachments (often megabytes of fonts) lazily, so reading tracks never
   # downloads them; the fragmented MP4 muxer takes an expectedDuration it writes as mvex/mehd, so a streamed
   # (append-only) export carries its duration, and lags decode times behind presentation by the reorder delay
