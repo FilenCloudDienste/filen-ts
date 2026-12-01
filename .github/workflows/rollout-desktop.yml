@@ -11,9 +11,9 @@
 #               withdraw at their next hourly check, except where macOS Squirrel has already staged the update.
 #   rollback    Re-points the feed to an older stable version stored on R2 (desktop/releases/<version>/) that is not
 #               the live one, with the given percentage or, without one, 100 (the staging its GitHub-release
-#               manifests carry, as every release ships at 100). Installs already on a newer version do not downgrade (electron-updater's allowDowngrade is
-#               false); the rollback stops further adoption of the bad version and offers the older one to installs
-#               below it.
+#               manifests carry, as every release ships at 100). Installs already on a newer version do not downgrade
+#               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
+#               and offers the older one to installs below it.
 #
 # The old CDN is maintained by hand and is never touched here.
 name: Rollout desktop
@@ -42,8 +42,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Shared with release-desktop.yml and never cancelled, so the pointer is written by one run at a time. GitHub keeps
-  # one pending run per concurrency group, so a third dispatch replaces the queued one.
+  # Shared with release-desktop.yml's publish job and never cancelled, so the pointer is written by one run at a time
+  # and a rollout waits only behind a publish, never behind a release's builds. GitHub keeps one pending run per
+  # concurrency group: a third dispatch replaces the queued one, and a rollout dispatched while a publish is queued
+  # replaces that publish (re-run it; a re-run whose version is already live leaves R2 as it is).
   group: release-desktop
   cancel-in-progress: false
 
@@ -57,13 +59,22 @@ env:
 jobs:
   rollout:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # verifyFeed.ts tries each of the four manifests up to 20 times, 30 s apart, one after the other: about 38 minutes
+    # before it reports a feed that never matches.
+    timeout-minutes: 60
     # The R2 credentials are added here together with the R2 upload leg of scripts/uploadFeed.sh.
     env:
       MODE: ${{ inputs.mode }}
       VERSION: ${{ inputs.version }}
       PERCENTAGE: ${{ inputs.percentage }}
     steps:
+      # The pointer is rewritten only from main's copy of this workflow and its scripts.
+      - name: Refuse other refs than main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main, not ${GITHUB_REF}."
+            exit 1
+          fi
       - name: Validate the inputs
         run: |
           if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
