@@ -786,7 +786,8 @@ export async function runUpdate({
 			const text = readFileSync(file, "utf8")
 
 			if (!R2_FEED.test(text) || !SINGLE_RANGES.test(text)) {
-				fail(`${file}: app-update.yml does not name the R2 feed with single-range requests`)
+				// Named by the installed app: on AppImage, `file` is a temporary extraction.
+				fail(`${target.executable}: app-update.yml does not name the R2 feed with single-range requests`)
 			}
 		})
 
@@ -823,7 +824,7 @@ export async function runUpdate({
 			const multi = parts.filter(request => request.range?.includes(",") === true)
 
 			if (multi.length > 0) {
-				fail(`${updateFile} came in multi-range parts: ${multi.map(request => request.range ?? "").join("; ")}`)
+				fail(`${served.updatePath} came in multi-range parts: ${multi.map(request => request.range ?? "").join("; ")}`)
 			}
 
 			// The AppImage updater moves the staged file over the executable, which is checked below.

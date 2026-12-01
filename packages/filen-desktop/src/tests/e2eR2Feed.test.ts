@@ -18,6 +18,7 @@ const ZIP = Buffer.alloc(1000, 7)
 const ZIP_SHA512 = createHash("sha512").update(ZIP).digest("base64")
 const MANIFEST = `version: 4.0.1\nfiles:\n  - url: Filen_mac_arm64.zip\n    sha512: ${ZIP_SHA512}\n    size: 1000\npath: Filen_mac_arm64.zip\nsha512: ${ZIP_SHA512}\n`
 const SERVED = withVersionedFileUrls(MANIFEST, "4.0.1")
+const ZIP_PATH = "/desktop/releases/4.0.1/Filen_mac_arm64.zip"
 
 afterEach(async () => {
 	for (const server of servers.splice(0)) {
@@ -116,14 +117,16 @@ describe("e2e R2 feed", () => {
 
 	it("strict mode fails on a multi-range request", async () => {
 		const strict = await start(true)
-		const refused = await fetch(`${strict.url}Filen_mac_arm64.zip`, { headers: { Range: "bytes=0-1,5-6" } })
+		const refused = await fetch(new URL(ZIP_PATH, strict.url), { headers: { Range: "bytes=0-1,5-6" } })
 
 		await refused.body?.cancel()
-		await expect(strict.failed).rejects.toThrow(/multi-range request bytes=0-1,5-6 for Filen_mac_arm64\.zip/)
+		await expect(strict.failed).rejects.toThrow(
+			/multi-range request bytes=0-1,5-6 for \/desktop\/releases\/4\.0\.1\/Filen_mac_arm64\.zip/
+		)
 
 		const log = vi.spyOn(console, "log").mockImplementation(() => undefined)
 		const lenient = await start(false)
-		const whole = await fetch(`${lenient.url}Filen_mac_arm64.zip`, { headers: { Range: "bytes=0-1,5-6" } })
+		const whole = await fetch(new URL(ZIP_PATH, lenient.url), { headers: { Range: "bytes=0-1,5-6" } })
 
 		expect(whole.status).toBe(200)
 		expect((await whole.arrayBuffer()).byteLength).toBe(1000)
@@ -133,15 +136,30 @@ describe("e2e R2 feed", () => {
 
 	it("blockmaps are served", async () => {
 		const server = await start(false)
-		const response = await fetch(`${server.url}Filen_mac_arm64.zip.blockmap`)
+		const response = await fetch(new URL(`${ZIP_PATH}.blockmap`, server.url))
 
 		expect(response.status).toBe(200)
 		expect(await response.text()).toBe("blockmap")
 	})
 
+	it("lists a version that is not stored as empty, as R2 does", async () => {
+		const server = await start(false)
+		const response = await fetch(new URL("/desktop/releases/9.9.9/", server.url))
+
+		expect(response.status).toBe(404)
+	})
+
+	it("records a request whose path is not valid percent-encoding", async () => {
+		const server = await start(false)
+		const response = await fetch(`${server.url}%E0%A4%A`)
+
+		expect(response.status).toBe(404)
+		expect(server.requests).toEqual([{ path: "%E0%A4%A", status: 404, bytes: 0 }])
+	})
+
 	it("answers conditional requests from the file's validators", async () => {
 		const server = await start(false)
-		const first = await fetch(`${server.url}Filen_mac_arm64.zip`)
+		const first = await fetch(new URL(ZIP_PATH, server.url))
 
 		await first.body?.cancel()
 
@@ -149,7 +167,7 @@ describe("e2e R2 feed", () => {
 
 		expect(etag).toMatch(/^"1000-[\d.]+"$/)
 
-		const again = await fetch(`${server.url}Filen_mac_arm64.zip`, { headers: { "If-None-Match": etag } })
+		const again = await fetch(new URL(ZIP_PATH, server.url), { headers: { "If-None-Match": etag } })
 
 		expect(again.status).toBe(304)
 	})

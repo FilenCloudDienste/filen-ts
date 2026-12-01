@@ -111,7 +111,8 @@ function fileStat(file: string): { size: number; mtimeMs: number } | null {
 	return stat?.isFile() === true ? { size: stat.size, mtimeMs: stat.mtimeMs } : null
 }
 
-// R2's onlyIf for the If-None-Match the Worker passes: false when the stored object matches it.
+// R2's onlyIf, If-None-Match only: false when the stored object matches it. The Worker passes the request's
+// conditional headers on; the updater sends none, and the harness's own checks send If-None-Match alone.
 function passesIfNoneMatch(headers: Headers | undefined, etag: string): boolean {
 	const ifNoneMatch = headers?.get("If-None-Match") ?? null
 
@@ -125,8 +126,9 @@ function passesIfNoneMatch(headers: Headers | undefined, etag: string): boolean 
 }
 
 /**
- * The subset of R2 the Worker uses, over `<root>/<key>`. Bodies are streamed from the file (opened only when read), so
- * a ranged request reads only its range.
+ * The subset of R2 the Worker uses, over `<root>/<key>`; of onlyIf, If-None-Match alone (passesIfNoneMatch). Bodies are
+ * streamed from the file (opened only when read), so a ranged request reads only its range. Listing a prefix that
+ * names no directory is empty, as on R2.
  */
 export function fsBucket(root: string): ReleasesBucket {
 	const fileOf = (key: string) => path.join(root, ...key.split("/"))
@@ -176,7 +178,10 @@ export function fsBucket(root: string): ReleasesBucket {
 			const slash = prefix.lastIndexOf("/")
 			const base = prefix.slice(0, slash + 1)
 			const start = prefix.slice(slash + 1)
-			const entries = readdirSync(fileOf(base.slice(0, -1)), { withFileTypes: true }).filter(entry => entry.name.startsWith(start))
+			const directory = fileOf(base.slice(0, -1))
+			const entries = existsSync(directory)
+				? readdirSync(directory, { withFileTypes: true }).filter(entry => entry.name.startsWith(start))
+				: []
 			const objects: StoredObject[] = []
 			const delimitedPrefixes: string[] = []
 
@@ -212,6 +217,14 @@ async function bundledWorker(): Promise<() => ReleasesWorker> {
 	}
 
 	return () => (createWorker as () => ReleasesWorker)()
+}
+
+function decoded(pathname: string): string {
+	try {
+		return decodeURIComponent(pathname)
+	} catch {
+		return pathname
+	}
 }
 
 // A hard link where the file system allows one, else a copy.
@@ -276,7 +289,8 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 
 	const handle = async (request: IncomingMessage, response: ServerResponse, origin: string): Promise<void> => {
 		const url = new URL(request.url ?? "/", origin)
-		const pathname = decodeURIComponent(url.pathname)
+		// Recorded even when it is not valid percent-encoding; the Worker answers that with a 404.
+		const pathname = decoded(url.pathname)
 		const range = request.headers.range
 		const record: FeedRequest = {
 			path: pathname.startsWith(FEED_PATH) ? pathname.slice(FEED_PATH.length) : pathname,
