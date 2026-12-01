@@ -891,6 +891,7 @@
 	"search_notes": "Hledat poznámky",
 	"search_playlists": "Hledat playlisty",
 	"search_results_truncated": "Zobrazuje se prvních {{shown}} z {{total}} shod (podle abecedy). Upřesněte hledání pro zúžení výsledků.",
+	"search_results_truncated_more_than": "Zobrazuje se prvních {{shown}} z více než {{total}} shod (abecedně). Upřesněte hledání, abyste výsledky zúžili.",
 	"search_tags": "Hledat štítky",
 	"search_tracks": "Hledat skladby",
 	"search_unavailable": "Vyhledávání nedostupné",

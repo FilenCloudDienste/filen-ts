@@ -868,6 +868,7 @@
 	"search_notes": "Sök anteckningar",
 	"search_playlists": "Sök spellistor",
 	"search_results_truncated": "Visar de första {{shown}} av {{total}} träffarna (alfabetiskt). Förfina sökningen för att begränsa den.",
+	"search_results_truncated_more_than": "Visar de första {{shown}} av fler än {{total}} träffar (i alfabetisk ordning). Förfina din sökning för att begränsa den.",
 	"search_tags": "Sök taggar",
 	"search_tracks": "Sök spår",
 	"search_unavailable": "Sökning otillgänglig",

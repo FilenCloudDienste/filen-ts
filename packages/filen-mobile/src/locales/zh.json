@@ -868,6 +868,7 @@
 	"search_notes": "搜索笔记",
 	"search_playlists": "搜索播放列表",
 	"search_results_truncated": "显示 {{total}} 条匹配中的前 {{shown}} 条（按字母顺序）。优化搜索以缩小范围。",
+	"search_results_truncated_more_than": "正在显示超过 {{total}} 个匹配项中的前 {{shown}} 个（按字母顺序）。请优化搜索以缩小范围。",
 	"search_tags": "搜索标签",
 	"search_tracks": "搜索曲目",
 	"search_unavailable": "无法搜索",

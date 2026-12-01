@@ -914,6 +914,7 @@
 	"search_notes": "Поиск заметок",
 	"search_playlists": "Поиск плейлистов",
 	"search_results_truncated": "Показаны первые {{shown}} из {{total}} совпадений (по алфавиту). Уточните поиск, чтобы сузить результаты.",
+	"search_results_truncated_more_than": "Показаны первые {{shown}} из более чем {{total}} совпадений (по алфавиту). Уточните запрос, чтобы сузить результаты.",
 	"search_tags": "Поиск тегов",
 	"search_tracks": "Поиск треков",
 	"search_unavailable": "Поиск недоступен",

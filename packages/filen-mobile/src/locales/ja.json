@@ -868,6 +868,7 @@
 	"search_notes": "ノートを検索",
 	"search_playlists": "プレイリストを検索",
 	"search_results_truncated": "{{total}}件中、最初の{{shown}}件を表示しています（アルファベット順）。検索条件を絞り込んでください。",
+	"search_results_truncated_more_than": "{{total}} 件を超える一致のうち最初の {{shown}} 件を表示しています（アルファベット順）。検索条件を絞り込んでください。",
 	"search_tags": "タグを検索",
 	"search_tracks": "トラックを検索",
 	"search_unavailable": "検索を利用できません",

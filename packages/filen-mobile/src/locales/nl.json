@@ -868,6 +868,7 @@
 	"search_notes": "Notities zoeken",
 	"search_playlists": "Afspeellijsten zoeken",
 	"search_results_truncated": "De eerste {{shown}} van {{total}} resultaten worden getoond (alfabetisch). Verfijn je zoekopdracht om het aantal te beperken.",
+	"search_results_truncated_more_than": "De eerste {{shown}} van meer dan {{total}} resultaten worden getoond (alfabetisch). Verfijn je zoekopdracht om ze te beperken.",
 	"search_tags": "Tags zoeken",
 	"search_tracks": "Nummers zoeken",
 	"search_unavailable": "Zoeken niet beschikbaar",

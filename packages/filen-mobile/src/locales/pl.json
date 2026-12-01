@@ -914,6 +914,7 @@
 	"search_notes": "Szukaj notatek",
 	"search_playlists": "Szukaj playlist",
 	"search_results_truncated": "Wyświetlanie pierwszych {{shown}} z {{total}} dopasowań (alfabetycznie). Zawęź wyszukiwanie, aby ograniczyć wyniki.",
+	"search_results_truncated_more_than": "Wyświetlono pierwsze {{shown}} z ponad {{total}} dopasowań (alfabetycznie). Doprecyzuj wyszukiwanie, aby zawęzić wyniki.",
 	"search_tags": "Szukaj tagów",
 	"search_tracks": "Szukaj utworów",
 	"search_unavailable": "Wyszukiwanie niedostępne",

@@ -868,6 +868,7 @@
 	"search_notes": "Cari catatan",
 	"search_playlists": "Cari daftar putar",
 	"search_results_truncated": "Menampilkan {{shown}} pertama dari {{total}} kecocokan (urut abjad). Persempit pencarian Anda untuk mempersempit hasilnya.",
+	"search_results_truncated_more_than": "Menampilkan {{shown}} pertama dari lebih dari {{total}} hasil yang cocok (urut abjad). Perjelas pencarian Anda untuk mempersempitnya.",
 	"search_tags": "Cari tag",
 	"search_tracks": "Cari lagu",
 	"search_unavailable": "Pencarian tidak tersedia",

@@ -914,6 +914,7 @@
 	"search_notes": "Пошук нотаток",
 	"search_playlists": "Пошук плейлистів",
 	"search_results_truncated": "Показано перші {{shown}} з {{total}} збігів (за абеткою). Уточніть пошук, щоб звузити результати.",
+	"search_results_truncated_more_than": "Показано перші {{shown}} з понад {{total}} збігів (за алфавітом). Уточніть пошук, щоб звузити результати.",
 	"search_tags": "Пошук тегів",
 	"search_tracks": "Пошук треків",
 	"search_unavailable": "Пошук недоступний",
