@@ -127,6 +127,19 @@ describe("worker", () => {
 		expect(await response.text()).toBe(body)
 	})
 
+	it("a 100 % pointer serves no staging key", async () => {
+		const { bucket, fetch } = setup()
+		const stored = withStagingPercentage("version: 4.0.1\n", 10)
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", stored)
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":100}\n')
+
+		const response = await fetch("/desktop/latest/latest.yml")
+
+		expect(response.headers.get("ETag")).toBe('W/"etag-6-snone"')
+		expect(await response.text()).toBe(withStagingPercentage(stored, null))
+	})
+
 	it("a 0 % pointer pauses the rollout", async () => {
 		const { bucket, fetch } = setup()
 

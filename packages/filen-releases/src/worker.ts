@@ -103,8 +103,10 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			const key = desktopReleaseKey(pointer.version, first)
 
 			if (isManifestName(first)) {
-				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest.
-				const percentage = pointer.stagingPercentage ?? null
+				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest. 100 is a
+				// full rollout, which carries no key.
+				const percentage =
+					pointer.stagingPercentage === undefined || pointer.stagingPercentage === 100 ? null : pointer.stagingPercentage
 
 				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `s${percentage ?? "none"}`, text =>
 					withStagingPercentage(text, percentage)
