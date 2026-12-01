@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { MANIFEST_TOP_LINE as topLine, unquoteManifestScalar as unquote } from "../../filen-shared/src/manifestLines.ts"
 import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
@@ -34,21 +35,6 @@ export function isFeedPlatform(value: string | undefined): value is FeedPlatform
 	return value !== undefined && Object.hasOwn(feedManifests, value)
 }
 
-function unquote(value: string): string {
-	const trimmed = value.trim()
-
-	if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-		return trimmed.slice(1, -1).replaceAll("''", "'")
-	}
-
-	if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-		return trimmed.slice(1, -1)
-	}
-
-	return trimmed
-}
-
-const topLine = /^([A-Za-z][\w-]*):(?:\s+(.*))?$/
 const entryStart = /^\s+-\s+([A-Za-z][\w-]*):\s+(.*)$/
 const entryLine = /^\s+([A-Za-z][\w-]*):\s+(.*)$/
 

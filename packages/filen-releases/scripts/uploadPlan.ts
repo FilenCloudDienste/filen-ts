@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { parseArgs } from "node:util"
 // Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
+import { MANIFEST_TOP_LINE, unquoteManifestScalar } from "../../filen-shared/src/manifestLines.ts"
 import { canonicalStagingPercentage, parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"
 
@@ -51,28 +52,12 @@ function releaseFiles(dir: string): string[] {
 	return names
 }
 
-const topLine = /^([A-Za-z][\w-]*):(?:\s+(.*))?$/
-
-function unquote(value: string): string {
-	const trimmed = value.trim()
-
-	if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-		return trimmed.slice(1, -1).replaceAll("''", "'")
-	}
-
-	if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-		return trimmed.slice(1, -1)
-	}
-
-	return trimmed
-}
-
 // A manifest's top-level version and stagingPercentage lines; a repeated key is refused.
 function manifestFields(text: string, manifest: string): { version: string | undefined; staging: string | undefined } {
 	const fields = new Map<string, string>()
 
 	for (const line of text.split("\n")) {
-		const match = topLine.exec(line.endsWith("\r") ? line.slice(0, -1) : line)
+		const match = MANIFEST_TOP_LINE.exec(line.endsWith("\r") ? line.slice(0, -1) : line)
 		const key = match?.[1]
 
 		if (key !== "version" && key !== "stagingPercentage") {
@@ -83,7 +68,7 @@ function manifestFields(text: string, manifest: string): { version: string | und
 			fail(`${manifest}: more than one top-level ${key}`)
 		}
 
-		fields.set(key, unquote(match?.[2] ?? ""))
+		fields.set(key, unquoteManifestScalar(match?.[2] ?? ""))
 	}
 
 	return { version: fields.get("version"), staging: fields.get("stagingPercentage") }
