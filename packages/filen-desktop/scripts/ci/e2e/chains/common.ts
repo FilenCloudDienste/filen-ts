@@ -13,7 +13,7 @@ import type {
 } from "@filen/shared/desktop"
 import type { StringifiedClient } from "@filen/sdk-rs"
 import type { Page } from "playwright-core"
-import { errorMessage, fail, processTable, waitFor, WaitTimeout } from "../../support.ts"
+import { errorMessage, fail, processTable, waitFor } from "../../support.ts"
 import { PROFILE_ENTRIES } from "../../../../src/main/signOut.ts"
 import { ACTIVITY_PER_PAIR } from "../../../../src/main/sync/activity.ts"
 import type { Target } from "../../targets.ts"
@@ -21,7 +21,7 @@ import { APP_ORIGIN, desktop, desktopCall, signOut, within } from "../app.ts"
 import { listTargets } from "../cdp/inspector.ts"
 import { connectRenderer, type Renderer } from "../cdp/renderer.ts"
 import { openCloud, runDir, type Cloud } from "../cloud.ts"
-import { LOCK_SERVER_TTL_MS } from "../driveLock.ts"
+import { driveWriteWaiting, LOCK_SERVER_TTL_MS, outputMark, outputSince } from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
 import { type Exit, exitWithin, launchDebuggable, type LaunchExtra, type Launched } from "../launch.ts"
 import { type DesktopOs, osFor } from "../os.ts"
@@ -211,27 +211,45 @@ export async function endLeftovers(
 // How long a pair's plan may answer null (its cloud listing not converged) before that counts as a problem: an answer
 // right after the pair went idle can be a resync in flight.
 export const PLAN_TIMEOUT_MS = 60_000
+// The cache lists the cloud only once N holds the account's drive-write, which another client (another entry on the
+// same account) can hold for minutes: while N waits for it, the plan's timeout runs from the last time N was seen
+// waiting, for up to this long after the first read.
+export const PLAN_LOCK_WAIT_MAX_MS = 300_000
 
 // The problem with a pair's plan, null for none: a plan with an action, a held deletion, a refusal or other than
-// `conflicts` conflicts, or none at all within `timeoutMs`. Every plan read is released.
+// `conflicts` conflicts, or none at all within `timeoutMs` (of the last time `lockWaiting` said N waits for drive-write,
+// up to `lockCapMs`). Every plan read is released.
 export async function planProblem(
 	pair: string,
 	readPlan: () => Promise<DesktopSyncPlan | null>,
 	release: (planId: string) => Promise<unknown>,
 	conflicts: number,
 	timeoutMs = PLAN_TIMEOUT_MS,
-	pollMs = 2000
+	pollMs = 2000,
+	lockWaiting: () => boolean = () => false,
+	lockCapMs = PLAN_LOCK_WAIT_MAX_MS
 ): Promise<string | null> {
-	const plan = await waitFor(`${pair}'s plan`, timeoutMs, readPlan, pollMs).catch((error: unknown) => {
-		if (error instanceof WaitTimeout) {
-			return null
+	const started = Date.now()
+	let deadline = started + timeoutMs
+	let plan = await readPlan()
+
+	while (plan === null) {
+		const now = Date.now()
+		const waiting = lockWaiting()
+
+		if (waiting && now - started < lockCapMs) {
+			deadline = Math.max(deadline, now + timeoutMs)
 		}
 
-		throw error
-	})
+		if (now >= deadline) {
+			return waiting
+				? `${pair}: no plan (the cloud side not read; N still waiting for drive-write after ${String(Math.round((now - started) / 1000))} s)`
+				: `${pair}: no plan (the cloud side not read)`
+		}
 
-	if (plan === null) {
-		return `${pair}: no plan (the cloud side not read)`
+		await sleep(pollMs)
+
+		plan = await readPlan()
 	}
 
 	await release(plan.planId)
@@ -477,6 +495,8 @@ export interface Chain {
 	readonly localDir: string
 	// Chromium's logging and the app's stdout and stderr of every launch.
 	readonly appOutput: string
+	// appOutput's size when the last connect() launched.
+	launchMark: number
 	launched: Launched | null
 	// A command 4.x is started through on the next connect() (the offline spike's group), null for none.
 	launchVia: readonly string[] | null
@@ -565,6 +585,7 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 		cloudDir: `${runDir()}/${entry}/${name}`,
 		localDir,
 		appOutput,
+		launchMark: 0,
 		launched: null,
 		launchVia: null,
 		renderer: null,
@@ -582,6 +603,8 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 
 		async connect(extra) {
 			mkdirSync(work, { recursive: true })
+
+			chain.launchMark = outputMark(appOutput)
 
 			const launched = await launchDebuggable(target, false, appOutput, chain.launchVia ?? undefined, extra)
 
@@ -803,7 +826,10 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 							)
 						),
 					planId => desktopCall(chain.page(), `window.desktop.sync.releasePlan(${json(planId)})`),
-					conflicts[pair.name] ?? 0
+					conflicts[pair.name] ?? 0,
+					PLAN_TIMEOUT_MS,
+					2000,
+					() => driveWriteWaiting(outputSince(appOutput, chain.launchMark))
 				)
 
 				if (problem !== null) {

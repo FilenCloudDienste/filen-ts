@@ -460,6 +460,38 @@ describe("e2e plan of a quiet pair", () => {
 		expect(release).toHaveBeenCalledExactlyOnceWith("plan-1")
 	})
 
+	it("keeps waiting for a plan while N waits for drive-write, then gives it the timeout, within a cap", async () => {
+		const answers = [null, null, null, plan()]
+		const waiting = [true, true, false]
+		const release = vi.fn(() => Promise.resolve())
+
+		await expect(
+			planProblem(
+				"two-way",
+				() => Promise.resolve(answers.shift() ?? null),
+				release,
+				0,
+				50,
+				1,
+				() => waiting.shift() ?? false,
+				1000
+			)
+		).resolves.toBeNull()
+		expect(release).toHaveBeenCalledExactlyOnceWith("plan-1")
+		await expect(
+			planProblem(
+				"two-way",
+				() => Promise.resolve(null),
+				release,
+				0,
+				5,
+				1,
+				() => true,
+				20
+			)
+		).resolves.toMatch(/^two-way: no plan \(the cloud side not read; N still waiting for drive-write after \d+ s\)$/)
+	})
+
 	it("names a plan with work left or other conflicts than held", async () => {
 		const release = () => Promise.resolve()
 

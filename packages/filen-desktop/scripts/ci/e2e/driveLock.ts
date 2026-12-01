@@ -260,6 +260,32 @@ export function lockWaitNote(output: string): string {
 		: `N still waiting for drive-write (acquire_lock running ${String(Math.round(Number(last[2]) / 1000))} s at ${last[1] ?? ""}): another client holds it`
 }
 
+// An acquire of drive-write returning, with its span's busy and idle times.
+const ACQUIRE_TIMES = new RegExp(
+	String.raw`${NATIVE_TIME}INFO acquire_lock\{resource="drive-write"\}: \S+ close time\.busy=([\d.]+)(µs|ns|ms|s) time\.idle=([\d.]+)(µs|ns|ms|s)\b`
+)
+const UNIT_MS: Readonly<Record<string, number>> = { ns: 1e-6, µs: 1e-3, ms: 1, s: 1000 }
+
+// Whether the last acquire of drive-write the watchdog reported still running has not returned: no acquire closed
+// after the report that took at least as long as the report says it had run. A wait's polls can go over the socket,
+// which logs no lock request, so this reads the acquire's own span, not driveWriteGrants.
+export function driveWriteWaiting(output: string): boolean {
+	const last = matches(output, ACQUIRE_RUNNING).at(-1)
+
+	if (last === undefined) {
+		return false
+	}
+
+	const reported = Date.parse(last[1] ?? "")
+	const ran = Number(last[2])
+
+	return !matches(output, ACQUIRE_TIMES).some(
+		match =>
+			Date.parse(match[1] ?? "") >= reported &&
+			Number(match[2]) * (UNIT_MS[match[3] ?? ""] ?? 0) + Number(match[4]) * (UNIT_MS[match[5] ?? ""] ?? 0) >= ran
+	)
+}
+
 // How much of a pass backoff logged before `at` was still to run then (ms, 0 when none), at most `capMs`.
 export function residualBackoff(output: string, at: number, capMs: number): number {
 	const ends = matches(output, PASS_BACKOFF)

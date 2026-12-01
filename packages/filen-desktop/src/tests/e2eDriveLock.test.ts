@@ -7,6 +7,7 @@ import {
 	DRIVE_LOCK_TIMING,
 	DRIVE_WRITE,
 	driveWriteGrants,
+	driveWriteWaiting,
 	type LockAnswer,
 	lockAnswerOf,
 	type LockPost,
@@ -368,6 +369,17 @@ describe("e2e drive-write in N's log", () => {
 				].join("\n")
 			)
 		).toBe("N's log shows no acquire of drive-write still running")
+	})
+
+	it("says whether an acquire the watchdog reported still running has returned, its polls logged or not", () => {
+		expect(driveWriteWaiting(grant("2026-12-01T09:09:21.687065Z", "510µs"))).toBe(false)
+		expect(
+			driveWriteWaiting([running("2026-12-01T09:10:05.768090Z", 44_067), grant("2026-12-01T09:10:06.000000Z", "24.5µs")].join("\n"))
+		).toBe(true)
+		// A wait whose polls went over the socket: no lock request before its close.
+		expect(
+			driveWriteWaiting([running("2026-12-01T09:10:05.768090Z", 44_067), grant("2026-12-01T09:11:18.728674Z", "117s")].join("\n"))
+		).toBe(false)
 	})
 
 	it("takes what the last pass backoff before a moment still had to run, within a cap", () => {
