@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 chardetng = "=1.0.0"
 
 [dev-dependencies]
-encoding_rs = "=0.8.35"
+encoding_rs = "=0.8.44"
 
 [profile.release]
 opt-level = 3
