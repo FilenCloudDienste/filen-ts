@@ -2,9 +2,11 @@
 # as `filen-desktop@4.0.0`. The tag must match package.json's version.
 #
 # Order: preflight (tag, version, secrets) -> one web build and the arm64 Cloud Files helper -> signed per-platform
-# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> a draft GitHub release -> the CDN
-# feed, artifacts before manifests -> the published feed read back -> the GitHub release made public. A failure at
-# any step leaves the feed untouched or, after the upload, still serving byte-identical copies of what was checked.
+# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS ->
+# a draft GitHub release with every artifact and SHA256SUMS, read back against SHA256SUMS -> the R2 feed through
+# scripts/uploadFeed.sh, at 100 % -> the GitHub release made public. A failure at any step leaves the feed untouched.
+# Staging, pausing and rolling back a published release is rollout-desktop.yml's job. The old CDN is not part of any
+# workflow.
 #
 # Secrets (names only; values live in the repository settings):
 #   CSC_LINK, CSC_KEY_PASSWORD      Developer ID Application certificate (.p12, base64) of Team 7YTW5D2K7P and its
@@ -13,8 +15,6 @@
 #                                   Apple ID and app-specific password used to notarize the apps and disk images.
 #   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
 #                                   Service principal allowed to sign with the Azure Trusted Signing account below.
-#   DESKTOP_FEED_UPLOAD_URL, DESKTOP_FEED_UPLOAD_TOKEN
-#                                   Upload endpoint and bearer token for the CDN feed (see the "Upload to the feed" step).
 name: Release desktop
 
 on:
@@ -72,13 +72,11 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          DESKTOP_FEED_UPLOAD_URL: ${{ secrets.DESKTOP_FEED_UPLOAD_URL }}
-          DESKTOP_FEED_UPLOAD_TOKEN: ${{ secrets.DESKTOP_FEED_UPLOAD_TOKEN }}
         # electron-builder skips notarization and signing silently without them, which would ship builds the
         # installed clients refuse.
         run: |
           missing=0
-          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET DESKTOP_FEED_UPLOAD_URL DESKTOP_FEED_UPLOAD_TOKEN; do
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Secret ${name} is not set."
               missing=1
@@ -606,45 +604,32 @@ jobs:
           merge-multiple: true
       - name: Check every manifest against the artifacts
         run: node packages/filen-desktop/scripts/feedHashes.ts --check release
+      - name: Write SHA256SUMS
+        # GNU format, one line per file but SHA256SUMS itself, sorted by name. Hashed before SHA256SUMS is opened.
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sums="$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum --)"
+          printf '%s\n' "${sums}" > SHA256SUMS
       - name: Attach artifacts to a draft GitHub release
         run: |
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
             gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
           gh release upload "${GITHUB_REF_NAME}" release/* --clobber
-      # Expected inputs:
-      #   DESKTOP_FEED_UPLOAD_URL    HTTPS endpoint where `PUT <url>/<file name>` stores (and overwrites) the request
-      #                              body so the feed URL above serves it under the same name.
-      #   DESKTOP_FEED_UPLOAD_TOKEN  Bearer token that endpoint accepts.
-      # Every artifact is uploaded before any manifest, so a client never reads a manifest naming a file that is not
-      # there yet. Another transport only changes the upload function; the order and the read-back after it stay.
-      - name: Upload to the feed
-        env:
-          DESKTOP_FEED_UPLOAD_URL: ${{ secrets.DESKTOP_FEED_UPLOAD_URL }}
-          DESKTOP_FEED_UPLOAD_TOKEN: ${{ secrets.DESKTOP_FEED_UPLOAD_TOKEN }}
-        working-directory: release
+      # Downloads what the release now holds: every file must match SHA256SUMS, and the release must hold exactly
+      # the files SHA256SUMS names, before anything reaches the feed or the release is made public.
+      - name: Check the GitHub release against SHA256SUMS
         run: |
           set -euo pipefail
-          if [ -z "${DESKTOP_FEED_UPLOAD_URL:-}" ] || [ -z "${DESKTOP_FEED_UPLOAD_TOKEN:-}" ]; then
-            echo "::error::DESKTOP_FEED_UPLOAD_URL and DESKTOP_FEED_UPLOAD_TOKEN must be set to publish to the feed."
-            exit 1
-          fi
-          upload() {
-            echo "Uploading $1"
-            curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors \
-              --header "Authorization: Bearer ${DESKTOP_FEED_UPLOAD_TOKEN}" \
-              --header "Content-Type: application/octet-stream" \
-              --upload-file "$1" "${DESKTOP_FEED_UPLOAD_URL%/}/$1"
-          }
-          for file in *; do
-            case "${file}" in
-              latest*.yml) ;;
-              *) upload "${file}" ;;
-            esac
-          done
-          for file in latest*.yml; do
-            upload "${file}"
-          done
-      - name: Verify the published feed
-        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_FEED_URL}"
+          rm -rf readback
+          gh release download "${GITHUB_REF_NAME}" --dir readback --clobber
+          cd readback
+          sha256sum --strict -c SHA256SUMS
+          diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
+            <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
+      # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests, then the pointer. A
+      # re-run whose version is already live leaves R2 as it is.
+      - name: Upload to the feed
+        run: bash packages/filen-desktop/scripts/uploadFeed.sh release "${GITHUB_REF_NAME#filen-desktop@}"
       - name: Publish the GitHub release
         run: gh release edit "${GITHUB_REF_NAME}" --draft=false

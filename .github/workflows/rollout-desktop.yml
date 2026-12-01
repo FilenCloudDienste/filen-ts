@@ -1,0 +1,115 @@
+# Stages, pauses or rolls back the published desktop update feed by rewriting only the R2 pointer
+# (desktop/current.json): no GitHub release asset changes and no manifest or artifact upload. Every mode takes the
+# version's manifests from its GitHub release, lets scripts/rollout.ts check them against the live feed and write the
+# new stagingPercentage into local copies, publishes the pointer through scripts/uploadFeed.sh and reads the served
+# manifests back.
+#
+# Modes:
+#   percentage  Offers the live version to the given share of installs (0-100). 0 pauses; raising the percentage
+#               resumes.
+#   pause       Writes 0: clients that have not downloaded the release yet stop being offered it. Waiting clients
+#               withdraw at their next hourly check, except where macOS Squirrel has already staged the update.
+#   rollback    Re-points the feed to an older stable version stored on R2 (desktop/releases/<version>/) that is not
+#               the live one, with the given percentage or, without one, 100 (the staging its GitHub-release
+#               manifests carry, as every release ships at 100). Installs already on a newer version do not downgrade (electron-updater's allowDowngrade is
+#               false); the rollback stops further adoption of the bad version and offers the older one to installs
+#               below it.
+#
+# The old CDN is maintained by hand and is never touched here.
+name: Rollout desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: percentage stages the live version, pause writes 0, rollback re-points to an older version on R2
+        type: choice
+        options:
+          - percentage
+          - pause
+          - rollback
+        required: true
+      version:
+        description: Version (x.y.z); the live one for percentage and pause, an older one stored on R2 for rollback
+        type: string
+        required: true
+      percentage:
+        description: 0-100; required for percentage, ignored for pause, optional for rollback
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared with release-desktop.yml and never cancelled, so the pointer is written by one run at a time. GitHub keeps
+  # one pending run per concurrency group, so a third dispatch replaces the queued one.
+  group: release-desktop
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  # The served feed, read by rollout.ts and verifyFeed.ts. DESKTOP_FEED_URL in release-desktop.yml stays the
+  # builder's publish url that scripts/checkPackage.ts checks.
+  DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
+
+jobs:
+  rollout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The R2 credentials are added here together with the R2 upload leg of scripts/uploadFeed.sh.
+    env:
+      MODE: ${{ inputs.mode }}
+      VERSION: ${{ inputs.version }}
+      PERCENTAGE: ${{ inputs.percentage }}
+    steps:
+      - name: Validate the inputs
+        run: |
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '${VERSION}' must be x.y.z."
+            exit 1
+          fi
+          if [ "${MODE}" = "percentage" ] && [ -z "${PERCENTAGE}" ]; then
+            echo "::error::percentage is required for mode percentage."
+            exit 1
+          fi
+          if [ "${MODE}" != "pause" ] && [ -n "${PERCENTAGE}" ] && ! [[ "${PERCENTAGE}" =~ ^(100|[1-9]?[0-9])$ ]]; then
+            echo "::error::percentage '${PERCENTAGE}' must be an integer from 0 to 100."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: |
+            packages/filen-desktop/scripts
+            packages/filen-shared/src
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
+          package-manager-cache: false
+      - name: Download the version's manifests
+        run: gh release download "filen-desktop@${VERSION}" --pattern 'latest*.yml' --dir manifests
+      # Refuses unless the live feed allows the mode (percentage and pause: the version is live and the manifests match
+      # it; rollback: the live version is newer), then writes the new stagingPercentage into the local copies.
+      - name: Rewrite the staging in the manifests
+        run: |
+          set -euo pipefail
+          args=(manifests "${DESKTOP_R2_FEED_URL}" "${MODE}" "${VERSION}")
+          if [ "${MODE}" != "pause" ] && [ -n "${PERCENTAGE}" ]; then
+            args+=("${PERCENTAGE}")
+          fi
+          node packages/filen-desktop/scripts/rollout.ts "${args[@]}"
+      - name: Rewrite the R2 pointer
+        run: |
+          set -euo pipefail
+          if [ "${MODE}" = "rollback" ]; then
+            flag=--rollback
+          else
+            flag=--manifests-only
+          fi
+          bash packages/filen-desktop/scripts/uploadFeed.sh manifests "${VERSION}" "${flag}"
+      - name: Verify the served manifests
+        run: node packages/filen-desktop/scripts/verifyFeed.ts manifests "${DESKTOP_R2_FEED_URL}" --manifests-only
