@@ -119,7 +119,7 @@
 		"eqeqeq": true,
 		"noDuplicateImports": true,
 		"unusedVarsIgnorePrefix": "_",
-		"quotesRule": "filen-mobile and filen-assistant-*: quotes double; filen-office, filen-shared, filen-spellcheck and filen-encoding-detect: double with avoidEscape; filen-web and filen-desktop: left to oxfmt (eslint-js/quotes, ESLint's own rule run by oxlint)",
+		"quotesRule": "filen-mobile and filen-assistant-*: quotes double; filen-office, filen-shared, filen-spellcheck and filen-encoding-detect: double with avoidEscape; filen-web and filen-desktop: no quotes rule, left to oxfmt. Elsewhere the rule is eslint-js/quotes (ESLint's own rule run by oxlint)",
 		"presets": "The rule sets of filen-web: typescript-eslint strictTypeChecked + stylisticTypeChecked (type-aware, through oxlint-tsgolint) + react-hooks + react-refresh. Every other package: @eslint/js recommended + typescript-eslint recommended (filen-mobile also eslint-config-expo, react, react-hooks, @tanstack/query). Each oxlint.config.* lists them rule by rule",
 		"reactCompiler": "enabled in filen-mobile (app.config.ts experiments.reactCompiler) and filen-web (babel-plugin-react-compiler in vite.config.ts); react-hooks compiler rules are on in both",
 		"ruleNames": "oxlint names: core rules bare, typescript/<rule>, react/<rule>, import/<rule>; rules run as the original ESLint rule through oxlint's JS plugins: eslint-js/<rule> (ESLint core: no-restricted-syntax, no-restricted-imports(-ts), quotes, no-useless-assignment, no-unsafe-optional-chaining), react-hooks-js/<rule>, and in filen-mobile react-js/, import-js/, expo/, tanstack-query/. Disable comments use these names"
