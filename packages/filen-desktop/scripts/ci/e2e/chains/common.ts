@@ -626,11 +626,12 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 				by === "os"
 					? os
 					: {
-							crashReport: (executable, pid) => os.crashReport(executable, pid),
+							...os,
 							requestQuit: async () => {
 								const page = renderer?.page ?? fail(`${what}: no page to quit through`)
 
-								await page.evaluate("window.desktop.app.quit()")
+								// Sent after the evaluate answered: the quit's busy box blocks main, which relays the answer.
+								await page.evaluate("setTimeout(() => window.desktop.app.quit())")
 								await renderer?.browser.close().catch(() => undefined)
 							}
 						}
