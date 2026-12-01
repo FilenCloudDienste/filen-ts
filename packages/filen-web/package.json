@@ -79,7 +79,7 @@
 		"comlink": "^4.4.2",
 		"dicom-parser": "1.8.21",
 		"docx-preview": "0.4.1",
-		"dompurify": "3.4.17",
+		"dompurify": "3.5.0",
 		"dxf-viewer": "1.0.51",
 		"fflate": "0.8.3",
 		"hash-wasm": "4.12.0",

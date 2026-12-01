@@ -79,7 +79,7 @@
 		"buffer": "^6.0.3",
 		"burnt": "^0.13.0",
 		"docx-preview": "^0.4.1",
-		"dompurify": "^3.4.17",
+		"dompurify": "^3.5.0",
 		"es-toolkit": "^1.52.0",
 		"eventemitter3": "^5.0.4",
 		"expo": "58.0.21",
