@@ -13,6 +13,7 @@ import {
 } from "@filen/office/react/presentation"
 import { usePresenter } from "@/features/presentation/components/presenter/usePresenter"
 import { DeckSlideShow } from "@/features/presentation/components/slideshow/deckSlideShow"
+import { ShowWindowLayer } from "@/features/presentation/components/slideshow/showWindowLayer"
 import { useTrustedLinkGate } from "@/lib/trustedLinks/useTrustedLinkGate"
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 import { fullscreenSupported } from "@/lib/media/fullscreen"
@@ -427,6 +428,7 @@ export function useDeckPresentation({
 						className="fixed inset-0 z-50 bg-black"
 						onClickCapture={presenter.stageProps.onClickCapture}
 					>
+						<ShowWindowLayer />
 						<DeckSlideShow
 							store={store}
 							deck={deck}

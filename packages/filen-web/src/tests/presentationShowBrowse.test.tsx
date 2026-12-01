@@ -31,6 +31,31 @@ vi.mock("@/lib/trustedLinks/trustedDomainsQuery", () => ({
 vi.mock("@/lib/media/fullscreen", () => ({ fullscreenSupported: () => true }))
 vi.mock("@/features/presentation/components/slideshow/setUpHost", () => ({ SetUpShowHost: () => null }))
 
+// The window chrome's layers the show declares, open while mounted.
+const windowLayers = vi.hoisted(() => ({ open: [] as string[] }))
+
+vi.mock("@/lib/useWindowLayer", async () => {
+	const { useEffect } = await import("react")
+
+	return {
+		useWindowLayer: (surface: { background: string; dark: boolean } | null) => {
+			useEffect(() => {
+				if (surface === null) {
+					return
+				}
+
+				const name = `${surface.background} ${String(surface.dark)}`
+
+				windowLayers.open.push(name)
+
+				return () => {
+					windowLayers.open.splice(windowLayers.open.indexOf(name), 1)
+				}
+			}, [surface])
+		}
+	}
+})
+
 const player = vi.hoisted(() => ({
 	calls: {} as Record<"next" | "prev" | "goto" | "end", (...args: unknown[]) => void>,
 	onKey: undefined as ((event: KeyboardEvent<HTMLDivElement>) => boolean) | undefined
@@ -199,6 +224,18 @@ describe("a show browsed by an individual", () => {
 		})
 		expect(calls.next).toHaveBeenCalledTimes(1)
 		expect(calls.prev).toHaveBeenCalledTimes(1)
+	})
+
+	it("puts the window chrome on black while the show runs in the window", async () => {
+		expect(windowLayers.open).toEqual([])
+
+		await startShow()
+
+		expect(windowLayers.open).toEqual(["black true"])
+
+		cleanup()
+
+		expect(windowLayers.open).toEqual([])
 	})
 
 	it("goes to a slide from the menu and ends the show from it", async () => {
