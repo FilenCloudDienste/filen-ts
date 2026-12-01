@@ -8,6 +8,7 @@ function snapshot(total: bigint): CacheSearchSnapshot {
 	return {
 		results: total === 0n ? [] : [{ parentPath: "Docs", result: { type: "dir", dir: { uuid: "d1" } as unknown as Dir } }],
 		total,
+		totalIsLowerBound: false,
 		live: true
 	}
 }

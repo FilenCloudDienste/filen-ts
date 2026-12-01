@@ -38,6 +38,7 @@ import {
 import { asDirectoryOrFile, driveItemMime, isDirectoryItem, lastModifiedOf, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { CATEGORY_POLICY, extensionOf, itemTypeExtension, previewType } from "@/features/drive/lib/preview.logic"
 import { defaultRevealDeps, resolveContainingDirectoryTarget } from "@/features/drive/lib/reveal"
+import { moreThanCount } from "@/features/drive/hooks/useDriveSearch.logic"
 import { searchDriveOnce, type DriveSearchOnceResult } from "@/features/drive/lib/searchQuery"
 import { WATCHDOG_MS } from "@/features/drive/lib/searchStatus.logic"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
@@ -315,7 +316,9 @@ function searchNote(engine: DriveSearchOnceResult | null): string | null {
 	}
 
 	if (truncated(engine)) {
-		return `Too many names match: ${String(engine.total)} names contain "${engine.name}" and only the first ${String(engine.items.length)} were checked, so matches are likely missing. Ask the user for more specific words from the name.`
+		const count = engine.totalIsLowerBound ? `more than ${String(moreThanCount(engine.total, true))}` : String(engine.total)
+
+		return `Too many names match: ${count} names contain "${engine.name}" and only the first ${String(engine.items.length)} were checked, so matches are likely missing. Ask the user for more specific words from the name.`
 	}
 
 	return null

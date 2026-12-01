@@ -39,6 +39,7 @@ export const ERROR_KINDS = [
 	"ArchiveSolidSkipExceeded",
 	"LockLost",
 	"TlsVerification",
-	"ContentHashMismatch"
+	"ContentHashMismatch",
+	"CacheStorageUnavailable"
 ] as const
 export type SdkErrorKind = (typeof ERROR_KINDS)[number]

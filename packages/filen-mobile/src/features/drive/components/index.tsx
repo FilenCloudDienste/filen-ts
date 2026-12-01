@@ -91,7 +91,7 @@ const Drive = () => {
 	// Before the first layout event layout.width is 0, so we fall back to list for that frame.
 	const isGridActive = isGrid && gridItemWidth > 0
 	const { t } = useTranslation()
-	const { searchQuery, setSearchQuery, searchResults, searchResultPaths, status, totalCount, isCacheSearch } = useDriveSearch({ drivePath })
+	const { searchQuery, setSearchQuery, searchResults, searchResultPaths, status, totalCount, totalIsLowerBound, isCacheSearch } = useDriveSearch({ drivePath })
 	const { sort } = useDriveSortPreference(drivePath)
 	const [hideHiddenItems] = useHideHiddenItems()
 	const [showDotFilen] = useShowDotFilen()
@@ -395,6 +395,7 @@ const Drive = () => {
 											<DriveListFooter
 												status={status}
 												totalCount={totalCount}
+												totalIsLowerBound={totalIsLowerBound}
 												loadedCount={searchResults.length}
 												renderedCount={items.length}
 												hiddenCount={hiddenCount}

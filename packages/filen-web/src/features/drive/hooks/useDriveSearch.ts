@@ -21,6 +21,7 @@ export interface UseDriveSearchResult {
 	results: DriveItem[]
 	parentPaths: ReadonlyMap<string, string>
 	total: bigint
+	totalIsLowerBound: boolean
 	status: SearchStatus
 	clear: () => void
 }
@@ -28,13 +29,22 @@ export interface UseDriveSearchResult {
 interface SearchPushState {
 	hits: SearchHitDTO[]
 	total: bigint
+	totalIsLowerBound: boolean
 	live: boolean
 	resyncing: boolean
 	rootDeleted: boolean
 	hasSnapshot: boolean
 }
 
-const INITIAL_PUSH_STATE: SearchPushState = { hits: [], total: 0n, live: true, resyncing: false, rootDeleted: false, hasSnapshot: false }
+const INITIAL_PUSH_STATE: SearchPushState = {
+	hits: [],
+	total: 0n,
+	totalIsLowerBound: false,
+	live: true,
+	resyncing: false,
+	rootDeleted: false,
+	hasSnapshot: false
+}
 
 // The engine's supersede rejection is expected on every reopen/retune race, never a genuine failure —
 // see searchEngine.ts's own SearchSupersededError doc comment. Never `instanceof
@@ -158,7 +168,14 @@ export function useDriveSearch(rootUuid: string | null, enabled: boolean): UseDr
 
 			snapshotSeqRef.current = push.seq
 			hasHitsRef.current = push.hits.length > 0
-			setPushState(prev => ({ ...prev, hits: push.hits, total: push.total, live: push.live, hasSnapshot: true }))
+			setPushState(prev => ({
+				...prev,
+				hits: push.hits,
+				total: push.total,
+				totalIsLowerBound: push.totalIsLowerBound,
+				live: push.live,
+				hasSnapshot: true
+			}))
 			armGrace()
 			armWatchdog(push.hits.length > 0)
 
@@ -215,7 +232,14 @@ export function useDriveSearch(rootUuid: string | null, enabled: boolean): UseDr
 			if (snapshot.seq > snapshotSeqRef.current) {
 				snapshotSeqRef.current = snapshot.seq
 				hasHitsRef.current = snapshot.hits.length > 0
-				setPushState(prev => ({ ...prev, hits: snapshot.hits, total: snapshot.total, live: snapshot.live, hasSnapshot: true }))
+				setPushState(prev => ({
+					...prev,
+					hits: snapshot.hits,
+					total: snapshot.total,
+					totalIsLowerBound: snapshot.totalIsLowerBound,
+					live: snapshot.live,
+					hasSnapshot: true
+				}))
 			}
 
 			armGrace()
@@ -398,6 +422,7 @@ export function useDriveSearch(rootUuid: string | null, enabled: boolean): UseDr
 		results: items,
 		parentPaths,
 		total: pushState.total,
+		totalIsLowerBound: pushState.totalIsLowerBound,
 		status,
 		clear
 	}

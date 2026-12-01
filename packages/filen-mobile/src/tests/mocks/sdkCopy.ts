@@ -91,7 +91,8 @@ export enum ErrorKind {
 	ArchiveSolidSkipExceeded,
 	LockLost,
 	TlsVerification,
-	ContentHashMismatch
+	ContentHashMismatch,
+	CacheStorageUnavailable
 }
 
 export enum NonRootNormalItem_Tags {

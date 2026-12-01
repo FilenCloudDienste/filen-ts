@@ -104,6 +104,9 @@ export const drive = {
 	search_unavailable_description: "Couldn't search right now. Pull to refresh or try again later.",
 	/** Footer shown when the match count exceeds the result cap; {{shown}} and {{total}} are counts */
 	search_results_truncated: "Showing the first {{shown}} of {{total}} matches (alphabetical). Refine your search to narrow it down.",
+	/** Footer shown instead of search_results_truncated once more matches exist than the search counts exactly; {{shown}} and {{total}} are counts, {{total}} the count it stopped past */
+	search_results_truncated_more_than:
+		"Showing the first {{shown}} of more than {{total}} matches (alphabetical). Refine your search to narrow it down.",
 	/** Empty-state title when every item in a directory listing was withheld by the hide-hidden-items preference */
 	all_items_hidden: "All items are hidden",
 	/** Empty-state subtitle under all_items_hidden. {{setting}} = the toggle's own label, {{path}} = where it lives — both interpolated from their real keys so translations stay in step */

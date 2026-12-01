@@ -299,6 +299,8 @@ export const drive = {
 	driveSearchUnavailable: "Search is unavailable right now",
 	/** Drive search — footer note shown when more matches exist than are currently displayed; {{shown}} = matches loaded so far, {{total}} = total matches found */
 	driveSearchShowingOf: "Showing {{shown}} of {{total}}",
+	/** Drive search — the same footer note once more matches exist than the search counts exactly; {{shown}} = matches loaded so far, {{total}} = the count it stopped past */
+	driveSearchShowingOfMoreThan: "Showing {{shown}} of more than {{total}}",
 
 	// ── Shared identity ──────────────────────────────────────────────────────
 	/** Drive listing row/tile (shared-with-me surface) — muted secondary label naming who shared an item with the user; {{name}} = the sharer's email */

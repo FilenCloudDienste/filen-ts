@@ -23,6 +23,7 @@ import { shouldShowSearchTruncationNotice } from "@/features/drive/hooks/driveSe
 const DriveListFooter = ({
 	status,
 	totalCount,
+	totalIsLowerBound,
 	loadedCount,
 	renderedCount,
 	hiddenCount,
@@ -32,6 +33,8 @@ const DriveListFooter = ({
 	status: DriveSearchStatus
 	// Search only; inert when the listing is not the cache search.
 	totalCount: number
+	// `totalCount` is a lower bound: more than `totalCount - 1` match.
+	totalIsLowerBound: boolean
 	// How many hits the SDK window delivered. Truncation is a property of the WINDOW, so this — not
 	// `resultCount` — decides whether the notice applies: a local display filter shrinks what is
 	// rendered without anything having been left unloaded.
@@ -66,10 +69,15 @@ const DriveListFooter = ({
 					className="text-muted-foreground text-center text-sm"
 					numberOfLines={2}
 				>
-					{t("search_results_truncated", {
-						shown: loadedCount,
-						total: totalCount
-					})}
+					{totalIsLowerBound
+						? t("search_results_truncated_more_than", {
+								shown: loadedCount,
+								total: totalCount - 1
+							})
+						: t("search_results_truncated", {
+								shown: loadedCount,
+								total: totalCount
+							})}
 				</Text>
 			)}
 			{hiddenCount > 0 && (

@@ -32,7 +32,9 @@ export interface SearchHitDTO {
 
 export interface SearchSnapshotDTO {
 	hits: SearchHitDTO[]
+	// Exact up to the SDK's searchTotalCap(); past it, `totalIsLowerBound` says more than `total - 1` match.
 	total: bigint
+	totalIsLowerBound: boolean
 	live: boolean
 }
 
@@ -165,6 +167,7 @@ function toSnapshotDTO(snapshot: CacheSearchSnapshot): SearchSnapshotDTO {
 			item: hit.result.type === "dir" ? hit.result.dir : hit.result.file
 		})),
 		total: snapshot.total,
+		totalIsLowerBound: snapshot.totalIsLowerBound,
 		live: snapshot.live
 	}
 }
@@ -640,7 +643,11 @@ export function createSearchEngine() {
 		onProgress: ((progress: SearchQueryProgress) => void) | undefined
 	): Promise<SearchQueryResult> {
 		const [first = ""] = names
-		const nothing: SearchQueryResult = { snapshot: { hits: [], total: 0n, live: true }, settled: false, name: first }
+		const nothing: SearchQueryResult = {
+			snapshot: { hits: [], total: 0n, totalIsLowerBound: false, live: true },
+			settled: false,
+			name: first
+		}
 
 		if (isCancelled(token) || isShutDown(client)) {
 			return nothing

@@ -116,7 +116,7 @@ import { DriveRow } from "@/features/drive/components/driveRow"
 import { DriveTile } from "@/features/drive/components/driveTile"
 import { SearchInput } from "@/features/drive/components/searchInput"
 import { useDriveSearch } from "@/features/drive/hooks/useDriveSearch"
-import { searchHitNavigationTarget } from "@/features/drive/hooks/useDriveSearch.logic"
+import { moreThanCount, searchHitNavigationTarget } from "@/features/drive/hooks/useDriveSearch.logic"
 import { isSearchConverging } from "@/features/drive/lib/searchStatus.logic"
 import { useDriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 import { ThumbnailRankContext } from "@/features/drive/lib/thumbnailRank"
@@ -1470,7 +1470,14 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 							/>
 						) : null}
 						{isSearchTruncated ? (
-							<span>{t("driveSearchShowingOf", { shown: resolvedCount, total: search.total.toString() })}</span>
+							<span>
+								{search.totalIsLowerBound
+									? t("driveSearchShowingOfMoreThan", {
+											shown: resolvedCount,
+											total: moreThanCount(search.total, true).toString()
+										})
+									: t("driveSearchShowingOf", { shown: resolvedCount, total: search.total.toString() })}
+							</span>
 						) : null}
 						{searchFooterVisible && hiddenCount > 0 ? <span aria-hidden="true">·</span> : null}
 						{hiddenCount > 0 ? <span>{t("driveHiddenItemsNotShown", { count: hiddenCount })}</span> : null}

@@ -28,6 +28,8 @@ export type UseDriveSearch = {
 	// Total match count reported by the SDK (may exceed `searchResults.length`, which is
 	// capped at the window CEILING) — drives the "showing first N of M" truncation footer.
 	totalCount: number
+	// `totalCount` is a lower bound: the SDK stopped counting one match past searchTotalCap().
+	totalIsLowerBound: boolean
 	// The list shows the cache search's results instead of the directory listing.
 	isCacheSearch: boolean
 }
@@ -99,6 +101,7 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 	// path sub-row in the drive search list. Rebuilt from each snapshot.
 	const [searchResultPaths, setSearchResultPaths] = useState<Map<string, string>>(() => new Map<string, string>())
 	const [totalCount, setTotalCount] = useState<number>(0)
+	const [totalIsLowerBound, setTotalIsLowerBound] = useState<boolean>(false)
 	const [live, setLive] = useState<boolean>(true)
 	const [hasSnapshot, setHasSnapshot] = useState<boolean>(false)
 	const [graceElapsed, setGraceElapsed] = useState<boolean>(false)
@@ -164,6 +167,7 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 		setSearchResults([])
 		setSearchResultPaths(new Map<string, string>())
 		setTotalCount(0)
+		setTotalIsLowerBound(false)
 		setLive(true)
 		setHasSnapshot(false)
 		setGraceElapsed(false)
@@ -403,6 +407,7 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 					setSearchResults(next)
 					setSearchResultPaths(nextPaths)
 					setTotalCount(Number(snapshot.total))
+					setTotalIsLowerBound(snapshot.totalIsLowerBound)
 					setLive(snapshot.live)
 					setHasSnapshot(true)
 					everDeliveredSnapshotRef.current = true
@@ -631,6 +636,7 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 		searchResultPaths: showResults ? searchResultPaths : NO_PATHS,
 		status,
 		totalCount: showResults ? totalCount : 0,
+		totalIsLowerBound: showResults && totalIsLowerBound,
 		isCacheSearch
 	}
 }

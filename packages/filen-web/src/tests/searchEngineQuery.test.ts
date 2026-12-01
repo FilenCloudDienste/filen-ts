@@ -4,7 +4,7 @@ import { createSearchEngine, type SearchPush, type SearchQueryProgress } from "@
 import { testUuid } from "@/tests/support/uuid"
 
 function snapshot(overrides: Partial<CacheSearchSnapshot> = {}): CacheSearchSnapshot {
-	return { results: [], total: 0n, live: true, ...overrides }
+	return { results: [], total: 0n, totalIsLowerBound: false, live: true, ...overrides }
 }
 
 type SnapshotListener = (s: CacheSearchSnapshot) => void
@@ -191,7 +191,7 @@ describe("createSearchEngine — query", () => {
 		await vi.advanceTimersByTimeAsync(1)
 
 		await expect(result).resolves.toEqual({
-			snapshot: { hits: [{ parentPath: "Docs", item: hit.result.dir }], total: 1n, live: true },
+			snapshot: { hits: [{ parentPath: "Docs", item: hit.result.dir }], total: 1n, totalIsLowerBound: false, live: true },
 			settled: true,
 			name: "doc"
 		})

@@ -40,6 +40,9 @@ export const errors = {
 	FileChunkNotFound: "This file's data could not be found on the server. It may have been deleted.",
 	/** Fires when a file's downloaded content does not match the checksum stored with it, which fails its download, copy, compress or extract; retrying does not help */
 	ContentHashMismatch: "This file's content doesn't match its stored checksum. It may be damaged.",
+	/** Fires when the browser gives this window no persistent storage for the search index (some private windows, or storage access refused), which fails a drive search */
+	CacheStorageUnavailable:
+		"Search isn't available in this window because the browser doesn't allow it to store data. Private windows often block this.",
 	/** Fires when reading or writing local data failed (e.g. browser storage) */
 	IO: "Could not read or write a file on this device.",
 	/** Fires on an unexpected failure inside the app's file engine */

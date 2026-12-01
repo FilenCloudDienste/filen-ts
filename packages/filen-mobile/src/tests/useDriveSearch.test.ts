@@ -110,8 +110,13 @@ function fileResult(uuid: string, parentPath = "", name?: string, extra?: HitExt
 	return { parentPath, result: { tag: "File", inner: { file } } }
 }
 
-function snapshot({ results = [], total = 0n, live = true }: { results?: unknown[]; total?: bigint; live?: boolean } = {}) {
-	return { results, total, live }
+function snapshot({
+	results = [],
+	total = 0n,
+	totalIsLowerBound = false,
+	live = true
+}: { results?: unknown[]; total?: bigint; totalIsLowerBound?: boolean; live?: boolean } = {}) {
+	return { results, total, totalIsLowerBound, live }
 }
 
 function deliver(snap: ReturnType<typeof snapshot>): void {
@@ -469,6 +474,23 @@ describe("useDriveSearch — result mapping", () => {
 
 		expect(result.current.searchResults).toHaveLength(2)
 		expect(result.current.totalCount).toBe(1500)
+	})
+
+	it("reports whether the total is a lower bound, and clears it on the next exact total", () => {
+		const { result } = render()
+
+		act(() => {
+			result.current.setSearchQuery("x")
+		})
+
+		deliver(snapshot({ results: [fileResult("f1")], total: 10_001n, totalIsLowerBound: true, live: true }))
+
+		expect(result.current.totalCount).toBe(10_001)
+		expect(result.current.totalIsLowerBound).toBe(true)
+
+		deliver(snapshot({ results: [fileResult("f1")], total: 1n, live: true }))
+
+		expect(result.current.totalIsLowerBound).toBe(false)
 	})
 
 	it("reuses the same DriveItem object for an unchanged uuid across snapshots (stable refs)", () => {

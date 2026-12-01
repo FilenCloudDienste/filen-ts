@@ -450,8 +450,14 @@ describe("get_context", () => {
 })
 
 describe("search_items", () => {
-	function engineResult(hits: { parentPath: string; item: unknown }[], total: bigint, name: string, settled = true) {
-		return { snapshot: { hits, total, live: true }, settled, name }
+	function engineResult(
+		hits: { parentPath: string; item: unknown }[],
+		total: bigint,
+		name: string,
+		settled = true,
+		totalIsLowerBound = false
+	) {
+		return { snapshot: { hits, total, totalIsLowerBound, live: true }, settled, name }
 	}
 
 	function engineNames(): string[][] {
@@ -539,6 +545,16 @@ describe("search_items", () => {
 		expect(sdk.searchQuery).toHaveBeenCalledWith({ rootUuid: null, names: ["doc"], itemType: "dir" }, expect.anything(), undefined)
 		expect(json(result)["note"]).toBe(
 			'Too many names match: 5000 names contain "doc" and only the first 1 were checked, so matches are likely missing. Ask the user for more specific words from the name.'
+		)
+	})
+
+	it("says more than the count the engine stopped past when its total is a lower bound", async () => {
+		sdk.searchQuery.mockResolvedValue(engineResult([{ parentPath: "", item: docsRaw }], 10_001n, "doc", true, true))
+
+		const result = await call("search_items", { query: "docs", kind: "directory" })
+
+		expect(json(result)["note"]).toBe(
+			'Too many names match: more than 10000 names contain "doc" and only the first 1 were checked, so matches are likely missing. Ask the user for more specific words from the name.'
 		)
 	})
 
@@ -817,7 +833,11 @@ describe("get_item_info", () => {
 	})
 
 	it("fetches the location through the item-info query when no lookup knew it", async () => {
-		sdk.searchQuery.mockResolvedValue({ status: "done", snapshot: { hits: [], total: 0n, live: true }, settled: true })
+		sdk.searchQuery.mockResolvedValue({
+			status: "done",
+			snapshot: { hits: [], total: 0n, totalIsLowerBound: false, live: true },
+			settled: true
+		})
 		useDriveStore.setState({ selectedItems: [invoice] })
 		at(`/drive/${docs.data.uuid}`)
 		queryClient.removeQueries({ queryKey: driveListingQueryKey({ variant: "drive", uuid: null }) })

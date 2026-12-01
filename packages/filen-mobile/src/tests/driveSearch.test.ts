@@ -51,7 +51,7 @@ import { useDriveSearchStore } from "@/features/drive/store/useDriveSearch.store
 
 function makeFakeSearch() {
 	const uniffiDestroy = vi.fn()
-	const snapshot = { results: [], total: 0n, live: true }
+	const snapshot = { results: [], total: 0n, totalIsLowerBound: false, live: true }
 	const close = vi.fn(async () => {})
 	const setConfig = vi.fn(async () => {})
 	const getRange = vi.fn(async (_start: bigint, _end: bigint, _listener: unknown) => ({ snapshot, handle: { uniffiDestroy } }))

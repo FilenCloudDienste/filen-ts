@@ -26,6 +26,12 @@ export function resolveSearchTransition(engaged: boolean, isActive: boolean): Se
 	return engaged ? "retune" : "open"
 }
 
+// The count a "more than" note names for a lower-bound total: the SDK stops counting one match past its cap, so
+// `total` matches or more means more than `total - 1`. An exact total is named as it is.
+export function moreThanCount(total: bigint, totalIsLowerBound: boolean): bigint {
+	return totalIsLowerBound ? total - 1n : total
+}
+
 export interface SearchResults {
 	items: DriveItem[]
 	// uuid -> the SDK's own "/"-joined ancestor-NAME chain from the search root down to the item's

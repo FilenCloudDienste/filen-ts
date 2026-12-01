@@ -5,7 +5,7 @@ import { buildSearchResults, type SearchResults } from "@/features/drive/hooks/u
 import { GRACE_MS } from "@/features/drive/lib/searchStatus.logic"
 import type { SearchQueryProgress } from "@/workers/searchEngine"
 
-export type DriveSearchOnceResult = SearchResults & { total: bigint; settled: boolean; name: string }
+export type DriveSearchOnceResult = SearchResults & { total: bigint; totalIsLowerBound: boolean; settled: boolean; name: string }
 
 export type DriveSearchProgress = SearchQueryProgress
 
@@ -53,7 +53,13 @@ export async function searchDriveOnce(
 			progress === undefined ? undefined : Comlink.proxy(progress.callback)
 		)
 
-		return { ...buildSearchResults(result.snapshot.hits), total: result.snapshot.total, settled: result.settled, name: result.name }
+		return {
+			...buildSearchResults(result.snapshot.hits),
+			total: result.snapshot.total,
+			totalIsLowerBound: result.snapshot.totalIsLowerBound,
+			settled: result.settled,
+			name: result.name
+		}
 	} finally {
 		progress?.settle()
 		signal?.removeEventListener("abort", onAbort)

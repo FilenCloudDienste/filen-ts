@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { buildSearchResults, resolveSearchTransition, searchHitNavigationTarget } from "@/features/drive/hooks/useDriveSearch.logic"
+import {
+	buildSearchResults,
+	moreThanCount,
+	resolveSearchTransition,
+	searchHitNavigationTarget
+} from "@/features/drive/hooks/useDriveSearch.logic"
 import { testUuid } from "@/tests/support/uuid"
 import { mockDir, mockFile } from "@/tests/fixtures/sdk"
 
@@ -108,5 +113,12 @@ describe("searchHitNavigationTarget", () => {
 		}
 
 		expect(searchHitNavigationTarget(dir, "trash")).toBeNull()
+	})
+})
+
+describe("moreThanCount", () => {
+	it("names one less than a lower-bound total and an exact total as it is", () => {
+		expect(moreThanCount(10_001n, true)).toBe(10_000n)
+		expect(moreThanCount(42n, false)).toBe(42n)
 	})
 })
