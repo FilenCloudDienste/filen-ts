@@ -1,9 +1,9 @@
 # Stages, pauses, rolls back or promotes the published desktop update feed by rewriting only the R2 pointer
 # (desktop/current.json): no GitHub release asset changes and no manifest or artifact upload. Every mode takes the
-# version's manifests (percentage and pause from its GitHub release, rollback and promote from its stored copies on
-# R2), lets scripts/rollout.ts check them against the live feed and write the new stagingPercentage into local
-# copies, publishes the pointer through scripts/uploadFeed.sh and reads the served manifests back. No mode changes
-# which GitHub release is marked Latest.
+# version's manifests from its stored copies on R2, so it works whatever state the GitHub release is in (an emergency
+# pause of a release still in draft included), lets scripts/rollout.ts check them against the live feed and write the
+# new stagingPercentage into local copies, publishes the pointer through scripts/uploadFeed.sh and reads the served
+# manifests back. No mode uses or changes the GitHub release, nor which one is marked Latest.
 #
 # Modes:
 #   percentage  Offers the live version to the given share of installs (0-100). 0 pauses; raising the percentage
@@ -11,8 +11,8 @@
 #   pause       Writes 0: clients that have not downloaded the release yet stop being offered it. Waiting clients
 #               withdraw at their next hourly check, except where macOS Squirrel has already staged the update.
 #   rollback    Re-points the feed to an older stable version stored on R2 (desktop/releases/<version>/) that is not
-#               the live one, with the given percentage or, without one, 100 (the staging its GitHub-release
-#               manifests carry, as every release ships at 100). Installs already on a newer version do not downgrade
+#               the live one, with the given percentage or, without one, 100 (the staging its stored manifests carry,
+#               as every release ships at 100). Installs already on a newer version do not downgrade
 #               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
 #               and offers the older one to installs below it.
 #   promote     Points the feed to a newer stable version stored on R2 than the live one, or to any stored version
@@ -61,8 +61,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
   # The served feed, read by rollout.ts and verifyFeed.ts. DESKTOP_FEED_URL in release-desktop.yml stays the
   # builder's publish url that scripts/checkPackage.ts checks.
   DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
@@ -128,17 +126,10 @@ jobs:
           node-version: 24
           # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
           package-manager-cache: false
-      # percentage and pause take the live version's manifests from its GitHub release. rollback and promote take the
-      # target's stored copies from R2 through the Worker's versioned route, checked against its stored SHA256SUMS:
+      # The version's stored copies on R2 through the Worker's versioned route, checked against its stored SHA256SUMS:
       # exactly what the pointer will serve, whatever state the GitHub release is in.
       - name: Download the version's manifests
-        run: |
-          set -euo pipefail
-          if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then
-            node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"
-          else
-            gh release download "filen-desktop@${VERSION}" --pattern 'latest*.yml' --dir manifests
-          fi
+        run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"
       # Refuses unless the live feed allows the mode (percentage and pause: the version is live and the manifests match
       # it; rollback: the live version is newer; promote: the live version is older, or the feed serves none), then
       # writes the new stagingPercentage into the local copies.

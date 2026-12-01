@@ -27,7 +27,7 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 // Every refusal exits 1 with an ::error:: line.
 
 const usage =
-	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback | --promote]"
+	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored] [--resume] | pointer <dir> <version> --live <file> --manifests-only | --rollback | --promote"
 const ALREADY_LIVE = 10
 const OLDER_THAN_LIVE = 11
 const STORED_BEHIND_LIVE = 12

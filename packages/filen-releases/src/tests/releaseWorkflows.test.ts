@@ -135,6 +135,8 @@ describe("release-desktop.yml", () => {
 
 		expect(check.at).toBeLessThan(step(text, "Attach artifacts to a draft GitHub release").at)
 		expect(check.body).toContain("id: release")
+		expect(check.body).toContain("true) published=false ;;")
+		expect(check.body).toContain("false) published=true ;;")
 
 		const { body } = seamStep(text)
 
@@ -180,11 +182,14 @@ describe("rollout-desktop.yml", () => {
 		expect(body).toContain('flag="--${MODE}"')
 	})
 
-	it("takes rollback and promote manifests from their stored copies on R2", () => {
+	it("takes every mode's manifests from their stored copies on R2, never from the GitHub release", () => {
 		const { body } = step(text, "Download the version's manifests")
 
-		expect(body).toContain('if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then')
-		expect(body).toContain('node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"')
+		expect(body).toContain(
+			'run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"'
+		)
+		expect(text).not.toMatch(/\bgh release\b(?! edit filen-desktop@<version> --latest)/)
+		expect(text).not.toContain("GH_TOKEN")
 	})
 
 	it("checks only the manifests after rewriting the pointer", () => {

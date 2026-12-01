@@ -45,11 +45,11 @@ CI runs all four. A tag `filen-releases@<version>` matching `package.json`'s `ve
 
 ## Rollout
 
-`.github/workflows/rollout-desktop.yml` rewrites only the pointer's `stagingPercentage` on R2; the manifests are never re-uploaded. `0` pauses the rollout.
+`.github/workflows/rollout-desktop.yml` rewrites only the pointer's `stagingPercentage` on R2; the manifests are never re-uploaded. `0` pauses the rollout. Every mode reads the version's manifests from its stored copies on R2 (`/desktop/releases/<version>/`, checked against its stored `SHA256SUMS`), never from the GitHub release, so a pause works while the release is still a draft.
 
 ## Rollback
 
-Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and be older than the live one. The manifests are read from the version's stored copies on R2 (`/desktop/releases/<version>/`, checked against its stored `SHA256SUMS`), so the GitHub release's state does not matter. The pointer then names it, with the staging its manifests carry (100 unless a percentage is given). It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
+Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and be older than the live one. The pointer then names it, with the staging its manifests carry (100 unless a percentage is given). It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
 
 ## Promote
 
@@ -69,6 +69,8 @@ A re-run whose version is already on R2 (`desktop/releases/<version>/latest.yml`
 - An older version is live and the GitHub release is still a draft, or no pointer exists: a run that stopped before its pointer write. The stored `SHA256SUMS` must equal the run's, and the pointer is then written.
 
 It reads the served feed back when it wrote the pointer and the version's own stored copies otherwise, then finishes the GitHub release, marked Latest only when the pointer names it.
+
+Rolling back a version whose GitHub release is still a draft, then re-running that release's failed jobs, points the feed at it again: the draft reads as a run that stopped before its pointer write. Re-run only to finish a release; to keep a rollback of a draft, publish or delete the draft first.
 
 ## Legacy 3.x feed
 

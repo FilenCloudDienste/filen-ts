@@ -606,13 +606,20 @@ jobs:
         id: release
         run: |
           set -euo pipefail
+          # Fails closed: only a missing release, or an isDraft of exactly true or false, is understood.
           errors="${RUNNER_TEMP}/release-view.err"
-          published=false
           if isDraft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft 2> "${errors}")"; then
-            if [ "${isDraft}" = "false" ]; then
-              published=true
-            fi
-          elif ! grep -q 'release not found' "${errors}"; then
+            case "${isDraft}" in
+              true) published=false ;;
+              false) published=true ;;
+              *)
+                echo "::error::gh release view answered isDraft '${isDraft}', not true or false."
+                exit 1
+                ;;
+            esac
+          elif grep -q 'release not found' "${errors}"; then
+            published=false
+          else
             cat "${errors}" >&2
             exit 1
           fi
