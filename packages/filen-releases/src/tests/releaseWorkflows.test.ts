@@ -105,6 +105,7 @@ describe("release-desktop.yml", () => {
 	it("hashes, attaches, uploads and reads back before the release goes public", () => {
 		const order = [
 			step(text, "Write SHA256SUMS").at,
+			step(text, "Refuse a rebuild of a stored or published version").at,
 			step(text, "Attach artifacts to a draft GitHub release").at,
 			seamStep(text).at,
 			verifySteps(text)[0]?.at ?? -1,
@@ -116,8 +117,9 @@ describe("release-desktop.yml", () => {
 		expect(order).toEqual([...order].sort((a, b) => a - b))
 	})
 
-	it("reads the served feed back only when this run wrote the pointer", () => {
+	it("reads the served manifests back only when this run wrote the pointer", () => {
 		expect(verifySteps(text)[0]?.body).toContain("if: steps.feed.outputs.pointer == 'written'")
+		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_FEED_URL}" --manifests-only')
 	})
 
 	it("marks the release Latest only when the pointer names it", () => {
@@ -142,8 +144,34 @@ describe("release-desktop.yml", () => {
 		expect(body).toContain('if [ "${PUBLISHED}" = "false" ]; then\n            args+=(--resume)')
 	})
 
-	it("reads SHA256SUMS back from the R2 feed", () => {
-		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
+	it("reads every stored file back from the version's own directory on R2, whatever the pointer", () => {
+		const { body } = step(text, "Verify SHA256SUMS on R2")
+
+		expect(body).not.toContain("if:")
+		expect(body).toContain('base="${DESKTOP_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"')
+		expect(body).toContain('"${fetch[@]}" "${base}SHA256SUMS" | cmp - release/SHA256SUMS')
+		expect(body).toContain("done < <(sed -E 's/^[0-9a-f]{64} [ *]//' release/SHA256SUMS)")
+		expect(body).toContain("sha256sum --strict -c ../release/SHA256SUMS")
+		expect(text).not.toContain("${DESKTOP_FEED_URL}SHA256SUMS")
+	})
+
+	it("refuses a rebuild against the stored and the published SHA256SUMS before attaching anything", () => {
+		const { body } = step(text, "Refuse a rebuild of a stored or published version")
+
+		expect(body).toContain("PUBLISHED: ${{ steps.release.outputs.published }}")
+		expect(body).toContain('url="${DESKTOP_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/SHA256SUMS"')
+		expect(body).toContain('if ! cmp -s "${stored}" release/SHA256SUMS; then')
+		expect(body).toContain("404) ;;")
+		expect(body).toContain('if [ "${PUBLISHED}" = "true" ]; then')
+		expect(body).toContain('if ! cmp -s "${RUNNER_TEMP}/published-SHA256SUMS" release/SHA256SUMS; then')
+		expect(body.match(/exit 1/g)).toHaveLength(3)
+	})
+
+	it("never replaces a published release's assets", () => {
+		const { body } = step(text, "Attach artifacts to a draft GitHub release")
+
+		expect(body).toContain("if: steps.release.outputs.published != 'true'")
+		expect(text.match(/gh release upload /g)).toHaveLength(1)
 	})
 })
 

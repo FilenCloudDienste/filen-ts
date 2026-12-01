@@ -2,15 +2,16 @@
 # as `filen-desktop@4.0.0`. The tag must match package.json's version.
 #
 # Order: preflight (tag, version, secrets) -> one web build and the arm64 Cloud Files helper -> signed per-platform
-# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS ->
-# a draft GitHub release with every artifact and SHA256SUMS, read back against SHA256SUMS -> R2 through
-# scripts/uploadFeed.sh (artifacts, manifests, SHA256SUMS, then the current.json pointer), at 100 % ->
-# releases.filen.io read back (feed and SHA256SUMS) -> the GitHub release made public. A failure at any step leaves
-# the feed untouched. A tag older than the live version uploads its files to R2 and leaves the pointer on the newer
-# one. A re-run of a version already on R2 uploads nothing; it points the feed at the version only when its GitHub
-# release was never published (a run that stopped before its pointer write) and no newer version is live, and
-# otherwise leaves the pointer as it is. Staging, pausing, rolling back and promoting a published release is
-# rollout-desktop.yml's job.
+# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS,
+# which must equal the copy already stored on R2 or published on GitHub, if any -> a draft GitHub release with every
+# artifact and SHA256SUMS (a published release's assets are never replaced), read back against SHA256SUMS -> R2
+# through scripts/uploadFeed.sh (artifacts and SHA256SUMS, the manifests with latest.yml last, then the current.json
+# pointer), at 100 % -> releases.filen.io read back (the served manifests, then every stored file against SHA256SUMS)
+# -> the GitHub release made public. A failure at any step leaves the feed untouched. A tag older than the live
+# version uploads its files to R2 and leaves the pointer on the newer one. A re-run of a version already on R2 uploads
+# nothing; it points the feed at the version only when its GitHub release was never published (a run that stopped
+# before its pointer write) and no newer version is live, and otherwise leaves the pointer as it is. Staging, pausing,
+# rolling back and promoting a published release is rollout-desktop.yml's job.
 # The 3.x feed is maintained by hand outside CI.
 #
 # Secrets (names only; values live in the repository or organization settings):
@@ -652,7 +653,43 @@ jobs:
           set -euo pipefail
           sums="$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum --)"
           printf '%s\n' "${sums}" > SHA256SUMS
+      # Signing makes every build's bytes differ, so a rebuild ("Re-run all jobs", a re-pushed tag) must not reach a
+      # version already stored or published: its SHA256SUMS must equal the stored copy on R2 (one small read through
+      # the Worker's versioned route; 404 when the version is not stored) and, once the release is published, the
+      # release's own. A run that stopped before its pointer write re-runs its failed jobs with the same artifacts and
+      # passes.
+      - name: Refuse a rebuild of a stored or published version
+        env:
+          PUBLISHED: ${{ steps.release.outputs.published }}
+        run: |
+          set -euo pipefail
+          hint="Recover with Re-run failed jobs of the run that built it, never Re-run all jobs or a re-pushed tag."
+          stored="${RUNNER_TEMP}/stored-SHA256SUMS"
+          url="${DESKTOP_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/SHA256SUMS"
+          status="$(curl --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -H 'Cache-Control: no-cache' -o "${stored}" -w '%{http_code}' "${url}")"
+          case "${status}" in
+            200)
+              if ! cmp -s "${stored}" release/SHA256SUMS; then
+                echo "::error::This run's SHA256SUMS differs from the one stored on R2 for ${GITHUB_REF_NAME}: its artifacts are a rebuild. ${hint}"
+                exit 1
+              fi
+              ;;
+            404) ;;
+            *)
+              echo "::error::${url} answered HTTP ${status}"
+              exit 1
+              ;;
+          esac
+          if [ "${PUBLISHED}" = "true" ]; then
+            gh release download "${GITHUB_REF_NAME}" --pattern SHA256SUMS --output "${RUNNER_TEMP}/published-SHA256SUMS" --clobber
+            if ! cmp -s "${RUNNER_TEMP}/published-SHA256SUMS" release/SHA256SUMS; then
+              echo "::error::This run's SHA256SUMS differs from the published GitHub release ${GITHUB_REF_NAME}'s: its artifacts are a rebuild. ${hint}"
+              exit 1
+            fi
+          fi
+      # A published release keeps its assets, which the previous step proved equal to this run's.
       - name: Attach artifacts to a draft GitHub release
+        if: steps.release.outputs.published != 'true'
         run: |
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
             gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
@@ -668,7 +705,8 @@ jobs:
           sha256sum --strict -c SHA256SUMS
           diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
             <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
-      # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests, then the pointer. A
+      # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests with latest.yml last, then
+      # the pointer. A
       # re-run (the version already on R2) uploads nothing. It keeps or leaves the pointer, so a rollout's staging or a
       # rollback survives it, unless the release was never published (--resume) and no newer version is live: then it
       # finishes the stopped run by writing the pointer. A tag older than the live version uploads its files and leaves
@@ -687,31 +725,20 @@ jobs:
             args+=(--resume)
           fi
           bash packages/filen-desktop/scripts/uploadFeed.sh "${args[@]}"
-      # Reads the feed back as an installed client does, once this run has pointed it at the version. Otherwise the
-      # served manifests may carry a rollout's staging or name another version, and the next step reads back the
-      # version's own stored copies instead.
+      # Reads the served manifests back as an installed client does, once this run has pointed the feed at the version
+      # (retried for longer than the Worker keeps the previous pointer, 30 s). Otherwise the served manifests may carry
+      # a rollout's staging or name another version. The files they name are the version's stored copies, which the
+      # next step reads back.
       - name: Verify the served feed
         if: steps.feed.outputs.pointer == 'written'
-        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_FEED_URL}"
-      # A mismatch or failure stops the job before the GitHub release is made public. The served copy is retried for
-      # longer than the Worker keeps the previous pointer (30 s). Without a new pointer, this version's stored copies
-      # are read back from its own directory instead, every file against SHA256SUMS.
+        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_FEED_URL}" --manifests-only
+      # Every stored copy of the version (artifacts, blockmaps, manifests), each downloaded once from its own directory,
+      # against SHA256SUMS, which must equal the stored one. A mismatch or failure stops the job before the GitHub
+      # release is made public.
       - name: Verify SHA256SUMS on R2
-        env:
-          POINTER: ${{ steps.feed.outputs.pointer }}
         run: |
           set -euo pipefail
           fetch=(curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -H 'Cache-Control: no-cache')
-          if [ "${POINTER}" = "written" ]; then
-            for attempt in 1 2 3 4 5 6; do
-              if "${fetch[@]}" "${DESKTOP_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS; then
-                exit 0
-              fi
-              echo "SHA256SUMS on R2: no match (attempt ${attempt}/6)"
-              sleep 15
-            done
-            exit 1
-          fi
           base="${DESKTOP_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"
           "${fetch[@]}" "${base}SHA256SUMS" | cmp - release/SHA256SUMS
           rm -rf r2readback
