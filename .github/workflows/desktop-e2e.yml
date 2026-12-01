@@ -537,7 +537,7 @@ jobs:
         run: pnpm install --frozen-lockfile --filter "@filen/releases..."
       - name: Bundle the Worker
         env:
-          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_SEND_METRICS: 'false'
         run: pnpm --filter @filen/releases run bundle
       - name: Upload the bundle
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

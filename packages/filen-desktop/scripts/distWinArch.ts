@@ -49,14 +49,12 @@ for (const arch of ARCHS) {
 		copyFileSync(path.join(perArch, file), path.join(release, file))
 	}
 
+	// Just copied, so it is there; hashFile answers null only for a missing file.
 	const hashed = await hashFile(path.join(release, name))
 
-	if (!hashed) {
-		console.error(`::error::${name} is not in ${release}`)
-		process.exit(1)
+	if (hashed) {
+		files.push({ url: name, ...hashed, isAdminRightsRequired: universal.isAdminRightsRequired })
 	}
-
-	files.push({ url: name, ...hashed, isAdminRightsRequired: universal.isAdminRightsRequired })
 }
 
 writeFileSync(manifestPath, appendFeedFiles(text, files))

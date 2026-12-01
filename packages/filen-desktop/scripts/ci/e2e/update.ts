@@ -259,8 +259,9 @@ export type FeedVia = "r2" | "plain"
 // without it may send multi-range requests; electron-updater falls back to a full download there.
 const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
 
-// What a feed serves for one update of `updateFile` (updateFileFor: the file the from-version downloads). `updatePath` is where the updater fetches the update file, as the feed logs it: the
-// bare name on the plain feed, the versioned release path on the r2 feed (the Worker's manifests name it there).
+// What a feed serves for one update of `updateFile` (updateFileFor: the file the from-version downloads). `updatePath`
+// is where the updater fetches the update file, as the feed logs it: the bare name on the plain feed, the versioned
+// release path on the r2 feed (the Worker's manifests name it there).
 // `blockmapPaths` are the only places the updater may fetch a blockmap from: N's, and N-1's when `previous` is stored.
 export async function feedFor(
 	target: Target,

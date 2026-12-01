@@ -196,8 +196,9 @@ const config: Configuration = {
 		include: "build/installer.nsh",
 		// latest.yml lists this universal installer first, for pre-6.8 electron-updater clients, which take files[0].
 		// The per-architecture installers (scripts/distWinArch.ts, a second pass) come next; 6.8+ clients pick them by
-		// process.arch, so an x64 build running under emulation on Windows on Arm stays x64. A client's first
-		// per-architecture update downloads in full, as it has no blockmap of that installer yet.
+		// process.arch, so an x64 build running under emulation on Windows on Arm stays x64. A client that updated
+		// before diffs its first per-architecture update against the cached universal installer's blockmap; a fresh
+		// install from Filen_win.exe has none to match and falls back to a full download once.
 		artifactName: "Filen_win.${ext}"
 	},
 	linux: {
