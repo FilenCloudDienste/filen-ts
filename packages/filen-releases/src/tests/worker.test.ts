@@ -337,3 +337,108 @@ describe("worker", () => {
 		expect(response.body).toBeNull()
 	})
 })
+
+describe("index pages", () => {
+	function serve(bucket: FakeBucket): (path: string, method?: string) => Promise<Response> {
+		const worker = createWorker(() => 0)
+
+		return (path, method = "GET") => worker.fetch(new Request(`${ORIGIN}${path}`, { method }), { RELEASES: bucket })
+	}
+
+	function expectIndex(response: Response): void {
+		expect(response.status).toBe(200)
+		expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8")
+		expect(response.headers.get("Cache-Control")).toBe("public, max-age=60")
+	}
+
+	it("lists every version across pages, newest first, with latest on the pointer", async () => {
+		const bucket = new FakeBucket(2)
+
+		for (const version of ["4.0.0", "4.0.1", "4.0.2", "4.0.9", "4.0.10"]) {
+			bucket.put(`desktop/releases/${version}/latest.yml`, "x")
+		}
+
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.2"}\n')
+
+		const response = await serve(bucket)("/desktop/")
+		const html = await response.text()
+
+		expectIndex(response)
+
+		const hrefs = [...html.matchAll(/href="\/desktop\/releases\/([^"/]+)\/"/g)].map(match => match[1])
+
+		expect(hrefs).toEqual(["4.0.10", "4.0.9", "4.0.2", "4.0.1", "4.0.0"])
+		expect(html).toContain('<tr><td><a href="/desktop/releases/4.0.2/">4.0.2/</a></td><td></td><td></td><td>latest</td></tr>')
+		expect(html.match(/latest/g)).toHaveLength(1)
+		expect(bucket.calls.filter(call => call.startsWith("list ")).length).toBe(3)
+	})
+
+	it("index never shows the rollout", async () => {
+		const bucket = new FakeBucket()
+
+		bucket.put("desktop/releases/4.0.0/latest.yml", "x")
+		bucket.put("desktop/releases/4.0.1/latest.yml", "x")
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":10}\n')
+
+		const html = await (await serve(bucket)("/desktop/")).text()
+
+		expect(html).toContain('<tr><td><a href="/desktop/releases/4.0.1/">4.0.1/</a></td><td></td><td></td><td>latest</td></tr>')
+		// Every filled plain cell on the page is a note, and the only note is latest.
+		expect(html.match(/<td>[^<]+<\/td>/g)).toEqual(["<td>latest</td>"])
+	})
+
+	it("without a pointer the desktop index is served without latest", async () => {
+		const bucket = new FakeBucket()
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", "x")
+
+		const response = await serve(bucket)("/desktop/")
+		const html = await response.text()
+
+		expectIndex(response)
+		expect(html).toContain('href="/desktop/releases/4.0.1/"')
+		expect(html).not.toContain("latest")
+	})
+
+	it("version index lists files with exact size and upload time", async () => {
+		const bucket = new FakeBucket()
+		const installer = "x".repeat(123_457)
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", "version: 4.0.1\n")
+		bucket.put("desktop/releases/4.0.1/Filen Setup.exe", installer)
+		bucket.put("desktop/releases/4.0.1/a\\b", "unservable")
+		bucket.put("desktop/releases/4.0.10/latest.yml", "other")
+		bucket.put("desktop/releases/4.0.2/a\\b", "unservable")
+
+		const fetch = serve(bucket)
+		const response = await fetch("/desktop/releases/4.0.1/")
+		const html = await response.text()
+
+		expectIndex(response)
+		expect(html).toContain('href="/desktop/releases/4.0.1/Filen%20Setup.exe"')
+		expect(html).toContain('href="/desktop/releases/4.0.1/latest.yml"')
+		expect(html).not.toContain("a%5Cb")
+		expect(html).not.toContain("4.0.10")
+		expect(html).toContain("<td>123457</td>")
+		expect(html).toContain("<td>2026-01-01T00:00:02.000Z</td>")
+		expect(bucket.calls).toEqual(["list desktop/releases/4.0.1/"])
+
+		const head = await fetch("/desktop/releases/4.0.1/", "HEAD")
+
+		expectIndex(head)
+		expect(head.body).toBeNull()
+
+		// No servable object: an unknown version and one holding only unservable names.
+		expect((await fetch("/desktop/releases/4.0.3/")).status).toBe(404)
+		expect((await fetch("/desktop/releases/4.0.2/")).status).toBe(404)
+	})
+
+	it("landing page links to desktop", async () => {
+		const bucket = new FakeBucket()
+		const response = await serve(bucket)("/")
+
+		expectIndex(response)
+		expect(await response.text()).toContain('href="/desktop/"')
+		expect(bucket.calls).toEqual([])
+	})
+})

@@ -19,7 +19,8 @@ const RELEASE_CACHE = "public, max-age=31536000, immutable"
 const INDEX_CACHE = "public, max-age=60"
 const RELEASES_PREFIX = "desktop/releases/"
 
-// No release is live yet (first deploy) or the pointer is malformed: ask clients to come back, never cache the answer.
+// No release is live yet (first deploy), the pointer is malformed or a request failed unexpectedly: ask clients to come
+// back, never cache the answer.
 function unavailable(): Response {
 	return noStore(503, { "Retry-After": "60" })
 }
@@ -108,19 +109,22 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 	async function versionIndex(request: Request, env: Env, version: string): Promise<Response> {
 		const prefix = `${RELEASES_PREFIX}${version}/`
 		const { objects } = await listAll(env.RELEASES, prefix)
+		// Only names the release route serves, so every row links to an object.
+		const rows = objects
+			.map(object => ({ name: object.key.slice(prefix.length), object }))
+			.filter(({ name }) => isObjectName(name))
+			.map(({ name, object }) => ({
+				href: `/desktop/releases/${version}/${name}`,
+				label: name,
+				size: object.size,
+				uploaded: object.uploaded
+			}))
 
-		if (objects.length === 0) {
+		if (rows.length === 0) {
 			return notFound()
 		}
 
-		return indexPage(request, `Filen desktop ${version}`, [
-			{ href: "/desktop/", label: "../" },
-			...objects.map(object => {
-				const name = object.key.slice(prefix.length)
-
-				return { href: `/desktop/releases/${version}/${name}`, label: name, size: object.size, uploaded: object.uploaded }
-			})
-		])
+		return indexPage(request, `Filen desktop ${version}`, [{ href: "/desktop/", label: "../" }, ...rows])
 	}
 
 	async function route(request: Request, env: Env, segments: string[]): Promise<Response> {
