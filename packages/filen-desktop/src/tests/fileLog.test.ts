@@ -1,11 +1,12 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createFileLog, formatLogLine, LOG_FILE_MAX_BYTES, LOG_LINE_MAX_LENGTH } from "../main/fileLog.ts"
 
 const AT = new Date("2026-10-26T12:00:00.000Z")
+const line = (text: string) => `[2026-10-26T12:00:00.000Z] INFO ${text}\n`
 // Windows has no POSIX permission bits.
 const posix = process.platform !== "win32"
 
@@ -65,29 +66,155 @@ describe("createFileLog", () => {
 		expect(await log.read()).toBe("[2026-10-26T12:00:00.000Z] INFO one\n[2026-10-26T12:00:00.000Z] INFO two\n")
 	})
 
-	it("writes a batch a flushSync took over once, wherever its own write was", async () => {
-		const line = (text: string) => `[2026-10-26T12:00:00.000Z] INFO ${text}\n`
+	it("appends a batch whose write has not started on a flushSync, and skips its own write", async () => {
+		const gate = Promise.withResolvers<void>()
+		const opening = Promise.withResolvers<void>()
+		const log = createFileLog(path.join(directory, "logs"), () => AT, {
+			open: async (...args: Parameters<typeof open>) => {
+				opening.resolve()
+				await gate.promise
 
-		// From still opening the file to written: the takeover lands at every point of the batch's write.
-		for (let ticks = 1; ticks <= 8; ticks++) {
-			const logs = path.join(directory, `logs-${String(ticks)}`)
-			const log = createFileLog(logs, () => AT)
-
-			log.write("info", "one")
-			await log.read()
-			log.write("info", "two")
-
-			for (let tick = 0; tick < ticks; tick++) {
-				await new Promise(resolve => setImmediate(resolve))
+				return open(...args)
 			}
+		})
 
-			log.flushSync()
-			log.write("info", "three")
-			log.flushSync()
+		log.write("info", "one")
+		log.flushSync()
+		log.write("info", "two")
+		await opening.promise
+		log.flushSync()
+		log.write("info", "three")
+		log.flushSync()
+		gate.resolve()
 
-			expect(await log.read()).toBe(line("one") + line("two") + line("three"))
-			expect(readFileSync(path.join(logs, "main.log"), "utf8")).toBe(line("one") + line("two") + line("three"))
+		expect(await log.read()).toBe(line("one") + line("two") + line("three"))
+	})
+
+	it("leaves a batch whose write started to land on its own, once", async () => {
+		const gate = Promise.withResolvers<void>()
+		const writing = Promise.withResolvers<void>()
+		const log = createFileLog(path.join(directory, "logs"), () => AT, {
+			open: async (...args: Parameters<typeof open>) => {
+				const handle = await open(...args)
+				const write = handle.write.bind(handle)
+
+				return Object.assign(handle, {
+					write: async (...written: Parameters<typeof write>) => {
+						writing.resolve()
+						await gate.promise
+
+						return write(...written)
+					}
+				})
+			}
+		})
+
+		log.write("info", "one")
+		log.flushSync()
+		log.write("info", "two")
+		await writing.promise
+		log.write("info", "three")
+		log.flushSync()
+		gate.resolve()
+
+		const text = await log.read()
+
+		expect(text.startsWith(line("one"))).toBe(true)
+		expect(text.split("\n").filter(entry => entry.endsWith(" two"))).toHaveLength(1)
+		expect(text.split("\n").filter(entry => entry.endsWith(" three"))).toHaveLength(1)
+		expect(text.length).toBe((line("one") + line("two") + line("three")).length)
+	})
+
+	it("keeps every line of two writers on one directory, untorn", async () => {
+		const logs = path.join(directory, "logs")
+		const primary = createFileLog(logs, () => AT)
+		const second = createFileLog(logs, () => AT)
+
+		primary.write("info", "primary one")
+		await primary.read()
+		second.write("info", "another instance quitting")
+		second.flushSync()
+		primary.write("info", "primary two")
+		await primary.read()
+
+		const text = readFileSync(path.join(logs, "main.log"), "utf8")
+
+		expect(text).toBe(line("primary one") + line("another instance quitting") + line("primary two"))
+		expect(text.includes("\0")).toBe(false)
+	})
+
+	it("starts the file again after it was deleted from outside, without padding", async () => {
+		const logs = path.join(directory, "logs")
+		const log = createFileLog(logs, () => AT)
+
+		log.write("info", "one")
+		await log.read()
+		await rm(logs, { recursive: true, force: true })
+		log.write("info", "two")
+		await log.read()
+		log.write("info", "three")
+		log.flushSync()
+
+		expect(readFileSync(path.join(logs, "main.log"), "utf8")).toBe(line("two") + line("three"))
+	})
+
+	it("writes nothing while the directory is being deleted, and the lines after into a new file", async () => {
+		const logs = path.join(directory, "logs")
+		const log = createFileLog(logs, () => AT)
+		const removing = Promise.withResolvers<void>()
+		const removed = Promise.withResolvers<void>()
+
+		log.write("info", "before")
+		await log.read()
+
+		const cleared = log.clear(async target => {
+			await rm(target, { recursive: true, force: true })
+			removing.resolve()
+			await removed.promise
+		})
+
+		await removing.promise
+		log.write("info", "during")
+		log.flushSync()
+		expect(existsSync(logs)).toBe(false)
+		removed.resolve()
+		await cleared
+
+		expect(await log.read()).toBe(line("during"))
+	})
+
+	it("backs off a refused rotation, caps the file and rotates once it is allowed", async () => {
+		const logs = path.join(directory, "logs")
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+
+		await mkdir(path.join(logs, "main.1.log", "held"), { recursive: true })
+		await writeFile(path.join(logs, "main.log"), "x".repeat(LOG_FILE_MAX_BYTES - 10))
+
+		const log = createFileLog(logs, () => AT)
+		const message = "y".repeat(200)
+
+		// Three megabytes logged while the rename is refused.
+		for (let index = 0; index < (3 * LOG_FILE_MAX_BYTES) / 250; index++) {
+			log.write("info", message)
+			log.flushSync()
 		}
+
+		const refusals = warn.mock.calls.filter(([text]) => String(text).startsWith("log rotation refused")).length
+
+		expect(refusals).toBeGreaterThan(0)
+		expect(refusals).toBeLessThanOrEqual(3 * 8 + 1)
+		expect(statSync(path.join(logs, "main.log")).size).toBeLessThanOrEqual(2 * LOG_FILE_MAX_BYTES)
+
+		await rm(path.join(logs, "main.1.log"), { recursive: true })
+
+		for (let index = 0; index < LOG_FILE_MAX_BYTES / 250; index++) {
+			log.write("info", message)
+			log.flushSync()
+		}
+
+		expect(statSync(path.join(logs, "main.1.log")).isFile()).toBe(true)
+		expect(statSync(path.join(logs, "main.log")).size).toBeLessThanOrEqual(LOG_FILE_MAX_BYTES)
+		warn.mockRestore()
 	})
 
 	it("writes every line at once after syncFromNow, before the next tick", () => {
