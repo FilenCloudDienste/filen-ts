@@ -491,8 +491,10 @@ export interface Chain {
 	// Launches 4.x with its debugging port and connects to its page; a launch that shows no page (startMinimized) gets a
 	// second instance, which shows the window. Returns whether it started hidden. `extra` reaches this launch only.
 	connect(extra?: LaunchExtra): Promise<boolean>
-	// Asks 4.x's main processes to quit gracefully (DesktopOs.requestQuit), failing on an unclean exit or a crash report.
-	quit(what: string): Promise<void>
+	// Asks 4.x's main processes to quit gracefully, failing on an unclean exit or a crash report: as the OS does
+	// (DesktopOs.requestQuit: a SIGTERM ends the app without asking), or with `by` "user" as a user's quit does
+	// (the page's quit, which asks first while anything runs).
+	quit(what: string, by?: "os" | "user"): Promise<void>
 	// A step that leaves a session behind on failure signs out through the page first.
 	signedOutOnFailure(step: () => Promise<void>): Promise<void>
 	// Before the sign-out, signed in: main.log as it is (the sign-out deletes it) and the witness.
@@ -615,12 +617,30 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 			return !shown
 		},
 
-		async quit(what) {
-			await chain.renderer?.browser.close().catch(() => undefined)
+		async quit(what, by = "os") {
+			const renderer = chain.renderer
+
 			chain.renderer = null
 
+			const asked: Pick<DesktopOs, "crashReport" | "requestQuit"> =
+				by === "os"
+					? os
+					: {
+							crashReport: (executable, pid) => os.crashReport(executable, pid),
+							requestQuit: async () => {
+								const page = renderer?.page ?? fail(`${what}: no page to quit through`)
+
+								await page.evaluate("window.desktop.app.quit()")
+								await renderer?.browser.close().catch(() => undefined)
+							}
+						}
+
+			if (by === "os") {
+				await renderer?.browser.close().catch(() => undefined)
+			}
+
 			await quitInstance(
-				os,
+				asked,
 				target,
 				chain.launched,
 				what,

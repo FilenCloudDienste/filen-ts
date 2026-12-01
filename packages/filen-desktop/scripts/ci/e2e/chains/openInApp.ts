@@ -477,7 +477,8 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 					notes.push("the save waits")
 
-					const [answered, quit] = await Promise.allSettled([answer(QUIT, "quit"), chain.quit("N-offline")])
+					// A user's quit: a SIGTERM ends the app without asking.
+					const [answered, quit] = await Promise.allSettled([answer(QUIT, "quit"), chain.quit("N-offline", "user")])
 
 					if (answered.status === "rejected") {
 						fail(`the quit prompt: ${errorMessage(answered.reason)}`)
