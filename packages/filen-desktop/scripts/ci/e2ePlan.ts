@@ -16,7 +16,7 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //               install depth) runs in every release run and when named; never at night, and not for rpm.
 //               update-flow (staging, re-checks, withdrawal and install on quit, install depth) runs on
 //               UPDATE_FLOW_FORMATS: all of them at release and when named, one a night rotated by the day (day
-//               modulo 3, so over a week one entry gets a third night). keyring
+//               modulo 4, so over a week three entries get a second night). keyring
 //               (chain K, no sign-in) runs on linux-x64-deb: in every nightly and release run that is not at install
 //               depth, and in a custom one that names it. dragout (chain D, drag-out with real OS input, seeded) runs
 //               where DEEP_READY lists it in every nightly and release run that is not at install depth, by hand when
@@ -184,8 +184,9 @@ const spikeEntries: Record<Spike, readonly string[]> = {
 	offline: ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb"],
 	"keyring-mac": ["mac-arm64-dmg"]
 }
-// Scenario update-flow's entries, one per OS: the per-arch NSIS, Squirrel.Mac and the AppImage's in-place swap.
-export const UPDATE_FLOW_FORMATS = ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-AppImage"] as const
+// Scenario update-flow's entries, in the matrix's order: the per-arch NSIS on both architectures, Squirrel.Mac and the
+// AppImage's in-place swap.
+export const UPDATE_FLOW_FORMATS = ["win-x64-nsis", "win-arm64-nsis", "mac-arm64-dmg", "linux-x64-AppImage"] as const
 // Chain K's entry: the deb, whose N runs on the session's own D-Bus and Secret Service.
 const KEYRING_ENTRY = "linux-x64-deb"
 

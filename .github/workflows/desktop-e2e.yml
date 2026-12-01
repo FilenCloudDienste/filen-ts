@@ -14,10 +14,10 @@
 #                 pinned hashes: the path the whole installed fleet takes to 4.x. It is its old updater and its old
 #                 NSIS uninstaller (run with --updated, which is what keeps %APPDATA%\@filen\desktop) that do the work.
 #   update flow   N-1 -> N as a user meets it (scenario update-flow, scripts/ci/e2e/updateFlow.ts) on win-x64-nsis,
-#                 mac-arm64-dmg and linux-x64-AppImage: the rollout's staging percentage, re-checks while an update
-#                 waits, a withdrawal, the tray item and the reminder, no automatic restart, the install on quit and a
-#                 newer release replacing the waiting one. Install depth; every entry at release and when named, one
-#                 a night.
+#                 win-arm64-nsis, mac-arm64-dmg and linux-x64-AppImage: the rollout's staging percentage, re-checks
+#                 while an update waits, a withdrawal, the tray item and the reminder, no automatic restart, the
+#                 install on quit and a newer release replacing the waiting one. Install depth; every entry at release
+#                 and when named, one a night.
 #   3.0.47 -> N   an older 3.x (scenario `older`, scripts/ci/olderPlan.ts), which has no E2E hook: its update launch is
 #                 hooked through its inspector to the same feed. Windows NSIS and Linux deb at install depth (the deb
 #                 relaunches as /opt/Filen/@filendesktop, so N must come back through 4.x's link), at release and on
