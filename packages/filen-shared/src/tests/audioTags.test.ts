@@ -32,9 +32,9 @@ describe("normalizeTrackTags", () => {
 	})
 
 	it("falls back to the album artist when the track artist is missing or blank", () => {
-		expect(normalizeTrackTags({ common: { artist: " ", albumartist: "Various" }, format: {} }).artist).toBe("Various")
-		expect(normalizeTrackTags({ common: { albumartist: "Various" }, format: {} }).artist).toBe("Various")
-		expect(normalizeTrackTags({ common: { artist: "Solo", albumartist: "Various" }, format: {} }).artist).toBe("Solo")
+		expect(normalizeTrackTags({ common: { artist: " ", albumArtist: "Various" }, format: {} }).artist).toBe("Various")
+		expect(normalizeTrackTags({ common: { albumArtist: "Various" }, format: {} }).artist).toBe("Various")
+		expect(normalizeTrackTags({ common: { artist: "Solo", albumArtist: "Various" }, format: {} }).artist).toBe("Solo")
 	})
 
 	it("drops a missing, zero, negative or non-finite duration and keeps a sub-second clip at 1s", () => {

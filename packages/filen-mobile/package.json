@@ -123,7 +123,7 @@
 		"js-xxhash": "^5.0.1",
 		"jszip": "^3.10.2",
 		"mime-types": "^3.0.2",
-		"music-metadata": "^12.2.3",
+		"music-metadata": "^13.0.3",
 		"path-browserify": "^1.0.1",
 		"pdfjs-dist": "6.5.438",
 		"pressto": "^0.7.0",

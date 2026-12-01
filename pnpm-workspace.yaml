@@ -160,9 +160,6 @@ patchedDependencies:
   # Android: PiP-exit reparent crash, pause when the PiP window is closed, frame-rate strategy set on the
   # ExoPlayer builder ("Player is accessed on the wrong thread"). Drop once upstream fixes all three.
   expo-video@58.0.13: patches/expo-video@58.0.13.patch
-  # Reached through music-metadata on mobile: removes a regex v flag and a Node-only dynamic import(), which
-  # Hermes rejects at compile time. Drop once file-type compiles on Hermes.
-  file-type@22.2.0: patches/file-type@22.2.0.patch
   # The .xls reader (filen-web converts .xls to .xlsx with it) gives a chart sheet no cells, skips an embedded
   # chart's substream inside a sheet, and finds a formula's string result past the shared, array or table formula
   # record before it. Drop each hunk once a hucre release does the same.

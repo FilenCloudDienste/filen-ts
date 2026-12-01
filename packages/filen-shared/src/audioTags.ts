@@ -5,7 +5,7 @@ export interface ParsedAudioTags {
 	common: {
 		title?: string | null
 		artist?: string | null
-		albumartist?: string | null
+		albumArtist?: string | null
 		album?: string | null
 		date?: string | null
 	}
@@ -46,7 +46,7 @@ function cleanDuration(value: number | null | undefined): number | null {
 export function normalizeTrackTags(parsed: ParsedAudioTags): NormalizedTrackTags {
 	return {
 		title: cleanTag(parsed.common.title),
-		artist: cleanTag(parsed.common.artist) ?? cleanTag(parsed.common.albumartist),
+		artist: cleanTag(parsed.common.artist) ?? cleanTag(parsed.common.albumArtist),
 		album: cleanTag(parsed.common.album),
 		date: cleanTag(parsed.common.date),
 		durationSec: cleanDuration(parsed.format.duration)
