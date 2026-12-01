@@ -1,12 +1,13 @@
 "use client"
 
+import { use, useState } from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 
 import { cn } from "@filen/shared"
 import { stopRowPropagation } from "@/lib/domEvents"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
-import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { PopupAnchorInBand, anchorInWindowBand, positionerAnchorInBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 const ITEM_CLASS =
 	"relative flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[variant=destructive]:*:[svg]:text-destructive"
@@ -16,7 +17,25 @@ const CHECK_ITEM_CLASS =
 
 const CHECK_INDICATOR_CLASS = "pointer-events-none absolute right-2 flex items-center justify-center"
 
-const DropdownMenu = MenuPrimitive.Root
+// Notes whether the trigger that opens it sits under the window buttons' band, for the positioner (and its submenus').
+function DropdownMenu<Payload>({ onOpenChange, ...props }: MenuPrimitive.Root.Props<Payload>) {
+	const [inBand, setInBand] = useState(false)
+
+	return (
+		<PopupAnchorInBand value={inBand}>
+			<MenuPrimitive.Root
+				{...props}
+				onOpenChange={(open, eventDetails) => {
+					if (open) {
+						setInBand(anchorInWindowBand(eventDetails))
+					}
+
+					onOpenChange?.(open, eventDetails)
+				}}
+			/>
+		</PopupAnchorInBand>
+	)
+}
 
 function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
 	return (
@@ -36,7 +55,7 @@ function DropdownMenuPositioner({
 	anchor,
 	children
 }: Pick<MenuPrimitive.Positioner.Props, "align" | "alignOffset" | "side" | "sideOffset" | "anchor" | "children">) {
-	const padding = usePopupCollisionPadding()
+	const padding = usePopupCollisionPadding(positionerAnchorInBand(anchor, use(PopupAnchorInBand)))
 
 	return (
 		<MenuPrimitive.Positioner

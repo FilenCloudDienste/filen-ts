@@ -1,8 +1,9 @@
+import { use, useState } from "react"
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 
 import { cn } from "@filen/shared"
 import { isFocusReturn } from "@/components/ui/tooltip.logic"
-import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { PopupAnchorInBand, anchorInWindowBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 function TooltipProvider({ ...props }: Omit<TooltipPrimitive.Provider.Props, "delay">) {
 	return (
@@ -17,19 +18,27 @@ function TooltipProvider({ ...props }: Omit<TooltipPrimitive.Provider.Props, "de
 // A trigger given focus back by a closing popup opens no tooltip: it would cover what sits beside the trigger and take
 // the next Escape, which the user meant for the layer under it.
 function Tooltip({ onOpenChange, ...props }: TooltipPrimitive.Root.Props) {
+	const [inBand, setInBand] = useState(false)
+
 	return (
-		<TooltipPrimitive.Root
-			{...props}
-			onOpenChange={(open, eventDetails) => {
-				if (open && eventDetails.reason === "trigger-focus" && isFocusReturn(eventDetails.event, eventDetails.trigger)) {
-					eventDetails.cancel()
+		<PopupAnchorInBand value={inBand}>
+			<TooltipPrimitive.Root
+				{...props}
+				onOpenChange={(open, eventDetails) => {
+					if (open && eventDetails.reason === "trigger-focus" && isFocusReturn(eventDetails.event, eventDetails.trigger)) {
+						eventDetails.cancel()
 
-					return
-				}
+						return
+					}
 
-				onOpenChange?.(open, eventDetails)
-			}}
-		/>
+					if (open) {
+						setInBand(anchorInWindowBand(eventDetails))
+					}
+
+					onOpenChange?.(open, eventDetails)
+				}}
+			/>
+		</PopupAnchorInBand>
 	)
 }
 
@@ -44,7 +53,7 @@ function TooltipTrigger({ ...props }: TooltipPrimitive.Trigger.Props) {
 
 // Rendered inside the Portal, so only an open tooltip follows the padding.
 function TooltipPositioner({ side, children }: Pick<TooltipPrimitive.Positioner.Props, "side" | "children">) {
-	const padding = usePopupCollisionPadding()
+	const padding = usePopupCollisionPadding(use(PopupAnchorInBand))
 
 	return (
 		<TooltipPrimitive.Positioner

@@ -5,9 +5,30 @@ import { cn } from "@filen/shared"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
-import { POPUP_EDGE_PADDING, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { POPUP_EDGE_PADDING, PopupAnchorInBand, anchorInWindowBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
-const Select = SelectPrimitive.Root
+// Notes whether the trigger that opens it sits under the window buttons' band, for the positioner.
+function Select<Value, Multiple extends boolean | undefined = false>({
+	onOpenChange,
+	...props
+}: SelectPrimitive.Root.Props<Value, Multiple>) {
+	const [inBand, setInBand] = React.useState(false)
+
+	return (
+		<PopupAnchorInBand value={inBand}>
+			<SelectPrimitive.Root
+				{...props}
+				onOpenChange={(open, eventDetails) => {
+					if (open) {
+						setInBand(anchorInWindowBand(eventDetails))
+					}
+
+					onOpenChange?.(open, eventDetails)
+				}}
+			/>
+		</PopupAnchorInBand>
+	)
+}
 
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
 	return (
@@ -73,7 +94,7 @@ function SelectTrigger({
 // bottom margins cancel in that layout, so the list stays aligned with the trigger and clamps below the window buttons'
 // strip only when it would reach past it.
 function SelectPositioner({ children }: Pick<SelectPrimitive.Positioner.Props, "children">) {
-	const padding = usePopupCollisionPadding()
+	const padding = usePopupCollisionPadding(React.use(PopupAnchorInBand))
 	const strip = padding.top > POPUP_EDGE_PADDING
 
 	return (

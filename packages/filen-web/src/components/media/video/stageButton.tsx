@@ -1,17 +1,17 @@
-import type { ComponentProps, ReactElement, ReactNode } from "react"
+import { use, type ComponentProps, type ReactElement, type ReactNode } from "react"
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Kbd } from "@/lib/keymap/kbd"
 import { useVideoStageContainer } from "@/components/media/video/stageContext"
-import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { PopupAnchorInBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
 type ButtonProps = ComponentProps<typeof Button>
 
 // Rendered inside the Portal, so only an open tooltip follows the padding.
 function StageTooltipPositioner({ children }: { children: ReactNode }) {
-	const padding = usePopupCollisionPadding()
+	const padding = usePopupCollisionPadding(use(PopupAnchorInBand))
 
 	return (
 		<TooltipPrimitive.Positioner

@@ -5,9 +5,27 @@ import { cn } from "@filen/shared"
 import { stopRowPropagation } from "@/lib/domEvents"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
-import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { PopupAnchorInBand, anchorInWindowBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 
-const ContextMenu = ContextMenuPrimitive.Root
+// Notes whether the point it opens at sits under the window buttons' band, for the positioner (and its submenus').
+function ContextMenu({ onOpenChange, ...props }: ContextMenuPrimitive.Root.Props) {
+	const [inBand, setInBand] = React.useState(false)
+
+	return (
+		<PopupAnchorInBand value={inBand}>
+			<ContextMenuPrimitive.Root
+				{...props}
+				onOpenChange={(open, eventDetails) => {
+					if (open) {
+						setInBand(anchorInWindowBand(eventDetails))
+					}
+
+					onOpenChange?.(open, eventDetails)
+				}}
+			/>
+		</PopupAnchorInBand>
+	)
+}
 
 function ContextMenuTrigger({ className, ...props }: ContextMenuPrimitive.Trigger.Props) {
 	return (
@@ -21,7 +39,7 @@ function ContextMenuTrigger({ className, ...props }: ContextMenuPrimitive.Trigge
 
 // Rendered inside the Portal, so only an open menu follows the padding.
 function ContextMenuPositioner({ children }: Pick<ContextMenuPrimitive.Positioner.Props, "children">) {
-	const padding = usePopupCollisionPadding()
+	const padding = usePopupCollisionPadding(React.use(PopupAnchorInBand))
 
 	return (
 		<ContextMenuPrimitive.Positioner
