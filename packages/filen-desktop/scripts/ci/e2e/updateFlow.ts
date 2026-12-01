@@ -86,7 +86,7 @@ const TOOL_TIMEOUT_MS = 60_000
 // The scenario's own end, ahead of the step's timeout (STEP_MINUTES.updateFlow), leaving time for the reset and the
 // findings.
 const DEADLINE_MS = (STEP_MINUTES.updateFlow - 10) * 60 * 1000
-// How long the reset waits for the scenario to stop after the deadline (a step blocked in an installer included).
+// How long the reset waits after the deadline for the scenario to stop and any installer it started to end.
 const STOP_WAIT_MS = 3 * 60 * 1000
 // electron-updater's own lines (through the app's "updater: " logger) once it installs on quit.
 const ENGINE_INSTALL_LOGS = ["Auto install update on quit", "Install: isSilent"]
@@ -224,10 +224,12 @@ function observe(flow: Flow, step: string): void {
 }
 
 const SAMPLE_END = "--sample--"
+// A listing that failed (the query's or ps's error): skipped, never read as no process running.
+const SAMPLE_FAILED = "--sample-failed--"
 
 // One long-lived lister per run, printing the install's main processes and SAMPLE_END every SAMPLE_MS (a PowerShell loop
-// on Windows, a shell loop over ps on macOS), read line by line: no process per sample and nothing echoed to the job
-// log. Linux reads /proc in-process. Stops with the returned function.
+// on Windows, with no process per sample; a shell loop forking ps and sleep on macOS), read line by line: no harness
+// command per sample and nothing echoed to the job log. Linux reads /proc in-process. Stops with the returned function.
 function startSampler(flow: Flow): () => void {
 	const { target } = flow
 
@@ -252,13 +254,20 @@ function startSampler(flow: Flow): () => void {
 			? spawn(
 					"powershell.exe",
 					powershellArgs(
-						`while ($true) { ${WINDOWS_MAIN_PROCESS_QUERY}; '${SAMPLE_END}'; Start-Sleep -Milliseconds ${String(SAMPLE_MS)} }`
+						`while ($true) { try { $ErrorActionPreference = 'Stop'; ${WINDOWS_MAIN_PROCESS_QUERY} } catch { '${SAMPLE_FAILED}' }; '${SAMPLE_END}'; Start-Sleep -Milliseconds ${String(SAMPLE_MS)} }`
 					),
 					{ env: powershellEnv(), stdio: ["ignore", "pipe", "ignore"] }
 				)
-			: spawn("/bin/sh", ["-c", `while :; do ps -axo pid=,comm=; echo ${SAMPLE_END}; sleep ${String(SAMPLE_MS / 1000)}; done`], {
-					stdio: ["ignore", "pipe", "ignore"]
-				})
+			: spawn(
+					"/bin/sh",
+					[
+						"-c",
+						`while :; do ps -axo pid=,comm= || echo ${SAMPLE_FAILED}; echo ${SAMPLE_END}; sleep ${String(SAMPLE_MS / 1000)}; done`
+					],
+					{
+						stdio: ["ignore", "pipe", "ignore"]
+					}
+				)
 	const parse = (listing: string): AppProcess[] => {
 		if (target.platform === "win") {
 			const executable = target.executable.toLowerCase()
@@ -273,6 +282,7 @@ function startSampler(flow: Flow): () => void {
 			.map(match => ({ pid: Number(match?.[1]), path: match?.[2] ?? "" }))
 	}
 	let stopped = false
+	let failedSamples = 0
 	let lines: string[] = []
 	// A listing starts after the previous one ended.
 	let startedAt = Date.now()
@@ -286,9 +296,18 @@ function startSampler(flow: Flow): () => void {
 
 		const at = Date.now()
 
-		record(flow, parse(lines.join("\n")), at, `at ${new Date(at).toISOString()}`, startedAt)
+		if (lines.some(entry => entry.trim() === SAMPLE_FAILED)) {
+			failedSamples++
+			console.log(`sampling main processes failed at ${new Date(at).toISOString()}; that listing is skipped`)
+		} else {
+			record(flow, parse(lines.join("\n")), at, `at ${new Date(at).toISOString()}`, startedAt)
+		}
+
 		lines = []
 		startedAt = at
+	})
+	lister.once("error", error => {
+		flow.gone.push(`the process sampler failed: ${errorMessage(error)}`)
 	})
 	lister.once("exit", code => {
 		if (!stopped) {
@@ -299,6 +318,10 @@ function startSampler(flow: Flow): () => void {
 	return () => {
 		stopped = true
 		lister.kill()
+
+		if (failedSamples > 0) {
+			console.log(`${String(failedSamples)} process samples failed and were skipped`)
+		}
 	}
 }
 
@@ -809,6 +832,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 	}
 
 	await findings.check("U10: a newer release replaces the waiting update, and a quit installs it", async () => {
+		live(flow)
 		// The reset below deletes userData.
 		findings.attach("update-flow-main-u0-u9.log", tail(path.join(target.userData, "logs", "main.log"), 600))
 		await installFrom(target, path.join(options.prevDir, target.installer), prevVersion, signed)
@@ -935,9 +959,19 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 	} finally {
 		clearTimeout(deadline)
 
-		// Stopped at its next look; the reset must not race a launch or an install it still runs.
+		// Stopped at its next look; the reset must not race a launch it still runs, nor an installer one left running.
 		if (abort.signal.aborted) {
+			const until = Date.now() + STOP_WAIT_MS
+
 			await Promise.race([running.catch(() => undefined), sleep(STOP_WAIT_MS)])
+			await waitFor(
+				"the installers to finish before the reset",
+				Math.max(0, until - Date.now()),
+				async () => ((await installerProcesses(target).catch(() => [])).length === 0 ? true : null),
+				5000
+			).catch((error: unknown) => {
+				console.log(`before the reset: ${errorMessage(error)}`)
+			})
 		}
 
 		stopSampler()
