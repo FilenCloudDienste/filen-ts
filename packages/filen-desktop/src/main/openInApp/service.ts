@@ -8,8 +8,8 @@ import type {
 	DesktopSdkRef,
 	DesktopTransferError,
 	DesktopTransferResult,
-	DesktopUploadParent,
-	DesktopUploadStart
+	DesktopTransferStart,
+	DesktopUploadParent
 } from "@filen/shared/desktop"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared/offlineRules"
 import { CHANNELS } from "../../shared/channels.ts"
@@ -936,11 +936,11 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 		const settle = new Promise<UploadSettle>(resolve => {
 			settledWith = resolve
 		})
-		let start: DesktopTransferResult<DesktopUploadStart>
+		let start: DesktopTransferResult<DesktopTransferStart>
 
 		try {
 			start = await deps.transfers.startUpload({
-				paths: [entry.path],
+				path: entry.path,
 				parent,
 				origin: "open",
 				name,

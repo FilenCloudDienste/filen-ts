@@ -644,8 +644,6 @@ export const listingIdSchema = type("string.uuid")
 
 const transferIdsArgs = type({ ids: transferIdSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" })
 
-const transferFilesSchema = type({ total: countSchema, done: countSchema, failed: countSchema, failedBytes: countSchema, "+": "reject" })
-
 // An absolute local path on the host's platform.
 export const absolutePathSchema = localPathSchema.narrow(value => path.isAbsolute(value))
 
@@ -1030,14 +1028,13 @@ const transferEventSchema = type({
 	id: transferIdSchema,
 	size: countSchema,
 	bytes: countSchema,
-	files: transferFilesSchema.or("null"),
 	"+": "reject"
 }).or({
 	k: "'settled'",
 	id: transferIdSchema,
 	outcome: "'done' | 'completedWithErrors' | 'error' | 'cancelled'",
 	"error?": transferErrorSchema,
-	// The created File or Dir of an upload, wasm-shaped.
+	// The created File of an upload, wasm-shaped.
 	"uploaded?": sdkWireSchema,
 	// The uploaded file's uuid and whole-life id, also when `uploaded` was left out.
 	"uploadedUuid?": transferIdSchema,

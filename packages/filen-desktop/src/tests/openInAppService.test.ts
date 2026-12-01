@@ -4,8 +4,7 @@ import type {
 	DesktopOpenItem,
 	DesktopTransferResult,
 	DesktopTransferStart,
-	DesktopUploadParent,
-	DesktopUploadStart
+	DesktopUploadParent
 } from "@filen/shared/desktop"
 import { describe, expect, test, vi } from "vitest"
 import { codedError } from "../main/atomicFile.ts"
@@ -135,7 +134,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 	const { journal, entries, state, hold, release } = memoryJournal(options.entries ?? [])
 	const watchers: { dir: string; listener: (filename: string | null) => void; onError: (error: unknown) => void; closed: boolean }[] = []
 	const uploads: Upload[] = []
-	const startResults: DesktopTransferResult<DesktopUploadStart>[] = []
+	const startResults: DesktopTransferResult<DesktopTransferStart>[] = []
 	const resolveResults: DesktopTransferResult<CloudState>[] = []
 	const user = { value: options.user === undefined ? USER : options.user }
 	const sent: DesktopOpenEvent[] = []
@@ -154,7 +153,7 @@ function setup(options: { entries?: JournalEntry[]; files?: [string, CopySnapsho
 			}
 		})
 
-		return Promise.resolve({ ok: true, value: { status: "started", ids: ["row"], skipped: [] } })
+		return Promise.resolve({ ok: true, value: { status: "started", ids: ["row"] } })
 	})
 	const settleDownload = (watch: { onSettled(row: { id: string; outcome: "done"; path: string }): void }, target: string) => {
 		files.set(target, OPENED)
@@ -386,7 +385,7 @@ describe("open in app: saving copies back", () => {
 		await context.advance(1)
 		expect(context.resolve).toHaveBeenCalledWith({ stableUuid: STABLE, openedUuid: UUID })
 		expect(context.startUpload).toHaveBeenCalledTimes(1)
-		expect(context.uploads[0]?.request).toMatchObject({ paths: [file], parent: ROOT_PARENT, origin: "open", name: "renamed.docx" })
+		expect(context.uploads[0]?.request).toMatchObject({ path: file, parent: ROOT_PARENT, origin: "open", name: "renamed.docx" })
 
 		context.uploads[0]?.settle({ uploadedUuid: HEAD, uploadedStableUuid: STABLE })
 		await context.flush()
@@ -421,7 +420,7 @@ describe("open in app: saving copies back", () => {
 		await context.advance(SAVE_DEBOUNCE_MS)
 
 		expect(context.startUpload).toHaveBeenCalledTimes(1)
-		expect(context.uploads[0]?.request.paths).toEqual([file])
+		expect(context.uploads[0]?.request.path).toBe(file)
 		expect(context.live()).toHaveLength(1)
 	})
 
@@ -774,7 +773,7 @@ describe("open in app: saving copies back", () => {
 		context.write(file, V1)
 		await context.advance(SAVE_DEBOUNCE_MS)
 
-		context.startResults.push({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
+		context.startResults.push({ ok: true, value: { status: "started", ids: [] } })
 		context.write(file, V2)
 		await context.advance(SAVE_DEBOUNCE_MS)
 
@@ -1011,7 +1010,7 @@ describe("open in app: saving copies back", () => {
 		expect(await edited.service.open(item)).toEqual({ ok: true, value: { watching: true } })
 		await edited.flush()
 		expect(edited.resolve).toHaveBeenCalledWith({ stableUuid: STABLE, openedUuid: UUID })
-		expect(edited.uploads[0]?.request).toMatchObject({ paths: [readOnly.path], name: "report.docx" })
+		expect(edited.uploads[0]?.request).toMatchObject({ path: readOnly.path, name: "report.docx" })
 		expect(edited.freeName).not.toHaveBeenCalled()
 	})
 

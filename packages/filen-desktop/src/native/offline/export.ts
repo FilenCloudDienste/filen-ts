@@ -22,7 +22,7 @@ export interface OfflineExportSink {
 	scanned(files: number, bytes: number): void
 	bytes(delta: number): void
 	fileDone(): void
-	fileFailed(size: number): void
+	fileFailed(): void
 }
 
 export interface OfflineExportRequest {
@@ -223,7 +223,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 			const scanFailed = (): void => {
 				failures += 1
-				request.sink.fileFailed(0)
+				request.sink.fileFailed()
 			}
 
 			async function listing(): Promise<ExportList> {
@@ -403,12 +403,12 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 					if (skipped(file)) {
 						failures += 1
-						request.sink.fileFailed(file.size)
+						request.sink.fileFailed()
 
 						continue
 					}
 
-					// Bytes this file streamed, taken back when it fails (its size then counts as failed).
+					// Bytes this file streamed, taken back when it fails.
 					let streamed = 0
 					let size = file.size
 
@@ -477,7 +477,7 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 						stopIfCancelled()
 						itemFailure(error, file.uuid)
 						failures += 1
-						request.sink.fileFailed(size)
+						request.sink.fileFailed()
 					}
 				}
 			} catch (error) {

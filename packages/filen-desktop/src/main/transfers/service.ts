@@ -138,14 +138,14 @@ export interface TransfersService {
 		rows: readonly ExternalRowSpec[]
 		cancel(ids: readonly string[]): void
 	}): ExternalRows
-	// `name`: the cloud name of the one file in `paths` (invalidItem with any other count); a directory path is skipped.
+	// One local file under `name` (its own name when absent); a path that is not a file starts nothing (no ids).
 	startUpload(request: {
-		paths: readonly string[]
+		path: string
 		parent: DesktopUploadParent
 		origin: DesktopTransferOrigin
 		name?: string
 		uploadWatch?: UploadWatch
-	}): Promise<DesktopTransferResult<DesktopUploadStart>>
+	}): Promise<DesktopTransferResult<DesktopTransferStart>>
 	// The offline store's copy of file `uuid` to exactly `target` (a temp path main made), never downloaded: one row with
 	// origin "open", never revealable, never retried.
 	startStoredDownload(request: {
@@ -312,10 +312,10 @@ function offlineDirOf(ref: DesktopSdkRef): { ref: OfflineDirRef; uuid: string } 
 	}
 }
 
-// Specs in host calls of at most the protocol's count and SDK size each (usually one; an upload repeats its parent per
-// spec).
+// Specs in host calls of at most the protocol's SDK size each (usually one). Every start already carries at most
+// TRANSFER_ITEMS_MAX specs (the IPC caps items and ids); a retry can still join items of several starts past the size.
 function batches(specs: readonly NativeTransferSpec[]): NativeTransferSpec[][] {
-	if (specs.length <= TRANSFER_ITEMS_MAX && sdkValuesFit(specs, specSdkLength)) {
+	if (sdkValuesFit(specs, specSdkLength)) {
 		return [[...specs]]
 	}
 
@@ -326,7 +326,7 @@ function batches(specs: readonly NativeTransferSpec[]): NativeTransferSpec[][] {
 	for (const spec of specs) {
 		const size = specSdkLength(spec)
 
-		if (batch.length === TRANSFER_ITEMS_MAX || (batch.length > 0 && length + size > TRANSFER_SDK_MAX_LENGTH)) {
+		if (batch.length > 0 && length + size > TRANSFER_SDK_MAX_LENGTH) {
 			result.push(batch)
 			batch = []
 			length = 0
@@ -883,79 +883,67 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		return planned
 	}
 
-	// A row per path that is a file; `skipped`: the indexes of the rest. `name` (one file only) is the cloud name.
+	// The row of a path that is a file, or null. `name` is the cloud name.
 	async function planUpload(
 		userId: string,
 		request: {
-			paths: readonly string[]
+			path: string
 			parent: DesktopUploadParent
 			origin: DesktopTransferOrigin
 			name?: string | undefined
 			uploadWatch?: UploadWatch | undefined
 		}
-	): Promise<{ planned: PlannedRow[]; skipped: number[] }> {
-		const group = randomUUID()
-		const stats = await Promise.all(request.paths.map(target => fs.stat(target)))
-		const planned: PlannedRow[] = []
-		const skipped: number[] = []
+	): Promise<PlannedRow | null> {
+		const local = request.path
+		const stat = await fs.stat(local)
+		const name = path.basename(local)
 
-		stats.forEach((stat, index) => {
-			const local = request.paths[index] ?? ""
-			const name = path.basename(local)
-			if (stat === null || !stat.isFile() || name.length === 0 || name.length > 255) {
-				log.warn(`transfers: ${local} not uploaded: ${stat === null ? "missing" : "not a file"}`)
-				skipped.push(index)
+		if (stat === null || !stat.isFile() || name.length === 0 || name.length > 255) {
+			log.warn(`transfers: ${local} not uploaded: ${stat === null ? "missing" : "not a file"}`)
 
-				return
+			return null
+		}
+
+		const row = newRow(
+			userId,
+			{
+				direction: "upload",
+				kind: "file",
+				origin: request.origin,
+				group: randomUUID(),
+				name: request.name ?? name,
+				parentUuid: request.parent.uuid,
+				size: stat.size,
+				revealable: false
+			},
+			{
+				path: local,
+				reissue: null,
+				uploadWatch: request.uploadWatch
 			}
+		)
 
-			const row = newRow(
-				userId,
-				{
-					direction: "upload",
-					kind: "file",
-					origin: request.origin,
-					group,
-					name: request.name ?? name,
-					parentUuid: request.parent.uuid,
-					size: stat.size,
-					revealable: false
-				},
-				{
-					path: local,
-					reissue: null,
-					uploadWatch: request.uploadWatch
-				}
-			)
-			const id = row.transfer.id
-
-			planned.push({
-				spec: {
-					id,
-					t: "uploadFile",
-					path: local,
-					parent: request.parent.ref,
-					...(request.name === undefined ? {} : { name: request.name })
-				},
-				row,
-				staging: null
-			})
-		})
-
-		return { planned, skipped }
+		return {
+			spec: {
+				id: row.transfer.id,
+				t: "uploadFile",
+				path: local,
+				parent: request.parent.ref,
+				...(request.name === undefined ? {} : { name: request.name })
+			},
+			row,
+			staging: null
+		}
 	}
 
 	async function startUpload(request: {
-		paths: readonly string[]
+		path: string
 		parent: DesktopUploadParent
 		origin: DesktopTransferOrigin
 		name?: string
 		uploadWatch?: UploadWatch
-	}): Promise<DesktopTransferResult<DesktopUploadStart>> {
-		if (
-			request.name !== undefined &&
-			(request.paths.length !== 1 || request.name.length === 0 || request.name.length > UPLOAD_NAME_MAX)
-		) {
+	}): Promise<DesktopTransferResult<DesktopTransferStart>> {
+		if (request.name !== undefined && (request.name.length === 0 || request.name.length > UPLOAD_NAME_MAX)) {
 			return INVALID
 		}
 
@@ -966,15 +954,15 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		}
 
 		const epoch = signOuts
-		const { planned, skipped } = await planUpload(user.userId, request)
+		const planned = await planUpload(user.userId, request)
 
-		if (planned.length === 0) {
-			return { ok: true, value: { status: "started", ids: [], skipped } }
+		if (planned === null) {
+			return { ok: true, value: { status: "started", ids: [] } }
 		}
 
-		const result = await begin(user.userId, planned, epoch, `directory ${request.parent.uuid}`)
+		const result = await begin(user.userId, [planned], epoch, `directory ${request.parent.uuid}`)
 
-		return result.ok ? { ok: true, value: { status: "started", ids: result.value, skipped } } : result
+		return result.ok ? { ok: true, value: { status: "started", ids: result.value } } : result
 	}
 
 	// An absolute target with no `:` below its root on Windows, where one names an NTFS stream.

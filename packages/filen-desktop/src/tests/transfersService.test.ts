@@ -39,6 +39,16 @@ function dirItem(name = "Projects"): NativeDownloadItem {
 	}
 }
 
+// Files whose SDK values pass 16 MiB together.
+function largeItems(): NativeDownloadItem[] {
+	return Array.from({ length: 2500 }, (_, n) => ({
+		kind: "file",
+		ref: { variant: "AnyFile.File", value: "x".repeat(8000) },
+		name: `${String(n)}.txt`,
+		size: 10
+	}))
+}
+
 const PARENT = { uuid: PARENT_UUID, ref: { variant: "AnyNormalDir.Dir" as const, value: stringifyEnvelope(wasmDir(PARENT_UUID)) } }
 
 type Answer = (args: unknown) => Promise<unknown>
@@ -444,7 +454,7 @@ describe("transfers service: downloads", () => {
 		const [id = ""] = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
 
 		host([
-			{ k: "progress", id, size: 10, bytes: 4, files: null },
+			{ k: "progress", id, size: 10, bytes: 4 },
 			{ k: "settled", id, outcome: "done", savedPath: at(FIXED, "a.txt") }
 		])
 
@@ -485,7 +495,7 @@ describe("transfers service: downloads", () => {
 
 		service.subscribe(page, true)
 		host([{ k: "settled", id, outcome: "done" }], "2")
-		host([{ k: "progress", id: LISTING, size: 1, bytes: 1, files: null }])
+		host([{ k: "progress", id: LISTING, size: 1, bytes: 1 }])
 
 		expect(sent).toHaveLength(1)
 		expect(service.active()).toBe(1)
@@ -495,7 +505,7 @@ describe("transfers service: downloads", () => {
 		const { service, page, sent, host } = setup({ downloadDirectory: FIXED })
 		const [id = ""] = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
 
-		host([{ k: "progress", id, size: 10, bytes: 6, files: null }])
+		host([{ k: "progress", id, size: 10, bytes: 6 }])
 		service.setPaused([id], true)
 		service.subscribe(page, true)
 
@@ -657,10 +667,10 @@ describe("transfers service: downloads", () => {
 
 		const [id = ""] = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
 
-		host([{ k: "progress", id, size: 10, bytes: 4, files: null }])
+		host([{ k: "progress", id, size: 10, bytes: 4 }])
 		service.subscribe(page, true)
 		service.subscribe(other, true)
-		host([{ k: "progress", id, size: 10, bytes: 8, files: null }])
+		host([{ k: "progress", id, size: 10, bytes: 8 }])
 
 		expect(sent.at(-2)).toEqual([{ t: "snapshot", transfers: [expect.objectContaining({ id, bytes: 4 }) as unknown] }])
 		expect(sent.at(-1)).toEqual([{ t: "progress", updates: [{ id, size: 10, bytes: 8 }] }])
@@ -792,7 +802,7 @@ describe("transfers service: downloads", () => {
 
 		expect(watch.onTemp).toHaveBeenCalledWith(id, at(FIXED, `${FILE_UUID}.filendl`))
 		host([
-			{ k: "progress", id, size: 10, bytes: 3, files: null },
+			{ k: "progress", id, size: 10, bytes: 3 },
 			{ k: "settled", id, outcome: "done", savedPath: at(FIXED, "a (1).txt") }
 		])
 
@@ -1089,8 +1099,8 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		expect(await harness.service.reveal(first)).toEqual({ ok: false, error: { code: "localMissing" } })
 	})
 
-	it("upload stats paths: directories and missing paths are skipped", async () => {
-		const { service, disk, sizes, specs, log } = setup()
+	it("upload stats its path: a directory or a missing path starts nothing", async () => {
+		const { service, disk, sizes, specs, log, supervisor } = setup()
 		const file = path.resolve("up", "b.txt")
 		const dir = path.resolve("up", "Photos")
 
@@ -1098,12 +1108,18 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		sizes.set(file, 42)
 		disk.set(dir, "directory")
 
-		const result = await service.startUpload({ paths: [file, path.resolve("up", "gone.txt"), dir], parent: PARENT, origin: "page" })
+		const none = { ok: true, value: { status: "started", ids: [] } }
 
-		expect(result).toEqual({ ok: true, value: { status: "started", ids: specs().map(spec => spec.id), skipped: [1, 2] } })
-		expect(specs()).toEqual([{ id: expect.stringMatching(UUID) as string, t: "uploadFile", path: file, parent: PARENT.ref }])
-		expect(log.warn).toHaveBeenCalledWith(expect.stringContaining(path.resolve("up", "gone.txt")))
+		expect(await service.startUpload({ path: path.resolve("up", "gone.txt"), parent: PARENT, origin: "page" })).toEqual(none)
+		expect(await service.startUpload({ path: dir, parent: PARENT, origin: "page" })).toEqual(none)
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+		expect(log.warn).toHaveBeenCalledWith(`transfers: ${path.resolve("up", "gone.txt")} not uploaded: missing`)
 		expect(log.warn).toHaveBeenCalledWith(`transfers: ${dir} not uploaded: not a file`)
+
+		const result = await service.startUpload({ path: file, parent: PARENT, origin: "page" })
+
+		expect(result).toEqual({ ok: true, value: { status: "started", ids: specs().map(spec => spec.id) } })
+		expect(specs()).toEqual([{ id: expect.stringMatching(UUID) as string, t: "uploadFile", path: file, parent: PARENT.ref }])
 	})
 
 	it("an upload row names its parent and size", async () => {
@@ -1113,7 +1129,7 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		disk.set(file, "file")
 		sizes.set(file, 42)
 		service.subscribe(page, true)
-		await service.startUpload({ paths: [file], parent: PARENT, origin: "page" })
+		await service.startUpload({ path: file, parent: PARENT, origin: "page" })
 
 		expect(sent.at(-1)).toEqual([
 			{
@@ -1132,50 +1148,20 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		])
 	})
 
-	it("an upload with no usable path calls no host", async () => {
-		const { service, supervisor } = setup()
-
-		expect(await service.startUpload({ paths: [path.resolve("gone")], parent: PARENT, origin: "page" })).toEqual({
-			ok: true,
-			value: { status: "started", ids: [], skipped: [0] }
-		})
-		expect(supervisor.callTransfers).not.toHaveBeenCalled()
-	})
-
 	it("startUpload still uploads an open-in-app file natively", async () => {
 		const { service, disk, specs } = setup()
 		const file = path.resolve("open-copies", "s-abc123", "report.docx")
 
 		disk.set(file, "file")
 
-		const [id = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "open", name: "report.docx" }))
+		const [id = ""] = started(await service.startUpload({ path: file, parent: PARENT, origin: "open", name: "report.docx" }))
 
 		expect(specs()).toEqual([expect.objectContaining({ id, t: "uploadFile", path: file, name: "report.docx" })])
 	})
 
-	it("startUpload skips a directory path without a name", async () => {
-		const { service, disk, supervisor } = setup()
-		const dir = path.resolve("up", "Photos")
-
-		disk.set(dir, "directory")
-
-		expect(await service.startUpload({ paths: [dir], parent: PARENT, origin: "open" })).toEqual({
-			ok: true,
-			value: { status: "started", ids: [], skipped: [0] }
-		})
-		expect(supervisor.callTransfers).not.toHaveBeenCalled()
-	})
-
 	it("splits a start whose SDK values pass 16 MiB into several host calls", async () => {
-		const { service, disk, startCalls } = setup()
-		const parent = { uuid: PARENT_UUID, ref: { variant: "AnyNormalDir.Dir" as const, value: "x".repeat(8000) } }
-		const paths = Array.from({ length: 2500 }, (_, n) => path.resolve("up", `${String(n)}.txt`))
-
-		for (const file of paths) {
-			disk.set(file, "file")
-		}
-
-		const ids = started(await service.startUpload({ paths, parent, origin: "page" }))
+		const { service, startCalls } = setup({ downloadDirectory: FIXED })
+		const ids = started(await service.startDownload({ items: largeItems(), destination: { kind: "prefs" }, origin: "page" }))
 
 		expect(ids).toHaveLength(2500)
 		expect(startCalls().length).toBeGreaterThan(1)
@@ -1187,20 +1173,14 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 	})
 
 	it("a failed later batch cancels the acked rows of earlier batches and ends the rest", async () => {
-		const { service, disk, answers, supervisor, startCalls, host, page, sent } = setup()
-		const parent = { uuid: PARENT_UUID, ref: { variant: "AnyNormalDir.Dir" as const, value: "x".repeat(8000) } }
-		const paths = Array.from({ length: 2500 }, (_, n) => path.resolve("up", `${String(n)}.txt`))
+		const { service, answers, supervisor, startCalls, host, page, sent } = setup({ downloadDirectory: FIXED })
 		let calls = 0
-
-		for (const file of paths) {
-			disk.set(file, "file")
-		}
 
 		answers.transfersStart = () =>
 			Promise.resolve(++calls === 1 ? { ok: true, value: null } : { ok: false, error: { code: "unknown" } })
 		service.subscribe(page, true)
 
-		const result = await service.startUpload({ paths, parent, origin: "page" })
+		const result = await service.startDownload({ items: largeItems(), destination: { kind: "prefs" }, origin: "page" })
 
 		expect(result).toEqual({ ok: false, error: { code: "unknown" } })
 
@@ -1227,25 +1207,12 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 
 		disk.set(local, "file")
 
-		const ids = started(await service.startUpload({ paths: [local], parent: PARENT, origin: "page" }))
+		const ids = started(await service.startUpload({ path: local, parent: PARENT, origin: "page" }))
 
 		host([{ k: "settled", id: ids[0] ?? "", outcome: "done" }])
 
 		expect(log.info).toHaveBeenCalledWith(`transfers: 1 upload started into directory ${PARENT_UUID}`)
 		expect(log.info).toHaveBeenCalledWith(`transfers: ${ids[0] ?? ""} done ${local}`)
-	})
-
-	it("more paths than one host call takes go in calls of TRANSFER_ITEMS_MAX specs", async () => {
-		const { service, disk, startCalls } = setup()
-		const paths = Array.from({ length: TRANSFER_ITEMS_MAX + 1 }, (_, n) => path.resolve("up", `${String(n)}.txt`))
-
-		for (const file of paths) {
-			disk.set(file, "file")
-		}
-
-		await service.startUpload({ paths, parent: PARENT, origin: "page" })
-
-		expect(startCalls().map(call => call.specs.length)).toEqual([TRANSFER_ITEMS_MAX, 1])
 	})
 
 	it("chooseDownloadDirectory stores and returns the chosen path", async () => {
@@ -1501,7 +1468,7 @@ describe("transfers service: external rows", () => {
 		external.acked()
 
 		host([
-			{ k: "progress", id: file, size: 10, bytes: 5, files: null },
+			{ k: "progress", id: file, size: 10, bytes: 5 },
 			{ k: "settled", id: file, outcome: "done" }
 		])
 		expect(sent.at(-1)).toEqual([
@@ -1601,7 +1568,7 @@ describe("transfers service: open in app", () => {
 		service.subscribe(page, true)
 
 		const [id = ""] = started(
-			await service.startUpload({ paths: [file], parent: PARENT, origin: "open", name: "a (edited copy).txt", uploadWatch })
+			await service.startUpload({ path: file, parent: PARENT, origin: "open", name: "a (edited copy).txt", uploadWatch })
 		)
 
 		expect(specs()).toEqual([{ id, t: "uploadFile", path: file, parent: PARENT.ref, name: "a (edited copy).txt" }])
@@ -1628,7 +1595,7 @@ describe("transfers service: open in app", () => {
 
 		disk.set(file, "file")
 
-		const [id = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "open", name: "a.txt", uploadWatch }))
+		const [id = ""] = started(await service.startUpload({ path: file, parent: PARENT, origin: "open", name: "a.txt", uploadWatch }))
 
 		host([{ k: "settled", id, outcome: "error", error: { code: "storageFull", kind: "MaxStorageReached" } }])
 
@@ -1646,27 +1613,17 @@ describe("transfers service: open in app", () => {
 		expect(await service.retry([id])).toEqual({ ok: true, value: { status: "started", ids: [], skipped: [0] } })
 	})
 
-	it("a name with more than one path is invalid", async () => {
+	it("an empty or too long name is invalid", async () => {
 		const { service, disk, supervisor } = setup()
 		const a = path.resolve("up", "a.txt")
-		const b = path.resolve("up", "b.txt")
 
 		disk.set(a, "file")
-		disk.set(b, "file")
 
-		expect(await service.startUpload({ paths: [a, b], parent: PARENT, origin: "open", name: "a.txt" })).toEqual({
+		expect(await service.startUpload({ path: a, parent: PARENT, origin: "open", name: "" })).toEqual({
 			ok: false,
 			error: { code: "invalidItem" }
 		})
-		expect(await service.startUpload({ paths: [], parent: PARENT, origin: "open", name: "a.txt" })).toEqual({
-			ok: false,
-			error: { code: "invalidItem" }
-		})
-		expect(await service.startUpload({ paths: [a], parent: PARENT, origin: "open", name: "" })).toEqual({
-			ok: false,
-			error: { code: "invalidItem" }
-		})
-		expect(await service.startUpload({ paths: [a], parent: PARENT, origin: "open", name: "x".repeat(1025) })).toEqual({
+		expect(await service.startUpload({ path: a, parent: PARENT, origin: "open", name: "x".repeat(1025) })).toEqual({
 			ok: false,
 			error: { code: "invalidItem" }
 		})
@@ -1679,9 +1636,9 @@ describe("transfers service: open in app", () => {
 
 		disk.set(dir, "directory")
 
-		expect(await service.startUpload({ paths: [dir], parent: PARENT, origin: "open", name: "Other" })).toEqual({
+		expect(await service.startUpload({ path: dir, parent: PARENT, origin: "open", name: "Other" })).toEqual({
 			ok: true,
-			value: { status: "started", ids: [], skipped: [0] }
+			value: { status: "started", ids: [] }
 		})
 		expect(supervisor.callTransfers).not.toHaveBeenCalled()
 	})
@@ -1748,7 +1705,7 @@ describe("transfers service: open in app", () => {
 
 		disk.set(file, "file")
 
-		const [up = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+		const [up = ""] = started(await service.startUpload({ path: file, parent: PARENT, origin: "page" }))
 		const [down = "", other = "", cancelled = ""] = started(
 			await service.startDownload({
 				items: [fileItem(), fileItem("b.txt"), fileItem("c.txt")],
@@ -1768,7 +1725,7 @@ describe("transfers service: open in app", () => {
 
 		stop()
 
-		const [again = ""] = started(await service.startUpload({ paths: [file], parent: PARENT, origin: "page" }))
+		const [again = ""] = started(await service.startUpload({ path: file, parent: PARENT, origin: "page" }))
 
 		host([{ k: "settled", id: again, outcome: "done" }])
 

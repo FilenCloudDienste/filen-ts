@@ -1,12 +1,6 @@
 import path from "node:path"
 import type * as Napi from "@filen/sdk-rs"
-import {
-	DESKTOP_OFFLINE_UUID_RE,
-	type DesktopSdkRef,
-	type DesktopTransferError,
-	type DesktopTransferFiles,
-	type DesktopTransferOutcome
-} from "@filen/shared/desktop"
+import { DESKTOP_OFFLINE_UUID_RE, type DesktopSdkRef, type DesktopTransferError, type DesktopTransferOutcome } from "@filen/shared/desktop"
 import { SdkShapeError, ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import {
@@ -85,6 +79,12 @@ export function transferBindings(addon: object, client: object): { sdk: Transfer
 // Per transfer, the per-item failures named in the log; the rest are only counted.
 const LOGGED_ERRORS = 20
 
+// A directory transfer's files, which decide whether it settles done or completedWithErrors.
+interface DirectoryFiles {
+	done: number
+	failed: number
+}
+
 interface Entry {
 	readonly id: string
 	readonly spec: NativeTransferSpec
@@ -96,7 +96,7 @@ interface Entry {
 	size: number
 	bytes: number
 	// Directory transfers: counts only, never the items.
-	files: DesktopTransferFiles | null
+	files: DirectoryFiles | null
 	// Directory downloads: the files the scan found, which done + failed must reach.
 	scanTotal: number | null
 	dirty: boolean
@@ -272,8 +272,7 @@ export function createTransferRegistry(
 				k: "progress",
 				id: entry.id,
 				size: entry.size,
-				bytes: entry.bytes,
-				files: entry.files === null ? null : { ...entry.files }
+				bytes: entry.bytes
 			})
 		}
 
@@ -312,10 +311,9 @@ export function createTransferRegistry(
 		return classifyTransferItem(sdk, error, platform)
 	}
 
-	function failed(entry: Entry, files: DesktopTransferFiles, items: readonly { path?: string; bytes: number; error?: unknown }[]): void {
+	function failed(entry: Entry, files: DirectoryFiles, items: readonly { path?: string; error?: unknown }[]): void {
 		for (const item of items) {
 			files.failed++
-			files.failedBytes += item.bytes
 
 			if (entry.logged < LOGGED_ERRORS) {
 				entry.logged++
@@ -327,8 +325,6 @@ export function createTransferRegistry(
 				)
 			}
 		}
-
-		touch(entry)
 	}
 
 	// What the per-item lines left out: the failures past the cap and the entries the SDK skipped.
@@ -625,49 +621,33 @@ export function createTransferRegistry(
 		return undefined
 	}
 
-	function directoryFiles(entry: Entry): DesktopTransferFiles {
-		const files = { total: 0, done: 0, failed: 0, failedBytes: 0 }
+	function directoryFiles(entry: Entry): DirectoryFiles {
+		const files = { done: 0, failed: 0 }
 
 		entry.files = files
-		touch(entry)
 
 		return files
 	}
 
-	function scanned(entry: Entry, files: DesktopTransferFiles, knownFiles: bigint, knownBytes: bigint): void {
-		files.total = count(knownFiles)
-		entry.size = count(knownBytes)
-		touch(entry)
-	}
-
-	function scanFailed(entry: Entry, files: DesktopTransferFiles, errors: readonly unknown[]): void {
-		failed(
-			entry,
-			files,
-			errors.map(error => ({ bytes: 0, error }))
-		)
-	}
-
 	// The SDK's own directory download into `created`.
-	async function downloadDirectory(
-		entry: Entry,
-		target: Napi.AnyDirWithContext,
-		created: string,
-		files: DesktopTransferFiles
-	): Promise<void> {
+	async function downloadDirectory(entry: Entry, target: Napi.AnyDirWithContext, created: string, files: DirectoryFiles): Promise<void> {
 		await client.downloadDirRecursively(
 			created,
 			{
 				onQueryDownloadProgress: () => undefined,
-				onScanProgress: (_dirs, knownFiles, knownBytes) => {
-					scanned(entry, files, knownFiles, knownBytes)
+				onScanProgress: (_dirs, _knownFiles, knownBytes) => {
+					resize(entry, count(knownBytes))
 				},
 				onScanErrors: errors => {
-					scanFailed(entry, files, errors)
+					failed(
+						entry,
+						files,
+						errors.map(error => ({ error }))
+					)
 				},
 				onScanComplete: (_dirs, totalFiles, totalBytes) => {
 					entry.scanTotal = count(totalFiles)
-					scanned(entry, files, totalFiles, totalBytes)
+					resize(entry, count(totalBytes))
 				},
 				onDownloadUpdate: (dirs, downloaded, bytes) => {
 					files.done += downloaded.length
@@ -687,11 +667,7 @@ export function createTransferRegistry(
 					failed(
 						entry,
 						files,
-						errors.map(error => ({
-							path: error.path,
-							bytes: count(obj(innerOf(error.item))["size"]),
-							error: error.error
-						}))
+						errors.map(error => ({ path: error.path, error: error.error }))
 					)
 				}
 			},
@@ -782,10 +758,8 @@ export function createTransferRegistry(
 								signal: entry.abort.signal,
 								sink: {
 									scanned: (total, bytes) => {
-										files.total = total
 										entry.scanTotal = total
-										entry.size = bytes
-										touch(entry)
+										resize(entry, bytes)
 									},
 									bytes: delta => {
 										entry.bytes += delta
@@ -793,12 +767,9 @@ export function createTransferRegistry(
 									},
 									fileDone: () => {
 										files.done += 1
-										touch(entry)
 									},
-									fileFailed: size => {
+									fileFailed: () => {
 										files.failed += 1
-										files.failedBytes += size
-										touch(entry)
 									}
 								},
 								unpaused: () => unpaused(entry) ?? Promise.resolve(),

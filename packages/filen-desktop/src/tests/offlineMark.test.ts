@@ -1275,7 +1275,7 @@ describe("feed", () => {
 			feed.removed({ files: uuids(15_000, "f") })
 			feed.added({ roots: ["gone"] })
 			feed.removed({ roots: ["gone"] })
-			feed.progress("row", 10, 5, null)
+			feed.progress("row", 10, 5)
 			vi.advanceTimersByTime(249)
 			expect(messages).toEqual([])
 			vi.advanceTimersByTime(1)

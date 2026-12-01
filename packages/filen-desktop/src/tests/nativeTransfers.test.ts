@@ -151,7 +151,7 @@ describe("transfer registry", () => {
 
 		await round()
 
-		expect(posts).toEqual([{ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 50_000, files: null }] }])
+		expect(posts).toEqual([{ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 50_000 }] }])
 	})
 
 	it("posts nothing while idle", async () => {
@@ -184,7 +184,7 @@ describe("transfer registry", () => {
 		expect(posts[0]).toEqual({
 			t: "transfers",
 			events: [
-				{ k: "progress", id: ID, size: 100_000, bytes: 100_000, files: null },
+				{ k: "progress", id: ID, size: 100_000, bytes: 100_000 },
 				{ k: "settled", id: ID, outcome: "done", savedPath: at("a.txt") }
 			]
 		})
@@ -360,8 +360,7 @@ describe("transfer registry", () => {
 			k: "progress",
 			id: ID,
 			size: 300,
-			bytes: 200,
-			files: { total: 3, done: 2, failed: 1, failedBytes: 100_000 }
+			bytes: 200
 		})
 		expect(settled()).toMatchObject({ outcome: "completedWithErrors" })
 	})
@@ -398,7 +397,7 @@ describe("transfer registry", () => {
 			request.sink.fileDone()
 			request.sink.bytes(10)
 			request.sink.fileDone()
-			request.sink.fileFailed(10)
+			request.sink.fileFailed()
 			request.placeDirectories([at("Projects", "sub")])
 
 			return "completedWithErrors"
@@ -423,8 +422,7 @@ describe("transfer registry", () => {
 			k: "progress",
 			id: ID,
 			size: 30,
-			bytes: 20,
-			files: { total: 3, done: 2, failed: 1, failedBytes: 10 }
+			bytes: 20
 		})
 		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "completedWithErrors", savedPath: at("Projects") })
 	})
@@ -1037,7 +1035,7 @@ describe("transfer registry", () => {
 		;(client.last("downloadFileToPath").args[2] as { onUpdate(bytes: bigint): void }).onUpdate(10n)
 		await round()
 
-		expect(posts).toEqual([{ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 10, files: null }] }])
+		expect(posts).toEqual([{ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 10 }] }])
 		expect(registry.active()).toBe(2)
 	})
 

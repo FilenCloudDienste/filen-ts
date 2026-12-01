@@ -724,8 +724,7 @@ describe("transfers", () => {
 			accepts(fromNativeSchema, {
 				t: "transfers",
 				events: [
-					{ k: "progress", id: TRANSFER_ID, size: 20, bytes: 10, files: { total: 3, done: 1, failed: 0, failedBytes: 0 } },
-					{ k: "progress", id: TRANSFER_ID, size: 20, bytes: 20, files: null },
+					{ k: "progress", id: TRANSFER_ID, size: 20, bytes: 10 },
 					{ k: "settled", id: TRANSFER_ID, outcome: "done", savedPath: "/Users/u/Downloads/a (1).txt" },
 					{ k: "settled", id: TRANSFER_ID, outcome: "done", uploaded: '{"uuid":"x"}' },
 					{ k: "settled", id: TRANSFER_ID, outcome: "error", error: { code: "localDenied" } }
@@ -733,6 +732,12 @@ describe("transfers", () => {
 			})
 		).toBe(true)
 		expect(accepts(fromNativeSchema, { t: "transfers", events: [] })).toBe(true)
+		expect(
+			accepts(fromNativeSchema, {
+				t: "transfers",
+				events: [{ k: "progress", id: TRANSFER_ID, size: 20, bytes: 10, files: { done: 1, failed: 0 } }]
+			})
+		).toBe(false)
 		expect(
 			accepts(fromNativeSchema, { t: "transfers", events: [{ k: "settled", id: TRANSFER_ID, outcome: "done", savedPath: "a.txt" }] })
 		).toBe(false)

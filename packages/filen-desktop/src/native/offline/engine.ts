@@ -6,7 +6,6 @@ import type {
 	DesktopOfflineSearchWithin,
 	DesktopOfflineUuids,
 	DesktopTransferError,
-	DesktopTransferFiles,
 	DesktopTransferOutcome
 } from "@filen/shared/desktop"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind, nameCollisionKey } from "@filen/shared/offlineRules"
@@ -105,7 +104,6 @@ interface RowProgress {
 	id: string
 	size: number
 	bytes: number
-	files: DesktopTransferFiles | null
 }
 
 // One job's work on one item.
@@ -421,7 +419,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		const row = run.row
 
 		if (row !== null) {
-			feed.progress(row.id, row.size, Math.min(row.bytes, row.size), row.files)
+			feed.progress(row.id, row.size, Math.min(row.bytes, row.size))
 		}
 	}
 
@@ -432,22 +430,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 	}
 
-	function failedOne(run: Run, error: DesktopTransferError, size: number): void {
+	function failedOne(run: Run, error: DesktopTransferError): void {
 		run.failed += 1
 		run.firstFailure ??= error
-
-		if (run.row?.files) {
-			run.row.files.failed += 1
-			run.row.files.failedBytes += size
-			report(run)
-		}
-	}
-
-	function storedOne(run: Run): void {
-		if (run.row?.files) {
-			run.row.files.done += 1
-			report(run)
-		}
 	}
 
 	// A failure that ended the job's work (a listing, a lookup): offline or the item's error.
@@ -514,7 +499,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			}
 
 			db().setPresent(uuid, true)
-			storedOne(run)
 
 			return true
 		}
@@ -553,7 +537,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					return false
 				case "failed":
 					log.warn(`offline: ${uuid} not stored: ${describe(result.error)}`)
-					failedOne(run, result.error, size)
+					failedOne(run, result.error)
 
 					return true
 			}
@@ -564,7 +548,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		db().setPresent(uuid, true)
-		storedOne(run)
 
 		return true
 	}
@@ -635,7 +618,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 		for (const uuid of moved) {
 			pending.delete(uuid)
-			storedOne(run)
 		}
 	}
 
@@ -683,7 +665,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		// Stored copies the staged download should find in place instead of fetching them again.
 		const stored: { uuid: string; path: string }[] = []
 		const pending = new Map<string, Pending>()
-		const progress: DesktopTransferFiles = { total: 0, done: 0, failed: 0, failedBytes: 0 }
 		let size = 0
 		let storedBytes = 0
 
@@ -703,11 +684,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			const present = foreignPresent.get(row.uuid) ?? own.get(row.uuid)?.present ?? false
 
 			row.present = present
-			progress.total += 1
 			size += row.size
 
 			if (present) {
-				progress.done += 1
 				storedBytes += row.size
 
 				if (!colliding.has(row.uuid)) {
@@ -733,7 +712,6 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		if (run.row !== null) {
 			run.row.size = size
 			run.row.bytes = storedBytes
-			run.row.files = progress
 			report(run)
 		}
 
@@ -1003,7 +981,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			ensureListener()
 		}
 
-		const run = newRun(target.uuid, signal, { id: rowId, size: target.entry.size, bytes: 0, files: null })
+		const run = newRun(target.uuid, signal, { id: rowId, size: target.entry.size, bytes: 0 })
 
 		mark.controller = run.controller
 

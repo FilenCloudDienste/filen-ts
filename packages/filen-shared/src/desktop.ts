@@ -1266,14 +1266,6 @@ export interface DesktopTransferError {
 
 export type DesktopTransferResult<T> = { ok: true; value: T } | { ok: false; error: DesktopTransferError }
 
-// A directory transfer's files; `failedBytes`: the size of the failed ones, so progress can still reach its total.
-export interface DesktopTransferFiles {
-	total: number
-	done: number
-	failed: number
-	failedBytes: number
-}
-
 // `group`: the transfers one call started share it. `startedAt` is epoch ms.
 // `revealable`: a finished download main can show or open (false for drag temp copies and uploads).
 // `itemUuid`: an "offline" row's marked item, which the Offline store's retry takes; absent on every other row.
@@ -1325,7 +1317,7 @@ export interface DesktopUploadParent {
 
 export type DesktopTransferStart = { status: "canceled" } | { status: "started"; ids: string[] }
 
-// `skipped`: indexes of the given paths or ids that did not start.
+// `skipped`: indexes of the given ids that did not start.
 export type DesktopUploadStart = { status: "canceled" } | { status: "started"; ids: string[]; skipped: number[] }
 
 export type DesktopDownloadDirectoryChoice = { status: "canceled" } | { status: "chosen"; path: string }

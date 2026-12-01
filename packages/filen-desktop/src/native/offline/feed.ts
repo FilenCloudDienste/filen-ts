@@ -1,10 +1,4 @@
-import type {
-	DesktopOfflineStatus,
-	DesktopOfflineUuids,
-	DesktopTransferError,
-	DesktopTransferFiles,
-	DesktopTransferOutcome
-} from "@filen/shared/desktop"
+import type { DesktopOfflineStatus, DesktopOfflineUuids, DesktopTransferError, DesktopTransferOutcome } from "@filen/shared/desktop"
 import {
 	type FromNative,
 	type NativeOfflineMessage,
@@ -17,7 +11,7 @@ import { FEED_INTERVAL_MS } from "../reducer.ts"
 // What the offline store tells main: its rows' progress and outcomes, and its uuids in rounds (see
 // NativeOfflineMessage). Everything waiting is posted together, once per interval; nothing is timed while idle.
 export interface OfflineFeed {
-	progress(id: string, size: number, bytes: number, files: DesktopTransferFiles | null): void
+	progress(id: string, size: number, bytes: number): void
 	settled(id: string, outcome: DesktopTransferOutcome, error?: DesktopTransferError): void
 	added(uuids: Partial<DesktopOfflineUuids>): void
 	removed(uuids: Partial<DesktopOfflineUuids>): void
@@ -188,12 +182,12 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 	}
 
 	return {
-		progress: (id, size, bytes, files) => {
+		progress: (id, size, bytes) => {
 			if (stopped) {
 				return
 			}
 
-			progress.set(id, { k: "progress", id, size, bytes, files: files === null ? null : { ...files } })
+			progress.set(id, { k: "progress", id, size, bytes })
 			arm()
 		},
 		settled: (id, outcome, error) => {
