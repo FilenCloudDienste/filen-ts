@@ -835,15 +835,27 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 						// A pair idle can come before the cloud lists its last uploads: every busy file listed first.
 						const busy = [...local].filter(([relPath, node]) => node.kind === "file" && relPath.startsWith(P18_BUSY_PREFIX))
 
+						const waitStarted = Date.now()
+						let missingFirst: number | null = null
+
 						await waitFor(
 							`the cloud to list P18's ${String(busy.length)} busy files in ${P18_BUSY_PAIR}`,
 							BUSY_LISTED_TIMEOUT_MS,
 							async () => {
 								const listed = await cloudSnapshot(cloud, `${cloudDir}/${P18_BUSY_PAIR}`, work, { listOnly: true })
+								const missing =
+									listed === null ? busy.length : busy.filter(([relPath]) => !listed.has(relPath.normalize("NFC"))).length
 
-								return listed !== null && busy.every(([relPath]) => listed.has(relPath.normalize("NFC"))) ? true : null
+								missingFirst ??= missing
+
+								return missing === 0 ? true : null
 							},
 							5000
+						)
+						// Whether the engine reports the pair idle before the cloud lists its last uploads.
+						findings.info(
+							"P18 the cloud listed every busy file once the pairs were idle",
+							`after ${String(Math.round((Date.now() - waitStarted) / 1000))} s; ${String(missingFirst ?? 0)} of ${String(busy.length)} missing on the first look`
 						)
 						state.cloud =
 							(await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)

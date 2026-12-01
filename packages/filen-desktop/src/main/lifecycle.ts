@@ -123,6 +123,8 @@ export interface SigtermGuard {
 	// Runs a dialog. One that blocks main's JS while open (a synchronous one; on macOS one without a parent window, run
 	// in a nested modal loop) is run with nothing listening, so a SIGTERM meanwhile ends the process by the default
 	// action instead of being held until the dialog closes; the listener comes back after it, unless it was used up.
+	// Menus and popups (the tray's, a context menu) also block main's JS on macOS while open; they are not guarded, so a
+	// SIGTERM then waits until they close.
 	around<T>(blocks: boolean, show: () => Promise<T>): Promise<T>
 	aroundSync<T>(show: () => T): T
 }
