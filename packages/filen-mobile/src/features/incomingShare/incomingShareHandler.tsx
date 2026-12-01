@@ -3,9 +3,11 @@ import useIncomingShareStore from "@/features/incomingShare/store/useIncomingSha
 import { useShallow } from "zustand/shallow"
 import { useNavigation, usePathname } from "expo-router"
 import { router } from "@/lib/router"
+import { useSystemPresentationStore } from "@/lib/systemPresentation"
 
 const IncomingShareHandler = () => {
 	const process = useIncomingShareStore(useShallow(state => state.process))
+	const presenting = useSystemPresentationStore(state => state.activeCount > 0)
 	const { getId } = useNavigation()
 	const navigationId = getId()
 	const pathname = usePathname()
@@ -31,6 +33,13 @@ const IncomingShareHandler = () => {
 			return
 		}
 
+		// Sharing to Filen from Filen's own share sheet re-opens the app while that sheet is still on
+		// screen. iOS refuses to present the modal over it, yet the route is pushed, so the invisible modal
+		// swallows every later navigation. Push once the presentation has ended (this effect re-runs then).
+		if (presenting) {
+			return
+		}
+
 		if (isProcessingRef.current) {
 			return
 		}
@@ -38,7 +47,7 @@ const IncomingShareHandler = () => {
 		isProcessingRef.current = true
 
 		router.push("/incomingShare")
-	}, [process, navigationId, pathname])
+	}, [process, navigationId, pathname, presenting])
 
 	return null
 }
