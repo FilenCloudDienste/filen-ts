@@ -4,14 +4,13 @@ import {
 	acquireInstanceLock,
 	appIdentity,
 	closeAction,
+	createSigtermGuard,
 	idleDestroyDue,
 	keepsRendererAlive,
 	RELAUNCH_LOCK_RETRY_MS,
 	RELAUNCH_LOCK_WAIT_MS,
 	rendererGoneAction,
 	reopenUrl,
-	armSigterm,
-	disarmSigterm,
 	startsHidden
 } from "../main/lifecycle.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
@@ -183,43 +182,91 @@ describe("reopenUrl", () => {
 	})
 })
 
-describe("armSigterm", () => {
-	it("runs once and leaves the next SIGTERM to the default action", () => {
+describe("createSigtermGuard", () => {
+	it("runs once, then leaves the next SIGTERM to the default action and never listens again", () => {
 		const signals = new EventEmitter()
 		const onSigterm = vi.fn()
+		const guard = createSigtermGuard(signals, onSigterm)
 
-		armSigterm(signals, onSigterm)
-		signals.emit("SIGTERM")
-
-		expect(onSigterm).toHaveBeenCalledTimes(1)
-		expect(signals.listenerCount("SIGTERM")).toBe(0)
-	})
-
-	it("disarmed for a modal box, nothing holds the signal; armed again after", () => {
-		const signals = new EventEmitter()
-		const onSigterm = vi.fn()
-
-		armSigterm(signals, onSigterm)
-		disarmSigterm(signals)
-		expect(signals.listenerCount("SIGTERM")).toBe(0)
-
-		armSigterm(signals, onSigterm)
+		guard.arm()
 		signals.emit("SIGTERM")
 		expect(onSigterm).toHaveBeenCalledTimes(1)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+
+		// Ready, or a dialog closing, after it ran.
+		guard.arm()
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
 	})
 
 	it("replaces whatever listened, so arming again at ready leaves one listener", () => {
 		const signals = new EventEmitter()
 		const other = vi.fn()
-		const onSigterm = vi.fn()
+		const guard = createSigtermGuard(signals, vi.fn())
 
 		signals.on("SIGTERM", other)
-		armSigterm(signals, onSigterm)
-		armSigterm(signals, onSigterm)
+		guard.arm()
+		guard.arm()
 		expect(signals.listenerCount("SIGTERM")).toBe(1)
-
 		signals.emit("SIGTERM")
 		expect(other).not.toHaveBeenCalled()
+	})
+
+	it("listens to nothing while a blocking dialog is open, and again once it closed", async () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+		const closing = Promise.withResolvers<string>()
+
+		guard.arm()
+
+		const shown = guard.around(true, () => closing.promise)
+
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+		closing.resolve("ok")
+		expect(await shown).toBe("ok")
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+
+		expect(
+			guard.aroundSync(() => {
+				expect(signals.listenerCount("SIGTERM")).toBe(0)
+
+				return 1
+			})
+		).toBe(1)
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+	})
+
+	it("keeps listening while a dialog that leaves main's JS running is open", async () => {
+		const signals = new EventEmitter()
+		const onSigterm = vi.fn()
+		const guard = createSigtermGuard(signals, onSigterm)
+
+		guard.arm()
+		await guard.around(false, () => {
+			signals.emit("SIGTERM")
+
+			return Promise.resolve()
+		})
 		expect(onSigterm).toHaveBeenCalledTimes(1)
+	})
+
+	it("re-arms after a dialog that throws", () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+
+		guard.arm()
+		expect(() =>
+			guard.aroundSync(() => {
+				throw new Error("no display")
+			})
+		).toThrow("no display")
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+	})
+
+	it("leaves nothing armed after a dialog when none was armed before it", () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+
+		guard.aroundSync(() => undefined)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
 	})
 })

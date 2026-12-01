@@ -7,6 +7,9 @@ import {
 	ipcMain,
 	type IpcMainInvokeEvent,
 	Menu,
+	type MessageBoxOptions,
+	type MessageBoxReturnValue,
+	type MessageBoxSyncOptions,
 	type NativeImage,
 	net,
 	nativeImage,
@@ -14,6 +17,7 @@ import {
 	type OpenDialogReturnValue,
 	nativeTheme,
 	type SaveDialogOptions,
+	type SaveDialogReturnValue,
 	Notification,
 	powerMonitor,
 	protocol,
@@ -114,8 +118,7 @@ import {
 	idleDestroyDue,
 	rendererGoneAction,
 	reopenUrl,
-	armSigterm,
-	disarmSigterm,
+	createSigtermGuard,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -291,10 +294,43 @@ function warn(message: string): void {
 }
 
 info(`Filen ${app.getVersion()} starting (Electron ${process.versions.electron}, ${PLATFORM} ${process.arch} ${os.release()})`)
-armSigterm(process, endBySigterm)
-void app.whenReady().then(() => {
-	armSigterm(process, endBySigterm)
+const sigterm = createSigtermGuard(process, () => {
+	endBySigterm()
 })
+
+sigterm.arm()
+void app.whenReady().then(() => {
+	sigterm.arm()
+})
+
+// On macOS a dialog without a parent window runs a nested modal loop that blocks main's JS, as a synchronous one does
+// everywhere; on Windows and Linux an async dialog leaves JS running. Every dialog goes through these, a window passed
+// whenever there is one.
+function blocksMain(window: BrowserWindow | null): boolean {
+	return window === null && PLATFORM === "darwin"
+}
+
+function messageBoxOn(window: BrowserWindow | null, options: MessageBoxOptions): Promise<MessageBoxReturnValue> {
+	return sigterm.around(blocksMain(window), () =>
+		window === null ? dialog.showMessageBox(options) : dialog.showMessageBox(window, options)
+	)
+}
+
+function openDialogOn(window: BrowserWindow | null, options: OpenDialogOptions): Promise<OpenDialogReturnValue> {
+	return sigterm.around(blocksMain(window), () =>
+		window === null ? dialog.showOpenDialog(options) : dialog.showOpenDialog(window, options)
+	)
+}
+
+function saveDialogOn(window: BrowserWindow | null, options: SaveDialogOptions): Promise<SaveDialogReturnValue> {
+	return sigterm.around(blocksMain(window), () =>
+		window === null ? dialog.showSaveDialog(options) : dialog.showSaveDialog(window, options)
+	)
+}
+
+function messageBoxSyncOn(window: BrowserWindow | null, options: MessageBoxSyncOptions): number {
+	return sigterm.aroundSync(() => (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)))
+}
 
 // Packaged builds carry the web build as a resource; development serves filen-web's own dist or FILEN_DESKTOP_WEB_DIST.
 const webDist = app.isPackaged
@@ -822,7 +858,7 @@ async function showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogRet
 	info(`directory chooser opening (${options.title ?? "untitled"})`)
 
 	try {
-		const result = await (mainWindow === null ? dialog.showOpenDialog(options) : dialog.showOpenDialog(mainWindow, options))
+		const result = await openDialogOn(mainWindow, options)
 
 		info(`directory chooser answered (${result.canceled ? "canceled" : "chosen"}) in ${String(Date.now() - started)} ms`)
 
@@ -835,7 +871,7 @@ async function showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogRet
 }
 
 async function showSaveDialog(options: SaveDialogOptions): Promise<string | null> {
-	const result = await (mainWindow === null ? dialog.showSaveDialog(options) : dialog.showSaveDialog(mainWindow, options))
+	const result = await saveDialogOn(mainWindow, options)
 
 	return result.canceled || result.filePath.length === 0 ? null : result.filePath
 }
@@ -963,7 +999,7 @@ function notifyOpenCopiesMoved(dir: string): void {
 
 async function confirmOpenCopiesSignOut(unsynced: number): Promise<boolean> {
 	const options = openCopiesSignOutOptions(shellPlural("shellOpenInAppSignOutDetail", unsynced))
-	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+	const { response } = await messageBoxOn(mainWindow, options)
 
 	return response === SIGN_OUT_ANYWAY
 }
@@ -980,7 +1016,7 @@ async function confirmOpenExecutable(pageId: number, name: string): Promise<bool
 		message: shellText("shellOpenInAppExecutableTitle", { name }),
 		detail: shellText("shellOpenInAppExecutableDetail")
 	}
-	const { response } = await (window === null ? dialog.showMessageBox(options) : dialog.showMessageBox(window, options))
+	const { response } = await messageBoxOn(window, options)
 
 	return response === 1
 }
@@ -1219,7 +1255,7 @@ async function confirmMountsSignOut(pending: number): Promise<boolean> {
 		message: shellText("shellSignOutUploadingTitle"),
 		detail: shellPlural("shellSignOutUploadingDetail", pending)
 	}
-	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+	const { response } = await messageBoxOn(mainWindow, options)
 
 	return response === 1
 }
@@ -1244,7 +1280,7 @@ async function confirmCloudFilesSignOut(): Promise<boolean> {
 		message: shellText("shellSignOutCloudFilesTitle"),
 		detail: pending === null ? shellText("shellSignOutCloudFilesBusyDetail") : shellPlural("shellSignOutCloudFilesDetail", pending)
 	}
-	const { response } = await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+	const { response } = await messageBoxOn(mainWindow, options)
 
 	return response === 1
 }
@@ -1593,6 +1629,7 @@ const sessionEnd = createSessionEnd(source => {
 
 // A SIGTERM ends the app as the OS session's end does: no busy prompt (a user's quit still asks).
 function endBySigterm(): void {
+	info("quit: SIGTERM")
 	sessionEnd.signaled()
 	app.quit()
 }
@@ -1663,7 +1700,7 @@ function updateInstallFailed(): void {
 		detail: shellText("shellUpdateFailedDetail")
 	}
 
-	void (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+	void messageBoxOn(mainWindow, options)
 }
 
 function currentUpdateState(): DesktopUpdateState {
@@ -2067,13 +2104,7 @@ function confirmUnload(window: BrowserWindow | null, action: string, detail = sh
 
 	// The box blocks main until it is answered, and a batched line with it: what led to it is on disk first.
 	fileLog.flushSync()
-	disarmSigterm(process)
-
-	try {
-		return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === BUSY_CONFIRM_PROCEED
-	} finally {
-		armSigterm(process, endBySigterm)
-	}
+	return messageBoxSyncOn(window, options) === BUSY_CONFIRM_PROCEED
 }
 
 let badgeCount = 0
@@ -2685,7 +2716,7 @@ async function exportLogs(webLog: string): Promise<DesktopLogsExport> {
 		defaultPath: path.join(app.getPath("downloads"), `filen-desktop-logs-${stamp}.txt`),
 		filters: [{ name: shellText("shellTextFiles"), extensions: ["txt"] }]
 	}
-	const choice = await (mainWindow === null ? dialog.showSaveDialog(options) : dialog.showSaveDialog(mainWindow, options))
+	const choice = await saveDialogOn(mainWindow, options)
 
 	if (choice.canceled || choice.filePath === undefined || choice.filePath.length === 0) {
 		return "canceled"
@@ -2731,7 +2762,7 @@ const explorerCommands: ExplorerCommands | null =
 				messageBox: async message => {
 					const options = { type: "info" as const, message: shellText(message) }
 
-					await (mainWindow === null ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options))
+					await messageBoxOn(mainWindow, options)
 				},
 				log: { info, warn },
 				now: Date.now,
@@ -3497,7 +3528,9 @@ if (!instanceLock.held) {
 			}
 		})
 		.catch((error: unknown) => {
-			dialog.showErrorBox("Filen", `${shellText("shellStartFailed")}\n\n${errorMessage(error)}`)
+			sigterm.aroundSync(() => {
+				dialog.showErrorBox("Filen", `${shellText("shellStartFailed")}\n\n${errorMessage(error)}`)
+			})
 			app.exit(1)
 		})
 }

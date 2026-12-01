@@ -116,23 +116,75 @@ export interface SignalSource {
 	removeAllListeners(event: "SIGTERM"): unknown
 }
 
+export interface SigtermGuard {
+	// Listens (again), replacing whatever listens: at the main script's top level and again at ready. Never once the
+	// listener ran: the next SIGTERM is the default action's.
+	arm(): void
+	// Runs a dialog. One that blocks main's JS while open (a synchronous one; on macOS one without a parent window, run
+	// in a nested modal loop) is run with nothing listening, so a SIGTERM meanwhile ends the process by the default
+	// action instead of being held until the dialog closes; the listener comes back after it, unless it was used up.
+	around<T>(blocks: boolean, show: () => Promise<T>): Promise<T>
+	aroundSync<T>(show: () => T): T
+}
+
 // SIGTERM (the OS, a session or a process manager ending the app; the e2e harness too) runs `onSigterm` once, which
 // quits without asking. Electron installs its own one-shot handler after the main script's top level and before ready,
-// replacing a listener added earlier: armed at the top level (covers the start up to then) and again at ready, each
-// time replacing whatever listens. The listener removes itself first, so a second SIGTERM takes the default action and
-// ends the process even while a modal box blocks main's JS.
-export function armSigterm(signals: SignalSource, onSigterm: () => void): void {
+// replacing a listener added earlier: armed at the top level (covers the start up to then) and again at ready. The
+// listener removes itself first, so a second SIGTERM after it ran takes the default action. While a dialog blocks
+// main's JS no listener could run, so none is armed then (`around`).
+// Residual: a SIGTERM that arrives in the same JS task just before a blocking dialog is disarmed is dropped (libuv
+// hands a queued signal only to a listener still there); that window is milliseconds and cannot be closed from JS.
+export function createSigtermGuard(signals: SignalSource, onSigterm: () => void): SigtermGuard {
+	let armed = false
+	let used = false
+
 	const listener = (): void => {
+		armed = false
+		used = true
 		signals.removeListener("SIGTERM", listener)
 		onSigterm()
 	}
+	const arm = (): void => {
+		if (used) {
+			return
+		}
 
-	signals.removeAllListeners("SIGTERM")
-	signals.on("SIGTERM", listener)
-}
+		signals.removeAllListeners("SIGTERM")
+		signals.on("SIGTERM", listener)
+		armed = true
+	}
 
-// While a modal box blocks main's JS, a listener could not run and would hold the signal: nothing listens, so a SIGTERM
-// then ends the process by the default action. armSigterm again once the box closed.
-export function disarmSigterm(signals: Pick<SignalSource, "removeAllListeners">): void {
-	signals.removeAllListeners("SIGTERM")
+	// Takes the listener away for a blocking dialog; the returned function puts it back, unless it was used up before.
+	const disarm = (): (() => void) => {
+		if (!armed) {
+			return () => undefined
+		}
+
+		signals.removeAllListeners("SIGTERM")
+		armed = false
+
+		return arm
+	}
+
+	return {
+		arm,
+		around: async (blocks, show) => {
+			const restore = blocks ? disarm() : () => undefined
+
+			try {
+				return await show()
+			} finally {
+				restore()
+			}
+		},
+		aroundSync: show => {
+			const restore = disarm()
+
+			try {
+				return show()
+			} finally {
+				restore()
+			}
+		}
+	}
 }
