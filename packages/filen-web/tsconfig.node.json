@@ -12,6 +12,6 @@
     "vite.sw.config.ts",
     "vitest.config.ts",
     "playwright.config.ts",
-    "eslint.config.js"
+    "oxlint.config.ts"
   ]
 }

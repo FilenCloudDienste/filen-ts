@@ -22,5 +22,5 @@
 		"skipLibCheck": true,
 		"noEmit": true
 	},
-	"include": ["src", "scripts", "vitest.config.ts", "eslint.config.js"]
+	"include": ["src", "scripts", "vitest.config.ts", "oxlint.config.ts"]
 }
