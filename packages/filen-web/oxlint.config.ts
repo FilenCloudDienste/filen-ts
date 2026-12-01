@@ -158,7 +158,7 @@ export default defineConfig({
 		{ name: "react-hooks-js", specifier: "eslint-plugin-react-hooks" }
 	],
 	categories: { correctness: "off" },
-	options: { typeAware: true },
+	options: { typeAware: true, reportUnusedDisableDirectives: "warn" },
 	env: { browser: true },
 	ignorePatterns: [
 		"dist/**",

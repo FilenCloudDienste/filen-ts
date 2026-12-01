@@ -19,6 +19,7 @@ const appPatterns = [
 // @eslint/js recommended and typescript-eslint recommended plus the package's own rules. ESLint core rules oxlint
 // has no port of run as the original rule ("eslint-js/<rule>", see oxlint.eslint-rules.mjs).
 export default defineConfig({
+	options: { reportUnusedDisableDirectives: "warn" },
 	plugins: ["typescript"],
 	jsPlugins: [{ name: "eslint-js", specifier: "./oxlint.eslint-rules.mjs" }],
 	categories: { correctness: "off" },

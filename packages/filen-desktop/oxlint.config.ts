@@ -4,6 +4,7 @@ import { defineConfig } from "oxlint"
 // has no port of run as the original rule ("eslint-js/<rule>", see oxlint.eslint-rules.mjs;
 // "no-restricted-imports-ts" is the typed-import ban, an override chain of its own).
 export default defineConfig({
+	options: { reportUnusedDisableDirectives: "warn" },
 	plugins: ["typescript"],
 	jsPlugins: [{ name: "eslint-js", specifier: "./oxlint.eslint-rules.mjs" }],
 	categories: { correctness: "off" },
