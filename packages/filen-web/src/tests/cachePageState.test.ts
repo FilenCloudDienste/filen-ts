@@ -11,11 +11,12 @@ afterEach(() => {
 })
 
 describe("installCachePageState", () => {
-	it("reports nothing at install for a visible page, then each lifecycle event", () => {
+	it("reports the visibility at install, then each lifecycle event as the state it leads to", () => {
 		const send = vi.fn()
 
 		installCachePageState(send)
-		expect(send).not.toHaveBeenCalled()
+		expect(send.mock.calls).toEqual([["visible"]])
+		send.mockClear()
 
 		setVisibility("hidden")
 		document.dispatchEvent(new Event("visibilitychange"))
@@ -28,12 +29,16 @@ describe("installCachePageState", () => {
 		expect(send.mock.calls.map(call => call[0] as unknown)).toEqual(["hidden", "visible", "pagehidePersisted", "pageshow", "pagehide"])
 	})
 
-	it("reports a page that starts hidden at once", () => {
+	it("reports a page that starts hidden at once, and a pageshow while hidden (a load in a background tab) as hidden", () => {
 		const send = vi.fn()
 
 		setVisibility("hidden")
 		installCachePageState(send)
 
-		expect(send).toHaveBeenCalledWith("hidden")
+		expect(send.mock.calls).toEqual([["hidden"]])
+
+		window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }))
+
+		expect(send.mock.lastCall).toEqual(["hidden"])
 	})
 })

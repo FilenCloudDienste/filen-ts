@@ -324,9 +324,10 @@ const SIGN_OUT_LOCK_RELEASE_TIMEOUT_MS = 3_000
 // recorded in OPFS and carried out by the next tab to open the cache.
 const SIGN_OUT_CACHE_PURGE_TIMEOUT_MS = 5_000
 
-// What the page last reported of its lifecycle (lib/sdk/cachePageState.ts). The search cache's worker hears none of
-// the page's events; the tab holding an account's shared cache hands it to a visible tab by them. Each client made
-// live is told the latest, so a sign-in while the page is hidden starts from the page's real state.
+// What the page last reported of its lifecycle (lib/sdk/cachePageState.ts), which is its state now: the page reports
+// its visibility at install and each report after it is the state it moves to. The search cache's worker hears none
+// of the page's events; the tab holding an account's shared cache hands it to a visible tab by them. Each client made
+// live is told it, so a sign-in while the page is hidden starts from the page's real state.
 let cachePageState: CachePageState = "visible"
 
 function applyCachePageState(c: Client): void {
@@ -3730,10 +3731,15 @@ const api = {
 			if (purged !== null && !purged.success) {
 				log.warn("sdk.worker", "search cache purge did not finish before sign-out; the next cache open completes it", purged.error)
 			}
+		} else if (options?.purgeCache === true) {
+			// No live client to purge with (released after a failed op): the persisted cache stays until a tab opening
+			// another account's cache sweeps it.
+			log.warn("sdk.worker", "search cache purge skipped at sign-out: no live client")
 		}
 		freeClientLater(prev)
 	},
-	// Forwarded by lib/sdk/cachePageState.ts on every visibilitychange, pagehide and pageshow; kept for the next client.
+	// Forwarded by lib/sdk/cachePageState.ts at install and on every visibilitychange, pagehide and pageshow; kept for
+	// the next client.
 	setCachePageState(state: CachePageState): void {
 		cachePageState = state
 		if (client !== null) {
