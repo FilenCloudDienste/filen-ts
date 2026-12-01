@@ -3,7 +3,7 @@ import type { DocxModel } from "../model/document"
 import { BreakClear, BreakType, FieldCharType, Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
-import type { CounterSnapshot, ListMarker, NumberingCounters } from "../numbering/counter"
+import type { CounterSetSnapshot, ListMarker, NumberingCounters } from "../numbering/counter"
 import { EMPTY_RUN } from "../props/parse"
 import type { PropsStore } from "../props/store"
 import type { ResolvedRunProps, RunProps } from "../props/types"
@@ -186,8 +186,8 @@ export interface ContentServices {
 // opened and the counters as they were before the first.
 export class CountJournal {
 	private readonly keys: number[] = []
-	// The counters a row counted with, as they were when the row first counted with them.
-	private readonly saved: (readonly [NumberingCounters, CounterSnapshot])[] = []
+	// The counter sets a row counted with, as they were when the row first counted with them.
+	private readonly saved: (readonly [NumberingCounters, CounterSetSnapshot])[] = []
 	// Per open row, the lengths of keys and saved when it opened.
 	private readonly rows: number[] = []
 
@@ -206,18 +206,27 @@ export class CountJournal {
 		}
 	}
 
-	// `counters` is about to count `key` (undefined: a marker not kept, counted again whenever laid out).
-	counting(counters: NumberingCounters, key: number | undefined): void {
+	// `counters` is about to count `numId` at `ilvl` as `key` (undefined: a marker not kept, counted again whenever
+	// laid out). Only the counter set that count touches is saved, not every list in use.
+	counting(counters: NumberingCounters, numId: number, ilvl: number, key: number | undefined): void {
 		const rows = this.rows
 
 		if (rows.length === 0) return
 		if (key !== undefined) this.keys.push(key)
 
+		const abstractId = counters.abstractIdOf(numId, ilvl)
+
+		if (abstractId === undefined) return
+
 		const saved = this.saved
 
-		for (let k = rows[rows.length - 1] ?? 0; k < saved.length; k++) if (saved[k]?.[0] === counters) return
+		for (let k = rows[rows.length - 1] ?? 0; k < saved.length; k++) {
+			const entry = saved[k]
 
-		saved.push([counters, counters.snapshot()])
+			if (entry?.[0] === counters && entry[1].abstractId === abstractId && entry[1].numId === numId) return
+		}
+
+		saved.push([counters, counters.snapshotSet(abstractId, numId)])
 	}
 
 	// The innermost row is taken back: the markers it counted are forgotten and the counters it counted with
@@ -231,11 +240,12 @@ export class CountJournal {
 
 		for (let k = fromKey; k < keys.length; k++) markers.delete(keys[k] ?? -1)
 
-		// Each counters' first state saved since the row opened is the one before it.
+		// Restored last to first, so where one set was saved twice since the row opened (two nums of one abstract
+		// definition), its earlier state, the one before the row, is what stays.
 		for (let k = saved.length - 1; k >= fromSaved; k--) {
 			const entry = saved[k]
 
-			if (entry !== undefined) entry[0].restore(entry[1])
+			if (entry !== undefined) entry[0].restoreSet(entry[1])
 		}
 
 		keys.length = fromKey
@@ -504,7 +514,7 @@ export class ContentBuilder {
 		const run = services.resolver.listMarker(format)
 
 		if (marker === undefined) {
-			services.counted.counting(story.counters, story.recount ? undefined : key)
+			services.counted.counting(story.counters, numbering.numId, numbering.ilvl, story.recount ? undefined : key)
 			marker = story.counters.next(numbering.numId, numbering.ilvl, run?.lang.latin) ?? null
 
 			if (!story.recount) services.markers.set(key, marker)

@@ -34,6 +34,15 @@ export interface CounterSnapshot {
 	readonly overridesApplied: ReadonlyMap<number, number>
 }
 
+// What one `next(numId, …)` may change: its abstract definition's counter set and the num's applied start overrides
+// (undefined: none yet).
+export interface CounterSetSnapshot {
+	readonly abstractId: number
+	readonly numId: number
+	readonly set: CounterSet | undefined
+	readonly overridesApplied: number | undefined
+}
+
 // Counts list items in document order. Call `next` once for every numbered paragraph of a story, in
 // order; use one instance per story that numbers on its own (the body, each text box...).
 export class NumberingCounters {
@@ -73,6 +82,33 @@ export class NumberingCounters {
 		this.overridesApplied.clear()
 
 		for (const [id, applied] of snapshot.overridesApplied) this.overridesApplied.set(id, applied)
+	}
+
+	// The abstract definition whose counters `next(numId, ilvl)` counts with (undefined: it counts nothing).
+	abstractIdOf(numId: number, ilvl: number): number | undefined {
+		return this.numbering.level(numId, ilvl)?.abstractId
+	}
+
+	// The state `next(numId, …)` counting with `abstractId` may change, to put back with restoreSet.
+	snapshotSet(abstractId: number, numId: number): CounterSetSnapshot {
+		const set = this.sets.get(abstractId)
+
+		return {
+			abstractId,
+			numId,
+			set: set === undefined ? undefined : { values: set.values.slice(), active: set.active.slice() },
+			overridesApplied: this.overridesApplied.get(numId)
+		}
+	}
+
+	restoreSet(snapshot: CounterSetSnapshot): void {
+		const set = snapshot.set
+
+		if (set === undefined) this.sets.delete(snapshot.abstractId)
+		else this.sets.set(snapshot.abstractId, { values: set.values.slice(), active: set.active.slice() })
+
+		if (snapshot.overridesApplied === undefined) this.overridesApplied.delete(snapshot.numId)
+		else this.overridesApplied.set(snapshot.numId, snapshot.overridesApplied)
 	}
 
 	// `language`: the marker run's (the paragraph mark's resolved w:lang under the level's w:rPr, StyleResolver.listMarker),
