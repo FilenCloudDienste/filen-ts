@@ -8,6 +8,7 @@ import {
 	isObjectName,
 	isStableVersion,
 	serializePointer,
+	objectContentType,
 	uploadOrder
 } from "../layout.ts"
 
@@ -72,10 +73,14 @@ describe("desktopReleaseKey", () => {
 describe("uploadOrder", () => {
 	it("puts artifacts first and manifests last, each sorted", () => {
 		expect(uploadOrder(["latest.yml", "Filen_win.exe", "latest-mac.yml", "Filen_mac_arm64.zip"], "4.0.1")).toEqual([
-			{ file: "Filen_mac_arm64.zip", key: "desktop/releases/4.0.1/Filen_mac_arm64.zip" },
-			{ file: "Filen_win.exe", key: "desktop/releases/4.0.1/Filen_win.exe" },
-			{ file: "latest-mac.yml", key: "desktop/releases/4.0.1/latest-mac.yml" },
-			{ file: "latest.yml", key: "desktop/releases/4.0.1/latest.yml" }
+			{ file: "Filen_mac_arm64.zip", key: "desktop/releases/4.0.1/Filen_mac_arm64.zip", contentType: "application/zip" },
+			{
+				file: "Filen_win.exe",
+				key: "desktop/releases/4.0.1/Filen_win.exe",
+				contentType: "application/vnd.microsoft.portable-executable"
+			},
+			{ file: "latest-mac.yml", key: "desktop/releases/4.0.1/latest-mac.yml", contentType: "text/yaml; charset=utf-8" },
+			{ file: "latest.yml", key: "desktop/releases/4.0.1/latest.yml", contentType: "text/yaml; charset=utf-8" }
 		])
 	})
 
@@ -97,6 +102,24 @@ describe("uploadOrder", () => {
 
 	it("throws on an invalid name", () => {
 		expect(() => uploadOrder(["latest.yml", "Filen_win.exe", ".."], "4.0.1")).toThrow()
+	})
+})
+
+describe("objectContentType", () => {
+	it("types each release object by its name", () => {
+		expect(objectContentType("latest-linux-arm64.yml")).toBe("text/yaml; charset=utf-8")
+		expect(objectContentType("SHA256SUMS")).toBe("text/plain; charset=utf-8")
+		expect(objectContentType("Filen_win_x64.exe")).toBe("application/vnd.microsoft.portable-executable")
+		expect(objectContentType("Filen_mac_arm64.zip")).toBe("application/zip")
+		expect(objectContentType("Filen_mac_arm64.dmg")).toBe("application/x-apple-diskimage")
+		expect(objectContentType("Filen_linux_amd64.deb")).toBe("application/vnd.debian.binary-package")
+		expect(objectContentType("Filen_linux_x86_64.rpm")).toBe("application/x-rpm")
+	})
+
+	it("serves anything else as bytes", () => {
+		expect(objectContentType("Filen_linux_x86_64.AppImage")).toBe("application/octet-stream")
+		expect(objectContentType("Filen_win_x64.exe.blockmap")).toBe("application/octet-stream")
+		expect(objectContentType("notes.yml.bak")).toBe("application/octet-stream")
 	})
 })
 

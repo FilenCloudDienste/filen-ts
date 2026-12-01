@@ -37,8 +37,29 @@ export function desktopReleaseKey(version: string, name: string): string {
 	return `desktop/releases/${version}/${name}`
 }
 
+// The Content-Type each release object is stored with; the Worker serves the stored one.
+const CONTENT_TYPES: readonly (readonly [suffix: string, type: string])[] = [
+	[".exe", "application/vnd.microsoft.portable-executable"],
+	[".zip", "application/zip"],
+	[".dmg", "application/x-apple-diskimage"],
+	[".deb", "application/vnd.debian.binary-package"],
+	[".rpm", "application/x-rpm"]
+]
+
+export function objectContentType(name: string): string {
+	if (isManifestName(name)) {
+		return "text/yaml; charset=utf-8"
+	}
+
+	if (name === "SHA256SUMS") {
+		return "text/plain; charset=utf-8"
+	}
+
+	return CONTENT_TYPES.find(([suffix]) => name.endsWith(suffix))?.[1] ?? "application/octet-stream"
+}
+
 // Artifacts go up before the manifests that name them, so a manifest never points at a missing object.
-export function uploadOrder(names: readonly string[], version: string): { file: string; key: string }[] {
+export function uploadOrder(names: readonly string[], version: string): { file: string; key: string; contentType: string }[] {
 	if (!isStableVersion(version)) {
 		throw new Error(`Invalid release version: ${JSON.stringify(version)}`)
 	}
@@ -72,7 +93,8 @@ export function uploadOrder(names: readonly string[], version: string): { file: 
 
 	return [...artifacts.sort(), ...manifests.sort()].map(file => ({
 		file,
-		key: desktopReleaseKey(version, file)
+		key: desktopReleaseKey(version, file),
+		contentType: objectContentType(file)
 	}))
 }
 

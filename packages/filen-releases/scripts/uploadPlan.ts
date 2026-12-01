@@ -10,12 +10,16 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 // Plans a desktop release's R2 upload from the local release directory, before anything goes up.
 //
 //   node scripts/uploadPlan.ts files <dir> <version>
-//     One "<file>\t<key>" line per object, artifacts before manifests.
-//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--manifests-only | --rollback]
+//     One "<file>\t<key>\t<content type>" line per object, artifacts before manifests.
+//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback]
 //     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
-//     in <file> (empty: none). In full mode, exit 10 when <version> is already live (the R2 leg is a no-op) and 11
-//     when the live version is newer than <version> (upload the version's objects, leave the pointer), printing
-//     nothing for either.
+//     in <file> (empty: none). --stored (full mode only) says <version> is already on R2. In full mode, printing
+//     nothing:
+//       10  <version> is live: a re-run; upload nothing and keep the pointer, with any staging a rollout set.
+//       12  <version> is stored but not live: a re-run after a rollback or a newer release; upload nothing and leave
+//           the pointer.
+//       11  a newer version is live: upload the version's objects and leave the pointer.
+//     A stored version with no live pointer is uploaded again and pointed at, as a run that failed before its pointer.
 //
 // Every refusal exits 1 with an ::error:: line.
 
@@ -23,6 +27,7 @@ const usage =
 	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--manifests-only | --rollback]"
 const ALREADY_LIVE = 10
 const OLDER_THAN_LIVE = 11
+const STORED_NOT_LIVE = 12
 
 function fail(message: string): never {
 	console.error(`::error::${message}`)
@@ -140,6 +145,7 @@ const { values, positionals } = attempt(() =>
 		allowPositionals: true,
 		options: {
 			live: { type: "string" },
+			stored: { type: "boolean", default: false },
 			"manifests-only": { type: "boolean", default: false },
 			rollback: { type: "boolean", default: false }
 		}
@@ -156,15 +162,15 @@ if (!isStableVersion(version)) {
 }
 
 if (command === "files") {
-	if (values.live !== undefined || values["manifests-only"] || values.rollback) {
+	if (values.live !== undefined || values.stored || values["manifests-only"] || values.rollback) {
 		fail(usage)
 	}
 
 	const plan = attempt(() => uploadOrder(releaseFiles(dir), version))
 
-	process.stdout.write(plan.map(({ file, key }) => `${file}\t${key}\n`).join(""))
+	process.stdout.write(plan.map(({ file, key, contentType }) => `${file}\t${key}\t${contentType}\n`).join(""))
 } else if (command === "pointer") {
-	if (values.live === undefined || (values["manifests-only"] && values.rollback)) {
+	if (values.live === undefined || [values.stored, values["manifests-only"], values.rollback].filter(Boolean).length > 1) {
 		fail(usage)
 	}
 
@@ -185,6 +191,8 @@ if (command === "files") {
 		}
 	} else if (current === version) {
 		process.exit(ALREADY_LIVE)
+	} else if (values.stored && current !== null) {
+		process.exit(STORED_NOT_LIVE)
 	} else if (current !== null && compareStableVersions(current, version) > 0) {
 		// Builds of two tags can overlap, so an older tag may publish after a newer one: it must not take the feed back.
 		process.exit(OLDER_THAN_LIVE)

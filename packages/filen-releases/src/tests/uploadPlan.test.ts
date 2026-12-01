@@ -56,10 +56,10 @@ describe("uploadPlan files", () => {
 		expect(result.status).toBe(0)
 		expect(result.stdout).toBe(
 			[
-				"Filen_mac_arm64.zip\tdesktop/releases/4.0.1/Filen_mac_arm64.zip",
-				"Filen_win.exe\tdesktop/releases/4.0.1/Filen_win.exe",
-				"latest-mac.yml\tdesktop/releases/4.0.1/latest-mac.yml",
-				"latest.yml\tdesktop/releases/4.0.1/latest.yml",
+				"Filen_mac_arm64.zip\tdesktop/releases/4.0.1/Filen_mac_arm64.zip\tapplication/zip",
+				"Filen_win.exe\tdesktop/releases/4.0.1/Filen_win.exe\tapplication/vnd.microsoft.portable-executable",
+				"latest-mac.yml\tdesktop/releases/4.0.1/latest-mac.yml\ttext/yaml; charset=utf-8",
+				"latest.yml\tdesktop/releases/4.0.1/latest.yml\ttext/yaml; charset=utf-8",
 				""
 			].join("\n")
 		)
@@ -198,6 +198,42 @@ describe("uploadPlan pointer", () => {
 		expect(result.status).toBe(1)
 		expect(result.stdout).toBe("")
 		expect(result.stderr).toContain("::error::")
+	})
+
+	it("full mode with the version stored and live is the already-live re-run", () => {
+		release()
+
+		const result = pointer('{"version":"4.0.1","stagingPercentage":10}\n', "--stored")
+
+		expect(result.status).toBe(10)
+		expect(result.stdout).toBe("")
+	})
+
+	it("full mode with the version stored but not live is a re-run that leaves the pointer", () => {
+		release()
+
+		for (const live of ['{"version":"4.0.0"}\n', '{"version":"4.0.2"}\n']) {
+			const result = pointer(live, "--stored")
+
+			expect(result.status).toBe(12)
+			expect(result.stdout).toBe("")
+		}
+	})
+
+	it("full mode with the version stored and no live pointer writes the pointer", () => {
+		release()
+
+		const result = pointer("", "--stored")
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1"}\n')
+	})
+
+	it("refuses --stored outside full mode", () => {
+		release()
+
+		expect(pointer('{"version":"4.0.2"}\n', "--rollback", "--stored").status).toBe(1)
+		expect(pointer('{"version":"4.0.1"}\n', "--manifests-only", "--stored").status).toBe(1)
 	})
 
 	it("full mode replaces another live version", () => {
