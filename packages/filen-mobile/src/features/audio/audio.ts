@@ -1,5 +1,5 @@
 import { createAudioPlayer, setAudioModeAsync, type AudioStatus } from "expo-audio"
-import { AppState } from "react-native"
+import { AppState, Platform } from "react-native"
 import { Asset } from "expo-asset"
 import audioCache, { type Metadata } from "@/features/audio/audioCache"
 import type { DriveItem, DriveItemFileExtracted } from "@/types"
@@ -562,10 +562,12 @@ export class Audio {
 		metadata: Metadata
 		generation: number
 	}): Promise<void> {
-		// Fall back to a bundled placeholder when the track has no embedded cover art,
-		// otherwise iOS keeps showing the previous track's artwork (it never clears a
-		// now-playing key that isn't overwritten).
-		const artworkUrl = metadata?.pictureUri ?? (await this.getPlaceholderArtworkUri())
+		// iOS: fall back to a bundled placeholder when the track has no embedded cover art,
+		// otherwise it keeps showing the previous track's artwork (it never clears a
+		// now-playing key that isn't overwritten). Android clears the artwork on a missing URL,
+		// and in release builds the asset resolves to a bare drawable name that expo-audio's
+		// URL field rejects, which failed the whole metadata update.
+		const artworkUrl = metadata?.pictureUri ?? (Platform.OS === "ios" ? await this.getPlaceholderArtworkUri() : undefined)
 
 		// Resolving the placeholder is async on first use; bail if a newer load has
 		// since superseded this one so we don't overwrite the current track's info.

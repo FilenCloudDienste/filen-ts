@@ -2908,6 +2908,53 @@ describe("Audio", () => {
 			expect(lastCall![1].artworkUrl).toBe("file:///cache/cover.jpg")
 		})
 
+		it("sends no placeholder artwork on Android when the track has no cover", async () => {
+			// Android release builds resolve the bundled placeholder to a bare drawable name, which
+			// expo-audio's URL field rejects, failing the whole metadata update (the lock screen kept
+			// the previous track). Android clears the artwork on a missing URL instead.
+			const { Platform } = await import("react-native")
+			const { Asset } = await import("expo-asset")
+			const nodeModule = await import("node:module")
+			const loader = nodeModule.Module as unknown as { _load: (...args: unknown[]) => unknown }
+			const origLoad = loader._load
+			const previousOS = Platform.OS
+
+			// Make the icon require resolvable so the placeholder path is reachable at all.
+			loader._load = function (request: unknown, ...rest: unknown[]): unknown {
+				if (typeof request === "string" && request.includes("icon-light.png")) {
+					return 42
+				}
+
+				return origLoad.call(this, request, ...rest)
+			}
+
+			Platform.OS = "android"
+
+			try {
+				vi.mocked(audioCache.get).mockResolvedValue({
+					audio: { uri: "file:///cache/audio.mp3" },
+					metadata: { title: "Untagged", artist: null, album: null, pictureUri: null, cachedAt: Date.now() }
+				} as never)
+
+				const { audio, playlist } = await createAudio()
+
+				vi.mocked(Asset.fromModule).mockClear()
+
+				await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
+				await audio.play()
+				await flushMicrotasks()
+
+				const lastCall = playlist.setActiveForLockScreen.mock.calls.at(-1)
+
+				expect(lastCall![1].title).toBe("Untagged")
+				expect(lastCall![1].artworkUrl).toBeUndefined()
+				expect(Asset.fromModule).not.toHaveBeenCalled()
+			} finally {
+				Platform.OS = previousOS
+				loader._load = origLoad
+			}
+		})
+
 		it("skipping tracks updates the lock screen in place instead of re-activating", async () => {
 			// A repeat setActiveForLockScreen on Android releases and rebuilds the MediaSession,
 			// racing System UI's released-session cleanup — the notification loses its seekbar
