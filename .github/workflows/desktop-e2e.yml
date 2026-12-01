@@ -933,8 +933,8 @@ jobs:
       FEDORA_IMAGE: registry.fedoraproject.org/fedora:42
     steps:
       # The update scenarios at install depth need Node built-ins only, plus the import-free modules the harness loads by
-      # relative path (filen-releases' release rules and layout); deep entries and spikes also install the
-      # package's dependencies (playwright-core, the sdk-rs addon, rclone's pinned download).
+      # relative path (filen-releases' release rules and layout); deep entries and spikes also install the package's
+      # dependencies (playwright-core, the sdk-rs addon, rclone's pinned download).
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

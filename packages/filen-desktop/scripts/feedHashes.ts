@@ -1,7 +1,7 @@
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
-// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+// Relative, not @filen/releases: the plain-Node CI jobs that run these scripts have no node_modules to resolve a package from.
 import { isManifestName } from "../../filen-releases/src/releaseFiles.ts"
 import { hashFile, parseFeed, rewriteFeed } from "./feed.ts"
 

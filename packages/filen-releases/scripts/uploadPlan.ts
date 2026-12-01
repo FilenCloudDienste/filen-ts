@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, writeSync } from "node:fs"
 import path from "node:path"
 import { parseArgs } from "node:util"
-// Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
+// Relative, not @filen/releases: the plain-Node CI jobs that run this script have no node_modules to resolve a package from.
 import { compareStableVersions, MANIFEST_TOP_LINE, manifestLines, unquoteManifestScalar } from "../src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage } from "../src/stagingPercentage.ts"
 import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"

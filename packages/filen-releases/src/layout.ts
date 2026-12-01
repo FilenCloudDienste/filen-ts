@@ -1,5 +1,5 @@
 // The R2 bucket layout. Imported by the Worker and, without node_modules, by the plain-Node release scripts: it must
-// keep only erasable syntax and import nothing but import-free filen-shared modules, by relative path.
+// keep only erasable syntax and import nothing but the import-free release rules beside it, by relative path.
 
 import { isManifestName, isObjectName, isStableVersion, STABLE_VERSION } from "./releaseFiles.ts"
 

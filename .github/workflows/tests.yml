@@ -38,6 +38,10 @@ on:
       - 'patches/**'
       - 'package.json'
       - '.github/workflows/tests.yml'
+      - '.github/workflows/release-desktop.yml'
+      - '.github/workflows/rollout-desktop.yml'
+      - '.github/workflows/desktop-e2e.yml'
+      - '.github/workflows/deploy-releases.yml'
 
   pull_request:
     paths:
@@ -56,6 +60,10 @@ on:
       - 'patches/**'
       - 'package.json'
       - '.github/workflows/tests.yml'
+      - '.github/workflows/release-desktop.yml'
+      - '.github/workflows/rollout-desktop.yml'
+      - '.github/workflows/desktop-e2e.yml'
+      - '.github/workflows/deploy-releases.yml'
 
 env:
   # apt-get gives up on a stalled mirror after 30 s and retries, instead of waiting out the job's timeout.
@@ -116,6 +124,10 @@ jobs:
               - 'package.json'
             filen-releases:
               - '.github/workflows/tests.yml'
+              - '.github/workflows/release-desktop.yml'
+              - '.github/workflows/rollout-desktop.yml'
+              - '.github/workflows/desktop-e2e.yml'
+              - '.github/workflows/deploy-releases.yml'
               - 'packages/filen-releases/**'
               - 'packages/filen-shared/**'
               - 'pnpm-lock.yaml'

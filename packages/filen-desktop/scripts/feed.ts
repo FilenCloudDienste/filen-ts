@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
-// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+// Relative, not @filen/releases: the plain-Node CI jobs that run these scripts have no node_modules to resolve a package from.
 import {
 	compareStableVersions,
 	isManifestName,

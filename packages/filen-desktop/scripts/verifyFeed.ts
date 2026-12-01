@@ -3,7 +3,7 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
-// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+// Relative, not @filen/releases: the plain-Node CI jobs that run these scripts have no node_modules to resolve a package from.
 import { isManifestName, withVersionedFileUrls } from "../../filen-releases/src/releaseFiles.ts"
 import { fetchFresh, fileRequestTimeoutMs, hashStream, manifestRequestTimeoutMs, parseFeed, stagingPercentage, type Feed } from "./feed.ts"
 
