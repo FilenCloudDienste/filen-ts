@@ -22,11 +22,11 @@ export function LazyWrapper({ children }: { children: React.ReactNode }) {
 	const didFocusOnce = useRef(false)
 
 	if (isFocused) {
-		// eslint-disable-next-line react-hooks/refs
+		// eslint-disable-next-line react-hooks-js/refs
 		didFocusOnce.current = true
 	}
 
-	// eslint-disable-next-line react-hooks/refs
+	// eslint-disable-next-line react-hooks-js/refs
 	if (!didFocusOnce.current) {
 		return <LazyFallback />
 	}

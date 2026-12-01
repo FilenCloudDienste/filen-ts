@@ -1,4 +1,4 @@
-/* eslint-disable no-restricted-imports */
+/* eslint-disable eslint-js/no-restricted-imports */
 
 import "ts-node/register"
 import type { ExpoConfig, ConfigContext } from "expo/config"

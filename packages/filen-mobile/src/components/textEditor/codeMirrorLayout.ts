@@ -34,7 +34,7 @@ export const CODE_MIRROR_DIMENSIONS = {
 	height: CODE_MIRROR_HEIGHT
 } as const
 
-// eslint-disable-next-line quotes
+// eslint-disable-next-line eslint-js/quotes
 const DEFAULT_FONT_FAMILY = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
 
 /**

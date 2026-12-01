@@ -18,7 +18,7 @@
 		"dev": "node scripts/stageNapi.ts --dev && node scripts/buildFpAddon.ts --dev && node scripts/buildMacAddon.ts --dev && node scripts/buildDragAddon.ts --dev && node scripts/buildCloudFiles.ts --dev && node scripts/build.ts && node scripts/stageLlama.ts --dev && node scripts/dev.ts",
 		"dev:dist": "node scripts/stageNapi.ts --dev && node scripts/buildFpAddon.ts --dev && node scripts/buildMacAddon.ts --dev && node scripts/buildDragAddon.ts --dev && node scripts/buildCloudFiles.ts --dev && node scripts/build.ts && node scripts/stageLlama.ts --dev && electron .",
 		"dist": "node scripts/dist.ts",
-		"lint": "eslint . && prettier --check \"**/*.ts\"",
+		"lint": "oxlint && prettier --check \"**/*.ts\"",
 		"format": "prettier --write \"**/*.ts\"",
 		"typecheck": "node node_modules/typescript7/bin/tsc -b --noEmit",
 		"test": "vitest run",
@@ -51,12 +51,13 @@
 		"hash-wasm": "4.13.0",
 		"node-api-headers": "1.9.0",
 		"node-llama-cpp": "3.22.4",
+		"oxlint": "1.96.0",
 		"playwright-core": "1.65.1",
 		"prettier": "^3.10.1",
 		"reflect-metadata": "^0.2.2",
 		"typescript": "6.0.3",
-		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
+		"typescript7": "npm:typescript@7.0.2",
 		"vitest": "^5.1.2"
 	}
 }

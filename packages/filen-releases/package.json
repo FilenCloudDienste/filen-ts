@@ -12,7 +12,7 @@
 		"./stagingPercentage": "./src/stagingPercentage.ts"
 	},
 	"scripts": {
-		"lint": "eslint . && prettier --check \"**/*.ts\"",
+		"lint": "oxlint && prettier --check \"**/*.ts\"",
 		"typecheck": "node node_modules/typescript7/bin/tsc --noEmit",
 		"test": "vitest run",
 		"bundle": "wrangler deploy --dry-run --outdir .wrangler/bundle"
@@ -29,10 +29,11 @@
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
 		"eslint-config-prettier": "^10.1.9",
+		"oxlint": "1.96.0",
 		"prettier": "^3.10.1",
 		"typescript": "6.0.3",
-		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
+		"typescript7": "npm:typescript@7.0.2",
 		"vitest": "^5.1.2",
 		"wrangler": "4.169.1"
 	}

@@ -72,7 +72,7 @@ export function useDialogHost<Dialog>(options?: UseDialogHostOptions<Dialog>): D
 			return
 		}
 
-		// eslint-disable-next-line react-hooks/set-state-in-effect -- deliberate navigation reset, mirrors useDriveListboxNav
+		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- deliberate navigation reset, mirrors useDriveListboxNav
 		setActiveDialog(null)
 	}, [locationHref, activeDialog, dialogPending, keepOpenOnNavigate])
 

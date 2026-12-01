@@ -100,7 +100,7 @@ export function useDriveListboxNav({
 	// cursor together, after the new listing commits).
 	useEffect(() => {
 		useDriveStore.getState().clearSelectedItems()
-		// eslint-disable-next-line react-hooks/set-state-in-effect -- deliberate navigation reset, see above
+		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- deliberate navigation reset, see above
 		setActiveKey(null)
 		setAnchorKey(null)
 		setActiveFallback(0)
@@ -155,7 +155,7 @@ export function useDriveListboxNav({
 			return
 		}
 
-		// eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot navigation-driven cursor move that clears its own trigger, see above
+		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- one-shot navigation-driven cursor move that clears its own trigger, see above
 		revealAt(index)
 	}, [pendingReveal, items, splat])
 

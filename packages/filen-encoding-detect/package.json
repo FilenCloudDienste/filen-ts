@@ -20,7 +20,7 @@
 		"typecheck": "node node_modules/typescript7/bin/tsc -p tsconfig.json && node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
 		"test": "vitest run",
 		"test:rust": "cargo test --manifest-path crate/Cargo.toml",
-		"lint": "eslint src/ scripts/ && prettier --check \"{src,scripts}/**/*.{ts,mjs}\"",
+		"lint": "oxlint src/ scripts/ && prettier --check \"{src,scripts}/**/*.{ts,mjs}\"",
 		"lint:rust": "cargo fmt --manifest-path crate/Cargo.toml --check && cargo clippy --manifest-path crate/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path crate/Cargo.toml --release --target wasm32-unknown-unknown -- -D warnings"
 	},
 	"engines": {
@@ -31,10 +31,11 @@
 		"@eslint/js": "^10.0.1",
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
+		"oxlint": "1.96.0",
 		"prettier": "^3.10.1",
 		"typescript": "~6.0.3",
-		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
+		"typescript7": "npm:typescript@7.0.2",
 		"vitest": "^5.1.2"
 	}
 }

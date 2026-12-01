@@ -11,6 +11,6 @@ import { useEffect } from "react"
  * cleanup runs only on unmount, never on a dependency change.
  */
 export default function useEffectOnce(effect: React.EffectCallback) {
-	// eslint-disable-next-line react-hooks/exhaustive-deps
+	// eslint-disable-next-line react-hooks-js/exhaustive-deps
 	useEffect(effect, [])
 }

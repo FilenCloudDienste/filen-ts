@@ -1,0 +1,157 @@
+import { defineConfig } from "oxlint"
+
+// The detector runs on a page, in a worker and in Node tests alike: no platform
+// framework may enter them, and nothing here may depend on a host app.
+const platformPatterns = [
+	{
+		group: ["node:*", "react", "react-dom", "react-dom/*", "react-native", "react-native/*", "expo", "expo-*", "@expo/*"],
+		message: "@filen/encoding-detect's runtime code is platform-free: no Node, React, React Native or Expo imports."
+	}
+]
+
+const appPatterns = [
+	{
+		group: ["@filen/web", "@filen/web/*", "@filen/mobile", "@filen/mobile/*", "@filen/desktop", "@filen/desktop/*"],
+		message: "@filen/encoding-detect is used by the apps, never the other way round."
+	}
+]
+
+// @eslint/js recommended and typescript-eslint recommended plus the package's own rules. ESLint core rules oxlint
+// has no port of run as the original rule ("eslint-js/<rule>", see oxlint.eslint-rules.mjs).
+export default defineConfig({
+	plugins: ["typescript"],
+	jsPlugins: [{ name: "eslint-js", specifier: "./oxlint.eslint-rules.mjs" }],
+	categories: { correctness: "off" },
+	ignorePatterns: ["crate/**", "dist/**"],
+	rules: {
+		eqeqeq: "error",
+		"eslint-js/no-restricted-imports": ["error", { patterns: appPatterns }],
+		"eslint-js/no-unsafe-optional-chaining": "error",
+		"eslint-js/no-useless-assignment": "error",
+		"eslint-js/quotes": ["error", "double", { avoidEscape: true }],
+		"for-direction": "error",
+		"no-array-constructor": "error",
+		"no-async-promise-executor": "error",
+		"no-case-declarations": "error",
+		"no-compare-neg-zero": "error",
+		"no-cond-assign": "error",
+		"no-constant-binary-expression": "error",
+		"no-constant-condition": "error",
+		"no-control-regex": "error",
+		"no-debugger": "error",
+		"no-delete-var": "error",
+		"no-dupe-else-if": "error",
+		"no-duplicate-case": "error",
+		"no-duplicate-imports": "error",
+		"no-empty": "error",
+		"no-empty-character-class": "error",
+		"no-empty-pattern": "error",
+		"no-empty-static-block": "error",
+		"no-ex-assign": "error",
+		"no-extra-boolean-cast": "error",
+		"no-fallthrough": "error",
+		"no-global-assign": "error",
+		"no-invalid-regexp": "error",
+		"no-irregular-whitespace": "error",
+		"no-loss-of-precision": "error",
+		"no-misleading-character-class": "error",
+		"no-nonoctal-decimal-escape": "error",
+		"no-prototype-builtins": "error",
+		"no-regex-spaces": "error",
+		"no-self-assign": "error",
+		"no-shadow-restricted-names": "error",
+		"no-sparse-arrays": "error",
+		"no-unassigned-vars": "error",
+		"no-unexpected-multiline": "error",
+		"no-unsafe-finally": "error",
+		"no-unused-expressions": "error",
+		"no-unused-labels": "error",
+		"no-unused-private-class-members": "error",
+		"no-unused-vars": [
+			"error",
+			{
+				argsIgnorePattern: "^_",
+				varsIgnorePattern: "^_",
+				caughtErrorsIgnorePattern: "^_",
+				destructuredArrayIgnorePattern: "^_"
+			}
+		],
+		"no-useless-backreference": "error",
+		"no-useless-catch": "error",
+		"no-useless-escape": "error",
+		"no-var": "error",
+		"prefer-const": "error",
+		"prefer-rest-params": "error",
+		"prefer-spread": "error",
+		"preserve-caught-error": "error",
+		"require-yield": "error",
+		"typescript/ban-ts-comment": "error",
+		"typescript/no-duplicate-enum-values": "error",
+		"typescript/no-empty-object-type": "error",
+		"typescript/no-explicit-any": "error",
+		"typescript/no-extra-non-null-assertion": "error",
+		"typescript/no-misused-new": "error",
+		"typescript/no-namespace": "error",
+		"typescript/no-non-null-asserted-optional-chain": "error",
+		"typescript/no-require-imports": "error",
+		"typescript/no-this-alias": "error",
+		"typescript/no-unnecessary-type-constraint": "error",
+		"typescript/no-unsafe-declaration-merging": "error",
+		"typescript/no-unsafe-function-type": "error",
+		"typescript/no-wrapper-object-types": "error",
+		"typescript/prefer-as-const": "error",
+		"typescript/prefer-namespace-keyword": "error",
+		"typescript/triple-slash-reference": "error",
+		"use-isnan": "error",
+		"valid-typeof": "error"
+	},
+	overrides: [
+		{
+			// The scripts' declaration files get the two presets only.
+			files: ["**/*.mts"],
+			rules: {
+				eqeqeq: "off",
+				"eslint-js/no-restricted-imports": "off",
+				"eslint-js/quotes": "off",
+				"no-duplicate-imports": "off",
+				"no-unused-vars": "error"
+			}
+		},
+		{
+			// Plain JS (the build script): the core checks typescript-eslint leaves to TypeScript in .ts files run here, and the
+			// rules it adds for .ts files (no-var, prefer-const, prefer-rest-params, prefer-spread) do not.
+			files: ["**/*.mjs"],
+			globals: { process: "readonly", console: "readonly", URL: "readonly" },
+			rules: {
+				"constructor-super": "error",
+				"getter-return": "error",
+				"no-class-assign": "error",
+				"no-const-assign": "error",
+				"no-dupe-class-members": "error",
+				"no-dupe-keys": "error",
+				"no-func-assign": "error",
+				"no-import-assign": "error",
+				"no-new-native-nonconstructor": "error",
+				"no-obj-calls": "error",
+				"no-redeclare": "error",
+				"no-setter-return": "error",
+				"no-this-before-super": "error",
+				"no-undef": "error",
+				"no-unreachable": "error",
+				"no-unsafe-negation": "error",
+				"no-var": "off",
+				"no-with": "error",
+				"prefer-const": "off",
+				"prefer-rest-params": "off",
+				"prefer-spread": "off"
+			}
+		},
+		{
+			files: ["src/**/*.ts"],
+			excludeFiles: ["src/tests/**"],
+			rules: {
+				"eslint-js/no-restricted-imports": ["error", { patterns: [...platformPatterns, ...appPatterns] }]
+			}
+		}
+	]
+})

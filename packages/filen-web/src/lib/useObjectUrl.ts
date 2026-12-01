@@ -19,7 +19,7 @@ export function useObjectUrl(source: Blob | Uint8Array, mime?: string): string |
 		// useMemo/lazy-useState alternative would recompute under StrictMode's double-invoke with no
 		// cleanup hook to revoke the discarded first URL, leaking it; this effect's own cleanup below is
 		// exactly what makes the double-invoke safe (create/revoke/create, no leak).
-		// eslint-disable-next-line react-hooks/set-state-in-effect -- deliberate, see above
+		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- deliberate, see above
 		setUrl(objectUrl)
 
 		return () => {
