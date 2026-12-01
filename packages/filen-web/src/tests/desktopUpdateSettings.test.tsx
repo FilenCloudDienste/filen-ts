@@ -50,7 +50,14 @@ vi.mock("react-i18next", async importOriginal => ({
 
 const { UpdateSettings } = await import("@/features/desktop/components/updateSettings")
 
-const idle: DesktopUpdateState = { available: true, ready: null, checking: false, downloading: null, lastCheck: null }
+const idle: DesktopUpdateState = {
+	available: true,
+	ready: null,
+	checking: false,
+	downloading: null,
+	lastCheck: null,
+	downloadFailed: false
+}
 
 function show(state: DesktopUpdateState): void {
 	desktop.set(state)
@@ -84,6 +91,20 @@ describe("update settings row", () => {
 		],
 		["up to date", { ...idle, lastCheck: { at: NOW, ok: true } }, "settingsUpdatesUpToDate", "settingsUpdatesCheckNow", false],
 		["check failed", { ...idle, lastCheck: { at: NOW, ok: false } }, "settingsUpdatesCheckFailed", "settingsUpdatesCheckNow", false],
+		[
+			"download failed",
+			{ ...idle, lastCheck: { at: NOW, ok: true }, downloadFailed: true },
+			"settingsUpdatesDownloadFailed",
+			"settingsUpdatesCheckNow",
+			false
+		],
+		[
+			"checking after a failed download",
+			{ ...idle, checking: true, lastCheck: { at: NOW, ok: true }, downloadFailed: true },
+			"settingsUpdatesChecking",
+			"settingsUpdatesCheckNow",
+			true
+		],
 		["no check yet", idle, "settingsUpdatesAuto", "settingsUpdatesCheckNow", false]
 	] as const)("%s", (_name, state, description, button, disabled) => {
 		show(state)

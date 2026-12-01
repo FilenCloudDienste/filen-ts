@@ -153,10 +153,12 @@ export interface DesktopUpdateState {
 	// The downloaded version waiting for a restart.
 	ready: string | null
 	checking: boolean
-	// A download in flight: its version and whole percent.
+	// A download in flight: its version and whole percent (macOS: 100 while Squirrel takes it).
 	downloading: { version: string; percent: number } | null
-	// The last check that settled: when, and whether it reached the feed (not whether an update was found).
+	// The last check that settled: when, and whether it reached the feed (not whether an update was found or arrived).
 	lastCheck: { at: number; ok: boolean } | null
+	// The last check found an update whose download failed or was refused, so nothing waits until a later check.
+	downloadFailed: boolean
 }
 
 export interface DesktopApp {

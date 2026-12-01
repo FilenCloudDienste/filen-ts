@@ -17,6 +17,7 @@ type UpdateRowState =
 	| { kind: "downloading"; version: string; percent: number }
 	| { kind: "checking" }
 	| { kind: "upToDate"; at: number }
+	| { kind: "downloadFailed" }
 	| { kind: "checkFailed" }
 	| { kind: "idle" }
 
@@ -39,6 +40,11 @@ function rowState(state: DesktopUpdateState | null): UpdateRowState {
 
 	if (state.checking) {
 		return { kind: "checking" }
+	}
+
+	// The check reached the feed, but the update it found never arrived: never read as up to date.
+	if (state.downloadFailed) {
+		return { kind: "downloadFailed" }
 	}
 
 	if (state.lastCheck !== null) {
@@ -146,6 +152,13 @@ export function UpdateSettings() {
 
 		case "upToDate": {
 			description = <UpToDate at={state.at} />
+			action = checkButton(asking)
+
+			break
+		}
+
+		case "downloadFailed": {
+			description = t("settingsUpdatesDownloadFailed")
 			action = checkButton(asking)
 
 			break

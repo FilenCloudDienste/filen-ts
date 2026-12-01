@@ -2,7 +2,14 @@ import { describe, expect, it, vi } from "vitest"
 import type { DesktopUpdateState } from "@filen/shared/desktop"
 import { createReminderListeners, createUpdateStateListeners } from "../preload/updateState.ts"
 
-const idle: DesktopUpdateState = { available: true, ready: null, checking: false, downloading: null, lastCheck: null }
+const idle: DesktopUpdateState = {
+	available: true,
+	ready: null,
+	checking: false,
+	downloading: null,
+	lastCheck: null,
+	downloadFailed: false
+}
 
 describe("update state in the preload", () => {
 	it("replays the last update state to a late subscriber and stops after unsubscribe", () => {

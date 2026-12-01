@@ -1639,7 +1639,7 @@ function updateInstallFailed(): void {
 
 function currentUpdateState(): DesktopUpdateState {
 	return updater === null
-		? { available: false, ready: null, checking: false, downloading: null, lastCheck: null }
+		? { available: false, ready: null, checking: false, downloading: null, lastCheck: null, downloadFailed: false }
 		: { available: true, ...updater.status() }
 }
 
@@ -1656,11 +1656,14 @@ let reminderWrite = Promise.resolve()
 // The main window's page finished loading and has not started another since.
 let pageLoaded = false
 
-void readStoreFile(reminderFile, parseUpdateReminder, null, "update reminder", warn).then(stored => {
-	reminderStore = stored
-	reminderRecord = stored.value
-	maybeRemind()
-})
+// Read once the single-instance lock is held, as the window state is.
+function loadUpdateReminder(): void {
+	void readStoreFile(reminderFile, parseUpdateReminder, null, "update reminder", warn).then(stored => {
+		reminderStore = stored
+		reminderRecord = stored.value
+		maybeRemind()
+	})
+}
 
 // The page's "Update ready" toast, at most once a day across versions and only while the window is in use. Asked only
 // when the window is focused or shown, its page loaded, or an update became ready: no timer.
@@ -2729,6 +2732,8 @@ if (!instanceLock.held) {
 		atomicFile(path.join(userDataPath, LEGACY_WINDOW_STATE_FILE)),
 		warn
 	)
+
+	loadUpdateReminder()
 
 	// The main module runs to its end before Electron creates the default session and emits ready, so nothing holds the
 	// profile's storage open yet. Synchronous, so it is done before that.

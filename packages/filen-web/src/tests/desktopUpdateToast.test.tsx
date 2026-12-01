@@ -12,7 +12,14 @@ vi.mock("@/lib/desktop", () => ({ desktopBridge: () => undefined }))
 
 const { followUpdateToast, UPDATE_TOAST_ID } = await import("@/features/desktop/lib/updateState")
 
-const idle: DesktopUpdateState = { available: true, ready: null, checking: false, downloading: null, lastCheck: null }
+const idle: DesktopUpdateState = {
+	available: true,
+	ready: null,
+	checking: false,
+	downloading: null,
+	lastCheck: null,
+	downloadFailed: false
+}
 
 function fakeApp() {
 	let onState: ((state: DesktopUpdateState) => void) | null = null
