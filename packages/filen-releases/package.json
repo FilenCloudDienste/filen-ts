@@ -22,7 +22,7 @@
 	},
 	"dependencies": {
 		"@filen/shared": "workspace:*",
-		"arktype": "^2.2.9"
+		"arktype": "^2.2.10"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
@@ -33,6 +33,6 @@
 		"typescript": "6.0.3",
 		"typescript-eslint": "^8.74.0",
 		"vitest": "^5.1.2",
-		"wrangler": "4.144.0"
+		"wrangler": "4.169.1"
 	}
 }

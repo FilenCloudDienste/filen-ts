@@ -70,7 +70,7 @@
 	},
 	"license": "AGPLv3",
 	"devDependencies": {
-		"@csstools/css-tokenizer": "^4.0.2",
+		"@csstools/css-tokenizer": "^4.0.3",
 		"@eslint/js": "^10.0.1",
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
@@ -81,12 +81,12 @@
 		"vitest": "^5.1.2"
 	},
 	"dependencies": {
-		"arktype": "^2.2.9",
+		"arktype": "^2.2.10",
 		"clsx": "^2.1.1",
 		"js-xxhash": "^5.0.1",
 		"node-html-better-parser": "^1.5.9",
 		"striptags": "^3.2.0",
 		"tailwind-merge": "^3.7.0",
-		"uuid": "^13.0.0"
+		"uuid": "^14.0.3"
 	}
 }
