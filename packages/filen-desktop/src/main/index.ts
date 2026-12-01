@@ -178,8 +178,9 @@ import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./p
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { registerAppProtocol, registerDevProxy } from "./serve.ts"
 import {
+	type BusyDetailKey,
 	type BusyState,
-	busyDetailKey,
+	busyDetailKeys,
 	createSessionEnd,
 	shouldConfirmQuit,
 	shouldConfirmRestart,
@@ -1693,11 +1694,11 @@ function restartToUpdate(window: BrowserWindow | null): void {
 	const busy = busyNow()
 
 	if (shouldConfirmRestart(busy)) {
-		const detailKey = busyDetailKey(busy)
+		const detailKeys = busyDetailKeys(busy)
 
-		info(`updater: restart asked while busy (${detailKey})`)
+		info(`updater: restart asked while busy (${detailKeys.join(", ")})`)
 
-		if (!confirmUnload(window, shellText("shellBusyRestart"), shellText(detailKey))) {
+		if (!confirmUnload(window, shellText("shellBusyRestart"), busyDetail(detailKeys))) {
 			info("updater: restart cancelled while busy")
 
 			return
@@ -2494,8 +2495,14 @@ function busyNow(): BusyState {
 		nativeTransfers: transfersService.active(),
 		openCopies: openInAppService.unsynced(),
 		syncing: syncRunning,
-		mountUploads: mountsService.pendingUploads()
+		mountUploads: mountsService.pendingUploads(),
+		cloudFilesUploads: cloudFiles?.heldPendingUploads() ?? 0
 	}
+}
+
+// The busy confirm's body: its sentences in the current language, one after another.
+function busyDetail(keys: readonly BusyDetailKey[]): string {
+	return keys.map(key => shellText(key)).join(" ")
 }
 
 function trayImage(state: TrayState): NativeImage {
@@ -2887,7 +2894,7 @@ if (!instanceLock.held) {
 		const busy = busyNow()
 
 		if (shouldConfirmQuit({ ...busy, installingUpdate, confirmed: quitting, sessionEnding: sessionEnd.ending() })) {
-			if (!confirmUnload(mainWindow, shellText("shellBusyQuit"), shellText(busyDetailKey(busy)))) {
+			if (!confirmUnload(mainWindow, shellText("shellBusyQuit"), busyDetail(busyDetailKeys(busy)))) {
 				event.preventDefault()
 				info("quit: canceled while busy")
 

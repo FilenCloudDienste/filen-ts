@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { createCloudFilesHelper, KILL_WAIT_MS } from "../main/fileProvider/cloudFiles/helper.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
 import {
-	busyDetailKey,
+	busyDetailKeys,
 	createSessionEnd,
 	shouldConfirmQuit,
 	shouldConfirmRestart,
@@ -12,7 +12,7 @@ import {
 } from "../main/quitConfirm.ts"
 import { FakeHelperProcess } from "./cloudFilesFakes.ts"
 
-const none = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, syncing: false, mountUploads: 0 }
+const none = { unloadHolds: 0, nativeTransfers: 0, openCopies: 0, syncing: false, mountUploads: 0, cloudFilesUploads: 0 }
 const idle = { ...none, installingUpdate: false, confirmed: false, sessionEnding: false }
 
 describe("shouldConfirmQuit", () => {
@@ -46,6 +46,9 @@ describe("shouldConfirmQuit", () => {
 	it("quit and update restart ask while sync runs or the drive still uploads", () => {
 		expect(shouldConfirmRestart({ ...none, syncing: true })).toBe(true)
 		expect(shouldConfirmRestart({ ...none, mountUploads: 2 })).toBe(true)
+		expect(shouldConfirmRestart({ ...none, cloudFilesUploads: 1 })).toBe(true)
+		expect(shouldConfirmQuit({ ...idle, cloudFilesUploads: 1 })).toBe(true)
+		expect(shouldConfirmQuit({ ...idle, cloudFilesUploads: 1, sessionEnding: true })).toBe(false)
 		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: false })).toBe(true)
 		expect(shouldConfirmQuit({ ...none, syncing: true, installingUpdate: false, confirmed: false, sessionEnding: true })).toBe(false)
 	})
@@ -59,20 +62,38 @@ describe("shouldConfirmRestart", () => {
 	})
 })
 
-describe("busyDetailKey", () => {
-	it("names the open copies' edits when they are all that is pending, else speaks of transfers", () => {
-		expect(busyDetailKey({ ...none, openCopies: 2 })).toBe("shellBusyOpenCopiesDetail")
-		expect(busyDetailKey({ ...none, nativeTransfers: 1, openCopies: 2 })).toBe("shellBusyDetail")
-		expect(busyDetailKey({ ...none, unloadHolds: 1, openCopies: 2 })).toBe("shellBusyDetail")
-		expect(busyDetailKey({ ...none, nativeTransfers: 3 })).toBe("shellBusyDetail")
+describe("busyDetailKeys", () => {
+	it("names the open copies' edits only when nothing else runs", () => {
+		expect(busyDetailKeys({ ...none, openCopies: 2 })).toEqual(["shellBusyOpenCopiesDetail"])
+		expect(busyDetailKeys({ ...none, nativeTransfers: 1, openCopies: 2 })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, unloadHolds: 1, openCopies: 2 })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, nativeTransfers: 3 })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, openCopies: 1, syncing: true })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, openCopies: 1, mountUploads: 1 })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, openCopies: 1, cloudFilesUploads: 1 })).toEqual(["shellBusyDetail"])
+		expect(busyDetailKeys({ ...none, nativeTransfers: 1, syncing: true })).toEqual(["shellBusyDetail"])
 	})
 
-	it("the body names sync when it is all that is busy", () => {
-		expect(busyDetailKey({ ...none, syncing: true })).toBe("shellBusySyncDetail")
-		expect(busyDetailKey({ ...none, mountUploads: 1 })).toBe("shellBusySyncDetail")
-		expect(busyDetailKey({ ...none, openCopies: 1 })).toBe("shellBusyOpenCopiesDetail")
-		expect(busyDetailKey({ ...none, openCopies: 1, syncing: true })).toBe("shellBusyDetail")
-		expect(busyDetailKey({ ...none, nativeTransfers: 1, syncing: true })).toBe("shellBusyDetail")
+	it("tells sync, the drive's uploads and the root's uploads one sentence each, then that they resume", () => {
+		expect(busyDetailKeys({ ...none, syncing: true })).toEqual(["shellBusySyncing", "shellBusyResumes"])
+		expect(busyDetailKeys({ ...none, mountUploads: 1 })).toEqual(["shellBusyMountUploading", "shellBusyResumes"])
+		expect(busyDetailKeys({ ...none, cloudFilesUploads: 4 })).toEqual(["shellBusyCloudFilesUploading", "shellBusyResumes"])
+		expect(busyDetailKeys({ ...none, syncing: true, mountUploads: 2 })).toEqual([
+			"shellBusySyncing",
+			"shellBusyMountUploading",
+			"shellBusyResumes"
+		])
+		expect(busyDetailKeys({ ...none, syncing: true, mountUploads: 2, cloudFilesUploads: 1 })).toEqual([
+			"shellBusySyncing",
+			"shellBusyMountUploading",
+			"shellBusyCloudFilesUploading",
+			"shellBusyResumes"
+		])
+		expect(busyDetailKeys({ ...none, mountUploads: 2, cloudFilesUploads: 1 })).toEqual([
+			"shellBusyMountUploading",
+			"shellBusyCloudFilesUploading",
+			"shellBusyResumes"
+		])
 	})
 })
 
@@ -133,6 +154,7 @@ describe("createSessionEnd", () => {
 				openCopies: 0,
 				syncing: true,
 				mountUploads: 0,
+				cloudFilesUploads: 3,
 				installingUpdate: false,
 				confirmed: false,
 				sessionEnding: sessionEnd.ending()

@@ -207,10 +207,17 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Dialog body under shellBusyTitle when only edits of files opened from Filen in another app are not saved yet (some
 	 * wait to be saved, some wait for the user in Needs attention). */
 	shellBusyOpenCopiesDetail: "Edits of files opened in other apps are not saved to Filen yet. They are kept on this device.",
-	/** Dialog body under shellBusyTitle when only a sync pass runs or the network drive still uploads from its cache
-	 * (neutral: a pass may be downloading too). */
-	shellBusySyncDetail:
-		"Filen is syncing or the network drive is still uploading. Both pick up where they stopped the next time Filen starts.",
+	/** Sentence of the dialog body under shellBusyTitle when a sync pass runs (neutral: a pass may be downloading too).
+	 * Followed by the other running items' sentences and shellBusyResumes. */
+	shellBusySyncing: "Filen is syncing.",
+	/** Sentence of the dialog body under shellBusyTitle when the network drive still uploads from its cache. */
+	shellBusyMountUploading: "The network drive is still uploading.",
+	/** Sentence of the dialog body under shellBusyTitle when changes in Filen in File Explorer (Windows) are not uploaded
+	 * yet. */
+	shellBusyCloudFilesUploading: "Filen in File Explorer is still uploading changes.",
+	/** Last sentence of the dialog body under shellBusyTitle, after shellBusySyncing, shellBusyMountUploading or
+	 * shellBusyCloudFilesUploading (one or more of them): the work they name continues at the next start. */
+	shellBusyResumes: "Everything picks up where it stopped the next time Filen starts.",
 	/** Dialog button that quits the app anyway. */
 	shellBusyQuit: "Quit",
 	/** Dialog button that leaves the page anyway (the window closes or navigates). */

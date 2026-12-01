@@ -635,6 +635,8 @@ describe("createCloudFilesAddon", () => {
 		await expect(addon.pendingUploads()).resolves.toBe(0)
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		await expect(addon.pendingUploads()).resolves.toBe(4)
+		// Held: only the events count, never a getState.
+		expect(addon.heldPendingUploads()).toBe(0)
 		// An event counts only what the helper was told of: the state, which follows a walk, is asked all the same.
 		procs[0]?.writeEvent({ t: "pendingUploads", count: 1 })
 		await settle()
@@ -642,6 +644,7 @@ describe("createCloudFilesAddon", () => {
 		procs[0]?.writeEvent({ t: "pendingUploads", count: 9 })
 		await settle()
 		await expect(addon.pendingUploads()).resolves.toBe(9)
+		expect(addon.heldPendingUploads()).toBe(9)
 		expect(asked).toBe(3)
 	})
 
@@ -919,11 +922,13 @@ describe("createCloudFilesAddon", () => {
 		procs[0]?.writeEvent({ t: "pendingUploads", count: 9 })
 		await settle()
 		await expect(addon.pendingUploads()).resolves.toBe(9)
+		expect(addon.heldPendingUploads()).toBe(9)
 		procs[0]?.exit(1)
 		await settle()
 		await vi.advanceTimersByTimeAsync(1000)
 		await settle()
 		expect(procs).toHaveLength(2)
+		expect(addon.heldPendingUploads()).toBe(0)
 		// The new helper's answer: idle, so nothing pending.
 		await expect(addon.pendingUploads()).resolves.toBe(0)
 	})

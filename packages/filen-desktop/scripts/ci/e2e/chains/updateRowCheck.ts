@@ -141,7 +141,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 			)
 
 			await waitFor("the busy prompt", BOX_TIMEOUT_MS, () =>
-				logSince(target, mark).includes(`${ASKED_LOG} (shellBusySyncDetail)`) ? true : null
+				logSince(target, mark).includes(`${ASKED_LOG} (shellBusySyncing, `) ? true : null
 			).catch(async (error: unknown) => {
 				// A box open without its line would block main for the rest of the chain: cancelled first, best effort.
 				const box = await cancelBox(pids, before, "previous-P18-unlogged").catch(errorMessage)
