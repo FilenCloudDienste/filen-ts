@@ -10,6 +10,7 @@ export function useWindowLayer(surface: WindowLayerSurface | null): void {
 	const open = surface !== null
 	const background = surface?.background
 	const dark = surface?.dark
+	const headerHeight = surface?.headerHeight
 	const push = useEffectEvent(() => (surface === null ? null : pushWindowLayer(surface)))
 
 	useEffect(() => {
@@ -32,6 +33,6 @@ export function useWindowLayer(surface: WindowLayerSurface | null): void {
 			return
 		}
 
-		layer.current?.update({ background, dark })
-	}, [background, dark])
+		layer.current?.update({ background, dark, headerHeight })
+	}, [background, dark, headerHeight])
 }

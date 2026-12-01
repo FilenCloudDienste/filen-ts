@@ -4,7 +4,8 @@ import {
 	drawsOwnBorder,
 	initialColors,
 	TITLE_BAR_OVERLAY_HEIGHT,
-	titleBarColorsSchema,
+	titleBarOverlayOf,
+	titleBarStyleSchema,
 	trafficLightPosition,
 	windowOptions
 } from "../main/window.ts"
@@ -98,21 +99,41 @@ describe("windowOptions accent colour", () => {
 	})
 })
 
-describe("titleBarColorsSchema", () => {
+describe("titleBarStyleSchema", () => {
+	const shell = (dark: boolean) => ({ ...initialColors(dark), layerHeight: null })
+
 	it("takes the colours the window and the page use", () => {
 		for (const dark of [true, false]) {
-			expect(titleBarColorsSchema(initialColors(dark))).toEqual(initialColors(dark))
+			expect(titleBarStyleSchema(shell(dark))).toEqual(shell(dark))
 		}
 
 		expect(
-			titleBarColorsSchema({ color: "rgb(0, 0, 0)", symbolColor: "rgb(255, 255, 255)", border: "rgb(9, 99, 199)" })
+			titleBarStyleSchema({ color: "rgb(0, 0, 0)", symbolColor: "rgb(255, 255, 255)", border: "rgb(9, 99, 199)", layerHeight: 56 })
 		).not.toBeInstanceOf(type.errors)
 	})
 
 	it.each(["rgb(256, 0, 0)", "rgb(0,0,0)", "rgb(01, 0, 0)", "rgba(0, 0, 0, 0.5)", "#000000", "red", "rgb(0, 0, 0) ", ""])(
 		"refuses %j",
 		color => {
-			expect(titleBarColorsSchema({ ...initialColors(true), border: color })).toBeInstanceOf(type.errors)
+			expect(titleBarStyleSchema({ ...shell(true), border: color })).toBeInstanceOf(type.errors)
 		}
 	)
+
+	it.each([29, 121, 56.5, -1, "56", undefined])("refuses the layer height %j", layerHeight => {
+		expect(titleBarStyleSchema({ ...initialColors(true), layerHeight })).toBeInstanceOf(type.errors)
+	})
+})
+
+describe("titleBarOverlayOf", () => {
+	it("grows the overlay to an open layer's header and keeps its colours", () => {
+		expect(titleBarOverlayOf({ ...colors, layerHeight: 56 })).toEqual({
+			color: colors.color,
+			symbolColor: colors.symbolColor,
+			height: 56
+		})
+	})
+
+	it("returns to the strip height once no layer is open", () => {
+		expect(titleBarOverlayOf({ ...colors, layerHeight: null }).height).toBe(TITLE_BAR_OVERLAY_HEIGHT)
+	})
 })

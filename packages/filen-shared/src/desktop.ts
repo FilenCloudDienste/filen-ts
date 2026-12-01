@@ -16,6 +16,12 @@ export interface TitleBarColors {
 	border: string
 }
 
+// What the controls overlay shows: its colours, and the open full-window layer's header height in px, which the
+// overlay grows to so the controls centre on that header; null while no layer is open (the shell's own strip).
+export interface TitleBarStyle extends TitleBarColors {
+	layerHeight: number | null
+}
+
 // `drawsBorder`: the OS draws no window border (Windows 10), so the page draws one while the window is neither
 // maximized, fullscreen nor snapped.
 export interface WindowState {
@@ -361,7 +367,7 @@ export interface DesktopBridge {
 	readonly openInApp: DesktopOpenInApp
 	readonly drag: DesktopDrag
 	readonly window: DesktopWindowControls
-	setTitleBarColors(colors: TitleBarColors): void
+	setTitleBarColors(style: TitleBarStyle): void
 	// A full-window layer is open (macOS moves the traffic lights to centre on its header); ignored elsewhere.
 	setWindowLayerOpen(open: boolean): void
 	// Calls back with the current state right away when it is known, then on every change. Returns the unsubscribe.

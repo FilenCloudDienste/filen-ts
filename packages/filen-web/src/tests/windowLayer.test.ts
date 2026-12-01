@@ -82,12 +82,13 @@ describe("window layers", () => {
 		expect(lastColors(setTitleBarColors)).toEqual({
 			color: rgb("light-background"),
 			symbolColor: rgb("light-muted"),
-			border: rgb("light-border")
+			border: rgb("light-border"),
+			layerHeight: 56
 		})
 
 		layer.remove()
 
-		expect(lastColors(setTitleBarColors)?.color).toBe(rgb("light-canvas"))
+		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerHeight: null })
 	})
 
 	it("resolves a dark surface in dark tokens under a light theme", async () => {
@@ -99,7 +100,8 @@ describe("window layers", () => {
 		expect(lastColors(setTitleBarColors)).toEqual({
 			color: rgb("dark-canvas"),
 			symbolColor: rgb("dark-muted"),
-			border: rgb("dark-border")
+			border: rgb("dark-border"),
+			layerHeight: 56
 		})
 		expect(document.body.querySelector(".dark")).toBeNull()
 	})
@@ -113,6 +115,35 @@ describe("window layers", () => {
 		layer.update({ background: "--background", dark: false })
 
 		expect(setTitleBarColors).toHaveBeenCalledTimes(calls)
+	})
+
+	it("grows the controls overlay to the layer's header on open and update, and back to the strip on close", async () => {
+		const { setTitleBarColors } = fakeBridge("linux")
+		const { pushWindowLayer, syncTitleBarColors } = await import("@/lib/desktop")
+
+		syncTitleBarColors()
+
+		expect(lastColors(setTitleBarColors)?.layerHeight).toBeNull()
+
+		const layer = pushWindowLayer({ background: "--background", dark: false })
+
+		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(56)
+
+		layer.update({ background: "--background", dark: false, headerHeight: 64 })
+
+		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-background"), layerHeight: 64 })
+
+		const lower = pushWindowLayer({ background: "black", dark: true, headerHeight: 40 })
+
+		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(40)
+
+		lower.remove()
+
+		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(64)
+
+		layer.remove()
+
+		expect(lastColors(setTitleBarColors)?.layerHeight).toBeNull()
 	})
 
 	it("a theme sync while a layer is open resolves the top layer", async () => {

@@ -1,6 +1,6 @@
 import type { BrowserWindowConstructorOptions } from "electron"
 import { type } from "arktype"
-import type { DesktopPlatform, TitleBarColors } from "@filen/shared/desktop"
+import type { DesktopPlatform, TitleBarColors, TitleBarStyle } from "@filen/shared/desktop"
 import { FILE_PROVIDER_ARG, VERSION_ARG_PREFIX } from "../shared/channels.ts"
 import { MIN_WINDOW_SIZE, type WindowPlacement } from "./windowState.ts"
 
@@ -16,16 +16,30 @@ export function initialColors(dark: boolean): TitleBarColors {
 // so setTitleBarOverlay and setAccentColor never get a value they throw on.
 const rgbColor = /^rgb\((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d), (25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d), (25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\)$/
 
-export const titleBarColorsSchema = type({ color: rgbColor, symbolColor: rgbColor, border: rgbColor })
+// The web reserves this band through env(titlebar-area-height) on Windows and Linux.
+export const TITLE_BAR_OVERLAY_HEIGHT = 30
+
+// The tallest layer header the overlay grows to.
+export const MAX_LAYER_HEADER_HEIGHT = 120
+
+export const titleBarStyleSchema = type({
+	color: rgbColor,
+	symbolColor: rgbColor,
+	border: rgbColor,
+	layerHeight: type(`${TITLE_BAR_OVERLAY_HEIGHT} <= number.integer <= ${MAX_LAYER_HEADER_HEIGHT}`).or("null")
+})
+
+// The overlay for a page style: the controls on the layer's colours and as tall as its header, back to the strip
+// height once no layer is open.
+export function titleBarOverlayOf(style: TitleBarStyle): { color: string; symbolColor: string; height: number } {
+	return { color: style.color, symbolColor: style.symbolColor, height: style.layerHeight ?? TITLE_BAR_OVERLAY_HEIGHT }
+}
 
 // Windows 11 (build 22000) rounds and borders frameless windows itself; Windows 10 draws neither, and rounding there
 // would need a transparent window, which loses edge resizing and maximize. So Windows 10 gets a page-drawn border.
 export function drawsOwnBorder(platform: DesktopPlatform, systemVersion: string): boolean {
 	return platform === "win32" && Number(systemVersion.split(".")[2] ?? 0) < 22000
 }
-
-// The web reserves this band through env(titlebar-area-height) on Windows and Linux.
-export const TITLE_BAR_OVERLAY_HEIGHT = 30
 
 // macOS: the lights sit centred over the web's icon rail (iconRail.tsx), their top level with the panels' top edge.
 export const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }

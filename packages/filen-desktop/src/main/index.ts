@@ -220,7 +220,7 @@ import { createStagingJournal } from "./transfers/journal.ts"
 import { createTransfersService, localPlatformOf } from "./transfers/service.ts"
 import { startUpdater, testInstallMode, testUpdateFeed, type Updater, type UpdaterEngine } from "./updater.ts"
 import { parseUpdateReminder, reminderDue, UPDATE_REMINDER_FILE, type UpdateReminderRecord, windowInUse } from "./updateReminder.ts"
-import { drawsOwnBorder, initialColors, titleBarColorsSchema, trafficLightPosition, windowOptions } from "./window.ts"
+import { drawsOwnBorder, initialColors, titleBarOverlayOf, titleBarStyleSchema, trafficLightPosition, windowOptions } from "./window.ts"
 import {
 	captureState,
 	LEGACY_WINDOW_STATE_FILE,
@@ -2803,19 +2803,19 @@ if (!instanceLock.held) {
 			return
 		}
 
-		const colors = titleBarColorsSchema(payload)
+		const style = titleBarStyleSchema(payload)
 
-		if (colors instanceof type.errors) {
+		if (style instanceof type.errors) {
 			return
 		}
 
 		const window = BrowserWindow.fromWebContents(event.sender)
 
-		window?.setTitleBarOverlay({ color: colors.color, symbolColor: colors.symbolColor })
+		window?.setTitleBarOverlay(titleBarOverlayOf(style))
 
 		// Windows 11 draws the border in this colour (a no-op on Windows 10, which gets the page's border).
 		if (PLATFORM === "win32") {
-			window?.setAccentColor(colors.border)
+			window?.setAccentColor(style.border)
 		}
 	})
 

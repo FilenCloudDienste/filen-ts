@@ -69,11 +69,17 @@ export function holdForegroundRendering(): () => void {
 
 // The window chrome's surface while a full-window layer (a preview, an editor) covers the shell: the layer's background
 // token, or plain black. `dark: true` resolves it in the dark tokens (a dark layer stays dark under a light app);
-// `dark: false` follows the app theme, it is not a light override.
+// `dark: false` follows the app theme, it is not a light override. `headerHeight`: the layer's top bar in px
+// (LAYER_HEADER_HEIGHT when absent); on Windows and Linux the controls overlay grows to it, so the window buttons centre
+// on the header's line.
 export interface WindowLayerSurface {
 	readonly background: "--background" | "--canvas" | "black"
 	readonly dark: boolean
+	readonly headerHeight?: number | undefined
 }
+
+// The layers' h-14 header.
+export const LAYER_HEADER_HEIGHT = 56
 
 export interface WindowLayer {
 	update(surface: WindowLayerSurface): void
@@ -128,7 +134,12 @@ export function pushWindowLayer(surface: WindowLayerSurface): WindowLayer {
 
 	return {
 		update: next => {
-			if (!windowLayers.includes(entry) || (next.background === entry.surface.background && next.dark === entry.surface.dark)) {
+			if (
+				!windowLayers.includes(entry) ||
+				(next.background === entry.surface.background &&
+					next.dark === entry.surface.dark &&
+					next.headerHeight === entry.surface.headerHeight)
+			) {
 				return
 			}
 
@@ -167,11 +178,12 @@ function resolveColor(context: CanvasRenderingContext2D, styles: CSSStyleDeclara
 
 let titleBarContext: CanvasRenderingContext2D | null | undefined
 
-// The colours last sent, so a sync that resolves the same ones sends nothing.
-let sentTitleBarColors = ""
+// The style last sent, so a sync that resolves the same one sends nothing.
+let sentTitleBarStyle = ""
 
 // Windows and Linux draw minimize/maximize/close over the top band, and Windows 11 a border around the window;
-// keep them on the colours of the top full-window layer, or the shell's canvas while none is open.
+// keep them on the colours and header height of the top full-window layer, or the shell's canvas and strip while none
+// is open.
 export function syncTitleBarColors(): void {
 	if (bridge === undefined || bridge.platform === "darwin") {
 		return
@@ -201,20 +213,21 @@ export function syncTitleBarColors(): void {
 	}
 
 	const styles = getComputedStyle(probe ?? root)
-	const colors = {
+	const style = {
 		color: surface?.background === "black" ? "rgb(0, 0, 0)" : resolveColor(titleBarContext, styles, surface?.background ?? "--canvas"),
 		symbolColor: resolveColor(titleBarContext, styles, "--muted-foreground"),
-		border: resolveColor(titleBarContext, styles, "--shell-border")
+		border: resolveColor(titleBarContext, styles, "--shell-border"),
+		layerHeight: surface === undefined ? null : (surface.headerHeight ?? LAYER_HEADER_HEIGHT)
 	}
 
 	probe?.remove()
 
-	const sent = JSON.stringify(colors)
+	const sent = JSON.stringify(style)
 
-	if (sent === sentTitleBarColors) {
+	if (sent === sentTitleBarStyle) {
 		return
 	}
 
-	sentTitleBarColors = sent
-	bridge.setTitleBarColors(colors)
+	sentTitleBarStyle = sent
+	bridge.setTitleBarColors(style)
 }
