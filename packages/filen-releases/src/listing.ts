@@ -1,5 +1,4 @@
 import type { ReleasesBucket, StoredObject } from "./bucket.ts"
-import { isStableVersion } from "./layout.ts"
 
 // The most list calls one index page makes; a longer listing is cut off rather than costing unbounded R2 operations.
 export const MAX_LIST_PAGES = 20
@@ -10,37 +9,6 @@ export interface IndexRow {
 	size?: number
 	uploaded?: Date
 	note?: string
-}
-
-function versionParts(version: string): number[] {
-	return version.split(".").map(Number)
-}
-
-// Stable x.y.z versions newest first, then any other name in lexicographic order.
-export function compareVersionsDesc(a: string, b: string): number {
-	const stableA = isStableVersion(a)
-	const stableB = isStableVersion(b)
-
-	if (stableA !== stableB) {
-		return stableA ? -1 : 1
-	}
-
-	if (!stableA) {
-		return a < b ? -1 : a > b ? 1 : 0
-	}
-
-	const partsA = versionParts(a)
-	const partsB = versionParts(b)
-
-	for (let i = 0; i < 3; i++) {
-		const difference = (partsB[i] ?? 0) - (partsA[i] ?? 0)
-
-		if (difference !== 0) {
-			return difference
-		}
-	}
-
-	return 0
 }
 
 // Every object and delimited prefix directly under prefix, up to MAX_LIST_PAGES pages.

@@ -1,9 +1,9 @@
 import "./arkJitless.ts"
-import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
+import { compareStableVersions, withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { canonicalStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
 import type { ReleasesBucket } from "./bucket.ts"
 import { DESKTOP_POINTER_KEY, desktopReleaseKey, isManifestName, isObjectName, isStableVersion } from "./layout.ts"
-import { compareVersionsDesc, listAll, renderIndex, type IndexRow } from "./listing.ts"
+import { listAll, renderIndex, type IndexRow } from "./listing.ts"
 import { parsePointer, type ReleasePointer } from "./pointer.ts"
 import { noStore, notFound, serveDerivedText, serveObject } from "./serve.ts"
 
@@ -95,7 +95,7 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 		const versions = listed.prefixes
 			.map(prefix => prefix.slice(RELEASES_PREFIX.length, -1))
 			.filter(isStableVersion)
-			.sort(compareVersionsDesc)
+			.sort((a, b) => compareStableVersions(b, a))
 
 		return indexPage(request, "Filen desktop releases", [
 			{ href: "/", label: "../" },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { MAX_LIST_PAGES, compareVersionsDesc, listAll, renderIndex } from "../listing.ts"
+import { MAX_LIST_PAGES, listAll, renderIndex } from "../listing.ts"
 import { FakeBucket } from "./fakeBucket.ts"
 
 function listCalls(bucket: FakeBucket): number {
@@ -7,11 +7,6 @@ function listCalls(bucket: FakeBucket): number {
 }
 
 describe("listing", () => {
-	it("compareVersionsDesc puts numeric versions newest first, then the rest", () => {
-		expect(["4.0.10", "4.0.9", "junk", "4.1.0"].sort(compareVersionsDesc)).toEqual(["4.1.0", "4.0.10", "4.0.9", "junk"])
-		expect(["b", "4.0.0", "a"].sort(compareVersionsDesc)).toEqual(["4.0.0", "a", "b"])
-	})
-
 	it("escapes labels and builds hrefs from encoded segments", () => {
 		const html = renderIndex("<b>'x'</b>", [{ href: "/desktop/releases/4.0.1/<img onerror=x>", label: "<img onerror=x>", note: '"&"' }])
 

@@ -19,16 +19,18 @@ import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { pathToFileURL } from "node:url"
 import type { ReleasesBucket, StoredObject, StoredObjectBody } from "@filen/releases/bucket"
+import { isManifestName, isStableVersion } from "../../../../filen-shared/src/releaseFiles.ts"
+import { DESKTOP_FEED_URL, DESKTOP_POINTER_KEY, serializePointer } from "../../../../filen-releases/src/layout.ts"
 import { fail, TestFailure, type FeedRequest, type FeedServer } from "../support.ts"
 
 // The update feed as it ships: the release-download Worker (packages/filen-releases) answers every request, over a
 // bucket on the local file system laid out as R2 is. The scripts run under plain Node without node_modules, so the
-// Worker is the CI bundle named by FILEN_E2E_RELEASES_WORKER; the imports above from @filen/releases are types only.
+// Worker is the CI bundle named by FILEN_E2E_RELEASES_WORKER; the imports above from @filen/releases are types only, and
+// the release rules and layout are imported by relative path.
 
 export const RELEASES_WORKER_ENV = "FILEN_E2E_RELEASES_WORKER"
 
-const FEED_PATH = "/desktop/latest/"
-const POINTER_KEY = "desktop/current.json"
+const FEED_PATH = new URL(DESKTOP_FEED_URL).pathname
 
 export interface ReleasesWorker {
 	fetch(request: Request, env: { RELEASES: ReleasesBucket }): Promise<Response>
@@ -71,21 +73,13 @@ export interface ReleasePointer {
 
 const MANIFEST_VERSION = /^version: .*$/m
 
-// The pointer's bytes, keys in the order the release scripts write them.
-export function pointerText({ version, stagingPercentage }: ReleasePointer): string {
-	if (!/^\d+\.\d+\.\d+$/.test(version)) {
-		fail(`the pointer names ${version}, not an X.Y.Z release`)
+// The pointer's bytes, as the release scripts write them.
+export function pointerText(pointer: ReleasePointer): string {
+	try {
+		return serializePointer(pointer)
+	} catch (error) {
+		fail(`the pointer cannot be written: ${error instanceof Error ? error.message : String(error)}`)
 	}
-
-	if (stagingPercentage === undefined) {
-		return `${JSON.stringify({ version })}\n`
-	}
-
-	if (!Number.isInteger(stagingPercentage) || stagingPercentage < 0 || stagingPercentage > 100) {
-		fail(`stagingPercentage ${String(stagingPercentage)} is not an integer from 0 to 100`)
-	}
-
-	return `${JSON.stringify({ version, stagingPercentage })}\n`
 }
 
 // `text`, a manifest, offering `version` instead.
@@ -257,7 +251,7 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 		const { dir, version } = options.previous
 		const previousDir = path.join(root, "desktop", "releases", version)
 
-		if (!/^\d+\.\d+\.\d+$/.test(version) || version === release) {
+		if (!isStableVersion(version) || version === release) {
 			fail(`${version} cannot be stored beside ${release} as the installed release`)
 		}
 
@@ -386,7 +380,7 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 			fail(`the pointer names ${version}, which is not stored`)
 		}
 
-		writeFileSync(path.join(root, ...POINTER_KEY.split("/")), pointerText({ ...pointer, version }))
+		writeFileSync(path.join(root, ...DESKTOP_POINTER_KEY.split("/")), pointerText({ ...pointer, version }))
 		worker = workerFor()
 	}
 
@@ -402,14 +396,14 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 		storeCopy: version => {
 			const copyDir = path.join(releasesDir, version)
 
-			if (!/^\d+\.\d+\.\d+$/.test(version) || existsSync(copyDir)) {
+			if (!isStableVersion(version) || existsSync(copyDir)) {
 				fail(`${version} cannot be stored as a copy of ${release}`)
 			}
 
 			mkdirSync(copyDir)
 
 			for (const name of names) {
-				if (name.endsWith(".yml")) {
+				if (isManifestName(name)) {
 					writeFileSync(path.join(copyDir, name), reversioned(readFileSync(path.join(releaseDir, name), "utf8"), version, name))
 				} else {
 					place(path.join(releaseDir, name), path.join(copyDir, name))

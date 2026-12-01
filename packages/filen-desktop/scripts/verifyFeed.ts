@@ -4,7 +4,7 @@ import { Readable } from "node:stream"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
+import { isManifestName, withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
 import { fetchFresh, fileRequestTimeoutMs, hashStream, manifestRequestTimeoutMs, parseFeed, stagingPercentage, type Feed } from "./feed.ts"
 
 // Reads the published feed back the way an installed client does: each manifest must be byte-identical to the one
@@ -59,7 +59,7 @@ async function remoteManifest(name: string, local: string): Promise<boolean> {
 	return false
 }
 
-const manifests = (await readdir(dir)).filter(name => /^latest.*\.yml$/.test(name)).sort()
+const manifests = (await readdir(dir)).filter(isManifestName).sort()
 
 if (manifests.length === 0) {
 	failures.push(`no latest*.yml in ${dir}`)

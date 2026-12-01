@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
+// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { isStableVersion } from "../../filen-shared/src/releaseFiles.ts"
 import { fetchFresh, manifestRequestTimeoutMs, summedManifests } from "./feed.ts"
 
 // Downloads a version's manifests from its stored copies on R2, through the release Worker's versioned route
@@ -21,7 +23,7 @@ if (!dir || !feedArg || !version || extra.length > 0) {
 	fail("usage: node scripts/storedManifests.ts <dir> <feed url> <version>")
 }
 
-if (!/^\d+\.\d+\.\d+$/.test(version)) {
+if (!isStableVersion(version)) {
 	fail(`${version} is not a stable X.Y.Z version`)
 }
 

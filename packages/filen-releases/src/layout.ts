@@ -1,9 +1,9 @@
 // The R2 bucket layout. Imported by the Worker and, without node_modules, by the plain-Node release scripts: it must
 // keep only erasable syntax and import nothing but import-free filen-shared modules, by relative path.
 
-import { isObjectName } from "../../filen-shared/src/releaseFiles.ts"
+import { isManifestName, isObjectName, isStableVersion, STABLE_VERSION } from "../../filen-shared/src/releaseFiles.ts"
 
-export { isObjectName }
+export { isManifestName, isObjectName, isStableVersion, STABLE_VERSION }
 
 export const RELEASES_BUCKET = "filen-releases"
 
@@ -11,19 +11,6 @@ export const RELEASES_BUCKET = "filen-releases"
 export const DESKTOP_POINTER_KEY = "desktop/current.json"
 
 export const DESKTOP_FEED_URL = "https://releases.filen.io/desktop/latest/"
-
-// Only stable releases are published.
-export const STABLE_VERSION = /^\d+\.\d+\.\d+$/
-const MANIFEST_NAME = /^latest.*\.yml$/
-
-export function isStableVersion(v: string): boolean {
-	return STABLE_VERSION.test(v)
-}
-
-// An electron-updater manifest (latest.yml, latest-mac.yml, latest-linux.yml, ...).
-export function isManifestName(name: string): boolean {
-	return MANIFEST_NAME.test(name)
-}
 
 export function desktopReleaseKey(version: string, name: string): string {
 	if (!isStableVersion(version)) {

@@ -3,8 +3,15 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { MANIFEST_TOP_LINE as topLine, manifestLines, unquoteManifestScalar as unquote } from "../../filen-shared/src/manifestLines.ts"
-import { compareStableVersions, withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
+import {
+	compareStableVersions,
+	isManifestName,
+	isStableVersion,
+	MANIFEST_TOP_LINE as topLine,
+	manifestLines,
+	unquoteManifestScalar as unquote,
+	withVersionedFileUrls
+} from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
@@ -263,8 +270,6 @@ export function stagingPercentage(feed: Feed, manifest: string): number | null {
 
 export type RolloutMode = "percentage" | "pause" | "rollback" | "promote"
 
-const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/
-
 /**
  * Why a rollout must not touch the feed, or null. Every local manifest must be `version`; the live copy of each must
  * serve it (percentage, pause), something strictly newer (rollback, which re-points to an older stored release) or
@@ -272,7 +277,7 @@ const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/
  * serve; only promote accepts it, as the feed has no pointer yet or the live version lacks that manifest.
  */
 export function rolloutRefusal(mode: RolloutMode, version: string, local: readonly Feed[], live: readonly (Feed | null)[]): string | null {
-	if (!stableVersion.test(version)) {
+	if (!isStableVersion(version)) {
 		return `${version} is not a stable X.Y.Z version`
 	}
 
@@ -366,7 +371,7 @@ export function summedManifests(sums: string): { name: string; sha256: string }[
 			throw new Error(`SHA256SUMS: unexpected line ${JSON.stringify(line)}`)
 		}
 
-		if (/^latest.*\.yml$/.test(match[2])) {
+		if (isManifestName(match[2])) {
 			manifests.push({ name: match[2], sha256: match[1] })
 		}
 	}

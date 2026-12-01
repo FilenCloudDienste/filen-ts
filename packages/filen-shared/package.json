@@ -42,7 +42,6 @@
 		"./desktopShellStrings": "./src/desktopShellStrings.ts",
 		"./stagingPercentage": "./src/stagingPercentage.ts",
 		"./releaseFiles": "./src/releaseFiles.ts",
-		"./manifestLines": "./src/manifestLines.ts",
 		"./languages": "./src/languages.ts",
 		"./bytes": "./src/bytes.ts",
 		"./textEncoding": "./src/textEncoding.ts",

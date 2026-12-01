@@ -4,6 +4,7 @@ import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { hashFile, parseFeed } from "../../feed.ts"
+import { DESKTOP_FEED_URL } from "../../../../filen-releases/src/layout.ts"
 import { nativeArchOf } from "../../nativeArch.ts"
 import { LEGACY_E2E_BANNER, LEGACY_PIN, pinFor, type LegacyPin } from "../legacy.ts"
 import {
@@ -258,8 +259,8 @@ export type FeedVia = "r2" | "plain"
 // An installed app whose app-update.yml carries this is held to single-range requests on the r2 feed. A from-version
 // without it may send multi-range requests; electron-updater falls back to a full download there.
 const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
-// The feed every 4.x build polls, as its app-update.yml names it.
-const R2_FEED = /^url:\s*https:\/\/releases\.filen\.io\/desktop\/latest\/\s*$/m
+// The feed every 4.x build polls (the layout's DESKTOP_FEED_URL, escaped), as its app-update.yml names it.
+const R2_FEED = new RegExp(`^url:\\s*${DESKTOP_FEED_URL.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}\\s*$`, "m")
 
 // What a feed serves for one update of `updateFile` (updateFileFor: the file the from-version downloads). `updatePath`
 // is where the updater fetches the update file, as the feed logs it: the bare name on the plain feed, the versioned

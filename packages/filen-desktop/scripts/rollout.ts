@@ -1,6 +1,7 @@
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { isManifestName } from "../../filen-shared/src/releaseFiles.ts"
 import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 import {
 	fetchFresh,
@@ -47,7 +48,7 @@ function fail(message: string): never {
 }
 
 const feedUrl = feedArg.endsWith("/") ? feedArg : `${feedArg}/`
-const manifests = (await readdir(dir)).filter(name => /^latest.*\.yml$/.test(name)).sort()
+const manifests = (await readdir(dir)).filter(isManifestName).sort()
 
 if (manifests.length === 0) {
 	fail(`no latest*.yml in ${dir}`)
