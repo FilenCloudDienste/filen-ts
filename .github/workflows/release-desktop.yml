@@ -5,7 +5,7 @@
 # builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS,
 # which must equal the copy already stored on R2 or published on GitHub, if any -> a draft GitHub release with every
 # artifact and SHA256SUMS (a published release's assets are never replaced), read back against SHA256SUMS -> R2
-# through scripts/uploadFeed.sh (artifacts and SHA256SUMS, the manifests with latest.yml last, then the current.json
+# through scripts/uploadFeed.sh (SHA256SUMS, the artifacts, the manifests with latest.yml last, then the current.json
 # pointer), at 100 % -> releases.filen.io read back (the served manifests, then every stored file against SHA256SUMS)
 # -> the GitHub release made public. A failure at any step leaves the feed untouched. A tag older than the live
 # version uploads its files to R2 and leaves the pointer on the newer one. A re-run of a version already on R2 uploads
@@ -705,12 +705,12 @@ jobs:
           sha256sum --strict -c SHA256SUMS
           diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
             <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
-      # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests with latest.yml last, then
-      # the pointer. A
-      # re-run (the version already on R2) uploads nothing. It keeps or leaves the pointer, so a rollout's staging or a
-      # rollback survives it, unless the release was never published (--resume) and no newer version is live: then it
-      # finishes the stopped run by writing the pointer. A tag older than the live version uploads its files and leaves
-      # the pointer. Output pointer: written (it now names this version), live (a re-run of the live version) or left.
+      # Uploads the release to the R2 feed: SHA256SUMS first, then the artifacts, then the manifests with latest.yml
+      # last, then the pointer. A re-run (the version already on R2) uploads nothing. It keeps or leaves the pointer, so
+      # a rollout's staging or a rollback survives it, unless the release was never published (--resume) and no newer
+      # version is live: then it finishes the stopped run by writing the pointer. A tag older than the live version
+      # uploads its files and leaves the pointer. Output pointer: written (it now names this version), live (a re-run of
+      # the live version) or left.
       - name: Upload to the feed
         id: feed
         env:

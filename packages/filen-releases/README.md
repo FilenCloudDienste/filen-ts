@@ -31,7 +31,7 @@ A manifest under `/desktop/latest/` also names its files by their versioned path
 
 ## Layout and pointer
 
-- `desktop/releases/<version>/<name>`: a stable release's artifacts and its electron-updater manifests. Artifacts are uploaded before the manifests that name them, and an uploaded version is never rewritten.
+- `desktop/releases/<version>/<name>`: a stable release's artifacts and its electron-updater manifests. `SHA256SUMS` is uploaded first, so any stored object of a version comes with the sums a rebuild is compared with; artifacts go up before the manifests that name them, `latest.yml` last, and an uploaded version is never rewritten.
 - `desktop/current.json`: `{"version":"x.y.z"}` plus an optional `stagingPercentage`. It is written last, after every object of the version it names, so switching it is the release. Each isolate re-reads it at most every 30 s, so a rewrite is live everywhere within 30 s.
 
 ## Local checks

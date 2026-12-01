@@ -84,6 +84,14 @@ describe("uploadOrder", () => {
 		])
 	})
 
+	it("uploads SHA256SUMS first, so any stored object of a version comes with the sums a rebuild is compared with", () => {
+		expect(
+			uploadOrder(["Filen_win.exe", "latest.yml", "SHA256SUMS", "Filen_mac_arm64.zip", "Filen_win.exe.blockmap"], "4.0.1").map(
+				({ file }) => file
+			)
+		).toEqual(["SHA256SUMS", "Filen_mac_arm64.zip", "Filen_win.exe", "Filen_win.exe.blockmap", "latest.yml"])
+	})
+
 	it("uploads latest.yml last of all, the marker that a version is fully stored", () => {
 		const names = [
 			"latest.yml",

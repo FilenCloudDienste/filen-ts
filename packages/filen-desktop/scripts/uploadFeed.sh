@@ -13,8 +13,8 @@
 #   Pointer first: compute and validate desktop/current.json ({ "version": "<version>", "stagingPercentage": N }, with
 #   the key only when present) before any upload. uploadPlan.ts refuses there, before any write, when <dir> holds no
 #   latest*.yml or any manifest's version differs from <version>.
-#   Full mode: upload every file in <dir> under desktop/releases/<version>/, each with its content type: artifacts and
-#   SHA256SUMS first, then the manifests (latest.yml last); then write the pointer last. A version already stored on
+#   Full mode: upload every file in <dir> under desktop/releases/<version>/, each with its content type: SHA256SUMS
+#   first, then the artifacts, then the manifests (latest.yml last); then write the pointer last. A version already stored on
 #   R2 (desktop/releases/<version>/latest.yml exists) is a re-run and nothing is uploaded. Its pointer is kept when it
 #   is live, so a rollout's staging stays; left when a newer version is live, or an older one and the release was
 #   published, as after a rollback; and written when there is no pointer or, with --resume (the caller's GitHub release
@@ -36,6 +36,9 @@
 # Environment: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID and RELEASES_BUCKET, all required; the
 # R2 leg refuses before any read or write when one is empty. The AWS CLI talks to R2's S3 API; the pointer and the
 # upload order come from packages/filen-releases/scripts/uploadPlan.ts (plain Node, no node_modules).
+#
+# SHA256SUMS is compared only on the --resume pointer write. When nothing is uploaded (the version live, or left behind
+# a newer or published one), release-desktop.yml's refusal step has already compared the run's with the stored copy.
 #
 # Outcome: on GitHub Actions the step output `pointer` is `written` (the pointer now names <version>), `live` (a
 # re-run of the live version; the pointer was kept) or `left` (the pointer names another version). The caller reads

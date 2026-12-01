@@ -24,6 +24,9 @@ export function desktopReleaseKey(version: string, name: string): string {
 	return `desktop/releases/${version}/${name}`
 }
 
+// The version's sha256sum listing of every other object it holds, uploaded first.
+export const SUMS_OBJECT = "SHA256SUMS"
+
 // The Content-Type each release object is stored with; the Worker serves the stored one.
 const CONTENT_TYPES: readonly (readonly [suffix: string, type: string])[] = [
 	[".exe", "application/vnd.microsoft.portable-executable"],
@@ -38,7 +41,7 @@ export function objectContentType(name: string): string {
 		return "text/yaml; charset=utf-8"
 	}
 
-	if (name === "SHA256SUMS") {
+	if (name === SUMS_OBJECT) {
 		return "text/plain; charset=utf-8"
 	}
 
@@ -48,8 +51,9 @@ export function objectContentType(name: string): string {
 // The manifest uploaded last of a version's objects: once it is on R2, every object of the version is.
 export const LAST_OBJECT = "latest.yml"
 
-// Artifacts go up before the manifests that name them, so a manifest never points at a missing object, and LAST_OBJECT
-// goes up last of all, so the upload seam can take its presence as the version being fully stored.
+// SHA256SUMS goes up first, so any stored object of a version comes with the sums the release workflow compares a
+// rebuild with. Artifacts go up before the manifests that name them, so a manifest never points at a missing object,
+// and LAST_OBJECT goes up last of all, so the upload seam can take its presence as the version being fully stored.
 export function uploadOrder(names: readonly string[], version: string): { file: string; key: string; contentType: string }[] {
 	if (!isStableVersion(version)) {
 		throw new Error(`Invalid release version: ${JSON.stringify(version)}`)
@@ -88,7 +92,10 @@ export function uploadOrder(names: readonly string[], version: string): { file: 
 
 	const others = manifests.filter(name => name !== LAST_OBJECT).sort()
 
-	return [...artifacts.sort(), ...others, LAST_OBJECT].map(file => ({
+	const sums = artifacts.filter(name => name === SUMS_OBJECT)
+	const files = artifacts.filter(name => name !== SUMS_OBJECT).sort()
+
+	return [...sums, ...files, ...others, LAST_OBJECT].map(file => ({
 		file,
 		key: desktopReleaseKey(version, file),
 		contentType: objectContentType(file)

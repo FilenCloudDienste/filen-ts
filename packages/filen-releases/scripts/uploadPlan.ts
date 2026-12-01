@@ -9,7 +9,7 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 // Plans a desktop release's R2 upload from the local release directory, before anything goes up.
 //
 //   node scripts/uploadPlan.ts files <dir> <version>
-//     One "<file>\t<key>\t<content type>" line per object, artifacts before manifests.
+//     One "<file>\t<key>\t<content type>" line per object in upload order (layout.ts uploadOrder).
 //   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored] [--resume]
 //   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> --manifests-only | --rollback | --promote
 //     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
