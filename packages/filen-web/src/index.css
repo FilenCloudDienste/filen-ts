@@ -95,11 +95,12 @@
 	--layer-inset-right: max(1rem, calc(var(--window-inset-right) + 0.75rem));
 }
 
-/* The lights keep their size and place in DIP at any page zoom (layer open, main centres them on the header), so the
-   insets clearing them are fixed in DIP: 80 and 32 DIP at --window-zoom (lib/desktop.ts). */
+/* The insets scale with the page zoom like the rest of the page (5rem is the panels' column), but never below 80 and
+   32 DIP: the lights keep their size and x in DIP, so under 100% a scaled inset would run into them. --window-zoom is
+   the page zoom (lib/desktop.ts). */
 :root[data-desktop="darwin"]:not([data-window-fullscreen], :has(:fullscreen)) {
-	--window-inset-left: calc(5rem / var(--window-zoom, 1));
-	--window-inset-corner: calc(2rem / var(--window-zoom, 1));
+	--window-inset-left: max(5rem, calc(5rem / var(--window-zoom, 1)));
+	--window-inset-corner: max(2rem, calc(2rem / var(--window-zoom, 1)));
 }
 
 /* Windows 10 draws no border around a frameless window (Windows 11 and Linux do); lib/desktop.ts sets the

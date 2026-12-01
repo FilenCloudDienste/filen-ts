@@ -143,8 +143,18 @@ function syncShellStripHeight(): void {
 }
 
 if (controlsOverlay !== undefined) {
+	let zoomFactor: number | undefined
+
 	controlsOverlay.addEventListener("geometrychange", syncShellStripHeight)
 	syncShellStripHeight()
+
+	// The strip keeps its DIP height across a zoom change, so its CSS height changes without a geometry change.
+	bridge?.onWindowState(state => {
+		if (state.zoomFactor !== zoomFactor) {
+			zoomFactor = state.zoomFactor
+			syncShellStripHeight()
+		}
+	})
 }
 
 function applyWindowLayers(): void {

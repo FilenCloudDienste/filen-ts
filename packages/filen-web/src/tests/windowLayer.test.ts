@@ -357,6 +357,31 @@ describe("shell strip height", () => {
 		expect(shellStripHeight()).toBe("25px")
 	})
 
+	it("re-reads the strip on a zoom change, which moves no geometry", async () => {
+		const overlay = installOverlay()
+		let listener: ((state: WindowState) => void) | undefined
+
+		Object.defineProperty(window, "desktop", {
+			configurable: true,
+			value: {
+				platform: "win32",
+				setTitleBarStyle: vi.fn(),
+				setWindowLayerOpen: vi.fn(),
+				onWindowState: (callback: (state: WindowState) => void) => {
+					listener = callback
+
+					return () => undefined
+				}
+			}
+		})
+		await import("@/lib/desktop")
+
+		overlay.height = 15
+		listener?.({ maximized: false, fullScreen: false, snapped: false, drawsBorder: false, zoomFactor: 2 })
+
+		expect(shellStripHeight()).toBe("15px")
+	})
+
 	it("is left to the stylesheet on macOS and in a browser", async () => {
 		installOverlay()
 		fakeBridge("darwin")

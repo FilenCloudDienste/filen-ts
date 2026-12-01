@@ -52,7 +52,8 @@ export function drawsOwnBorder(platform: DesktopPlatform, systemVersion: string)
 }
 
 // macOS: the lights sit centred over the web's icon rail (iconRail.tsx), their top level with the panels' top edge.
-// They keep this place at any page zoom: the web clears them by a DIP-fixed inset (index.css, --window-zoom).
+// They keep this place at any page zoom: the web's insets around them never drop below their DIP size (index.css,
+// --window-zoom).
 export const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }
 
 // The lights' height in DIP.

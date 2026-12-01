@@ -2150,12 +2150,14 @@ function createWindow(): void {
 
 	window.webContents.on("did-navigate", resetPageState)
 
-	// Ctrl+wheel: the request comes before the new zoom applies.
-	window.webContents.on("zoom-changed", () => {
-		setImmediate(() => {
-			windowZoomChanged(window)
+	// Ctrl+wheel: the request comes before the new zoom applies. Chromium sends none on macOS.
+	if (PLATFORM !== "darwin") {
+		window.webContents.on("zoom-changed", () => {
+			setImmediate(() => {
+				windowZoomChanged(window)
+			})
 		})
-	})
+	}
 
 	const rememberUrl = (_event: unknown, url: string) => {
 		if (mainWindow === window && classifyNavigation(url, APP_ORIGIN) === "inApp") {
