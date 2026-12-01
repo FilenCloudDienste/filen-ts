@@ -171,7 +171,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
 			"expo-build-properties",
 			{
 				buildReactNativeFromSource: true,
-				useHermesV1: true,
 				android: {
 					compileSdkVersion: ANDROID_COMPILE_SDK_VERSION,
 					targetSdkVersion: ANDROID_TARGET_SDK_VERSION,
