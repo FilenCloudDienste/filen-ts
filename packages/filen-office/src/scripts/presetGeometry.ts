@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { unzipSync } from "fflate"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import {
 	BUILTIN_GUIDES,
 	GUIDE_OPS,
@@ -272,7 +272,7 @@ export async function renderTable(tables: PresetTables): Promise<string> {
 		""
 	].join("\n")
 
-	return format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT })
+	return formatGenerated(OUTPUT, source)
 }
 
 async function main(): Promise<void> {

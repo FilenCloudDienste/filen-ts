@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 
 // Generates src/core/fonts/symbols.generated.ts: the Unicode characters the symbol fonts draw at their
 // codes 0x20..0xFF. Wingdings, Wingdings 2, Wingdings 3 and Webdings come from the detailed tables of
@@ -148,7 +148,7 @@ async function main(): Promise<void> {
 		""
 	].join("\n")
 
-	writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+	writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 }
 
 await main()

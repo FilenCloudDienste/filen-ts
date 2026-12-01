@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 
 // Generates src/core/sheet/input/currencies.generated.ts, each territory's currency, from the Unicode CLDR
 // supplemental data pinned below (version and SHA-256): supplementalData.xml <currencyData>, the first currency of
@@ -81,7 +81,7 @@ export const CLDR_VERSION = "${CLDR_VERSION}"
 export const TERRITORY_CURRENCIES = "${packed.join("")}"
 `
 
-	writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+	writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 	console.log(`territories ${table.size}, ${packed.join("").length} characters`)
 }
 

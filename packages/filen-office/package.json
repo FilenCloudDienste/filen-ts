@@ -150,7 +150,8 @@
 		"corpus:manifest": "tsx src/scripts/corpusManifest.ts",
 		"corpus:fetch": "tsx src/scripts/fetchCorpus.ts",
 		"corpus:mirror": "tsx src/scripts/mirrorCorpus.ts",
-		"lint": "oxlint src/ && prettier --check \"src/**/*.{ts,tsx,css}\""
+		"lint": "oxlint src/ && oxfmt --check \"src/**/*.{ts,tsx,css}\"",
+		"format": "oxfmt \"src/**/*.{ts,tsx,css}\""
 	},
 	"engines": {
 		"node": ">=24"
@@ -200,10 +201,10 @@
 		"happy-dom": "^21.0.4",
 		"mupdf": "1.28.6",
 		"node-forge": "1.4.4",
+		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
 		"pdfjs-dist": "6.5.438",
 		"pkijs": "4.0.1",
-		"prettier": "^3.10.1",
 		"prosemirror-history": "1.5.2",
 		"prosemirror-model": "1.25.13",
 		"prosemirror-state": "1.4.4",

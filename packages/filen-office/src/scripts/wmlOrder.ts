@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 import { unzipSync } from "fflate"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import { NodeKind, parseXml, type XmlDocument } from "../core/xml/index"
 
 // Generates src/core/docx/write/order.generated.ts: the child order of the WordprocessingML property
@@ -222,7 +222,7 @@ export async function renderOrder(schema: Uint8Array): Promise<string> {
 		)
 	].join("\n")
 
-	return format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT })
+	return formatGenerated(OUTPUT, source)
 }
 
 async function main(): Promise<void> {

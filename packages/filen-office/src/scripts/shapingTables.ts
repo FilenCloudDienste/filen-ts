@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import { packNumbers, packRuns } from "../core/text/packed"
 import { CACHE, UNICODE_VERSION, forEachEntry, propertyArray, readCached, runsOf } from "./unicodeTables"
 
@@ -325,7 +325,7 @@ export const COMBINING_CLASS_RUNS = "${packRuns(combining)}"
 export const MIRROR_PAIRS = "${packNumbers(mirrors, true)}"
 `
 
-	writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+	writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 	console.log(
 		`script runs ${scripts.length}, props runs ${props.length}, indic runs ${indic.length}, ccc runs ${combining.length}, mirrors ${mirrors.length / 2}`
 	)

@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 
 // Generates src/core/pdfwrite/fonts/faces.generated.ts from assets/fonts/manifest.json: the gzip'd TrueType
 // faces each bundled family has for PDF embedding, and the Noto fallback families by script.
@@ -63,7 +63,7 @@ export const PDF_FACES: Readonly<Record<BundledFamily, readonly PdfFaceFile[]>> 
 export const FALLBACK_FAMILIES: readonly FallbackFamily[] = [${fallbacks.join(",\n")}]
 `
 
-	writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+	writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 	console.log(`${families.length} families, ${fallbacks.length} fallbacks`)
 }
 

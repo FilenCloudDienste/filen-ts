@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "../scripts/formatGenerated"
 import { describe, expect, it } from "vitest"
 import { D, drawingReader } from "../core/drawingml/reader"
 import { parseDataModel } from "../core/smartart/data"
@@ -42,9 +42,7 @@ function families(): Map<string, { file: string; xml: string }[]> {
 }
 
 async function formatted(source: string, file: string): Promise<string> {
-	const config = await resolveConfig(file)
-
-	return format(source, { ...config, filepath: file })
+	return formatGenerated(file, source)
 }
 
 describe("SmartArt gallery generation", () => {

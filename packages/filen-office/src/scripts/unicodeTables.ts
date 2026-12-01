@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import { BIDI_CLASS_NAMES, LINE_BREAK_CLASS_NAMES, WORD_BREAK_CLASS_NAMES, packRuns, packNumbers } from "../core/text/packed"
 
 // Generates src/core/text/unicode.generated.ts and the sampled conformance fixtures from the Unicode
@@ -352,7 +352,7 @@ export const BIDI_BRACKET_EQUIVALENTS = "${packNumbers(equivalents, true)}"
 export const WORD_BREAK_RUNS = "${packRuns(wordBreak)}"
 `
 
-	writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+	writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 	mkdirSync(FIXTURES, { recursive: true })
 	writeFileSync(`${FIXTURES}LineBreakTest.sample.txt`, sample("auxiliary/LineBreakTest.txt", LINE_BREAK_SAMPLE_STEP, null))
 	writeFileSync(`${FIXTURES}BidiCharacterTest.sample.txt`, sample("BidiCharacterTest.txt", BIDI_SAMPLE_STEP, BIDI_GENERATED_MARKER))

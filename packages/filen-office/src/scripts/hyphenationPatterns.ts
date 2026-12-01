@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { gzipSync } from "node:zlib"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 
 // Generates assets/hyphenation (one gzip'd pattern file per language and manifest.json) and
 // src/core/text/hyphenation/languages.generated.ts from the TeX hyph-utf8 patterns of tex-hyphen at COMMIT. Only
@@ -229,5 +229,5 @@ export const HYPHENATION_LANGUAGES: readonly HyphenationLanguage[] = ${JSON.stri
 export const HYPHENATION_TAGS: Readonly<Record<string, number>> = ${JSON.stringify(tags)}
 `
 
-writeFileSync(OUTPUT, await format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT }))
+writeFileSync(OUTPUT, await formatGenerated(OUTPUT, source))
 console.log(`${records.length} languages, ${records.reduce((sum, record) => sum + record.bytes, 0)} bytes`)

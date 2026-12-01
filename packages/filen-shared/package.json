@@ -66,8 +66,8 @@
 		"typecheck:tooling": "tsc -p tsconfig.tooling.json",
 		"test": "vitest run",
 		"test:watch": "vitest",
-		"lint": "oxlint src/ && prettier --check \"**/*.{ts,mjs}\"",
-		"format": "prettier --write \"**/*.{ts,mjs}\""
+		"lint": "oxlint src/ && oxfmt --check \"**/*.{ts,mjs}\"",
+		"format": "oxfmt \"**/*.{ts,mjs}\""
 	},
 	"engines": {
 		"node": ">=24"
@@ -78,8 +78,8 @@
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
 		"happy-dom": "^21.0.4",
+		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
-		"prettier": "^3.10.1",
 		"typescript": "7.0.2",
 		"vitest": "^5.1.2"
 	},

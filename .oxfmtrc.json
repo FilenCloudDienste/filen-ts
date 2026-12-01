@@ -11,9 +11,12 @@
 	"tabWidth": 4,
 	"printWidth": 140,
 	"endOfLine": "lf",
+	"sortPackageJson": false,
 	"overrides": [
 		{
-			"files": "*.yaml",
+			"files": [
+				"*.yaml"
+			],
 			"options": {
 				"tabWidth": 2,
 				"useTabs": false,
@@ -21,7 +24,9 @@
 			}
 		},
 		{
-			"files": "*.yml",
+			"files": [
+				"*.yml"
+			],
 			"options": {
 				"tabWidth": 2,
 				"useTabs": false,

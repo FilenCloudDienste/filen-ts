@@ -20,7 +20,8 @@
 		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
 		"test": "vitest run",
 		"test:rust": "cargo test --manifest-path crate/Cargo.toml",
-		"lint": "oxlint src/ scripts/ && prettier --check \"{src,scripts}/**/*.{ts,mjs}\"",
+		"lint": "oxlint src/ scripts/ && oxfmt --check \"{src,scripts}/**/*.{ts,mjs}\"",
+		"format": "oxfmt \"{src,scripts}/**/*.{ts,mjs}\"",
 		"lint:rust": "cargo fmt --manifest-path crate/Cargo.toml --check && cargo clippy --manifest-path crate/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path crate/Cargo.toml --release --target wasm32-unknown-unknown -- -D warnings"
 	},
 	"engines": {
@@ -30,8 +31,8 @@
 	"devDependencies": {
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
+		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
-		"prettier": "^3.10.1",
 		"typescript": "7.0.2",
 		"vitest": "^5.1.2"
 	}

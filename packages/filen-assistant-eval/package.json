@@ -8,7 +8,8 @@
 		"eval": "tsx src/cli.ts",
 		"typecheck": "tsc -p tsconfig.json",
 		"test": "vitest run",
-		"lint": "oxlint src/ && prettier --check \"src/**/*.ts\" \"models.json\""
+		"lint": "oxlint src/ && oxfmt --check \"src/**/*.ts\" \"models.json\"",
+		"format": "oxfmt \"src/**/*.ts\" \"models.json\""
 	},
 	"engines": {
 		"node": ">=24"
@@ -25,8 +26,8 @@
 	"devDependencies": {
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
+		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
-		"prettier": "^3.10.1",
 		"tsx": "4.23.15",
 		"typescript": "7.0.2",
 		"vitest": "^5.1.2"

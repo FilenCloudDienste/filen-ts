@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { unzipSync } from "fflate"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import { NodeKind, parseXml } from "../core/xml/index"
 import { SOURCE as GEOMETRY_SOURCE, encodeShape } from "./presetGeometry"
 
@@ -77,7 +77,7 @@ export async function renderTable(table: ReadonlyMap<string, string>): Promise<s
 		""
 	].join("\n")
 
-	return format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT })
+	return formatGenerated(OUTPUT, source)
 }
 
 async function main(): Promise<void> {

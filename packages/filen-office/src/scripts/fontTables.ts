@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { gunzipSync } from "node:zlib"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import type { BundledFace, LineMetricsEntry, OriginalMetrics } from "../core/fonts/bundled"
 import type { VerticalMetrics } from "../core/fonts/metrics"
 import { readSfnt } from "../core/fonts/sfnt"
@@ -299,7 +299,7 @@ export const LINE_METRICS: ReadonlyMap<string, LineMetricsEntry> = new Map<strin
 export const CLONE_METRICS: ReadonlyMap<BundledFamily, OriginalMetrics> = new Map<BundledFamily, OriginalMetrics>([${cloneRows.join(",\n")}])
 `
 
-	return format(source, { ...(await resolveConfig(OUTPUT)), filepath: OUTPUT })
+	return formatGenerated(OUTPUT, source)
 }
 
 async function main(): Promise<void> {

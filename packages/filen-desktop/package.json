@@ -18,8 +18,8 @@
 		"dev": "node scripts/stageNapi.ts --dev && node scripts/buildFpAddon.ts --dev && node scripts/buildMacAddon.ts --dev && node scripts/buildDragAddon.ts --dev && node scripts/buildCloudFiles.ts --dev && node scripts/build.ts && node scripts/stageLlama.ts --dev && node scripts/dev.ts",
 		"dev:dist": "node scripts/stageNapi.ts --dev && node scripts/buildFpAddon.ts --dev && node scripts/buildMacAddon.ts --dev && node scripts/buildDragAddon.ts --dev && node scripts/buildCloudFiles.ts --dev && node scripts/build.ts && node scripts/stageLlama.ts --dev && electron .",
 		"dist": "node scripts/dist.ts",
-		"lint": "oxlint && prettier --check \"**/*.ts\"",
-		"format": "prettier --write \"**/*.ts\"",
+		"lint": "oxlint && oxfmt --check \"**/*.ts\"",
+		"format": "oxfmt \"**/*.ts\"",
 		"typecheck": "tsc -b --noEmit",
 		"test": "vitest run",
 		"verify": "pnpm run lint && pnpm run typecheck && pnpm run test"
@@ -49,9 +49,9 @@
 		"hash-wasm": "4.13.0",
 		"node-api-headers": "1.9.0",
 		"node-llama-cpp": "3.22.4",
+		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
 		"playwright-core": "1.65.1",
-		"prettier": "^3.10.1",
 		"reflect-metadata": "^0.2.2",
 		"typescript": "7.0.2",
 		"vitest": "^5.1.2"

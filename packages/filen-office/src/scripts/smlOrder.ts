@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
-import { format, resolveConfig } from "prettier"
+import { formatGenerated } from "./formatGenerated"
 import { parseXml } from "../core/xml/index"
 import { cachedArchive, elementOrder, enumeration, transitionalSchemas } from "./wmlOrder"
 
@@ -116,7 +116,7 @@ export async function renderOrder(schema: Uint8Array, output = OUTPUT): Promise<
 		)
 	].join("\n")
 
-	return format(source, { ...(await resolveConfig(OUTPUT)), filepath: output })
+	return formatGenerated(output, source)
 }
 
 async function main(): Promise<void> {
