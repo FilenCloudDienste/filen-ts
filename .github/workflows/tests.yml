@@ -390,8 +390,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      # Electron's postinstall downloads its zip from GitHub releases, which can answer 504 and leave the
-      # Electron-backed test files unable to load; the download is cached per Electron version and saved at once.
+      # Electron downloads its zip from GitHub releases on first use (it has no install script), which can answer 504
+      # and leave the Electron-backed test files unable to load; the download runs once before the tests and is cached
+      # per Electron version, saved at once.
       - name: Identify the Electron release
         id: electron
         run: echo "version=$(node -p "require('./packages/filen-desktop/package.json').dependencies?.electron ?? require('./packages/filen-desktop/package.json').devDependencies.electron")" >> "$GITHUB_OUTPUT"
@@ -404,6 +405,9 @@ jobs:
       - name: Install dependencies
         working-directory: packages/filen-desktop
         run: pnpm install --frozen-lockfile --filter @filen/desktop...
+      - name: Download Electron
+        working-directory: packages/filen-desktop
+        run: node scripts/electronBinary.ts
       - name: Save the Electron download
         if: steps.electron-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -449,7 +453,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      # As the Linux job: Electron's postinstall download is cached per Electron version and saved at once.
+      # As the Linux job: Electron's download runs once before the tests and is cached per Electron version, saved at once.
       - name: Identify the Electron release
         id: electron
         run: echo "version=$(node -p "require('./packages/filen-desktop/package.json').dependencies?.electron ?? require('./packages/filen-desktop/package.json').devDependencies.electron")" >> "$GITHUB_OUTPUT"
@@ -462,6 +466,9 @@ jobs:
       - name: Install dependencies
         working-directory: packages/filen-desktop
         run: pnpm install --frozen-lockfile --filter @filen/desktop...
+      - name: Download Electron
+        working-directory: packages/filen-desktop
+        run: node scripts/electronBinary.ts
       - name: Save the Electron download
         if: steps.electron-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -514,6 +521,9 @@ jobs:
       - name: Install dependencies
         working-directory: packages/filen-desktop
         run: pnpm install --frozen-lockfile --filter @filen/desktop...
+      - name: Download Electron
+        working-directory: packages/filen-desktop
+        run: node scripts/electronBinary.ts
       - name: Save the Electron download
         if: steps.electron-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
