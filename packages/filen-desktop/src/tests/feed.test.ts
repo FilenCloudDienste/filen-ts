@@ -14,7 +14,8 @@ import {
 	rolloutRefusal,
 	rolloutStaging,
 	sameApartFromStaging,
-	stagingPercentage
+	stagingPercentage,
+	summedManifests
 } from "../../scripts/feed.ts"
 
 // The shape electron-builder 26 writes (js-yaml dump, two-space list indent, quoted ISO releaseDate), with the
@@ -276,6 +277,24 @@ describe("stagingPercentage", () => {
 		expect(() => stagingPercentage(parseFeed(`stagingPercentage: 101\n${win}`, "latest.yml"), "latest.yml")).toThrow(
 			'latest.yml: stagingPercentage must be an integer from 0 to 100, got "101"'
 		)
+	})
+})
+
+describe("summedManifests", () => {
+	const hash = (char: string) => char.repeat(64)
+
+	it("lists the manifests with their SHA-256, text or binary mode", () => {
+		const sums = [`${hash("a")}  Filen_win.exe`, `${hash("b")}  latest-mac.yml`, `${hash("c")} *latest.yml`, ""].join("\n")
+
+		expect(summedManifests(sums)).toEqual([
+			{ name: "latest-mac.yml", sha256: hash("b") },
+			{ name: "latest.yml", sha256: hash("c") }
+		])
+	})
+
+	it("refuses another line shape or no manifest", () => {
+		expect(() => summedManifests(`${hash("a")} latest.yml\n`)).toThrow(/unexpected line/)
+		expect(() => summedManifests(`${hash("a")}  Filen_win.exe\n`)).toThrow(/no latest/)
 	})
 })
 

@@ -130,6 +130,18 @@ describe("release-desktop.yml", () => {
 		expect(body).toContain("--draft=false --latest\n")
 	})
 
+	it("records whether the release was published before touching it, and resumes only a draft", () => {
+		const check = step(text, "Check whether the GitHub release is already published")
+
+		expect(check.at).toBeLessThan(step(text, "Attach artifacts to a draft GitHub release").at)
+		expect(check.body).toContain("id: release")
+
+		const { body } = seamStep(text)
+
+		expect(body).toContain("PUBLISHED: ${{ steps.release.outputs.published }}")
+		expect(body).toContain('if [ "${PUBLISHED}" = "false" ]; then\n            args+=(--resume)')
+	})
+
 	it("reads SHA256SUMS back from the R2 feed", () => {
 		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
 	})
@@ -168,6 +180,13 @@ describe("rollout-desktop.yml", () => {
 		expect(body).toContain('flag="--${MODE}"')
 	})
 
+	it("takes rollback and promote manifests from their stored copies on R2", () => {
+		const { body } = step(text, "Download the version's manifests")
+
+		expect(body).toContain('if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then')
+		expect(body).toContain('node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"')
+	})
+
 	it("checks only the manifests after rewriting the pointer", () => {
 		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}" --manifests-only')
 	})
@@ -186,7 +205,7 @@ describe("uploadFeed.sh", () => {
 	})
 
 	it("accepts the rollout flags", () => {
-		expect(seam).toContain('usage="usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]"')
+		expect(seam).toContain('usage="usage: uploadFeed.sh <dir> <version> [--resume | --manifests-only | --rollback | --promote]"')
 		expect(seam).toContain('--promote) mode="promote" ;;')
 	})
 

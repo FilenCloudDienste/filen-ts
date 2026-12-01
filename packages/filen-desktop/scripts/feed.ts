@@ -345,3 +345,35 @@ export function rolloutStaging(mode: RolloutMode, percentage: number | undefined
 
 	return canonicalStagingPercentage(value)
 }
+
+const SUMS_LINE = /^([0-9a-f]{64}) [ *](.+)$/
+
+/**
+ * The manifests a GNU-format SHA256SUMS (as release-desktop.yml writes it) lists, with their SHA-256. Throws on a line
+ * of any other shape, or when it lists no manifest.
+ */
+export function summedManifests(sums: string): { name: string; sha256: string }[] {
+	const manifests: { name: string; sha256: string }[] = []
+
+	for (const line of sums.split("\n")) {
+		if (line === "") {
+			continue
+		}
+
+		const match = SUMS_LINE.exec(line)
+
+		if (!match?.[1] || !match[2]) {
+			throw new Error(`SHA256SUMS: unexpected line ${JSON.stringify(line)}`)
+		}
+
+		if (/^latest.*\.yml$/.test(match[2])) {
+			manifests.push({ name: match[2], sha256: match[1] })
+		}
+	}
+
+	if (manifests.length === 0) {
+		throw new Error("SHA256SUMS lists no latest*.yml")
+	}
+
+	return manifests
+}

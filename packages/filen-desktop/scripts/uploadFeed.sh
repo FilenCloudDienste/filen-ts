@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # The one upload seam of the desktop update feed. Both release-desktop.yml and rollout-desktop.yml publish through it.
 #
-# Usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]. The flags are mutually exclusive.
+# Usage: uploadFeed.sh <dir> <version> [--resume | --manifests-only | --rollback | --promote]. The flags are mutually
+# exclusive; --resume is full mode.
 #
 # Inputs:
 #   <dir> holds one version's artifacts, its latest*.yml and SHA256SUMS (full mode), or only its latest*.yml
-#   (--manifests-only, --rollback and --promote). The manifests carry the desired stagingPercentage; an absent key means 100.
+#   (--manifests-only, --rollback and --promote). The manifests carry the desired stagingPercentage; an absent key
+#   means 100.
 #
 # Up front the script refuses when any manifest's version differs from <version>. It checks with grep/sed, so no Node
 # is needed.
@@ -14,11 +16,14 @@
 #   Pointer first: compute and validate desktop/current.json ({ "version": "<version>", "stagingPercentage": N }, with
 #   the key only when present) before any upload.
 #   Full mode: upload every file in <dir> under desktop/releases/<version>/, each with its content type: artifacts and
-#   SHA256SUMS first, then the manifests; then write the pointer last. A version already stored on R2
-#   (desktop/releases/<version>/latest.yml exists) is a re-run: nothing is uploaded and the pointer never moves, so a
-#   rollout's staging or a rollback stays as it is. If the live pointer names a newer version (builds of two tags can
-#   overlap, so an older tag may publish after a newer one), the version's objects are uploaded and the pointer is left
-#   on the newer version. A stored version with no live pointer at all is uploaded again and pointed at.
+#   SHA256SUMS first, then the manifests (latest.yml last); then write the pointer last. A version already stored on
+#   R2 (desktop/releases/<version>/latest.yml exists) is a re-run and nothing is uploaded. Its pointer is kept when it
+#   is live, so a rollout's staging stays; left when a newer version is live, or an older one and the release was
+#   published, as after a rollback; and written when there is no pointer or, with --resume (the caller's GitHub release
+#   was never published), an older version is live: a run that stopped before its pointer write. Before that write the
+#   stored SHA256SUMS must equal <dir>'s. If the live pointer names a newer version and <version> is not stored (builds
+#   of two tags can overlap, so an older tag may publish after a newer one), its objects are uploaded and the pointer
+#   is left on the newer version.
 #   --manifests-only (the rollout workflow's percentage and pause modes): rewrite only the pointer, from the version
 #   and stagingPercentage of the manifests in <dir>. <version> must already be live.
 #   --rollback (the rollout workflow's rollback mode): rewrite only the pointer, to <version>, with the manifests'
@@ -26,7 +31,7 @@
 #   live version, and that the live version is newer; otherwise it refuses with exit 1. Nothing else is uploaded or
 #   changed.
 #   --promote (the rollout workflow's promote mode): as --rollback, but the live version must be older, or there must
-#   be no pointer. It finishes a release run that stopped before its pointer write, which a re-run never moves.
+#   be no pointer. It points the feed at a newer stored version by hand.
 #   The release Worker serves each manifest byte-identical to <dir> by injecting stagingPercentage with
 #   withStagingPercentage.
 #
@@ -44,7 +49,7 @@
 # format, sorted by name).
 set -euo pipefail
 
-usage="usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]"
+usage="usage: uploadFeed.sh <dir> <version> [--resume | --manifests-only | --rollback | --promote]"
 
 fail() {
 	echo "::error::$1" >&2
@@ -58,9 +63,11 @@ fi
 dir="$1"
 version="$2"
 mode="full"
+resume=false
 
 if [ "$#" -eq 3 ]; then
 	case "$3" in
+		--resume) resume=true ;;
 		--manifests-only) mode="manifests-only" ;;
 		--rollback) mode="rollback" ;;
 		--promote) mode="promote" ;;
@@ -105,7 +112,8 @@ outcome() {
 }
 
 # Exit 0 when desktop/releases/<version>/latest.yml is on R2 and 1 when it is not; any other failure stops the script.
-# latest.yml is the last object a full upload writes before the pointer.
+# uploadOrder (packages/filen-releases/src/layout.ts, LAST_OBJECT) puts latest.yml last of a version's objects and
+# requires it, so its presence means every object of the version is stored.
 stored() {
 	if aws s3api head-object --endpoint-url "${endpoint}" --bucket "${RELEASES_BUCKET}" --key "desktop/releases/${version}/latest.yml" > /dev/null 2> "${tmp}/stderr"; then
 		return 0
@@ -163,6 +171,10 @@ upload_r2() {
 			if stored; then
 				mode_flag=(--stored)
 			fi
+
+			if [ "${resume}" = true ]; then
+				mode_flag+=(--resume)
+			fi
 			;;
 		manifests-only) mode_flag=(--manifests-only) ;;
 		rollback | promote)
@@ -174,12 +186,12 @@ upload_r2() {
 			;;
 	esac
 
-	# Computed and validated before any upload. Full mode only: 10 the version is live, 11 a newer version is live,
-	# 12 the version is stored but not live.
+	# Computed and validated before any upload. Full mode only, see uploadPlan.ts: 10 the version is live; 11 not stored,
+	# a newer version live; 12 stored, a newer version live; 13 stored, an older version live, release published.
 	local status=0
 	node "${scripts}/uploadPlan.ts" pointer "${dir}" "${version}" --live "${tmp}/live.json" ${mode_flag[@]+"${mode_flag[@]}"} > "${tmp}/current.json" || status=$?
 
-	if [ "${status}" -ge 10 ] && [ "${status}" -le 12 ] && [ "${mode}" != "full" ]; then
+	if [ "${status}" -ge 10 ] && [ "${status}" -le 13 ] && [ "${mode}" != "full" ]; then
 		exit "${status}"
 	fi
 
@@ -192,14 +204,28 @@ upload_r2() {
 			;;
 		11) ;;
 		12)
-			echo "::notice::${version} is already on R2 and the live pointer names $(live_version); nothing uploaded, pointer left"
+			echo "::notice::${version} is already on R2 and the live pointer names the newer $(live_version); nothing uploaded, pointer left"
+			outcome left
+			return 0
+			;;
+		13)
+			echo "::warning::${version} is already on R2 and its GitHub release is published, but the live pointer names the older $(live_version), as after a rollback; nothing uploaded, pointer left. To point the feed at ${version}, dispatch rollout-desktop.yml with mode promote."
 			outcome left
 			return 0
 			;;
 		*) exit "${status}" ;;
 	esac
 
-	if [ "${mode}" = "full" ]; then
+	if [ "${mode}" = "full" ] && [ "${mode_flag[0]:-}" = "--stored" ]; then
+		# A run that stopped before its pointer write: the stored copies are immutable and must be this run's artifacts.
+		aws s3 cp --endpoint-url "${endpoint}" --only-show-errors "s3://${RELEASES_BUCKET}/desktop/releases/${version}/SHA256SUMS" "${tmp}/SHA256SUMS"
+
+		if ! cmp -s "${tmp}/SHA256SUMS" "${dir}/SHA256SUMS"; then
+			fail "the SHA256SUMS stored for ${version} on R2 differs from this run's; re-run the failed jobs of the run that uploaded it"
+		fi
+
+		echo "::notice::${version} is already on R2 and nothing newer is live; pointing the feed at it without uploading again"
+	elif [ "${mode}" = "full" ]; then
 		node "${scripts}/uploadPlan.ts" files "${dir}" "${version}" > "${tmp}/files"
 
 		local file key type

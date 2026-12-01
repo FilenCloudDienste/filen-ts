@@ -1,8 +1,9 @@
 # Stages, pauses, rolls back or promotes the published desktop update feed by rewriting only the R2 pointer
 # (desktop/current.json): no GitHub release asset changes and no manifest or artifact upload. Every mode takes the
-# version's manifests from its GitHub release, lets scripts/rollout.ts check them against the live feed and write the
-# new stagingPercentage into local copies, publishes the pointer through scripts/uploadFeed.sh and reads the served
-# manifests back.
+# version's manifests (percentage and pause from its GitHub release, rollback and promote from its stored copies on
+# R2), lets scripts/rollout.ts check them against the live feed and write the new stagingPercentage into local
+# copies, publishes the pointer through scripts/uploadFeed.sh and reads the served manifests back. No mode changes
+# which GitHub release is marked Latest.
 #
 # Modes:
 #   percentage  Offers the live version to the given share of installs (0-100). 0 pauses; raising the percentage
@@ -15,9 +16,10 @@
 #               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
 #               and offers the older one to installs below it.
 #   promote     Points the feed to a newer stable version stored on R2 than the live one, or to any stored version
-#               when no pointer exists yet, with the given percentage or, without one, 100. It finishes a release run
-#               that stopped after uploading its files but before writing the pointer: a re-run of that release
-#               uploads nothing and never moves the pointer.
+#               when no pointer exists yet, with the given percentage or, without one, 100. A release run that stopped
+#               before its pointer write is finished by re-running its failed jobs; promote is the manual way to point
+#               the feed forward, e.g. at a published release left behind after a rollback. GitHub's Latest marker is
+#               not changed: set it with `gh release edit filen-desktop@<version> --latest`.
 #
 # Secrets (names only; values live in the repository or organization settings): R2_ACCESS_KEY_ID,
 # R2_SECRET_ACCESS_KEY and CLOUDFLARE_ACCOUNT_ID, the R2 API token (S3 access key pair) allowed to write the releases
@@ -126,8 +128,17 @@ jobs:
           node-version: 24
           # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
           package-manager-cache: false
+      # percentage and pause take the live version's manifests from its GitHub release. rollback and promote take the
+      # target's stored copies from R2 through the Worker's versioned route, checked against its stored SHA256SUMS:
+      # exactly what the pointer will serve, whatever state the GitHub release is in.
       - name: Download the version's manifests
-        run: gh release download "filen-desktop@${VERSION}" --pattern 'latest*.yml' --dir manifests
+        run: |
+          set -euo pipefail
+          if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then
+            node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"
+          else
+            gh release download "filen-desktop@${VERSION}" --pattern 'latest*.yml' --dir manifests
+          fi
       # Refuses unless the live feed allows the mode (percentage and pause: the version is live and the manifests match
       # it; rollback: the live version is newer; promote: the live version is older, or the feed serves none), then
       # writes the new stagingPercentage into the local copies.

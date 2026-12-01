@@ -7,7 +7,10 @@
 # scripts/uploadFeed.sh (artifacts, manifests, SHA256SUMS, then the current.json pointer), at 100 % ->
 # releases.filen.io read back (feed and SHA256SUMS) -> the GitHub release made public. A failure at any step leaves
 # the feed untouched. A tag older than the live version uploads its files to R2 and leaves the pointer on the newer
-# one; a re-run of a version already on R2 uploads nothing and leaves the pointer as it is. Staging, pausing and rolling back a published release is rollout-desktop.yml's job.
+# one. A re-run of a version already on R2 uploads nothing; it points the feed at the version only when its GitHub
+# release was never published (a run that stopped before its pointer write) and no newer version is live, and
+# otherwise leaves the pointer as it is. Staging, pausing, rolling back and promoting a published release is
+# rollout-desktop.yml's job.
 # The 3.x feed is maintained by hand outside CI.
 #
 # Secrets (names only; values live in the repository or organization settings):
@@ -597,6 +600,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # Recorded before this run touches the release. A run that stopped before its pointer write leaves a draft; a
+      # published release whose version is stored on R2 but not live was rolled back, and its pointer must stay.
+      - name: Check whether the GitHub release is already published
+        id: release
+        run: |
+          set -euo pipefail
+          errors="${RUNNER_TEMP}/release-view.err"
+          published=false
+          if isDraft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft 2> "${errors}")"; then
+            if [ "${isDraft}" = "false" ]; then
+              published=true
+            fi
+          elif ! grep -q 'release not found' "${errors}"; then
+            cat "${errors}" >&2
+            exit 1
+          fi
+          echo "published=${published}" >> "${GITHUB_OUTPUT}"
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -642,16 +662,24 @@ jobs:
           diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
             <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
       # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests, then the pointer. A
-      # re-run (the version already on R2) uploads nothing and never moves the pointer, so a rollout's staging or a
-      # rollback survives it; a tag older than the live version uploads its files and leaves the pointer. Output
-      # pointer: written (it now names this version), live (a re-run of the live version) or left.
+      # re-run (the version already on R2) uploads nothing. It keeps or leaves the pointer, so a rollout's staging or a
+      # rollback survives it, unless the release was never published (--resume) and no newer version is live: then it
+      # finishes the stopped run by writing the pointer. A tag older than the live version uploads its files and leaves
+      # the pointer. Output pointer: written (it now names this version), live (a re-run of the live version) or left.
       - name: Upload to the feed
         id: feed
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: bash packages/filen-desktop/scripts/uploadFeed.sh release "${GITHUB_REF_NAME#filen-desktop@}"
+          PUBLISHED: ${{ steps.release.outputs.published }}
+        run: |
+          set -euo pipefail
+          args=(release "${GITHUB_REF_NAME#filen-desktop@}")
+          if [ "${PUBLISHED}" = "false" ]; then
+            args+=(--resume)
+          fi
+          bash packages/filen-desktop/scripts/uploadFeed.sh "${args[@]}"
       # Reads the feed back as an installed client does, once this run has pointed it at the version. Otherwise the
       # served manifests may carry a rollout's staging or name another version, and the next step reads back the
       # version's own stored copies instead.

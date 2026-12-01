@@ -49,15 +49,26 @@ CI runs all four. A tag `filen-releases@<version>` matching `package.json`'s `ve
 
 ## Rollback
 
-Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and be older than the live one. The pointer then names it, with the staging its GitHub-release manifests carry. It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
+Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and be older than the live one. The manifests are read from the version's stored copies on R2 (`/desktop/releases/<version>/`, checked against its stored `SHA256SUMS`), so the GitHub release's state does not matter. The pointer then names it, with the staging its manifests carry (100 unless a percentage is given). It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
 
 ## Promote
 
-Dispatch `rollout-desktop.yml` with `mode: promote` and a newer `version`. The version must be stable, exist on R2 and be newer than the live one, or no pointer may exist yet. The pointer then names it, with the given percentage or, without one, the staging its GitHub-release manifests carry. This finishes a release run that stopped after uploading its files but before writing the pointer.
+Dispatch `rollout-desktop.yml` with `mode: promote` and a newer `version`. The version must be stable, exist on R2 and be newer than the live one, or no pointer may exist yet. Its manifests come from its stored copies on R2, as for a rollback. The pointer then names it, with the given percentage or, without one, 100. Promote is the manual way to point the feed forward, for example at a published release left behind by a rollback; a run that stopped before its pointer write recovers by itself (below).
+
+Promote does not change which GitHub release is marked Latest. Afterwards run `gh release edit filen-desktop@<version> --latest`.
 
 ## Re-run recovery
 
-A desktop release re-run whose version is already on R2 (`desktop/releases/<version>/latest.yml` exists) uploads nothing and never moves the pointer, so a rollout's staging or a rollback survives it. It reads the version's own stored copies back (or the served feed when it does write the pointer) and finishes the GitHub release, marked Latest only when the pointer names it. A run that stopped before its pointer write is finished with `mode: promote`.
+Recover a failed desktop release with **Re-run failed jobs**, never "Re-run all jobs" or a re-pushed tag: a rebuild signs new bytes that differ from the immutable copies already on R2, so the read-back fails (safely, before the release is made public) and the GitHub release no longer matches R2.
+
+A re-run whose version is already on R2 (`desktop/releases/<version>/latest.yml` exists; it is uploaded last of the version's objects) uploads nothing:
+
+- The version is live: the pointer is kept, with any staging a rollout set.
+- A newer version is live: the pointer is left.
+- An older version is live and the GitHub release was already published, as after a rollback: the pointer is left, with a warning naming `mode: promote`.
+- An older version is live and the GitHub release is still a draft, or no pointer exists: a run that stopped before its pointer write. The stored `SHA256SUMS` must equal the run's, and the pointer is then written.
+
+It reads the served feed back when it wrote the pointer and the version's own stored copies otherwise, then finishes the GitHub release, marked Latest only when the pointer names it.
 
 ## Legacy 3.x feed
 
