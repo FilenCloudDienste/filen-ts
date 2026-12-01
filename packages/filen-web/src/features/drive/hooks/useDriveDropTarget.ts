@@ -223,7 +223,7 @@ export function useDriveDropTarget({
 	function attach(element: Element | null): void {
 		const registered = registeredRef.current
 
-		if (registered !== null && registered.element === element) {
+		if (registered?.element === element) {
 			return
 		}
 

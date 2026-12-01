@@ -59,7 +59,7 @@ function hostPool(create: () => Worker) {
 
 		if (held === null || held.broken) {
 			// A broken worker nothing uses any more goes now; one still in use goes with its last user.
-			if (held !== null && held.users === 0) {
+			if (held?.users === 0) {
 				held.host.dispose()
 			}
 

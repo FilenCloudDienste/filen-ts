@@ -257,10 +257,10 @@ export function createLinkedSearch(listRecursive: ListLinkedRecursive) {
 		}
 
 		const scope = request.dirUuid
-		const last = source.last !== null && source.last.scope === scope ? source.last : null
+		const last = source.last?.scope === scope ? source.last : null
 		let matches: Match[]
 
-		if (last !== null && last.key === key && last.sort === request.sort) {
+		if (last?.key === key && last.sort === request.sort) {
 			matches = last.matches
 		} else if (last !== null && key.includes(last.key)) {
 			// A narrower query: its matches are among the last one's, already in their order when the sort stays.

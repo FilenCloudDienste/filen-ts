@@ -208,7 +208,7 @@ function ModelScene({
 	const owned = worker.status === "ready" ? worker.owned : null
 	const generation = worker.status === "ready" ? worker.generation : 0
 	const [state, setState] = useState<{ owner: object; scene: SceneLoad | null } | null>(null)
-	const scene = state !== null && state.owner === owned ? state.scene : null
+	const scene = state?.owner === owned ? state.scene : null
 	const [info, setInfo] = useState(false)
 	const [wireframe, setWireframe] = useState(false)
 	const [playing, setPlaying] = useState<number | null>(null)

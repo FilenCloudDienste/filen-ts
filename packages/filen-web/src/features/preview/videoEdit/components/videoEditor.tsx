@@ -252,7 +252,7 @@ export function VideoEditor(props: VideoEditorProps) {
 	const dirty = !isIdentityVideoRecipe(recipe, duration)
 	// The plan for the recipe on screen, or that it is still being worked out (or failed to be): a save never runs on
 	// an older recipe's plan.
-	const planCurrent = planned !== null && planned.recipe === recipe && planned.attempt === planAttempt
+	const planCurrent = planned?.recipe === recipe && planned.attempt === planAttempt
 	const planState: PlanState = !planCurrent
 		? { status: "planning" }
 		: planned.result === "failed"

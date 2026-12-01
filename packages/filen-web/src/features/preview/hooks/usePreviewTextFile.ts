@@ -55,7 +55,7 @@ export function usePreviewTextFile(
 	// The detector's guess for these bytes (undefined: not asked yet; null: no guess).
 	const [guess, setGuess] = useState<{ bytes: Uint8Array; label: string | null } | null>(null)
 	const bytes = result.status === "success" ? result.bytes : null
-	const known = guess !== null && guess.bytes === bytes ? guess.label : undefined
+	const known = guess?.bytes === bytes ? guess.label : undefined
 	const notText = bytes !== null && !looksLikeText(bytes)
 	const shown = bytes !== null && (!notText || shownAnyway)
 	// A chosen codepage, else the one this version is known to be in; else Unicode, else the detector's guess. Each

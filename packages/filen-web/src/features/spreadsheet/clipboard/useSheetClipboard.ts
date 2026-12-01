@@ -172,7 +172,7 @@ export function useSheetClipboard({
 		function focusedGrid(): boolean {
 			const active = document.activeElement
 
-			return active !== null && active.getAttribute("role") === "grid" && container.current?.contains(active) === true
+			return active?.getAttribute("role") === "grid" && container.current?.contains(active) === true
 		}
 
 		function listener(event: ClipboardEvent): void {

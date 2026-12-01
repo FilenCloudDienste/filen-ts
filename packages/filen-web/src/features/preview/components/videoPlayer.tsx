@@ -136,7 +136,7 @@ function useSeekCoalescer(video: HTMLVideoElement | null): {
 	function seeksFor(element: HTMLVideoElement): SeekCoalescer {
 		const existing = coalescerRef.current
 
-		if (existing !== null && existing.element === element) {
+		if (existing?.element === element) {
 			return existing.seeks
 		}
 

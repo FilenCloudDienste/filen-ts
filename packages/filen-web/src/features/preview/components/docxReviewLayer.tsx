@@ -656,7 +656,7 @@ export function DocxReviewLayer({
 	const aside = layout.frames.length > 0 && room >= MIN_BALLOON_WIDTH
 	const balloonWidth = Math.min(MAX_BALLOON_WIDTH, room)
 	// A balloon picked stays active until the caret moves to another thread.
-	const activeKey = picked !== null && picked.caret === caretThread ? picked.key : caretThread === null ? null : `c:${caretThread}`
+	const activeKey = picked?.caret === caretThread ? picked.key : caretThread === null ? null : `c:${caretThread}`
 	const activeThread = activeKey?.startsWith("c:") === true ? activeKey.slice(2) : null
 
 	useEffect(() => {

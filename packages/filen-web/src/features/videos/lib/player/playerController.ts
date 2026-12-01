@@ -576,7 +576,7 @@ export class PlayerController {
 		if (picked !== null && picked >= 0 && picked < probe.audio.length) {
 			audioIndex = picked
 			this.chosenAudio = { key: target.key, part, index: picked, lang: probe.audio[picked]?.lang ?? null }
-		} else if (chosen !== null && chosen.part === part && chosen.index < probe.audio.length) {
+		} else if (chosen?.part === part && chosen.index < probe.audio.length) {
 			audioIndex = chosen.index
 		} else {
 			audioIndex = defaultAudioIndex({

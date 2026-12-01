@@ -96,7 +96,7 @@ export function docxEditDocumentReader(editor: PagedEditor): UnitReader {
 				}
 			}
 
-			if (span !== null && span.to === pages && !editor.settled) {
+			if (span?.to === pages && !editor.settled) {
 				builder.truncate()
 			}
 

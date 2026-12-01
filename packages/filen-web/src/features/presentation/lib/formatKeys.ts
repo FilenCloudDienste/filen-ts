@@ -31,7 +31,7 @@ export function onFormatKey(
 	// A field on the slide other than the body (a prompt's input) keeps its own paste as plain text.
 	const field = event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
 
-	if (field !== null && field.closest("[data-fo-text-editor]") === null) return false
+	if (field?.closest("[data-fo-text-editor]") === null) return false
 
 	const host: FormatPainterHost = { session: editor.session, text, targets: painterTargets(editor), command: op => editor.command(op) }
 	const painter = formatPainterOf(text)

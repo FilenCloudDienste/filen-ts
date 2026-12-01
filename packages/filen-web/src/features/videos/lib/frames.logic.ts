@@ -57,11 +57,11 @@ export function missIsSettled(reason: FrameMiss, maxReads: number): boolean {
 
 // A hint of this recipe that says no frame can be made.
 export function isSettledMiss(hint: FrameHint | null): boolean {
-	return hint !== null && hint.recipe === FRAME_RECIPE_VERSION && hint.key === null
+	return hint?.recipe === FRAME_RECIPE_VERSION && hint.key === null
 }
 
 export function usableKey(hint: FrameHint | null): FrameKey | null {
-	return hint !== null && hint.recipe === FRAME_RECIPE_VERSION ? hint.key : null
+	return hint?.recipe === FRAME_RECIPE_VERSION ? hint.key : null
 }
 
 // Frames come only from files whose keyframes can be found without scanning: MP4/MOV with sample tables,

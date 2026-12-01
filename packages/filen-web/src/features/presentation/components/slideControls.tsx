@@ -269,7 +269,7 @@ export function SectionMenu() {
 	const scope = usePresentationEditor()
 
 	// Sections are a PresentationML feature: an OpenDocument presentation has none.
-	if (scope === undefined || scope.editor.document.info?.format !== "pptx") return null
+	if (scope?.editor.document.info?.format !== "pptx") return null
 
 	return (
 		<DropdownMenu>

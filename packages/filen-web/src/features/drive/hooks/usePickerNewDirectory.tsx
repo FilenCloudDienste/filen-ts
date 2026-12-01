@@ -90,7 +90,7 @@ export function usePickerNewDirectory({ picker, available, disabled }: UsePicker
 	}
 
 	const offered = available && isOnline
-	const shown = offered && draft !== null && draft.parentUuid === targetUuid ? draft : null
+	const shown = offered && draft?.parentUuid === targetUuid ? draft : null
 
 	async function submit(current: PickerNewDirectoryDraft): Promise<void> {
 		if (current.pending || listingQuery.data === undefined) {

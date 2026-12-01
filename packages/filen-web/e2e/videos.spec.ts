@@ -95,7 +95,7 @@ async function expectPlayingPast(video: Locator, sinceSec: number): Promise<Vide
 			async () => {
 				const state = await videoState(video)
 
-				return state !== null && state.error === null && !state.paused && state.readyState >= 2 && state.time > sinceSec
+				return state?.error === null && !state.paused && state.readyState >= 2 && state.time > sinceSec
 			},
 			{ timeout: PLAYBACK_TIMEOUT_MS }
 		)

@@ -224,7 +224,7 @@ function GeoPlot({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Array
 	const owned = worker.status === "ready" ? worker.owned : null
 	const generation = worker.status === "ready" ? worker.generation : 0
 	const [state, setState] = useState<{ owner: object; load: LoadState } | null>(null)
-	const load = state !== null && state.owner === owned ? state.load : { status: "loading" as const }
+	const load = state?.owner === owned ? state.load : { status: "loading" as const }
 	const [colors] = useState(() => palette(dark))
 
 	useEffect(() => {

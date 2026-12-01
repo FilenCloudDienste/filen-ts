@@ -112,8 +112,7 @@ export class GopDecoder<P extends PacketLike> {
 		}
 
 		const continuing =
-			this.decoder !== null &&
-			this.decoder.state === "configured" &&
+			this.decoder?.state === "configured" &&
 			this.failure === null &&
 			!this.ended &&
 			!this.dropped &&
@@ -139,7 +138,7 @@ export class GopDecoder<P extends PacketLike> {
 		}
 
 		const decoder =
-			this.decoder !== null && this.decoder.state === "configured" && this.failure === null && this.ended && this.gop === null
+			this.decoder?.state === "configured" && this.failure === null && this.ended && this.gop === null
 				? this.decoder
 				: this.restart(null)
 

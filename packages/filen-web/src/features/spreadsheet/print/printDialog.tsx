@@ -225,9 +225,9 @@ export function SheetPrintDialog({ active, grid, model, kind, name, canSave, run
 
 	const shown = Math.min(index, Math.max(0, pages - 1))
 	// The page on show, once drawn for the pages laid out now.
-	const current = preview !== null && preview.printed === printed && preview.index === shown ? preview : null
+	const current = preview?.printed === printed && preview.index === shown ? preview : null
 	const svg = current?.svg ?? null
-	const tooLarge = current !== null && current.svg === null
+	const tooLarge = current?.svg === null
 
 	useEffect(() => {
 		if (printed === null || pages === 0) {

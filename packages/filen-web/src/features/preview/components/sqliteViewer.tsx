@@ -558,7 +558,7 @@ function TableView({
 		}
 	}, [browsable, database, index, base, active.row, active.col])
 
-	const shown = cell !== null && cell.base === base && cell.row === active.row && cell.col === active.col ? cell.value : null
+	const shown = cell?.base === base && cell.row === active.row && cell.col === active.col ? cell.value : null
 
 	const goTo = (row: number): void => {
 		const target = goToRow(row, base, SQLITE_WINDOW_ROWS, counted)

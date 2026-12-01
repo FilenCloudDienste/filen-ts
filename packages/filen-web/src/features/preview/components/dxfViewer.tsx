@@ -92,7 +92,7 @@ function DxfDrawing({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Ar
 	const owned = worker.status === "ready" ? worker.owned : null
 	const generation = worker.status === "ready" ? worker.generation : 0
 	const [state, setState] = useState<{ owner: object; load: DxfLoad } | null>(null)
-	const load = state !== null && state.owner === owned ? state.load : null
+	const load = state?.owner === owned ? state.load : null
 	// The background starts with the app's theme; the toolbar flips it.
 	const [dark, setDark] = useState(() => resolveTheme(theme) === "dark")
 	const [panel, setPanel] = useState<boolean | null>(null)

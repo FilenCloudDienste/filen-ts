@@ -416,7 +416,7 @@ class FlvInputFormat extends InputFormat {
 	public override async _getMatchPosition(input: Input): Promise<number | null> {
 		const head = await readAt(input, 0, 9)
 
-		return head !== null && head[0] === 0x46 && head[1] === 0x4c && head[2] === 0x56 && head[3] === 1 ? 0 : null
+		return head?.[0] === 0x46 && head[1] === 0x4c && head[2] === 0x56 && head[3] === 1 ? 0 : null
 	}
 
 	public override _createDemuxer(input: Input): PacketDemuxer {

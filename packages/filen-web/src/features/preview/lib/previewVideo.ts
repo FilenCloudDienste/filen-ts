@@ -388,7 +388,7 @@ export class PreviewVideo {
 	}
 
 	private whenVisible(): Promise<void> {
-		const hidden = this.options.deps.hidden ?? (() => typeof document !== "undefined" && document.hidden)
+		const hidden = this.options.deps.hidden ?? (() => "document" in globalThis && document.hidden)
 
 		if (!hidden()) {
 			return Promise.resolve()
@@ -674,7 +674,7 @@ export class PreviewVideo {
 	// worker). A hidden page's clock starts over.
 	private watchForStall(video: HTMLVideoElement, url: string): void {
 		const now = this.options.deps.now ?? (() => performance.now())
-		const hidden = this.options.deps.hidden ?? (() => typeof document !== "undefined" && document.hidden)
+		const hidden = this.options.deps.hidden ?? (() => "document" in globalThis && document.hidden)
 		let progressAt = now()
 		let progressTime = -1
 		let checking = false

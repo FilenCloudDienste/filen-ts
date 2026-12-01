@@ -288,7 +288,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 		const built = linesBuilt.current
 
-		if (built !== null && built.items === items && built.space === space) return built.lines
+		if (built?.items === items && built.space === space) return built.lines
 
 		const lines = textLines(items, space)
 

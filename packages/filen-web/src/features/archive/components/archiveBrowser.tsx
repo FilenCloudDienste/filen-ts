@@ -535,7 +535,7 @@ function ArchiveLevelBrowser({ source, deps, extractable, active, outer, revisit
 		const last = indices.at(-1) ?? -1
 		const step = marqueeStep.current
 
-		if (step !== null && step.rows === rows && step.preset === preset && step.first === first && step.last === last) {
+		if (step?.rows === rows && step.preset === preset && step.first === first && step.last === last) {
 			return step.result
 		}
 

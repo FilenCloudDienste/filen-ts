@@ -289,7 +289,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const upNext = upNextStored.key === targetKey ? upNextStored : upNextFor(targetKey ?? "")
 	const skipPrompt = skipState.epoch === snap.epoch ? skipState.segment : null
 	const storedDelaySeconds = target === null ? 0 : (doc.items[itemKey(target.key)]?.o?.subMs ?? 0) / 1000
-	const delay = delayOverride !== null && delayOverride.key === targetKey ? delayOverride.seconds : storedDelaySeconds
+	const delay = delayOverride?.key === targetKey ? delayOverride.seconds : storedDelaySeconds
 	const resumePill = snap.resumedAt !== null && pillHiddenEpoch !== snap.epoch
 	const display = target === null ? "" : titleLine(t, target, versions)
 	const nextFile = next?.parts[0]?.file ?? null

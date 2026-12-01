@@ -126,7 +126,7 @@ export function useArchiveSearch(snapshot: ListingSnapshot, scopeDir: number, qu
 		run.current?.refresh()
 	}, [snapshot])
 
-	const shown = result !== null && result.store === store && result.scopeDir === scopeDir ? result : null
+	const shown = result?.store === store && result.scopeDir === scopeDir ? result : null
 
 	return { shown, pending: trimmed !== "" && shown?.query !== trimmed }
 }

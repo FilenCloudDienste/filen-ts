@@ -131,7 +131,7 @@ function readRate(media: HTMLMediaElement): number {
 }
 
 function readPictureInPicture(media: HTMLMediaElement): boolean {
-	return typeof document !== "undefined" && document.pictureInPictureElement === media
+	return "document" in globalThis && document.pictureInPictureElement === media
 }
 
 const CURRENT_TIME = mediaValue(TIME_EVENTS, readCurrentTime)

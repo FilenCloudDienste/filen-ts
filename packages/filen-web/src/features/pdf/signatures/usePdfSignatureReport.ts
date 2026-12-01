@@ -38,7 +38,7 @@ export function usePdfSignatureReport(
 		}
 
 		void loadPdfSignatureFields(document).then(fields => {
-			if (fields !== null && fields.length === 0) {
+			if (fields?.length === 0) {
 				settle({ status: "none" })
 
 				return
@@ -68,7 +68,7 @@ export function usePdfSignatureReport(
 		}
 	}, [document, verify, attempt])
 
-	const current = checked !== null && checked.document === document && checked.attempt === attempt ? checked.check : null
+	const current = checked?.document === document && checked.attempt === attempt ? checked.check : null
 
 	return {
 		// Nothing shows until pdf.js has found signatures: most documents have none.

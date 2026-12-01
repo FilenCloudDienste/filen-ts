@@ -94,7 +94,7 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 	const shown = press !== null && closed !== press ? press : null
 	const open = shown !== null && control !== null && (shown.hit.part !== "checkbox" || why !== null)
 	const enabled = snapshot?.enabled
-	const date = typed !== null && typed.press === press ? typed.date : ""
+	const date = typed?.press === press ? typed.date : ""
 	const close = (): void => {
 		setClosed(press)
 		onPressDone()

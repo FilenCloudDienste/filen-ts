@@ -2205,8 +2205,7 @@ export class WatchStateEngine {
 		try {
 			const live =
 				!pruneDue &&
-				confirmed !== null &&
-				confirmed.epoch === epoch &&
+				confirmed?.epoch === epoch &&
 				confirmed.file.uuid === head.u &&
 				confirmed.file.stableUUID === stable &&
 				this.currentUuid === head.u &&

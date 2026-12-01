@@ -59,7 +59,7 @@ function useRailProps(surface: PdfPagesSurfaceValue): Omit<PdfPagesRailProps, "l
 	const count = document.numPages
 
 	// Ids follow the document's page count; pages a change redrew (the editor's revision shown) get new thumbnails.
-	const touched = snapshot !== null && snapshot.document === document ? snapshot.touched : null
+	const touched = snapshot?.document === document ? snapshot.touched : null
 
 	useEffect(() => {
 		controller.sync(count)

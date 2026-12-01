@@ -261,7 +261,7 @@ function LinkDialog({ editor, snapshot, enabled, run, close }: DialogProps) {
 			.map(bookmark => ({ value: `${BOOKMARK_PLACE}${bookmark.name}`, label: bookmark.name }))
 
 		// A link to a place has an anchor alone; a web link's anchor is the location inside its target.
-		const anchor = link !== null && link.target === null ? linkAnchor : null
+		const anchor = link?.target === null ? linkAnchor : null
 		const initial =
 			anchor === null
 				? (headings[0]?.value ?? bookmarks[0]?.value ?? "")
@@ -270,14 +270,14 @@ function LinkDialog({ editor, snapshot, enabled, run, close }: DialogProps) {
 		return { headings, bookmarks, initial }
 	})
 	const [showText] = useState(() => link !== null || editor.selection().empty)
-	const [kind, setKind] = useState(link !== null && link.target === null && linkAnchor !== null ? "place" : "web")
+	const [kind, setKind] = useState(link?.target === null && linkAnchor !== null ? "place" : "web")
 	const [text, setText] = useState(link?.text ?? "")
 	const [address, setAddress] = useState(link?.target ?? "")
 	const [place, setPlace] = useState(places.initial)
 	// The link's own target, while its address is untouched, goes back verbatim (a relative path or an app's scheme is
 	// never read as a typed web address), with its anchor (the location inside it, as the file holds it); a new
 	// address goes only to the web, email or a phone.
-	const untouched = link !== null && link.target !== null && address === link.target
+	const untouched = address === link?.target
 	const target = untouched ? link.target : linkTarget(address)
 	const refusal = target === null ? undefined : linkTargetRefusal(target, link?.target)
 	const shownText = showText && text.trim() !== "" ? text : undefined

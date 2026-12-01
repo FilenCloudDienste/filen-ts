@@ -402,7 +402,7 @@ export class PdfAnnotationStore {
 	inkTarget(page: number, revision: number): number | null {
 		const ink = this.ink
 
-		return ink !== null && ink.page === page && ink.revision === revision ? ink.id : null
+		return ink?.page === page && ink.revision === revision ? ink.id : null
 	}
 
 	setInk(ink: { readonly page: number; readonly id: number; readonly revision: number } | null): void {

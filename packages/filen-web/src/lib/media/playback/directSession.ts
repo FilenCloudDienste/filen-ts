@@ -93,7 +93,7 @@ class DirectSession implements PlaybackSession {
 		this.source = params.source
 		this.callbacks = params.callbacks
 		this.now = params.now ?? (() => performance.now())
-		this.hidden = params.hidden ?? (() => typeof document !== "undefined" && document.hidden)
+		this.hidden = params.hidden ?? (() => "document" in globalThis && document.hidden)
 		this.audioIndex = params.audioIndex
 		this.pendingSeek = params.startTime > 0 ? params.startTime : null
 	}

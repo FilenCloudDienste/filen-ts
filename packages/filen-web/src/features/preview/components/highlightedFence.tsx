@@ -100,7 +100,7 @@ export function HighlightedFence({ language, text, className }: { language: stri
 	// The text this fence has charged its budget for, held until it charges for another or unmounts.
 	const charged = useRef<{ budget: FenceBudget; text: string } | null>(null)
 	const id = codeLanguageIdFor(language)
-	const current = highlight !== null && highlight.text === text && highlight.id === id ? highlight : null
+	const current = highlight?.text === text && highlight.id === id ? highlight : null
 
 	useEffect(() => {
 		if (!near || id === null || budget === null || current !== null) {
@@ -109,7 +109,7 @@ export function HighlightedFence({ language, text, className }: { language: stri
 
 		return enqueue(() => {
 			const held = charged.current
-			const holds = held !== null && held.budget === budget && held.text === text
+			const holds = held?.budget === budget && held.text === text
 			const taken = !holds && takeReleasedCharge(budget, text)
 			const lines = text.split("\n").length
 

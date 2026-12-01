@@ -97,7 +97,7 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 	// The session is the only source of truth for what records here: one claimed by another list reads as "not
 	// recording here".
 	const mine = session?.owner === owner ? session : null
-	const searchingKeys = mine !== null && mine.actionId === null
+	const searchingKeys = mine?.actionId === null
 	const recordingAction = mine?.actionId ?? null
 	const recordingKey = recordingAction === null ? null : `${recordingAction}:${String(mine?.slot ?? "add")}`
 	// The recorder's key set outlives the session that filled it, so what it MEANS is decided in one place

@@ -167,7 +167,7 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 	const opened = draft?.opened ?? null
 	const latex = draft?.latex ?? ""
 	const display = draft?.display ?? false
-	const error = checked !== null && checked.opened === opened ? checked.error : null
+	const error = checked?.opened === opened ? checked.error : null
 	const update = (change: (draft: Draft) => Draft): void => {
 		if (asked.form !== null) {
 			asked.setForm(change)
@@ -180,7 +180,7 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 	}
 
 	// Taken while rendering, told done (and the equation selected) after.
-	if (press !== null && press.hit.kind === "equation" && taken.press !== press) {
+	if (press?.hit.kind === "equation" && taken.press !== press) {
 		const found = equationLatex(editor.session, press.hit.pos)
 
 		// An equation pressed takes the popover from Insert / Edit equation's form.
@@ -255,9 +255,7 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 
 			preview.replaceChildren(...(painted === undefined ? [] : [painted]))
 			setChecked(previous =>
-				previous !== null && previous.opened === opened && sameError(previous.error, shown.error)
-					? previous
-					: { opened, error: shown.error }
+				previous?.opened === opened && sameError(previous.error, shown.error) ? previous : { opened, error: shown.error }
 			)
 		})
 

@@ -809,7 +809,7 @@ async function openAvi(input: Input): Promise<ContainerReader> {
 			// The BITMAPINFOHEADER's size counts the extra data after its 40 bytes.
 			const biSize = uint32le(strf, 0)
 			const extradata = strf.length > 40 ? strf.subarray(40, biSize > 40 ? Math.min(biSize, strf.length) : strf.length) : null
-			const avcC = extradata !== null && extradata[0] === 1 ? extradata : null
+			const avcC = extradata?.[0] === 1 ? extradata : null
 
 			if (stream.video.codec === "h264") {
 				// The parameter sets: in an avcC after the BITMAPINFOHEADER, Annex B there, or in the first picture.

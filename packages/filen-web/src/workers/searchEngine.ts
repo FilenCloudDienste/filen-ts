@@ -772,7 +772,7 @@ export function createSearchEngine() {
 			if (handle !== null && shared === handle && !isShutDown(client)) {
 				// Stopped while the index was still being built: the user's Stop ends that build too, unless the
 				// user's own search may stand on it.
-				const building = resyncSeenAt !== null || (cold !== null && resyncEpoch === cold.epoch)
+				const building = resyncSeenAt !== null || resyncEpoch === cold?.epoch
 
 				if (isCancelled(token) && building) {
 					release()
@@ -820,7 +820,7 @@ export function createSearchEngine() {
 		}
 
 		// Our own resync has not been heard of yet.
-		const pending = () => cold !== null && resyncEpoch === cold.epoch
+		const pending = () => resyncEpoch === cold?.epoch
 
 		// Resolves true once still, false at the deadline, when stopped, or when the index stays unconfirmed (a
 		// resync went silent, never began, or did not converge).

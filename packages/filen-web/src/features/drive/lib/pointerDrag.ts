@@ -134,7 +134,7 @@ export function pointerDragChip(): HTMLCanvasElement | null {
 // The drag under way still has its button down as far as the page knows: false once a move said none, while its
 // pointerup may still follow (no hand-off then).
 export function pointerDragHeld(): boolean {
-	return session !== null && session.release === null
+	return session?.release === null
 }
 
 // A late refusal of a hand-off: back to the in-app drag, if the drag is still held.

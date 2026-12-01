@@ -169,7 +169,7 @@ export class FragmentIndex {
 		this.first = tableEnd
 		this.next = tableEnd
 
-		if (extendedOffsets !== null && extendedOffsets.length === frames) {
+		if (extendedOffsets?.length === frames) {
 			this.offsets = extendedOffsets
 		} else if (header.length > 0 && header.length === frames * 4) {
 			const table = read(start + ITEM_HEADER_BYTES, header.length)

@@ -248,7 +248,7 @@ async function reserveCopyName(
 	const taken = new Set(await deps.takenNames(parent))
 
 	for (const other of running.values()) {
-		if (other !== entry && other.copy !== null && other.copy.parent === parent) {
+		if (other !== entry && other.copy?.parent === parent) {
 			taken.add(other.copy.name)
 		}
 	}

@@ -226,8 +226,8 @@ class SlideClock {
 	public enter(value: SlideshowSlotValue): void {
 		const slide = this.latest?.value === value ? this.latest : this.current?.value === value ? this.current : null
 
-		if (slide !== null && slide.mountedAt === null) {
-			slide.mountedAt = this.now()
+		if (slide !== null) {
+			slide.mountedAt ??= this.now()
 		}
 
 		this.current = slide

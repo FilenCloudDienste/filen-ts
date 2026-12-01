@@ -883,7 +883,7 @@ class MpegPsInputFormat extends InputFormat {
 	public override async _getMatchPosition(input: Input): Promise<number | null> {
 		const head = await readAt(input, 0, 4)
 
-		return head !== null && head[0] === 0 && head[1] === 0 && head[2] === 1 && head[3] === MPEG_PS_PACK ? 0 : null
+		return head?.[0] === 0 && head[1] === 0 && head[2] === 1 && head[3] === MPEG_PS_PACK ? 0 : null
 	}
 
 	public override _createDemuxer(input: Input): PacketDemuxer {

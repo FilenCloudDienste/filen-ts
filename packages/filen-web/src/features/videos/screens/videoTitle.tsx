@@ -43,7 +43,7 @@ export function VideoTitleScreen({ titleId }: { titleId: string }) {
 	// A Matroska movie without a backdrop image may carry a landscape cover its stored probe located (a local read,
 	// waited for so the header never switches form after it shows).
 	const primary = title?.primary ?? null
-	const coverCheck = title !== null && title.backdrop === null && title.kind === "movie" && title.container === "mkv" ? primary : null
+	const coverCheck = title?.backdrop === null && title.kind === "movie" && title.container === "mkv" ? primary : null
 	const storedCover = useStoredProbesQuery(coverCheck === null ? [] : [coverCheck.uuid])
 	const headerMode =
 		title === null

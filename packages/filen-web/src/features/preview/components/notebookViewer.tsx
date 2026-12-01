@@ -112,7 +112,7 @@ function HtmlOutput({ html }: { html: string }) {
 	const near = useNearViewport(element, HTML_MOUNT_MARGIN)
 	const [cached, setCached] = useState<{ html: string; sanitized: SanitizedHtml } | null>(null)
 	const [height, setHeight] = useState<number | null>(null)
-	const sanitized = cached !== null && cached.html === html ? cached.sanitized : null
+	const sanitized = cached?.html === html ? cached.sanitized : null
 
 	if (near && sanitized === null) {
 		setCached({ html, sanitized: sanitizeEmailHtml(html, () => null) })

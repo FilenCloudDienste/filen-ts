@@ -86,7 +86,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 	const [writeUnlocked, setWriteUnlocked] = useState<{ source: Uint8Array; key: string } | null>(null)
 	const [opened, setOpened] = useState<{ bytes: Uint8Array; writeUnlocked: boolean; state: Opened } | null>(null)
 	const source = bytes.status === "success" ? bytes.bytes : null
-	const unlockedWrite = writeUnlocked !== null && writeUnlocked.source === source && writeUnlocked.key === documentKey
+	const unlockedWrite = writeUnlocked?.source === source && writeUnlocked.key === documentKey
 
 	useEffect(() => {
 		if (source === null) {

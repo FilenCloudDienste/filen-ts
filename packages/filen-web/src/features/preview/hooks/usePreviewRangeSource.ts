@@ -99,5 +99,5 @@ export function usePreviewRangeSource(item: DriveItem, options?: PreviewRangeSou
 		}
 	}, [key, length, access])
 
-	return entry !== null && entry.key === key ? entry.result : { status: "pending" }
+	return entry?.key === key ? entry.result : { status: "pending" }
 }

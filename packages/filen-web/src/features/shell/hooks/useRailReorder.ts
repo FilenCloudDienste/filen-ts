@@ -96,7 +96,7 @@ export function useRailReorder(order: readonly RailEntryId[], onReorder: (next: 
 	}
 
 	function slotProps(index: number): RailSlotProps {
-		const dragging = drag !== null && drag.from === index
+		const dragging = drag?.from === index
 		const to = drag === null ? index : railDropIndex(drag.from, drag.deltaY, drag.pitch, order.length)
 		const offset = drag === null ? 0 : dragging ? drag.deltaY : railShift(index, drag.from, to, drag.pitch)
 

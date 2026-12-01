@@ -88,7 +88,7 @@ export function RemoteFileCompare({ theirs, mine, encoding }: { theirs: DriveIte
 	const result = usePreviewBytes(theirs)
 	const bytes = result.status === "success" ? result.bytes : null
 	const [read, setRead] = useState<{ bytes: Uint8Array; text: string } | null>(null)
-	const text = read !== null && read.bytes === bytes ? read.text : null
+	const text = read?.bytes === bytes ? read.text : null
 
 	useEffect(() => {
 		if (bytes === null) {

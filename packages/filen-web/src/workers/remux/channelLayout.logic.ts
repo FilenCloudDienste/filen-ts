@@ -265,7 +265,7 @@ export function layoutFor(header: readonly Speaker[] | null, channels: number, m
 		return decoded
 	}
 
-	if (header !== null && header.length === channels) {
+	if (header?.length === channels) {
 		return [...header]
 	}
 
