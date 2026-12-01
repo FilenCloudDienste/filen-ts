@@ -627,12 +627,12 @@ describe("React Compiler coverage", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
 
-	// useVirtualizer opts its host out, so each Videos list keeps it in a small child: scroll-driven renders reach only
-	// that child, and each card or row is compiled on its own.
+	// Each Videos list keeps its virtualized rows in a small child: scroll-driven renders reach only that child, and each
+	// card or row is compiled on its own.
 	it.each([
-		["src/features/videos/components/videoGrid.tsx", ["VideoGrid", "GridCard"]],
+		["src/features/videos/components/videoGrid.tsx", ["VideoGrid", "VideoGridRows", "GridCard"]],
 		["src/features/videos/components/player/episodesPanel.tsx", ["EpisodesPanel", "EpisodeRows", "EpisodeRow"]]
-	])("compiles %s, leaving only its rows to the virtualizer", (file, fnNames) => {
+	])("compiles %s and its rows", (file, fnNames) => {
 		const events = compile(file)
 
 		for (const fnName of fnNames) {
@@ -641,17 +641,22 @@ describe("React Compiler coverage", () => {
 			)
 		}
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(file.endsWith("videoGrid.tsx") ? 1 : 0)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 
-	// useVirtualizer opts its host out, so it lives in PhotoGridRows; its scroll-driven renders must not reach PhotoGrid.
-	it("compiles PhotoGrid, leaving only PhotoGridRows to the virtualizer", () => {
+	// The virtualized rows live in PhotoGridRows, so their scroll-driven renders do not reach PhotoGrid; the keyboard's
+	// navigation hook compiles with them.
+	it("compiles PhotoGrid, PhotoGridRows and the grid's navigation", () => {
 		const events = compile("src/features/photos/components/photoGrid.tsx")
 
-		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "PhotoGrid" && (event.memoSlots ?? 0) > 0)).toBe(
-			true
-		)
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		for (const fnName of ["PhotoGrid", "PhotoGridRows"]) {
+			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
+				true
+			)
+		}
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(compile("src/features/photos/hooks/usePhotosGridNav.ts").filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 
 	it("memoizes PhotoGrid's derivations, so a keystroke, selection change or resize skips re-filtering the library", () => {
@@ -802,7 +807,7 @@ it("compiles AssistantTranscript, TranscriptRowContent, which renders every assi
 })
 
 // Videos browsing: every card, row and grid host compiles, so a cursor move or a watch-state change re-renders only
-// what changed; the grid leaves only its rows to the virtualizer.
+// what changed.
 describe("Videos browsing compiles", () => {
 	it.each([
 		["src/features/videos/components/videoCard.tsx", "VideoCard"],
@@ -822,7 +827,7 @@ describe("Videos browsing compiles", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
 
-	it("compiles VideoGrid and its cards, leaving only VideoGridRows to the virtualizer", () => {
+	it("compiles VideoGrid, its rows and its cards", () => {
 		const events = compile("src/features/videos/components/videoGrid.tsx")
 
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "GridCard" && (event.memoSlots ?? 0) > 0)).toBe(
@@ -832,7 +837,7 @@ describe("Videos browsing compiles", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "VideoGrid" && (event.memoSlots ?? 0) > 0)).toBe(
 			true
 		)
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 
 	// The library stays in the SDK worker: the screens only show the rows, pages and results it sends.

@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from "react"
-import { type Virtualizer } from "@tanstack/react-virtual"
+import { type Virtualizer } from "@/lib/virtualList"
 import { driveItemName } from "@filen/shared"
 import { useRovingItemRefs } from "@/features/drive/hooks/useRovingItemRefs"
 import { useListboxTypeAhead } from "@/features/drive/hooks/useListboxTypeAhead"
@@ -64,6 +64,11 @@ export function usePhotosGridNav({ items, timeline, virtualizer, anchorUuid, set
 		return next
 	}
 
+	// Declared before the key handler that calls it: the compiler cannot lower a call to a function declared later.
+	function moveTo(index: number): void {
+		setAnchorUuid(items[moveActive(index)]?.data.uuid ?? null)
+	}
+
 	function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
 		// A tile's menus are portaled out of the grid but stay its React descendants, so a menu item's
 		// key bubbles here too; and the tile's ⋯ trigger owns its own Space (see
@@ -126,10 +131,6 @@ export function usePhotosGridNav({ items, timeline, virtualizer, anchorUuid, set
 
 		setActiveUuid(uuid)
 		setAnchorUuid(uuid)
-	}
-
-	function moveTo(index: number): void {
-		setAnchorUuid(items[moveActive(index)]?.data.uuid ?? null)
 	}
 
 	function resetCursor(): void {

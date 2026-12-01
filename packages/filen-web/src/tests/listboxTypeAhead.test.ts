@@ -5,7 +5,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 import { act, renderHook } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
 import type { Dir, File } from "@filen/sdk-rs"
-import type { Virtualizer } from "@tanstack/react-virtual"
+import type { Virtualizer } from "@/lib/virtualList"
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 

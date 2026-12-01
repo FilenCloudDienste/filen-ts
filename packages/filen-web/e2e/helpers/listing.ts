@@ -336,7 +336,7 @@ export async function openTransfers(page: Page): Promise<void> {
 	}).toPass({ timeout: 30_000 })
 }
 
-// The listing virtualizes its rows (directoryListing.tsx's useVirtualizer, keyed by item uuid) — on a
+// The listing virtualizes its rows (directoryListing.tsx's useDriveVirtualizer, keyed by item uuid) — on a
 // long/shared listing a row sorted well below the fold may not be mounted in the DOM at all, so a
 // locator that depends on finding a SPECIFIC named row can silently miss it. A generously tall
 // viewport makes the scroll container's height exceed any realistic item count's total row height, so

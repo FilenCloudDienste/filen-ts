@@ -1,5 +1,4 @@
 import {
-	useCallback,
 	useDeferredValue,
 	useEffect,
 	useLayoutEffect,
@@ -12,10 +11,10 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 import { useRouter } from "@tanstack/react-router"
-import { defaultRangeExtractor, useVirtualizer, type Range, type Virtualizer } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList, type Virtualizer } from "@/lib/virtualList"
 import { SearchXIcon, SlidersHorizontalIcon, ClapperboardIcon } from "lucide-react"
 import { useElementSize } from "@/lib/useElementSize"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { SearchInput } from "@/features/drive/components/searchInput"
 import { useDebouncedValue } from "@/lib/useDebouncedValue"
 import { log } from "@/lib/log"
@@ -245,7 +244,7 @@ function GridControls({ prefs, rootOptions, showQuality, onChange }: GridControl
 	)
 }
 
-// The grid's virtualizer as its rows component hands it over, for keyboard moves to scroll a row into range. A hook,
+// The grid's engine as its rows component hands it over, for keyboard moves to scroll a row into range. A hook,
 // so the grid never reads the ref while rendering.
 function useRowScroller() {
 	const ref = useRef<Virtualizer<HTMLDivElement, Element> | null>(null)
@@ -591,8 +590,8 @@ interface GridCardProps {
 	onToggleSelect: (id: string, index: number) => void
 }
 
-// Compiled, unlike the virtualizer host around it: builds the card's callbacks from what it is given, so a scroll step,
-// cursor move or selection change leaves every card whose props didn't change as it was.
+// Builds the card's callbacks from what it is given, so a scroll step, cursor move or selection change leaves every card
+// whose props didn't change as it was.
 function GridCard({
 	card,
 	index,
@@ -654,8 +653,8 @@ interface VideoGridRowsProps {
 	onToggleSelect: (id: string, index: number) => void
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range change; split
-// out so VideoGrid compiles. Only the pages holding the rendered rows are fetched from the library's worker; a card
+// Owns the virtualized list, which re-renders it on every range change; split out so those renders stay here rather
+// than reaching VideoGrid. Only the pages holding the rendered rows are fetched from the library's worker; a card
 // whose page hasn't arrived keeps its slot empty. The rows holding the cursor and the focused card stay mounted when
 // scrolled away, so focus never drops (while a cursor move waits for its card, too).
 function VideoGridRows({
@@ -680,36 +679,30 @@ function VideoGridRows({
 	onToggleSelect
 }: VideoGridRowsProps) {
 	const selecting = selection.ids.size > 0
-	// Changing with the layout is what makes the virtualizer re-read row sizes; stable while scrolling.
-	const getRowKey = useCallback((index: number) => `${String(columns)}:${String(rowHeight)}:${String(index)}`, [columns, rowHeight])
 	const activeRow = Math.floor(activeIndex / columns)
 	const focusedRow = Math.floor(focusedIndex / columns)
-	const rangeExtractor = useCallback(
-		(range: Range) => withActiveRow(withActiveRow(defaultRangeExtractor(range), activeRow, range.count), focusedRow, range.count),
-		[activeRow, focusedRow]
-	)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rowCount,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => rowHeight,
 		gap: GRID_GAP,
 		overscan: GRID_OVERSCAN,
-		getItemKey: getRowKey,
-		rangeExtractor
+		// Changing with the layout is what makes the engine re-read row sizes; the same function while scrolling.
+		getItemKey: index => `${String(columns)}:${String(rowHeight)}:${String(index)}`,
+		rangeExtractor: range => withActiveRow(withActiveRow(defaultRangeExtractor(range), activeRow, range.count), focusedRow, range.count)
 	})
 	const restored = useRef(false)
 
 	useLayoutEffect(() => {
-		virtualizerRef.current = virtualizer
+		virtualizerRef.current = list.handle
 
 		return () => {
 			virtualizerRef.current = null
 		}
-	}, [virtualizer, virtualizerRef])
+	}, [list.handle, virtualizerRef])
 
-	const totalSize = virtualizer.getTotalSize()
-	const virtualRows = virtualizer.getVirtualItems()
+	const totalSize = list.totalSize
+	const virtualRows = list.virtualItems
 	const firstCard = (virtualRows[0]?.index ?? 0) * columns
 	const lastCard = Math.min(total, ((virtualRows.at(-1)?.index ?? -1) + 1) * columns) - 1
 	const fetched = useCatalogGridPages(gridQuery, firstCard, lastCard, enabled)
@@ -736,7 +729,7 @@ function VideoGridRows({
 					indices.push(index)
 				}
 
-				// Keyed by index, not by the layout-dependent virtualizer key: a width change resizes the mounted rows
+				// Keyed by index, not by the layout-dependent row key: a width change resizes the mounted rows
 				// rather than remounting every card (and reloading its art).
 				return (
 					<div

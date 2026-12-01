@@ -1,7 +1,6 @@
 import { useState } from "react"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { useElementSize } from "@/lib/useElementSize"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { codePointAt, codePointLabel, type GlyphIndex } from "@/features/preview/components/fontViewer.logic"
 
 const CELL_SIZE = 72
@@ -14,10 +13,9 @@ export function GlyphGrid({ family, glyphs, settings }: { family: string; glyphs
 	const { width } = useElementSize(scrollElement)
 	const columns = Math.max(1, Math.floor(width / CELL_SIZE))
 	const rows = Math.ceil(glyphs.count / columns)
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: rows,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => CELL_SIZE,
 		overscan: OVERSCAN
 	})
@@ -30,9 +28,9 @@ export function GlyphGrid({ family, glyphs, settings }: { family: string; glyphs
 			<div
 				role="list"
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(row => (
+				{list.virtualItems.map(row => (
 					<div
 						key={row.key}
 						className="absolute top-0 left-0 flex w-full"

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, renderHook } from "@testing-library/react"
 import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 import type { File } from "@filen/sdk-rs"
-import type { Virtualizer } from "@tanstack/react-virtual"
+import type { Virtualizer } from "@/lib/virtualList"
 
 // The grid's pure key table is pinned in photosGridNav.test.ts; this file covers the hook that ACTS on
 // it — cursor identity, the anchor/range split between plain and shifted arrows, and the row (never the

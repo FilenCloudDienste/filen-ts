@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { SearchXIcon } from "lucide-react"
 import { useShallow } from "zustand/shallow"
-import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual"
+import { useVirtualList, type Virtualizer } from "@/lib/virtualList"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { useElementSize } from "@/lib/useElementSize"
@@ -51,7 +51,6 @@ import { TimelineScrubber } from "@/features/photos/components/timelineScrubber"
 import { Button } from "@/components/ui/button"
 import { BULK_BAR_MIN_SELECTION } from "@/components/selectionActionBar"
 import { EmptyMessage } from "@/components/emptyMessage"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { ThumbnailRankContext } from "@/features/drive/lib/thumbnailRank"
 import { rowRank } from "@/features/drive/lib/thumbnails.logic"
 import { useWindowBarSlot } from "@/features/shell/lib/windowBarSlot"
@@ -130,8 +129,8 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 	useEffect(() => {
 		setThumbnailVisibleSlots(columns * (Math.ceil(containerHeight / cellSize) + 1))
 	}, [columns, cellSize, containerHeight])
-	// The virtualizer lives in PhotoGridRows, whose scroll-driven renders it keeps to itself; keyboard
-	// navigation reaches it through this ref, set in a layout effect before any key event can land.
+	// The virtualized list lives in PhotoGridRows, whose scroll-driven renders it keeps to itself; keyboard
+	// navigation reaches its engine through this ref, set in a layout effect before any key event can land.
 	const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null)
 	// For ThumbnailRankContext: changes only with the timeline, and reads the visible rows when a slot frees.
 	const rankThumbnail = (index: number) => rowRank(timeline.rowOfItem[index] ?? 0, virtualizerRef.current?.range ?? null)
@@ -626,8 +625,8 @@ interface PhotoGridRowsProps {
 	virtualizerRef: RefObject<Virtualizer<HTMLDivElement, Element> | null>
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range
-// change while scrolling; split out so PhotoGrid itself compiles and those renders stay here.
+// Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
+// stay here rather than reaching PhotoGrid.
 function PhotoGridRows({
 	scrollElement,
 	timeline,
@@ -644,15 +643,10 @@ function PhotoGridRows({
 	rectStore,
 	virtualizerRef
 }: PhotoGridRowsProps) {
-	// Changing with the timeline is what makes the virtualizer re-read row sizes (it re-lays rows only
-	// when its key function changes); stable otherwise, so a scroll frame re-lays nothing.
-	const getRowKey = useCallback((index: number) => timeline.rows[index]?.key ?? index, [timeline])
-
 	// Sizes come from the timeline, never from measuring.
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: timeline.rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: index => {
 			const row = timeline.rows[index]
 
@@ -660,22 +654,24 @@ function PhotoGridRows({
 		},
 		gap: GRID_GAP,
 		overscan: GRID_OVERSCAN,
-		getItemKey: getRowKey
+		// Changing with the timeline is what makes the engine re-read row sizes (it re-lays rows only when its key
+		// function changes); the same function otherwise, so a scroll frame re-lays nothing.
+		getItemKey: index => timeline.rows[index]?.key ?? index
 	})
 
 	useLayoutEffect(() => {
-		virtualizerRef.current = virtualizer
+		virtualizerRef.current = list.handle
 
 		return () => {
 			virtualizerRef.current = null
 		}
-	}, [virtualizer, virtualizerRef])
+	}, [list.handle, virtualizerRef])
 
 	return (
-		<div style={{ position: "relative", width: "100%", height: virtualizer.getTotalSize() }}>
+		<div style={{ position: "relative", width: "100%", height: list.totalSize }}>
 			{/* The FIRST child of the sized wrapper so it shares the tiles' own content-space origin. */}
 			<MarqueeRect store={rectStore} />
-			{virtualizer.getVirtualItems().map(virtualRow => {
+			{list.virtualItems.map(virtualRow => {
 				const row = timeline.rows[virtualRow.index]
 
 				if (row === undefined) {

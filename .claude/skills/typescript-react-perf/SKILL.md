@@ -17,7 +17,7 @@ description: >
 
 ## Libraries already in use
 
-- Long lists: FlashList 2 on mobile (via `VirtualList`; 2.x has no `estimatedItemSize`), `@tanstack/react-virtual` on web. Never `ScrollView` + `.map()` for long lists.
+- Long lists: FlashList 2 on mobile (via `VirtualList`; 2.x has no `estimatedItemSize`), `useVirtualList` on web (`src/lib/virtualList.ts` over `@tanstack/virtual-core`; never `@tanstack/react-virtual`, which the React Compiler skips). Never `ScrollView` + `.map()` for long lists.
 - Mobile touch: gesture-handler based pressables (`PressableOpacity` / `PressableScale`), not core `Touchable*`.
 - Mobile images: expo-image. Mobile styling: uniwind `className`.
 - State: Zustand for UI state, TanStack Query for server data (mobile and web). Never `useEffect` + fetch + `useState`.
