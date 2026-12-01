@@ -110,7 +110,7 @@ mod tests {
         boundary.scratch_mut()[..bytes.len()].copy_from_slice(bytes);
 
         assert_eq!(boundary.guess(len, true), 0);
-        assert!(boundary.output_bytes().is_empty());
+        assert_eq!(boundary.output_bytes(), b"");
     }
 
     #[test]

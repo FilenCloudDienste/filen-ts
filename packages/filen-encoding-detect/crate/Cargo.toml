@@ -2,7 +2,7 @@
 name = "filen-encoding-detect"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 description = "Legacy text encoding detection for the Filen apps (chardetng behind a C ABI for wasm)"
 license = "AGPL-3.0-only"
 repository = "https://github.com/FilenCloudDienste/filen-ts"

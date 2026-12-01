@@ -160,7 +160,7 @@ mod tests {
             Some("hello")
         );
         assert!(speller.suggest("fone", false).iter().any(|s| s == "phone"));
-        assert!(!speller.suggest("wrold", true).is_empty());
+        assert_ne!(speller.suggest("wrold", true), Vec::<String>::new());
         assert!(speller.suggest("hello", false).is_empty() || speller.check("hello"));
     }
 
