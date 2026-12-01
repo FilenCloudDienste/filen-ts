@@ -68,6 +68,24 @@ export function busyDetailKeys(state: BusyState): BusyDetailKey[] {
 	return ["shellBusyDetail"]
 }
 
+// Ends a sentence without a space before the next one (CJK full-width punctuation).
+const FULL_WIDTH_END = /[。！？]$/u
+
+// The confirm's body from its sentences in the current language (`text`). Joined by how each sentence ends, never by the
+// language: a key not translated yet falls back to English on its own. No space after a full-width end (Chinese,
+// Japanese), one space after anything else (Latin scripts, Korean, Thai).
+export function busyDetail(keys: readonly BusyDetailKey[], text: (key: BusyDetailKey) => string): string {
+	let detail = ""
+
+	for (const key of keys) {
+		const sentence = text(key)
+
+		detail = detail === "" ? sentence : FULL_WIDTH_END.test(detail) ? detail + sentence : `${detail} ${sentence}`
+	}
+
+	return detail
+}
+
 // The page's unload guard asks the user, except where shouldConfirmQuit would not either.
 export function unloadGuardAsks(state: { installingUpdate: boolean; sessionEnding: boolean }): boolean {
 	return !state.installingUpdate && !state.sessionEnding

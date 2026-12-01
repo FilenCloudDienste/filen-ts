@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { createCloudFilesHelper, KILL_WAIT_MS } from "../main/fileProvider/cloudFiles/helper.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
 import {
+	busyDetail,
 	busyDetailKeys,
 	createSessionEnd,
 	shouldConfirmQuit,
@@ -94,6 +95,38 @@ describe("busyDetailKeys", () => {
 			"shellBusyCloudFilesUploading",
 			"shellBusyResumes"
 		])
+	})
+})
+
+describe("busyDetail", () => {
+	const english = (key: string): string =>
+		({ shellBusySyncing: "Filen is syncing.", shellBusyMountUploading: "The drive uploads.", shellBusyResumes: "It resumes." })[key] ??
+		key
+
+	it("joins sentences with one space", () => {
+		expect(busyDetail(["shellBusySyncing", "shellBusyMountUploading", "shellBusyResumes"], english)).toBe(
+			"Filen is syncing. The drive uploads. It resumes."
+		)
+		expect(busyDetail(["shellBusyDetail"], () => "Only one.")).toBe("Only one.")
+	})
+
+	it("adds no space after a full-width sentence end, whatever the next sentence's language", () => {
+		const mixed = (key: string): string =>
+			({ shellBusySyncing: "Filen が同期しています。", shellBusyMountUploading: "仍在上传！", shellBusyResumes: "It resumes." })[
+				key
+			] ?? key
+
+		expect(busyDetail(["shellBusySyncing", "shellBusyMountUploading", "shellBusyResumes"], mixed)).toBe(
+			"Filen が同期しています。仍在上传！It resumes."
+		)
+		// English first, a translated sentence after it: a space, as after any other end.
+		expect(busyDetail(["shellBusyResumes", "shellBusySyncing"], mixed)).toBe("It resumes. Filen が同期しています。")
+	})
+
+	it("keeps Thai and Korean sentences apart with a space", () => {
+		const text = (key: string): string => ({ shellBusySyncing: "Filen กำลังซิงค์", shellBusyResumes: "재개됩니다." })[key] ?? key
+
+		expect(busyDetail(["shellBusySyncing", "shellBusyResumes"], text)).toBe("Filen กำลังซิงค์ 재개됩니다.")
 	})
 })
 
