@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parseStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
 
 const manifest = [
 	"version: 4.0.0",
@@ -43,6 +43,15 @@ describe("withStagingPercentage", () => {
 			'stagingPercentage: stagingPercentage must be an integer from 0 to 100, got "101"'
 		)
 		expect(() => withStagingPercentage(manifest, 1.5)).toThrow(/got "1\.5"/)
+	})
+
+	it("writes a full rollout as no key", () => {
+		expect(canonicalStagingPercentage(100)).toBeNull()
+		expect(canonicalStagingPercentage(null)).toBeNull()
+		expect(canonicalStagingPercentage(0)).toBe(0)
+		expect(canonicalStagingPercentage(99)).toBe(99)
+		expect(withStagingPercentage(`stagingPercentage: 10\n${manifest}`, 100)).toBe(manifest)
+		expect(withStagingPercentage(manifest, 100)).toBe(manifest)
 	})
 
 	it("drops a key written anywhere at the top level, never a nested one", () => {
