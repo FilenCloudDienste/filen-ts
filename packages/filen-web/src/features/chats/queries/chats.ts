@@ -1,4 +1,4 @@
-import { CancelledError, focusManager, useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { CancelledError, focusManager, hashKey, useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
@@ -21,8 +21,30 @@ let listRead: { epoch: number; at: number } | null = null
 let listFetchCancels = 0
 
 // listFetchCancels as the latest list read no patch cancelled began under: equal to it once a read begun after the
-// latest such patch (the patch's own re-read of a mounted list) has landed in the cache.
+// latest such patch (the patch's own re-read of a mounted list) has landed in the cache. Set when the read's list
+// lands (below), not when listChats returns: until query-core writes it, the cache still holds what came before.
 let cleanReadCancels: number | null = null
+
+const CHATS_QUERY_HASH = hashKey(CHATS_QUERY_KEY)
+
+// The clean read whose list is about to land: what cleanReadCancels takes once it does.
+let pendingCleanRead: number | null = null
+
+queryClient.getQueryCache().subscribe(event => {
+	// A fetch's own write; a patch (setQueryData) is a manual one.
+	if (
+		pendingCleanRead === null ||
+		event.type !== "updated" ||
+		event.action.type !== "success" ||
+		event.action.manual === true ||
+		event.query.queryHash !== CHATS_QUERY_HASH
+	) {
+		return
+	}
+
+	cleanReadCancels = pendingCleanRead
+	pendingCleanRead = null
+})
 
 export function markChatsListUnsynced(): void {
 	listRead = null
@@ -84,7 +106,7 @@ export async function fetchChats(): Promise<Chat[]> {
 	// reaches the cache and the read can't count as its latest.
 	if (listFetchCancels === cancels) {
 		listRead = epoch !== null && socketLiveSince(epoch) ? { epoch, at } : null
-		cleanReadCancels = cancels
+		pendingCleanRead = cancels
 	}
 
 	return chats
