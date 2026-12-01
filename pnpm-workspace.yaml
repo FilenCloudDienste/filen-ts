@@ -140,6 +140,10 @@ patchedDependencies:
   # RN 0.88 compiles the legacy bridge classes out (RCT_REMOVE_LEGACY_ARCH), which broke the iOS
   # build; guarded or resolved at runtime. Drop once a release supports RN 0.88.
   react-native-ios-utilities@5.2.0: patches/react-native-ios-utilities@5.2.0.patch
+  # A public header pulled in the whole `cxxreact` Clang module, whose ErrorUtils.h needs headers
+  # NitroModules can't see when React Native builds from source, so the iOS build failed. The include
+  # moves to the one .cpp that uses it, as upstream did (margelo/nitro#1520). Drop once a release has it.
+  react-native-nitro-modules@0.37.2: patches/react-native-nitro-modules@0.37.2.patch
   # Android foreground service: an ongoing notification is refreshed instead of restarting the service,
   # and service state clears in onDestroy (ForegroundServiceStartNotAllowed / DidNotStartInTime crashes).
   # Drop once upstream fixes both.
