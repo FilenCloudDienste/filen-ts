@@ -17,6 +17,7 @@ import {
 	useReflowMode
 } from "@/features/preview/components/docxReflow.logic"
 import "@/lib/i18n"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 // Mobile view: on by itself below 600 px of editor width, following width crossings until the user chooses;
 // the ⋯ menu's switch; the surface hands the editor's props and handle to the reflowed view.
@@ -124,7 +125,7 @@ describe("Mobile view commands", () => {
 
 describe("Mobile view surface", () => {
 	it("hands the reflowed view the editor, its handle and what the pages get", () => {
-		const editor = {} as PagedEditor
+		const editor = fakeInstance<PagedEditor>()
 		const document = { status: "ready" } as DocxDocument
 		const handleRef = createRef<DocxEditorHandle>()
 		const onFind = vi.fn()

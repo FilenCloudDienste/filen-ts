@@ -1,5 +1,6 @@
 import { vi } from "vitest"
 import type { PdfToolContext, PdfToolHost } from "@/features/pdf/tools/registry"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 // A tool context for tests that never reach the swap or a save: every member a stub, `overrides` replacing any.
 
@@ -21,7 +22,7 @@ export function fakeToolContext(overrides: Partial<PdfToolContext> = {}): PdfToo
 		finish: vi.fn(),
 		activate: vi.fn(),
 		activeTool: null,
-		swap: {} as PdfToolContext["swap"],
+		swap: fakeInstance<PdfToolContext["swap"]>(),
 		snapshot: null,
 		editable: true,
 		host: fakeToolHost(),

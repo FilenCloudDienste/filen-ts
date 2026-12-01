@@ -1,4 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest"
+import { Schema } from "prosemirror-model"
+import { EditorState } from "prosemirror-state"
 import { RevisionView } from "@filen/office/core/docx"
 import {
 	DOCX_EDITOR_COMMANDS,
@@ -6,7 +8,6 @@ import {
 	NO_REVIEW,
 	NO_VALUES,
 	type DocxEditorSnapshot,
-	type ReplaceAllResult,
 	type StorySearch
 } from "@filen/office/core/docx/edit"
 import {
@@ -731,9 +732,12 @@ describe("context menu and row room for pictures and links", () => {
 	})
 })
 
+// The smallest real document and transaction: the toasts and the story search only pass them along.
+const TEXT_SCHEMA = new Schema({ nodes: { doc: { content: "text*" }, text: {} } })
+
 describe("replaceAllToast", () => {
 	it("counts what Replace all replaced and says why it replaced none", () => {
-		const tr = {} as Extract<ReplaceAllResult, { readonly tr: unknown }>["tr"]
+		const tr = EditorState.create({ schema: TEXT_SCHEMA }).tr
 
 		expect(replaceAllToast({ tr, count: 3 }, true)).toEqual({ key: "previewDocxReplacedCount", count: 3 })
 		// Applied, yet nothing changed (protection left the tracked marking nothing to do).
@@ -744,7 +748,7 @@ describe("replaceAllToast", () => {
 	})
 
 	it("adds up Replace all across stories, else says why none was replaced", () => {
-		const tr = {} as Extract<ReplaceAllResult, { readonly tr: unknown }>["tr"]
+		const tr = EditorState.create({ schema: TEXT_SCHEMA }).tr
 
 		expect(
 			replaceAllStoriesToast([
@@ -764,7 +768,7 @@ describe("replaceAllToast", () => {
 })
 
 describe("find across stories", () => {
-	const doc = {} as StorySearch["doc"]
+	const doc = TEXT_SCHEMA.node("doc")
 	// The body (story 0), then a header (3) and a footnote (7).
 	const stories: StorySearch[] = [
 		{ story: 0, doc },

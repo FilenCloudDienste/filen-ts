@@ -4,11 +4,12 @@ import { describe, expect, it } from "vitest"
 import { act, renderHook } from "@testing-library/react"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { createModelStore } from "@/features/spreadsheet/lib/modelStore"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 // The per-grid UI store: one value per grid, read by a hook, set from anywhere; `equal` decides what notifies.
 
 function grid(): SheetGridModel {
-	return {} as SheetGridModel
+	return fakeInstance<SheetGridModel>()
 }
 
 describe("a per-grid UI store", () => {

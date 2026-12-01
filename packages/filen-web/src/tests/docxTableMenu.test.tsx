@@ -7,6 +7,7 @@ import { DOCX_EDITOR_COMMANDS, NO_REVIEW, NO_VALUES, type DocxEditorSnapshot, ty
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import { slotCommands } from "@/features/preview/components/docxEditor.logic"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 // The Table tab's groups and dialogs, and dragging a column border (its direction turned in a
 // right-to-left table).
@@ -271,7 +272,7 @@ describe("DocxTableBorderDrag", () => {
 
 		render(
 			<DocxTableBorderDrag
-				editor={{} as PagedEditor}
+				editor={fakeInstance<PagedEditor>()}
 				press={{
 					hit: { kind: "tableBorder", story: 0, pos: 10 },
 					page: 0,
@@ -301,7 +302,7 @@ describe("DocxTableBorderDrag", () => {
 
 		render(
 			<DocxTableBorderDrag
-				editor={{} as PagedEditor}
+				editor={fakeInstance<PagedEditor>()}
 				press={{
 					hit: { kind: "tableBorder", story: 0, pos: 10 },
 					page: 0,
@@ -379,7 +380,7 @@ describe("DocxTableBorderDrag while rendering", () => {
 				<>
 					<output>{current === null ? "done" : "pressed"}</output>
 					<DocxTableBorderDrag
-						editor={{} as PagedEditor}
+						editor={fakeInstance<PagedEditor>()}
 						press={current}
 						onPressDone={() => {
 							setCurrent(null)

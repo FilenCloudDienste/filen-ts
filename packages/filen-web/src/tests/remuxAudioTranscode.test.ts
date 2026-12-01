@@ -4,6 +4,7 @@ import type { RemuxStats } from "@/lib/media/remuxTypes"
 import { sampleReader, TranscodeWriter, type SampleItem } from "@/workers/remux/audioTranscode"
 import type { EncoderTarget } from "@/workers/remux/audioMix.logic"
 import type { FragmentedTrackOutput } from "@/workers/remux/output"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 interface FakeSample {
 	timestamp: number
@@ -103,7 +104,7 @@ describe("TranscodeWriter", () => {
 
 		const writer = new TranscodeWriter({
 			target: { target: "aac", codec: "mp4a.40.2" } satisfies EncoderTarget,
-			output: {} as FragmentedTrackOutput,
+			output: fakeInstance<FragmentedTrackOutput>(),
 			stats: { transcodeSeconds: 0, transcodedMediaSeconds: 0 } as RemuxStats,
 			layout: () => []
 		})

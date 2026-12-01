@@ -13,6 +13,7 @@ import {
 	type ReviewTranslate
 } from "@/features/preview/components/docxReview.logic"
 import { preview } from "@/locales/en/preview"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 
 // The view's annotation and comment stores, without a document: no comments, no tracked changes.
 vi.mock("@filen/office/core/docx/paged", async () => {
@@ -256,7 +257,7 @@ describe("review view", () => {
 		}
 		const scroller = { clientWidth: 900, clientHeight: 700 }
 		const page = { style: { top: "0px", left: "0px", width: "816px", height: "1056px" }, closest: () => scroller }
-		const view = new ReviewView({} as PagedEditor)
+		const view = new ReviewView(fakeInstance<PagedEditor>())
 
 		view.mount(0, page as unknown as HTMLElement)
 

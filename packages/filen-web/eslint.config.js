@@ -234,13 +234,6 @@ export default defineConfig([
 		}
 	},
 	{
-		// Test doubles stand in for class instances the code under test only passes along or keys on.
-		files: ["src/tests/**/*.{ts,tsx}"],
-		rules: {
-			"@typescript-eslint/no-unsafe-class-instance-assignment": "off"
-		}
-	},
-	{
 		// Everything ships in one bundle (codeSplitting: false), so a dynamic import only adds an async
 		// hop and hides import cycles. The env-gated e2e hooks are dead-code-eliminated from normal builds.
 		files: ["src/**/*.{ts,tsx}"],
