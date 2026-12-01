@@ -28,7 +28,7 @@
 		"node": ">=24"
 	},
 	"devDependencies": {
-		"@electron/osx-sign": "1.3.3",
+		"@electron/osx-sign": "2.7.2",
 		"@eslint/js": "^10.0.1",
 		"@filen/assistant-eval": "workspace:*",
 		"@filen/assistant-node": "workspace:*",

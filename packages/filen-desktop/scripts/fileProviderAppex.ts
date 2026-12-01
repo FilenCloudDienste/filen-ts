@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs"
 import path from "node:path"
-import { type SignOptions, signAsync } from "@electron/osx-sign"
+import { type SignOptions, sign } from "@electron/osx-sign"
 import { Arch, type AfterPackContext, MacPackager } from "electron-builder"
 import { APPEX_NAME } from "../src/main/fileProvider/addon.ts"
 import { nativeArchOf } from "./nativeArch.ts"
@@ -127,7 +127,7 @@ export async function signMac(options: SignOptions): Promise<void> {
 
 	for (let attempt = 0; ; attempt++) {
 		try {
-			await signAsync(options)
+			await sign(options)
 
 			return
 		} catch (error) {
