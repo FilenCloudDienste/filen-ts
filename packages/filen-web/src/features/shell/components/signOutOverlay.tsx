@@ -2,6 +2,8 @@ import { useLayoutEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Logo } from "@/features/shell/components/logo"
 import { useSignOutOverlayShown } from "@/features/shell/lib/signOutOverlay"
+import { SHELL_CHROME } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 // The boot splash's look (index.html) for the sign-out wipe, so the reload that ends it hands over to the
 // splash without a visible change of screen. The thumbnail wipe, the long part, reports no progress, so
@@ -16,6 +18,9 @@ export function SignOutOverlay() {
 function SignOutScreen() {
 	const { t } = useTranslation("auth")
 	const [started, setStarted] = useState(false)
+
+	// The splash's chrome over whatever preview or editor was open.
+	useWindowLayer(SHELL_CHROME)
 
 	// The first frame paints the start value, so the transition to the target has something to run from.
 	useLayoutEffect(() => {

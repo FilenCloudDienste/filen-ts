@@ -17,12 +17,13 @@ import { SecretInput } from "@/components/ui/secretInput"
 import { Spinner } from "@/components/ui/spinner"
 import { Logo } from "@/features/shell/components/logo"
 import { refreshDesktopLock, signOutFromLock, useDesktopLock } from "@/features/desktop/lib/lock"
-import { desktopBridge } from "@/lib/desktop"
+import { desktopBridge, SHELL_CHROME } from "@/lib/desktop"
 import { useDismissBootSplash } from "@/lib/bootSplash"
 import { ALL_ACTIONS } from "@/lib/keymap/actions"
 import { browserZoomKey, matchesOverride, userBinding } from "@/lib/keymap/browserZoom"
 import { bindingsOf, comboFor, currentKeymapRecord, CURRENT_PLATFORM, registeredAction } from "@/lib/keymap/registry"
 import { log } from "@/lib/log"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 const IS_DESKTOP = desktopBridge() !== undefined
 
@@ -174,6 +175,10 @@ function ForgotPin({ onCancel }: { onCancel: () => void }) {
 
 function LockScreen() {
 	const { t } = useTranslation("desktop")
+
+	// The window chrome goes back to the shell's while the lock covers a preview or an editor, and to theirs on unlock.
+	useWindowLayer(SHELL_CHROME)
+
 	const status = useDesktopLock(state => state.status)
 	const signingOut = useDesktopLock(state => state.signingOut)
 	const [pin, setPin] = useState("")

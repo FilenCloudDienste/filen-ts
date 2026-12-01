@@ -1,15 +1,17 @@
 import { useEffect, useEffectEvent, useRef } from "react"
-import { pushWindowLayer, type WindowLayer, type WindowLayerSurface } from "@/lib/desktop"
+import { pushWindowLayer, SHELL_CHROME, type WindowLayer, type WindowLayerChrome } from "@/lib/desktop"
 
-// Declares a full-window layer for the window chrome while mounted with a surface (null = no layer). The layer keeps
-// its stacking place when the surface changes; only opening and closing push and remove it. One call per full-window
-// surface: a mode change (viewing to editing) goes through the surface argument, never a nested call, since a child and
-// parent mounting in the same commit push in child-first effect order.
-export function useWindowLayer(surface: WindowLayerSurface | null): void {
+// Declares a full-window layer for the window chrome while mounted with a surface (null = no layer; SHELL_CHROME = a
+// screen that keeps the shell's chrome). The layer keeps its stacking place when the surface changes; only opening and
+// closing push and remove it. One call per full-window surface: a mode change (viewing to editing) goes through the
+// surface argument, never a nested call, since a child and parent mounting in the same commit push in child-first
+// effect order. A surface that opens later over another (a slide show over its preview) is a layer of its own.
+export function useWindowLayer(surface: WindowLayerChrome | null): void {
 	const layer = useRef<WindowLayer | null>(null)
 	const open = surface !== null
-	const background = surface?.background
-	const dark = surface?.dark
+	const layerSurface = surface === SHELL_CHROME ? null : surface
+	const background = layerSurface?.background
+	const dark = layerSurface?.dark
 	const push = useEffectEvent(() => (surface === null ? null : pushWindowLayer(surface)))
 
 	useEffect(() => {

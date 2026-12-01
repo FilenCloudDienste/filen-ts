@@ -32,7 +32,20 @@ const logout = vi.hoisted(() => ({
 	})
 }))
 
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => desktop.bridge }))
+vi.mock("@/lib/desktop", () => ({
+	desktopBridge: () => desktop.bridge,
+	SHELL_CHROME: "shell",
+	pushWindowLayer: (surface: unknown) => {
+		desktop.state.calls.push(`push ${String(surface)}`)
+
+		return {
+			update: () => undefined,
+			remove: () => {
+				desktop.state.calls.push(`remove ${String(surface)}`)
+			}
+		}
+	}
+}))
 vi.mock("@/features/shell/lib/performLogout", () => logout)
 vi.mock("@/lib/storage/adapter", () => ({ kvGetJson: () => Promise.resolve(null), kvSetJson: () => Promise.resolve() }))
 vi.mock("@/lib/storage/kvBestEffort", () => ({ kvLoadOnce: () => () => Promise.resolve(), kvSetJsonQuiet: vi.fn() }))
@@ -134,6 +147,16 @@ describe("desktop lock screen", () => {
 			desktop.state.listener?.(status)
 		})
 	}
+
+	it("keeps the shell's window chrome while it covers the app, and hands it back on unlock", async () => {
+		await mountLocked()
+
+		expect(desktop.state.calls).toEqual(["push shell"])
+
+		pushStatus(UNLOCKED)
+
+		expect(desktop.state.calls).toEqual(["push shell", "remove shell"])
+	})
 
 	it("counts a backoff from the present, keeps its announcement still, and stops ticking at the deadline", async () => {
 		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })

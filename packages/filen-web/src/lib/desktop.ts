@@ -91,8 +91,22 @@ export interface WindowLayer {
 	remove(): void
 }
 
-// Open layers in stacking order; the last one owns the chrome.
-const windowLayers: { surface: WindowLayerSurface }[] = []
+// A screen over everything that keeps the shell's chrome (the lock screen, the sign-out wipe): while it is the top
+// layer the window buttons, their strip and the macOS lights are the shell's, and the layer under it takes them back
+// once it closes. It stays above every full-window layer, whichever opened first.
+export const SHELL_CHROME = "shell"
+
+export type WindowLayerChrome = WindowLayerSurface | typeof SHELL_CHROME
+
+// Open layers in stacking order, shell-chrome screens last; the last one owns the chrome.
+const windowLayers: { surface: WindowLayerChrome }[] = []
+
+// The surface that owns the chrome; undefined while no layer is open or a shell-chrome screen is on top.
+function chromeSurface(): WindowLayerSurface | undefined {
+	const surface = windowLayers.at(-1)?.surface
+
+	return surface === SHELL_CHROME ? undefined : surface
+}
 
 // macOS: the layer state main last heard. A reloaded or crash-recovered page has no layer, so main hears that first.
 let windowLayerOpenSent = false
@@ -116,7 +130,7 @@ function syncShellStripHeight(): void {
 
 	const visible = controlsOverlay.visible
 
-	if (visible && windowLayers.length === 0) {
+	if (visible && chromeSurface() === undefined) {
 		shellStripHeight = controlsOverlay.getTitlebarAreaRect().height
 	}
 
@@ -144,7 +158,7 @@ function applyWindowLayers(): void {
 		return
 	}
 
-	const open = windowLayers.length > 0
+	const open = chromeSurface() !== undefined
 
 	if (open !== windowLayerOpenSent) {
 		windowLayerOpenSent = open
@@ -158,20 +172,32 @@ const noWindowLayer: WindowLayer = {
 }
 
 // Declares a full-window layer for the window chrome until removed. Only the top layer counts, so changing or removing
-// a layer below it leaves the chrome alone. Removing twice counts once; layers may be removed in any order.
-export function pushWindowLayer(surface: WindowLayerSurface): WindowLayer {
+// a layer below it leaves the chrome alone. Removing twice counts once; layers may be removed in any order. A layer
+// opening under a shell-chrome screen goes below it. A shell-chrome screen never updates.
+export function pushWindowLayer(surface: WindowLayerChrome): WindowLayer {
 	if (bridge === undefined) {
 		return noWindowLayer
 	}
 
 	const entry = { surface }
+	const cover = surface === SHELL_CHROME ? -1 : windowLayers.findIndex(layer => layer.surface === SHELL_CHROME)
 
-	windowLayers.push(entry)
-	applyWindowLayers()
+	if (cover === -1) {
+		windowLayers.push(entry)
+		applyWindowLayers()
+	} else {
+		windowLayers.splice(cover, 0, entry)
+	}
 
 	return {
 		update: next => {
-			if (!windowLayers.includes(entry) || (next.background === entry.surface.background && next.dark === entry.surface.dark)) {
+			const current = entry.surface
+
+			if (
+				!windowLayers.includes(entry) ||
+				current === SHELL_CHROME ||
+				(next.background === current.background && next.dark === current.dark)
+			) {
 				return
 			}
 
@@ -233,7 +259,7 @@ export function syncTitleBarStyle(): void {
 		return
 	}
 
-	const surface = windowLayers.at(-1)?.surface
+	const surface = chromeSurface()
 	const root = document.documentElement
 	// A dark layer under a light theme reads the dark tokens from a probe element in the .dark scope.
 	const probe = surface?.dark === true && !root.classList.contains("dark") ? document.createElement("div") : null

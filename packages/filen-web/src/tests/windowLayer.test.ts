@@ -223,6 +223,56 @@ describe("window layers", () => {
 		expect(setWindowLayerOpen.mock.calls).toEqual([[false]])
 	})
 
+	it("gives a shell-chrome screen the shell's chrome and the layer under it its own back on close", async () => {
+		const { setTitleBarStyle } = fakeBridge("win32")
+		const { pushWindowLayer, SHELL_CHROME } = await import("@/lib/desktop")
+
+		pushWindowLayer({ background: "--canvas", dark: true })
+
+		const lock = pushWindowLayer(SHELL_CHROME)
+
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
+
+		lock.update({ background: "black", dark: true })
+
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
+
+		lock.remove()
+
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("dark-canvas"), layerOpen: true })
+	})
+
+	it("keeps a layer that opens under a shell-chrome screen below it", async () => {
+		const { setTitleBarStyle } = fakeBridge("linux")
+		const { pushWindowLayer, SHELL_CHROME } = await import("@/lib/desktop")
+		const lock = pushWindowLayer(SHELL_CHROME)
+		const calls = setTitleBarStyle.mock.calls.length
+		const preview = pushWindowLayer({ background: "--background", dark: false })
+
+		expect(setTitleBarStyle).toHaveBeenCalledTimes(calls)
+
+		lock.remove()
+
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-background"), layerOpen: true })
+
+		preview.remove()
+
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
+	})
+
+	it("on macOS puts the lights back at the rail under a shell-chrome screen and on the layer's header after it", async () => {
+		const { setWindowLayerOpen } = fakeBridge("darwin")
+		const { pushWindowLayer, SHELL_CHROME } = await import("@/lib/desktop")
+
+		pushWindowLayer({ background: "--background", dark: false })
+
+		const signOut = pushWindowLayer(SHELL_CHROME)
+
+		signOut.remove()
+
+		expect(setWindowLayerOpen.mock.calls).toEqual([[false], [true], [false], [true]])
+	})
+
 	it("does nothing in a browser", async () => {
 		const { pushWindowLayer } = await import("@/lib/desktop")
 		const layer = pushWindowLayer({ background: "--background", dark: false })
@@ -290,6 +340,21 @@ describe("shell strip height", () => {
 		overlay.change(true, 56)
 
 		expect(shellStripHeight()).toBe("30px")
+	})
+
+	it("follows the overlay while a shell-chrome screen covers a layer", async () => {
+		const overlay = installOverlay()
+
+		fakeBridge("win32")
+
+		const { pushWindowLayer, SHELL_CHROME } = await import("@/lib/desktop")
+
+		pushWindowLayer({ background: "--background", dark: false })
+		overlay.change(true, 56)
+		pushWindowLayer(SHELL_CHROME)
+		overlay.change(true, 25)
+
+		expect(shellStripHeight()).toBe("25px")
 	})
 
 	it("is left to the stylesheet on macOS and in a browser", async () => {

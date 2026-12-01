@@ -11,10 +11,11 @@ const layers = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/desktop", () => ({
-	pushWindowLayer: (surface: WindowLayerSurface) => {
+	SHELL_CHROME: "shell",
+	pushWindowLayer: (surface: WindowLayerSurface | "shell") => {
 		const id = String(layers.next++)
 
-		layers.events.push(`push ${id} ${surface.background} ${String(surface.dark)}`)
+		layers.events.push(surface === "shell" ? `push ${id} shell` : `push ${id} ${surface.background} ${String(surface.dark)}`)
 
 		return {
 			update: (next: WindowLayerSurface) => {
@@ -107,5 +108,16 @@ describe("useWindowLayer", () => {
 		expect(layers.events.filter(event => event.startsWith("push")).length).toBe(
 			layers.events.filter(event => event.startsWith("remove")).length
 		)
+	})
+
+	it("pushes a shell-chrome screen once and never updates it", () => {
+		const { rerender, unmount } = renderHook(() => {
+			useWindowLayer("shell")
+		})
+
+		rerender()
+		unmount()
+
+		expect(layers.events).toEqual(["push 0 shell", "remove 0"])
 	})
 })
