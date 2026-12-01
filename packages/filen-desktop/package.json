@@ -39,7 +39,7 @@
 		"@types/node": "^24.19.2",
 		"@wllama/wllama": "3.8.1",
 		"arktype": "^2.2.9",
-		"electron": "45.0.0",
+		"electron": "45.5.0",
 		"electron-builder": "26.18.0",
 		"electron-updater": "6.8.11",
 		"esbuild": "^0.28.2",
