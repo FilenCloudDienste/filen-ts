@@ -107,6 +107,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	vi.mocked(useWindowLayer).mockClear()
 	vi.useRealTimers()
 })
 
@@ -116,9 +117,11 @@ describe("VideoStage", () => {
 
 		const topBar = screen.getByRole("heading", { name: "Movie" }).parentElement
 
+		// The layers' 56 px header line, which the window buttons centre on.
+		expect(topBar?.className).toContain("h-[calc(3.5rem+env(safe-area-inset-top))]")
 		expect(topBar?.className).toContain("calc(var(--window-inset-right)+0.75rem)")
 		expect(topBar?.className).not.toContain("--window-inset-top")
-		expect(useWindowLayer).toHaveBeenCalledWith({ background: "black", dark: true })
+		expect(useWindowLayer).toHaveBeenLastCalledWith({ background: "black", dark: true })
 	})
 
 	it("phone: the centre buttons take no pointer while the controls are hidden", () => {

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createElement, type ReactNode } from "react"
 import { cleanup, render, screen } from "@testing-library/react"
@@ -38,7 +39,11 @@ function renderShell() {
 afterEach(() => {
 	cleanup()
 	queryClient.clear()
+	vi.mocked(useWindowLayer).mockClear()
 })
+
+// The preview overlay and the video editor need the whole preview stack to render, so their header is checked in source.
+const LAYER_HEADER = "h-14 shrink-0 items-center gap-1 pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome"
 
 describe("full-window layer headers", () => {
 	it("the public link header takes the window-button row", () => {
@@ -58,4 +63,14 @@ describe("full-window layer headers", () => {
 
 		expect(useWindowLayer).toHaveBeenCalledWith({ background: "--canvas", dark: false })
 	})
+
+	it.each(["features/preview/components/previewOverlay.tsx", "features/preview/videoEdit/components/videoEditor.tsx"])(
+		"%s keeps its header in the window-button row",
+		file => {
+			const source = readFileSync(`src/${file}`, "utf8")
+
+			expect(source).toContain(`<header className="flex ${LAYER_HEADER}">`)
+			expect(source).not.toContain("--window-inset-top")
+		}
+	)
 })
