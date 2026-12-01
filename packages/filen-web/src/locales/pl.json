@@ -1964,6 +1964,7 @@
 		"previewCodeGoToLine": "Przejdź do wiersza",
 		"previewCodeLineRangeTo": "do",
 		"previewCodeMatchCase": "uwzględniaj wielkość liter",
+		"previewCodeMoreLines": "Więcej wierszy: {{lines}}",
 		"previewCodeNext": "następne",
 		"previewCodeNoDiagnostics": "Brak diagnostyki",
 		"previewCodeOnLine": "w wierszu",

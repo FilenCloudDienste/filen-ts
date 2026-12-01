@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "ไปที่บรรทัด",
 		"previewCodeLineRangeTo": "ถึง",
 		"previewCodeMatchCase": "ตรงตามตัวพิมพ์",
+		"previewCodeMoreLines": "อีก {{lines}} บรรทัด",
 		"previewCodeNext": "ถัดไป",
 		"previewCodeNoDiagnostics": "ไม่มีผลการวินิจฉัย",
 		"previewCodeOnLine": "ที่บรรทัด",

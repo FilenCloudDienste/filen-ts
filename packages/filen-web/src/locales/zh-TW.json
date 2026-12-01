@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "前往行",
 		"previewCodeLineRangeTo": "至",
 		"previewCodeMatchCase": "大小寫須相符",
+		"previewCodeMoreLines": "還有 {{lines}} 行",
 		"previewCodeNext": "下一個",
 		"previewCodeNoDiagnostics": "沒有診斷",
 		"previewCodeOnLine": "於行",

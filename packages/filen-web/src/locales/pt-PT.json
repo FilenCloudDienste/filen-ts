@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Ir para a linha",
 		"previewCodeLineRangeTo": "a",
 		"previewCodeMatchCase": "maiúsculas/minúsculas",
+		"previewCodeMoreLines": "Mais {{lines}} linhas",
 		"previewCodeNext": "seguinte",
 		"previewCodeNoDiagnostics": "Sem diagnósticos",
 		"previewCodeOnLine": "na linha",

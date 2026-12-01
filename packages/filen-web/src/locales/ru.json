@@ -1964,6 +1964,7 @@
 		"previewCodeGoToLine": "Перейти к строке",
 		"previewCodeLineRangeTo": "до",
 		"previewCodeMatchCase": "учитывать регистр",
+		"previewCodeMoreLines": "Ещё строк: {{lines}}",
 		"previewCodeNext": "далее",
 		"previewCodeNoDiagnostics": "Нет диагностических сообщений",
 		"previewCodeOnLine": "в строке",

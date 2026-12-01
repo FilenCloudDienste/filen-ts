@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Ugrás sorra",
 		"previewCodeLineRangeTo": "–",
 		"previewCodeMatchCase": "kis- és nagybetűk",
+		"previewCodeMoreLines": "{{lines}} további sor",
 		"previewCodeNext": "következő",
 		"previewCodeNoDiagnostics": "Nincs diagnosztika",
 		"previewCodeOnLine": "sorban:",

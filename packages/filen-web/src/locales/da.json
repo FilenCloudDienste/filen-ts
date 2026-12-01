@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Gå til linje",
 		"previewCodeLineRangeTo": "til",
 		"previewCodeMatchCase": "forskel på store og små bogstaver",
+		"previewCodeMoreLines": "{{lines}} linjer mere",
 		"previewCodeNext": "næste",
 		"previewCodeNoDiagnostics": "Ingen diagnosticering",
 		"previewCodeOnLine": "på linje",

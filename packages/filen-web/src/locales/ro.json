@@ -1779,6 +1779,7 @@
 		"previewCodeGoToLine": "Salt la linia",
 		"previewCodeLineRangeTo": "până la",
 		"previewCodeMatchCase": "potrivire majuscule/minuscule",
+		"previewCodeMoreLines": "Linii suplimentare: {{lines}}",
 		"previewCodeNext": "următorul",
 		"previewCodeNoDiagnostics": "Nicio diagnosticare",
 		"previewCodeOnLine": "pe linia",
