@@ -304,6 +304,7 @@ interface Harness {
 	deps: UpdaterDeps
 	native: NativeUpdaterEvents | null
 	warnings: string[]
+	infos: string[]
 	onReady: ReturnType<typeof vi.fn<(version: string) => void>>
 	onInstallFailed: ReturnType<typeof vi.fn<() => void>>
 	onChange: ReturnType<typeof vi.fn<() => void>>
@@ -314,6 +315,7 @@ interface Harness {
 function harness(options: { mac?: boolean; testFeed?: string | null } = {}): Harness {
 	const engine = new FakeEngine()
 	const warnings: string[] = []
+	const infos: string[] = []
 	const onReady = vi.fn<(version: string) => void>()
 	const onInstallFailed = vi.fn<() => void>()
 	const onChange = vi.fn<() => void>()
@@ -321,13 +323,16 @@ function harness(options: { mac?: boolean; testFeed?: string | null } = {}): Har
 		engine,
 		native: null,
 		warnings,
+		infos,
 		onReady,
 		onInstallFailed,
 		onChange,
 		time: 1000,
 		deps: {
 			log: {
-				info: () => undefined,
+				info: message => {
+					infos.push(message)
+				},
 				warn: message => {
 					warnings.push(message)
 				}
@@ -656,6 +661,7 @@ describe("startUpdater", () => {
 			expect(updater.ready()).toBeNull()
 			expect(updater.status().downloading).toEqual({ version: "4.0.2", percent: 0 })
 			expect(h.engine.autoInstallOnAppQuit).toBe(false)
+			expect(h.infos.filter(line => line.includes(" is replaced by "))).toEqual(["updater: 4.0.1 is replaced by 4.0.2"])
 
 			h.onChange.mockClear()
 			h.engine.progress(41.7)

@@ -53,15 +53,17 @@ describe("update-flow helpers", () => {
 		expect(() => nextRelease("four")).toThrow()
 	})
 
-	it("counts a main process as unexplained only when no launch of the harness started it", () => {
+	it("counts a main process as unexplained unless a harness launch started it or it lived only within a second launch", () => {
 		const seen = new Map([
-			[10, 1_000],
-			[11, 5_000],
-			[12, 9_000],
-			[13, 20_000]
+			[10, { first: 1_000, last: 30_000 }],
+			[11, { first: 5_000, last: 5_500 }],
+			[12, { first: 9_000, last: 30_000 }],
+			[13, { first: 20_000, last: 30_000 }]
 		])
 
 		expect(unexplainedPids(seen, new Set([10, 13]), [{ from: 4_000, to: 6_000 }])).toEqual([12])
-		expect(unexplainedPids(seen, new Set([10, 13]), [{ from: 4_000, to: 10_000 }])).toEqual([])
+		// Seen first during a second launch but still running after it: the app's own.
+		expect(unexplainedPids(seen, new Set([10, 13]), [{ from: 4_000, to: 10_000 }])).toEqual([12])
+		expect(unexplainedPids(seen, new Set([10, 12, 13]), [])).toEqual([11])
 	})
 })

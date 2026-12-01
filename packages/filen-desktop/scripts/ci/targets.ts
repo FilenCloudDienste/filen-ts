@@ -289,17 +289,7 @@ function windows(arch: Arch): Target {
 
 				return Number(line.split(" ")[0])
 			})
-	const mainProcesses = (): AppProcess[] =>
-		powershellText(
-			'Get-CimInstance Win32_Process -Filter "Name=\'Filen.exe\'" | ForEach-Object { "$($_.ProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)" }'
-		)
-			.split(/\r?\n/)
-			.filter(line => line !== "" && !line.includes("--type="))
-			.map(line => {
-				const [pid, exe] = line.split("\t")
-
-				return { pid: Number(pid), path: exe ?? "" }
-			})
+	const mainProcesses = (): AppProcess[] => windowsMainProcesses(powershellText(WINDOWS_MAIN_PROCESS_QUERY))
 
 	return {
 		platform: "win",
@@ -685,6 +675,21 @@ function create(platform: Platform, arch: Arch, format: Format): Target {
 	}
 
 	return fail(`no ${format} target on ${platform}`)
+}
+
+// Every Filen.exe as "pid<TAB>path<TAB>command line" (PowerShell), and its main processes: those without --type=.
+export const WINDOWS_MAIN_PROCESS_QUERY =
+	'Get-CimInstance Win32_Process -Filter "Name=\'Filen.exe\'" | ForEach-Object { "$($_.ProcessId)`t$($_.ExecutablePath)`t$($_.CommandLine)" }'
+
+export function windowsMainProcesses(listing: string): AppProcess[] {
+	return listing
+		.split(/\r?\n/)
+		.filter(line => line !== "" && !line.includes("--type="))
+		.map(line => {
+			const [pid, exe] = line.split("\t")
+
+			return { pid: Number(pid), path: exe ?? "" }
+		})
 }
 
 export type UpdateScenario = "previous" | "legacy" | "older" | "update-kill" | "update-flow"

@@ -1,11 +1,24 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { TEST_UPDATE_CHECK_INTERVAL_MS } from "../../../src/main/updater.ts"
 import { parseFeed } from "../../feed.ts"
-import { errorMessage, fail, holds, section, startXvfb, waitFor, type FeedRequest } from "../support.ts"
-import { type Target, updateFileFor } from "../targets.ts"
+import { STEP_MINUTES } from "../e2ePlan.ts"
+import {
+	errorMessage,
+	fail,
+	holds,
+	powershellBounded,
+	runBounded,
+	section,
+	startXvfb,
+	TestFailure,
+	waitFor,
+	type FeedRequest
+} from "../support.ts"
+import { type AppProcess, type Target, updateFileFor, WINDOWS_MAIN_PROCESS_QUERY, windowsMainProcesses } from "../targets.ts"
 import { createFindings, type Findings } from "./findings.ts"
+import { visibleWindowsOf } from "./linux.ts"
 import { osFor } from "./os.ts"
 import { startR2Feed, type R2FeedServer } from "./r2Feed.ts"
 import {
@@ -32,16 +45,20 @@ import { installerProcesses, logMark, logSince, type LogMark } from "./updateFau
 //   U1   two checks at 0 % fetch manifests only
 //   U2   two checks at 50 % fetch nothing of the update (the seeded id is outside it)
 //   U3   at 100 % the update downloads, is ready and the tray offers the restart
-//   U4   the window brought up by a second launch shows the reminder once, and a second show does not again
+//   U4   the window brought up by a second launch shows the reminder (brought forward from outside if it did not take
+//        focus), once: a second show within the day shows none
 //   U5   a check while the update waits fetches manifests only
 //   U6   (Windows, Linux) back to 0 %: the waiting update is withdrawn, a quit installs nothing, N-1 relaunches
 //   U7   (Windows, Linux) back to 100 %: ready again; single ranges or one full download, which is recorded
-//   U8   N-1 never restarted itself: every launch's main process ran until the harness quit it
 //   U9   a quit installs N without relaunching it; the harness's launch runs N
 //   U10  (unsigned Windows, AppImage) a fresh N-1 with N waiting: a newer release (N's files re-versioned) replaces it,
 //        and a quit installs that one
+//   U8   judged last, over the whole run: the app never started itself. The install's main processes are sampled every
+//        SAMPLE_MS; each must be one a harness launch started (none may run before it), and each launch's must run
+//        until the harness quit it.
 //
-// The app's side: the "updater: " lines src/main/index.ts and updater.ts log, each once per version.
+// The app's side: the "updater: " lines src/main/index.ts and updater.ts log. The scenario ends itself DEADLINE_MS in,
+// so its findings and logs are kept before the workflow step's timeout.
 //
 //   node scripts/ci/e2e.ts --scenario update-flow ... (see e2e.ts)
 
@@ -58,6 +75,13 @@ const EXIT_TIMEOUT_MS = 2 * 60 * 1000
 const INSTALL_TIMEOUT_MS = 15 * 60 * 1000
 const SECOND_LAUNCH_MS = 60_000
 const ALIVE_MS = 20_000
+// How long U4 waits for the reminder after a second launch before bringing the window forward itself.
+const REMINDER_MS = 15_000
+const SAMPLE_MS = 2000
+const TOOL_TIMEOUT_MS = 60_000
+// The scenario's own end, ahead of the step's timeout (STEP_MINUTES.updateFlow), leaving time for the reset and the
+// findings.
+const DEADLINE_MS = (STEP_MINUTES.updateFlow - 10) * 60 * 1000
 // electron-updater's own lines (through the app's "updater: " logger) once it installs on quit.
 const ENGINE_INSTALL_LOGS = ["Auto install update on quit", "Install: isSilent"]
 const NOT_ON_QUIT_LOG = "Update will not be installed on quit"
@@ -104,15 +128,20 @@ export function nextRelease(version: string): string {
 	return `${match[1] ?? ""}.${match[2] ?? ""}.${String(Number(match[3]) + 1)}`
 }
 
-// Main processes neither started by one of the harness's launches (`instances`) nor first seen while it was launching
-// something (`launches`): the app started them itself.
+export interface Sighting {
+	first: number
+	last: number
+}
+
+// Main processes the app started itself: neither one a harness launch started (`instances`) nor one seen only while
+// the harness was launching something (`launches`: a second launch's process, gone once it handed over).
 export function unexplainedPids(
-	seen: ReadonlyMap<number, number>,
+	seen: ReadonlyMap<number, Sighting>,
 	instances: ReadonlySet<number>,
 	launches: readonly { from: number; to: number }[]
 ): number[] {
 	return [...seen]
-		.filter(([pid, at]) => !instances.has(pid) && !launches.some(launch => at >= launch.from && at <= launch.to))
+		.filter(([pid, { first, last }]) => !instances.has(pid) && !launches.some(launch => first >= launch.from && last <= launch.to))
 		.map(([pid]) => pid)
 }
 
@@ -140,33 +169,83 @@ interface Flow {
 	env: NodeJS.ProcessEnv
 	// The launches' stdout and stderr.
 	output: string
-	// The running N-1's main processes (the harness's latest launch); empty while none runs.
+	// The running N-1's main processes (the harness's latest launch, until it asks it to quit); empty while none runs.
 	instance: number[]
-	// Every main process the harness's N-1 launches started, and each one's ordinal for the report.
+	// Every main process a harness launch started, and that launch's ordinal for the report.
 	instances: Map<number, number>
-	// Every main process seen at the install, when first.
-	seen: Map<number, number>
-	// When the harness was launching something (second launches included), so a new main process then is its.
+	launchCount: number
+	// Every main process seen at the install, when first and last.
+	seen: Map<number, Sighting>
+	// When the harness was launching a second instance, which hands over and exits.
 	launches: { from: number; to: number }[]
-	// A launch's main process found gone at a step before the harness quit it.
+	// What broke "never restarts": a launch's main process gone before the harness quit it, or one running before a
+	// harness launch.
 	gone: string[]
 }
 
-// Looks at the install's main processes after `step`: new ones are recorded, and the running launch's must be there.
-function observe(flow: Flow, step: string): void {
-	const now = Date.now()
-	const running = processesAt(flow.target)
-
+// Records a listing of the install's main processes taken at `at`; the running launch's must be in it.
+function record(flow: Flow, running: readonly AppProcess[], at: number, when: string): void {
 	for (const entry of running) {
-		if (!flow.seen.has(entry.pid)) {
-			flow.seen.set(entry.pid, now)
-		}
+		flow.seen.set(entry.pid, { first: flow.seen.get(entry.pid)?.first ?? at, last: at })
 	}
 
 	const missing = flow.instance.filter(pid => !running.some(entry => entry.pid === pid))
 
 	if (missing.length > 0) {
-		flow.gone.push(`after ${step}: pid ${missing.join(", ")} gone (running: ${describeProcesses(running)})`)
+		flow.gone.push(`${when}: pid ${missing.join(", ")} gone (running: ${describeProcesses(running)})`)
+		// Told once.
+		flow.instance = flow.instance.filter(pid => !missing.includes(pid))
+	}
+}
+
+function observe(flow: Flow, step: string): void {
+	record(flow, processesAt(flow.target), Date.now(), `after ${step}`)
+}
+
+// The install's main processes without blocking the event loop (the feed is served from it): Windows lists them through
+// a PowerShell child; ps and /proc are quick.
+async function mainProcessesNow(target: Target): Promise<AppProcess[]> {
+	if (target.platform !== "win") {
+		return processesAt(target)
+	}
+
+	const result = await powershellBounded(WINDOWS_MAIN_PROCESS_QUERY, TOOL_TIMEOUT_MS)
+
+	if (result.timedOut || result.status !== 0) {
+		fail(`listing Filen.exe: ${result.timedOut ? "timed out" : result.stderr.trim()}`)
+	}
+
+	const executable = target.executable.toLowerCase()
+
+	return windowsMainProcesses(result.stdout).filter(entry => entry.path.toLowerCase() === executable)
+}
+
+// Samples the install's main processes every SAMPLE_MS until stopped.
+function startSampler(flow: Flow): () => void {
+	let busy = false
+	const timer = setInterval(() => {
+		if (busy) {
+			return
+		}
+
+		busy = true
+
+		const at = Date.now()
+
+		mainProcessesNow(flow.target)
+			.then(running => {
+				record(flow, running, at, `at ${new Date(at).toISOString()}`)
+			})
+			.catch((error: unknown) => {
+				console.log(`sampling main processes: ${errorMessage(error)}`)
+			})
+			.finally(() => {
+				busy = false
+			})
+	}, SAMPLE_MS)
+
+	return () => {
+		clearInterval(timer)
 	}
 }
 
@@ -180,7 +259,14 @@ function seedUpdaterId(target: Target): void {
 async function launchApp(flow: Flow, version: string): Promise<number[]> {
 	const { target } = flow
 	const mark = logMark(target)
-	const from = Date.now()
+	const before = processesAt(target)
+
+	// Whatever runs now started without the harness.
+	record(flow, before, Date.now(), `before launching ${version}`)
+
+	if (before.length > 0) {
+		flow.gone.push(`before launching ${version}: ${describeProcesses(before)} already running`)
+	}
 
 	mkdirSync(path.dirname(flow.output), { recursive: true })
 
@@ -207,21 +293,20 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 		})
 	).map(entry => entry.pid)
 
-	flow.launches.push({ from, to: Date.now() })
+	flow.launchCount++
+
+	for (const pid of pids) {
+		flow.instances.set(pid, flow.launchCount)
+	}
 
 	return pids
 }
 
 async function launchPrevious(flow: Flow): Promise<number[]> {
 	const pids = await launchApp(flow, flow.options.prevVersion)
-	const ordinal = new Set(flow.instances.values()).size + 1
-
-	for (const pid of pids) {
-		flow.instances.set(pid, ordinal)
-	}
 
 	flow.instance = pids
-	observe(flow, `launch ${String(ordinal)}`)
+	observe(flow, `launch ${String(flow.launchCount)}`)
 
 	return pids
 }
@@ -244,7 +329,8 @@ async function secondLaunch(flow: Flow): Promise<void> {
 			})
 		}))
 
-	flow.launches.push({ from, to: Date.now() + SETTLE_MS })
+	// Two samples past its exit: a process it left would be seen after the window.
+	flow.launches.push({ from, to: Date.now() + 2 * SAMPLE_MS })
 
 	if (!exited) {
 		fail(`the second launch did not exit within ${String(SECOND_LAUNCH_MS / 1000)} s`)
@@ -254,11 +340,63 @@ async function secondLaunch(flow: Flow): Promise<void> {
 async function quitGracefully(flow: Flow, what: string): Promise<void> {
 	const pids = flow.instance
 
+	// Asked to go: no longer held to running.
+	flow.instance = []
 	await osFor(flow.target).requestQuit(pids)
 	await waitFor(`${what} to quit`, EXIT_TIMEOUT_MS, () =>
 		processesAt(flow.target).some(entry => pids.includes(entry.pid)) ? null : true
 	)
-	flow.instance = []
+}
+
+// The installed file's identity: electron-updater moves a new AppImage over the old one, a new inode.
+function fileIdentity(file: string): string {
+	const stat = statSync(file, { throwIfNoEntry: false })
+
+	return stat === undefined ? "missing" : `${String(stat.ino)}:${String(stat.mtimeMs)}`
+}
+
+// Brings the running app's window forward from outside, as a user's click would.
+async function bringForward(flow: Flow, pid: number): Promise<string> {
+	const { target } = flow
+
+	if (target.platform === "linux") {
+		const [window] = await visibleWindowsOf(pid)
+
+		if (window === undefined) {
+			return `no visible window of pid ${String(pid)}`
+		}
+
+		// Without a window manager there is no _NET_ACTIVE_WINDOW to ask; the input focus is set instead.
+		const activated = await runBounded("xdotool", ["windowactivate", "--sync", window], TOOL_TIMEOUT_MS)
+
+		if (activated.status === 0) {
+			return `xdotool windowactivate ${window}`
+		}
+
+		const focused = await runBounded("xdotool", ["windowfocus", "--sync", window], TOOL_TIMEOUT_MS)
+
+		return `xdotool windowfocus ${window}: ${focused.status === 0 ? "done" : focused.stderr.trim()}`
+	}
+
+	if (target.platform === "win") {
+		// An Alt press lifts the foreground lock for this process, so SetForegroundWindow is honoured.
+		const result = await powershellBounded(
+			`Add-Type -Namespace E2e -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr window); [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, System.UIntPtr extra);'
+$process = Get-Process -Id ${String(pid)}
+[E2e.User32]::keybd_event(0x12, 0, 0, [System.UIntPtr]::Zero)
+[E2e.User32]::keybd_event(0x12, 0, 2, [System.UIntPtr]::Zero)
+"SetForegroundWindow: $([E2e.User32]::SetForegroundWindow($process.MainWindowHandle))"`,
+			TOOL_TIMEOUT_MS
+		)
+
+		return result.stdout.trim() || result.stderr.trim()
+	}
+
+	// LaunchServices activates the running app, which needs no Accessibility permission.
+	const app = path.resolve(target.executable, "..", "..", "..")
+	const result = await runBounded("open", ["-a", app], TOOL_TIMEOUT_MS)
+
+	return `open -a: ${result.status === 0 ? "done" : result.stderr.trim()}`
 }
 
 // Waits for `count` manifest requests past `since`, then lets their follow-up requests come; returns them all.
@@ -285,6 +423,7 @@ async function waitForLog(flow: Flow, mark: LogMark, needle: string, timeoutMs: 
 async function quitAndInstall(flow: Flow, offered: string, installed: string): Promise<string> {
 	const { target } = flow
 	const mark = logMark(target)
+	const identity = fileIdentity(target.executable)
 
 	await quitGracefully(flow, `N-1 with ${offered} waiting`)
 	await waitForLog(flow, mark, quitInstallLog(offered), SETTLE_MS)
@@ -309,8 +448,8 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 		return running
 	}
 
-	// An AppImage's version is read by extracting it: once, after its swap (electron-updater's install line, nothing
-	// installing). Elsewhere the version is a cheap read.
+	// An AppImage's version is read by extracting it: once, after its swap (a new file in its place, nothing installing).
+	// Elsewhere the version is a cheap read.
 	await waitFor(
 		`${offered}'s install to finish`,
 		INSTALL_TIMEOUT_MS,
@@ -322,7 +461,9 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 			}
 
 			if (target.format === "AppImage") {
-				return logSince(target, mark).includes("Install: isSilent") ? true : null
+				const now = fileIdentity(target.executable)
+
+				return now !== "missing" && now !== identity ? true : null
 			}
 
 			try {
@@ -424,19 +565,47 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 	})
 	observe(flow, "U3")
 
-	await findings.check("U4: the window shown by a second launch reminds once, and a second show does not again", async () => {
+	await findings.check("U4: the window shown by a second launch reminds, and a second show within the day does not", async () => {
+		const atReady = count(logSince(target, u0), reminderLog(next))
+		const mark = logMark(target)
+		let how = `at ready, before any second launch (${String(atReady)} line)`
+
 		await secondLaunch(flow)
-		await waitForLog(flow, u0, reminderLog(next), CHECKS_MS)
+
+		if (atReady === 0) {
+			how = "at the second launch"
+
+			try {
+				await waitForLog(flow, mark, reminderLog(next), REMINDER_MS)
+			} catch {
+				const pid = flow.instance[0] ?? fail("no running N-1 to bring forward")
+				const forward = await bringForward(flow, pid)
+
+				how = `after the harness brought the window forward (${forward})`
+
+				try {
+					await waitForLog(flow, mark, reminderLog(next), CHECKS_MS)
+				} catch (error) {
+					await osFor(target)
+						.screenDump(path.join(options.artifacts, "update-flow-u4.png"))
+						.catch((dump: unknown) => console.log(`screen dump: ${errorMessage(dump)}`))
+
+					fail(`${errorMessage(error)}; ${how} (screen in update-flow-u4.png)`)
+				}
+			}
+		}
+
+		findings.info("U4: when the reminder came", how)
 		await secondLaunch(flow)
 		await sleep(SETTLE_MS)
 
 		const shown = count(logSince(target, u0), reminderLog(next))
 
 		if (shown !== 1) {
-			fail(`"${reminderLog(next)}" logged ${String(shown)} times, expected once`)
+			fail(`"${reminderLog(next)}" logged ${String(shown)} times, expected once a day`)
 		}
 
-		return `"${reminderLog(next)}" logged once over two second launches`
+		return `"${reminderLog(next)}" logged once (${how}); a second show logged none`
 	})
 	observe(flow, "U4")
 
@@ -466,6 +635,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		await findings.check("U6: back to 0 % withdraws the waiting update; a quit installs nothing", async () => {
 			const mark = logMark(target)
+			const identity = fileIdentity(target.executable)
 
 			feed.setPointer({ version: next, stagingPercentage: 0 })
 			await waitForLog(flow, mark, withdrawnLog(next), CHECKS_MS)
@@ -483,6 +653,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 			const installed = target.installedVersion()
 			const problems = [
 				...(sameVersion(installed, prevVersion) ? [] : [`the installed app is ${installed}`]),
+				...(fileIdentity(target.executable) === identity ? [] : [`${target.executable} was replaced`]),
 				...(logSince(target, u0).includes(quitInstallLog(next)) ? [`"${quitInstallLog(next)}" logged`] : []),
 				...engine.map(needle => `electron-updater logged "${needle}"`),
 				...installers.map(line => `an installer runs: ${line}`)
@@ -536,19 +707,6 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 		observe(flow, "U7")
 	}
 
-	await findings.check("U8: N-1 never restarted itself", async () => {
-		observe(flow, "U8")
-
-		const unexplained = unexplainedPids(flow.seen, new Set(flow.instances.keys()), flow.launches)
-		const problems = [...flow.gone, ...unexplained.map(pid => `pid ${String(pid)} started with no launch of the harness`)]
-
-		if (problems.length > 0) {
-			fail(problems.join("; "))
-		}
-
-		return `every launch ran one main process until the harness quit it: ${[...flow.instances].map(([pid, ordinal]) => `launch ${String(ordinal)} pid ${String(pid)}`).join(", ")}; no other main process seen`
-	})
-
 	await findings.must("U9: a quit installs N, nothing relaunches, and the harness's launch runs N", () =>
 		quitAndInstall(flow, next, next)
 	)
@@ -565,6 +723,8 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 	}
 
 	await findings.check("U10: a newer release replaces the waiting update, and a quit installs it", async () => {
+		// The reset below deletes userData.
+		findings.attach("update-flow-main-u0-u9.log", tail(path.join(target.userData, "logs", "main.log"), 600))
 		await installFrom(target, path.join(options.prevDir, target.installer), prevVersion, signed)
 		seedUpdaterId(target)
 		feed.setPointer({ version: next })
@@ -583,13 +743,15 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 		await waitForLog(flow, replaced, trayLog(newer), SETTLE_MS)
 
 		const text = logSince(target, replaced)
-		const found = text.indexOf(`updater: Found version ${newer}`)
+		const order = [`updater: Found version ${newer}`, `updater: ${next} is replaced by ${newer}`, readyLog(newer)].map(needle =>
+			text.indexOf(needle)
+		)
 
-		if (found === -1 || found > text.indexOf(readyLog(newer))) {
-			fail(`main.log does not show ${newer} found before it was ready`)
+		if (order.some(at => at === -1) || !order.every((at, index) => index === 0 || at > (order[index - 1] ?? 0))) {
+			fail(`main.log does not show ${newer} found, then ${next} cleared for it, then ${newer} ready`)
 		}
 
-		return `${next} waiting, ${newer} (${next}'s files) found and ready in its place; ${await quitAndInstall(flow, newer, next)}`
+		return `${next} waiting, ${newer} (${next}'s files) found, ${next} cleared for it, ${newer} ready; ${await quitAndInstall(flow, newer, next)}`
 	})
 }
 
@@ -619,8 +781,10 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 	const xvfb = platform === "linux" ? await startXvfb() : null
 	// Set by U0 once its feed runs.
 	const held: { flow: Flow | null } = { flow: null }
+	let stopSampler: () => void = () => undefined
+	let deadline: ReturnType<typeof setTimeout> | undefined
 
-	try {
+	const body = async (): Promise<void> => {
 		const u0 = logMark(target)
 
 		await findings.must("U0: N-1 installed with a seeded staging id, launched on a pointer at 0 %", async () => {
@@ -648,12 +812,14 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 				output: path.join(work, "update-flow-launch-output.log"),
 				instance: [],
 				instances: new Map(),
+				launchCount: 0,
 				seen: new Map(),
 				launches: [],
 				gone: []
 			}
 
 			held.flow = flow
+			stopSampler = startSampler(flow)
 
 			const pids = await launchPrevious(flow)
 
@@ -661,10 +827,42 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 		})
 
 		await scenario(held.flow ?? fail("U0 left no feed"), u0)
+	}
+
+	try {
+		await Promise.race([
+			body(),
+			new Promise<never>((_resolve, reject) => {
+				deadline = setTimeout(() => {
+					reject(new TestFailure(`the scenario's deadline (${String(DEADLINE_MS / 60_000)} min) passed`))
+				}, DEADLINE_MS)
+			})
+		])
 	} catch (error) {
 		await findings.check("the update-flow scenario ran", () => fail(errorMessage(error)))
 	} finally {
+		clearTimeout(deadline)
+		stopSampler()
+
 		const ran = held.flow
+
+		if (ran !== null) {
+			await findings.check("U8: the app never started itself over the whole run", () => {
+				observe(ran, "the run")
+
+				const unexplained = unexplainedPids(ran.seen, new Set(ran.instances.keys()), ran.launches)
+				const problems = [
+					...ran.gone,
+					...unexplained.map(pid => `pid ${String(pid)} ran with no launch of the harness starting it`)
+				]
+
+				if (problems.length > 0) {
+					fail(problems.join("; "))
+				}
+
+				return `every main process was a harness launch's and ran until the harness ended it (${[...ran.instances].map(([pid, ordinal]) => `launch ${String(ordinal)}: pid ${String(pid)}`).join(", ")}); ${String(ran.seen.size)} seen`
+			})
+		}
 
 		findings.attach("update-flow-main.log", tail(path.join(target.userData, "logs", "main.log"), 600))
 		findings.attach("update-flow-feed.txt", ran === null ? "(no feed)" : describeRequests(ran.feed.requests).split("; ").join("\n"))

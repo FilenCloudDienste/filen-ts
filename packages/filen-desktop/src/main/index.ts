@@ -278,6 +278,12 @@ protocol.registerSchemesAsPrivileged([
 // The shell's log, kept beside the other userData files (development has its own userData, so its own log).
 const fileLog = createFileLog(path.join(app.getPath("userData"), "logs"))
 
+// Lines logged after will-quit's flush (electron-updater's quit handler, which starts an install on quit) are written
+// as the process exits.
+process.on("exit", () => {
+	fileLog.flushSync()
+})
+
 function info(message: string): void {
 	console.info(message)
 	fileLog.write("info", message)
@@ -1570,10 +1576,9 @@ const sessionEnd = createSessionEnd(source => {
 // Set once the update installer is launched: the page's unload confirm was answered for it (or there was nothing to
 // confirm), and a cancel could not stop the installer anyway.
 let installingUpdate = false
-// The versions the tray's restart item, the reminder and an install on quit were last logged for: each is logged once
-// per version (scripts/ci/e2e/updateFlow.ts reads these lines).
+// The versions the tray's restart item and an install on quit were last logged for: each is logged once per version
+// (scripts/ci/e2e/updateFlow.ts reads these lines, and every reminder's).
 let trayOfferLogged: string | null = null
-let reminderLogged: string | null = null
 let quitInstallLogged: string | null = null
 
 // Restart into the downloaded update: what the user asked for, or right away under the install tests' feed. Nothing
@@ -1684,11 +1689,7 @@ function maybeRemind(): void {
 	}
 
 	window.webContents.send(CHANNELS.updateReminder, version)
-
-	if (reminderLogged !== version) {
-		reminderLogged = version
-		info(`updater: reminder shown for ${version}`)
-	}
+	info(`updater: reminder shown for ${version}`)
 
 	const record: UpdateReminderRecord = { version: 1, shownAt: now }
 
@@ -2809,14 +2810,6 @@ if (!instanceLock.held) {
 
 		quitting = true
 
-		// A waiting update no Restart started: electron-updater installs it once the app quit.
-		const waiting = updater?.ready() ?? null
-
-		if (waiting !== null && !installingUpdate && quitInstallLogged !== waiting) {
-			quitInstallLogged = waiting
-			info(`updater: install on quit of ${waiting}`)
-		}
-
 		// Staged, no timer: will-quit writes it synchronously. A later pass finds the window gone.
 		if (mainWindow !== null && !mainWindow.isDestroyed()) {
 			windowStates?.stage(captureWindow(mainWindow))
@@ -2847,6 +2840,14 @@ if (!instanceLock.held) {
 		}
 
 		dragTemp.removeAllSync()
+
+		// Past every cancel: a waiting update no Restart started, which electron-updater installs once the app quit.
+		const waiting = updater?.ready() ?? null
+
+		if (waiting !== null && !installingUpdate && quitInstallLogged !== waiting) {
+			quitInstallLogged = waiting
+			info(`updater: install on quit of ${waiting}`)
+		}
 
 		// Final pass only: unsaved() seals the store, so no queued or later write lands over this one. An async write
 		// already past its open (a hide or debounce before the quit) can still rename after it; it holds a capture from

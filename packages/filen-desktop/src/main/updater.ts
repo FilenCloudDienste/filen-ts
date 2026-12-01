@@ -473,6 +473,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 					deps.onChange()
 				} else if (result.updateInfo.version !== waiting) {
 					state.ready = null
+					log.info(`updater: ${waiting} is replaced by ${result.updateInfo.version}`)
 
 					// electron-updater keeps one installer file for every version, so the waiting one is deleted once the
 					// newer one downloads: a replacement that then fails leaves nothing to install, and a later quit only

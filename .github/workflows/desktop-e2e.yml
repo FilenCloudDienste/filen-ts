@@ -989,9 +989,11 @@ jobs:
           DEEP_PACKAGES: ${{ matrix.deep && 'gnome-keyring libsecret-tools dbus-daemon xdotool x11-apps x11-utils fuse3 gdb' || '' }}
           # Chain D: an X11 file manager that takes the drops.
           DRAG_PACKAGES: ${{ matrix.dragout && 'thunar' || '' }}
+          # Scenario update-flow: brings the window forward and dumps the screen when its reminder does not show.
+          FLOW_PACKAGES: ${{ matrix.updateFlow && 'xdotool x11-apps' || '' }}
         run: |
           read -ra apt_net <<< "${APT_NET}"
-          read -ra packages <<< "${DEEP_PACKAGES} ${DRAG_PACKAGES}"
+          read -ra packages <<< "${DEEP_PACKAGES} ${DRAG_PACKAGES} ${FLOW_PACKAGES}"
           sudo apt-get "${apt_net[@]}" update
           sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends xvfb "${packages[@]}"
           # electron-updater asks for root through the first of these it finds, and none can prompt without a desktop
@@ -1105,10 +1107,11 @@ jobs:
         timeout-minutes: 45
         run: node scripts/ci/e2e.ts --scenario update-kill ${{ env.TEST_ARGS }}
       # Scenario update-flow (scripts/ci/e2e/updateFlow.ts): N-1 against the release Worker's feed while the pointer
-      # stages, withdraws and restores N, then quit to install it. Install depth, nothing signed in.
+      # stages, withdraws and restores N, then quit to install it. Install depth, nothing signed in. It ends itself 10
+      # minutes before the timeout, so its findings and logs are kept.
       - name: N-1 -> N, update flow
         if: ${{ !cancelled() && matrix.updateFlow }}
-        timeout-minutes: 60
+        timeout-minutes: 75
         run: node scripts/ci/e2e.ts --scenario update-flow ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # Chain K starts its own D-Bus sessions and talks to them with dbus-send. After chain L, whose 3.0.55 download it
       # reuses where the two share a job (matrix.lane); it signs nothing in, so it gets no secret.

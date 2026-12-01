@@ -15,7 +15,8 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //               one night a week with legacy, by hand only when named. update-kill (N-1's installer killed mid-install,
 //               install depth) runs in every release run and when named; never at night, and not for rpm.
 //               update-flow (staging, re-checks, withdrawal and install on quit, install depth) runs on
-//               UPDATE_FLOW_FORMATS: all of them at release and when named, one a night rotated by the day. keyring
+//               UPDATE_FLOW_FORMATS: all of them at release and when named, one a night rotated by the day (day
+//               modulo 3, so over a week one entry gets a third night). keyring
 //               (chain K, no sign-in) runs on linux-x64-deb: in every nightly and release run that is not at install
 //               depth, and in a custom one that names it. dragout (chain D, drag-out with real OS input, seeded) runs
 //               where DEEP_READY lists it in every nightly and release run that is not at install depth, by hand when
@@ -258,7 +259,7 @@ export const STEP_MINUTES = {
 	olderDeep: 120,
 	olderInstall: 30,
 	updateKill: 45,
-	updateFlow: 60,
+	updateFlow: 75,
 	keyring: 45,
 	dragout: 45,
 	openinapp: 45,
