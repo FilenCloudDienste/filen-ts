@@ -25,6 +25,8 @@ const READY_TIMEOUT_MS = 10 * 60 * 1000
 // The 50 MB upload's pass, from its start to every pair idle.
 const PASS_TIMEOUT_MS = 10 * 60 * 1000
 const BOX_TIMEOUT_MS = 30_000
+// A click that opens main's box settles only after it is answered: past the wait for the box and its answer.
+const CLICK_TIMEOUT_MS = 4 * BOX_TIMEOUT_MS
 // How long N-1 may take to start its install (and quit) after a Restart that asks nothing.
 const RESTART_TIMEOUT_MS = 60_000
 const BUSY_FILE = "p18-busy.bin"
@@ -131,16 +133,30 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 			const before = await windowsBefore(pids)
 			const mark = logMark(target)
 
-			await underReminder(page(), () => restartNow().click({ timeout: 30_000 }))
+			// Not awaited before the box: main shows it synchronously, and the click's input event is acknowledged only once
+			// main runs again, after the box is answered.
+			const click = underReminder(page(), () => restartNow().click({ timeout: CLICK_TIMEOUT_MS })).then(
+				() => null,
+				(error: unknown) => errorMessage(error)
+			)
+
 			await waitFor("the busy prompt", BOX_TIMEOUT_MS, () =>
 				logSince(target, mark).includes(`${ASKED_LOG} (shellBusySyncDetail)`) ? true : null
 			).catch(async (error: unknown) =>
-				fail(`${errorMessage(error)}; pair phases now: ${(await phases().catch(() => [errorMessage(error)])).join(", ")}`)
+				fail(
+					`${errorMessage(error)}; pair phases now: ${(await phases().catch(() => [errorMessage(error)])).join(", ")}; the click: ${(await click) ?? "done"}`
+				)
 			)
 
 			const answered = await cancelBox(pids, before, "previous-P18-busy")
 
 			await waitFor(`"${CANCELLED_LOG}"`, BOX_TIMEOUT_MS, () => (logSince(target, mark).includes(CANCELLED_LOG) ? true : null))
+
+			const clicked = await click
+
+			if (clicked !== null) {
+				fail(`the click did not settle once the box was answered: ${clicked}`)
+			}
 
 			const now = mainPids()
 
