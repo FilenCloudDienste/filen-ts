@@ -31,6 +31,8 @@ export const MERMAID_CONFIG_KEYS = [
 	"maxTextSize",
 	"maxEdges",
 	"elk",
+	"grid",
+	"layered",
 	"darkMode",
 	"htmlLabels",
 	"fontFamily",
