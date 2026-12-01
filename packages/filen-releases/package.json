@@ -7,7 +7,9 @@
 	"type": "module",
 	"exports": {
 		"./worker": "./src/worker.ts",
-		"./bucket": "./src/bucket.ts"
+		"./bucket": "./src/bucket.ts",
+		"./releaseFiles": "./src/releaseFiles.ts",
+		"./stagingPercentage": "./src/stagingPercentage.ts"
 	},
 	"scripts": {
 		"lint": "eslint . && prettier --check \"**/*.ts\"",

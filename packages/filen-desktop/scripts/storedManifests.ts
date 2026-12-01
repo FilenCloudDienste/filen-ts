@@ -3,7 +3,7 @@ import { writeSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { isStableVersion } from "../../filen-shared/src/releaseFiles.ts"
+import { isStableVersion } from "../../filen-releases/src/releaseFiles.ts"
 import { fetchFresh, manifestRequestTimeoutMs, summedManifests } from "./feed.ts"
 
 // Downloads a version's manifests from its stored copies on R2, through the release Worker's versioned route

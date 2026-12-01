@@ -2,7 +2,7 @@ import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { isManifestName } from "../../filen-shared/src/releaseFiles.ts"
+import { isManifestName } from "../../filen-releases/src/releaseFiles.ts"
 import { hashFile, parseFeed, rewriteFeed } from "./feed.ts"
 
 // Re-syncs sha512 and size in every latest*.yml with the files beside it: anything modified after electron-builder

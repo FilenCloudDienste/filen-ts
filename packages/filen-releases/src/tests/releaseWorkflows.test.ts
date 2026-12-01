@@ -58,12 +58,13 @@ describe.each(Object.entries(workflows))("%s-desktop.yml", (_, text) => {
 		expect(text).not.toContain("DESKTOP_R2_FEED_URL")
 	})
 
-	it("checks out the seam, its shared modules and the upload plan", () => {
+	it("checks out the seam, the release rules and the upload plan", () => {
 		const checkout = /sparse-checkout: \|\n((?: {12}\S+\n)+)/.exec(text)?.[1] ?? ""
 
 		expect(checkout.split("\n").map(line => line.trim())).toEqual(
-			expect.arrayContaining(["packages/filen-desktop/scripts", "packages/filen-shared/src", "packages/filen-releases"])
+			expect.arrayContaining(["packages/filen-desktop/scripts", "packages/filen-releases"])
 		)
+		expect(checkout).not.toContain("packages/filen-shared")
 	})
 
 	it("passes the R2 secrets to the seam", () => {

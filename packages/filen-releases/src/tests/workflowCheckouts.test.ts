@@ -199,7 +199,7 @@ describe("sparse checkouts", () => {
 				"packages/filen-desktop/scripts/uploadFeed.sh",
 				"packages/filen-releases/scripts/uploadPlan.ts",
 				"packages/filen-releases/src/layout.ts",
-				"packages/filen-shared/src/releaseFiles.ts"
+				"packages/filen-releases/src/releaseFiles.ts"
 			])
 		)
 		expect([...reachedBy("desktop-e2e.yml test")]).toEqual(
@@ -211,6 +211,22 @@ describe("sparse checkouts", () => {
 		)
 		expect([...reachedBy("desktop-e2e.yml test")].some(file => file.includes("/e2e/chains/"))).toBe(false)
 	})
+
+	// The release rules live in filen-releases, so release work never needs filen-shared (whose changes build mobile).
+	it.each(["release-desktop.yml publish", "rollout-desktop.yml rollout", "desktop-e2e.yml plan", "desktop-e2e.yml test"])(
+		"%s neither checks out nor loads filen-shared",
+		name => {
+			const job = found.find(candidate => `${candidate.workflow} ${candidate.name}` === name)
+
+			expect(job).toBeDefined()
+			expect(job?.sparse.filter(entry => entry.startsWith("packages/filen-shared"))).toEqual([])
+			expect(
+				[...reached(job?.entries ?? [], FULL_CHECKOUT_ONLY[name]?.dirs ?? [])].filter(file =>
+					file.startsWith("packages/filen-shared/")
+				)
+			).toEqual([])
+		}
+	)
 
 	it.each(found.map(job => [`${job.workflow} ${job.name}`, job] as const))("%s holds every file its scripts load", (_, job) => {
 		const exempt = FULL_CHECKOUT_ONLY[`${job.workflow} ${job.name}`]

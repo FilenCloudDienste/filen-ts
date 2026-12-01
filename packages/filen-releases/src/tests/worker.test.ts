@@ -1,5 +1,5 @@
-import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
-import { withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { withVersionedFileUrls } from "../releaseFiles.ts"
+import { withStagingPercentage } from "../stagingPercentage.ts"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { DESKTOP_POINTER_KEY } from "../layout.ts"
 import { POINTER_TTL_MS, createWorker } from "../worker.ts"

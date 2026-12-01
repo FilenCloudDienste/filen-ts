@@ -87,6 +87,7 @@ jobs:
               - '.github/workflows/typecheck.yml'
               - 'packages/filen-desktop/**'
               - 'packages/filen-shared/**'
+              - 'packages/filen-releases/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'patches/**'

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../stagingPercentage.ts"
 
 const manifest = [
 	"version: 4.0.0",

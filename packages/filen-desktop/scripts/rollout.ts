@@ -2,8 +2,8 @@ import { writeSync } from "node:fs"
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { isManifestName } from "../../filen-shared/src/releaseFiles.ts"
-import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+import { isManifestName } from "../../filen-releases/src/releaseFiles.ts"
+import { parseStagingPercentage, withStagingPercentage } from "../../filen-releases/src/stagingPercentage.ts"
 import {
 	fetchFresh,
 	manifestRequestTimeoutMs,

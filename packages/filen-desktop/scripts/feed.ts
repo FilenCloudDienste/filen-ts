@@ -11,8 +11,8 @@ import {
 	manifestLines,
 	unquoteManifestScalar as unquote,
 	withVersionedFileUrls
-} from "../../filen-shared/src/releaseFiles.ts"
-import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+} from "../../filen-releases/src/releaseFiles.ts"
+import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-releases/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
 // `files` list of flat maps. Only that shape is read, so anything else fails parsing instead of being skipped. Lines

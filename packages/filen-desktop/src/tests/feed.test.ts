@@ -3,8 +3,8 @@ import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
-import { withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { withVersionedFileUrls } from "@filen/releases/releaseFiles"
+import { withStagingPercentage } from "@filen/releases/stagingPercentage"
 import { describe, expect, it } from "vitest"
 import {
 	appendFeedFiles,

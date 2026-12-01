@@ -9,8 +9,8 @@ import {
 	STABLE_VERSION,
 	unquoteManifestScalar,
 	withVersionedFileUrls
-} from "@filen/shared/releaseFiles"
-import { withStagingPercentage } from "@filen/shared/stagingPercentage"
+} from "../releaseFiles.ts"
+import { withStagingPercentage } from "../stagingPercentage.ts"
 
 const manifest = [
 	"version: 4.0.1",

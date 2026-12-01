@@ -1,6 +1,6 @@
 import "./arkJitless.ts"
-import { compareStableVersions, withVersionedFileUrls } from "@filen/shared/releaseFiles"
-import { canonicalStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { compareStableVersions, withVersionedFileUrls } from "./releaseFiles.ts"
+import { canonicalStagingPercentage, withStagingPercentage } from "./stagingPercentage.ts"
 import type { ReleasesBucket } from "./bucket.ts"
 import { DESKTOP_POINTER_KEY, desktopReleaseKey, isManifestName, isObjectName, isStableVersion } from "./layout.ts"
 import { listAll, renderIndex, type IndexRow } from "./listing.ts"

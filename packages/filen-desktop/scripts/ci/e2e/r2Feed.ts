@@ -19,7 +19,7 @@ import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { pathToFileURL } from "node:url"
 import type { ReleasesBucket, StoredObject, StoredObjectBody } from "@filen/releases/bucket"
-import { isManifestName, isStableVersion } from "../../../../filen-shared/src/releaseFiles.ts"
+import { isManifestName, isStableVersion } from "../../../../filen-releases/src/releaseFiles.ts"
 import { DESKTOP_FEED_URL, DESKTOP_POINTER_KEY, serializePointer } from "../../../../filen-releases/src/layout.ts"
 import { fail, TestFailure, type FeedRequest, type FeedServer } from "../support.ts"
 
