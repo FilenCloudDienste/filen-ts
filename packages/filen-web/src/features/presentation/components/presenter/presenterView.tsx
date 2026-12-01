@@ -294,6 +294,7 @@ export function PresenterView({
 			}}
 		>
 			<div
+				data-slot="presenter-bar"
 				className={cn(
 					"flex flex-wrap items-center gap-2 border-b border-border py-1.5",
 					sameWindow === undefined ? "px-3" : "min-h-14 pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome"

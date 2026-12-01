@@ -56,4 +56,13 @@ describe("SidebarDrawer", () => {
 
 		expect(onOpenChange).toHaveBeenLastCalledWith(true, expect.anything())
 	})
+
+	it("starts flush under the desktop strip, like the shell's panels", async () => {
+		render(shell(true, true))
+
+		const popup = await screen.findByRole("dialog", { name: "Drive" })
+
+		expect(popup.className.split(" ")).toEqual(expect.arrayContaining(["m-2", "mt-(--shell-row-pad-top)"]))
+		expect(popup.parentElement?.className).toContain("pt-(--window-inset-corner)")
+	})
 })

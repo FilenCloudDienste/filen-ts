@@ -41,13 +41,14 @@ export function SidePanelDrawer({
 		>
 			<DrawerPrimitive.Portal>
 				<DrawerPrimitive.Backdrop className={SCRIM_CLASS} />
-				{/* Desktop: the right-docked panel starts below the Windows/Linux window-controls band. */}
+				{/* Desktop: the right-docked panel starts flush under the Windows/Linux window-controls band (or a layer's
+				    taller row), with the 0.5rem gap only where there is none. */}
 				<DrawerPrimitive.Viewport className="fixed inset-0 z-50 flex justify-end pt-(--window-inset-top) app-region-no-drag">
 					<DrawerPrimitive.Popup
 						aria-label={label}
 						initialFocus={initialFocus}
 						className={cn(
-							"m-2 flex max-w-[calc(100vw-1rem)] duration-100 outline-none data-open:animate-in data-open:slide-in-from-right data-closed:animate-out data-closed:slide-out-to-right",
+							"m-2 mt-(--shell-row-pad-top) flex max-w-[calc(100vw-1rem)] duration-100 outline-none data-open:animate-in data-open:slide-in-from-right data-closed:animate-out data-closed:slide-out-to-right",
 							className
 						)}
 					>

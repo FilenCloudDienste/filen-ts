@@ -277,9 +277,11 @@ describe("presenter view", () => {
 
 	// The bar holding the clocks and the slide count.
 	function presenterBarClasses(root: ParentNode): string[] {
-		const count = Array.from(root.querySelectorAll("span")).find(span => span.textContent === "Slide 1 of 3")
+		const bar = root.querySelector('[data-slot="presenter-bar"]')
 
-		return count?.parentElement?.className.split(" ") ?? []
+		expect(bar).not.toBeNull()
+
+		return bar?.className.split(" ") ?? []
 	}
 
 	it("the same-window presenter bar clears the window buttons and drags", () => {

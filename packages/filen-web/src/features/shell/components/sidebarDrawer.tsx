@@ -57,14 +57,15 @@ export function SidebarDrawer({
 		>
 			<DrawerPrimitive.Portal keepMounted={true}>
 				<DrawerPrimitive.Backdrop className={SCRIM_CLASS} />
-				{/* Desktop: the panel starts below the macOS traffic lights or the Windows/Linux controls band. */}
+				{/* Desktop: the panel starts below the macOS traffic lights or the Windows/Linux controls band, flush under
+				    the band like the shell's panels (--shell-row-pad-top: 0 under it, 0.5rem otherwise). */}
 				<DrawerPrimitive.Viewport className="fixed inset-0 z-50 flex pt-(--window-inset-corner) app-region-no-drag">
 					{/* aria-label rather than a Drawer.Title: each panel already renders its own <h2>, and the
 					    popup merges consumer props last so this wins as the accessible name. */}
 					<DrawerPrimitive.Popup
 						id={SIDEBAR_DRAWER_ID}
 						aria-label={label}
-						className="m-2 flex max-w-[85vw] duration-100 outline-none data-open:animate-in data-open:slide-in-from-left data-closed:animate-out data-closed:slide-out-to-left"
+						className="m-2 mt-(--shell-row-pad-top) flex max-w-[85vw] duration-100 outline-none data-open:animate-in data-open:slide-in-from-left data-closed:animate-out data-closed:slide-out-to-left"
 					>
 						{panel}
 					</DrawerPrimitive.Popup>

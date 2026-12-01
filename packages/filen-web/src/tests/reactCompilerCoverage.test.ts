@@ -944,3 +944,29 @@ describe("React Compiler coverage of Find & redact", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "FindingRows")).toBe(false)
 	})
 })
+
+// The desktop window chrome: the shell's strip, the full-window layers' hooks and headers, and the select that keeps
+// clear of the window buttons re-render with their hosts, so each must compile.
+describe("React Compiler coverage of the window chrome", () => {
+	it.each([
+		["src/features/shell/components/titleStrip.tsx", "TitleStrip"],
+		["src/lib/useWindowLayer.ts", "useWindowLayer"],
+		["src/features/presentation/components/presenter/presenterView.tsx", "PresenterSameWindowLayer"],
+		["src/features/presentation/components/presenter/presenterView.tsx", "PresenterView"],
+		["src/components/ui/select.tsx", "SelectPositioner"],
+		["src/features/publicLinks/components/publicLinkShell.tsx", "PublicLinkShell"]
+	])("compiles %s's %s", (file, fnName) => {
+		const events = compile(file)
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
+	})
+
+	// Nothing in it to memoize: it only has to compile.
+	it("compiles the slide show's ShowWindowLayer", () => {
+		const events = compile("src/features/presentation/components/slideshow/showWindowLayer.tsx")
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "ShowWindowLayer")).toBe(true)
+	})
+})
