@@ -84,6 +84,25 @@ describe("uploadOrder", () => {
 		])
 	})
 
+	it("uploads latest.yml last of all, the marker that a version is fully stored", () => {
+		const names = [
+			"latest.yml",
+			"latest-mac.yml",
+			"latest-linux.yml",
+			"latest-linux-arm64.yml",
+			"SHA256SUMS",
+			"Filen_win.exe",
+			"zz.blockmap"
+		]
+
+		expect(uploadOrder(names, "4.0.1").at(-1)?.file).toBe("latest.yml")
+		expect(uploadOrder([...names].reverse(), "4.0.1").at(-1)?.file).toBe("latest.yml")
+	})
+
+	it("throws without latest.yml", () => {
+		expect(() => uploadOrder(["latest-mac.yml", "Filen_mac.zip"], "4.0.1")).toThrow(/latest\.yml/)
+	})
+
 	it("throws without a manifest", () => {
 		expect(() => uploadOrder(["Filen_win.exe"], "4.0.1")).toThrow(/manifest/)
 	})

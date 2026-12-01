@@ -209,15 +209,48 @@ describe("uploadPlan pointer", () => {
 		expect(result.stdout).toBe("")
 	})
 
-	it("full mode with the version stored but not live is a re-run that leaves the pointer", () => {
+	it("full mode with the version stored behind a newer live one leaves the pointer, resumed or not", () => {
 		release()
 
-		for (const live of ['{"version":"4.0.0"}\n', '{"version":"4.0.2"}\n']) {
-			const result = pointer(live, "--stored")
+		for (const flags of [["--stored"], ["--stored", "--resume"]]) {
+			const result = pointer('{"version":"4.0.2"}\n', ...flags)
 
 			expect(result.status).toBe(12)
 			expect(result.stdout).toBe("")
 		}
+	})
+
+	it("full mode with the version stored over an older live one after a publish leaves the pointer", () => {
+		release()
+
+		const result = pointer('{"version":"4.0.0"}\n', "--stored")
+
+		expect(result.status).toBe(13)
+		expect(result.stdout).toBe("")
+	})
+
+	it("full mode resumes a stored version over an older live one when the release was never published", () => {
+		release({}, { win: 40, mac: 40 })
+
+		const result = pointer('{"version":"4.0.0"}\n', "--stored", "--resume")
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1","stagingPercentage":40}\n')
+	})
+
+	it("--resume leaves an already-live version alone and has no effect before the upload", () => {
+		release()
+
+		expect(pointer('{"version":"4.0.1","stagingPercentage":10}\n', "--stored", "--resume").status).toBe(10)
+		expect(pointer('{"version":"4.0.0"}\n', "--resume").status).toBe(0)
+		expect(pointer('{"version":"4.0.2"}\n', "--resume").status).toBe(11)
+	})
+
+	it("refuses --resume with a rollout mode", () => {
+		release()
+
+		expect(pointer('{"version":"4.0.0"}\n', "--promote", "--resume").status).toBe(1)
+		expect(pointer('{"version":"4.0.2"}\n', "--rollback", "--resume").status).toBe(1)
 	})
 
 	it("full mode with the version stored and no live pointer writes the pointer", () => {

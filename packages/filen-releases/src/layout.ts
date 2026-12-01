@@ -58,7 +58,11 @@ export function objectContentType(name: string): string {
 	return CONTENT_TYPES.find(([suffix]) => name.endsWith(suffix))?.[1] ?? "application/octet-stream"
 }
 
-// Artifacts go up before the manifests that name them, so a manifest never points at a missing object.
+// The manifest uploaded last of a version's objects: once it is on R2, every object of the version is.
+export const LAST_OBJECT = "latest.yml"
+
+// Artifacts go up before the manifests that name them, so a manifest never points at a missing object, and LAST_OBJECT
+// goes up last of all, so the upload seam can take its presence as the version being fully stored.
 export function uploadOrder(names: readonly string[], version: string): { file: string; key: string; contentType: string }[] {
 	if (!isStableVersion(version)) {
 		throw new Error(`Invalid release version: ${JSON.stringify(version)}`)
@@ -87,11 +91,17 @@ export function uploadOrder(names: readonly string[], version: string): { file: 
 		throw new Error("No latest*.yml manifest to upload")
 	}
 
+	if (!manifests.includes(LAST_OBJECT)) {
+		throw new Error(`No ${LAST_OBJECT} to upload`)
+	}
+
 	if (artifacts.length === 0) {
 		throw new Error("No artifact to upload")
 	}
 
-	return [...artifacts.sort(), ...manifests.sort()].map(file => ({
+	const others = manifests.filter(name => name !== LAST_OBJECT).sort()
+
+	return [...artifacts.sort(), ...others, LAST_OBJECT].map(file => ({
 		file,
 		key: desktopReleaseKey(version, file),
 		contentType: objectContentType(file)

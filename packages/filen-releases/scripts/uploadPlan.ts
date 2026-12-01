@@ -11,15 +11,17 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 //
 //   node scripts/uploadPlan.ts files <dir> <version>
 //     One "<file>\t<key>\t<content type>" line per object, artifacts before manifests.
-//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback | --promote]
+//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored] [--resume]
+//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> --manifests-only | --rollback | --promote
 //     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
-//     in <file> (empty: none). --stored (full mode only) says <version> is already on R2. In full mode, printing
-//     nothing:
+//     in <file> (empty: none). Full mode: --stored says <version> is already on R2; --resume says its GitHub release
+//     was never published, so a stored version is a run that stopped before its pointer write. Printing nothing:
 //       10  <version> is live: a re-run; upload nothing and keep the pointer, with any staging a rollout set.
-//       12  <version> is stored but not live: a re-run after a rollback or a newer release; upload nothing and leave
-//           the pointer.
-//       11  a newer version is live: upload the version's objects and leave the pointer.
-//     A stored version with no live pointer is uploaded again and pointed at, as a run that failed before its pointer.
+//       11  <version> is not stored and a newer version is live: upload its objects and leave the pointer.
+//       12  <version> is stored and a newer version is live: upload nothing and leave the pointer.
+//       13  <version> is stored, an older version is live and the release was published, as after a rollback: upload
+//           nothing and leave the pointer.
+//     A stored version with no live pointer, or with an older one and --resume, is pointed at (exit 0).
 //     --manifests-only needs <version> live; --rollback a newer live version; --promote an older one or none.
 //
 // Every refusal exits 1 with an ::error:: line.
@@ -28,7 +30,8 @@ const usage =
 	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback | --promote]"
 const ALREADY_LIVE = 10
 const OLDER_THAN_LIVE = 11
-const STORED_NOT_LIVE = 12
+const STORED_BEHIND_LIVE = 12
+const STORED_AFTER_PUBLISH = 13
 
 function fail(message: string): never {
 	console.error(`::error::${message}`)
@@ -147,6 +150,7 @@ const { values, positionals } = attempt(() =>
 		options: {
 			live: { type: "string" },
 			stored: { type: "boolean", default: false },
+			resume: { type: "boolean", default: false },
 			"manifests-only": { type: "boolean", default: false },
 			rollback: { type: "boolean", default: false },
 			promote: { type: "boolean", default: false }
@@ -164,7 +168,7 @@ if (!isStableVersion(version)) {
 }
 
 if (command === "files") {
-	if (values.live !== undefined || values.stored || values["manifests-only"] || values.rollback || values.promote) {
+	if (values.live !== undefined || values.stored || values.resume || values["manifests-only"] || values.rollback || values.promote) {
 		fail(usage)
 	}
 
@@ -174,7 +178,7 @@ if (command === "files") {
 } else if (command === "pointer") {
 	if (
 		values.live === undefined ||
-		[values.stored, values["manifests-only"], values.rollback, values.promote].filter(Boolean).length > 1
+		[values.stored || values.resume, values["manifests-only"], values.rollback, values.promote].filter(Boolean).length > 1
 	) {
 		fail(usage)
 	}
@@ -205,8 +209,10 @@ if (command === "files") {
 		}
 	} else if (current === version) {
 		process.exit(ALREADY_LIVE)
-	} else if (values.stored && current !== null) {
-		process.exit(STORED_NOT_LIVE)
+	} else if (values.stored && current !== null && compareStableVersions(current, version) > 0) {
+		process.exit(STORED_BEHIND_LIVE)
+	} else if (values.stored && current !== null && !values.resume) {
+		process.exit(STORED_AFTER_PUBLISH)
 	} else if (current !== null && compareStableVersions(current, version) > 0) {
 		// Builds of two tags can overlap, so an older tag may publish after a newer one: it must not take the feed back.
 		process.exit(OLDER_THAN_LIVE)
