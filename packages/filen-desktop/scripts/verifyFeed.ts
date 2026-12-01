@@ -3,7 +3,7 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
-import { hashStream, parseFeed, stagingPercentage } from "./feed.ts"
+import { hashStream, parseFeed, stagingPercentage, type Feed } from "./feed.ts"
 
 // Reads the published feed back the way an installed client does: each manifest must be byte-identical to the one
 // released (and carry a valid stagingPercentage, if any), and every file it lists must download with the listed sha512
@@ -63,9 +63,10 @@ if (manifests.length === 0) {
 
 for (const manifest of manifests) {
 	const local = await readFile(path.join(dir, manifest), "utf8")
-	const feed = parseFeed(local, manifest)
+	let feed: Feed
 
 	try {
+		feed = parseFeed(local, manifest)
 		stagingPercentage(feed, manifest)
 	} catch (error) {
 		failures.push(error instanceof Error ? error.message : String(error))

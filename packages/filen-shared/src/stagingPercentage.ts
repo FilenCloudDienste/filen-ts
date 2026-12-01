@@ -3,7 +3,8 @@
  * one place it is parsed and written, for the desktop feed scripts (plain Node) and the release Worker, so it stays
  * import-free and free of Node-only APIs. No key means 100 %; a key of 100 would exclude an install whose staging id
  * maps to exactly 1.0 (electron-updater offers only when `percentage < stagingPercentage`), so callers pass null for
- * 100.
+ * 100. Parsing is stricter than electron-updater's parseInt on purpose: only the canonical 0-100 this module writes
+ * passes, so a hand-edited value fails a check instead of meaning something else to clients.
  */
 
 const KEY = "stagingPercentage"

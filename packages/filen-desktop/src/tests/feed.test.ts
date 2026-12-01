@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
-import { parseFeed, rewriteFeed, rolloutRefusal, rolloutStaging, stagingPercentage } from "../../scripts/feed.ts"
+import { parseFeed, rewriteFeed, rolloutRefusal, rolloutStaging, sameApartFromStaging, stagingPercentage } from "../../scripts/feed.ts"
 
 // The shape electron-builder 26 writes (js-yaml dump, two-space list indent, quoted ISO releaseDate), with the
 // minimumSystemVersion line scripts/dist.ts prepends to the Mac manifest.
@@ -126,6 +126,15 @@ describe("parseFeed", () => {
 		)
 	})
 
+	it("throws on a duplicated key, which clients' js-yaml refuses", () => {
+		expect(() => parseFeed(`stagingPercentage: 10\n${win}stagingPercentage: 20\n`, "latest.yml")).toThrow(
+			'latest.yml: duplicate key "stagingPercentage"'
+		)
+		expect(() => parseFeed(win.replace("    size: 500\n", "    size: 500\n    size: 501\n"), "latest.yml")).toThrow(
+			'latest.yml: duplicate key "size"'
+		)
+	})
+
 	it("rejects a CRLF manifest instead of reading values with a trailing carriage return", () => {
 		expect(() => parseFeed(win.replaceAll("\n", "\r\n"), "latest.yml")).toThrow(/unexpected line/)
 	})
@@ -212,8 +221,7 @@ describe("rolloutRefusal", () => {
 		expect(rolloutRefusal("percentage", "4.0.1-beta.1", [at("4.0.1-beta.1")], [at("4.0.1-beta.1")])).toMatch(/4\.0\.1-beta\.1/)
 	})
 
-	it("refuses without manifests or without a live copy of each", () => {
-		expect(rolloutRefusal("pause", "4.0.1", [], [])).not.toBeNull()
+	it("refuses without a live copy of each", () => {
 		expect(rolloutRefusal("pause", "4.0.1", [at("4.0.1"), at("4.0.1")], [at("4.0.1")])).not.toBeNull()
 	})
 
@@ -250,6 +258,16 @@ describe("rolloutRefusal", () => {
 		expect(rolloutRefusal("rollback", "4.0.3", [at("4.0.3")], [at("4.0.2")])).toMatch(/4\.0\.2/)
 		expect(rolloutRefusal("rollback", "4.0.9", [at("4.0.9")], [at("4.0.10")])).toBeNull()
 		expect(rolloutRefusal("rollback", "4.0.10", [at("4.0.10")], [at("4.0.9")])).toMatch(/4\.0\.9/)
+	})
+
+	it("names the missing manifests", () => {
+		expect(rolloutRefusal("pause", "4.0.1", [], [])).toBe("no local manifests")
+	})
+
+	it("compares local and live manifests apart from stagingPercentage", () => {
+		expect(sameApartFromStaging(win, `stagingPercentage: 30\n${win}`)).toBe(true)
+		expect(sameApartFromStaging(`stagingPercentage: 10\n${win}`, win)).toBe(true)
+		expect(sameApartFromStaging(win, win.replace("size: 500", "size: 501"))).toBe(false)
 	})
 
 	it("returns null when they match", () => {

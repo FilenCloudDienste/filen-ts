@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
 // `files` list of flat maps. Only that shape is read, so anything else fails parsing instead of being skipped. Lines
@@ -63,6 +63,15 @@ function toFile(fields: Map<string, string>, manifest: string): FeedFile {
 	return { url, sha512, size, isAdminRightsRequired: fields.get("isAdminRightsRequired") === "true" }
 }
 
+// js-yaml, which clients load the manifest with, throws on a duplicated mapping key, failing every update check.
+function setOnce(map: Map<string, string>, key: string, value: string, manifest: string): void {
+	if (map.has(key)) {
+		throw new Error(`${manifest}: duplicate key "${key}"`)
+	}
+
+	map.set(key, value)
+}
+
 export function parseFeed(text: string, manifest: string): Feed {
 	const top = new Map<string, string>()
 	const files: FeedFile[] = []
@@ -88,7 +97,7 @@ export function parseFeed(text: string, manifest: string): Feed {
 		const field = entryLine.exec(line)
 
 		if (field && entry) {
-			entry.set(field[1] ?? "", unquote(field[2] ?? ""))
+			setOnce(entry, field[1] ?? "", unquote(field[2] ?? ""), manifest)
 
 			continue
 		}
@@ -104,7 +113,7 @@ export function parseFeed(text: string, manifest: string): Feed {
 			entry = null
 		}
 
-		top.set(key[1] ?? "", unquote(key[2] ?? ""))
+		setOnce(top, key[1] ?? "", unquote(key[2] ?? ""), manifest)
 	}
 
 	if (entry) {
@@ -240,7 +249,11 @@ export function rolloutRefusal(mode: RolloutMode, version: string, local: readon
 		return `${version} is not a stable X.Y.Z version`
 	}
 
-	if (local.length === 0 || local.length !== live.length) {
+	if (local.length === 0) {
+		return "no local manifests"
+	}
+
+	if (local.length !== live.length) {
 		return `${local.length} local manifests but ${live.length} live ones`
 	}
 
@@ -265,6 +278,14 @@ export function rolloutRefusal(mode: RolloutMode, version: string, local: readon
 	}
 
 	return null
+}
+
+/**
+ * Whether a local manifest is the live one apart from its stagingPercentage, so staging or pausing the live release
+ * republishes exactly its hashes and sizes.
+ */
+export function sameApartFromStaging(localText: string, liveText: string): boolean {
+	return withStagingPercentage(localText, null) === withStagingPercentage(liveText, null)
 }
 
 /**
