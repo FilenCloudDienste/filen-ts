@@ -133,7 +133,7 @@
 		"react-i18next": "^18.0.3",
 		"react-native": "0.88.1",
 		"react-native-blob-util": "^0.25.1",
-		"react-native-boost": "^2.0.3",
+		"react-native-boost": "^2.2.0",
 		"react-native-document-scanner-plugin": "^2.0.4",
 		"react-native-edge-to-edge": "^1.8.2",
 		"react-native-gesture-handler": "~3.4.0",
