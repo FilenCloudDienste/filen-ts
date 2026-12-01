@@ -1,31 +1,12 @@
-# Stages, pauses, rolls back or promotes the published desktop update feed by rewriting only the R2 pointer
-# (desktop/current.json): no GitHub release asset changes and no manifest or artifact upload. Every mode takes the
-# version's manifests from its stored copies on R2, so it works whatever state the GitHub release is in (an emergency
-# pause of a release still in draft included), lets scripts/rollout.ts check them against the live feed and write the
-# new stagingPercentage into local copies, publishes the pointer through scripts/uploadFeed.sh and reads the served
-# manifests back. No mode uses or changes the GitHub release, nor which one is marked Latest.
+# Rewrites only the R2 pointer (desktop/current.json) of the desktop feed, from the version's manifests stored on R2.
 #
 # Modes:
-#   percentage  Offers the live version to the given share of installs (0-100). 0 pauses; raising the percentage
-#               resumes.
-#   pause       Writes 0: clients that have not downloaded the release yet stop being offered it. Waiting clients
-#               withdraw at their next hourly check, except where macOS Squirrel has already staged the update.
-#   rollback    Re-points the feed to an older stable version stored on R2 (desktop/releases/<version>/) that is not
-#               the live one, with the given percentage or, without one, 100 (the staging its stored manifests carry,
-#               as every release ships at 100). Installs already on a newer version do not downgrade
-#               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
-#               and offers the older one to installs below it.
-#   promote     Points the feed to a newer stable version stored on R2 than the live one, or to any stored version
-#               when no pointer exists yet, with the given percentage or, without one, 100. A release run that stopped
-#               before its pointer write is finished by re-running its failed jobs; promote is the manual way to point
-#               the feed forward, e.g. at a published release left behind after a rollback. GitHub's Latest marker is
-#               not changed: set it with `gh release edit filen-desktop@<version> --latest`.
+#   percentage  Offers the live version to the given share of installs (0-100).
+#   pause       Writes 0; new installs still get the live version.
+#   rollback    Points the feed at an older version stored on R2; installed clients never downgrade.
+#   promote     Points the feed at a newer version stored on R2; then `gh release edit filen-desktop@<version> --latest`.
 #
-# Secrets (names only; values live in the repository or organization settings): R2_ACCESS_KEY_ID,
-# R2_SECRET_ACCESS_KEY and CLOUDFLARE_ACCOUNT_ID, the R2 API token (S3 access key pair) allowed to write the releases
-# bucket and the Cloudflare account that holds it.
-#
-# The 3.x feed is maintained by hand outside CI.
+# Secrets: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID (R2 write).
 name: Rollout desktop
 
 on:

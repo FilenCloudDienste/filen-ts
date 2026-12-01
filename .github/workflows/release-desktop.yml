@@ -1,29 +1,11 @@
-# Signed release of filen-desktop to the update feed every installed client polls, triggered by a version tag such
-# as `filen-desktop@4.0.0`. The tag must match package.json's version.
+# Signed release of filen-desktop, triggered by a tag `filen-desktop@<version>` matching package.json's version.
+# Builds, tests and publishes to a draft GitHub release, then to R2 through scripts/uploadFeed.sh (pointer last, at
+# 100 %), reads releases.filen.io back and makes the GitHub release public. A failure leaves the feed untouched.
+# Recover with "Re-run failed jobs", never a rebuild: a re-run of a version already on R2 uploads nothing.
 #
-# Order: preflight (tag, version, secrets) -> one web build and the arm64 Cloud Files helper -> signed per-platform
-# builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS,
-# which must equal the copy already stored on R2 or published on GitHub, if any -> a draft GitHub release with every
-# artifact and SHA256SUMS (a published release's assets are never replaced), read back against SHA256SUMS -> R2
-# through scripts/uploadFeed.sh (SHA256SUMS, the artifacts, the manifests with latest.yml last, then the current.json
-# pointer), at 100 % -> releases.filen.io read back (the served manifests, then every stored file against SHA256SUMS)
-# -> the GitHub release made public. A failure at any step leaves the feed untouched. A tag older than the live
-# version uploads its files to R2 and leaves the pointer on the newer one. A re-run of a version already on R2 uploads
-# nothing; it points the feed at the version only when its GitHub release was never published (a run that stopped
-# before its pointer write) and no newer version is live, and otherwise leaves the pointer as it is. Staging, pausing,
-# rolling back and promoting a published release is rollout-desktop.yml's job.
-# The 3.x feed is maintained by hand outside CI.
-#
-# Secrets (names only; values live in the repository or organization settings):
-#   CSC_LINK, CSC_KEY_PASSWORD      Developer ID Application certificate (.p12, base64) of Team 7YTW5D2K7P and its
-#                                   password; the installed Macs only accept an update signed by that team.
-#   APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD
-#                                   Apple ID and app-specific password used to notarize the apps and disk images.
-#   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
-#                                   Service principal allowed to sign with the Azure Trusted Signing account below.
-#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID
-#                                   R2 API token (S3 access key pair) allowed to write the releases bucket, and the
-#                                   Cloudflare account that holds it.
+# Secrets: CSC_LINK, CSC_KEY_PASSWORD (Developer ID certificate of Team 7YTW5D2K7P), APPLE_ID,
+# APPLE_APP_SPECIFIC_PASSWORD (notarization), AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET (Trusted Signing),
+# R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID (R2 write).
 name: Release desktop
 
 on:

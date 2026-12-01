@@ -1,7 +1,6 @@
-# Production deploy of the release-download Worker (packages/filen-releases/wrangler.jsonc) to releases.filen.io,
-# triggered by a version tag such as `filen-releases@1.2.3`. The tag must match package.json's version.
-# Secrets: CLOUDFLARE_RELEASES_DEPLOY_TOKEN (an account API token; wrangler reads it as CLOUDFLARE_API_TOKEN; its
-# permissions are listed in packages/filen-releases/README.md) and CLOUDFLARE_ACCOUNT_ID.
+# Production deploy of the release-download Worker (packages/filen-releases) to releases.filen.io, triggered by a tag
+# `filen-releases@<version>` matching package.json's version.
+# Secrets: CLOUDFLARE_RELEASES_DEPLOY_TOKEN (read by wrangler as CLOUDFLARE_API_TOKEN) and CLOUDFLARE_ACCOUNT_ID.
 name: Deploy releases
 
 on:
