@@ -1255,6 +1255,9 @@ importers:
       '@tanstack/react-virtual':
         specifier: 3.14.31
         version: 3.14.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@tanstack/virtual-core':
+        specifier: 3.19.16
+        version: 3.19.16
       '@wllama/wllama':
         specifier: 3.8.1
         version: 3.8.1(patch_hash=bac6c3dcc6089774f199f36f59a0579762a384be2acd80b97b9633c032a67737)

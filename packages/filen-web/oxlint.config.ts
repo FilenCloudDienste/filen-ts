@@ -31,6 +31,16 @@ const NO_LAZY_LOADING = [
 	}
 ]
 
+// useVirtualList's handle is one mutable engine for the list's life: a compiled component memoizes on it and keeps
+// the state it read first. Render reads the snapshot (virtualItems, totalSize; range, scrollOffset, isScrolling and
+// measurements with scrollState); a callback (an arrow or function expression) may read the handle.
+const VIRTUAL_LIST_HANDLE_RENDER_READS = {
+	selector:
+		"MemberExpression[object.type='MemberExpression'][object.property.name='handle'][property.name=/^(range|scrollOffset|isScrolling|measurementsCache|scrollRect|getVirtualItems|getTotalSize)$/]:not(ArrowFunctionExpression MemberExpression, FunctionExpression MemberExpression)",
+	message:
+		"Don't read useVirtualList's handle state while rendering; read the snapshot (pass scrollState: true for range, scrollOffset, isScrolling and measurements)."
+}
+
 const ASSISTANT_FORBIDDEN =
 	"The assistant acts on model output that text other people wrote can steer, so it never reaches irreversible or security-critical operations."
 
@@ -417,6 +427,7 @@ export default defineConfig({
 						selector: "ImportExpression:not([source.value='@/e2e-hooks'])",
 						message: "No dynamic imports in app code; import statically."
 					},
+					VIRTUAL_LIST_HANDLE_RENDER_READS,
 					...NO_LAZY_LOADING
 				]
 			}
@@ -435,6 +446,7 @@ export default defineConfig({
 					"error",
 					{ selector: "ImportExpression", message: "A dynamic import would slip past the assistant's import restrictions." },
 					...ASSISTANT_NO_DESKTOP_GLOBAL,
+					VIRTUAL_LIST_HANDLE_RENDER_READS,
 					...NO_LAZY_LOADING
 				]
 			}

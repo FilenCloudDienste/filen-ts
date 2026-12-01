@@ -1,4 +1,5 @@
 import { defineConfig } from "vitest/config"
+import babel from "@rolldown/plugin-babel"
 import { SINGLETONS } from "./vite/singletons.ts"
 import { officeFonts } from "./vite/office-fonts-plugin.ts"
 import { officeHyphenation } from "./vite/office-hyphenation-plugin.ts"
@@ -13,6 +14,12 @@ export default defineConfig({
 	// virtual:office-fonts (the viewer's font URLs), virtual:office-hyphenation, virtual:spellcheck-assets,
 	// virtual:pdfjs-assets, virtual:three-assets, virtual:ocr-assets and virtual:mermaid-frame resolve in tests as in the app.
 	plugins: [
+		// Components a test must run the way the app builds them, through the React Compiler (vite.config.ts).
+		babel({
+			include: /\/src\/tests\/compiled\/[^/]+\.tsx?$/,
+			presets: ["@babel/preset-typescript"],
+			plugins: [["babel-plugin-react-compiler", {}]]
+		}),
 		officeFonts(),
 		officeHyphenation(),
 		spellcheckAssets(),

@@ -71,6 +71,7 @@
 		"@tanstack/react-query-persist-client": "^5.108.4",
 		"@tanstack/react-router": "^1.170.46",
 		"@tanstack/react-virtual": "3.14.31",
+		"@tanstack/virtual-core": "3.19.16",
 		"@wllama/wllama": "3.8.1",
 		"arktype": "2.2.10",
 		"asn1js": "4.1.0",
