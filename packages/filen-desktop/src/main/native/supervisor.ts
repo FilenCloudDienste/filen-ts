@@ -113,6 +113,9 @@ export interface NativeSupervisor {
 	ensure(reason: string): void
 	// The vault holds `blob` now: another user or changed credentials restart the host with it.
 	sessionChanged(blob: string): void
+	// A sign-out is about to clear the vault (true), or its clear failed (false): until signedOut(), an empty vault
+	// keeps a running host, which the sign-out still calls before it stops it.
+	signingOut(on: boolean): void
 	// Stops the host; settles once it exited (the sign-out deletes the user's engine data then).
 	signedOut(): Promise<void>
 	// Starts the host when needed and waits for it to be ready. With `userId`, only that user's host answers (work
@@ -207,6 +210,9 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let subscribed = false
 	let inFlight = 0
 	let quitting = false
+	// From signingOut() until signedOut(): the vault is empty, yet the sign-out still calls the host (rclone's uploads
+	// and cache) before it stops it itself.
+	let signingOut = false
 	// A failure only retry() or another user clears (the keychain one clears itself once the vault reads).
 	let stuck = false
 	let lastUserId: string | null = null
@@ -349,6 +355,11 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		const user = blob === null ? null : userOf(blob)
 
 		if (blob === null || user === null) {
+			// The sign-out's own calls settling must not stop the host they still need.
+			if (signingOut && current !== null) {
+				return
+			}
+
 			clearTimeout(retryTimer)
 			retryTimer = undefined
 
@@ -705,11 +716,15 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 				}, SESSION_DEBOUNCE_MS)
 			}
 		},
+		signingOut: on => {
+			signingOut = on
+		},
 		signedOut: () => {
 			clearTimeout(sessionTimer)
 			sessionTimer = undefined
 
 			return serial(async () => {
+				signingOut = false
 				clearTimeout(retryTimer)
 				retryTimer = undefined
 

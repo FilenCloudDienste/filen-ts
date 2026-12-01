@@ -672,6 +672,51 @@ describe("createNativeSupervisor", () => {
 		expect(last().sent.at(-1)).toEqual({ t: "subscribe", overview: true, mounts: false })
 	})
 
+	it("a sign-out's calls after the vault was cleared keep the host until signed out stops it", async () => {
+		const { supervisor, vault, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		supervisor.signingOut(true)
+		await vault.clear()
+
+		const first = supervisor.callMounts("clearCache", { stateDir: "/s", dir: "/c" }, "1")
+
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: null })
+		expect(await first).toEqual({ ok: true, value: null })
+		// The settled call's ensure ran: an empty vault alone no longer stops the host.
+		await settle()
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+
+		const cleared = supervisor.callMounts("clearCache", { stateDir: "/s", dir: "/c" }, "1")
+
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[1]?.id ?? -1, ok: true, value: null })
+		expect(await cleared).toEqual({ ok: true, value: null })
+
+		await supervisor.signedOut()
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+		expect(supervisor.state()).toEqual({ state: "off" })
+
+		// Released: a later empty vault stops a host again.
+		supervisor.signingOut(false)
+	})
+
+	it("an empty vault without a sign-out stops the host", async () => {
+		const { supervisor, vault, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		await vault.clear()
+		supervisor.ensure("vault cleared")
+		await settle()
+
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+	})
+
 	it("signed out stops the host", async () => {
 		const { supervisor, last } = harness()
 

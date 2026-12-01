@@ -2965,6 +2965,7 @@ if (!instanceLock.held) {
 
 		// Listed before the session goes, so a sign-out cut short from here on still has its page's wipes finished.
 		await signOutFlow.begin()
+		nativeSupervisor.signingOut(true)
 
 		try {
 			await sessionVault.clear()
@@ -3252,7 +3253,17 @@ if (!instanceLock.held) {
 
 		// As a sign-out does: the profile is listed before the session leaves the vault.
 		await signOutFlow.begin()
-		await sessionVault.clear()
+		nativeSupervisor.signingOut(true)
+
+		try {
+			await sessionVault.clear()
+		} catch (error) {
+			// The session stays: no sign-out follows to release the host.
+			nativeSupervisor.signingOut(false)
+
+			throw error
+		}
+
 		await signOut(user?.userId ?? null)
 		await lock.reset()
 		info("app lock: reset by signing out")
