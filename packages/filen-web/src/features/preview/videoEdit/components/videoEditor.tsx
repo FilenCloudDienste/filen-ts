@@ -975,7 +975,7 @@ export function VideoEditor(props: VideoEditorProps) {
 				history.seal()
 			}}
 		>
-			<header className="flex h-[calc(3.5rem+var(--window-inset-top))] shrink-0 items-center gap-1 px-4 pt-(--window-inset-top) pl-[max(1rem,var(--window-inset-left))] app-region-chrome">
+			<header className="flex h-14 shrink-0 items-center gap-1 pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome">
 				<div className="flex flex-1 basis-0 items-center">
 					<Button
 						variant="ghost"

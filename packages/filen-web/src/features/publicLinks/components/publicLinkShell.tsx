@@ -6,10 +6,13 @@ import { buttonVariants } from "@/components/ui/button"
 import { usePublicVisitorSignedIn } from "@/features/publicLinks/queries/publicLink"
 import { useDismissBootSplash } from "@/lib/bootSplash"
 import { ThirdPartyNoticesLink } from "@/features/settings/components/advanced/thirdPartyNoticesLink"
-import { desktopPlatform } from "@/lib/desktop"
+import { desktopPlatform, type WindowLayerSurface } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 import { ReportAbuseButton } from "@/features/publicLinks/components/reportAbuseDialog"
 
 const FILEN_HOME_URL = "https://filen.io"
+
+const PUBLIC_LINK_SURFACE: WindowLayerSurface = { background: "--canvas", dark: false }
 
 // The shared shell for BOTH public-link routes — a slim, marketing-light chrome around whatever surface
 // the link resolves to (invalid / password / file / directory). This page deliberately drops
@@ -25,11 +28,12 @@ export function PublicLinkShell({ children }: { children: ReactNode }) {
 	const signedIn = usePublicVisitorSignedIn()
 
 	useDismissBootSplash()
+	useWindowLayer(PUBLIC_LINK_SURFACE)
 
 	return (
 		<div className="flex h-svh flex-col overflow-hidden bg-canvas text-foreground">
-			{/* Window chrome on desktop: below the Windows/Linux controls band, clear of the macOS lights. */}
-			<header className="flex h-[calc(3.5rem+var(--window-inset-top))] shrink-0 items-center justify-between gap-3 border-b border-border px-4 pt-(--window-inset-top) pl-[max(1rem,var(--window-inset-left))] app-region-chrome sm:px-6 sm:pl-[max(1.5rem,var(--window-inset-left))]">
+			{/* Window chrome on desktop: in the window-button row on Windows/Linux, beside the macOS lights. */}
+			<header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome sm:pr-[max(1.5rem,calc(var(--window-inset-right)+0.75rem))] sm:pl-[max(1.5rem,var(--window-inset-left))]">
 				<a
 					href={FILEN_HOME_URL}
 					target="_blank"

@@ -8,12 +8,14 @@ import "@/lib/i18n"
 const narrow = vi.hoisted(() => ({ value: false }))
 
 vi.mock("@/features/shell/hooks/useIsNarrowViewport", () => ({ useIsNarrowViewport: () => narrow.value }))
+vi.mock("@/lib/useWindowLayer", () => ({ useWindowLayer: vi.fn() }))
 
 import { VideoStage, type VideoStageProps } from "@/components/media/video/videoStage"
 import { ChoiceRow, StageCenterCard, StageNotice } from "@/components/media/video/stageCards"
 import { TracksPopover } from "@/components/media/video/tracksPopover"
 import { useStagePopupOpen } from "@/components/media/video/stageContext"
 import type { VideoKeyAction } from "@/lib/media/videoKeys.logic"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 let video: HTMLVideoElement | null = null
 
@@ -109,6 +111,16 @@ afterEach(() => {
 })
 
 describe("VideoStage", () => {
+	it("registers a black dark layer and reserves the window buttons on the right", () => {
+		render(createElement(VideoStage, props()))
+
+		const topBar = screen.getByRole("heading", { name: "Movie" }).parentElement
+
+		expect(topBar?.className).toContain("calc(var(--window-inset-right)+0.75rem)")
+		expect(topBar?.className).not.toContain("--window-inset-top")
+		expect(useWindowLayer).toHaveBeenCalledWith({ background: "black", dark: true })
+	})
+
 	it("phone: the centre buttons take no pointer while the controls are hidden", () => {
 		narrow.value = true
 		render(createElement(VideoStage, props()))

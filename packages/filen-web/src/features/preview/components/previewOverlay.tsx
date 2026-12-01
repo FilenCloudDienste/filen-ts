@@ -130,9 +130,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { dialogLayerOf, isAnyMenuOpen } from "@/lib/keymap/dialogGuard"
 import { PreviewAssistantPane } from "@/features/assistant/components/assistantPanel"
 import { PreviewAssistantToggle } from "@/features/assistant/components/assistantToggle"
-import { isDesktopApp } from "@/lib/desktop"
+import { isDesktopApp, type WindowLayerSurface } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 const IS_MAC = isMacPlatform()
+
+const VIEW_SURFACE: WindowLayerSurface = { background: "--background", dark: false }
+const EDIT_SURFACE: WindowLayerSurface = { background: "--canvas", dark: true }
 // The two actions an Escape the dialog dismisses on may be: closing, and leaving the image editor.
 const CLOSE: ActionDef | undefined = PREVIEW_OVERLAY_ACTIONS.find(def => def.id === "preview.close")
 const IMAGE_CANCEL: ActionDef | undefined = IMAGE_EDITOR_ACTIONS.find(def => def.id === "preview.imageCancel")
@@ -419,6 +423,10 @@ export function PreviewOverlay({
 		videoExportRunning,
 		anyEditing
 	} = usePreviewEditSessions({ variant, asText, driveItem, rawDriveItem, pin, editable })
+
+	// The window chrome takes the overlay's surface: the darkroom while either editor is open. The slideshow's native
+	// fullscreen shows no window controls, so the layer stays as it is.
+	useWindowLayer(anyEditing ? EDIT_SURFACE : VIEW_SURFACE)
 
 	// `ownSave`: `item` is what this overlay's own save of the slot made.
 	function commitSaved(frozenUuid: string, item: DriveItem, ownSave?: boolean): void {
@@ -1299,11 +1307,11 @@ export function PreviewOverlay({
 						anyEditing && "dark bg-canvas text-foreground scheme-dark"
 					)}
 				>
-					{/* Window chrome on desktop: below the Windows/Linux controls band, clear of the macOS lights. The video
+					{/* Window chrome on desktop: in the window-button row on Windows/Linux, beside the macOS lights. The video
 					    editor brings its own header. */}
 					{slideshow.running ? <DialogPrimitive.Title className="sr-only">{name}</DialogPrimitive.Title> : null}
 					{videoEditing !== null || slideshow.running ? null : (
-						<header className="flex h-[calc(3.5rem+var(--window-inset-top))] shrink-0 items-center gap-1 px-4 pt-(--window-inset-top) pl-[max(1rem,var(--window-inset-left))] app-region-chrome">
+						<header className="flex h-14 shrink-0 items-center gap-1 pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome">
 							{editing !== null && imagePrimaryTarget !== null ? (
 								<>
 									{/* Equal-growing sides keep the name centred over the picture. */}

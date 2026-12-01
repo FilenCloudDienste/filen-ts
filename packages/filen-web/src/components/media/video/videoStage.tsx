@@ -33,6 +33,8 @@ import { SeekCoalescer } from "@/lib/media/seekCoalescer.logic"
 import { cancelHeldPause, pauseMedia } from "@filen/shared/heldPause"
 import { chapterTarget, STAGE_MEDIA_ACTIONS, stepPlaybackRate, videoKeyAction, type VideoKeyAction } from "@/lib/media/videoKeys.logic"
 import { useHoldReadsWhilePlaying } from "@/lib/media/useHoldReadsWhilePlaying"
+import type { WindowLayerSurface } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 import { seekMedia, setPlaybackRate, toggleMediaPlayback, useMediaPictureInPicture, useSyncedMediaVolume } from "@/lib/media/useMediaState"
 import { useIsNarrowViewport } from "@/features/shell/hooks/useIsNarrowViewport"
 import { StageIconButton } from "@/components/media/video/stageButton"
@@ -107,6 +109,8 @@ export interface VideoStageProps {
 
 const IS_MAC = isMacPlatform()
 
+const STAGE_SURFACE: WindowLayerSurface = { background: "black", dark: true }
+
 function pictureInPictureSupported(): boolean {
 	return typeof document !== "undefined" && "pictureInPictureEnabled" in document && document.pictureInPictureEnabled
 }
@@ -121,6 +125,9 @@ function togglePictureInPicture(video: HTMLVideoElement): void {
 
 export function VideoStage(props: VideoStageProps) {
 	const { t } = useTranslation("videos")
+
+	useWindowLayer(STAGE_SURFACE)
+
 	const [container, setContainer] = useState<HTMLDivElement | null>(null)
 	const [video, setVideo] = useState<HTMLVideoElement | null>(null)
 	const [paused, setPaused] = useState(true)
@@ -722,7 +729,7 @@ export function VideoStage(props: VideoStageProps) {
 						/>
 						<div
 							className={cn(
-								"absolute inset-x-0 top-0 flex items-center gap-2 px-3 pt-[calc(max(0.75rem,env(safe-area-inset-top))+var(--window-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left),var(--window-inset-left))]",
+								"absolute inset-x-0 top-0 flex items-center gap-2 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right),calc(var(--window-inset-right)+0.75rem))] pl-[max(0.75rem,env(safe-area-inset-left),var(--window-inset-left))]",
 								controlsClass,
 								// Desktop window chrome only while shown: hidden, the picture's top edge takes the click.
 								visible && "app-region-chrome"

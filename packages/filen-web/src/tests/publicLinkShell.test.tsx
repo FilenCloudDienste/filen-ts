@@ -27,6 +27,8 @@ vi.mock("@tanstack/react-router", async () => {
 	}
 })
 
+vi.mock("@/lib/useWindowLayer", () => ({ useWindowLayer: vi.fn() }))
+
 import { queryClient } from "@/queries/client"
 import { PublicLinkShell } from "@/features/publicLinks/components/publicLinkShell"
 import { useLinkSaveable } from "@/features/publicLinks/queries/publicLink"

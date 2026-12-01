@@ -75,15 +75,20 @@
 
 /* Desktop window chrome (lib/desktop.ts sets data-desktop; every inset is 0 in a browser). Windows and
    Linux: the window-controls overlay, a band across the top whose controls sit at the right. macOS: the
-   traffic lights at x 10-70, y 8-22, gone in fullscreen. A full-window layer's top bar leaves
-   --window-inset-top above itself and --window-inset-left before its first control; a panel in the
-   top-left corner starts --window-inset-corner down. The shell row and the announcement strip pad their top
-   by --shell-row-pad-top: 0.5rem with no band (macOS, browser, fullscreen), 0 under the band. */
+   traffic lights at x 10-70, y 8-22, gone in fullscreen. --window-inset-right is the width the controls take
+   at the right (0 on macOS, in a browser and while the overlay is hidden). A full-window layer's top bar sits
+   in the controls row: --layer-inset-left before its first control (clear of the macOS lights) and
+   --layer-inset-right after its last (the controls plus a 0.75rem gap). A panel in the top-left corner starts
+   --window-inset-corner down. The shell row and the announcement strip pad their top by --shell-row-pad-top:
+   0.5rem with no band (macOS, browser, fullscreen), 0 under the band. */
 :root {
 	--window-inset-top: env(titlebar-area-height, 0px);
 	--window-inset-left: 0px;
+	--window-inset-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
 	--window-inset-corner: var(--window-inset-top);
 	--shell-row-pad-top: max(0px, calc(0.5rem - var(--window-inset-top)));
+	--layer-inset-left: max(1rem, var(--window-inset-left));
+	--layer-inset-right: max(1rem, calc(var(--window-inset-right) + 0.75rem));
 }
 
 :root[data-desktop="darwin"]:not([data-window-fullscreen], :has(:fullscreen)) {
