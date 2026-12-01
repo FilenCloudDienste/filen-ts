@@ -354,6 +354,12 @@ jobs:
       - name: Test
         working-directory: packages/filen-releases
         run: pnpm test
+      # `wrangler deploy --dry-run`: bundles the Worker exactly as a deploy would, without credentials or network.
+      - name: Bundle
+        working-directory: packages/filen-releases
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: pnpm run bundle
   test-desktop:
     needs: changes
     if: needs.changes.outputs.filen-desktop == 'true' || github.event_name == 'workflow_dispatch'

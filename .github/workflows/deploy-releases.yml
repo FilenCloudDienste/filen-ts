@@ -1,0 +1,75 @@
+# Production deploy of the release-download Worker (packages/filen-releases/wrangler.jsonc) to releases.filen.io,
+# triggered by a version tag such as `filen-releases@1.2.3`. The tag must match package.json's version.
+# Secrets: CLOUDFLARE_RELEASES_DEPLOY_TOKEN (an account API token; wrangler reads it as CLOUDFLARE_API_TOKEN; its
+# permissions are listed in packages/filen-releases/README.md) and CLOUDFLARE_ACCOUNT_ID.
+name: Deploy releases
+
+on:
+  push:
+    tags:
+      - 'filen-releases@*'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Queue, never cancel: a deploy is not interrupted halfway.
+  group: deploy-releases
+  cancel-in-progress: false
+
+jobs:
+  deploy-releases:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/filen-releases
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Verify tag matches package version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#filen-releases@}"
+          PKG_VERSION="$(node -p 'require("./package.json").version')"
+          echo "Tag: ${GITHUB_REF_NAME} (version ${TAG_VERSION}) | package.json version: ${PKG_VERSION}"
+          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version (${PKG_VERSION}). Bump the version to ${TAG_VERSION} (or retag) before releasing."
+            exit 1
+          fi
+      - name: Verify secrets
+        env:
+          CLOUDFLARE_RELEASES_DEPLOY_TOKEN: ${{ secrets.CLOUDFLARE_RELEASES_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          MISSING=0
+          for NAME in CLOUDFLARE_RELEASES_DEPLOY_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!NAME}" ]; then
+              echo "::error::Secret ${NAME} is not set."
+              MISSING=1
+            fi
+          done
+          exit "${MISSING}"
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @filen/releases...
+      - name: Lint
+        run: pnpm run lint
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Test
+        run: pnpm test
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_RELEASES_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: pnpm exec wrangler deploy --message "${GITHUB_REF_NAME} (${GITHUB_SHA})"
+      # The first deploy creates the custom domain and waits for its certificate, so the check retries ten times,
+      # ten seconds apart.
+      - name: Smoke test
+        run: curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-max-time 300 --retry-all-errors -o /dev/null https://releases.filen.io/desktop/

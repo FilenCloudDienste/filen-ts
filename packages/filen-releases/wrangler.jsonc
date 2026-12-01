@@ -1,0 +1,14 @@
+// The release-download Worker. Deployed from a `filen-releases@<version>` tag by .github/workflows/deploy-releases.yml;
+// `pnpm run bundle` builds the same Worker offline.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "filen-releases",
+	"main": "src/worker.ts",
+	"compatibility_date": "2026-09-30",
+	// Served only on the custom domain.
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [{ "pattern": "releases.filen.io", "custom_domain": true }],
+	// Must match RELEASES_BUCKET in src/layout.ts (src/tests/config.test.ts checks it).
+	"r2_buckets": [{ "binding": "RELEASES", "bucket_name": "filen-releases" }]
+}
