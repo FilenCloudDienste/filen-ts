@@ -88,7 +88,11 @@ function ShownComicPage({
 	const leaseId = `${leaseBase}:${String(slot)}:${password ?? ""}`
 	const origin = entryLeaseOrigin(leaseId, source.uuid, source.anon, store.index(slot), store.size(slot))
 	const item = archiveEntryItem(source.uuid, store.index(slot), store.name(slot), store.size(slot), store.modified(slot))
-	const leaseRequest = useEffectEvent(() => ({ plan: entryReadPlan(store, slot, readAhead, undefined, aheadEntries, heading), password }))
+	const leaseRequest = useEffectEvent(() => ({
+		target: source,
+		plan: entryReadPlan(store, slot, readAhead, undefined, aheadEntries, heading),
+		password
+	}))
 	const phase = useEffectEvent((waitingForWorker: boolean) => {
 		setWaiting(waitingForWorker)
 	})
@@ -105,7 +109,7 @@ function ShownComicPage({
 
 		return leaseEntry({
 			leaseId,
-			target: source,
+			target: request.target,
 			password: request.password,
 			plan: request.plan,
 			events: {

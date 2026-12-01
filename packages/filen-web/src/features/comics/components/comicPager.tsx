@@ -228,11 +228,12 @@ export function ComicPager({ source, store, pages, session }: ComicPagerProps) {
 		password,
 		aheadEntries,
 		heading,
-		costAccepted: session()?.costAccepted() === true
+		costAccepted: session()?.costAccepted() === true,
+		target: source
 	}))
 
 	useEffect(() => {
-		const { wanted: wantedSlots, keep, password: readWith, aheadEntries: entries, heading: way, costAccepted } = plan()
+		const { wanted: wantedSlots, keep, password: readWith, aheadEntries: entries, heading: way, costAccepted, target } = plan()
 		const running = reads.current
 
 		// A page no longer wanted, nor shown now (a turn onto it keeps it: its viewer joins the read), is cancelled.
@@ -255,7 +256,7 @@ export function ComicPager({ source, store, pages, session }: ComicPagerProps) {
 				token,
 				release: leaseEntry({
 					leaseId,
-					target: source,
+					target,
 					password: readWith,
 					plan: entryReadPlan(store, slot, costAccepted, undefined, entries, way),
 					events: { phase: () => undefined, verified: () => undefined, failed: () => undefined }
@@ -263,7 +264,7 @@ export function ComicPager({ source, store, pages, session }: ComicPagerProps) {
 			}
 
 			running.set(slot, read)
-			loadOriginBytes(entryLeaseOrigin(leaseId, source.uuid, source.anon, store.index(slot), store.size(slot)), token, {
+			loadOriginBytes(entryLeaseOrigin(leaseId, target.uuid, target.anon, store.index(slot), store.size(slot)), token, {
 				access,
 				cap: store.size(slot),
 				scope: cacheScope,

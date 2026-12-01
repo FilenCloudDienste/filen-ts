@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "react"
+import { useContext, useEffect, useEffectEvent, useState } from "react"
 import { useTranslation } from "react-i18next"
 import * as Comlink from "comlink"
 import { useVirtualizer } from "@tanstack/react-virtual"
@@ -191,6 +191,8 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 	const [opened, setOpened] = useState<Opened | null>(null)
 	const [filter, setFilter] = useState("")
 	const [search, setSearch] = useState<Search | null>(null)
+	// The effects below report through the latest `fail` without re-running when it changes.
+	const failed = useEffectEvent(fail)
 	const query = filter.trim()
 	// While a query is active the list is its matches, in file order.
 	const shown = search === null ? count.count : search.matches.length
@@ -224,7 +226,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 				},
 				(e: unknown) => {
 					log.error("preview", "scanning a mailbox failed", e)
-					fail(e)
+					failed(e)
 				}
 			)
 
@@ -268,7 +270,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 					(e: unknown) => {
 						log.error("preview", "searching a mailbox failed", e)
 
-						if (live) fail(e)
+						if (live) failed(e)
 					}
 				)
 		}, SEARCH_DELAY_MS)
@@ -320,7 +322,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 				},
 				(e: unknown) => {
 					log.error("preview", "reading a mailbox's rows failed", e)
-					fail(e)
+					failed(e)
 				}
 			)
 
