@@ -278,12 +278,6 @@ protocol.registerSchemesAsPrivileged([
 // The shell's log, kept beside the other userData files (development has its own userData, so its own log).
 const fileLog = createFileLog(path.join(app.getPath("userData"), "logs"))
 
-// Lines logged after will-quit's flush (electron-updater's quit handler, which starts an install on quit) are written
-// as the process exits.
-process.on("exit", () => {
-	fileLog.flushSync()
-})
-
 function info(message: string): void {
 	console.info(message)
 	fileLog.write("info", message)
@@ -2862,9 +2856,10 @@ if (!instanceLock.held) {
 			}
 		}
 
-		// Electron tears down next; a batched line would never reach the disk.
+		// Electron tears down next; a batched line would never reach the disk. The quit handlers after this one
+		// (electron-updater's install on quit) log too: every line from here on is written at once.
 		info("quit: shutting down")
-		fileLog.flushSync()
+		fileLog.syncFromNow()
 	})
 	app.on("browser-window-focus", () => {
 		// The page is where chats are muted and contacts blocked: the host reads them again before its next notification.

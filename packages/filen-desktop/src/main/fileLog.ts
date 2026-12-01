@@ -18,6 +18,9 @@ export interface FileLog {
 	read(): Promise<string>
 	// Writes what is pending now, blocking: for the last lines before the process ends, which a batch would lose.
 	flushSync(): void
+	// Writes what is pending and every later line at once, blocking: from the app's final quit pass on, where handlers
+	// that run after it (electron-updater's install on quit) would otherwise lose their lines.
+	syncFromNow(): void
 	// Drops the lines not written yet and deletes the directory with `remove` (a sign-out); the next line starts a new
 	// file. Rejects when it could not be deleted.
 	clear(remove: (directory: string) => Promise<void>): Promise<void>
@@ -38,6 +41,7 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 	let pending = ""
 	let tail: Promise<void> = Promise.resolve()
 	let scheduled = false
+	let sync = false
 
 	// The pending lines as one batch, cut to the byte budget; null when there are none.
 	function take(): Buffer | null {
@@ -146,7 +150,9 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 				pending = pending.slice(pending.indexOf("\n", pending.length - LOG_FILE_MAX_BYTES) + 1)
 			}
 
-			if (!scheduled) {
+			if (sync) {
+				flushSync()
+			} else if (!scheduled) {
 				scheduled = true
 				setImmediate(() => {
 					void enqueue()
@@ -159,6 +165,10 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			return (await readOptional(previous)) + (await readOptional(current))
 		},
 		flushSync,
+		syncFromNow: () => {
+			sync = true
+			flushSync()
+		},
 		clear: remove => {
 			const cleared = tail.then(async () => {
 				pending = ""

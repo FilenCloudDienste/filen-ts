@@ -53,6 +53,18 @@ describe("createFileLog", () => {
 		expect(await log.read()).toBe(readFileSync(file, "utf8"))
 	})
 
+	it("writes every line at once after syncFromNow, before the next tick", () => {
+		const log = createFileLog(path.join(directory, "logs"), () => AT)
+		const file = path.join(directory, "logs", "main.log")
+
+		log.write("info", "batched")
+		log.syncFromNow()
+		expect(readFileSync(file, "utf8")).toBe("[2026-10-26T12:00:00.000Z] INFO batched\n")
+
+		log.write("warn", "late")
+		expect(readFileSync(file, "utf8")).toBe("[2026-10-26T12:00:00.000Z] INFO batched\n[2026-10-26T12:00:00.000Z] WARN late\n")
+	})
+
 	it("creates the directory owner-only on a flushSync before any batch", () => {
 		const log = createFileLog(path.join(directory, "logs"), () => AT)
 

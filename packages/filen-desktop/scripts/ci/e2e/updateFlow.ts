@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
 import { TEST_UPDATE_CHECK_INTERVAL_MS } from "../../../src/main/updater.ts"
 import { parseFeed } from "../../feed.ts"
@@ -8,7 +10,9 @@ import {
 	errorMessage,
 	fail,
 	holds,
+	powershellArgs,
 	powershellBounded,
+	powershellEnv,
 	runBounded,
 	section,
 	startXvfb,
@@ -82,6 +86,8 @@ const TOOL_TIMEOUT_MS = 60_000
 // The scenario's own end, ahead of the step's timeout (STEP_MINUTES.updateFlow), leaving time for the reset and the
 // findings.
 const DEADLINE_MS = (STEP_MINUTES.updateFlow - 10) * 60 * 1000
+// How long the reset waits for the scenario to stop after the deadline (a step blocked in an installer included).
+const STOP_WAIT_MS = 3 * 60 * 1000
 // electron-updater's own lines (through the app's "updater: " logger) once it installs on quit.
 const ENGINE_INSTALL_LOGS = ["Auto install update on quit", "Install: isSilent"]
 const NOT_ON_QUIT_LOG = "Update will not be installed on quit"
@@ -181,12 +187,27 @@ interface Flow {
 	// What broke "never restarts": a launch's main process gone before the harness quit it, or one running before a
 	// harness launch.
 	gone: string[]
+	// When `instance` was last set: a listing begun before then cannot show it.
+	instanceSince: number
+	// Aborted at the scenario's deadline: every wait and launch stops at its next look.
+	signal: AbortSignal
 }
 
-// Records a listing of the install's main processes taken at `at`; the running launch's must be in it.
-function record(flow: Flow, running: readonly AppProcess[], at: number, when: string): void {
+function live(flow: Flow): void {
+	if (flow.signal.aborted) {
+		throw new TestFailure("stopped: the scenario's deadline passed")
+	}
+}
+
+// Records a listing of the install's main processes, begun at `startedAt` and complete at `at`; the running launch's
+// must be in it.
+function record(flow: Flow, running: readonly AppProcess[], at: number, when: string, startedAt = at): void {
 	for (const entry of running) {
 		flow.seen.set(entry.pid, { first: flow.seen.get(entry.pid)?.first ?? at, last: at })
+	}
+
+	if (startedAt < flow.instanceSince) {
+		return
 	}
 
 	const missing = flow.instance.filter(pid => !running.some(entry => entry.pid === pid))
@@ -202,50 +223,82 @@ function observe(flow: Flow, step: string): void {
 	record(flow, processesAt(flow.target), Date.now(), `after ${step}`)
 }
 
-// The install's main processes without blocking the event loop (the feed is served from it): Windows lists them through
-// a PowerShell child; ps and /proc are quick.
-async function mainProcessesNow(target: Target): Promise<AppProcess[]> {
-	if (target.platform !== "win") {
-		return processesAt(target)
-	}
+const SAMPLE_END = "--sample--"
 
-	const result = await powershellBounded(WINDOWS_MAIN_PROCESS_QUERY, TOOL_TIMEOUT_MS)
-
-	if (result.timedOut || result.status !== 0) {
-		fail(`listing Filen.exe: ${result.timedOut ? "timed out" : result.stderr.trim()}`)
-	}
-
-	const executable = target.executable.toLowerCase()
-
-	return windowsMainProcesses(result.stdout).filter(entry => entry.path.toLowerCase() === executable)
-}
-
-// Samples the install's main processes every SAMPLE_MS until stopped.
+// One long-lived lister per run, printing the install's main processes and SAMPLE_END every SAMPLE_MS (a PowerShell loop
+// on Windows, a shell loop over ps on macOS), read line by line: no process per sample and nothing echoed to the job
+// log. Linux reads /proc in-process. Stops with the returned function.
 function startSampler(flow: Flow): () => void {
-	let busy = false
-	const timer = setInterval(() => {
-		if (busy) {
+	const { target } = flow
+
+	if (target.platform === "linux") {
+		const timer = setInterval(() => {
+			const at = Date.now()
+
+			try {
+				record(flow, processesAt(target), at, `at ${new Date(at).toISOString()}`)
+			} catch (error) {
+				console.log(`sampling main processes: ${errorMessage(error)}`)
+			}
+		}, SAMPLE_MS)
+
+		return () => {
+			clearInterval(timer)
+		}
+	}
+
+	const lister =
+		target.platform === "win"
+			? spawn(
+					"powershell.exe",
+					powershellArgs(
+						`while ($true) { ${WINDOWS_MAIN_PROCESS_QUERY}; '${SAMPLE_END}'; Start-Sleep -Milliseconds ${String(SAMPLE_MS)} }`
+					),
+					{ env: powershellEnv(), stdio: ["ignore", "pipe", "ignore"] }
+				)
+			: spawn("/bin/sh", ["-c", `while :; do ps -axo pid=,comm=; echo ${SAMPLE_END}; sleep ${String(SAMPLE_MS / 1000)}; done`], {
+					stdio: ["ignore", "pipe", "ignore"]
+				})
+	const parse = (listing: string): AppProcess[] => {
+		if (target.platform === "win") {
+			const executable = target.executable.toLowerCase()
+
+			return windowsMainProcesses(listing).filter(entry => entry.path.toLowerCase() === executable)
+		}
+
+		return listing
+			.split("\n")
+			.map(line => /^\s*(\d+)\s+(.+?)\s*$/.exec(line))
+			.filter(match => match !== null && match[2] === target.executable)
+			.map(match => ({ pid: Number(match?.[1]), path: match?.[2] ?? "" }))
+	}
+	let stopped = false
+	let lines: string[] = []
+	// A listing starts after the previous one ended.
+	let startedAt = Date.now()
+
+	createInterface({ input: lister.stdout }).on("line", line => {
+		if (line.trim() !== SAMPLE_END) {
+			lines.push(line)
+
 			return
 		}
 
-		busy = true
-
 		const at = Date.now()
 
-		mainProcessesNow(flow.target)
-			.then(running => {
-				record(flow, running, at, `at ${new Date(at).toISOString()}`)
-			})
-			.catch((error: unknown) => {
-				console.log(`sampling main processes: ${errorMessage(error)}`)
-			})
-			.finally(() => {
-				busy = false
-			})
-	}, SAMPLE_MS)
+		record(flow, parse(lines.join("\n")), at, `at ${new Date(at).toISOString()}`, startedAt)
+		lines = []
+		startedAt = at
+	})
+	lister.once("exit", code => {
+		if (!stopped) {
+			flow.gone.push(`the process sampler ended (exit ${String(code)}): the run is not watched from then on`)
+		}
+	})
 
 	return () => {
-		clearInterval(timer)
+		stopped = true
+		lister.kill()
 	}
 }
 
@@ -258,6 +311,8 @@ function seedUpdaterId(target: Target): void {
 // main processes once it logged its start and, for N-1, took the test feed.
 async function launchApp(flow: Flow, version: string): Promise<number[]> {
 	const { target } = flow
+
+	live(flow)
 	const mark = logMark(target)
 	const before = processesAt(target)
 
@@ -280,6 +335,8 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 	}
 
 	await waitFor(`${version} to start and take the test feed`, START_TIMEOUT_MS, () => {
+		live(flow)
+
 		const text = logSince(target, mark)
 
 		return text.includes(startedLog(version)) && text.includes(TEST_FEED_LOG) ? true : null
@@ -287,6 +344,8 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 
 	const pids = (
 		await waitFor(`${version}'s main process`, START_TIMEOUT_MS, () => {
+			live(flow)
+
 			const found = processesAt(target)
 
 			return found.length > 0 ? found : null
@@ -306,6 +365,7 @@ async function launchPrevious(flow: Flow): Promise<number[]> {
 	const pids = await launchApp(flow, flow.options.prevVersion)
 
 	flow.instance = pids
+	flow.instanceSince = Date.now()
 	observe(flow, `launch ${String(flow.launchCount)}`)
 
 	return pids
@@ -314,6 +374,8 @@ async function launchPrevious(flow: Flow): Promise<number[]> {
 // A second launch of the executable, which hands over to the running app (second-instance: its window shown and
 // focused) and exits.
 async function secondLaunch(flow: Flow): Promise<void> {
+	live(flow)
+
 	const from = Date.now()
 	const child = flow.target.launch(flow.env)
 	const exited =
@@ -338,6 +400,8 @@ async function secondLaunch(flow: Flow): Promise<void> {
 }
 
 async function quitGracefully(flow: Flow, what: string): Promise<void> {
+	live(flow)
+
 	const pids = flow.instance
 
 	// Asked to go: no longer held to running.
@@ -403,7 +467,16 @@ $process = Get-Process -Id ${String(pid)}
 async function checks(flow: Flow, since: number, count: number, what: string): Promise<FeedRequest[]> {
 	const manifests = () => flow.feed.requests.slice(since).filter(request => request.path === flow.target.manifest).length
 
-	await waitFor(`${String(count)} update check(s) ${what}`, CHECKS_MS, () => (manifests() >= count ? true : null), 1000)
+	await waitFor(
+		`${String(count)} update check(s) ${what}`,
+		CHECKS_MS,
+		() => {
+			live(flow)
+
+			return manifests() >= count ? true : null
+		},
+		1000
+	)
 	await sleep(SETTLE_MS)
 
 	return flow.feed.requests.slice(since)
@@ -414,7 +487,16 @@ function stagingLine(text: string): string {
 }
 
 async function waitForLog(flow: Flow, mark: LogMark, needle: string, timeoutMs: number): Promise<void> {
-	await waitFor(`"${needle}" in main.log`, timeoutMs, () => (logSince(flow.target, mark).includes(needle) ? true : null), 1000)
+	await waitFor(
+		`"${needle}" in main.log`,
+		timeoutMs,
+		() => {
+			live(flow)
+
+			return logSince(flow.target, mark).includes(needle) ? true : null
+		},
+		1000
+	)
 }
 
 // Quits the running app, which installs the waiting `offered` update on its way out, and waits for that install to
@@ -454,6 +536,8 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 		`${offered}'s install to finish`,
 		INSTALL_TIMEOUT_MS,
 		async () => {
+			live(flow)
+
 			const running = await look()
 
 			if (running.length > 0) {
@@ -566,8 +650,10 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 	observe(flow, "U3")
 
 	await findings.check("U4: the window shown by a second launch reminds, and a second show within the day does not", async () => {
-		const atReady = count(logSince(target, u0), reminderLog(next))
 		const mark = logMark(target)
+		const sinceU0 = logSince(target, u0)
+		// Up to the mark only: a line logged after it came with the second launch.
+		const atReady = count(sinceU0.slice(0, sinceU0.length - logSince(target, mark).length), reminderLog(next))
 		let how = `at ready, before any second launch (${String(atReady)} line)`
 
 		await secondLaunch(flow)
@@ -783,6 +869,7 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 	const held: { flow: Flow | null } = { flow: null }
 	let stopSampler: () => void = () => undefined
 	let deadline: ReturnType<typeof setTimeout> | undefined
+	const abort = new AbortController()
 
 	const body = async (): Promise<void> => {
 		const u0 = logMark(target)
@@ -815,7 +902,9 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 				launchCount: 0,
 				seen: new Map(),
 				launches: [],
-				gone: []
+				gone: [],
+				instanceSince: 0,
+				signal: abort.signal
 			}
 
 			held.flow = flow
@@ -829,11 +918,14 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 		await scenario(held.flow ?? fail("U0 left no feed"), u0)
 	}
 
+	const running = body()
+
 	try {
 		await Promise.race([
-			body(),
+			running,
 			new Promise<never>((_resolve, reject) => {
 				deadline = setTimeout(() => {
+					abort.abort()
 					reject(new TestFailure(`the scenario's deadline (${String(DEADLINE_MS / 60_000)} min) passed`))
 				}, DEADLINE_MS)
 			})
@@ -842,6 +934,12 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 		await findings.check("the update-flow scenario ran", () => fail(errorMessage(error)))
 	} finally {
 		clearTimeout(deadline)
+
+		// Stopped at its next look; the reset must not race a launch or an install it still runs.
+		if (abort.signal.aborted) {
+			await Promise.race([running.catch(() => undefined), sleep(STOP_WAIT_MS)])
+		}
+
 		stopSampler()
 
 		const ran = held.flow
