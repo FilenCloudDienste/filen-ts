@@ -194,7 +194,7 @@ patchedDependencies:
   expo-video@58.0.13: 6fb16ecb6426e070bb4b38279c307b8071dfffbb28255fafba66c69a9476b7fe
   file-type@22.2.0: a25744dce2cc85b7b7df582aa7b56fd1bedf8ce9e2e2317655e87be4a4e3b24e
   hucre@1.2.0: 5f5ada98495cb608ef0d4f0d1097036950756915c8210d92cc290756afe3feec
-  mediabunny@1.66.0: e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49
+  mediabunny@1.66.5: 07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98
   pressto@0.7.0: ce80592e446002864888a4f51e2ceaf385c24a3f4c95a1266d5ff268deea4f4e
   react-native-ios-utilities@5.2.0: 5153d1d449fd7e01ce55ed1774332b5029f0065a7e968abc597635cade9b7954
   react-native-notify-kit@10.9.0: 5e3f20eed565eb625d67ebb2a8e56a2940472a6176625d7f8a28a2f5897db678
@@ -1247,8 +1247,8 @@ importers:
         specifier: 1.2.5
         version: 1.2.5
       '@mediabunny/aac-encoder':
-        specifier: 1.66.0
-        version: 1.66.0(mediabunny@1.66.0(patch_hash=e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49))
+        specifier: 1.66.5
+        version: 1.66.5(mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98))
       '@noble/hashes':
         specifier: 2.4.0
         version: 2.4.0
@@ -1334,8 +1334,8 @@ importers:
         specifier: ^1.84.0
         version: 1.84.0(@types/react@19.3.3)(react@19.3.1)
       mediabunny:
-        specifier: 1.66.0
-        version: 1.66.0(patch_hash=e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49)
+        specifier: 1.66.5
+        version: 1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98)
       mermaid:
         specifier: 12.4.0
         version: 12.4.0
@@ -3344,8 +3344,8 @@ packages:
   '@marijn/find-cluster-break@1.0.4':
     resolution: {integrity: sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ==}
 
-  '@mediabunny/aac-encoder@1.66.0':
-    resolution: {integrity: sha512-46RM06RQGIqC+HQI30e2HR2JTgk6dzyD/ybD23E6zuc7R22/x1XIQHghJDkfKnHF72ztJBZxNbt/NncH7SrvYQ==}
+  '@mediabunny/aac-encoder@1.66.5':
+    resolution: {integrity: sha512-yXzNzlaYFVvhssuh4c6jMq0fbTMPiWTg5+6/Q1FkJ2H9ds7yXqM2597vFKb0YJh2jsQhTRFdpJp5L28Gxd3bHg==}
     peerDependencies:
       mediabunny: ^1.0.0
 
@@ -8616,8 +8616,8 @@ packages:
     resolution: {integrity: sha512-kOy3OxT2HH39N70UnKgu4NWDZjLOz8W/mfyvniHjRH/DrL3f2pOfvWQ4p60offbbtDAnXWp0v9LfMIqMec269Q==}
     engines: {node: '>=18'}
 
-  mediabunny@1.66.0:
-    resolution: {integrity: sha512-0Zff/qLkY1ZRyjBEt2vQjLeMigmU/dFKwJLpiPyCiskIel2f2R2kqMxaLYbeHN+rmyz4PVwwLSnU9anjUHHeJQ==}
+  mediabunny@1.66.5:
+    resolution: {integrity: sha512-g2H+TdA0cKszM4ZKae9JszxWKLUpmte1Je/F9TY5Et0uO9a6k82V7HGrI3X9RT6ILFOK3Vi2nB9SjifWn5yyPw==}
 
   memoize-one@5.2.1:
     resolution: {integrity: sha512-zYiwtZUcYyXKo/np96AGZAckk+FWWsUdJ3cHGGmld7+AhvcWmQyGCYUh1hc4Q/pkOhb65dQR/pqCyK0cOaHz4Q==}
@@ -14068,9 +14068,9 @@ snapshots:
 
   '@marijn/find-cluster-break@1.0.4': {}
 
-  '@mediabunny/aac-encoder@1.66.0(mediabunny@1.66.0(patch_hash=e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49))':
+  '@mediabunny/aac-encoder@1.66.5(mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98))':
     dependencies:
-      mediabunny: 1.66.0(patch_hash=e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49)
+      mediabunny: 1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98)
 
   '@mermaid-js/parser@2.0.1':
     dependencies:
@@ -20086,7 +20086,7 @@ snapshots:
 
   media-typer@2.0.0: {}
 
-  mediabunny@1.66.0(patch_hash=e52db05aba61a7442ebaa75df49c6e425c58f3e8a16b0c351794034df628ca49):
+  mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98):
     dependencies:
       '@types/dom-mediacapture-transform': 0.1.12
       '@types/dom-webcodecs': 0.1.13
