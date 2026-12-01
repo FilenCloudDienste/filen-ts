@@ -69,7 +69,15 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WRANGLER_SEND_METRICS: "false"
         run: pnpm exec wrangler deploy --message "${GITHUB_REF_NAME} (${GITHUB_SHA})"
-      # The first deploy creates the custom domain and waits for its certificate, so the check retries ten times,
-      # ten seconds apart.
+      # The first deploy creates the custom domain, whose certificate can take minutes to provision: the check polls by
+      # wall-clock time, every 15 s for up to 15 minutes.
       - name: Smoke test
-        run: curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-max-time 300 --retry-all-errors -o /dev/null https://releases.filen.io/desktop/
+        run: |
+          DEADLINE=$((SECONDS + 900))
+          until curl --fail --silent --show-error --max-time 20 -o /dev/null https://releases.filen.io/desktop/; do
+            if [ "${SECONDS}" -ge "${DEADLINE}" ]; then
+              echo "::error::The deploy succeeded but https://releases.filen.io/desktop/ did not answer within 15 minutes. Re-run the job."
+              exit 1
+            fi
+            sleep 15
+          done
