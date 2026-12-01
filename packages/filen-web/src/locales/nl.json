@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Kan niet controleren op updates. Filen probeert het binnen een uur opnieuw.",
 		"settingsUpdatesCheckNow": "Nu controleren",
 		"settingsUpdatesChecking": "Controleren op updates…",
+		"settingsUpdatesDownloadFailed": "Kan de update niet downloaden. Filen probeert het binnen het uur opnieuw.",
 		"settingsUpdatesDownloadingButton": "Downloaden {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Filen {{version}} downloaden…",
 		"settingsUpdatesReady": "Filen {{version}} is klaar. De update wordt geïnstalleerd wanneer Filen opnieuw start.",

@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Päivityksiä ei voitu tarkistaa. Filen yrittää uudelleen tunnin sisällä.",
 		"settingsUpdatesCheckNow": "Tarkista nyt",
 		"settingsUpdatesChecking": "Tarkistetaan päivityksiä…",
+		"settingsUpdatesDownloadFailed": "Päivitystä ei voitu ladata. Filen yrittää uudelleen tunnin sisällä.",
 		"settingsUpdatesDownloadingButton": "Ladataan {{percent}} %",
 		"settingsUpdatesDownloadingStatus": "Ladataan Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} on valmis. Se asennetaan, kun Filen käynnistyy uudelleen.",

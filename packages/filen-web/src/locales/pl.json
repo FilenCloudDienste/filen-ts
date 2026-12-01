@@ -10641,6 +10641,7 @@
 		"settingsUpdatesCheckFailed": "Nie udało się sprawdzić aktualizacji. Filen spróbuje ponownie w ciągu godziny.",
 		"settingsUpdatesCheckNow": "Sprawdź teraz",
 		"settingsUpdatesChecking": "Sprawdzanie aktualizacji…",
+		"settingsUpdatesDownloadFailed": "Nie udało się pobrać aktualizacji. Filen spróbuje ponownie w ciągu godziny.",
 		"settingsUpdatesDownloadingButton": "Pobieranie {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Pobieranie Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} jest gotowy. Zostanie zainstalowany po ponownym uruchomieniu Filen.",

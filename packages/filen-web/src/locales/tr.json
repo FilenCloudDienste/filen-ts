@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Güncellemeler denetlenemedi. Filen bir saat içinde yeniden deneyecek.",
 		"settingsUpdatesCheckNow": "Şimdi denetle",
 		"settingsUpdatesChecking": "Güncellemeler denetleniyor…",
+		"settingsUpdatesDownloadFailed": "Güncelleme indirilemedi. Filen bir saat içinde yeniden deneyecek.",
 		"settingsUpdatesDownloadingButton": "İndiriliyor %{{percent}}",
 		"settingsUpdatesDownloadingStatus": "Filen {{version}} indiriliyor…",
 		"settingsUpdatesReady": "Filen {{version}} hazır. Filen yeniden başlatıldığında yüklenecek.",

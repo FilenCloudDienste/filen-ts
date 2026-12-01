@@ -10155,6 +10155,7 @@
 		"settingsUpdatesCheckFailed": "Aktualizace se nepodařilo zkontrolovat. Filen to zkusí znovu do hodiny.",
 		"settingsUpdatesCheckNow": "Zkontrolovat nyní",
 		"settingsUpdatesChecking": "Kontrola aktualizací…",
+		"settingsUpdatesDownloadFailed": "Aktualizaci se nepodařilo stáhnout. Filen to zkusí znovu do hodiny.",
 		"settingsUpdatesDownloadingButton": "Stahování {{percent}} %",
 		"settingsUpdatesDownloadingStatus": "Stahování Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} je připraven. Nainstaluje se po restartu aplikace Filen.",

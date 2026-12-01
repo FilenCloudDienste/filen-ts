@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "আপডেট খোঁজা যায়নি। Filen এক ঘণ্টার মধ্যে আবার চেষ্টা করবে।",
 		"settingsUpdatesCheckNow": "এখনই খুঁজুন",
 		"settingsUpdatesChecking": "আপডেট খোঁজা হচ্ছে…",
+		"settingsUpdatesDownloadFailed": "আপডেটটি ডাউনলোড করা যায়নি। Filen এক ঘণ্টার মধ্যে আবার চেষ্টা করবে।",
 		"settingsUpdatesDownloadingButton": "ডাউনলোড হচ্ছে {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Filen {{version}} ডাউনলোড হচ্ছে…",
 		"settingsUpdatesReady": "Filen {{version}} প্রস্তুত। Filen রিস্টার্ট হলে এটি ইনস্টল হবে।",

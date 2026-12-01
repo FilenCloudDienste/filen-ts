@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "ไม่สามารถตรวจหาการอัปเดตได้ Filen จะลองอีกครั้งภายในหนึ่งชั่วโมง",
 		"settingsUpdatesCheckNow": "ตรวจสอบเลย",
 		"settingsUpdatesChecking": "กำลังตรวจหาการอัปเดต…",
+		"settingsUpdatesDownloadFailed": "ดาวน์โหลดอัปเดตไม่สำเร็จ Filen จะลองอีกครั้งภายในหนึ่งชั่วโมง",
 		"settingsUpdatesDownloadingButton": "กำลังดาวน์โหลด {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "กำลังดาวน์โหลด Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} พร้อมแล้ว จะติดตั้งเมื่อ Filen รีสตาร์ท",

@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Kunne ikke se etter oppdateringer. Filen prøver igjen innen en time.",
 		"settingsUpdatesCheckNow": "Sjekk nå",
 		"settingsUpdatesChecking": "Ser etter oppdateringer…",
+		"settingsUpdatesDownloadFailed": "Kunne ikke laste ned oppdateringen. Filen prøver igjen innen en time.",
 		"settingsUpdatesDownloadingButton": "Laster ned {{percent}} %",
 		"settingsUpdatesDownloadingStatus": "Laster ned Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} er klar. Den installeres når Filen starter på nytt.",
