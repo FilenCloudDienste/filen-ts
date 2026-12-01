@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 // back out, so a test can hold the patch's behaviour against upstream's. The copy sits beside the installed one, where
 // its own dependencies resolve, only while it is imported.
 
-const PATCH = fileURLToPath(new URL("../../../../../patches/spessasynth_core@4.4.10.patch", import.meta.url))
+const PATCH = fileURLToPath(new URL("../../../../../patches/spessasynth_core@4.4.13.patch", import.meta.url))
 
 export interface PristineMidi {
 	tracks: { events: unknown[] }[]

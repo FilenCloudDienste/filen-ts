@@ -1,8 +1,8 @@
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 6f14f300d22a8b787dae393f372409a22f97b1c5..95d9bee0240112d947665a4eeff068e460a46a8c 100644
+index e5532ccea329e28da7da78f779926d9f06d62cee..ae253ed5dd693f9b16f33f12e51f766d45834702 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -1461,6 +1461,16 @@ export declare class BasicInstrument {
+@@ -2080,6 +2080,16 @@ export declare class BasicInstrument {
   * @group Sound Banks.Samples
   */
  export declare class BasicSample {
@@ -19,7 +19,7 @@ index 6f14f300d22a8b787dae393f372409a22f97b1c5..95d9bee0240112d947665a4eeff068e4
    /**
     * The sample's name.
     */
-@@ -4249,6 +4259,25 @@ export declare class SpessaSynthProcessor {
+@@ -4525,6 +4535,25 @@ export declare class SpessaSynthProcessor {
     * It is only counted when a budget is set.
     */
    get decodedSampleBytes(): number;
@@ -45,7 +45,7 @@ index 6f14f300d22a8b787dae393f372409a22f97b1c5..95d9bee0240112d947665a4eeff068e4
    /**
     * Locks or unlocks a given {@link GlobalMIDIParameter}.
     * This prevents any changes to it until it's unlocked.
-@@ -7243,6 +7272,10 @@ export declare class BasicMIDI {
+@@ -7517,6 +7546,10 @@ export declare class BasicMIDI {
     * It also handles embedded soundbanks in RMIDI and XMF files.
     * Tracker modules are converted into MIDI with an embedded sound bank.
     */
@@ -57,10 +57,10 @@ index 6f14f300d22a8b787dae393f372409a22f97b1c5..95d9bee0240112d947665a4eeff068e4
    /**
     * Loads a MIDI file (SMF, RMIDI, XMF, Tracker Modules) from a given file.
 diff --git a/dist/index.js b/dist/index.js
-index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641861ee355 100644
+index 3c399294d6b5a17f16435a262a473a2b1602c3b4..a85437ffd0068ef730f1b5a1d358e6ac5f0c6fc4 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -6271,6 +6271,7 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
+@@ -6355,6 +6355,7 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
  	const readMIDIChunk = (fileByteArray) => {
  		const type = readBinaryStringIndexed(fileByteArray, 4);
  		const size = readBigEndianIndexed(fileByteArray, 4);
@@ -68,7 +68,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  		const chunk = {
  			type,
  			size,
-@@ -6293,6 +6294,7 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
+@@ -6377,6 +6378,7 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
  	outputMIDI.format = readBigEndianIndexed(headerChunk.data, 2);
  	const trackCount = readBigEndianIndexed(headerChunk.data, 2);
  	outputMIDI.timeDivision = readBigEndianIndexed(headerChunk.data, 2);
@@ -76,7 +76,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  	for (let i = 0; i < trackCount; i++) {
  		const track = new MIDITrack();
  		const trackChunk = readMIDIChunk(smfFileBinary);
-@@ -6331,6 +6333,8 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
+@@ -6415,6 +6417,8 @@ function parseSMFInternal(outputMIDI, smfFileBinary, fileName) {
  				statusByte = trackData[trackData.currentIndex++];
  				dataSize = readVariableLengthQuantity(trackData);
  			} else dataSize = 0;
@@ -85,7 +85,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  			const eventData = new IndexedByteArray(dataSize);
  			eventData.set(trackData.slice(trackData.currentIndex, trackData.currentIndex + dataSize));
  			track.pushEvents(new MIDIMessage(totalTicks, statusByte, eventData));
-@@ -7386,7 +7390,51 @@ function getVorbisLength(data) {
+@@ -7494,7 +7498,51 @@ function getVorbisLength(data) {
  *
  * @group Sound Banks.Samples
  */
@@ -138,7 +138,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  	/**
  	* The sample's name.
  	*/
-@@ -7846,19 +7894,39 @@ var BasicSample = class {
+@@ -7954,19 +8002,39 @@ var BasicSample = class {
  	decodeVorbis() {
  		if (this.audioData) return this.audioData;
  		if (!this.compressedData) throw new Error("Compressed data is missing.");
@@ -180,7 +180,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  		}
  	}
  };
-@@ -17877,6 +17945,10 @@ var BasicMIDI = class BasicMIDI {
+@@ -19093,6 +19161,10 @@ var BasicMIDI = class BasicMIDI {
  	* It also handles embedded soundbanks in RMIDI and XMF files.
  	* Tracker modules are converted into MIDI with an embedded sound bank.
  	*/
@@ -191,7 +191,7 @@ index 071a2d107b2db450dfcc632cf031abef490f51fe..8953954a0b7fcdafe5917be9dc66f641
  	static fromArrayBuffer(arrayBuffer, fileName = "") {
  		const mid = new BasicMIDI();
  		const binaryData = new IndexedByteArray(arrayBuffer);
-@@ -63445,6 +63517,45 @@ var SpessaSynthProcessor = class {
+@@ -65446,6 +65518,45 @@ var SpessaSynthProcessor = class {
  		return this.decodedSamples.totalBytes;
  	}
  	/**

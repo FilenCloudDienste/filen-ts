@@ -202,7 +202,7 @@ patchedDependencies:
   react-native-screens@4.30.0: 38fb3df9c913bf4c102d1b126ec58c36901c4494b9accc8220225df5cf229882
   react-native-svg@15.16.0: 032616792f4720b593e011bd31b37c270a43413d13a64d0823d2123dcb0bffb0
   sonner@2.0.8: 2d04f3dd9b4280ee9553ef3bc0812cc9503ba710f4f5cdddc884955fe50d63be
-  spessasynth_core@4.4.10: 0bbf4e568e82a39cb2d3fac956a68c0f4d434e7614df1c05e49c26a9a269e8f8
+  spessasynth_core@4.4.13: de505b6e7d2da55bbcbe0d37225e4096dc5eff5c96bcf6eb9b19896ed4577340
   three@0.187.0: b1ec80d39de17bc01d5ddb872592828c8fcf2b3a4d4fcbc0627361173c7d3c8f
 
 importers:
@@ -1409,8 +1409,8 @@ importers:
         specifier: ^2.0.8
         version: 2.0.8(patch_hash=2d04f3dd9b4280ee9553ef3bc0812cc9503ba710f4f5cdddc884955fe50d63be)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       spessasynth_core:
-        specifier: 4.4.10
-        version: 4.4.10(patch_hash=0bbf4e568e82a39cb2d3fac956a68c0f4d434e7614df1c05e49c26a9a269e8f8)
+        specifier: 4.4.13
+        version: 4.4.13(patch_hash=de505b6e7d2da55bbcbe0d37225e4096dc5eff5c96bcf6eb9b19896ed4577340)
       strtok3:
         specifier: 10.6.2
         version: 10.6.2
@@ -10371,8 +10371,8 @@ packages:
   space-separated-tokens@2.0.2:
     resolution: {integrity: sha512-PEGlAwrG8yXGXRjW32fGbg66JAlOAwbObuqVoJpv/mRgoWDQfgH1wDPvtzWyUSNAXBGSk8h755YDbbcEy3SH2Q==}
 
-  spessasynth_core@4.4.10:
-    resolution: {integrity: sha512-v5PjNvBiqfHsXriDQJraeVwVXThgy0Ll60NaTsUwp2NNClUR0a3fgiRRZtJDm3WJv+a2wi19w9ZTzboBQ0V7sw==}
+  spessasynth_core@4.4.13:
+    resolution: {integrity: sha512-FDOVltU2nG3UiNCZFfxpOfyF0684saZ5phvBthFwNtSgXY/U8r2NpmCuAKTasRJTj0tSD/7ndqnTeMLOHhwnEA==}
 
   sprintf-js@1.1.3:
     resolution: {integrity: sha512-Oo+0REFV59/rz3gfJNKQiBlwfHaSESl1pcGyABQsnnIfWOFt6JNj5gCog2U6MLZ//IGYD+nA8nI+mTShREReaA==}
@@ -22533,7 +22533,7 @@ snapshots:
 
   space-separated-tokens@2.0.2: {}
 
-  spessasynth_core@4.4.10(patch_hash=0bbf4e568e82a39cb2d3fac956a68c0f4d434e7614df1c05e49c26a9a269e8f8):
+  spessasynth_core@4.4.13(patch_hash=de505b6e7d2da55bbcbe0d37225e4096dc5eff5c96bcf6eb9b19896ed4577340):
     dependencies:
       fflate: 0.8.3
       stb-vorbis: 0.0.7
