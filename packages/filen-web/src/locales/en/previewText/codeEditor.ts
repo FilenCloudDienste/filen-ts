@@ -54,6 +54,8 @@ export const previewTextCodeEditor = {
 	previewCodeGo: "go",
 	/** Code comparison — a collapsed stretch of identical lines; {{lines}} is a number, 4 or more: word it so it reads for every such number, as one form serves them all (e.g. "Unchanged lines: {{lines}}") */
 	previewCodeUnchangedLines: "{{lines}} unchanged lines",
+	/** Code comparison — button in a very long deleted stretch that shows its hidden middle; {{lines}} is a number, 2 or more (usually thousands): word it so it reads for every such number, as one form serves them all (e.g. "More lines: {{lines}}") */
+	previewCodeMoreLines: "{{lines}} more lines",
 	/** Code comparison — button: take this change */
 	previewCodeAccept: "Accept",
 	/** Code comparison — button: drop this change */

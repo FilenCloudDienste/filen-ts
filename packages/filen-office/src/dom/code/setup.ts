@@ -91,6 +91,7 @@ export const CODE_PHRASES = [
 	"Go to line",
 	"go",
 	"$ unchanged lines",
+	"$ more lines",
 	"Accept",
 	"Reject",
 	"Revert this chunk",

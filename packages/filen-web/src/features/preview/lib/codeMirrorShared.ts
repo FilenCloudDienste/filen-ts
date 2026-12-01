@@ -78,6 +78,7 @@ export function useCodePhrases(): Extension {
 		"Go to line": t("previewCodeGoToLine"),
 		go: t("previewCodeGo"),
 		"$ unchanged lines": t("previewCodeUnchangedLines", { lines: "$" }),
+		"$ more lines": t("previewCodeMoreLines", { lines: "$" }),
 		Accept: t("previewCodeAccept"),
 		Reject: t("previewCodeReject"),
 		"Revert this chunk": t("previewCodeRevertChunk"),
