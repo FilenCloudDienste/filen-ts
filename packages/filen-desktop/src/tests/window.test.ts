@@ -59,11 +59,27 @@ describe("windowOptions", () => {
 
 describe("trafficLightPosition", () => {
 	it("centres the lights on a layer's 56 px header and restores them", () => {
-		expect(trafficLightPosition(true)).toEqual({ x: 10, y: 21 })
-		expect(trafficLightPosition(false)).toEqual({ x: 10, y: 8 })
+		expect(trafficLightPosition(true, 1)).toEqual({ x: 10, y: 21 })
+		expect(trafficLightPosition(false, 1)).toEqual({ x: 10, y: 8 })
 		expect(windowOptions("darwin", colors, "/p.cjs", false, "4.0.0", false, placement).trafficLightPosition).toEqual(
-			trafficLightPosition(false)
+			trafficLightPosition(false, 1)
 		)
+	})
+
+	it.each([
+		[0.8, 15],
+		[1.1, 24],
+		[1.25, 28],
+		[2, 49],
+		[3, 77]
+	])("centres the lights on the layer's header at %f zoom (y %i)", (zoom, y) => {
+		expect(trafficLightPosition(true, zoom)).toEqual({ x: 10, y })
+	})
+
+	it("keeps the rail position at any zoom, never goes above the window and survives a broken zoom factor", () => {
+		expect(trafficLightPosition(false, 2)).toEqual({ x: 10, y: 8 })
+		expect(trafficLightPosition(true, 0.25)).toEqual({ x: 10, y: 0 })
+		expect(trafficLightPosition(true, Number.NaN)).toEqual({ x: 10, y: 21 })
 	})
 })
 

@@ -23,12 +23,14 @@ export interface TitleBarStyle extends TitleBarColors {
 }
 
 // `drawsBorder`: the OS draws no window border (Windows 10), so the page draws one while the window is neither
-// maximized, fullscreen nor snapped.
+// maximized, fullscreen nor snapped. `zoomFactor`: the page zoom (1 = 100%), so the page can keep clear of the macOS
+// traffic lights, which keep their size in DIP.
 export interface WindowState {
 	maximized: boolean
 	fullScreen: boolean
 	snapped: boolean
 	drawsBorder: boolean
+	zoomFactor: number
 }
 
 // The stored session. "unreadable": one is stored but cannot be read now (locked keychain, changed desktop

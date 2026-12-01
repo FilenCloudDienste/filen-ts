@@ -64,6 +64,7 @@ function template(options: Partial<MenuOptions> = {}): MenuItemConstructorOption
 		onAction: vi.fn(),
 		onLock: null,
 		onClose: vi.fn(),
+		onZoom: vi.fn(),
 		onWebsite: vi.fn(),
 		...options
 	})
@@ -142,8 +143,16 @@ describe("menuTemplate", () => {
 	})
 
 	it("never registers an accelerator for a web action", () => {
+		const zoomLabels = new Set(["Actual Size", "Zoom In", "Zoom Out"])
+
 		expect(
-			items(standard).filter(item => item.accelerator !== undefined && item.role === undefined && item.registerAccelerator !== false)
+			items(standard).filter(
+				item =>
+					item.accelerator !== undefined &&
+					item.role === undefined &&
+					item.registerAccelerator !== false &&
+					!zoomLabels.has(item.label ?? "")
+			)
 		).toEqual([])
 	})
 
@@ -175,11 +184,24 @@ describe("menuTemplate", () => {
 		expect(find(template({ shortcuts: { "desktop.close": "mod+shift+w" } }), "Close")?.accelerator).toBe("CmdOrCtrl+Shift+W")
 	})
 
-	it("zooms the window with the View menu's roles, Cmd+= included", () => {
-		const roles = items(standard).filter(item => item.role === "zoomIn" || item.role === "zoomOut" || item.role === "resetZoom")
+	it("zooms the window through main with the zoom roles' keys, Cmd+= included", () => {
+		const onZoom = vi.fn()
+		const view = template({ onZoom }).find(item => item.role === "viewMenu")?.submenu as MenuItemConstructorOptions[]
+		const zooms = view.filter(item => item.label === "Actual Size" || item.label === "Zoom In" || item.label === "Zoom Out")
 
-		expect(roles.map(item => item.role)).toEqual(["resetZoom", "zoomIn", "zoomIn", "zoomOut"])
-		expect(roles[2]).toMatchObject({ accelerator: "CommandOrControl+=", visible: false })
+		expect(zooms.map(item => [item.label, item.accelerator, item.registerAccelerator, item.visible])).toEqual([
+			["Actual Size", "CommandOrControl+0", undefined, undefined],
+			["Zoom In", "CommandOrControl+Plus", undefined, undefined],
+			["Zoom In", "CommandOrControl+=", undefined, false],
+			["Zoom Out", "CommandOrControl+-", undefined, undefined]
+		])
+		expect(view.some(item => item.role === "zoomIn" || item.role === "zoomOut" || item.role === "resetZoom")).toBe(false)
+
+		for (const item of zooms) {
+			;(item.click as () => void)()
+		}
+
+		expect(onZoom.mock.calls).toEqual([["reset"], ["in"], ["in"], ["out"]])
 	})
 
 	it("disables the Controls menu while nothing is queued", () => {

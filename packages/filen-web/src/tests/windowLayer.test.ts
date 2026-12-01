@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { DesktopBridge, DesktopPlatform } from "@filen/shared/desktop"
+import type { DesktopBridge, DesktopPlatform, WindowState } from "@filen/shared/desktop"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // Every token value maps to the pixel the canvas paints for it; the light tokens sit on :root, the dark ones on .dark.
@@ -98,6 +98,7 @@ afterEach(() => {
 	Reflect.deleteProperty(window, "desktop")
 	Reflect.deleteProperty(navigator, "windowControlsOverlay")
 	document.documentElement.style.removeProperty("--shell-strip-height")
+	document.documentElement.style.removeProperty("--window-zoom")
 	document.getElementById("tokens")?.remove()
 	document.documentElement.classList.remove("dark")
 })
@@ -303,5 +304,51 @@ describe("shell strip height", () => {
 		await import("@/lib/desktop")
 
 		expect(shellStripHeight()).toBe("")
+	})
+})
+
+describe("window zoom", () => {
+	function zoomBridge(platform: DesktopPlatform) {
+		let listener: ((state: WindowState) => void) | undefined
+
+		Object.defineProperty(window, "desktop", {
+			configurable: true,
+			value: {
+				platform,
+				setTitleBarStyle: vi.fn(),
+				setWindowLayerOpen: vi.fn(),
+				onWindowState: (callback: (state: WindowState) => void) => {
+					listener = callback
+
+					return () => undefined
+				}
+			}
+		})
+
+		return (zoomFactor: number) => {
+			listener?.({ maximized: false, fullScreen: false, snapped: false, drawsBorder: false, zoomFactor })
+		}
+	}
+
+	it("hands macOS's insets around the traffic lights the page zoom", async () => {
+		const send = zoomBridge("darwin")
+
+		await import("@/lib/desktop")
+		send(1.25)
+
+		expect(document.documentElement.style.getPropertyValue("--window-zoom")).toBe("1.25")
+
+		send(Number.NaN)
+
+		expect(document.documentElement.style.getPropertyValue("--window-zoom")).toBe("1.25")
+	})
+
+	it("leaves it unset off macOS", async () => {
+		const send = zoomBridge("win32")
+
+		await import("@/lib/desktop")
+		send(1.25)
+
+		expect(document.documentElement.style.getPropertyValue("--window-zoom")).toBe("")
 	})
 })

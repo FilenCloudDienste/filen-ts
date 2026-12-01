@@ -44,6 +44,7 @@ import type {
 	DesktopPlatform,
 	DesktopSyncHostState,
 	DesktopUpdateState,
+	DesktopZoomStep,
 	TitleBarStyle,
 	WindowState
 } from "@filen/shared/desktop"
@@ -1717,21 +1718,60 @@ function applyTitleBarStyle(window: BrowserWindow, style: TitleBarStyle): void {
 	window.setTitleBarOverlay(titleBarOverlayOf(style, window.webContents.getZoomFactor()))
 }
 
-// After a zoom change: the open layer's row follows the header's new size.
-function rescaleTitleBarLayer(window: BrowserWindow | null): void {
-	const style = window === null || window.isDestroyed() ? undefined : titleBarStyles.get(window)
+// macOS: the windows whose page has a full-window layer open, so a zoom change re-centres the lights on its header.
+const windowLayersOpen = new WeakSet<BrowserWindow>()
 
-	if (window !== null && style?.layerOpen === true) {
-		applyTitleBarStyle(window, style)
+function applyWindowLayerOpen(window: BrowserWindow, open: boolean): void {
+	if (open) {
+		windowLayersOpen.add(window)
+	} else {
+		windowLayersOpen.delete(window)
 	}
+
+	window.setWindowButtonPosition(trafficLightPosition(open, window.webContents.getZoomFactor()))
+}
+
+// Each window's push of its state to the page (trackWindowState), for a zoom change, which no window event reports.
+const windowStateSenders = new WeakMap<BrowserWindow, () => void>()
+
+// After a zoom change: the open layer's row (Windows, Linux) or lights (macOS) follow the header's new size, and the
+// page hears the new zoom.
+function windowZoomChanged(window: BrowserWindow | null): void {
+	if (window === null || window.isDestroyed()) {
+		return
+	}
+
+	if (PLATFORM === "darwin") {
+		if (windowLayersOpen.has(window)) {
+			applyWindowLayerOpen(window, true)
+		}
+	} else {
+		const style = titleBarStyles.get(window)
+
+		if (style?.layerOpen === true) {
+			applyTitleBarStyle(window, style)
+		}
+	}
+
+	windowStateSenders.get(window)?.()
+}
+
+// The window keys and the View menu's zoom items: one step of the focused page's zoom.
+function zoomWindow(contents: WebContents, step: DesktopZoomStep): void {
+	contents.setZoomLevel(zoomLevelAfter(contents.getZoomLevel(), step))
+	windowZoomChanged(BrowserWindow.fromWebContents(contents))
 }
 
 function resetPageState(): void {
-	// A new or crashed page has no layer; the strip comes back even if the page never reports again.
+	// A new or crashed page has no layer; the strip and the lights come back even if the page never reports again.
 	const style = mainWindow === null || mainWindow.isDestroyed() ? undefined : titleBarStyles.get(mainWindow)
 
 	if (mainWindow !== null && style?.layerOpen === true) {
 		applyTitleBarStyle(mainWindow, { ...style, layerOpen: false })
+	}
+
+	if (PLATFORM === "darwin" && mainWindow !== null && !mainWindow.isDestroyed()) {
+		applyWindowLayerOpen(mainWindow, false)
 	}
 
 	unloadHolds = 0
@@ -1823,7 +1863,8 @@ function trackWindowState(window: BrowserWindow): void {
 			maximized: window.isMaximized(),
 			fullScreen: window.isFullScreen(),
 			snapped: PLATFORM === "win32" && window.snapped,
-			drawsBorder: DRAWS_OWN_BORDER
+			drawsBorder: DRAWS_OWN_BORDER,
+			zoomFactor: window.webContents.getZoomFactor()
 		}
 		const serialized = JSON.stringify(state)
 
@@ -1832,6 +1873,8 @@ function trackWindowState(window: BrowserWindow): void {
 			window.webContents.send(CHANNELS.windowState, state)
 		}
 	}
+
+	windowStateSenders.set(window, send)
 
 	window.webContents.on("dom-ready", () => {
 		sent = ""
@@ -2108,13 +2151,11 @@ function createWindow(): void {
 	window.webContents.on("did-navigate", resetPageState)
 
 	// Ctrl+wheel: the request comes before the new zoom applies.
-	if (PLATFORM !== "darwin") {
-		window.webContents.on("zoom-changed", () => {
-			setImmediate(() => {
-				rescaleTitleBarLayer(window)
-			})
+	window.webContents.on("zoom-changed", () => {
+		setImmediate(() => {
+			windowZoomChanged(window)
 		})
-	}
+	})
 
 	const rememberUrl = (_event: unknown, url: string) => {
 		if (mainWindow === window && classifyNavigation(url, APP_ORIGIN) === "inApp") {
@@ -2314,6 +2355,11 @@ function applyMenu(): void {
 						},
 						onLock: canLock() ? lockNow : null,
 						onClose: closeFocusedWindow,
+						onZoom: step => {
+							if (mainWindow !== null && !mainWindow.isDestroyed()) {
+								zoomWindow(mainWindow.webContents, step)
+							}
+						},
 						onWebsite: () => {
 							void shell.openExternal("https://filen.io")
 						}
@@ -2829,7 +2875,11 @@ if (!instanceLock.held) {
 			return
 		}
 
-		BrowserWindow.fromWebContents(event.sender)?.setWindowButtonPosition(trafficLightPosition(open))
+		const window = BrowserWindow.fromWebContents(event.sender)
+
+		if (window !== null) {
+			applyWindowLayerOpen(window, open)
+		}
 	})
 
 	ipcMain.on(CHANNELS.setTitleBarStyle, (event, payload: unknown) => {
@@ -3031,8 +3081,7 @@ if (!instanceLock.held) {
 		const step = zoomStepSchema(payload)
 
 		if (isTrusted(event.senderFrame) && !(step instanceof type.errors)) {
-			event.sender.setZoomLevel(zoomLevelAfter(event.sender.getZoomLevel(), step))
-			rescaleTitleBarLayer(BrowserWindow.fromWebContents(event.sender))
+			zoomWindow(event.sender, step)
 		}
 	})
 

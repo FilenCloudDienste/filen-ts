@@ -52,13 +52,22 @@ export function drawsOwnBorder(platform: DesktopPlatform, systemVersion: string)
 }
 
 // macOS: the lights sit centred over the web's icon rail (iconRail.tsx), their top level with the panels' top edge.
+// They keep this place at any page zoom: the web clears them by a DIP-fixed inset (index.css, --window-zoom).
 export const TRAFFIC_LIGHT_POSITION = { x: 10, y: 8 }
 
-// While a full-window layer is open the lights centre vertically on its 56 px header.
-export const LAYER_TRAFFIC_LIGHT_POSITION = { x: 10, y: 21 }
+// The lights' height in DIP.
+const TRAFFIC_LIGHT_HEIGHT = 14
 
-export function trafficLightPosition(layerOpen: boolean): { x: number; y: number } {
-	return layerOpen ? LAYER_TRAFFIC_LIGHT_POSITION : TRAFFIC_LIGHT_POSITION
+// While a full-window layer is open the lights centre vertically on its 56 px header (y 21 at 100%), which is in CSS
+// px, so they follow the page zoom.
+export function trafficLightPosition(layerOpen: boolean, zoomFactor: number): { x: number; y: number } {
+	if (!layerOpen) {
+		return TRAFFIC_LIGHT_POSITION
+	}
+
+	const y = Math.round((LAYER_HEADER_HEIGHT * zoomFactor - TRAFFIC_LIGHT_HEIGHT) / 2)
+
+	return { x: TRAFFIC_LIGHT_POSITION.x, y: Number.isFinite(y) ? Math.max(0, y) : (LAYER_HEADER_HEIGHT - TRAFFIC_LIGHT_HEIGHT) / 2 }
 }
 
 export function windowOptions(
@@ -82,7 +91,7 @@ export function windowOptions(
 		backgroundColor: colors.color,
 		titleBarStyle: "hidden",
 		...(platform === "darwin"
-			? { trafficLightPosition: trafficLightPosition(false) }
+			? { trafficLightPosition: TRAFFIC_LIGHT_POSITION }
 			: { titleBarOverlay: { color: colors.color, symbolColor: colors.symbolColor, height: TITLE_BAR_OVERLAY_HEIGHT } }),
 		...(platform === "win32" ? { accentColor: colors.border } : {}),
 		webPreferences: {

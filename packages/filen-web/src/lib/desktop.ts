@@ -7,15 +7,25 @@ const bridge = typeof window === "undefined" ? undefined : window.desktop
 
 // CSS keys the desktop window chrome off these attributes (index.css), so layouts need no JS for them:
 // data-desktop is the platform, data-window-fullscreen marks native fullscreen (no traffic lights), and
-// data-window-border asks for the page-drawn border on a Windows 10 window that is not maximized or snapped.
+// data-window-border asks for the page-drawn border on a Windows 10 window that is not maximized or snapped. On macOS
+// --window-zoom is the page zoom, by which the insets clearing the traffic lights (fixed in DIP) shrink and grow.
 if (bridge !== undefined) {
 	const root = document.documentElement
+	const darwin = bridge.platform === "darwin"
+	let zoom = ""
 
 	root.dataset["desktop"] = bridge.platform
 
 	bridge.onWindowState(state => {
 		root.toggleAttribute("data-window-fullscreen", state.fullScreen)
 		root.toggleAttribute("data-window-border", state.drawsBorder && !state.maximized && !state.fullScreen && !state.snapped)
+
+		const nextZoom = String(state.zoomFactor)
+
+		if (darwin && nextZoom !== zoom && Number.isFinite(state.zoomFactor) && state.zoomFactor > 0) {
+			zoom = nextZoom
+			root.style.setProperty("--window-zoom", nextZoom)
+		}
 	})
 }
 

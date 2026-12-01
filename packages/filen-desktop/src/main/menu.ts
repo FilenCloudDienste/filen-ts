@@ -185,6 +185,8 @@ export interface MenuOptions {
 	onLock: (() => void) | null
 	// File > Close: the page closes its open dialog first, the window otherwise.
 	onClose: () => void
+	// View > Actual Size, Zoom In and Zoom Out (main's own, so the window chrome follows the new zoom).
+	onZoom: (step: DesktopZoomStep) => void
 	onWebsite: () => void
 }
 
@@ -214,6 +216,7 @@ export function menuTemplate({
 	onAction,
 	onLock,
 	onClose,
+	onZoom,
 	onWebsite
 }: MenuOptions): MenuItemConstructorOptions[] {
 	const action = (id: DesktopMenuAction, label: string = shellText(ACTION_LABELS[id])): MenuItemConstructorOptions => ({
@@ -221,6 +224,14 @@ export function menuTemplate({
 		...menuKeys(shortcuts[id]),
 		click: () => {
 			onAction(id)
+		}
+	})
+	// The zoom roles' own keys, registered as the roles register them: the page leaves zoom to the menu on macOS.
+	const zoom = (step: DesktopZoomStep, key: DesktopShellStringKey, accelerator: string): MenuItemConstructorOptions => ({
+		label: shellText(key),
+		accelerator,
+		click: () => {
+			onZoom(step)
 		}
 	})
 	const controls = transportItems(transport, smoothTransitions)
@@ -288,10 +299,10 @@ export function menuTemplate({
 				{ type: "separator" },
 				// The page's document viewers take these keys first (a PDF zooms itself); the window zooms otherwise. Zoom
 				// In's own key is Cmd+Plus, which a US keyboard types with Shift: the hidden twin takes Cmd+=.
-				role("resetZoom", "shellMenuActualSize"),
-				role("zoomIn", "shellMenuZoomIn"),
-				{ ...role("zoomIn", "shellMenuZoomIn"), accelerator: "CommandOrControl+=", visible: false },
-				role("zoomOut", "shellMenuZoomOut"),
+				zoom("reset", "shellMenuActualSize", "CommandOrControl+0"),
+				zoom("in", "shellMenuZoomIn", "CommandOrControl+Plus"),
+				{ ...zoom("in", "shellMenuZoomIn", "CommandOrControl+="), visible: false },
+				zoom("out", "shellMenuZoomOut", "CommandOrControl+-"),
 				{ type: "separator" },
 				// Development builds only: left in English.
 				...(devTools ? ([{ role: "toggleDevTools" }, { type: "separator" }] as const) : []),

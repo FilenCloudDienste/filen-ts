@@ -57,6 +57,7 @@ describe("shell strings", () => {
 			onAction: vi.fn(),
 			onLock: null,
 			onClose: vi.fn(),
+			onZoom: vi.fn(),
 			onWebsite: vi.fn()
 		})[0]
 
