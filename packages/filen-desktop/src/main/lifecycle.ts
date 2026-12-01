@@ -190,3 +190,23 @@ export function createSigtermGuard(signals: SignalSource, onSigterm: () => void)
 		}
 	}
 }
+
+// How long after Squirrel.Mac's answer its staging transaction has surely ended.
+export const SQUIRREL_REARM_DELAY_MS = 2000
+
+// Squirrel.Mac runs in the app's process. While it stages an update it ignores SIGHUP, SIGINT, SIGQUIT and SIGTERM, and
+// when its transaction ends it resets them to the default action (SQRLCreateTransaction: signal(..., SIG_DFL)), which
+// takes the listener's handler with it: a SIGTERM then ended the app with no quit at all. Its answer (an update
+// downloaded, an error) can come before that reset, so the listener is armed again at once and once more after it.
+export function rearmAfterSquirrel(
+	guard: Pick<SigtermGuard, "arm">,
+	event: string,
+	later: (run: () => void, ms: number) => void,
+	log: (message: string) => void
+): void {
+	guard.arm()
+	later(() => {
+		guard.arm()
+		log(`quit: SIGTERM listener armed again after Squirrel's ${event}`)
+	}, SQUIRREL_REARM_DELAY_MS)
+}

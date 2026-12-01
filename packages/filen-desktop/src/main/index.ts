@@ -119,6 +119,7 @@ import {
 	rendererGoneAction,
 	reopenUrl,
 	createSigtermGuard,
+	rearmAfterSquirrel,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -1628,8 +1629,22 @@ const sessionEnd = createSessionEnd(source => {
 })
 
 // A SIGTERM ends the app as the OS session's end does: no busy prompt (a user's quit still asks).
+// Squirrel.Mac resets SIGTERM to the default action after staging (lifecycle.ts rearmAfterSquirrel).
+function rearmSigtermAfterSquirrel(event: string): void {
+	rearmAfterSquirrel(
+		sigterm,
+		event,
+		(run, ms) => {
+			setTimeout(run, ms).unref()
+		},
+		info
+	)
+}
+
 function endBySigterm(): void {
 	info("quit: SIGTERM")
+	// On disk before anything else can end the process.
+	fileLog.flushSync()
 	sessionEnd.signaled()
 	app.quit()
 }
@@ -3395,6 +3410,13 @@ if (!instanceLock.held) {
 							? events => {
 									squirrel.on("update-downloaded", events.downloaded)
 									squirrel.on("error", events.error)
+
+									squirrel.on("update-downloaded", () => {
+										rearmSigtermAfterSquirrel("update-downloaded")
+									})
+									squirrel.on("error", () => {
+										rearmSigtermAfterSquirrel("error")
+									})
 								}
 							: null,
 					now: Date.now,

@@ -5,6 +5,8 @@ import {
 	appIdentity,
 	closeAction,
 	createSigtermGuard,
+	rearmAfterSquirrel,
+	SQUIRREL_REARM_DELAY_MS,
 	idleDestroyDue,
 	keepsRendererAlive,
 	RELAUNCH_LOCK_RETRY_MS,
@@ -268,5 +270,35 @@ describe("createSigtermGuard", () => {
 
 		guard.aroundSync(() => undefined)
 		expect(signals.listenerCount("SIGTERM")).toBe(0)
+	})
+})
+
+describe("rearmAfterSquirrel", () => {
+	it("arms at once and again once Squirrel's transaction has surely ended, logging the second", () => {
+		const guard = { arm: vi.fn() }
+		const log = vi.fn()
+		const later = vi.fn<(run: () => void, ms: number) => void>()
+
+		rearmAfterSquirrel(guard, "update-downloaded", later, log)
+		expect(guard.arm).toHaveBeenCalledTimes(1)
+		expect(later).toHaveBeenCalledWith(expect.any(Function), SQUIRREL_REARM_DELAY_MS)
+
+		later.mock.calls[0]?.[0]()
+		expect(guard.arm).toHaveBeenCalledTimes(2)
+		expect(log).toHaveBeenCalledWith("quit: SIGTERM listener armed again after Squirrel's update-downloaded")
+	})
+
+	it("re-installs the handler a reset to the default action took away", () => {
+		const signals = new EventEmitter()
+		const onSigterm = vi.fn()
+		const guard = createSigtermGuard(signals, onSigterm)
+
+		guard.arm()
+		// What Node sees of signal(SIGTERM, SIG_DFL) is nothing; arming again closes and opens the listener's handle,
+		// which installs libuv's handler again.
+		rearmAfterSquirrel(guard, "error", run => run(), vi.fn())
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+		signals.emit("SIGTERM")
+		expect(onSigterm).toHaveBeenCalledTimes(1)
 	})
 })
