@@ -9,12 +9,10 @@
 #   (--manifests-only, --rollback and --promote). The manifests carry the desired stagingPercentage; an absent key
 #   means 100.
 #
-# Up front the script refuses when any manifest's version differs from <version>. It checks with grep/sed, so no Node
-# is needed.
-#
 # The only leg is R2 (upload_r2):
 #   Pointer first: compute and validate desktop/current.json ({ "version": "<version>", "stagingPercentage": N }, with
-#   the key only when present) before any upload.
+#   the key only when present) before any upload. uploadPlan.ts refuses there, before any write, when <dir> holds no
+#   latest*.yml or any manifest's version differs from <version>.
 #   Full mode: upload every file in <dir> under desktop/releases/<version>/, each with its content type: artifacts and
 #   SHA256SUMS first, then the manifests (latest.yml last); then write the pointer last. A version already stored on
 #   R2 (desktop/releases/<version>/latest.yml exists) is a re-run and nothing is uploaded. Its pointer is kept when it
@@ -82,23 +80,6 @@ fi
 if [ ! -d "${dir}" ]; then
 	fail "${dir} is not a directory"
 fi
-
-shopt -s nullglob
-manifests=("${dir}"/latest*.yml)
-shopt -u nullglob
-
-if [ "${#manifests[@]}" -eq 0 ]; then
-	fail "no latest*.yml in ${dir}"
-fi
-
-for manifest in "${manifests[@]}"; do
-	# The top-level version line, unquoted, with any trailing carriage return or whitespace dropped.
-	found="$(grep -m 1 -E '^version:' "${manifest}" | sed -E "s/^version:[[:space:]]*//; s/[[:space:]]+\$//; s/^['\"](.*)['\"]\$/\\1/")" || true
-
-	if [ "${found}" != "${version}" ]; then
-		fail "${manifest} is version '${found}', not ${version}"
-	fi
-done
 
 if [ "${mode}" = "full" ] && [ ! -f "${dir}/SHA256SUMS" ]; then
 	fail "no SHA256SUMS in ${dir}"
