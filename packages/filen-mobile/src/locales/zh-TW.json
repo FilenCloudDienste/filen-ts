@@ -868,6 +868,7 @@
 	"search_notes": "搜尋筆記",
 	"search_playlists": "搜尋播放清單",
 	"search_results_truncated": "顯示 {{total}} 筆結果中的前 {{shown}} 筆（依字母排序）。請縮小搜尋範圍。",
+	"search_results_truncated_more_than": "顯示超過 {{total}} 個相符項目中的前 {{shown}} 個（依字母順序）。請調整搜尋條件以縮小範圍。",
 	"search_tags": "搜尋標籤",
 	"search_tracks": "搜尋曲目",
 	"search_unavailable": "無法搜尋",

@@ -891,6 +891,7 @@
 	"search_notes": "Caută notițe",
 	"search_playlists": "Caută playlisturi",
 	"search_results_truncated": "Se afișează primele {{shown}} din {{total}} rezultate (alfabetic). Rafinează căutarea pentru a o restrânge.",
+	"search_results_truncated_more_than": "Se afișează primele {{shown}} din peste {{total}} de rezultate (în ordine alfabetică). Rafinează căutarea pentru a restrânge rezultatele.",
 	"search_tags": "Caută etichete",
 	"search_tracks": "Caută piese",
 	"search_unavailable": "Căutare indisponibilă",

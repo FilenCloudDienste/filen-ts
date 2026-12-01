@@ -868,6 +868,7 @@
 	"search_notes": "Tìm ghi chú",
 	"search_playlists": "Tìm danh sách phát",
 	"search_results_truncated": "Đang hiển thị {{shown}} trên {{total}} kết quả đầu tiên (theo thứ tự bảng chữ cái). Tinh chỉnh tìm kiếm để thu hẹp kết quả.",
+	"search_results_truncated_more_than": "Đang hiển thị {{shown}} kết quả đầu tiên trong số hơn {{total}} kết quả khớp (theo thứ tự bảng chữ cái). Hãy tinh chỉnh từ khóa để thu hẹp kết quả.",
 	"search_tags": "Tìm thẻ",
 	"search_tracks": "Tìm bản nhạc",
 	"search_unavailable": "Không thể tìm kiếm",

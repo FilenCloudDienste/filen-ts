@@ -868,6 +868,7 @@
 	"search_notes": "Search notes",
 	"search_playlists": "Search playlists",
 	"search_results_truncated": "Showing the first {{shown}} of {{total}} matches (alphabetical). Refine your search to narrow it down.",
+	"search_results_truncated_more_than": "Showing the first {{shown}} of more than {{total}} matches (alphabetical). Refine your search to narrow it down.",
 	"search_tags": "Search tags",
 	"search_tracks": "Search tracks",
 	"search_unavailable": "Search unavailable",

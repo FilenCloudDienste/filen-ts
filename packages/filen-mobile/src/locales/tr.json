@@ -868,6 +868,7 @@
 	"search_notes": "Notlarda ara",
 	"search_playlists": "Çalma listelerinde ara",
 	"search_results_truncated": "{{total}} eşleşmeden ilk {{shown}} tanesi gösteriliyor (alfabetik). Daraltmak için aramanızı hassaslaştırın.",
+	"search_results_truncated_more_than": "{{total}} adetten fazla eşleşmenin ilk {{shown}} tanesi gösteriliyor (alfabetik sırayla). Sonuçları daraltmak için aramanızı netleştirin.",
 	"search_tags": "Etiketlerde ara",
 	"search_tracks": "Parçalarda ara",
 	"search_unavailable": "Arama kullanılamıyor",

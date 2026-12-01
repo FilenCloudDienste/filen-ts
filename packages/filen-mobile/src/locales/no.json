@@ -868,6 +868,7 @@
 	"search_notes": "Søk i notater",
 	"search_playlists": "Søk i spillelister",
 	"search_results_truncated": "Viser de første {{shown}} av {{total}} treffene (alfabetisk). Avgrens søket for å begrense det.",
+	"search_results_truncated_more_than": "Viser de første {{shown}} av mer enn {{total}} treff (alfabetisk). Avgrens søket for å snevre det inn.",
 	"search_tags": "Søk i etiketter",
 	"search_tracks": "Søk i spor",
 	"search_unavailable": "Søk utilgjengelig",

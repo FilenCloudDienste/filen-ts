@@ -868,6 +868,7 @@
 	"search_notes": "Jegyzetek keresése",
 	"search_playlists": "Lejátszási listák keresése",
 	"search_results_truncated": "Az első {{shown}} találat látható a(z) {{total}} közül (ábécérendben). Finomítsa a keresést a szűkítéshez.",
+	"search_results_truncated_more_than": "Az első {{shown}} találat látható a több mint {{total}} közül (betűrendben). Pontosítsd a keresést a szűkítéshez.",
 	"search_tags": "Címkék keresése",
 	"search_tracks": "Számok keresése",
 	"search_unavailable": "A keresés nem érhető el",

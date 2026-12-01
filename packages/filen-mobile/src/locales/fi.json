@@ -868,6 +868,7 @@
 	"search_notes": "Hae muistiinpanoja",
 	"search_playlists": "Hae soittolistoja",
 	"search_results_truncated": "Näytetään ensimmäiset {{shown}} / {{total}} osumaa (aakkosjärjestyksessä). Tarkenna hakua rajataksesi tuloksia.",
+	"search_results_truncated_more_than": "Näytetään ensimmäiset {{shown}} yli {{total}} osumasta (aakkosjärjestyksessä). Tarkenna hakuasi rajataksesi tuloksia.",
 	"search_tags": "Hae tunnisteita",
 	"search_tracks": "Hae kappaleita",
 	"search_unavailable": "Haku ei käytettävissä",

@@ -868,6 +868,7 @@
 	"search_notes": "Buscar notas",
 	"search_playlists": "Buscar listas de reproducción",
 	"search_results_truncated": "Mostrando las primeras {{shown}} de {{total}} coincidencias (alfabético). Refina tu búsqueda para acotarla.",
+	"search_results_truncated_more_than": "Mostrando los primeros {{shown}} de más de {{total}} resultados (orden alfabético). Refina tu búsqueda para acotarla.",
 	"search_tags": "Buscar etiquetas",
 	"search_tracks": "Buscar pistas",
 	"search_unavailable": "Búsqueda no disponible",

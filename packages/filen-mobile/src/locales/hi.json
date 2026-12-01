@@ -868,6 +868,7 @@
 	"search_notes": "नोट्स खोजें",
 	"search_playlists": "प्लेलिस्ट खोजें",
 	"search_results_truncated": "{{total}} में से पहले {{shown}} मिलान दिखाए जा रहे हैं (वर्णानुक्रम में)। इसे सीमित करने के लिए अपनी खोज को परिष्कृत करें।",
+	"search_results_truncated_more_than": "{{total}} से अधिक मिलानों में से पहले {{shown}} दिखाए जा रहे हैं (वर्णानुक्रम में)। परिणाम सीमित करने के लिए अपनी खोज को और सटीक बनाएँ।",
 	"search_tags": "टैग खोजें",
 	"search_tracks": "ट्रैक खोजें",
 	"search_unavailable": "खोज उपलब्ध नहीं",

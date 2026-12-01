@@ -868,6 +868,7 @@
 	"search_notes": "Søg i noter",
 	"search_playlists": "Søg i afspilningslister",
 	"search_results_truncated": "Viser de første {{shown}} af {{total}} match (alfabetisk). Forfin din søgning for at indsnævre den.",
+	"search_results_truncated_more_than": "Viser de første {{shown}} af mere end {{total}} resultater (alfabetisk). Præcisér din søgning for at indsnævre den.",
 	"search_tags": "Søg i tags",
 	"search_tracks": "Søg i numre",
 	"search_unavailable": "Søgning utilgængelig",

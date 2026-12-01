@@ -868,6 +868,7 @@
 	"search_notes": "노트 검색",
 	"search_playlists": "재생목록 검색",
 	"search_results_truncated": "전체 {{total}}개 일치 중 처음 {{shown}}개를 표시합니다(가나다순). 검색어를 더 구체적으로 입력하여 범위를 좁혀보세요.",
+	"search_results_truncated_more_than": "{{total}}개 이상의 일치 항목 중 처음 {{shown}}개를 표시합니다(알파벳순). 검색어를 구체화하여 범위를 좁히세요.",
 	"search_tags": "태그 검색",
 	"search_tracks": "트랙 검색",
 	"search_unavailable": "검색을 사용할 수 없음",
