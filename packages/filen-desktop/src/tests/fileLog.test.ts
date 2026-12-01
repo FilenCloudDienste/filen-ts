@@ -203,7 +203,12 @@ describe("createFileLog", () => {
 
 		expect(refusals).toBeGreaterThan(0)
 		expect(refusals).toBeLessThanOrEqual(3 * 8 + 1)
-		expect(statSync(path.join(logs, "main.log")).size).toBeLessThanOrEqual(2 * LOG_FILE_MAX_BYTES)
+		// The cap, and the one line saying dropping started.
+		const capped = readFileSync(path.join(logs, "main.log"), "utf8")
+
+		expect(capped.length).toBeLessThanOrEqual(2 * LOG_FILE_MAX_BYTES + 200)
+		expect(capped.match(/new lines are dropped until it can/g)).toHaveLength(1)
+		expect(capped.trimEnd().endsWith("log: the file cannot be rotated; new lines are dropped until it can")).toBe(true)
 
 		await rm(path.join(logs, "main.1.log"), { recursive: true })
 
@@ -214,8 +219,55 @@ describe("createFileLog", () => {
 
 		expect(statSync(path.join(logs, "main.1.log")).isFile()).toBe(true)
 		expect(statSync(path.join(logs, "main.log")).size).toBeLessThanOrEqual(LOG_FILE_MAX_BYTES)
+
+		// The first file after the rotation that ended the drop says how much went (it may have rotated again since).
+		const after = readFileSync(path.join(logs, "main.1.log"), "utf8") + readFileSync(path.join(logs, "main.log"), "utf8")
+
+		expect(after).toMatch(/WARN log: \d+ bytes were dropped while the file could not be rotated\n/)
 		warn.mockRestore()
 	})
+
+	it.each(["flushSync", "batch"] as const)(
+		"reads the size again before rotating (%s), so another instance's fresh file is never moved over the previous one",
+		async via => {
+			const logs = path.join(directory, "logs")
+
+			await mkdir(logs, { recursive: true })
+			await writeFile(path.join(logs, "main.log"), `${"x".repeat(LOG_FILE_MAX_BYTES - 300)}\n`)
+
+			const primary = createFileLog(logs, () => AT)
+
+			primary.write("info", "primary one")
+			await primary.read()
+
+			// A second instance rotates the full file and starts a fresh one.
+			const second = createFileLog(logs, () => AT)
+
+			second.write("info", "y".repeat(400))
+			second.flushSync()
+			expect(statSync(path.join(logs, "main.1.log")).size).toBeGreaterThan(LOG_FILE_MAX_BYTES - 300)
+
+			// The primary still believes the file is nearly full.
+			primary.write("info", "z".repeat(400))
+
+			if (via === "flushSync") {
+				primary.flushSync()
+			} else {
+				await primary.read()
+			}
+
+			primary.write("info", "z".repeat(400))
+			await primary.read()
+
+			const previousLog = readFileSync(path.join(logs, "main.1.log"), "utf8")
+			const currentLog = readFileSync(path.join(logs, "main.log"), "utf8")
+
+			expect(previousLog.startsWith("x")).toBe(true)
+			expect(previousLog).toContain(line("primary one"))
+			expect(currentLog.startsWith(line("y".repeat(400)))).toBe(true)
+			expect(currentLog.split("\n").filter(entry => entry.endsWith("z".repeat(400)))).toHaveLength(2)
+		}
+	)
 
 	it("writes every line at once after syncFromNow, before the next tick", () => {
 		const log = createFileLog(path.join(directory, "logs"), () => AT)

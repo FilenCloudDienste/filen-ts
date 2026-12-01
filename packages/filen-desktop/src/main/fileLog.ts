@@ -60,9 +60,12 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 	let rotateRetryIn = 0
 	// The async flush's rotation rename is on the thread pool.
 	let renaming = false
+	// Bytes dropped past the cap since the last rotation; the file says when dropping starts and, once a rotation
+	// succeeds, how much went.
+	let dropped = 0
 	// The batch taken by the async flush, until its write starts (then a flushSync leaves it to land on its own) or a
 	// flushSync appends it instead.
-	let inFlight: { data: Buffer; started: boolean } | null = null
+	let inFlight: { data: Buffer; started: boolean; admitted: boolean } | null = null
 
 	// The pending lines as one batch, cut to the byte budget; null when there are none.
 	function take(): Buffer | null {
@@ -127,20 +130,51 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 		return known + length <= LOG_FILE_REFUSED_CAP_BYTES
 	}
 
-	function admitSync(length: number): boolean {
-		const next = plan(length)
+	function line(message: string): Buffer {
+		return Buffer.from(formatLogLine(now(), "warn", message))
+	}
+
+	// What goes to the file for `data` once its rotation was decided: the data, a marker instead when dropping starts,
+	// or nothing while it goes on; after a rotation that ended a drop, the data behind a line saying how much went.
+	function admitted(data: Buffer, fits: boolean): Buffer | null {
+		if (!fits) {
+			dropped += data.length
+
+			return dropped === data.length ? line("log: the file cannot be rotated; new lines are dropped until it can") : null
+		}
+
+		if (dropped > 0 && size === 0) {
+			const notice = line(`log: ${String(dropped)} bytes were dropped while the file could not be rotated`)
+
+			dropped = 0
+
+			return Buffer.concat([notice, data])
+		}
+
+		return data
+	}
+
+	// The rotation's rename moves whatever main.log is now: its size is read again first, so a stale one never moves
+	// another writer's fresh file (a second instance rotated meanwhile) over main.1.log.
+	function admitSync(data: Buffer): Buffer | null {
+		let next = plan(data.length)
+
+		if (next === "rotate" && !renaming) {
+			size = statSync(current, { throwIfNoEntry: false })?.size ?? 0
+			next = plan(data.length)
+		}
 
 		// While the async flush's rename runs, a second one would move these lines over the previous file.
 		if (next !== "rotate" || renaming) {
-			return next !== "drop"
+			return admitted(data, next !== "drop")
 		}
 
 		try {
 			renameSync(current, previous)
 
-			return rotated(null, length)
+			return admitted(data, rotated(null, data.length))
 		} catch (error) {
-			return rotated(error, length)
+			return admitted(data, rotated(error, data.length))
 		}
 	}
 
@@ -207,7 +241,7 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			return
 		}
 
-		const batch = { data, started: false }
+		const batch = { data, started: false, admitted: false }
 
 		inFlight = batch
 
@@ -216,13 +250,26 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			let fits = next === "write"
 
 			if (next === "rotate") {
+				// Through the stat too: a flushSync meanwhile never rotates on its own.
 				renaming = true
 
 				try {
-					fits = await rename(current, previous).then(
-						() => rotated(null, data.length),
-						(error: unknown) => rotated(error, data.length)
+					// The rename moves whatever main.log is now: a stale size never moves another writer's fresh file
+					// (a second instance rotated meanwhile) over main.1.log.
+					size = await stat(current).then(
+						stats => stats.size,
+						() => 0
 					)
+
+					const again = plan(data.length)
+
+					fits =
+						again === "rotate"
+							? await rename(current, previous).then(
+									() => rotated(null, data.length),
+									(error: unknown) => rotated(error, data.length)
+								)
+							: again === "write"
 				} finally {
 					renaming = false
 				}
@@ -232,11 +279,16 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 				return
 			}
 
-			if (!fits) {
+			const out = admitted(data, fits)
+
+			if (out === null) {
 				inFlight = null
 
 				return
 			}
+
+			batch.data = out
+			batch.admitted = true
 
 			const handle = await io.open(current, "a", 0o600).catch(async (error: unknown) => {
 				if (errorCode(error) !== "ENOENT") {
@@ -256,8 +308,10 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 
 				batch.started = true
 
-				for (let offset = 0; offset < data.length;) {
-					const { bytesWritten } = await handle.write(data, offset, data.length - offset)
+				const written = batch.data
+
+				for (let offset = 0; offset < written.length;) {
+					const { bytesWritten } = await handle.write(written, offset, written.length - offset)
 
 					if (bytesWritten === 0) {
 						throw Object.assign(new Error("nothing written"), { code: "ESHORTWRITE" })
@@ -288,7 +342,7 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 		}
 
 		// Appended here only while its write has not started; a started one lands on its own.
-		const taken = inFlight !== null && !inFlight.started ? inFlight.data : null
+		const taken = inFlight !== null && !inFlight.started ? inFlight : null
 
 		if (taken !== null) {
 			inFlight = null
@@ -306,10 +360,17 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 				size = statSync(current, { throwIfNoEntry: false })?.size ?? 0
 			}
 
-			for (const batch of [taken, data]) {
-				if (batch !== null && admitSync(batch.length)) {
-					appendSync(batch)
-				}
+			// A batch already admitted (its rotation decided, a marker or notice in it) is appended as it is.
+			const takenOut = taken === null ? null : taken.admitted ? taken.data : admitSync(taken.data)
+
+			if (takenOut !== null) {
+				appendSync(takenOut)
+			}
+
+			const dataOut = data === null ? null : admitSync(data)
+
+			if (dataOut !== null) {
+				appendSync(dataOut)
 			}
 		} catch (error) {
 			failed(error)
