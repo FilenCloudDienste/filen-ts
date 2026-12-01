@@ -191,6 +191,15 @@ describe("desktop lock screen", () => {
 
 		expect(screen.queryByRole("timer")).toBeNull()
 		expect(live?.textContent).toBe("")
+
+		// jsdom runs its focus fixup on a frame-rate interval of its own (Window.js scheduleRenderingUpdate), armed on
+		// the faked clock when the deadline's render changes the PIN field's attributes, unless one armed on the real
+		// clock earlier is still pending, which depends on load. One frame on lets it run and stop itself, so only a
+		// timer of the countdown's would be left.
+		act(() => {
+			vi.advanceTimersByTime(1000 / 60)
+		})
+
 		expect(vi.getTimerCount()).toBe(baseline)
 	})
 
