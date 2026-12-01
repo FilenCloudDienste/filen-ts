@@ -53,6 +53,18 @@ describe("createFileLog", () => {
 		expect(await log.read()).toBe(readFileSync(file, "utf8"))
 	})
 
+	it("keeps a batch whose first write is still finding the file in order with a flushSync meanwhile", async () => {
+		const log = createFileLog(path.join(directory, "logs"), () => AT)
+
+		log.write("info", "one")
+		// The batch's write has started and waits for the directory.
+		await new Promise(resolve => setImmediate(resolve))
+		log.write("info", "two")
+		log.flushSync()
+
+		expect(await log.read()).toBe("[2026-10-26T12:00:00.000Z] INFO one\n[2026-10-26T12:00:00.000Z] INFO two\n")
+	})
+
 	it("writes every line at once after syncFromNow, before the next tick", () => {
 		const log = createFileLog(path.join(directory, "logs"), () => AT)
 		const file = path.join(directory, "logs", "main.log")

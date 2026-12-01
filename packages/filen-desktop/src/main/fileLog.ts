@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs"
-import { appendFile, mkdir, readFile, rename, stat } from "node:fs/promises"
+import { mkdir, readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { errorCode } from "./atomicFile.ts"
 import { redact } from "./redact.ts"
@@ -70,32 +70,35 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 		console.warn(`log write failed: ${errorCode(error)}`)
 	}
 
+	// The directory and the file's size are found off the caller's path once; the batch itself is taken and appended
+	// (rotated when due) synchronously, so it never lands after lines a flushSync wrote meanwhile.
 	async function flush(): Promise<void> {
-		const data = take()
+		if (pending.length === 0) {
+			scheduled = false
 
-		if (data === null) {
 			return
 		}
 
-		try {
-			if (size === null) {
+		if (size === null) {
+			try {
 				await mkdir(directory, { recursive: true, mode: 0o700 })
-				size = await stat(current).then(
+
+				const found = await stat(current).then(
 					stats => stats.size,
 					() => 0
 				)
-			}
 
-			if (size > 0 && size + data.length > LOG_FILE_MAX_BYTES) {
-				await rename(current, previous)
-				size = 0
-			}
+				// A flushSync meanwhile knows it better.
+				size ??= found
+			} catch (error) {
+				take()
+				failed(error)
 
-			await appendFile(current, data, { mode: 0o600 })
-			size += data.length
-		} catch (error) {
-			failed(error)
+				return
+			}
 		}
+
+		flushSync()
 	}
 
 	function flushSync(): void {
