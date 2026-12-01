@@ -444,9 +444,11 @@ async function howItEnded(flow: Flow, mark: LogMark, pids: readonly number[]): P
 	const exit =
 		child === null
 			? "no launch held"
-			: child.exitCode === null && child.signalCode === null
-				? `the launched process ${String(child.pid)} is not reported exited`
-				: `the launched process ${String(child.pid)} exited with code ${String(child.exitCode)}, signal ${String(child.signalCode)}`
+			: child.pid === undefined || !pids.includes(child.pid)
+				? `the launched process ${String(child.pid)} is not the one asked to quit (${pids.join(", ") || "none"})`
+				: child.exitCode === null && child.signalCode === null
+					? `the launched process ${String(child.pid)} is not reported exited`
+					: `the launched process ${String(child.pid)} exited with code ${String(child.exitCode)}, signal ${String(child.signalCode)}`
 	const text = logSince(flow.target, mark)
 	const quitLines = text.split("\n").filter(line => line.includes("quit:") || line.includes("updater:"))
 	const reports: string[] = []
