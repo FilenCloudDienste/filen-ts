@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { mkdir, mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -224,6 +224,49 @@ describe("createFileLog", () => {
 		const after = readFileSync(path.join(logs, "main.1.log"), "utf8") + readFileSync(path.join(logs, "main.log"), "utf8")
 
 		expect(after).toMatch(/WARN log: \d+ bytes were dropped while the file could not be rotated\n/)
+		warn.mockRestore()
+	})
+
+	it("ends a drop when another writer rotated, and marks the next drop again", async () => {
+		const logs = path.join(directory, "logs")
+		const held = path.join(logs, "main.1.log", "held")
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+		const message = "y".repeat(200)
+		const fill = async (bytes: number) => {
+			for (let index = 0; index < bytes / 250; index++) {
+				log.write("info", message)
+				log.flushSync()
+			}
+		}
+
+		await mkdir(held, { recursive: true })
+		await writeFile(path.join(logs, "main.log"), "x".repeat(2 * LOG_FILE_MAX_BYTES))
+
+		const log = createFileLog(logs, () => AT)
+
+		await fill(LOG_FILE_MAX_BYTES / 2)
+		expect(readFileSync(path.join(logs, "main.log"), "utf8").match(/new lines are dropped until it can/g)).toHaveLength(1)
+
+		// Another writer rotates: main.log is fresh and small, our own rename never ran.
+		await rm(path.join(logs, "main.1.log"), { recursive: true })
+		await rename(path.join(logs, "main.log"), path.join(logs, "main.1.log"))
+		await writeFile(path.join(logs, "main.log"), line("another instance"))
+		await fill(LOG_FILE_MAX_BYTES / 2)
+
+		const fresh = readFileSync(path.join(logs, "main.log"), "utf8")
+
+		expect(fresh.startsWith(line("another instance"))).toBe(true)
+		expect(fresh.slice(line("another instance").length)).toMatch(
+			/^\S+ WARN log: \d+ bytes were dropped while the file could not be rotated\n/
+		)
+
+		// A second drop gets its own start line.
+		await rm(path.join(logs, "main.1.log"))
+		await mkdir(held, { recursive: true })
+		await writeFile(path.join(logs, "main.log"), "x".repeat(2 * LOG_FILE_MAX_BYTES))
+		// Enough for this writer's own count to reach the limit, where it reads the size and tries to rotate.
+		await fill(LOG_FILE_MAX_BYTES)
+		expect(readFileSync(path.join(logs, "main.log"), "utf8").match(/new lines are dropped until it can/g)).toHaveLength(1)
 		warn.mockRestore()
 	})
 

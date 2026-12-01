@@ -143,7 +143,8 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			return dropped === data.length ? line("log: the file cannot be rotated; new lines are dropped until it can") : null
 		}
 
-		if (dropped > 0 && size === 0) {
+		// Back under the limit, by this writer's rotation or another's: the drop ended.
+		if (dropped > 0 && (size ?? 0) < LOG_FILE_MAX_BYTES) {
 			const notice = line(`log: ${String(dropped)} bytes were dropped while the file could not be rotated`)
 
 			dropped = 0
