@@ -894,7 +894,8 @@ describe("a paste after the socket missed events", () => {
 		unsubscribe()
 	})
 
-	// As logout cancels every read.
+	// As logout does: it gives the clipboard up, then cancels every read (a cancelled read hands back the listing the
+	// cache held, so the given-up clipboard is what refuses the paste).
 	it("gives up quietly on a read cancelled for good", async () => {
 		await browseHome({ files: [rawFile("u1")] })
 		copyToClipboard([U1])
@@ -904,6 +905,7 @@ describe("a paste after the socket missed events", () => {
 		const unsubscribe = new QueryObserver(queryClient, driveListingQueryOptions("drive", HOME)).subscribe(() => undefined)
 		const rechecked = recheckClipboard()
 
+		useDriveClipboardStore.getState().clear()
 		await queryClient.cancelQueries()
 
 		await expect(rechecked).resolves.toBe(false)
