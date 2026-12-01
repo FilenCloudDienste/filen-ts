@@ -115,6 +115,9 @@ export function gap5Checks(platform: Platform, offlineSpike: boolean): Gap5Check
 
 // Where P18 writes the files that keep a sync pass busy: a localToRemote pair no later check counts.
 const P18_BUSY_PAIR = "e2e-l2r"
+const BUSY_LISTED_TIMEOUT_MS = 3 * 60 * 1000
+// What P18 writes there (chains/updateRowCheck.ts: p18-busy/ and p18-busy.bin).
+const P18_BUSY_PREFIX = "p18-busy"
 
 // How long the drive's mount may take to answer a directory read before the first chooser.
 const DRIVE_SETTLE_MS = 30_000
@@ -825,7 +828,23 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 					busyPair: rootOf(P18_BUSY_PAIR),
 					// The busy file synced: N must hold it untouched too (P4).
 					rebaseline: async () => {
-						state.local?.set(P18_BUSY_PAIR, await snapshotOf(P18_BUSY_PAIR))
+						const local = await snapshotOf(P18_BUSY_PAIR)
+
+						state.local?.set(P18_BUSY_PAIR, local)
+
+						// A pair idle can come before the cloud lists its last uploads: every busy file listed first.
+						const busy = [...local].filter(([relPath, node]) => node.kind === "file" && relPath.startsWith(P18_BUSY_PREFIX))
+
+						await waitFor(
+							`the cloud to list P18's ${String(busy.length)} busy files in ${P18_BUSY_PAIR}`,
+							BUSY_LISTED_TIMEOUT_MS,
+							async () => {
+								const listed = await cloudSnapshot(cloud, `${cloudDir}/${P18_BUSY_PAIR}`, work, { listOnly: true })
+
+								return listed !== null && busy.every(([relPath]) => listed.has(relPath.normalize("NFC"))) ? true : null
+							},
+							5000
+						)
 						state.cloud =
 							(await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)
 						findings.attach("previous-baseline-cloud-p18.jsonl", snapshotText(state.cloud))
