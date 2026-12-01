@@ -109,15 +109,19 @@ interface SessionEndSource {
 	on(event: "session-end", listener: () => void): unknown
 }
 
-// The OS session ends: powerMonitor's shutdown on macOS and Linux, a window's session-end on Windows. Either way it
-// ends regardless, so nothing may ask the user from then on. `onEnd` runs once, with the event that came first.
-export function createSessionEnd(onEnd: (source: "shutdown" | "session-end") => void): {
+export type SessionEndCause = "shutdown" | "session-end" | "SIGTERM"
+
+// The OS session ends: powerMonitor's shutdown on macOS and Linux, a window's session-end on Windows, or a SIGTERM (a
+// logout, a process manager; nothing says a user is in front of a box). Either way it ends regardless, so nothing may
+// ask the user from then on. `onEnd` runs once, with the event that came first.
+export function createSessionEnd(onEnd: (source: SessionEndCause) => void): {
 	ending: () => boolean
+	signaled: () => void
 	watchPowerMonitor: (powerMonitor: ShutdownSource) => void
 	watchWindow: (window: SessionEndSource) => void
 } {
 	let ending = false
-	const end = (source: "shutdown" | "session-end"): void => {
+	const end = (source: SessionEndCause): void => {
 		if (!ending) {
 			ending = true
 			onEnd(source)
@@ -126,6 +130,9 @@ export function createSessionEnd(onEnd: (source: "shutdown" | "session-end") => 
 
 	return {
 		ending: () => ending,
+		signaled: () => {
+			end("SIGTERM")
+		},
 		watchPowerMonitor: powerMonitor => {
 			powerMonitor.on("shutdown", () => {
 				end("shutdown")

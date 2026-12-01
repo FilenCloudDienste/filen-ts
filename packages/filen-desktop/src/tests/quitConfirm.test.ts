@@ -118,6 +118,27 @@ describe("createSessionEnd", () => {
 		expect(onEnd).toHaveBeenCalledTimes(1)
 		expect(onEnd).toHaveBeenCalledWith("session-end")
 	})
+
+	it("ends on a SIGTERM, so the quit it starts asks nothing while busy", () => {
+		const onEnd = vi.fn()
+		const sessionEnd = createSessionEnd(onEnd)
+
+		sessionEnd.signaled()
+		expect(sessionEnd.ending()).toBe(true)
+		expect(onEnd).toHaveBeenCalledWith("SIGTERM")
+		expect(
+			shouldConfirmQuit({
+				unloadHolds: 0,
+				nativeTransfers: 0,
+				openCopies: 0,
+				syncing: true,
+				mountUploads: 0,
+				installingUpdate: false,
+				confirmed: false,
+				sessionEnding: sessionEnd.ending()
+			})
+		).toBe(false)
+	})
 })
 
 describe("stopBeforeQuit", () => {

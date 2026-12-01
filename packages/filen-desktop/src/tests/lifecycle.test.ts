@@ -10,7 +10,8 @@ import {
 	RELAUNCH_LOCK_WAIT_MS,
 	rendererGoneAction,
 	reopenUrl,
-	quitOnSigterm,
+	armSigterm,
+	disarmSigterm,
 	startsHidden
 } from "../main/lifecycle.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
@@ -182,18 +183,43 @@ describe("reopenUrl", () => {
 	})
 })
 
-describe("quitOnSigterm", () => {
-	it("quits gracefully on every SIGTERM and says so in the log", () => {
+describe("armSigterm", () => {
+	it("runs once and leaves the next SIGTERM to the default action", () => {
 		const signals = new EventEmitter()
-		const quit = vi.fn()
-		const log = vi.fn()
+		const onSigterm = vi.fn()
 
-		quitOnSigterm(signals, quit, log)
-		signals.emit("SIGTERM")
+		armSigterm(signals, onSigterm)
 		signals.emit("SIGTERM")
 
-		expect(quit).toHaveBeenCalledTimes(2)
-		expect(log).toHaveBeenCalledWith("quit: SIGTERM received")
+		expect(onSigterm).toHaveBeenCalledTimes(1)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+	})
+
+	it("disarmed for a modal box, nothing holds the signal; armed again after", () => {
+		const signals = new EventEmitter()
+		const onSigterm = vi.fn()
+
+		armSigterm(signals, onSigterm)
+		disarmSigterm(signals)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+
+		armSigterm(signals, onSigterm)
+		signals.emit("SIGTERM")
+		expect(onSigterm).toHaveBeenCalledTimes(1)
+	})
+
+	it("replaces whatever listened, so arming again at ready leaves one listener", () => {
+		const signals = new EventEmitter()
+		const other = vi.fn()
+		const onSigterm = vi.fn()
+
+		signals.on("SIGTERM", other)
+		armSigterm(signals, onSigterm)
+		armSigterm(signals, onSigterm)
 		expect(signals.listenerCount("SIGTERM")).toBe(1)
+
+		signals.emit("SIGTERM")
+		expect(other).not.toHaveBeenCalled()
+		expect(onSigterm).toHaveBeenCalledTimes(1)
 	})
 })

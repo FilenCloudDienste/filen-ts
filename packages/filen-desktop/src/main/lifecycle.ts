@@ -110,17 +110,29 @@ export function acquireInstanceLock(context: InstanceLockContext): { held: boole
 	}
 }
 
-// SIGTERM (the OS's and process managers' quit, the e2e harness's too) quits as a user's quit does: before-quit and
-// will-quit run, so a waiting update still installs. Node holds the signal for the whole run, so this never depends on
-// Chromium's own handler, which takes one signal only and was not in place on macOS once Squirrel had staged an update
-// (the process ended by the signal's default action, with no quit line). A second SIGTERM while quitting asks again.
-export function quitOnSigterm(
-	signals: { on(event: "SIGTERM", listener: () => void): unknown },
-	quit: () => void,
-	log: (message: string) => void
-): void {
-	signals.on("SIGTERM", () => {
-		log("quit: SIGTERM received")
-		quit()
-	})
+export interface SignalSource {
+	on(event: "SIGTERM", listener: () => void): unknown
+	removeListener(event: "SIGTERM", listener: () => void): unknown
+	removeAllListeners(event: "SIGTERM"): unknown
+}
+
+// SIGTERM (the OS, a session or a process manager ending the app; the e2e harness too) runs `onSigterm` once, which
+// quits without asking. Electron installs its own one-shot handler after the main script's top level and before ready,
+// replacing a listener added earlier: armed at the top level (covers the start up to then) and again at ready, each
+// time replacing whatever listens. The listener removes itself first, so a second SIGTERM takes the default action and
+// ends the process even while a modal box blocks main's JS.
+export function armSigterm(signals: SignalSource, onSigterm: () => void): void {
+	const listener = (): void => {
+		signals.removeListener("SIGTERM", listener)
+		onSigterm()
+	}
+
+	signals.removeAllListeners("SIGTERM")
+	signals.on("SIGTERM", listener)
+}
+
+// While a modal box blocks main's JS, a listener could not run and would hold the signal: nothing listens, so a SIGTERM
+// then ends the process by the default action. armSigterm again once the box closed.
+export function disarmSigterm(signals: Pick<SignalSource, "removeAllListeners">): void {
+	signals.removeAllListeners("SIGTERM")
 }

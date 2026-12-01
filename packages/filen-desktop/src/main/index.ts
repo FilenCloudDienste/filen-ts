@@ -114,7 +114,8 @@ import {
 	idleDestroyDue,
 	rendererGoneAction,
 	reopenUrl,
-	quitOnSigterm,
+	armSigterm,
+	disarmSigterm,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -290,13 +291,10 @@ function warn(message: string): void {
 }
 
 info(`Filen ${app.getVersion()} starting (Electron ${process.versions.electron}, ${PLATFORM} ${process.arch} ${os.release()})`)
-quitOnSigterm(
-	process,
-	() => {
-		app.quit()
-	},
-	info
-)
+armSigterm(process, endBySigterm)
+void app.whenReady().then(() => {
+	armSigterm(process, endBySigterm)
+})
 
 // Packaged builds carry the web build as a resource; development serves filen-web's own dist or FILEN_DESKTOP_WEB_DIST.
 const webDist = app.isPackaged
@@ -1592,6 +1590,12 @@ let shuttingDown = false
 const sessionEnd = createSessionEnd(source => {
 	info(`quit: the OS session ends (${source}); no confirm`)
 })
+
+// A SIGTERM ends the app as the OS session's end does: no busy prompt (a user's quit still asks).
+function endBySigterm(): void {
+	sessionEnd.signaled()
+	app.quit()
+}
 // Set once the update installer is launched: the page's unload confirm was answered for it (or there was nothing to
 // confirm), and a cancel could not stop the installer anyway.
 let installingUpdate = false
@@ -2063,8 +2067,13 @@ function confirmUnload(window: BrowserWindow | null, action: string, detail = sh
 
 	// The box blocks main until it is answered, and a batched line with it: what led to it is on disk first.
 	fileLog.flushSync()
+	disarmSigterm(process)
 
-	return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === BUSY_CONFIRM_PROCEED
+	try {
+		return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === BUSY_CONFIRM_PROCEED
+	} finally {
+		armSigterm(process, endBySigterm)
+	}
 }
 
 let badgeCount = 0
@@ -2811,6 +2820,9 @@ if (!instanceLock.held) {
 	// Native transfers hold no page unload guard: main asks itself. Quit never waits for them; will-quit stops the host,
 	// which aborts them. A running OS drag defers the quit (and the prompt) until it ends.
 	app.on("before-quit", event => {
+		// Every quit asked, whatever follows: a quit that ends the app without its later lines still shows it came.
+		info(`quit: asked${quitting ? " again" : ""}`)
+
 		if (quitAfterDrag.defer()) {
 			event.preventDefault()
 			info("quit: waiting for the drag out to end")
