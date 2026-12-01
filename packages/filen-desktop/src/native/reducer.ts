@@ -13,6 +13,7 @@ import {
 	type NativePairRuntime,
 	SYNC_TRANSFERS_KEPT
 } from "../shared/nativeProtocol.ts"
+import { stripVerbatimIn } from "../shared/verbatimPath.ts"
 import { modeName, type NativeSdk } from "./addon.ts"
 import { clip, clipPath } from "./errors.ts"
 import { refusal, reportSplit } from "./plans.ts"
@@ -33,7 +34,9 @@ export interface PairRuntime {
 	lastSyncedAt: number | null
 	lastError: string | null
 	issues: DesktopSyncIssueCounts
-	degraded: { local: boolean; remote: boolean }
+	// Why each watcher no longer hears every change, null while it does (WatchStatus.localEventsDegraded and
+	// remoteEventsDegraded). Replaced only when a reason changes, so a changed object is a changed reason.
+	degraded: PairDegraded
 	// The action in flight: reported once the next one begins or the pass completes, or as failed on its ActionFailed.
 	pending: NativeActivity | null
 	// Before a pass starts: waiting for the cloud listing, or reading the local directory.
@@ -54,6 +57,22 @@ export interface PairRuntime {
 	passEnded: boolean
 }
 
+export interface PairDegraded {
+	local: string | null
+	remote: string | null
+}
+
+const NOT_DEGRADED: PairDegraded = { local: null, remote: null }
+
+function degradedOf(status: WatchStatus | undefined): PairDegraded {
+	const local = status?.localEventsDegraded
+	const remote = status?.remoteEventsDegraded
+
+	return local === undefined && remote === undefined
+		? NOT_DEGRADED
+		: { local: local === undefined ? null : clip(local), remote: remote === undefined ? null : clip(remote) }
+}
+
 export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRuntime {
 	const status = info?.watchStatus
 
@@ -70,7 +89,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 				: clip(info.lastPassError),
 		// Conflicts are the engine's held ones (RuntimeFeed.conflicts), the rest the last pass's counts.
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
-		degraded: { local: status?.localEventsDegraded !== undefined, remote: status?.remoteEventsDegraded !== undefined },
+		degraded: degradedOf(status),
 		pending: null,
 		stage: null,
 		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassErrorKind),
@@ -405,7 +424,11 @@ export function reduceWatchStatus(
 	runtime: PairRuntime,
 	status: WatchStatus
 ): { authFailed: boolean; reached: boolean | null } {
-	runtime.degraded = { local: status.localEventsDegraded !== undefined, remote: status.remoteEventsDegraded !== undefined }
+	const degraded = degradedOf(status)
+
+	if (degraded.local !== runtime.degraded.local || degraded.remote !== runtime.degraded.remote) {
+		runtime.degraded = degraded
+	}
 
 	// A cloud listing that did not finish in time is not ready yet, no error.
 	let reached: boolean | null = null
@@ -497,6 +520,7 @@ export function createRuntimeFeed(
 		onUnreachable?(): void
 		// Whether a pair's cloud directory is gone; null when the check failed.
 		checkRootGone?(remoteRoot: string): Promise<boolean | null>
+		log: { info(message: string): void; warn(message: string): void }
 	},
 	intervalMs = FEED_INTERVAL_MS
 ): RuntimeFeed {
@@ -604,9 +628,28 @@ export function createRuntimeFeed(
 		if (runtime === undefined) {
 			runtime = createPairRuntime(infos.get(pairId), sdk)
 			state.set(pairId, runtime)
+			logDegraded(pairId, NOT_DEGRADED, runtime.degraded)
 		}
 
 		return runtime
+	}
+
+	// Once per reason a watcher reports, and once when the remote one clears: the reasons are the OS's or the
+	// engine's error text, which the pair detail only summarizes.
+	function logDegraded(pairId: string, before: PairDegraded, after: PairDegraded): void {
+		for (const side of ["local", "remote"] as const) {
+			const reason = after[side]
+
+			if (reason === before[side]) {
+				continue
+			}
+
+			if (reason === null) {
+				deps.log.info(`sync: pair ${pairId} ${side} watching restored`)
+			} else {
+				deps.log.warn(`sync: pair ${pairId} ${side} watching degraded: ${stripVerbatimIn(reason)}`)
+			}
+		}
 	}
 
 	function flush(): void {
@@ -747,7 +790,13 @@ export function createRuntimeFeed(
 			rootChecked.delete(pairId)
 		},
 		watchStatus: (pairId, status) => {
-			const { authFailed, reached } = reduceWatchStatus(sdk, runtimeFor(pairId.toString()), status)
+			const runtime = runtimeFor(pairId.toString())
+			const before = runtime.degraded
+			const { authFailed, reached } = reduceWatchStatus(sdk, runtime, status)
+
+			if (runtime.degraded !== before) {
+				logDegraded(pairId.toString(), before, runtime.degraded)
+			}
 
 			if (authFailed) {
 				deps.onAuthFailed()

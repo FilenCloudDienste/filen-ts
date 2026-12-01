@@ -27,6 +27,7 @@ function setup(pairs = [pairInfo()]) {
 		post: message => {
 			posted.push(message)
 		},
+		log,
 		onAuthFailed: () => undefined,
 		onPassEnded: () => undefined,
 		onReachable: () => undefined

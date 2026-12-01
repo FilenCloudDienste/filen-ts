@@ -6,12 +6,24 @@ import type {
 	DesktopSyncPhase
 } from "@filen/shared/desktop"
 import type { NativePairRuntime } from "../../shared/nativeProtocol.ts"
+import { stripVerbatim, stripVerbatimIn } from "../../shared/verbatimPath.ts"
 import { shellPairId } from "./mirror.ts"
 import type { ShellPair } from "./store.ts"
-import { stripVerbatim, stripVerbatimIn } from "./localRoot.ts"
 
 const NO_ISSUES = { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 }
-const NOT_DEGRADED = { local: false, remote: false }
+const NOT_DEGRADED: DesktopSyncPair["degraded"] = { local: null, remote: null }
+
+// The watchers' reasons with their paths as Windows shows them; the same object while neither has one.
+function displayDegraded(degraded: DesktopSyncPair["degraded"] | undefined): DesktopSyncPair["degraded"] {
+	if (degraded === undefined || (degraded.local === null && degraded.remote === null)) {
+		return NOT_DEGRADED
+	}
+
+	return {
+		local: degraded.local === null ? null : stripVerbatimIn(degraded.local),
+		remote: degraded.remote === null ? null : stripVerbatimIn(degraded.remote)
+	}
+}
 
 // What needs the user first wins: review, then a deleted cloud directory, an unreachable server, a failing pair, then
 // activity.
@@ -80,7 +92,7 @@ export function mergeOverview(
 				lastSyncedAt: entry?.lastSyncedAt ?? null,
 				lastError: entry?.lastError === undefined || entry.lastError === null ? null : stripVerbatimIn(entry.lastError),
 				issues: entry?.issues ?? NO_ISSUES,
-				degraded: entry?.degraded ?? NOT_DEGRADED,
+				degraded: displayDegraded(entry?.degraded),
 				stage: entry?.stage ?? null,
 				halted: entry?.halted ?? null,
 				refused: entry?.refused ?? null,

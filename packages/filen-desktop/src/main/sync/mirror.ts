@@ -1,5 +1,5 @@
 import type { NativePair } from "../../shared/nativeProtocol.ts"
-import { stripVerbatim } from "./localRoot.ts"
+import { stripVerbatim } from "../../shared/verbatimPath.ts"
 import type { ShellPair } from "./store.ts"
 
 // The id the bridge knows a pair by: the engine's, or a stable stand-in while the engine does not hold it (the old

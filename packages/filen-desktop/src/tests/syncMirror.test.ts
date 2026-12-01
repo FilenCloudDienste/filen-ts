@@ -40,7 +40,7 @@ function runtimeOf(pair: NativePair, overrides: Partial<NativePairRuntime> = {})
 		lastSyncedAt: null,
 		lastError: null,
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
-		degraded: { local: false, remote: false },
+		degraded: { local: null, remote: null },
 		stage: null,
 		halted: null,
 		refused: null,
@@ -177,7 +177,7 @@ describe("mergeOverview", () => {
 			transfers: [{ relPath: "a.bin", direction: "upload", bytes: 1, total: 2 }],
 			lastSyncedAt: 99,
 			issues: { conflicts: 1, heldDeletions: 0, unsyncable: 2, skippedSymlinks: 0, failed: 0 },
-			degraded: { local: true, remote: false }
+			degraded: { local: "\\\\?\\C:\\Work\\deep: watch limit reached", remote: null }
 		})
 		const overview = mergeOverview(host, [live], [shellPair({ paused: true, notices: ["refusedLocalOverlap"] })], {
 			dropped: 1,
@@ -201,7 +201,7 @@ describe("mergeOverview", () => {
 					lastSyncedAt: 99,
 					lastError: null,
 					issues: { conflicts: 1, heldDeletions: 0, unsyncable: 2, skippedSymlinks: 0, failed: 0 },
-					degraded: { local: true, remote: false },
+					degraded: { local: "C:\\Work\\deep: watch limit reached", remote: null },
 					stage: null,
 					halted: null,
 					refused: null,

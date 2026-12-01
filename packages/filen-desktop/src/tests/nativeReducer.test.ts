@@ -24,8 +24,10 @@ function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>) {
 	const onPassEnded = vi.fn()
 	const onReachable = vi.fn()
 	const onUnreachable = vi.fn()
+	const log = { info: vi.fn(), warn: vi.fn() }
 	const runtime = createRuntimeFeed(fakeSdk, {
 		post: message => posted.push(message),
+		log,
 		onAuthFailed,
 		onPassEnded,
 		onReachable,
@@ -40,6 +42,7 @@ function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>) {
 		onPassEnded,
 		onReachable,
 		onUnreachable,
+		log,
 		of: <T extends FromNative["t"]>(t: T) => posted.filter(message => message.t === t)
 	}
 }
@@ -1040,5 +1043,75 @@ describe("a deleted cloud directory", () => {
 		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(checkRootGone).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe("degraded watchers", () => {
+	const LIMIT = "\\\\?\\C:\\Sync\\deep: too many watched directories"
+	const status = (degraded: { local?: string; remote?: string }) => ({
+		consecutiveFailures: 0,
+		state: fakeSdk.WatchState.Running,
+		...(degraded.local === undefined ? {} : { localEventsDegraded: degraded.local }),
+		...(degraded.remote === undefined ? {} : { remoteEventsDegraded: degraded.remote })
+	})
+
+	it("carries each watcher's reason, and keeps the object while the reasons stay", () => {
+		const runtime = createPairRuntime(pairInfo({ watchStatus: status({ local: "inotify limit" }) }), fakeSdk)
+
+		expect(runtime.degraded).toEqual({ local: "inotify limit", remote: null })
+
+		const kept = runtime.degraded
+
+		reduceWatchStatus(fakeSdk, runtime, status({ local: "inotify limit" }))
+		expect(runtime.degraded).toBe(kept)
+
+		reduceWatchStatus(fakeSdk, runtime, status({ local: "inotify limit", remote: "socket not connected" }))
+		expect(runtime.degraded).toEqual({ local: "inotify limit", remote: "socket not connected" })
+
+		reduceWatchStatus(fakeSdk, runtime, status({ local: "inotify limit" }))
+		expect(runtime.degraded).toEqual({ local: "inotify limit", remote: null })
+	})
+
+	it("sends the reasons in the overview", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		runtime.watchStatus(1n, status({ remote: "socket not connected" }))
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ degraded: { local: null, remote: "socket not connected" } }] })
+	})
+
+	it("logs a reason once when it appears or changes, and the remote one clearing", () => {
+		const { runtime, log } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.watchStatus(1n, status({}))
+		expect(log.warn).not.toHaveBeenCalled()
+
+		runtime.watchStatus(1n, status({ local: LIMIT }))
+		runtime.watchStatus(1n, status({ local: LIMIT }))
+		expect(log.warn.mock.calls).toEqual([["sync: pair 1 local watching degraded: C:\\Sync\\deep: too many watched directories"]])
+
+		runtime.watchStatus(1n, status({ local: LIMIT, remote: "socket not connected" }))
+		runtime.watchStatus(1n, status({ local: LIMIT, remote: "subscription refused" }))
+		runtime.watchStatus(1n, status({ local: LIMIT }))
+		runtime.watchStatus(1n, status({ local: LIMIT }))
+
+		expect(log.warn.mock.calls.slice(1)).toEqual([
+			["sync: pair 1 remote watching degraded: socket not connected"],
+			["sync: pair 1 remote watching degraded: subscription refused"]
+		])
+		expect(log.info.mock.calls).toEqual([["sync: pair 1 remote watching restored"]])
+	})
+
+	it("logs the reason a pair's stored watch status already holds", () => {
+		const { runtime, log } = feed()
+
+		runtime.setPairs([pairInfo({ watchStatus: status({ local: "inotify limit" }) })])
+		runtime.setPairs([pairInfo({ watchStatus: status({ local: "inotify limit" }) })])
+
+		expect(log.warn.mock.calls).toEqual([["sync: pair 1 local watching degraded: inotify limit"]])
 	})
 })

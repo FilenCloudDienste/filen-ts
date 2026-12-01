@@ -202,7 +202,7 @@ const nativePairRuntimeSchema = type({
 	lastSyncedAt: countSchema.or("null"),
 	lastError: textSchema.or("null"),
 	issues: issueCountsSchema,
-	degraded: type({ local: "boolean", remote: "boolean", "+": "reject" }),
+	degraded: type({ local: textSchema.or("null"), remote: textSchema.or("null"), "+": "reject" }),
 	stage: stageSchema.or("null"),
 	halted: type("'localStorageFull' | 'remoteStorageFull' | 'offline' | 'certificateUnverified' | 'remoteRootDeleted' | null"),
 	refused: refusalSchema.or("null"),

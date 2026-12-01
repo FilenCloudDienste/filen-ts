@@ -331,6 +331,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 
 		const runtime = createRuntimeFeed(addon, {
 			post,
+			log,
 			onAuthFailed: authRevoked,
 			onPassEnded: (pairId, report) => {
 				host?.passEnded(pairId, report).catch((error: unknown) => {

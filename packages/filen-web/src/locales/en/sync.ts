@@ -123,9 +123,9 @@ export const sync = {
 	detailIndexingListed_other: "{{count}} items found",
 	/** Detail — when the last pass finished; {{time}} is relative ("5 minutes ago") */
 	detailLastSynced: "Last synced {{time}}",
-	/** Detail — the local watcher fell back to periodic passes */
-	detailDegradedLocal: "Filen can't watch this directory for changes, so it checks it every few minutes instead.",
-	/** Detail — the remote watcher fell back to periodic passes */
+	/** Detail — the local watcher reported an error once and may miss changes from then on, so periodic passes also run; the system's reason is shown under it */
+	detailDegradedLocal: "Filen missed a change in this directory once, so it also checks it every few minutes.",
+	/** Detail — the remote watcher fell back to periodic passes until it reconnects; the reason is shown under it */
 	detailDegradedRemote: "Filen can't follow changes in the cloud directory live, so it checks it every few minutes instead.",
 	/** Detail — the local directory is missing */
 	detailWaitingForRoot: "The directory on this device is missing. Filen starts syncing it again once it's back.",

@@ -546,8 +546,9 @@ export interface DesktopSyncPair {
 	lastSyncedAt: number | null
 	lastError: string | null
 	issues: DesktopSyncIssueCounts
-	// A watcher fell back to periodic full passes.
-	degraded: { local: boolean; remote: boolean }
+	// Why a watcher no longer hears every change as it happens, null while it does; the periodic passes cover it. The
+	// local reason stays for the life of the watch, the remote one clears once the subscription is back.
+	degraded: { local: string | null; remote: string | null }
 	stage: DesktopSyncStage | null
 	halted: DesktopSyncHalt | null
 	refused: DesktopSyncRefusal | null

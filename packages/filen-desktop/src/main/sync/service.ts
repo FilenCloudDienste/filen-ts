@@ -37,6 +37,7 @@ import type { NativeEvent, NativeSupervisor } from "../native/supervisor.ts"
 import { errorCode } from "../atomicFile.ts"
 import { type Page, pushThrottle } from "../pages.ts"
 import { serialQueue } from "../../shared/serial.ts"
+import { stripVerbatim, stripVerbatimIn } from "../../shared/verbatimPath.ts"
 import { createActivityLog } from "./activity.ts"
 import {
 	attachable,
@@ -49,14 +50,7 @@ import {
 	wholeDriveRefusal
 } from "./firstRun.ts"
 import { applyLegacySync } from "./legacyPairs.ts"
-import {
-	chooseLocalDirectory,
-	inspectLocalRoot,
-	type LocalRootContext,
-	type RootTokens,
-	stripVerbatim,
-	stripVerbatimIn
-} from "./localRoot.ts"
+import { chooseLocalDirectory, inspectLocalRoot, type LocalRootContext, type RootTokens } from "./localRoot.ts"
 import { reconcileMirror, shellPairId } from "./mirror.ts"
 import { mergeOverview } from "./overview.ts"
 import type { ShellPair, SyncStore } from "./store.ts"

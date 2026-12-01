@@ -639,8 +639,8 @@ function syncPair(fields: Partial<DesktopSyncPair> & Pick<DesktopSyncPair, "id" 
 			failed: 0
 		},
 		degraded: {
-			local: false,
-			remote: false
+			local: null,
+			remote: null
 		},
 		stage: null,
 		halted: null,

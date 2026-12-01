@@ -17,6 +17,7 @@ import { HoldBanner, InfoNotices, NoticeBanner } from "@/features/sync/component
 import { ReviewCard } from "@/features/sync/components/reviewCard"
 import { RemovePairDialog } from "@/features/sync/components/removePairDialog"
 import { RootDeletedCallout } from "@/features/sync/components/rootDeletedCallout"
+import { DegradedCallouts } from "@/features/sync/components/degradedCallouts"
 import { ActivityTab } from "@/features/sync/components/activityTab"
 import { IssuesTab } from "@/features/sync/components/issuesTab"
 import { IgnoredTab } from "@/features/sync/components/ignoredTab"
@@ -376,8 +377,7 @@ export function SyncPairDetail({ pair, tab }: { pair: DesktopSyncPair; tab: Sync
 					)}
 					{pair.phase === "waitingForRoot" ? <DesktopCallout tone="warning">{t("detailWaitingForRoot")}</DesktopCallout> : null}
 					{pair.phase === "remoteRootDeleted" ? <RootDeletedCallout pair={pair} /> : null}
-					{pair.degraded.local ? <DesktopCallout tone="info">{t("detailDegradedLocal")}</DesktopCallout> : null}
-					{pair.degraded.remote ? <DesktopCallout tone="info">{t("detailDegradedRemote")}</DesktopCallout> : null}
+					<DegradedCallouts degraded={pair.degraded} />
 					<NoticeBanner
 						pairId={pair.id}
 						notices={pair.notices}

@@ -58,7 +58,7 @@ function pairRow(
 		...(pair.refused === null ? {} : { refused: pair.refused }),
 		...(pair.rootProblem === null ? {} : { rootProblem: pair.rootProblem }),
 		...(pair.review === null ? {} : { needsReview: true }),
-		...(pair.degraded.local || pair.degraded.remote ? { watching: "periodic passes only" } : {}),
+		...(pair.degraded.local !== null || pair.degraded.remote !== null ? { watching: "periodic passes only" } : {}),
 		lastSynced: pair.lastSyncedAt === null ? "never this session" : localMinute(pair.lastSyncedAt, timeZone)
 	}
 }

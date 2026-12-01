@@ -3,6 +3,7 @@ import { access, constants, realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import type { OpenDialogOptions, OpenDialogReturnValue } from "electron"
 import type { DesktopSyncLocalRootChoice, DesktopSyncRootProblem, DesktopSyncRootWarning } from "@filen/shared/desktop"
+import { stripVerbatim } from "../../shared/verbatimPath.ts"
 import { shellText } from "../shellStrings.ts"
 
 // Where a sync pair's local root may not be. Every path is absolute; the checks resolve none of them, so the caller
@@ -25,21 +26,6 @@ export interface LocalRootContext {
 export interface LocalRootEntry {
 	directory: boolean
 	writable: boolean
-}
-
-// A Windows path as the engine canonicalizes it may carry the verbatim prefix (\\?\C:\…, \\?\UNC\server\share).
-export function stripVerbatim(localRoot: string): string {
-	if (localRoot.startsWith("\\\\?\\UNC\\")) {
-		return `\\\\${localRoot.slice(8)}`
-	}
-
-	return localRoot.startsWith("\\\\?\\") ? localRoot.slice(4) : localRoot
-}
-
-// Text from the engine (an error, a detail) with every verbatim path in it spelled as Windows shows it. For display
-// only: matching and the engine keep the engine's spelling.
-export function stripVerbatimIn(text: string): string {
-	return text.replaceAll("\\\\?\\UNC\\", "\\\\").replaceAll("\\\\?\\", "")
 }
 
 function pathsOf(platform: NodeJS.Platform): path.PlatformPath {

@@ -22,7 +22,7 @@ function pair(id: string, name: string, transfers: DesktopSyncPair["transfers"])
 		lastSyncedAt: null,
 		lastError: null,
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
-		degraded: { local: false, remote: false },
+		degraded: { local: null, remote: null },
 		review: null,
 		notices: [],
 		stage: null,

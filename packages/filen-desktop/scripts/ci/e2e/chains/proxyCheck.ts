@@ -261,7 +261,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 			(error: unknown) => errorMessage(error)
 		)
 		const socket = sdkSocket(logSince(target, launched ?? fail("no launch mark")))
-		const degraded = (await pairOf(chain, pair.id)).degraded.remote
+		const degraded = (await pairOf(chain, pair.id)).degraded.remote !== null
 		const detail = `the cloud edit ${heard === null ? "heard" : "not heard"}; remote events ${degraded ? "degraded" : "not degraded"}`
 
 		await findings.check("P14 remote change notifications through the proxy (the SDK's websocket)", () => {
@@ -287,7 +287,13 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 				let found: string
 
 				try {
-					await waitPair(chain, pair.id, "remote events reported degraded", DEGRADED_MS, candidate => candidate.degraded.remote)
+					await waitPair(
+						chain,
+						pair.id,
+						"remote events reported degraded",
+						DEGRADED_MS,
+						candidate => candidate.degraded.remote !== null
+					)
 
 					// Not heard while the socket is down: the requested pass catches the cache up over HTTP.
 					const unheard = await inCloudOnly("proxy-nosocket", 64 * KIB)
@@ -302,7 +308,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 				const letThrough = Date.now()
 
-				await waitPair(chain, pair.id, "remote events live again", SOCKET_BACK_MS, candidate => !candidate.degraded.remote)
+				await waitPair(chain, pair.id, "remote events live again", SOCKET_BACK_MS, candidate => candidate.degraded.remote === null)
 
 				return `${found}; ${String(armed.fired)} socket tunnel(s) reset; live again ${seconds(letThrough, Date.now())} after the reset ended`
 			}

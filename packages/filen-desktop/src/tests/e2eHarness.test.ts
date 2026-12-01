@@ -655,7 +655,7 @@ describe("e2e offline block", () => {
 			lastSyncedAt: null,
 			lastError,
 			issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
-			degraded: { local: false, remote: false },
+			degraded: { local: null, remote: null },
 			stage: phase === "waitingForCloud" ? { kind: "waitingForCloud" } : null,
 			halted: phase === "offline" ? "offline" : null,
 			refused: null,

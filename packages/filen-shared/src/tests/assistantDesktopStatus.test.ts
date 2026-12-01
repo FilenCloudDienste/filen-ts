@@ -17,7 +17,7 @@ function pair(id: string, name: string, overrides: Partial<DesktopSyncPair> = {}
 		lastSyncedAt: null,
 		lastError: null,
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
-		degraded: { local: false, remote: false },
+		degraded: { local: null, remote: null },
 		stage: null,
 		halted: null,
 		refused: null,
