@@ -1,10 +1,8 @@
 import {
-	useCallback,
 	useEffect,
 	useId,
 	useImperativeHandle,
 	useLayoutEffect,
-	useMemo,
 	useRef,
 	useState,
 	type FocusEvent,
@@ -17,7 +15,9 @@ import type { Options } from "react-hotkeys-hook"
 import { useTranslation } from "react-i18next"
 import { singleOrCountKey } from "@/lib/i18n"
 import { toast } from "sonner"
-import { defaultRangeExtractor, elementScroll, useVirtualizer, type Range, type VirtualizerOptions } from "@tanstack/react-virtual"
+import { defaultRangeExtractor, elementScroll, type VirtualizerOptions } from "@tanstack/virtual-core"
+import { observeElementOffsetFromAttach, useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import type { FetchStatus } from "@tanstack/react-query"
 import { MoreHorizontalIcon, ArrowDownIcon, AlertCircleIcon, MessagesSquareIcon } from "lucide-react"
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
@@ -86,7 +86,6 @@ import { Kbd } from "@/lib/keymap/kbd"
 import { Spinner } from "@/components/ui/spinner"
 import { PendingState } from "@/components/pendingState"
 import { EmptyMessage } from "@/components/emptyMessage"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // Load older when the user scrolls within this many px of the top.
 const TOP_THRESHOLD = 120
@@ -176,8 +175,8 @@ function UnreadDivider({ chat }: { chat: Chat }) {
 	)
 }
 
-// ThreadList calls useVirtualizer, so the compiler skips it and every virtualizer notify rebuilds its row
-// elements. Compiled here, a row hands back its cached element and React skips the unchanged row subtree.
+// A row of its own, so a range change that keeps the row hands back its cached element and React skips the unchanged
+// row subtree.
 function ThreadRowContent({
 	row,
 	chat,
@@ -385,18 +384,18 @@ function ThreadList({
 	// The message a reply quote just jumped to.
 	const [flashUuid, setFlashUuid] = useState<string | null>(null)
 	const needle = searchOpen ? threadSearchNeedle(searchQuery) : ""
-	// Memoized by hand, like getItemKey below: the virtualizer re-renders this component on every scroll.
-	const matches = useMemo(() => threadSearchMatches(messages, needle, blocked, revealed), [messages, needle, blocked, revealed])
-	const matchSet = useMemo(() => new Set(matches), [matches])
+	const matches = threadSearchMatches(messages, needle, blocked, revealed)
+	const matchSet = new Set(matches)
 	const currentMatch = searchCurrentUuid === null ? (matches[0] ?? null) : matchSet.has(searchCurrentUuid) ? searchCurrentUuid : null
 	const matchPosition = currentMatch === null ? 0 : matches.indexOf(currentMatch) + 1
 
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): the virtualizer
-	// re-lays every row when its key function changes, so it must change with the rows and nothing else.
-	const getItemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows])
-
-	const rangeExtractor = useCallback(
-		(range: Range) => {
+	const list = useVirtualList<HTMLDivElement, HTMLDivElement>({
+		count: rows.length,
+		getScrollElement: () => scrollRef.current,
+		estimateSize: index => estimateThreadRowSize(rows[index], blocked),
+		overscan: 8,
+		getItemKey: index => rows[index]?.key ?? index,
+		rangeExtractor: range => {
 			const indexes = defaultRangeExtractor(range)
 			const focused = focusedRowRef.current
 
@@ -417,16 +416,6 @@ function ThreadList({
 
 			return index < first ? [index, ...indexes] : [...indexes, index]
 		},
-		[rows]
-	)
-
-	const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
-		count: rows.length,
-		getScrollElement: () => scrollRef.current,
-		estimateSize: index => estimateThreadRowSize(rows[index], blocked),
-		overscan: 8,
-		getItemKey,
-		rangeExtractor,
 		observeElementOffset: observeOffsetFromBottom,
 		scrollToFn: scrollToOffsetFromBottom,
 		// Following the tail, a new message simply enters at offset 0. Scrolled up, the library keeps the row
@@ -447,9 +436,9 @@ function ThreadList({
 		const index = rowsRef.current.findIndex(row => row.key === currentMatch)
 
 		if (index !== -1) {
-			virtualizer.scrollToIndex(index, { align: "center" })
+			list.handle.scrollToIndex(index, { align: "center" })
 		}
-	}, [currentMatch, virtualizer])
+	}, [currentMatch, list.handle])
 
 	useEffect(() => {
 		if (flashUuid === null) {
@@ -548,29 +537,13 @@ function ThreadList({
 
 		setFocusKey(key)
 
-		let attempts = 0
+		const target = () => scrollRef.current?.querySelector<HTMLElement>(`[data-index="${String(index)}"] ${MESSAGE_FOCUS_SELECTOR}`)
 
-		const attempt = (): void => {
-			const target = scrollRef.current?.querySelector<HTMLElement>(`[data-index="${String(index)}"] ${MESSAGE_FOCUS_SELECTOR}`)
-
-			if (target !== null && target !== undefined) {
-				target.focus()
-
-				return
-			}
-
-			attempts++
-
-			if (attempts === 1) {
-				virtualizer.scrollToIndex(index, { align: "auto" })
-			}
-
-			if (attempts < FOCUS_ATTEMPTS) {
-				requestAnimationFrame(attempt)
-			}
+		if ((target() ?? null) === null) {
+			list.handle.scrollToIndex(index, { align: "auto" })
 		}
 
-		attempt()
+		focusWhenMounted(target, FOCUS_ATTEMPTS - 1)
 	}
 
 	// ↑/↓ on a focused message move to the next message, the list's own cursor keys (drive's listbox convention: not
@@ -1069,42 +1042,39 @@ function ThreadList({
 				) : null}
 				<div
 					className="relative w-full shrink-0"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
-					{virtualizer
-						.getVirtualItems()
-						.toReversed()
-						.map(virtualRow => {
-							const row = rows[virtualRow.index]
+					{list.virtualItems.toReversed().map(virtualRow => {
+						const row = rows[virtualRow.index]
 
-							if (row === undefined) {
-								return null
-							}
+						if (row === undefined) {
+							return null
+						}
 
-							return (
-								<div
-									key={virtualRow.key}
-									data-index={virtualRow.index}
-									ref={virtualizer.measureElement}
-									className="absolute bottom-0 left-0 w-full"
-									style={{ transform: `translateY(${String(0 - virtualRow.start)}px)` }}
-								>
-									<ThreadRowContent
-										row={row}
-										chat={chat}
-										currentUserId={currentUserId}
-										ownAvatarUrl={ownAvatarUrl}
-										blocked={blocked}
-										active={row.key === activeKey}
-										actionsRef={row.key === activeKey ? activeActionsRef : null}
-										replying={row.kind === "message" && row.message.uuid === replyingUuid}
-										searchNeedle={matchSet.has(row.key) ? needle : undefined}
-										searchCurrent={row.key === currentMatch}
-										flash={row.key === flashUuid}
-									/>
-								</div>
-							)
-						})}
+						return (
+							<div
+								key={virtualRow.key}
+								data-index={virtualRow.index}
+								ref={list.handle.measureElement}
+								className="absolute bottom-0 left-0 w-full"
+								style={{ transform: `translateY(${String(0 - virtualRow.start)}px)` }}
+							>
+								<ThreadRowContent
+									row={row}
+									chat={chat}
+									currentUserId={currentUserId}
+									ownAvatarUrl={ownAvatarUrl}
+									blocked={blocked}
+									active={row.key === activeKey}
+									actionsRef={row.key === activeKey ? activeActionsRef : null}
+									replying={row.kind === "message" && row.message.uuid === replyingUuid}
+									searchNeedle={matchSet.has(row.key) ? needle : undefined}
+									searchCurrent={row.key === currentMatch}
+									flash={row.key === flashUuid}
+								/>
+							</div>
+						)
+					})}
 				</div>
 				{/* Space under the newest row, last in the DOM: -order-1 puts it at the bottom of the column-reverse box. */}
 				<div className="-order-1 shrink-0 pb-3" />
@@ -1216,7 +1186,7 @@ export function MessageThread({ chat }: { chat: Chat }) {
 	const titleId = useId()
 
 	// Built here rather than in ThreadList: this component is compiled, so the rows are only rebuilt when
-	// the messages change, not on every virtualizer re-render while scrolling.
+	// the messages change, not on every list re-render while scrolling.
 	const rows = toBottomUpRows(
 		buildThreadRows(messages, currentUserId !== undefined ? { lastFocus: chatLastFocus(chat), currentUserId, blocked } : undefined)
 	)

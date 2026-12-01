@@ -682,8 +682,7 @@ describe("React Compiler coverage", () => {
 		expect(unguardedCalls(code, "EventDetailContent", ["buildEventDetailView(", "eventLocationUuid(", "eventLookupRef("])).toEqual([])
 	})
 
-	// useVirtualizer opts ThreadList out; the rows it maps must come from compiled ThreadRowContent so a scroll
-	// render skips every unchanged MessageRow.
+	// The rows ThreadList maps come from ThreadRowContent, so a scroll render skips every unchanged MessageRow.
 	it.each([
 		["src/features/drive/components/compressDialog.tsx", "CompressDialogForm"],
 		["src/features/drive/components/extractDialog.tsx", "ExtractDialog"]
@@ -694,16 +693,16 @@ describe("React Compiler coverage", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
 
-	it("compiles ThreadRowContent, leaving only ThreadList to the virtualizer", () => {
+	it("compiles ThreadList and ThreadRowContent", () => {
 		const events = compile("src/features/chats/components/thread/messageThread.tsx")
 
-		for (const fnName of ["ThreadRowContent", "TimeHeader", "UnreadDivider"]) {
+		for (const fnName of ["ThreadList", "ThreadRowContent", "TimeHeader", "UnreadDivider"]) {
 			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
 				true
 			)
 		}
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 
 	// Every thread row renders through these, and the typing line through the last.
@@ -791,12 +790,13 @@ describe("React Compiler coverage", () => {
 	})
 })
 
-// The transcript list opts out ("use no memo") for its virtualizer; its rows must still compile, or every
-// token landing in the streaming reply would rebuild every visible row.
-it("compiles TranscriptRowContent, which renders every assistant transcript row, and its bubbles' tail", () => {
+// The transcript and its rows compile, or every token landing in the streaming reply would rebuild every visible row.
+it("compiles AssistantTranscript, TranscriptRowContent, which renders every assistant transcript row, and its bubbles' tail", () => {
 	const events = compile("src/features/assistant/components/assistantTranscript.tsx")
 
-	for (const fnName of ["TranscriptRowContent", "BubbleTail"]) {
+	expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+
+	for (const fnName of ["AssistantTranscript", "TranscriptRowContent", "BubbleTail"]) {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	}
 })

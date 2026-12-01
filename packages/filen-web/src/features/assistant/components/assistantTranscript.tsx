@@ -1,10 +1,9 @@
 import { useCallback, useLayoutEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer, type VirtualizerOptions } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { cn } from "@filen/shared"
 import { AssistantReplyMarkdown } from "@/features/assistant/components/replyMarkdown"
 import { useIsSidebarPanelVisible } from "@/features/shell/lib/sidebarPanelVisibility"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { AssistantConfirmationCard } from "@/features/assistant/components/assistantConfirmationCard"
 import { AssistantSteps } from "@/features/assistant/components/assistantSteps"
 import { AssistantReplyFooter } from "@/features/assistant/components/assistantReplyFooter"
@@ -51,8 +50,7 @@ function BubbleTail({ className }: { className: string }) {
 const OWN_TAIL_CLASS = "-right-1.5"
 const OTHER_TAIL_CLASS = "-left-1.5 -scale-x-100"
 
-// Rendered by a component the React Compiler does compile (AssistantTranscript opts out because of the
-// virtualizer), so a scroll step or a token landing in the last reply reuses every other row's subtree.
+// A row of its own, so a scroll step or a token landing in the last reply reuses every other row's subtree.
 function TranscriptRowContent({ row }: { row: TranscriptRow }) {
 	const { t } = useTranslation("assistant")
 
@@ -142,27 +140,17 @@ function newestUserRowId(rows: readonly TranscriptRow[]): string | null {
 	return null
 }
 
-type TranscriptVirtualizerOptions = VirtualizerOptions<HTMLDivElement, HTMLDivElement>
-
-const observeOffset: TranscriptVirtualizerOptions["observeElementOffset"] = observeElementOffsetFromAttach
-
 // Virtualized like the chat thread, but top-origin: the virtualizer's own end anchoring keeps a reader who
 // sits at the bottom pinned there as rows append and as the streaming reply grows, and leaves a reader
 // who scrolled up where they are, until they send: their own message brings the view back to the end.
 // Not rendered off screen: a hidden list would measure every row at zero.
 export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }) {
-	// Kept out of the React Compiler: the virtualizer is one mutable instance, so row JSX memoized on it
-	// would go stale on scroll. Its two callbacks are memoized by hand instead.
-	"use no memo"
-
 	const { t } = useTranslation("assistant")
 	const visible = useIsSidebarPanelVisible()
 	const scrollRef = useRef<HTMLDivElement | null>(null)
 
-	// The virtualizer re-lays every row when its key function changes, so it changes with the rows only.
-	const getItemKey = useCallback((index: number) => rows[index]?.id ?? index, [rows])
-
-	// Opens at the newest message: set before the virtualizer attaches, which then reads this offset.
+	// Opens at the newest message: set before the list attaches, which then reads this offset. Stable whether or not
+	// the compiler memoizes this component: a new ref callback would run again on the next render and move the reader.
 	const attachScroller = useCallback((element: HTMLDivElement | null) => {
 		scrollRef.current = element
 
@@ -171,14 +159,13 @@ export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }
 		}
 	}, [])
 
-	const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollRef.current,
 		estimateSize: index => estimateRowSize(rows[index]),
-		getItemKey,
+		getItemKey: index => rows[index]?.id ?? index,
 		overscan: 6,
 		enabled: visible,
-		observeElementOffset: observeOffset,
 		anchorTo: "end",
 		followOnAppend: true,
 		scrollEndThreshold: 24,
@@ -186,8 +173,8 @@ export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }
 		paddingEnd: 8
 	})
 
-	// Runs after the virtualizer's own layout effect, so it aims at the rows this commit laid out; the
-	// virtualizer's scroll reconcile then follows the measurements that land after.
+	// Runs after the list's own layout effect, so it aims at the rows this commit laid out; the engine's scroll
+	// reconcile then follows the measurements that land after.
 	const newestUserId = newestUserRowId(rows)
 	const followedUserIdRef = useRef(newestUserId)
 
@@ -197,8 +184,8 @@ export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }
 		}
 
 		followedUserIdRef.current = newestUserId
-		virtualizer.scrollToEnd()
-	}, [visible, newestUserId, virtualizer])
+		list.handle.scrollToEnd()
+	}, [visible, newestUserId, list.handle])
 
 	// Focusable, so the keyboard can scroll it once it is clicked or tabbed into.
 	return (
@@ -211,9 +198,9 @@ export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }
 		>
 			<div
 				className="relative w-full"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
-				{virtualizer.getVirtualItems().map(virtualRow => {
+				{list.virtualItems.map(virtualRow => {
 					const row = rows[virtualRow.index]
 
 					if (row === undefined) {
@@ -224,7 +211,7 @@ export function AssistantTranscript({ rows }: { rows: readonly TranscriptRow[] }
 						<div
 							key={virtualRow.key}
 							data-index={virtualRow.index}
-							ref={virtualizer.measureElement}
+							ref={list.handle.measureElement}
 							className="absolute top-0 left-0 w-full"
 							style={{ transform: `translateY(${String(virtualRow.start)}px)` }}
 						>
