@@ -635,7 +635,9 @@ export function createRuntimeFeed(
 	}
 
 	// Once per reason a watcher reports, and once when the remote one clears: the reasons are the OS's or the
-	// engine's error text, which the pair detail only summarizes.
+	// engine's error text, which the pair detail only summarizes. The text keeps its paths, as host lines do; it reaches
+	// the log file as every host line does (stderr, piped by main/native/supervisor.ts into main's log, whose
+	// formatLogLine runs redact() on it), so credentials in it are masked like anywhere else.
 	function logDegraded(pairId: string, before: PairDegraded, after: PairDegraded): void {
 		for (const side of ["local", "remote"] as const) {
 			const reason = after[side]
