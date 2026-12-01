@@ -34,12 +34,12 @@
 	},
 	"license": "AGPLv3",
 	"devDependencies": {
-		"@eslint/js": "^9.39.3",
-		"@types/node": "^24.0.0",
-		"eslint": "^9.39.3",
-		"prettier": "^3.9.6",
+		"@eslint/js": "^10.0.1",
+		"@types/node": "^24.19.4",
+		"eslint": "^10.16.0",
+		"prettier": "^3.10.1",
 		"typescript": "~6.0.3",
-		"typescript-eslint": "^8.56.1",
-		"vitest": "^4.1.11"
+		"typescript-eslint": "^8.74.0",
+		"vitest": "^5.1.2"
 	}
 }

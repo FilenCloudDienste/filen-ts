@@ -1,4 +1,5 @@
 import js from "@eslint/js"
+import { defineConfig } from "eslint/config"
 import tseslint from "typescript-eslint"
 
 // The detector runs on a page, in a worker and in Node tests alike: no platform
@@ -17,7 +18,7 @@ const appPatterns = [
 	}
 ]
 
-export default tseslint.config(
+export default defineConfig(
 	js.configs.recommended,
 	...tseslint.configs.recommended,
 	{

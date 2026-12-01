@@ -1,4 +1,5 @@
 import js from "@eslint/js"
+import { defineConfig } from "eslint/config"
 import tseslint from "typescript-eslint"
 
 // The core runs in a worker on web, inside a WebView on mobile and next to the file in Hermes, so it may
@@ -84,7 +85,7 @@ const appImportPatterns = [
 	}
 ]
 
-export default tseslint.config(
+export default defineConfig(
 	js.configs.recommended,
 	...tseslint.configs.recommended,
 	{
