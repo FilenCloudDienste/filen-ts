@@ -1570,6 +1570,11 @@ const sessionEnd = createSessionEnd(source => {
 // Set once the update installer is launched: the page's unload confirm was answered for it (or there was nothing to
 // confirm), and a cancel could not stop the installer anyway.
 let installingUpdate = false
+// The versions the tray's restart item, the reminder and an install on quit were last logged for: each is logged once
+// per version (scripts/ci/e2e/updateFlow.ts reads these lines).
+let trayOfferLogged: string | null = null
+let reminderLogged: string | null = null
+let quitInstallLogged: string | null = null
 
 // Restart into the downloaded update: what the user asked for, or right away under the install tests' feed. Nothing
 // else ever restarts the app; an update otherwise installs on the next quit.
@@ -1679,6 +1684,11 @@ function maybeRemind(): void {
 	}
 
 	window.webContents.send(CHANNELS.updateReminder, version)
+
+	if (reminderLogged !== version) {
+		reminderLogged = version
+		info(`updater: reminder shown for ${version}`)
+	}
 
 	const record: UpdateReminderRecord = { version: 1, shownAt: now }
 
@@ -2554,6 +2564,11 @@ function canLock(): boolean {
 function applyTrayMenu(): void {
 	const updateLabel = trayUpdateLabel(trayView.update, installingUpdate)
 
+	if (tray !== null && updateLabel !== null && trayView.update !== null && trayOfferLogged !== trayView.update) {
+		trayOfferLogged = trayView.update
+		info(`updater: tray offers restart to ${trayView.update}`)
+	}
+
 	tray?.setContextMenu(
 		Menu.buildFromTemplate([
 			// First while an update waits; the dot on the icon points here.
@@ -2793,6 +2808,14 @@ if (!instanceLock.held) {
 		}
 
 		quitting = true
+
+		// A waiting update no Restart started: electron-updater installs it once the app quit.
+		const waiting = updater?.ready() ?? null
+
+		if (waiting !== null && !installingUpdate && quitInstallLogged !== waiting) {
+			quitInstallLogged = waiting
+			info(`updater: install on quit of ${waiting}`)
+		}
 
 		// Staged, no timer: will-quit writes it synchronously. A later pass finds the window gone.
 		if (mainWindow !== null && !mainWindow.isDestroyed()) {

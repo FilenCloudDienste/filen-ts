@@ -13,6 +13,11 @@
 #   3.0.55 -> N   the real last 3.x release, downloaded from the old repository's GitHub release and checked against
 #                 pinned hashes: the path the whole installed fleet takes to 4.x. It is its old updater and its old
 #                 NSIS uninstaller (run with --updated, which is what keeps %APPDATA%\@filen\desktop) that do the work.
+#   update flow   N-1 -> N as a user meets it (scenario update-flow, scripts/ci/e2e/updateFlow.ts) on win-x64-nsis,
+#                 mac-arm64-dmg and linux-x64-AppImage: the rollout's staging percentage, re-checks while an update
+#                 waits, a withdrawal, the tray item and the reminder, no automatic restart, the install on quit and a
+#                 newer release replacing the waiting one. Install depth; every entry at release and when named, one
+#                 a night.
 #   3.0.47 -> N   an older 3.x (scenario `older`, scripts/ci/olderPlan.ts), which has no E2E hook: its update launch is
 #                 hooked through its inspector to the same feed. Windows NSIS and Linux deb at install depth (the deb
 #                 relaunches as /opt/Filen/@filendesktop, so N must come back through 4.x's link), at release and on
@@ -125,7 +130,7 @@ on:
         type: string
         default: release
       scenarios:
-        description: Comma-separated subset of previous,legacy,update-kill,keyring,dragout,openinapp (a release runs update-kill always)
+        description: Comma-separated subset of previous,legacy,update-kill,update-flow,keyring,dragout,openinapp (a release runs update-kill and update-flow always)
         type: string
         default: previous,legacy
       formats:
@@ -159,7 +164,7 @@ on:
           - release
         default: custom
       scenarios:
-        description: Comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (older is 3.0.47 -> N, by hand only when named; dragout is chain D and openinapp chain O, each nightly and at release where scripts/ci/e2ePlan.ts DEEP_READY lists it, elsewhere in trial with depth deep and its entries in formats; a release runs update-kill always)
+        description: Comma-separated subset of previous,legacy,older,update-kill,update-flow,keyring,dragout,openinapp (older is 3.0.47 -> N, by hand only when named; dragout is chain D and openinapp chain O, each nightly and at release where scripts/ci/e2ePlan.ts DEEP_READY lists it, elsewhere in trial with depth deep and its entries in formats; a release runs update-kill and update-flow always, a night update-flow on one entry)
         type: string
         default: previous,legacy
       formats:
@@ -510,8 +515,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The release-download Worker (packages/filen-releases) bundled for the update feed of `previous` and `update-kill`
-  # (scripts/ci/e2e/r2Feed.ts), which test jobs at install depth import under plain Node, without node_modules.
+  # The release-download Worker (packages/filen-releases) bundled for the update feed of `previous`, `update-kill` and
+  # `update-flow` (scripts/ci/e2e/r2Feed.ts), which test jobs at install depth import under plain Node, without
+  # node_modules.
   # patches/ comes along because pnpm reads the workspace's patched dependencies on any install.
   releases-worker:
     needs: plan
@@ -1098,6 +1104,12 @@ jobs:
         if: ${{ !cancelled() && matrix.updateKill }}
         timeout-minutes: 45
         run: node scripts/ci/e2e.ts --scenario update-kill ${{ env.TEST_ARGS }}
+      # Scenario update-flow (scripts/ci/e2e/updateFlow.ts): N-1 against the release Worker's feed while the pointer
+      # stages, withdraws and restores N, then quit to install it. Install depth, nothing signed in.
+      - name: N-1 -> N, update flow
+        if: ${{ !cancelled() && matrix.updateFlow }}
+        timeout-minutes: 60
+        run: node scripts/ci/e2e.ts --scenario update-flow ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # Chain K starts its own D-Bus sessions and talks to them with dbus-send. After chain L, whose 3.0.55 download it
       # reuses where the two share a job (matrix.lane); it signs nothing in, so it gets no secret.
       - name: Prepare the keyring chain
@@ -1154,10 +1166,10 @@ jobs:
         run: node scripts/ci/e2e.ts --scenario spike-${{ matrix.spike }} ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # The harness redacts the account's credentials and every secret it holds from everything it writes there.
       - name: Upload evidence
-        if: ${{ always() && (matrix.spike || matrix.deep) }}
+        if: ${{ always() && (matrix.spike || matrix.deep || matrix.updateFlow) }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: desktop-e2e-${{ matrix.spike && format('spike-{0}', matrix.spike) || 'deep' }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.format }}${{ matrix.lane && format('-{0}', matrix.lane) || '' }}-${{ github.run_attempt }}
+          name: desktop-e2e-${{ matrix.spike && format('spike-{0}', matrix.spike) || matrix.deep && 'deep' || 'install' }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.format }}${{ matrix.lane && format('-{0}', matrix.lane) || '' }}-${{ github.run_attempt }}
           path: packages/filen-desktop/e2e-artifacts
           if-no-files-found: warn
           retention-days: 14

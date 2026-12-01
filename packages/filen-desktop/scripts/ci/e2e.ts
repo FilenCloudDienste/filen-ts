@@ -11,6 +11,8 @@ import { targetFor, type Arch, type Format, type Platform } from "./targets.ts"
 //   previous   N-1 -> N through the app's own updater (scripts/ci/e2e/update.ts)
 //   legacy     3.0.55 -> N through 3.0.55's own updater (scripts/ci/e2e/update.ts)
 //   update-kill  N-1 -> N with the installer killed mid-install, install depth (scripts/ci/e2e/updateKill.ts)
+//   update-flow  N-1 -> N while the feed's pointer stages, withdraws and restores N, installed on quit, install depth
+//              (scripts/ci/e2e/updateFlow.ts)
 //   older      3.0.47 -> N through 3.0.47's own updater, hooked to the local feed (scripts/ci/e2e/update.ts)
 //   spike-s1   can the packaged 3.0.55 and N be driven over their debugging ports (scripts/ci/e2e/spikes/s1.ts)
 //   spike-s7   can Filen in Finder be switched on with nobody at the Mac (scripts/ci/e2e/spikes/s7.ts)
@@ -25,8 +27,8 @@ import { targetFor, type Arch, type Format, type Platform } from "./targets.ts"
 // At --depth deep, both also sign in and drive the apps around the update (scripts/ci/e2e/chains/previous.ts and
 // legacy.ts).
 //
-//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|keyring|dragout|openinapp|spike-s1|spike-s7|
-//       spike-keyring-mac>
+//   node scripts/ci/e2e.ts --scenario <previous|legacy|older|update-kill|update-flow|keyring|dragout|openinapp|spike-s1|
+//       spike-s7|spike-keyring-mac>
 //       --platform <win|mac|linux> --arch <x64|arm64> --format <nsis|dmg|deb|rpm|AppImage> --next <dir>
 //       --next-version <v> [--prev <dir> --prev-version <v>] [--signed] [--depth <install|deep>] [--artifacts <dir>]
 //
@@ -86,6 +88,7 @@ const scenario = oneOf("scenario", values.scenario, [
 	"legacy",
 	"older",
 	"update-kill",
+	"update-flow",
 	"keyring",
 	"dragout",
 	"openinapp",
@@ -147,6 +150,27 @@ async function main(): Promise<void> {
 			const { runUpdateKill } = await import("./e2e/updateKill.ts")
 
 			await runUpdateKill({
+				target,
+				platform,
+				arch,
+				format,
+				nextDir,
+				nextVersion,
+				prevDir: path.resolve(required("prev", values.prev)),
+				prevVersion: required("prev-version", values["prev-version"]),
+				signed,
+				work,
+				artifacts: path.resolve(values.artifacts)
+			})
+
+			return
+		}
+
+		case "update-flow": {
+			const { runUpdateFlow } = await import("./e2e/updateFlow.ts")
+
+			await runUpdateFlow({
+				scenario,
 				target,
 				platform,
 				arch,

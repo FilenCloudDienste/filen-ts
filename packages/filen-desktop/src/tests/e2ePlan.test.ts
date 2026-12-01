@@ -14,7 +14,8 @@ import {
 	previousVersion,
 	SESSION_SLOTS,
 	SETUP_MINUTES,
-	STEP_MINUTES
+	STEP_MINUTES,
+	UPDATE_FLOW_FORMATS
 } from "../../scripts/ci/e2ePlan.ts"
 
 const dispatch: PlanInput = {
@@ -57,7 +58,7 @@ describe("e2ePlan", () => {
 
 		// Each entry's job, and the second jobs of the entries whose chains overrun one (jobMinutes).
 		expect(result.tests.filter(entry => entry.lane === "")).toHaveLength(10)
-		expect(result.tests.filter(entry => entry.lane !== "")).toHaveLength(4)
+		expect(result.tests.filter(entry => entry.lane !== "")).toHaveLength(5)
 		expect(result.builds.every(entry => entry.sign)).toBe(true)
 	})
 
@@ -558,9 +559,9 @@ describe("e2ePlan chain D (drag-out)", () => {
 
 		expect(second.every(entry => !entry.deepPrevious && !entry.deepLegacy)).toBe(true)
 		expect(second.filter(entry => entry.dragout).map(entry => `${entry.platform}-${entry.arch} ${entry.lane}`)).toEqual([
-			"win-x64 older-dragout-openinapp",
+			"win-x64 older-dragout-openinapp-update-flow",
 			"win-arm64 dragout",
-			"mac-arm64 older-dragout-openinapp",
+			"mac-arm64 older-dragout-openinapp-update-flow",
 			"linux-x64 older-keyring-dragout",
 			"linux-arm64 dragout"
 		])
@@ -640,6 +641,55 @@ describe("e2ePlan chain O (open in default app)", () => {
 	})
 })
 
+describe("e2ePlan update-flow", () => {
+	const release: PlanInput = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
+	const nightly: PlanInput = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
+	const flows = (input: PlanInput) =>
+		plan(input)
+			.tests.filter(entry => entry.updateFlow)
+			.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)
+
+	it("update-flow runs on its three entries in a release", () => {
+		expect(UPDATE_FLOW_FORMATS).toEqual(["win-x64-nsis", "mac-arm64-dmg", "linux-x64-AppImage"])
+		expect(flows(release)).toEqual(UPDATE_FLOW_FORMATS)
+		// Install depth whatever the run's depth: alone in its job, nothing in it is deep.
+		expect(flows({ ...release, depth: "install" })).toEqual(UPDATE_FLOW_FORMATS)
+		expect(
+			plan(release)
+				.tests.filter(entry => entry.updateFlow && entry.lane === "update-flow")
+				.every(entry => !entry.deep)
+		).toBe(true)
+	})
+
+	it("one entry per night, rotated by day", () => {
+		expect([0, 1, 2, 3].map(day => flows({ ...nightly, day }))).toEqual([
+			["win-x64-nsis"],
+			["mac-arm64-dmg"],
+			["linux-x64-AppImage"],
+			["win-x64-nsis"]
+		])
+	})
+
+	it("custom runs it only when named", () => {
+		expect(flows({ ...dispatch, signed: true })).toEqual([])
+		expect(flows({ ...dispatch, signed: true, scenarios: "update-kill" })).toEqual([])
+		expect(ids({ ...dispatch, signed: true, scenarios: "update-flow" })).toEqual(UPDATE_FLOW_FORMATS)
+		expect(flows({ ...dispatch, signed: true, scenarios: "previous,update-flow" })).toEqual(UPDATE_FLOW_FORMATS)
+		// Unsigned: macOS is left out.
+		expect(ids({ ...dispatch, scenarios: "update-flow" })).toEqual(["win-x64-nsis", "linux-x64-AppImage"])
+		expect(ids({ ...dispatch, signed: true, scenarios: "update-flow", formats: "linux-x64-AppImage,linux-x64-deb" })).toEqual([
+			"linux-x64-AppImage"
+		])
+		expect(() => plan({ ...dispatch, scenarios: "update-flow", formats: "linux-x64-deb" })).toThrow(/nothing to test/)
+	})
+
+	it("it never runs inside a spike", () => {
+		expect(flows({ ...nightly, spike: "s1" })).toEqual([])
+		expect(flows({ ...release, spike: "offline" })).toEqual([])
+		expect(flows({ ...dispatch, signed: true, scenarios: "update-flow", spike: "s1" })).toEqual([])
+	})
+})
+
 describe("e2ePlan job timeouts", () => {
 	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
 	const release = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
@@ -658,9 +708,15 @@ describe("e2ePlan job timeouts", () => {
 		release,
 		{ ...release, depth: "install" },
 		dispatch,
-		{ ...dispatch, signed: true, scenarios: "previous,legacy,older,update-kill,keyring", depth: "deep" },
+		{ ...dispatch, signed: true, scenarios: "previous,legacy,older,update-kill,update-flow,keyring", depth: "deep" },
 		{ ...dispatch, signed: true, scenarios: "older,update-kill,keyring" },
-		{ ...release, scenarios: "previous,legacy,older,keyring,dragout,openinapp", profile: "custom", depth: "deep", formats: "" }
+		{
+			...release,
+			scenarios: "previous,legacy,older,update-flow,keyring,dragout,openinapp",
+			profile: "custom",
+			depth: "deep",
+			formats: ""
+		}
 	]
 
 	it("counts each step at the workflow's timeout for it", () => {
@@ -669,6 +725,7 @@ describe("e2ePlan job timeouts", () => {
 		expect(stepTimeout("3.0.47 -> N, signed in")).toBe(STEP_MINUTES.olderDeep)
 		expect(stepTimeout("3.0.47 -> N")).toBe(STEP_MINUTES.olderInstall)
 		expect(stepTimeout("N-1 -> N, installer killed")).toBe(STEP_MINUTES.updateKill)
+		expect(stepTimeout("N-1 -> N, update flow")).toBe(STEP_MINUTES.updateFlow)
 		expect(stepTimeout("Keyring chain K, no sign-in")).toBe(STEP_MINUTES.keyring)
 		expect(stepTimeout("Drag-out chain D, seeded")).toBe(STEP_MINUTES.dragout)
 		expect(stepTimeout("Open-in-app chain O, seeded")).toBe(STEP_MINUTES.openinapp)
@@ -693,7 +750,8 @@ describe("e2ePlan job timeouts", () => {
 						(entry.keyring ? STEP_MINUTES.keyring : 0) +
 						(entry.dragout ? STEP_MINUTES.dragout : 0) +
 						(entry.openinapp ? STEP_MINUTES.openinapp : 0) +
-						(entry.updateKill ? STEP_MINUTES.updateKill : 0)
+						(entry.updateKill ? STEP_MINUTES.updateKill : 0) +
+						(entry.updateFlow ? STEP_MINUTES.updateFlow : 0)
 				)
 			}
 
@@ -705,6 +763,7 @@ describe("e2ePlan job timeouts", () => {
 				"dragout",
 				"openinapp",
 				"updateKill",
+				"updateFlow",
 				"quota"
 			] as const) {
 				const holders = result.tests.filter(entry => entry[chain]).map(idOf)
@@ -721,14 +780,29 @@ describe("e2ePlan job timeouts", () => {
 				.map(entry => `${idOf(entry)} ${entry.lane}`)
 
 		expect(lanes(release)).toEqual([
-			"win-x64-nsis older-dragout-openinapp",
-			"mac-arm64-dmg older-openinapp",
+			"win-x64-nsis older-dragout-openinapp-update-flow",
+			"mac-arm64-dmg older-openinapp-update-flow",
 			"linux-x64-deb older-keyring-dragout",
+			"linux-x64-AppImage update-flow",
 			"linux-arm64-deb dragout"
 		])
 		// A Wednesday night: chain K and the install-depth 3.0.47 update beside P and L on the deb.
-		expect(lanes({ ...nightly, day: 6 })).toEqual(["win-x64-nsis older-dragout-openinapp", "linux-x64-deb older-keyring-dragout"])
-		expect(lanes({ ...nightly, day: 0 })).toEqual(["win-x64-nsis dragout-openinapp", "linux-x64-deb keyring-dragout"])
+		expect(lanes({ ...nightly, day: 6 })).toEqual([
+			"win-x64-nsis older-dragout-openinapp-update-flow",
+			"linux-x64-deb older-keyring-dragout"
+		])
+		expect(lanes({ ...nightly, day: 0 })).toEqual(["win-x64-nsis dragout-openinapp-update-flow", "linux-x64-deb keyring-dragout"])
+		// The nights update-flow runs on macOS and the AppImage: beside chain O, and alone.
+		expect(lanes({ ...nightly, day: 1 })).toEqual([
+			"win-x64-nsis dragout-openinapp",
+			"mac-arm64-dmg openinapp-update-flow",
+			"linux-x64-deb keyring-dragout"
+		])
+		expect(lanes({ ...nightly, day: 2 })).toEqual([
+			"win-x64-nsis dragout-openinapp",
+			"linux-x64-deb keyring-dragout",
+			"linux-x64-AppImage update-flow"
+		])
 
 		const second = plan(release).tests.find(entry => entry.lane === "older-keyring-dragout")
 
@@ -738,6 +812,7 @@ describe("e2ePlan job timeouts", () => {
 			deepPrevious: false,
 			deepLegacy: false,
 			updateKill: false,
+			updateFlow: false,
 			quota: false,
 			deep: true,
 			older: true,

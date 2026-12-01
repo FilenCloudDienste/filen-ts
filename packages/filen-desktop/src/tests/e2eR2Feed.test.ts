@@ -221,6 +221,41 @@ describe("e2e R2 feed", () => {
 		])
 	})
 
+	it("serves a pointer rewrite at the next request, staging percentage and a re-versioned copy included", async () => {
+		const server = await start(false)
+		const manifest = async () => (await fetch(`${server.url}latest-mac.yml`)).text()
+
+		expect(await manifest()).toBe(SERVED)
+
+		server.setPointer({ version: "4.0.1", stagingPercentage: 0 })
+		expect(await manifest()).toBe(`stagingPercentage: 0\n${SERVED}`)
+
+		server.setPointer({ version: "4.0.1", stagingPercentage: 50 })
+		expect(await manifest()).toBe(`stagingPercentage: 50\n${SERVED}`)
+
+		server.setPointer({ version: "4.0.1" })
+		expect(await manifest()).toBe(SERVED)
+
+		server.storeCopy("4.0.2")
+		server.setPointer({ version: "4.0.2" })
+
+		const copy = await manifest()
+
+		expect(copy).toBe(withVersionedFileUrls(MANIFEST.replace("version: 4.0.1", "version: 4.0.2"), "4.0.2"))
+		expect(Buffer.from(await (await fetch(new URL("/desktop/releases/4.0.2/Filen_mac_arm64.zip", server.url))).arrayBuffer())).toEqual(
+			ZIP
+		)
+		expect(() => {
+			server.storeCopy("4.0.2")
+		}).toThrow(/cannot be stored/)
+		expect(() => {
+			server.setPointer({ version: "4.0.9" })
+		}).toThrow(/not stored/)
+		expect(() => {
+			server.setPointer({ version: "4.0.1", stagingPercentage: 101 })
+		}).toThrow(/stagingPercentage/)
+	})
+
 	it("startR2Feed without a worker needs the bundle", async () => {
 		vi.stubEnv(RELEASES_WORKER_ENV, "")
 

@@ -9,11 +9,13 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 //   PLATFORMS   comma-separated subset of windows,mac,linux (default all)
 //   PROFILE     release | nightly | custom; empty means nightly for a scheduled run, custom otherwise
 //   SIGNED      true | false: sign every build (release and custom); nightly signs macOS only, never notarized
-//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,keyring,dragout,openinapp (default
-//               previous,legacy);
+//   SCENARIOS   comma-separated subset of previous,legacy,older,update-kill,update-flow,keyring,dragout,openinapp
+//               (default previous,legacy);
 //               LEGACY=false drops legacy and older. older (3.0.47 -> N, scripts/ci/olderPlan.ts) runs at release and
 //               one night a week with legacy, by hand only when named. update-kill (N-1's installer killed mid-install,
-//               install depth) runs in every release run and when named; never at night, and not for rpm. keyring
+//               install depth) runs in every release run and when named; never at night, and not for rpm.
+//               update-flow (staging, re-checks, withdrawal and install on quit, install depth) runs on
+//               UPDATE_FLOW_FORMATS: all of them at release and when named, one a night rotated by the day. keyring
 //               (chain K, no sign-in) runs on linux-x64-deb: in every nightly and release run that is not at install
 //               depth, and in a custom one that names it. dragout (chain D, drag-out with real OS input, seeded) runs
 //               where DEEP_READY lists it in every nightly and release run that is not at install depth, by hand when
@@ -85,10 +87,12 @@ export interface TestEntry extends Entry {
 	spike: Spike | ""
 	// Scenario update-kill (scripts/ci/e2e/updateKill.ts).
 	updateKill: boolean
+	// Scenario update-flow (scripts/ci/e2e/updateFlow.ts).
+	updateFlow: boolean
 	// Chain P also runs the cloud-storage-full check, which signs in once through the form on the quota account.
 	quota: boolean
 	// "" for the entry's job; else the second job of an entry whose chains do not fit one (jobMinutes), named by what
-	// it runs ("older", "keyring", "dragout", "openinapp" or a combination such as "older-keyring").
+	// it runs ("older", "keyring", "dragout", "openinapp", "update-flow" or a combination such as "older-keyring").
 	lane: string
 	// The job's timeout-minutes (jobMinutes).
 	timeout: number
@@ -179,6 +183,8 @@ const spikeEntries: Record<Spike, readonly string[]> = {
 	offline: ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb"],
 	"keyring-mac": ["mac-arm64-dmg"]
 }
+// Scenario update-flow's entries, one per OS: the per-arch NSIS, Squirrel.Mac and the AppImage's in-place swap.
+export const UPDATE_FLOW_FORMATS = ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-AppImage"] as const
 // Chain K's entry: the deb, whose N runs on the session's own D-Bus and Secret Service.
 const KEYRING_ENTRY = "linux-x64-deb"
 
@@ -252,6 +258,7 @@ export const STEP_MINUTES = {
 	olderDeep: 120,
 	olderInstall: 30,
 	updateKill: 45,
+	updateFlow: 60,
 	keyring: 45,
 	dragout: 45,
 	openinapp: 45,
@@ -276,6 +283,7 @@ export type JobParts = Pick<
 	| "dragout"
 	| "openinapp"
 	| "updateKill"
+	| "updateFlow"
 	| "spike"
 >
 
@@ -289,21 +297,22 @@ export function jobMinutes(parts: JobParts): number {
 		parts.dragout ? STEP_MINUTES.dragout : 0,
 		parts.openinapp ? STEP_MINUTES.openinapp : 0,
 		parts.updateKill ? STEP_MINUTES.updateKill : 0,
+		parts.updateFlow ? STEP_MINUTES.updateFlow : 0,
 		parts.spike !== "" && !parts.deepPrevious ? STEP_MINUTES.spike : 0
 	]
 
 	return Math.max(JOB_MIN_MINUTES, SETUP_MINUTES + steps.reduce((sum, minutes) => sum + minutes, 0))
 }
 
-// An entry's jobs: one, or where its chains overrun JOB_MAX_MINUTES, the 3.0.47 chain and chains K, D and O in a second
-// job on a runner of their own (they share nothing with chains P and L but the build).
+// An entry's jobs: one, or where its chains overrun JOB_MAX_MINUTES, the 3.0.47 chain, chains K, D and O and scenario
+// update-flow in a second job on a runner of their own (they share nothing with chains P and L but the build).
 export function splitJob(parts: JobParts): JobParts[] {
-	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !(parts.older || parts.keyring || parts.dragout || parts.openinapp)) {
+	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !(parts.older || parts.keyring || parts.dragout || parts.openinapp || parts.updateFlow)) {
 		return [parts]
 	}
 
 	return [
-		{ ...parts, older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false },
+		{ ...parts, older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false, updateFlow: false },
 		{
 			...parts,
 			previous: false,
@@ -316,7 +325,13 @@ export function splitJob(parts: JobParts): JobParts[] {
 }
 
 function laneOf(parts: JobParts): string {
-	return [parts.older ? "older" : "", parts.keyring ? "keyring" : "", parts.dragout ? "dragout" : "", parts.openinapp ? "openinapp" : ""]
+	return [
+		parts.older ? "older" : "",
+		parts.keyring ? "keyring" : "",
+		parts.dragout ? "dragout" : "",
+		parts.openinapp ? "openinapp" : "",
+		parts.updateFlow ? "update-flow" : ""
+	]
 		.filter(part => part !== "")
 		.join("-")
 }
@@ -390,12 +405,15 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 				item !== "legacy" &&
 				item !== OLDER_SCENARIO &&
 				item !== "update-kill" &&
+				item !== "update-flow" &&
 				item !== "keyring" &&
 				item !== "dragout" &&
 				item !== "openinapp"
 		)
 	) {
-		invalid(`SCENARIOS must list some of previous, legacy, older, update-kill, keyring, dragout, openinapp (got "${input.scenarios}")`)
+		invalid(
+			`SCENARIOS must list some of previous, legacy, older, update-kill, update-flow, keyring, dragout, openinapp (got "${input.scenarios}")`
+		)
 	}
 
 	const formats = list(input.formats)
@@ -446,6 +464,16 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 	const legacy = spike === "" && scenarios.includes("legacy") && input.legacy
 	const updateKill = spike === "" && (profile === "release" || scenarios.includes("update-kill"))
 	const killed = (entry: Entry) => updateKill && entry.format !== "rpm"
+	// update-flow: every entry at release and when named, one a night (rotated by the day), never in a spike.
+	const flowEntries: readonly string[] =
+		spike !== ""
+			? []
+			: profile === "nightly"
+				? UPDATE_FLOW_FORMATS.slice(input.day % UPDATE_FLOW_FORMATS.length).slice(0, 1)
+				: profile === "release" || scenarios.includes("update-flow")
+					? UPDATE_FLOW_FORMATS
+					: []
+	const flowOn = (entry: Entry) => flowEntries.includes(idOf(entry))
 	const older = runsOlder({ profile, scenarios, legacy: input.legacy, spike, day: input.day })
 	const keyring = spike === "" && depth !== "install" && (profile === "custom" ? scenarios.includes("keyring") : true)
 	const keyringOn = (entry: Entry) => keyring && idOf(entry) === KEYRING_ENTRY
@@ -464,13 +492,16 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 	}
 	const side = asked("dragout") || asked("openinapp")
 
-	if (chosen.length === 0 || (spike === "" && !previous && !legacy && !older && !keyring && !side && !chosen.some(killed))) {
+	if (
+		chosen.length === 0 ||
+		(spike === "" && !previous && !legacy && !older && !keyring && !side && !chosen.some(entry => killed(entry) || flowOn(entry)))
+	) {
 		invalid("nothing to test")
 	}
 
-	// update-kill alone: only the entries it runs on (not rpm).
+	// update-kill and update-flow alone: only the entries they run on (update-kill: not rpm).
 	if (spike === "" && !previous && !legacy && !older && !keyring && !side) {
-		chosen.splice(0, chosen.length, ...chosen.filter(killed))
+		chosen.splice(0, chosen.length, ...chosen.filter(entry => killed(entry) || flowOn(entry)))
 	}
 
 	// Chain D or O named by hand on an entry it is only being brought up on.
@@ -529,7 +560,8 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			...olderFor(id, older, wantsDeep(id), profile)
 		}
 	})
-	// An entry with nothing to run (3.0.47, update-kill or chain K without the update scenarios, elsewhere) gets no job.
+	// An entry with nothing to run (3.0.47, update-kill, update-flow or chain K without the update scenarios, elsewhere)
+	// gets no job.
 	const running = deepChains.filter(
 		item =>
 			spike !== "" ||
@@ -537,6 +569,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			legacy ||
 			item.older ||
 			killed(item.entry) ||
+			flowOn(item.entry) ||
 			keyringOn(item.entry) ||
 			sideOn("dragout", item.entry) ||
 			sideOn("openinapp", item.entry)
@@ -579,6 +612,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			dragout: sideOn("dragout", entry),
 			openinapp: sideOn("openinapp", entry),
 			updateKill: killed(entry),
+			updateFlow: flowOn(entry),
 			spike
 		}
 		return splitJob(parts).map((job, index) => ({ entry, job, lane: index === 0 ? "" : laneOf(job) }))

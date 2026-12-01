@@ -1,4 +1,16 @@
-import { copyFileSync, createReadStream, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+	copyFileSync,
+	createReadStream,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync
+} from "node:fs"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import path from "node:path"
@@ -44,6 +56,45 @@ export interface R2FeedServer extends FeedServer {
 	ranges: string[]
 	// Rejects at the first multi-range request when strictRanges is set; never settles otherwise.
 	failed: Promise<never>
+	// Rewrites the pointer to a stored release (`version` or its X.Y.Z), as a rollout does; the next request reads it.
+	setPointer(pointer: ReleasePointer): void
+	// Stores the served release's files again under the newer `version` (X.Y.Z), every manifest offering that version:
+	// a release made of the same bytes, for the pointer to move on to.
+	storeCopy(version: string): void
+}
+
+export interface ReleasePointer {
+	version: string
+	// Absent: the whole rollout.
+	stagingPercentage?: number
+}
+
+const MANIFEST_VERSION = /^version: .*$/m
+
+// The pointer's bytes, keys in the order the release scripts write them.
+export function pointerText({ version, stagingPercentage }: ReleasePointer): string {
+	if (!/^\d+\.\d+\.\d+$/.test(version)) {
+		fail(`the pointer names ${version}, not an X.Y.Z release`)
+	}
+
+	if (stagingPercentage === undefined) {
+		return `${JSON.stringify({ version })}\n`
+	}
+
+	if (!Number.isInteger(stagingPercentage) || stagingPercentage < 0 || stagingPercentage > 100) {
+		fail(`stagingPercentage ${String(stagingPercentage)} is not an integer from 0 to 100`)
+	}
+
+	return `${JSON.stringify({ version, stagingPercentage })}\n`
+}
+
+// `text`, a manifest, offering `version` instead.
+export function reversioned(text: string, version: string, name: string): string {
+	if (!MANIFEST_VERSION.test(text)) {
+		fail(`${name} has no top-level version line`)
+	}
+
+	return text.replace(MANIFEST_VERSION, `version: ${version}`)
 }
 
 function etagOf(size: number, mtimeMs: number): string {
@@ -190,7 +241,8 @@ function place(from: string, to: string): void {
  */
 export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer> {
 	const workerFor = options.worker ?? (await bundledWorker())
-	const release = /^\d+\.\d+\.\d+/.exec(options.version)?.[0] ?? fail(`${options.version} is not a semver version`)
+	const coreOf = (version: string) => /^\d+\.\d+\.\d+/.exec(version)?.[0] ?? fail(`${version} is not a semver version`)
+	const release = coreOf(options.version)
 	const root = mkdtempSync(path.join(path.dirname(path.resolve(options.dir)), "r2-feed-"))
 	const releaseDir = path.join(root, "desktop", "releases", release)
 	const names = new Set([...options.names, ...readdirSync(options.dir).filter(name => name.endsWith(".blockmap"))])
@@ -325,8 +377,20 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 	// The probe is not the updater's; what follows starts from a Worker that never saw the bucket without a release.
 	requests.length = 0
 	ranges.length = 0
-	worker = workerFor()
-	writeFileSync(path.join(root, ...POINTER_KEY.split("/")), `{"version":"${release}"}\n`)
+	const releasesDir = path.join(root, "desktop", "releases")
+	// A Worker remembers the pointer for POINTER_TTL_MS: a fresh one reads the rewrite at its first request.
+	const setPointer = (pointer: ReleasePointer): void => {
+		const version = coreOf(pointer.version)
+
+		if (!existsSync(path.join(releasesDir, version))) {
+			fail(`the pointer names ${version}, which is not stored`)
+		}
+
+		writeFileSync(path.join(root, ...POINTER_KEY.split("/")), pointerText({ ...pointer, version }))
+		worker = workerFor()
+	}
+
+	setPointer({ version: release })
 
 	return {
 		url,
@@ -334,6 +398,24 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 		requests,
 		ranges,
 		failed,
+		setPointer,
+		storeCopy: version => {
+			const copyDir = path.join(releasesDir, version)
+
+			if (!/^\d+\.\d+\.\d+$/.test(version) || existsSync(copyDir)) {
+				fail(`${version} cannot be stored as a copy of ${release}`)
+			}
+
+			mkdirSync(copyDir)
+
+			for (const name of names) {
+				if (name.endsWith(".yml")) {
+					writeFileSync(path.join(copyDir, name), reversioned(readFileSync(path.join(releaseDir, name), "utf8"), version, name))
+				} else {
+					place(path.join(releaseDir, name), path.join(copyDir, name))
+				}
+			}
+		},
 		// Nothing stalls here.
 		release: () => undefined,
 		close

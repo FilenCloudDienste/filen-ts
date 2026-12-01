@@ -1,0 +1,683 @@
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs"
+import path from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
+import { TEST_UPDATE_CHECK_INTERVAL_MS } from "../../../src/main/updater.ts"
+import { parseFeed } from "../../feed.ts"
+import { errorMessage, fail, holds, section, startXvfb, waitFor, type FeedRequest } from "../support.ts"
+import { type Target, updateFileFor } from "../targets.ts"
+import { createFindings, type Findings } from "./findings.ts"
+import { osFor } from "./os.ts"
+import { startR2Feed, type R2FeedServer } from "./r2Feed.ts"
+import {
+	describeProcesses,
+	INSTALL_START_TIMEOUT_MS,
+	installFrom,
+	processesAt,
+	sameVersion,
+	START_TIMEOUT_MS,
+	startedVersions,
+	tail,
+	TEST_FEED_ENV,
+	TEST_FEED_LOG,
+	TEST_UPDATE_INSTALL_ENV,
+	type UpdateOptions
+} from "./update.ts"
+import { installerProcesses, logMark, logSince, type LogMark } from "./updateFaults.ts"
+
+// Scenario update-flow (install depth, nothing signed in): N-1 against the release Worker's feed (r2Feed.ts) while the
+// pointer moves as a rollout moves it, with the update installed only on quit (TEST_UPDATE_INSTALL_ENV=quit). Each step
+// is one check:
+//
+//   U0   N-1 installed, its staging id seeded (SEEDED_UPDATER_ID, 75 % into the rollout), launched on a pointer at 0 %
+//   U1   two checks at 0 % fetch manifests only
+//   U2   two checks at 50 % fetch nothing of the update (the seeded id is outside it)
+//   U3   at 100 % the update downloads, is ready and the tray offers the restart
+//   U4   the window brought up by a second launch shows the reminder once, and a second show does not again
+//   U5   a check while the update waits fetches manifests only
+//   U6   (Windows, Linux) back to 0 %: the waiting update is withdrawn, a quit installs nothing, N-1 relaunches
+//   U7   (Windows, Linux) back to 100 %: ready again; single ranges or one full download, which is recorded
+//   U8   N-1 never restarted itself: every launch's main process ran until the harness quit it
+//   U9   a quit installs N without relaunching it; the harness's launch runs N
+//   U10  (unsigned Windows, AppImage) a fresh N-1 with N waiting: a newer release (N's files re-versioned) replaces it,
+//        and a quit installs that one
+//
+// The app's side: the "updater: " lines src/main/index.ts and updater.ts log, each once per version.
+//
+//   node scripts/ci/e2e.ts --scenario update-flow ... (see e2e.ts)
+
+// electron-updater's staging id: bytes 12-15 (0xc0000000) put it at 75 % of the rollout, outside 50 %.
+export const SEEDED_UPDATER_ID = "00000000-0000-4000-8000-0000c0000000"
+
+// Every wait for a check: at most three test intervals.
+const CHECKS_MS = 3 * TEST_UPDATE_CHECK_INTERVAL_MS
+// Until a download is ready: its checks, then the download and its verification (Squirrel's staging on macOS).
+const DOWNLOAD_MS = CHECKS_MS + INSTALL_START_TIMEOUT_MS
+// How long the app's batched log writes and a check's follow-up requests may take to show.
+const SETTLE_MS = 10_000
+const EXIT_TIMEOUT_MS = 2 * 60 * 1000
+const INSTALL_TIMEOUT_MS = 15 * 60 * 1000
+const SECOND_LAUNCH_MS = 60_000
+const ALIVE_MS = 20_000
+// electron-updater's own lines (through the app's "updater: " logger) once it installs on quit.
+const ENGINE_INSTALL_LOGS = ["Auto install update on quit", "Install: isSilent"]
+const NOT_ON_QUIT_LOG = "Update will not be installed on quit"
+
+const readyLog = (version: string) => `updater: ${version} is ready to install`
+const trayLog = (version: string) => `updater: tray offers restart to ${version}`
+const reminderLog = (version: string) => `updater: reminder shown for ${version}`
+const quitInstallLog = (version: string) => `updater: install on quit of ${version}`
+const withdrawnLog = (version: string) => `updater: ${version} was withdrawn from the feed`
+const startedLog = (version: string) => ` INFO Filen ${version} starting (`
+
+export type UpdateFlowOptions = Omit<UpdateOptions, "scenario" | "hooks" | "prevDir" | "prevVersion"> & {
+	scenario: "update-flow"
+	prevDir: string
+	prevVersion: string
+	artifacts: string
+}
+
+function isFile(request: FeedRequest, file: string): boolean {
+	return request.path === file || request.path.endsWith(`/${file}`)
+}
+
+// Only manifests were asked for: no artifact (an update file, a blockmap) was requested, so none of its bytes served.
+export function manifestOnly(requests: readonly FeedRequest[]): boolean {
+	return requests.every(request => request.path.endsWith(".yml"))
+}
+
+// The bytes the feed sent of `file`, over every request for it.
+export function artifactBytes(requests: readonly FeedRequest[], file: string): number {
+	return requests.filter(request => isFile(request, file)).reduce((sum, request) => sum + request.bytes, 0)
+}
+
+// No request for `file` asked for more than one byte range.
+export function singleRangeOnly(requests: readonly FeedRequest[], file: string): boolean {
+	return requests
+		.filter(request => isFile(request, file))
+		.every(request => request.range === undefined || /^bytes=[^,]*$/.test(request.range.trim()))
+}
+
+// The stable release above `version` (a prerelease of X.Y.Z included): X.Y.(Z+1).
+export function nextRelease(version: string): string {
+	const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version) ?? fail(`${version} is not a semver version`)
+
+	return `${match[1] ?? ""}.${match[2] ?? ""}.${String(Number(match[3]) + 1)}`
+}
+
+// Main processes neither started by one of the harness's launches (`instances`) nor first seen while it was launching
+// something (`launches`): the app started them itself.
+export function unexplainedPids(
+	seen: ReadonlyMap<number, number>,
+	instances: ReadonlySet<number>,
+	launches: readonly { from: number; to: number }[]
+): number[] {
+	return [...seen]
+		.filter(([pid, at]) => !instances.has(pid) && !launches.some(launch => at >= launch.from && at <= launch.to))
+		.map(([pid]) => pid)
+}
+
+function count(text: string, needle: string): number {
+	return text.split(needle).length - 1
+}
+
+function describeRequests(requests: readonly FeedRequest[]): string {
+	return (
+		requests
+			.map(
+				request =>
+					`${String(request.status)} ${request.path} ${String(request.bytes)}${request.range === undefined ? "" : ` ${request.range}`}`
+			)
+			.join("; ") || "none"
+	)
+}
+
+interface Flow {
+	options: UpdateFlowOptions
+	target: Target
+	findings: Findings
+	feed: R2FeedServer
+	updateFile: string
+	env: NodeJS.ProcessEnv
+	// The launches' stdout and stderr.
+	output: string
+	// The running N-1's main processes (the harness's latest launch); empty while none runs.
+	instance: number[]
+	// Every main process the harness's N-1 launches started, and each one's ordinal for the report.
+	instances: Map<number, number>
+	// Every main process seen at the install, when first.
+	seen: Map<number, number>
+	// When the harness was launching something (second launches included), so a new main process then is its.
+	launches: { from: number; to: number }[]
+	// A launch's main process found gone at a step before the harness quit it.
+	gone: string[]
+}
+
+// Looks at the install's main processes after `step`: new ones are recorded, and the running launch's must be there.
+function observe(flow: Flow, step: string): void {
+	const now = Date.now()
+	const running = processesAt(flow.target)
+
+	for (const entry of running) {
+		if (!flow.seen.has(entry.pid)) {
+			flow.seen.set(entry.pid, now)
+		}
+	}
+
+	const missing = flow.instance.filter(pid => !running.some(entry => entry.pid === pid))
+
+	if (missing.length > 0) {
+		flow.gone.push(`after ${step}: pid ${missing.join(", ")} gone (running: ${describeProcesses(running)})`)
+	}
+}
+
+function seedUpdaterId(target: Target): void {
+	mkdirSync(target.userData, { recursive: true })
+	writeFileSync(path.join(target.userData, ".updaterId"), SEEDED_UPDATER_ID)
+}
+
+// Launches the installed app (N-1 unless `version` says otherwise) with the scenario's environment; resolves with its
+// main processes once it logged its start and, for N-1, took the test feed.
+async function launchApp(flow: Flow, version: string): Promise<number[]> {
+	const { target } = flow
+	const mark = logMark(target)
+	const from = Date.now()
+
+	mkdirSync(path.dirname(flow.output), { recursive: true })
+
+	const fd = openSync(flow.output, "a", 0o600)
+
+	try {
+		target.launch(flow.env, [], fd)
+	} finally {
+		// The child holds its own copy.
+		closeSync(fd)
+	}
+
+	await waitFor(`${version} to start and take the test feed`, START_TIMEOUT_MS, () => {
+		const text = logSince(target, mark)
+
+		return text.includes(startedLog(version)) && text.includes(TEST_FEED_LOG) ? true : null
+	})
+
+	const pids = (
+		await waitFor(`${version}'s main process`, START_TIMEOUT_MS, () => {
+			const found = processesAt(target)
+
+			return found.length > 0 ? found : null
+		})
+	).map(entry => entry.pid)
+
+	flow.launches.push({ from, to: Date.now() })
+
+	return pids
+}
+
+async function launchPrevious(flow: Flow): Promise<number[]> {
+	const pids = await launchApp(flow, flow.options.prevVersion)
+	const ordinal = new Set(flow.instances.values()).size + 1
+
+	for (const pid of pids) {
+		flow.instances.set(pid, ordinal)
+	}
+
+	flow.instance = pids
+	observe(flow, `launch ${String(ordinal)}`)
+
+	return pids
+}
+
+// A second launch of the executable, which hands over to the running app (second-instance: its window shown and
+// focused) and exits.
+async function secondLaunch(flow: Flow): Promise<void> {
+	const from = Date.now()
+	const child = flow.target.launch(flow.env)
+	const exited =
+		child.exitCode !== null ||
+		(await new Promise<boolean>(resolve => {
+			const timer = setTimeout(() => {
+				resolve(false)
+			}, SECOND_LAUNCH_MS)
+
+			child.once("exit", () => {
+				clearTimeout(timer)
+				resolve(true)
+			})
+		}))
+
+	flow.launches.push({ from, to: Date.now() + SETTLE_MS })
+
+	if (!exited) {
+		fail(`the second launch did not exit within ${String(SECOND_LAUNCH_MS / 1000)} s`)
+	}
+}
+
+async function quitGracefully(flow: Flow, what: string): Promise<void> {
+	const pids = flow.instance
+
+	await osFor(flow.target).requestQuit(pids)
+	await waitFor(`${what} to quit`, EXIT_TIMEOUT_MS, () =>
+		processesAt(flow.target).some(entry => pids.includes(entry.pid)) ? null : true
+	)
+	flow.instance = []
+}
+
+// Waits for `count` manifest requests past `since`, then lets their follow-up requests come; returns them all.
+async function checks(flow: Flow, since: number, count: number, what: string): Promise<FeedRequest[]> {
+	const manifests = () => flow.feed.requests.slice(since).filter(request => request.path === flow.target.manifest).length
+
+	await waitFor(`${String(count)} update check(s) ${what}`, CHECKS_MS, () => (manifests() >= count ? true : null), 1000)
+	await sleep(SETTLE_MS)
+
+	return flow.feed.requests.slice(since)
+}
+
+function stagingLine(text: string): string {
+	return /updater: Staging percentage: [^\n]*/.exec(text)?.[0] ?? "no staging line logged"
+}
+
+async function waitForLog(flow: Flow, mark: LogMark, needle: string, timeoutMs: number): Promise<void> {
+	await waitFor(`"${needle}" in main.log`, timeoutMs, () => (logSince(flow.target, mark).includes(needle) ? true : null), 1000)
+}
+
+// Quits the running app, which installs the waiting `offered` update on its way out, and waits for that install to
+// finish without the app coming back (no relaunch: isForceRunAfter is false on quit); then launches the app, which must
+// run `installed` (the version of the bytes `offered` was made of).
+async function quitAndInstall(flow: Flow, offered: string, installed: string): Promise<string> {
+	const { target } = flow
+	const mark = logMark(target)
+
+	await quitGracefully(flow, `N-1 with ${offered} waiting`)
+	await waitForLog(flow, mark, quitInstallLog(offered), SETTLE_MS)
+
+	const installers = new Set<string>()
+	const relaunched = new Set<number>()
+	const look = async (): Promise<string[]> => {
+		const running = await installerProcesses(target).catch((error: unknown) => {
+			console.log(`listing installer processes: ${errorMessage(error)}`)
+
+			return [] as string[]
+		})
+
+		for (const line of running) {
+			installers.add(line)
+		}
+
+		for (const entry of processesAt(target)) {
+			relaunched.add(entry.pid)
+		}
+
+		return running
+	}
+
+	// An AppImage's version is read by extracting it: once, after its swap (electron-updater's install line, nothing
+	// installing). Elsewhere the version is a cheap read.
+	await waitFor(
+		`${offered}'s install to finish`,
+		INSTALL_TIMEOUT_MS,
+		async () => {
+			const running = await look()
+
+			if (running.length > 0) {
+				return null
+			}
+
+			if (target.format === "AppImage") {
+				return logSince(target, mark).includes("Install: isSilent") ? true : null
+			}
+
+			try {
+				return sameVersion(target.installedVersion(), installed) ? true : null
+			} catch (error) {
+				// Mid-install, the files can be gone for a moment.
+				console.log(`reading the installed version: ${errorMessage(error)}`)
+
+				return null
+			}
+		},
+		5000
+	)
+	await holds("no relaunch after the install", ALIVE_MS, () => {
+		for (const entry of processesAt(target)) {
+			relaunched.add(entry.pid)
+		}
+
+		return relaunched.size === 0 && !logSince(target, mark).includes(startedLog(installed))
+	}).catch((error: unknown) => fail(`${errorMessage(error)}: the app came back by itself (pid ${[...relaunched].join(", ")})`))
+
+	const text = logSince(target, mark)
+	const engine = ENGINE_INSTALL_LOGS.filter(needle => text.includes(needle))
+	const forceRun = /isForceRunAfter: (\w+)/.exec(text)?.[1] ?? "not logged"
+	const version = target.installedVersion()
+
+	if (!sameVersion(version, installed)) {
+		fail(`the installed app is ${version} after the install on quit, expected ${installed}`)
+	}
+
+	const launchMark = logMark(target)
+	const pids = await launchApp(flow, installed)
+	const started = startedVersions(target)
+	const last = started.at(-1)
+
+	target.kill(pids)
+
+	if (last === undefined || !sameVersion(last, installed) || !logSince(target, launchMark).includes(startedLog(installed))) {
+		fail(`the harness's launch did not start ${installed}: main.log's starts end [${started.slice(-3).join(", ")}]`)
+	}
+
+	return `quit logged "${quitInstallLog(offered)}"; electron-updater: ${engine.join(", ") || "no install line"} (isForceRunAfter ${forceRun}); installers seen: ${[...installers].join("; ") || "none listed"}; nothing relaunched for ${String(ALIVE_MS / 1000)} s; the harness's launch runs ${version}`
+}
+
+async function scenario(flow: Flow, u0: LogMark): Promise<void> {
+	const { target, findings, feed, options, updateFile } = flow
+	const { platform, nextVersion, prevVersion, signed } = options
+	const next = nextVersion
+
+	// U1: the first check comes UPDATE_FIRST_CHECK_DELAY_MS after the start, the second an interval later.
+	await findings.check("U1: at 0 % two checks fetch manifests only", async () => {
+		const requests = await checks(flow, 0, 2, "at 0 %")
+
+		if (!manifestOnly(requests)) {
+			fail(`requests beyond the manifest: ${describeRequests(requests)}`)
+		}
+
+		if (logSince(target, u0).includes(readyLog(next))) {
+			fail(`${next} was reported ready at 0 %`)
+		}
+
+		return `${describeRequests(requests)}; ${stagingLine(logSince(target, u0))}`
+	})
+	observe(flow, "U1")
+
+	await findings.check("U2: at 50 % two checks fetch nothing of the update (the seeded id is at 75 %)", async () => {
+		const mark = logMark(target)
+		const since = feed.requests.length
+
+		feed.setPointer({ version: next, stagingPercentage: 50 })
+
+		const requests = await checks(flow, since, 2, "at 50 %")
+		const bytes = artifactBytes(requests, updateFile)
+		const staging = stagingLine(logSince(target, mark))
+
+		if (!staging.includes(`user id: ${SEEDED_UPDATER_ID}`)) {
+			fail(`the updater did not use the seeded staging id: ${staging}`)
+		}
+
+		if (bytes !== 0) {
+			fail(`${String(bytes)} bytes of ${updateFile} sent: ${describeRequests(requests)}`)
+		}
+
+		return `${describeRequests(requests)}; ${staging}`
+	})
+	observe(flow, "U2")
+
+	await findings.must("U3: at 100 % the update downloads, is ready and the tray offers the restart", async () => {
+		const mark = logMark(target)
+		const since = feed.requests.length
+
+		feed.setPointer({ version: next })
+		await waitForLog(flow, mark, readyLog(next), DOWNLOAD_MS)
+		await waitForLog(flow, mark, trayLog(next), SETTLE_MS)
+
+		const requests = feed.requests.slice(since)
+
+		return `"${readyLog(next)}" and "${trayLog(next)}" logged; ${String(artifactBytes(requests, updateFile))} bytes of ${updateFile} sent`
+	})
+	observe(flow, "U3")
+
+	await findings.check("U4: the window shown by a second launch reminds once, and a second show does not again", async () => {
+		await secondLaunch(flow)
+		await waitForLog(flow, u0, reminderLog(next), CHECKS_MS)
+		await secondLaunch(flow)
+		await sleep(SETTLE_MS)
+
+		const shown = count(logSince(target, u0), reminderLog(next))
+
+		if (shown !== 1) {
+			fail(`"${reminderLog(next)}" logged ${String(shown)} times, expected once`)
+		}
+
+		return `"${reminderLog(next)}" logged once over two second launches`
+	})
+	observe(flow, "U4")
+
+	await findings.check("U5: a check while the update waits fetches manifests only", async () => {
+		const mark = logMark(target)
+		const requests = await checks(flow, feed.requests.length, 1, "while ready")
+		const bytes = artifactBytes(requests, updateFile)
+
+		if (!manifestOnly(requests) || bytes !== 0) {
+			fail(`requests beyond the manifest (${String(bytes)} bytes of ${updateFile}): ${describeRequests(requests)}`)
+		}
+
+		if (logSince(target, mark).includes(withdrawnLog(next))) {
+			fail(`${next} was withdrawn at 100 %`)
+		}
+
+		return describeRequests(requests)
+	})
+	observe(flow, "U5")
+
+	if (platform === "mac") {
+		// Squirrel.Mac staged the update when it became ready, and installs it on quit whatever the feed says since.
+		findings.info("U6: withdrawal", "skipped on macOS: Squirrel has staged the update")
+		findings.info("U7: back to 100 %", "skipped on macOS: nothing was withdrawn")
+	} else {
+		let previousDownload = false
+
+		await findings.check("U6: back to 0 % withdraws the waiting update; a quit installs nothing", async () => {
+			const mark = logMark(target)
+
+			feed.setPointer({ version: next, stagingPercentage: 0 })
+			await waitForLog(flow, mark, withdrawnLog(next), CHECKS_MS)
+			observe(flow, "U6's withdrawal")
+			await quitGracefully(flow, `${prevVersion} after the withdrawal`)
+			await sleep(SETTLE_MS)
+
+			const installers = await installerProcesses(target)
+			const text = logSince(target, mark)
+			const engine = ENGINE_INSTALL_LOGS.filter(needle => text.includes(needle))
+
+			previousDownload = existsSync(path.join(target.updaterCache, "pending", updateFile))
+			await launchPrevious(flow)
+
+			const installed = target.installedVersion()
+			const problems = [
+				...(sameVersion(installed, prevVersion) ? [] : [`the installed app is ${installed}`]),
+				...(logSince(target, u0).includes(quitInstallLog(next)) ? [`"${quitInstallLog(next)}" logged`] : []),
+				...engine.map(needle => `electron-updater logged "${needle}"`),
+				...installers.map(line => `an installer runs: ${line}`)
+			]
+
+			if (problems.length > 0) {
+				fail(problems.join("; "))
+			}
+
+			return `withdrawn; quit with nothing installed (${text.includes(NOT_ON_QUIT_LOG) ? `electron-updater: "${NOT_ON_QUIT_LOG}"` : "no install line"}); relaunched ${prevVersion} as pid ${flow.instance.join(", ")}; previous download ${previousDownload ? "kept" : "not kept"} in pending/`
+		})
+		observe(flow, "U6")
+
+		await findings.check("U7: back to 100 % the update is ready again, in single ranges or one full download", async () => {
+			const mark = logMark(target)
+			const since = feed.requests.length
+
+			feed.setPointer({ version: next })
+			await waitForLog(flow, mark, readyLog(next), DOWNLOAD_MS)
+
+			const requests = feed.requests.slice(since)
+			const fetched = requests.filter(request => isFile(request, updateFile))
+			const ranged = fetched.filter(request => request.range !== undefined)
+			const whole = fetched.filter(request => request.range === undefined && request.bytes > 0)
+
+			if (!singleRangeOnly(requests, updateFile)) {
+				fail(`multi-range requests for ${updateFile}: ${describeRequests(ranged)}`)
+			}
+
+			if (whole.length > 1) {
+				fail(`${String(whole.length)} full downloads of ${updateFile}: ${describeRequests(whole)}`)
+			}
+
+			const how =
+				fetched.length === 0
+					? "nothing fetched: the previous download was reused"
+					: ranged.length > 0
+						? `${String(ranged.length)} single ranges (${String(artifactBytes(ranged, updateFile))} bytes)${whole.length > 0 ? `, then one full download (${String(artifactBytes(whole, updateFile))} bytes)` : ""}`
+						: `one full download (${String(artifactBytes(whole, updateFile))} bytes)`
+			// The installed release's blockmap for the file it downloads: where electron-updater finds the old blockmap
+			// of a differential download.
+			const oldBlockmap = existsSync(path.join(options.prevDir, `${updateFile}.blockmap`))
+
+			findings.info(
+				"U7: how the update came back",
+				`${how}; a previous download ${previousDownload ? "was" : "was not"} in pending/; ${prevVersion}'s ${updateFile}.blockmap ${oldBlockmap ? "stored" : "not built or not uploaded"}; blockmap requests: ${describeRequests(requests.filter(request => request.path.endsWith(".blockmap")))}`
+			)
+
+			return how
+		})
+		observe(flow, "U7")
+	}
+
+	await findings.check("U8: N-1 never restarted itself", async () => {
+		observe(flow, "U8")
+
+		const unexplained = unexplainedPids(flow.seen, new Set(flow.instances.keys()), flow.launches)
+		const problems = [...flow.gone, ...unexplained.map(pid => `pid ${String(pid)} started with no launch of the harness`)]
+
+		if (problems.length > 0) {
+			fail(problems.join("; "))
+		}
+
+		return `every launch ran one main process until the harness quit it: ${[...flow.instances].map(([pid, ordinal]) => `launch ${String(ordinal)} pid ${String(pid)}`).join(", ")}; no other main process seen`
+	})
+
+	await findings.must("U9: a quit installs N, nothing relaunches, and the harness's launch runs N", () =>
+		quitAndInstall(flow, next, next)
+	)
+
+	if (!((platform === "win" && !signed) || target.format === "AppImage")) {
+		findings.info(
+			"U10: replacement",
+			platform === "mac"
+				? "skipped on macOS: Squirrel installs only what it staged"
+				: "skipped on signed Windows: unsigned builds and the AppImage only"
+		)
+
+		return
+	}
+
+	await findings.check("U10: a newer release replaces the waiting update, and a quit installs it", async () => {
+		await installFrom(target, path.join(options.prevDir, target.installer), prevVersion, signed)
+		seedUpdaterId(target)
+		feed.setPointer({ version: next })
+
+		const mark = logMark(target)
+
+		await launchPrevious(flow)
+		await waitForLog(flow, mark, readyLog(next), DOWNLOAD_MS)
+
+		const newer = nextRelease(next)
+		const replaced = logMark(target)
+
+		feed.storeCopy(newer)
+		feed.setPointer({ version: newer })
+		await waitForLog(flow, replaced, readyLog(newer), DOWNLOAD_MS)
+		await waitForLog(flow, replaced, trayLog(newer), SETTLE_MS)
+
+		const text = logSince(target, replaced)
+		const found = text.indexOf(`updater: Found version ${newer}`)
+
+		if (found === -1 || found > text.indexOf(readyLog(newer))) {
+			fail(`main.log does not show ${newer} found before it was ready`)
+		}
+
+		return `${next} waiting, ${newer} (${next}'s files) found and ready in its place; ${await quitAndInstall(flow, newer, next)}`
+	})
+}
+
+export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
+	const { target, platform, nextDir, nextVersion, prevDir, prevVersion, signed, work, artifacts } = options
+
+	if (platform === "mac" && !signed) {
+		console.log("::notice::update-flow skipped on macOS: Squirrel.Mac needs both builds signed by the same Developer ID")
+
+		return
+	}
+
+	const findings = createFindings("update-flow", artifacts)
+	const updateFile = updateFileFor(target, "update-flow")
+	const manifest = parseFeed(readFileSync(path.join(nextDir, target.manifest), "utf8"), target.manifest)
+
+	if (manifest.top.get("version") !== nextVersion) {
+		fail(`${target.manifest} offers ${manifest.top.get("version") ?? "no version"}, expected ${nextVersion}`)
+	}
+
+	if (!manifest.files.some(file => file.url === updateFile)) {
+		fail(`${target.manifest} does not list ${updateFile}, the file N-1 downloads`)
+	}
+
+	mkdirSync(work, { recursive: true })
+
+	const xvfb = platform === "linux" ? await startXvfb() : null
+	// Set by U0 once its feed runs.
+	const held: { flow: Flow | null } = { flow: null }
+
+	try {
+		const u0 = logMark(target)
+
+		await findings.must("U0: N-1 installed with a seeded staging id, launched on a pointer at 0 %", async () => {
+			await installFrom(target, path.join(prevDir, target.installer), prevVersion, signed)
+			seedUpdaterId(target)
+
+			const names = [target.manifest, ...manifest.files.map(file => file.url).filter(url => existsSync(path.join(nextDir, url)))]
+			// Multi-range requests are recorded, not refused: U7 judges them.
+			const feed = await startR2Feed({
+				dir: nextDir,
+				version: nextVersion,
+				names,
+				strictRanges: false,
+				previous: { dir: prevDir, version: prevVersion }
+			})
+
+			feed.setPointer({ version: nextVersion, stagingPercentage: 0 })
+			const flow: Flow = {
+				options,
+				target,
+				findings,
+				feed,
+				updateFile,
+				env: { ...process.env, [TEST_FEED_ENV]: feed.url, [TEST_UPDATE_INSTALL_ENV]: "quit" },
+				output: path.join(work, "update-flow-launch-output.log"),
+				instance: [],
+				instances: new Map(),
+				seen: new Map(),
+				launches: [],
+				gone: []
+			}
+
+			held.flow = flow
+
+			const pids = await launchPrevious(flow)
+
+			return `${prevVersion} running as pid ${pids.join(", ")} against ${feed.url} (${names.join(", ")} under ${feed.releasePath})`
+		})
+
+		await scenario(held.flow ?? fail("U0 left no feed"), u0)
+	} catch (error) {
+		await findings.check("the update-flow scenario ran", () => fail(errorMessage(error)))
+	} finally {
+		const ran = held.flow
+
+		findings.attach("update-flow-main.log", tail(path.join(target.userData, "logs", "main.log"), 600))
+		findings.attach("update-flow-feed.txt", ran === null ? "(no feed)" : describeRequests(ran.feed.requests).split("; ").join("\n"))
+
+		if (ran !== null) {
+			findings.attach("update-flow-output.log", tail(ran.output, 400))
+		}
+
+		await target.reset().catch((error: unknown) => console.log(`cleanup: ${errorMessage(error)}`))
+		await ran?.feed.close()
+		xvfb?.kill()
+	}
+
+	findings.finish()
+	section(`update-flow: ${prevVersion} -> ${nextVersion} on ${platform} ${options.arch} ${options.format}`)
+}
