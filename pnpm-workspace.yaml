@@ -37,7 +37,7 @@ overrides:
   # uniwind's metro peers are `*`; keep them on the Metro line Expo's metro-config ships (0.87.1),
   # and its optional @expo/metro-config peer on Expo's own copy (its transformer hands every JS file
   # to that worker). Bump together with expo; remove when uniwind narrows its peer ranges.
-  'uniwind>@expo/metro-config': 58.0.19
+  'uniwind>@expo/metro-config': 58.0.24
   'uniwind>metro': 0.87.1
   'uniwind>metro-cache': 0.87.1
   'uniwind>metro-transform-worker': 0.87.1
@@ -54,41 +54,8 @@ overrides:
 # for third-party versions the lockfile no longer resolves.
 minimumReleaseAgeExclude:
   - '@filen/*'
-  - '@expo/cli@58.1.17'
-  - '@expo/config-plugins@58.0.11'
-  - '@expo/config@58.0.9'
-  - '@expo/image-utils@0.12.6'
-  - '@expo/inline-modules@0.2.8'
-  - '@expo/local-build-cache-provider@58.0.9'
-  - '@expo/metro-config@58.0.19'
-  - '@expo/modules-macros-linux-arm64@0.27.1'
-  - '@expo/modules-macros-linux-x64@0.27.1'
-  - '@expo/modules-macros-win32-arm64@0.27.1'
-  - '@expo/modules-macros-win32-x64@0.27.1'
-  - '@expo/prebuild-config@58.0.17'
-  - '@expo/require-utils@58.0.5'
-  - '@expo/router-server@58.0.19'
-  - '@expo/ui@58.0.25'
-  - babel-preset-expo@58.0.22
-  - expo-asset@58.0.19
-  - expo-constants@58.0.14
-  - expo-file-system@58.0.13
-  - expo-font@58.0.11
   - expo-image-manipulator@58.0.16
-  - expo-image@58.0.18
-  - expo-linking@58.0.15
-  - expo-media-library@58.0.13
-  - expo-modules-autolinking@58.0.16
-  - expo-modules-cli@0.4.0
-  - expo-modules-core@58.0.28
-  - expo-modules-jsi@58.0.21
-  - expo-modules-macros@0.27.1
-  - expo-router@58.0.28
-  - expo-sharing@58.0.21
-  - expo-splash-screen@58.0.12
   - expo-system-ui@58.0.7
-  - expo-video@58.0.13
-  - expo@58.0.21
 minimumReleaseAgeExcludePrune: true
 
 allowBuilds:
@@ -117,8 +84,8 @@ patchedDependencies:
   # Drop once upstream fixes it.
   '@react-native-menu/menu@2.0.0': patches/@react-native-menu__menu@2.0.0.patch
   # applyInitialScrollAdjustment recomputed only part of the layout table, so a horizontal list with
-  # initialScrollIndex (the drive preview pager) opened on the wrong item. Held above the Expo pin (2.3.2).
-  # Drop once Shopify/flash-list#2307 is fixed.
+  # initialScrollIndex (the drive preview pager) opened on the wrong item. Drop once Shopify/flash-list#2307
+  # is fixed.
   '@shopify/flash-list@2.3.3': patches/@shopify__flash-list@2.3.3.patch
   # Passes cache_ram_mib and the context-checkpoint params to the self-built wasm (filen-web
   # scripts/wllama), capping a prompt cache that outgrew the heap. Drop once a wllama release exposes them.
@@ -138,28 +105,28 @@ patchedDependencies:
   electron-updater@6.8.12: patches/electron-updater@6.8.12.patch
   # A single AudioPlayer shows previous/next on the lock screen and notification and hands the presses to JS
   # (remoteNextTrack/remotePreviousTrack) for the app's own queue. Drop once expo-audio supports that.
-  expo-audio@58.0.10: patches/expo-audio@58.0.10.patch
+  expo-audio@58.0.12: patches/expo-audio@58.0.12.patch
   # iOS: onTasksExpired was guarded on a userInfo key its only poster never sets, so expiry never reached
   # JS. Drop once upstream fixes it.
-  expo-background-task@58.0.11: patches/expo-background-task@58.0.11.patch
+  expo-background-task@58.0.13: patches/expo-background-task@58.0.13.patch
   # Android: post-pick resolve and copy moved off the main thread (ANR on large or many files); a failed
   # launch no longer leaves pendingPromise set. Drop once upstream does both.
-  expo-document-picker@58.0.4: patches/expo-document-picker@58.0.4.patch
+  expo-document-picker@58.0.5: patches/expo-document-picker@58.0.5.patch
   # Percent-encodes the characters java.net.URI and NSURL reject raw ([]^|, control characters) in file
   # paths; patches build/, which Metro loads. Drop once upstream encodes them.
-  expo-file-system@58.0.13: patches/expo-file-system@58.0.13.patch
+  expo-file-system@58.0.15: patches/expo-file-system@58.0.15.patch
   # Android: Glide re-fires callbacks after the continuation resumed, and the second resume crashed;
   # guarded with isActive. Drop once upstream fixes it.
   expo-image-manipulator@58.0.16: patches/expo-image-manipulator@58.0.16.patch
   # iOS: drops the bundled libavif/dav1d coder, which aborts on some AVIF files in release builds, so ImageIO
   # decodes AVIF. Re-author on every bump; drop once the bundled coder is fixed.
-  expo-image@58.0.18: patches/expo-image@58.0.18.patch
+  expo-image@58.0.19: patches/expo-image@58.0.19.patch
   # Android: a stale pendingPromise no longer rejects every later share, and an incoming text/plain share
   # carrying a file in EXTRA_STREAM is kept. Drop once upstream fixes both.
-  expo-sharing@58.0.21: patches/expo-sharing@58.0.21.patch
+  expo-sharing@58.0.24: patches/expo-sharing@58.0.24.patch
   # Android: PiP-exit reparent crash, pause when the PiP window is closed, frame-rate strategy set on the
   # ExoPlayer builder ("Player is accessed on the wrong thread"). Drop once upstream fixes all three.
-  expo-video@58.0.13: patches/expo-video@58.0.13.patch
+  expo-video@58.0.14: patches/expo-video@58.0.14.patch
   # The .xls reader (filen-web converts .xls to .xlsx with it) gives a chart sheet no cells, skips an embedded
   # chart's substream inside a sheet, and finds a formula's string result past the shared, array or table formula
   # record before it. Drop each hunk once a hucre release does the same.
@@ -185,7 +152,7 @@ patchedDependencies:
   react-native-reorderable-list@0.18.2: patches/react-native-reorderable-list@0.18.2.patch
   # iOS 26 back-swipe and edge-pan recognizers delayed touch-down on pushed screens (a long press
   # became a tap); delaysTouchesBegan set to NO. Drop once upstream fixes it.
-  react-native-screens@4.30.0: patches/react-native-screens@4.30.0.patch
+  react-native-screens@4.30.1: patches/react-native-screens@4.30.1.patch
   # Android: a <marker orient> other than "auto" (auto-start-reverse, 45deg) threw in onDraw and crashed
   # the app; parsed per the SVG grammar. Drop once upstream fixes it.
   react-native-svg@15.16.0: patches/react-native-svg@15.16.0.patch

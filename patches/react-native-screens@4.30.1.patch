@@ -1,7 +1,8 @@
 diff --git a/ios/RNSScreenStack.mm b/ios/RNSScreenStack.mm
+index 5da11964f5932cb44e1131c44a2480803c0a62b5..6e6c57d2eb4626911bfad2f3b40236c88ddd4b52 100644
 --- a/ios/RNSScreenStack.mm
 +++ b/ios/RNSScreenStack.mm
-@@ -407,9 +407,12 @@
+@@ -407,9 +407,12 @@ - (void)reactAddControllerToClosestParent:(UIViewController *)controller
          [self addSubview:controller.view];
  #if !TARGET_OS_TV
          _controller.interactivePopGestureRecognizer.delegate = self;
@@ -14,7 +15,7 @@ diff --git a/ios/RNSScreenStack.mm b/ios/RNSScreenStack.mm
          }
  #endif // Check for iOS >= 26.0
  #endif
-@@ -947,17 +950,25 @@
+@@ -947,17 +950,25 @@ - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer
  #if !TARGET_OS_TV && !TARGET_OS_VISION
  - (void)setupGestureHandlers
  {

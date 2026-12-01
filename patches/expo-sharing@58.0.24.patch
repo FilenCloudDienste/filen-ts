@@ -1,5 +1,5 @@
 diff --git a/android/src/main/java/expo/modules/sharing/SharingModule.kt b/android/src/main/java/expo/modules/sharing/SharingModule.kt
-index 69ccba68e28af71a262c01bd54a202a7bd985909..3fbce27789789d3d146d73699fd19527b5d9ba85 100644
+index 471b34050e7e6859cd2432b3d4cc4f21bc8fb8da..a1efe6eff37b2cb36868e99b7862b91bdbd20e4a 100644
 --- a/android/src/main/java/expo/modules/sharing/SharingModule.kt
 +++ b/android/src/main/java/expo/modules/sharing/SharingModule.kt
 @@ -23,9 +23,11 @@ class SharingModule : Module() {
@@ -18,7 +18,7 @@ index 69ccba68e28af71a262c01bd54a202a7bd985909..3fbce27789789d3d146d73699fd19527
          val fileToShare = getLocalFileFoUrl(url)
          val contentUri = FileProvider.getUriForFile(
 diff --git a/android/src/main/java/expo/modules/sharing/dataParsers/ResolvingShareIntentDataParser.kt b/android/src/main/java/expo/modules/sharing/dataParsers/ResolvingShareIntentDataParser.kt
-index 0a4c92e4b6459632933027827a86a4ec994ce72f..33ed05d5db2b138b42e5030a1c338de4ff7699d0 100644
+index 252d3b94a923d167ce5695b6fa0ed08ddceac136..d6928118b8804a66ff36af9eb48c70969fa9cc4e 100644
 --- a/android/src/main/java/expo/modules/sharing/dataParsers/ResolvingShareIntentDataParser.kt
 +++ b/android/src/main/java/expo/modules/sharing/dataParsers/ResolvingShareIntentDataParser.kt
 @@ -25,11 +25,20 @@ class ResolvingShareIntentDataParser {
