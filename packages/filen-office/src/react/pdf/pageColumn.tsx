@@ -855,8 +855,8 @@ function PdfPageView({
 		}
 	}, [pdfjs, proxy, pageNumber, nearView, inView, sanitizeMathML])
 
-	// A zoom or a turn re-lays out the spans in place, once the steps pause as the canvas does (it measures every
-	// span again); meanwhile --total-scale-factor resizes them. The selection and the find highlights stay.
+	// A zoom or a turn updates the layer once the steps pause, as the canvas does: it records the scale and applies the
+	// rotation; the spans follow --total-scale-factor throughout. The selection and the find highlights stay.
 	useEffect(() => {
 		if (proxy === null || layerRef.current === null) return
 

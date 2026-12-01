@@ -45,11 +45,11 @@ describe("pdf.js assets", () => {
 		for (const name of fonts) expect(files).toContain(`standard_fonts/${name}`)
 	})
 
-	it("ship every packed character map and every licence", () => {
+	it("ship every packed character map and every licence but the scripting engine's", () => {
 		for (const name of readdirSync(join(PDFJS_DIR, "cmaps"))) expect(files).toContain(`cmaps/${name}`)
 
 		for (const dir of ["cmaps", "standard_fonts", "wasm", "iccs"]) {
-			for (const name of readdirSync(join(PDFJS_DIR, dir)).filter(entry => entry.startsWith("LICENSE"))) {
+			for (const name of readdirSync(join(PDFJS_DIR, dir)).filter(entry => entry.startsWith("LICENSE") && !entry.includes("QUICKJS"))) {
 				expect(files).toContain(`${dir}/${name}`)
 			}
 		}
@@ -68,7 +68,7 @@ describe("pdf.js assets", () => {
 	})
 
 	it("never ship the scripting engine", () => {
-		expect([...files].filter(file => file.includes("quickjs"))).toEqual([])
+		expect([...files].filter(file => file.toLowerCase().includes("quickjs"))).toEqual([])
 	})
 
 	it("serve each directory under the versioned base", async () => {

@@ -41,7 +41,8 @@ export function pdfjsAssetFiles(): string[] {
 		"LICENSE",
 		...listed("cmaps", name => name.endsWith(".bcmap") || isLicence(name)),
 		...listed("standard_fonts", name => name.endsWith(".pfb") || name.endsWith(".ttf") || isLicence(name)),
-		...listed("wasm", name => WASM_FILES.includes(name) || isLicence(name)),
+		// The scripting engine's licences stay with the engine, which is never shipped.
+		...listed("wasm", name => WASM_FILES.includes(name) || (isLicence(name) && !name.includes("QUICKJS"))),
 		...listed("iccs", name => ICC_FILES.includes(name) || isLicence(name))
 	]
 }

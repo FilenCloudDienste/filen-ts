@@ -1,4 +1,4 @@
-// The part of pdf.js (pdfjs-dist 6.4) the PDF viewer uses, typed structurally. The host passes its own pdf.js
+// The part of pdf.js (pdfjs-dist 6.5) the PDF viewer uses, typed structurally. The host passes its own pdf.js
 // module in: the browser build with a real worker on web, the legacy build with an in-thread worker in a
 // mobile WebView. This package never imports pdf.js, so neither build is bundled where the other is used,
 // and a host's module is checked against these shapes where it is passed.

@@ -125,7 +125,7 @@
 		"mime-types": "^3.0.2",
 		"music-metadata": "^12.2.3",
 		"path-browserify": "^1.0.1",
-		"pdfjs-dist": "6.4.299",
+		"pdfjs-dist": "6.5.438",
 		"pressto": "^0.7.0",
 		"quill": "^2.0.3",
 		"react": "19.3.0",
