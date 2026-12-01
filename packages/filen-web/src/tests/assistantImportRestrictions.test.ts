@@ -1,40 +1,70 @@
-import { describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { ESLint, type Linter } from "eslint"
-import tseslint from "typescript-eslint"
+import type { OxlintConfig } from "oxlint"
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../..", import.meta.url))
-const IMPORT_RULES = ["no-restricted-imports", "@typescript-eslint/no-restricted-imports", "no-restricted-syntax"]
+const IMPORT_RULES = ["eslint-js/no-restricted-imports", "eslint-js/no-restricted-imports-ts", "eslint-js/no-restricted-syntax"]
 
-// The rules as the real config resolves them for a file, run on their own over an untyped TS
-// fixture: the typed config would need the fixture inside the TS project.
-async function lintImports(file: string, source: string): Promise<string[]> {
-	const config = await new ESLint({ cwd: PACKAGE_ROOT }).calculateConfigForFile(file)
-	const rules: Linter.RulesRecord = {}
+let root = ""
+let rc = ""
 
-	for (const name of IMPORT_RULES) {
-		const rule = config?.rules?.[name]
+// The import rules of the real config, scopes and all, in a scratch directory: a fixture is linted at the path it
+// stands for without touching src/, and without the type-aware rest of the config.
+beforeAll(async () => {
+	const { default: config } = (await import(new URL("../../oxlint.config.ts", import.meta.url).href)) as { default: OxlintConfig }
 
-		if (rule !== undefined) {
-			rules[name] = rule
-		}
+	root = mkdtempSync(join(tmpdir(), "assistant-imports-"))
+	rc = JSON.stringify({
+		categories: { correctness: "off" },
+		jsPlugins: [{ name: "eslint-js", specifier: join(PACKAGE_ROOT, "oxlint.eslint-rules.mjs") }],
+		overrides: (config.overrides ?? []).map(override => ({
+			...override,
+			rules: Object.fromEntries(Object.entries(override.rules ?? {}).filter(([name]) => IMPORT_RULES.includes(name)))
+		}))
+	})
+})
+
+afterAll(() => {
+	rmSync(root, { recursive: true, force: true })
+})
+
+// Each source as `file` under a directory of its own (with its own copy of the config), all in one oxlint run.
+function lintEach(file: string, sources: readonly string[]): string[][] {
+	const batch = mkdtempSync(join(root, "batch-"))
+	const paths = sources.map((source, index) => {
+		const path = join(String(index), file)
+
+		mkdirSync(dirname(join(batch, path)), { recursive: true })
+		writeFileSync(join(batch, String(index), ".oxlintrc.json"), rc)
+		writeFileSync(join(batch, path), source)
+
+		return path
+	})
+	const run = spawnSync(process.execPath, [join(PACKAGE_ROOT, "node_modules/oxlint/bin/oxlint"), "-f", "json", ...paths], {
+		cwd: batch,
+		encoding: "utf8"
+	})
+	const { diagnostics } = JSON.parse(run.stdout) as {
+		diagnostics: { message: string; filename: string; labels: { span: { line: number; column: number } }[] }[]
 	}
 
-	const linter = new ESLint({
-		cwd: PACKAGE_ROOT,
-		overrideConfigFile: true,
-		overrideConfig: [
-			{
-				files: ["**/*.ts"],
-				languageOptions: { parser: tseslint.parser },
-				plugins: { "@typescript-eslint": tseslint.plugin },
-				rules
-			}
-		] as Linter.Config[]
-	})
-	const [result] = await linter.lintText(source, { filePath: "fixture.ts" })
+	rmSync(batch, { recursive: true, force: true })
 
-	return (result?.messages ?? []).map(message => message.message)
+	return paths.map(path =>
+		diagnostics
+			.filter(diagnostic => diagnostic.filename === path)
+			.map(diagnostic => ({ message: diagnostic.message, span: diagnostic.labels[0]?.span ?? { line: 0, column: 0 } }))
+			.sort((a, b) => a.span.line - b.span.line || a.span.column - b.span.column)
+			.map(diagnostic => diagnostic.message)
+	)
+}
+
+function lintImports(file: string, source: string): Promise<string[]> {
+	return Promise.resolve(lintEach(file, [source])[0] ?? [])
 }
 
 const FORBIDDEN = [
@@ -82,8 +112,8 @@ describe("assistant import restrictions", () => {
 			expect(messages).toHaveLength(44)
 			expect(messages.every(message => message.includes("irreversible or security-critical"))).toBe(true)
 
-			for (const line of FORBIDDEN) {
-				await expect(lintImports(file, line)).resolves.not.toEqual([])
+			for (const [index, lineMessages] of lintEach(file, FORBIDDEN).entries()) {
+				expect(lineMessages, FORBIDDEN[index]).not.toEqual([])
 			}
 		}
 	)
@@ -137,11 +167,9 @@ describe("assistant import restrictions", () => {
 				"const { desktop } = window"
 			]
 
-			for (const line of globals) {
-				const messages = await lintImports(file, line)
-
-				expect(messages, line).toHaveLength(1)
-				expect(messages[0], line).toContain("The desktop bridge is out of the assistant's reach.")
+			for (const [index, messages] of lintEach(file, globals).entries()) {
+				expect(messages, globals[index]).toHaveLength(1)
+				expect(messages[0], globals[index]).toContain("The desktop bridge is out of the assistant's reach.")
 			}
 
 			await expect(

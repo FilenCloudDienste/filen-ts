@@ -22,7 +22,7 @@
 	"scripts": {
 		"build:wasm": "node scripts/build-wasm.mjs",
 		"build:dictionaries": "node scripts/build-dictionaries.ts",
-		"typecheck": "node node_modules/typescript7/bin/tsc -p tsconfig.json && node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
+		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
 		"test": "vitest run",
 		"test:rust": "cargo test --manifest-path crate/Cargo.toml",
 		"test:miri": "cargo +nightly-2026-02-20 miri test --manifest-path crate/Cargo.toml --ignore-rust-version boundary::",
@@ -34,14 +34,11 @@
 	},
 	"license": "AGPLv3",
 	"devDependencies": {
-		"@eslint/js": "^10.0.1",
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
 		"oxlint": "1.96.0",
 		"prettier": "^3.10.1",
-		"typescript": "~6.0.3",
-		"typescript-eslint": "^8.74.0",
-		"typescript7": "npm:typescript@7.0.2",
+		"typescript": "7.0.2",
 		"vitest": "^5.1.2"
 	}
 }

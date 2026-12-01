@@ -46,7 +46,7 @@ function makeGuardedMethod(method: string): (...args: unknown[]) => unknown {
 // Guarded drop-in for expo-router's `router`. Identical to the real router except an identical
 // navigation repeated within NAV_DEDUPE_WINDOW_MS is dropped — so a double-tapped row pushes once and a
 // double-tapped back pops once, while distinct rapid navigation (push A then push B) is unaffected.
-// Import this everywhere instead of expo-router's router (enforced by ESLint no-restricted-imports).
+// Import this everywhere instead of expo-router's router (enforced by the lint config's no-restricted-imports).
 // The pure dedupe decision lives in navigationGuard.ts.
 export const router: typeof expoRouter = new Proxy(expoRouter, {
 	get(target, prop, receiver) {

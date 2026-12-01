@@ -5,7 +5,7 @@ import { EN_CATALOGS, type EnNamespace } from "@/lib/i18n/catalog"
 // Per-namespace key unions, derived from the same object that is registered as i18next's `resources`
 // below, so a union can never name a key the app does not actually ship. `Extract<..., string>`
 // (not `keyof … & string` — flagged as a redundant intersection by
-// @typescript-eslint/no-redundant-type-constituents for these literal-keyed objects; identical
+// typescript/no-redundant-type-constituents for these literal-keyed objects; identical
 // resulting type, matches the `Extract<>` idiom already used in @/stores/boot.ts) guards the same
 // way against a future non-string key.
 //

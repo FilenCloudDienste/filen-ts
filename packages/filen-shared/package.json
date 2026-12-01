@@ -60,10 +60,10 @@
 	},
 	"scripts": {
 		"typecheck": "pnpm run \"/^typecheck:/\"",
-		"typecheck:src": "node node_modules/typescript7/bin/tsc -p tsconfig.json",
-		"typecheck:test": "node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
-		"typecheck:dom": "node node_modules/typescript7/bin/tsc -p tsconfig.dom.json",
-		"typecheck:tooling": "node node_modules/typescript7/bin/tsc -p tsconfig.tooling.json",
+		"typecheck:src": "tsc -p tsconfig.json",
+		"typecheck:test": "tsc -p tsconfig.test.json",
+		"typecheck:dom": "tsc -p tsconfig.dom.json",
+		"typecheck:tooling": "tsc -p tsconfig.tooling.json",
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"lint": "oxlint src/ && prettier --check \"**/*.{ts,mjs}\"",
@@ -75,15 +75,12 @@
 	"license": "AGPLv3",
 	"devDependencies": {
 		"@csstools/css-tokenizer": "^4.0.3",
-		"@eslint/js": "^10.0.1",
 		"@types/node": "^24.19.4",
 		"eslint": "^10.16.0",
 		"happy-dom": "^21.0.4",
 		"oxlint": "1.96.0",
 		"prettier": "^3.10.1",
-		"typescript": "~6.0.3",
-		"typescript-eslint": "^8.74.0",
-		"typescript7": "npm:typescript@7.0.2",
+		"typescript": "7.0.2",
 		"vitest": "^5.1.2"
 	},
 	"dependencies": {

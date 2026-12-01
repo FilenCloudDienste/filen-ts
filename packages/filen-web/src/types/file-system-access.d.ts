@@ -31,6 +31,6 @@ interface SaveFilePickerOptions {
 interface Window {
 	// Optional: Chromium-only — isFsaAvailable() feature-detects this before ever calling it.
 	// Property-typed (not method-shorthand) so extracting it into a local const (saveDownload.ts's
-	// pickFsaTarget) doesn't trip @typescript-eslint/unbound-method — it never reads `this` anyway.
+	// pickFsaTarget) doesn't trip typescript/unbound-method — it never reads `this` anyway.
 	showSaveFilePicker?: (options?: SaveFilePickerOptions) => Promise<FileSystemFileHandle>
 }

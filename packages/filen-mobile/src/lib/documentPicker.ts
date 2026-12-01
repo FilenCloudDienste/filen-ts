@@ -7,7 +7,7 @@ import logger from "@/lib/logger"
 
 /**
  * The single entry point for picking documents. Nothing else may import expo-document-picker
- * directly (enforced by eslint.config.mjs), because the module has two footguns that are easy to
+ * directly (enforced by oxlint.config.mts), because the module has two footguns that are easy to
  * reintroduce at a new call site:
  *
  *  1. It has to be wrapped in `withSystemPresentation`, or the picker's own presentation trips the

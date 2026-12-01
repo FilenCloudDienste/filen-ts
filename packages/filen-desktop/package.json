@@ -20,7 +20,7 @@
 		"dist": "node scripts/dist.ts",
 		"lint": "oxlint && prettier --check \"**/*.ts\"",
 		"format": "prettier --write \"**/*.ts\"",
-		"typecheck": "node node_modules/typescript7/bin/tsc -b --noEmit",
+		"typecheck": "tsc -b --noEmit",
 		"test": "vitest run",
 		"verify": "pnpm run lint && pnpm run typecheck && pnpm run test"
 	},
@@ -29,7 +29,6 @@
 	},
 	"devDependencies": {
 		"@electron/osx-sign": "2.7.2",
-		"@eslint/js": "^10.0.1",
 		"@filen/assistant-eval": "workspace:*",
 		"@filen/assistant-node": "workspace:*",
 		"@filen/releases": "workspace:*",
@@ -46,7 +45,6 @@
 		"electron-updater": "6.8.12",
 		"esbuild": "^0.28.2",
 		"eslint": "^10.16.0",
-		"eslint-config-prettier": "^10.1.9",
 		"fflate": "^0.8.3",
 		"hash-wasm": "4.13.0",
 		"node-api-headers": "1.9.0",
@@ -55,9 +53,7 @@
 		"playwright-core": "1.65.1",
 		"prettier": "^3.10.1",
 		"reflect-metadata": "^0.2.2",
-		"typescript": "6.0.3",
-		"typescript-eslint": "^8.74.0",
-		"typescript7": "npm:typescript@7.0.2",
+		"typescript": "7.0.2",
 		"vitest": "^5.1.2"
 	}
 }
