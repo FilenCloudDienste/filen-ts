@@ -43,7 +43,7 @@ index 452e93f819eaeb5e6532a831255adc70d854df4b..2c737fc550f76dcf3d73e87168193626
          }
          const env = {
 diff --git a/out/AppUpdater.d.ts b/out/AppUpdater.d.ts
-index f453c1bb456a01522fabc07516e16477a276da64..16d5f02088fb52cddb2691156970bab9dbe26e91 100644
+index bd3f5972553e66ddfad6dec5eb228e53a748b0fb..538f6a7c388bbc3b09ca5498f9f975688b9c03bd 100644
 --- a/out/AppUpdater.d.ts
 +++ b/out/AppUpdater.d.ts
 @@ -167,6 +167,11 @@ export declare abstract class AppUpdater extends AppUpdater_base {
@@ -59,10 +59,10 @@ index f453c1bb456a01522fabc07516e16477a276da64..16d5f02088fb52cddb2691156970bab9
      checkForUpdatesAndNotify(downloadNotification?: DownloadNotification): Promise<UpdateCheckResult | null>;
      private static formatDownloadNotification;
 diff --git a/out/AppUpdater.js b/out/AppUpdater.js
-index 9c9a71674b19da4c3bb775712a969b35e548f62a..35f6a2a24aeb97de80436e92c400fa87b0236999 100644
+index a483ec5a34295d4da09a8afc0a0b14dfe10d441b..2934b3f5b7dd42332fbfc0ffe3bd9ba243d9ab96 100644
 --- a/out/AppUpdater.js
 +++ b/out/AppUpdater.js
-@@ -473,6 +473,14 @@ class AppUpdater extends events_1.EventEmitter {
+@@ -474,6 +474,14 @@ class AppUpdater extends events_1.EventEmitter {
          });
          return this.downloadPromise.then(toDownloadedFilesArray);
      }
@@ -220,20 +220,21 @@ index 6fb70b4275a59741d28aecc389c2736909130a3e..87dda653d0e912d92342d01db8463531
          });
          return true;
 diff --git a/out/electronHttpExecutor.d.ts b/out/electronHttpExecutor.d.ts
-index 97981c5c68ad136f49c6b0076d6b0f8d9412b2e3..98f5f9110f3fb21a701a5ffd6e0226f190de818d 100644
+index a468406f4df03d85812de0bc48044c1e892cd0f9..f1ebf99d014b119c310912f01da81c79ffcc5a08 100644
 --- a/out/electronHttpExecutor.d.ts
 +++ b/out/electronHttpExecutor.d.ts
-@@ -12,5 +12,8 @@ export declare class ElectronHttpExecutor extends HttpExecutor<Electron.ClientRe
+@@ -12,6 +12,9 @@ export declare class ElectronHttpExecutor extends HttpExecutor<Electron.ClientRe
      constructor(proxyLoginCallback?: ((authInfo: AuthInfo, callback: LoginCallback) => void) | undefined);
      download(url: URL, destination: string, options: DownloadOptions): Promise<string>;
      createRequest(options: any, callback: (response: any) => void): Electron.ClientRequest;
 +    private readonly inFlight;
 +    addErrorAndTimeoutHandlers(request: any, reject: (error: Error) => void, timeout?: number): void;
 +    abortRequests(): void;
-     protected addRedirectHandlers(request: ClientRequest, options: RequestOptions, reject: (error: Error) => void, redirectCount: number, handler: (options: RequestOptions) => void): void;
- }
+     /**
+      * A redirect aborts `request` and `handler` sends a new one to the target. Up to `maxRedirects` redirects are followed; `redirectCount`
+      * is the number already followed. A redirect to a protocol other than http(s) is rejected, and so is anything `handler` throws.
 diff --git a/out/electronHttpExecutor.js b/out/electronHttpExecutor.js
-index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..717db0a5105bc3db0a2979e42c39a657e3a16ba8 100644
+index b7013119d9623bcbd6c101bf11261c0716c9cce2..97cd7ffa91647ceb6ffc0432b8f99ffe314ed315 100644
 --- a/out/electronHttpExecutor.js
 +++ b/out/electronHttpExecutor.js
 @@ -14,6 +14,10 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {

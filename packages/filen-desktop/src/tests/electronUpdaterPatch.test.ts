@@ -11,7 +11,7 @@ import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.
 import { NsisUpdater } from "electron-updater/out/NsisUpdater.js"
 import { CancellationToken } from "electron-updater/out/types.js"
 
-// The patched electron-updater (patches/electron-updater@6.8.11.patch). The installers are shell scripts, so this runs
+// The patched electron-updater (patches/electron-updater@6.8.12.patch). The installers are shell scripts, so this runs
 // where they execute.
 const POSIX = process.platform !== "win32"
 
@@ -281,7 +281,7 @@ describe("ElectronHttpExecutor", () => {
 
 	it("fails a differential range request, which no token reaches", async () => {
 		const executor = new ElectronHttpExecutor()
-		// As DifferentialDownloader makes its range requests.
+		// As requestRange makes a differential download's range requests.
 		const range = new Promise((_resolve, reject) => {
 			const request = executor.createRequest({ headers: { range: "bytes=0-99" } }, () => undefined)
 

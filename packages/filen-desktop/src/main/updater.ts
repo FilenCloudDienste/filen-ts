@@ -80,7 +80,7 @@ export interface UpdaterEngine {
 	checkForUpdates(): Promise<Pick<UpdateCheckResult, "isUpdateAvailable" | "updateInfo" | "downloadPromise" | "cancellationToken"> | null>
 	// The download a check without autoDownload found.
 	downloadUpdate(cancellationToken?: CancellationToken): Promise<string[]>
-	// Fails and aborts every request in flight (patches/electron-updater@6.8.11.patch).
+	// Fails and aborts every request in flight (patches/electron-updater@6.8.12.patch).
 	abortRequests(): void
 	quitAndInstall(isSilent: boolean, isForceRunAfter: boolean): void
 }
@@ -428,7 +428,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 		// The watchdog ends the check at once, cancels its download through electron-updater's own token (the download's
 		// promise rejects and its partial file is removed), and fails every request the engine has in flight
-		// (patches/electron-updater@6.8.11.patch): the manifest's, which no token reaches, and a differential download's
+		// (patches/electron-updater@6.8.12.patch): the manifest's, which no token reaches, and a differential download's
 		// ranges. electron-updater hands a later check the pending check or download it still holds, so only a request
 		// that ends lets the next check start afresh.
 		const stalled = Promise.withResolvers<never>()
