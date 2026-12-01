@@ -1232,6 +1232,19 @@ export class TableLayout {
 	// Lays out one row (or the rest of a split row). DONE when it ended in the area; OVERFLOW when it moved
 	// (nothing kept) or split (continuing); SUSPEND when fonts must load first (nothing kept).
 	private layoutRow(area: Area, index: number, pool: BlockFlow[], header: boolean, continuing: boolean): FlowStatus {
+		const counted = this.engine.counted
+
+		counted.open()
+
+		try {
+			return this.layRow(area, index, pool, header, continuing)
+		} finally {
+			counted.close()
+		}
+	}
+
+	// layoutRow inside the row's count journal (CountJournal): what a row taken back counted, it counts again.
+	private layRow(area: Area, index: number, pool: BlockFlow[], header: boolean, continuing: boolean): FlowStatus {
 		const engine = this.engine
 		const info = this.info(index)
 		const page = area.page
@@ -1710,6 +1723,7 @@ export class TableLayout {
 	): void {
 		area.page.rollback(rowMark)
 		area.footnotes?.rollback(footnoteMark)
+		this.engine.counted.takeBack(this.engine.markers)
 
 		if (area.exclusions !== null) area.exclusions.count = exclusionMark
 

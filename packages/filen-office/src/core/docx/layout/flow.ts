@@ -28,7 +28,7 @@ import type { ListMarker, NumberingCounters } from "../numbering/counter"
 import type { PropsStore } from "../props/store"
 import type { FrameProps, ResolvedBorder, ResolvedParagraphBorders, ResolvedParagraphProps } from "../props/types"
 import type { CellFormat, ParagraphFormat, PropertyResolver } from "../styles/resolve"
-import { BuiltParagraph, ContentBuilder, FieldFlag, pageNumberText, type PageValues, type StoryContext } from "./content"
+import { BuiltParagraph, ContentBuilder, CountJournal, FieldFlag, pageNumberText, type PageValues, type StoryContext } from "./content"
 import { FieldKind, fieldInfo } from "./fields"
 import {
 	borderInset,
@@ -216,6 +216,7 @@ export class Engine {
 	// Automatic hyphenation (LayoutCompat.autoHyphenation, with patterns to load), or null.
 	readonly hyphenator: TextHyphenator | null
 	readonly markers = new Map<number, ListMarker | null>()
+	readonly counted = new CountJournal()
 	// Body content went onto the page drawn with stand-ins for fonts still loading (a table row that could not
 	// wait for them): the page is laid out again once they loaded. The paginator reads and clears it.
 	standIns = false
@@ -285,6 +286,7 @@ export class Engine {
 			showHidden: init.showHidden,
 			...(init.hidden === undefined ? {} : { hidden: init.hidden }),
 			markers: this.markers,
+			counted: this.counted,
 			recordMaps: init.recordMaps ?? false,
 			mapParagraph: init.mapParagraph,
 			memoKey: (part, item) => this.memoKey(part, item),

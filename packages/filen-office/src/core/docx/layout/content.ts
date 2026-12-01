@@ -3,7 +3,7 @@ import type { DocxModel } from "../model/document"
 import { BreakClear, BreakType, FieldCharType, Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
-import type { ListMarker, NumberingCounters } from "../numbering/counter"
+import type { CounterSnapshot, ListMarker, NumberingCounters } from "../numbering/counter"
 import { EMPTY_RUN } from "../props/parse"
 import type { PropsStore } from "../props/store"
 import type { ResolvedRunProps, RunProps } from "../props/types"
@@ -165,6 +165,8 @@ export interface ContentServices {
 	readonly hidden?: { seen: boolean }
 	// List markers already counted, by paragraph: a paragraph laid out again must not count twice.
 	readonly markers: Map<number, ListMarker | null>
+	// What the table rows being laid out counted, for a row taken back to count again.
+	readonly counted: CountJournal
 	// Record where each item's content lands in the paragraph text (editing maps positions through it).
 	readonly recordMaps: boolean
 	// Without recordMaps, the paragraphs whose maps are recorded anyway (those holding links).
@@ -175,6 +177,70 @@ export interface ContentServices {
 	readonly authors: (name: string | undefined) => number
 	// The time DATE and TIME fields show (LayoutOptions.date), read once per layout.
 	readonly now: Date
+}
+
+// The list markers counted while table rows are laid out, kept so that a row taken back (moved to the next page,
+// or waiting for fonts) counts them again when it is laid out again, in order: a cell that did not fit counted
+// none of its later paragraphs while the cells beside it counted theirs, so the row's numbers kept would follow
+// another order. Rows open inside one another (nested tables); each one, the keys of the markers counted since it
+// opened and the counters as they were before the first.
+export class CountJournal {
+	private readonly keys: number[] = []
+	// The counters a row counted with, as they were when the row first counted with them.
+	private readonly saved: (readonly [NumberingCounters, CounterSnapshot])[] = []
+	// Per open row, the lengths of keys and saved when it opened.
+	private readonly rows: number[] = []
+
+	// A row opens: what it counts from now on can be taken back.
+	open(): void {
+		this.rows.push(this.keys.length, this.saved.length)
+	}
+
+	// The row closes, kept or taken back; once no row is open nothing is kept.
+	close(): void {
+		this.rows.length -= 2
+
+		if (this.rows.length === 0) {
+			this.keys.length = 0
+			this.saved.length = 0
+		}
+	}
+
+	// `counters` is about to count `key` (undefined: a marker not kept, counted again whenever laid out).
+	counting(counters: NumberingCounters, key: number | undefined): void {
+		const rows = this.rows
+
+		if (rows.length === 0) return
+		if (key !== undefined) this.keys.push(key)
+
+		const saved = this.saved
+
+		for (let k = rows[rows.length - 1] ?? 0; k < saved.length; k++) if (saved[k]?.[0] === counters) return
+
+		saved.push([counters, counters.snapshot()])
+	}
+
+	// The innermost row is taken back: the markers it counted are forgotten and the counters it counted with
+	// go back to where they were before it.
+	takeBack(markers: Map<number, ListMarker | null>): void {
+		const rows = this.rows
+		const keys = this.keys
+		const saved = this.saved
+		const fromKey = rows[rows.length - 2] ?? 0
+		const fromSaved = rows[rows.length - 1] ?? 0
+
+		for (let k = fromKey; k < keys.length; k++) markers.delete(keys[k] ?? -1)
+
+		// Each counters' first state saved since the row opened is the one before it.
+		for (let k = saved.length - 1; k >= fromSaved; k--) {
+			const entry = saved[k]
+
+			if (entry !== undefined) entry[0].restore(entry[1])
+		}
+
+		keys.length = fromKey
+		saved.length = fromSaved
+	}
 }
 
 // A legacy check box's run properties at its own size (w:size), one object per run properties and size so
@@ -438,6 +504,7 @@ export class ContentBuilder {
 		const run = services.resolver.listMarker(format)
 
 		if (marker === undefined) {
+			services.counted.counting(story.counters, story.recount ? undefined : key)
 			marker = story.counters.next(numbering.numId, numbering.ilvl, run?.lang.latin) ?? null
 
 			if (!story.recount) services.markers.set(key, marker)

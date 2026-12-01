@@ -370,6 +370,53 @@ describe("number formats", () => {
 		expect(await markers(docx("", item("One") + item("Deux", "fr-FR") + item("Three")))).toEqual(["First:", "2:", "Third:"])
 	})
 
+	// The style's font loads only once a paragraph mark asks for it: the first cell stops before its last
+	// paragraph while the second cell counts its own, and the row is laid out again once the font is in.
+	it("numbers a row laid out again (waiting for a font) in document order", async () => {
+		const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+		const item = (text: string): string =>
+			`<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>${text === "" ? "" : `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`}</w:p>`
+		const table = (...cells: string[]): string =>
+			'<w:tbl><w:tblGrid><w:gridCol w:w="2864"/><w:gridCol w:w="2864"/></w:tblGrid>' +
+			`<w:tr>${cells.map(cell => `<w:tc>${cell}</w:tc>`).join("")}</w:tr></w:tbl>`
+		const bytes = buildDocx({
+			body:
+				table(
+					item("consectetur Kraków dolor Filen dolor consectetur Kraków dolor sit — sit naïve sit supercalifr") +
+						table(item("sum Filen  naïve dolor W s") + item("C"), item("D"))
+				) +
+				'<w:sectPr><w:pgSz w:w="8392" w:h="5954" w:orient="landscape"/><w:pgMar w:top="1797" w:right="1440" w:bottom="1797" w:left="1440" w:header="709" w:footer="709" w:gutter="0"/></w:sectPr>',
+			relationships: [
+				{ id: "rIdN", type: "numbering", target: "numbering.xml" },
+				{ id: "rIdS", type: "styles", target: "styles.xml" }
+			],
+			parts: [
+				{
+					name: "word/numbering.xml",
+					contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+					data:
+						`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="${W}"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">` +
+						'<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>' +
+						'</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>'
+				},
+				{
+					name: "word/styles.xml",
+					contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+					data:
+						`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr>` +
+						'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>' +
+						'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Liberation Sans" w:hAnsi="Liberation Sans"/></w:rPr></w:style></w:styles>'
+				}
+			]
+		})
+		const markers = pageDigest(await layOut(bytes))
+			.join("\n")
+			.split("\n")
+			.flatMap(line => /"(\d+\.)\\t(\w?)/.exec(line)?.slice(1).join(" ") ?? [])
+
+		expect(markers).toEqual(["1. c", "2. s", "3. C", "4. D"])
+	})
+
 	it("writes a field's \\* OrdText, CardText and DollarText in its language", () => {
 		expect(numberText(3, "ordText", "de-DE")).toBe("3")
 		expect(numberText(3, "cardText", "fr-FR")).toBe("3")
