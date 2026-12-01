@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { parseArgs } from "node:util"
 // Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
-import { MANIFEST_TOP_LINE, unquoteManifestScalar } from "../../filen-shared/src/manifestLines.ts"
+import { MANIFEST_TOP_LINE, manifestLines, unquoteManifestScalar } from "../../filen-shared/src/manifestLines.ts"
 import { canonicalStagingPercentage, parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"
 
@@ -56,8 +56,8 @@ function releaseFiles(dir: string): string[] {
 function manifestFields(text: string, manifest: string): { version: string | undefined; staging: string | undefined } {
 	const fields = new Map<string, string>()
 
-	for (const line of text.split("\n")) {
-		const match = MANIFEST_TOP_LINE.exec(line.endsWith("\r") ? line.slice(0, -1) : line)
+	for (const line of attempt(() => manifestLines(text, manifest))) {
+		const match = MANIFEST_TOP_LINE.exec(line)
 		const key = match?.[1]
 
 		if (key !== "version" && key !== "stagingPercentage") {
@@ -93,7 +93,8 @@ function newPointer(dir: string, version: string): string {
 			fail(`${manifest}: version ${JSON.stringify(fields.version ?? null)}, expected ${JSON.stringify(version)}`)
 		}
 
-		const value = attempt(() => parseStagingPercentage(fields.staging, manifest))
+		// Compared canonically: 100 and no key both mean a full rollout.
+		const value = attempt(() => canonicalStagingPercentage(parseStagingPercentage(fields.staging, manifest)))
 
 		if (staging !== undefined && value !== staging) {
 			fail(`the manifests disagree on stagingPercentage (${staging ?? "none"} and ${value ?? "none"} in ${manifest})`)
@@ -102,9 +103,9 @@ function newPointer(dir: string, version: string): string {
 		staging = value
 	}
 
-	const canonical = attempt(() => canonicalStagingPercentage(staging ?? null))
-
-	return attempt(() => serializePointer(canonical === null ? { version } : { version, stagingPercentage: canonical }))
+	return attempt(() =>
+		serializePointer(staging === null || staging === undefined ? { version } : { version, stagingPercentage: staging })
+	)
 }
 
 // The live pointer's version; null for an empty file or one that does not parse as a pointer.

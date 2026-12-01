@@ -115,6 +115,26 @@ describe("uploadPlan pointer", () => {
 		expect(result.stdout).toBe('{"version":"4.0.1"}\n')
 	})
 
+	it("takes a staging of 100 and no key as the same full rollout", () => {
+		release({}, { win: 100 })
+
+		const result = pointer("")
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1"}\n')
+	})
+
+	it("refuses a CRLF manifest as the feed scripts do", () => {
+		release()
+		writeFileSync(path.join(dir, "latest.yml"), manifest("4.0.1").replaceAll("\n", "\r\n"))
+
+		const result = pointer("")
+
+		expect(result.status).toBe(1)
+		expect(result.stdout).toBe("")
+		expect(result.stderr).toContain("::error::latest.yml: unexpected line ending")
+	})
+
 	it("refuses manifests that disagree on staging", () => {
 		release({}, { win: 10, mac: 50 })
 

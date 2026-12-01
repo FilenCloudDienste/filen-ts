@@ -3,13 +3,13 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { MANIFEST_TOP_LINE as topLine, unquoteManifestScalar as unquote } from "../../filen-shared/src/manifestLines.ts"
+import { MANIFEST_TOP_LINE as topLine, manifestLines, unquoteManifestScalar as unquote } from "../../filen-shared/src/manifestLines.ts"
 import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
 // `files` list of flat maps. Only that shape is read, so anything else fails parsing instead of being skipped. Lines
-// end in `\n` only (js-yaml's dump); a CRLF manifest is not electron-builder output and fails on the trailing `\r`.
+// end in `\n` only (js-yaml's dump); a CRLF manifest is not electron-builder output and fails (manifestLines).
 
 export interface FeedFile {
 	url: string
@@ -64,7 +64,7 @@ export function parseFeed(text: string, manifest: string): Feed {
 	const files: FeedFile[] = []
 	let entry: Map<string, string> | null = null
 
-	for (const line of text.split("\n")) {
+	for (const line of manifestLines(text, manifest)) {
 		if (line.trim() === "") {
 			continue
 		}
