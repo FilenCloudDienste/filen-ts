@@ -6,11 +6,11 @@ Agent-facing notes (packaging internals, the 3.x migration, signing order) are i
 
 ## Requirements
 
-| Tool    | Version                                                                                         |
-| ------- | ----------------------------------------------------------------------------------------------- |
-| Node    | >= 24                                                                                           |
-| pnpm    | >= 12                                                                                           |
-| macOS   | Xcode and the Rust toolchain `filen-rs` pins, for the File Provider (see [Building](#building)) |
+| Tool    | Version                                                                                                                                                                                       |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node    | >= 24                                                                                                                                                                                         |
+| pnpm    | >= 12                                                                                                                                                                                         |
+| macOS   | Xcode and the Rust toolchain `filen-rs` pins, for the File Provider (see [Building](#building))                                                                                               |
 | Windows | The Rust toolchain `filen-rs` pins, cmake, clang, meson, ninja, nasm (x64) and LLVM's clang-cl with an aarch64 Rust toolchain (arm64), for the Cloud Files helper (see [Building](#building)) |
 
 ## Development
@@ -60,6 +60,8 @@ Uninstalling (never an update) removes Filen in File Explorer for every Windows 
 ## Release
 
 A `filen-desktop@<version>` tag matching `package.json`'s version runs [`release-desktop.yml`](../../.github/workflows/release-desktop.yml): signed builds for every platform, end-to-end install and update tests ([`desktop-e2e.yml`](../../.github/workflows/desktop-e2e.yml), also nightly), then the update feed. [`build-desktop.yml`](../../.github/workflows/build-desktop.yml) packs an unsigned Linux build on every change.
+
+A release publishes to two places: the GitHub release (every artifact plus `SHA256SUMS`) and the update feed on Cloudflare R2, served at releases.filen.io. [`scripts/uploadFeed.sh`](scripts/uploadFeed.sh) is the feed's only upload path: it stores the version under `desktop/releases/<version>/`, checks it against `SHA256SUMS`, and writes the `desktop/current.json` pointer last; `desktop/latest/<artifact>` redirects to the pointed version's copy. [`rollout-desktop.yml`](../../.github/workflows/rollout-desktop.yml) stages or pauses the live version, or rolls back or promotes to another version stored on R2, by rewriting only that pointer; every mode reads the version's manifests from R2, never from the GitHub release. Installs that already downloaded a version the feed no longer offers drop it at their next hourly check.
 
 ## Layout
 
