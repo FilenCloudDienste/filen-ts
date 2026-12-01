@@ -164,8 +164,9 @@ describe("references typed in the cell", () => {
 		editor.scrollLeft = 90
 		fireEvent.scroll(editor)
 
+		// A style serializes a zero second translation away.
 		expect((document.querySelector(".fo-sheet-editor-backdrop")?.firstElementChild as HTMLElement).style.transform).toBe(
-			"translate(-90px, 0px)"
+			"translate(-90px)"
 		)
 	})
 

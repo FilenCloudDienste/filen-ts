@@ -40,7 +40,8 @@ describe("EditSlider", () => {
 
 		expect(screen.getByText("8")).toBeTruthy()
 		expect(screen.queryByText("+8")).toBeNull()
-		expect(Number.parseFloat(mark?.style.left ?? "")).toBeCloseTo((6 / 28) * 100, 5)
+		// A style serializes a percentage to six significant digits, as browsers do.
+		expect(Number.parseFloat(mark?.style.left ?? "")).toBeCloseTo((6 / 28) * 100, 3)
 	})
 
 	it("signs a value on a slider centred on 0, marked in the middle", () => {

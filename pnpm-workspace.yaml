@@ -34,6 +34,9 @@ overrides:
   # 'BasicConstraints'"), so the whole tree shares one. Drop once the @peculiar packages agree on their own.
   '@peculiar/asn1-schema': 2.11.1
   '@react-native/metro-config': 0.88.1
+  # pdf.js renders in browsers and WebViews only. Its optional Node canvas would also be linked as jsdom 31's optional
+  # peer and load a native canvas into every web jsdom test.
+  'pdfjs-dist>@napi-rs/canvas': '-'
   # uniwind's metro peers are `*`; keep them on the Metro line Expo's metro-config ships (0.87.1),
   # and its optional @expo/metro-config peer on Expo's own copy (its transformer hands every JS file
   # to that worker). Bump together with expo; remove when uniwind narrows its peer ranges.
