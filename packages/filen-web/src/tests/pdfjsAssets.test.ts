@@ -49,7 +49,9 @@ describe("pdf.js assets", () => {
 		for (const name of readdirSync(join(PDFJS_DIR, "cmaps"))) expect(files).toContain(`cmaps/${name}`)
 
 		for (const dir of ["cmaps", "standard_fonts", "wasm", "iccs"]) {
-			for (const name of readdirSync(join(PDFJS_DIR, dir)).filter(entry => entry.startsWith("LICENSE") && !entry.includes("QUICKJS"))) {
+			for (const name of readdirSync(join(PDFJS_DIR, dir)).filter(
+				entry => entry.startsWith("LICENSE") && !entry.includes("QUICKJS")
+			)) {
 				expect(files).toContain(`${dir}/${name}`)
 			}
 		}
