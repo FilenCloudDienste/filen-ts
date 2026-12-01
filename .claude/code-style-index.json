@@ -1,23 +1,23 @@
 {
 	"_meta": {
 		"created": "2026-03-02",
-		"updated": "2026-10-30",
+		"updated": "2026-12-01",
 		"note": "Covers all packages: filen-mobile, filen-web, filen-desktop, filen-shared, filen-office, filen-spellcheck, filen-assistant-eval, filen-releases. Every rule is read from the configs below or observed in the code. Edit only to fix a rule the code contradicts.",
 		"configSources": [
-			".prettierrc",
-			"packages/filen-web/.prettierrc",
-			"packages/filen-desktop/.prettierrc",
-			"packages/filen-web/.prettierignore",
-			"packages/filen-desktop/.prettierignore",
+			".oxfmtrc.json",
+			"packages/filen-web/.oxfmtrc.json",
+			"packages/filen-desktop/.oxfmtrc.json",
 			".editorconfig",
-			"packages/filen-mobile/eslint.config.mjs",
-			"packages/filen-shared/eslint.config.mjs",
-			"packages/filen-office/eslint.config.mjs",
-			"packages/filen-spellcheck/eslint.config.mjs",
-			"packages/filen-assistant-eval/eslint.config.mjs",
-			"packages/filen-web/eslint.config.js",
-			"packages/filen-desktop/eslint.config.js",
-			"packages/filen-releases/eslint.config.js"
+			"packages/filen-mobile/oxlint.config.mts",
+			"packages/filen-shared/oxlint.config.ts",
+			"packages/filen-office/oxlint.config.ts",
+			"packages/filen-spellcheck/oxlint.config.ts",
+			"packages/filen-encoding-detect/oxlint.config.ts",
+			"packages/filen-assistant-eval/oxlint.config.ts",
+			"packages/filen-assistant-node/oxlint.config.ts",
+			"packages/filen-web/oxlint.config.ts",
+			"packages/filen-desktop/oxlint.config.ts",
+			"packages/filen-releases/oxlint.config.ts"
 		]
 	},
 	"indentation": {
@@ -50,23 +50,26 @@
 	"singleAttributePerLine": true,
 	"printWidth": 140,
 	"endOfLine": "lf",
-	"prettier": {
+	"formatter": {
+		"tool": "oxfmt (pnpm run format in any package; pnpm run lint checks it)",
 		"configs": {
-			".prettierrc": "Root config; applies to filen-mobile, filen-shared, filen-office, filen-spellcheck, filen-assistant-eval and filen-releases (none has its own)",
-			"packages/filen-web/.prettierrc": "Root options plus prettier-plugin-tailwindcss (sorts classes in className and in cn()/cva() calls; stylesheet src/index.css)",
-			"packages/filen-desktop/.prettierrc": "Root options minus the JSX-only ones (singleAttributePerLine, bracketSameLine, jsxSingleQuote); same output for .ts, and desktop has no .tsx"
+			".oxfmtrc.json": "Root config; applies to every package without its own (filen-mobile, filen-shared, filen-office, filen-spellcheck, filen-encoding-detect, filen-assistant-eval, filen-assistant-node, filen-releases)",
+			"packages/filen-web/.oxfmtrc.json": "Root options plus Tailwind class sorting (sortTailwindcss: className and cn()/cva() calls; stylesheet src/index.css) and the ignore patterns",
+			"packages/filen-desktop/.oxfmtrc.json": "Root options minus the JSX-only ones (singleAttributePerLine, bracketSameLine, jsxSingleQuote; same output for .ts, and desktop has no .tsx) plus the ignore patterns"
 		},
 		"checkedByLint": {
-			"filen-web": "**/*.{ts,tsx}",
+			"filen-web": "**/*.{ts,tsx} and e2e/perf/*.json",
 			"filen-desktop": "**/*.ts",
 			"filen-office": "src/**/*.{ts,tsx,css}",
+			"filen-shared": "**/*.{ts,mjs}",
 			"filen-spellcheck": "{src,scripts}/**/*.{ts,mjs}",
+			"filen-encoding-detect": "{src,scripts}/**/*.{ts,mjs}",
 			"filen-assistant-eval": "src/**/*.ts and models.json",
+			"filen-assistant-node": "src/**/*.ts",
 			"filen-releases": "**/*.ts",
-			"filen-mobile": "not checked by lint; format with the root .prettierrc",
-			"filen-shared": "not checked by lint; format with the root .prettierrc"
+			"filen-mobile": "not checked by lint; its format script formats with the root .oxfmtrc.json"
 		},
-		"eslintConfigPrettier": "filen-web, filen-desktop and filen-releases end their ESLint config with eslint-config-prettier, so prettier alone owns formatting there"
+		"lintAndFormat": "oxlint only lints; no lint rule touches formatting"
 	},
 	"packageManager": "pnpm",
 	"typescript": {
@@ -80,7 +83,7 @@
 		"groupOrder": "none enforced",
 		"groupSeparator": "none",
 		"notes": [
-			"filen-mobile and filen-web: relative imports (./foo) are FORBIDDEN by ESLint; always use @/ aliases",
+			"filen-mobile and filen-web: relative imports (./foo) are FORBIDDEN by lint; always use @/ aliases",
 			"filen-desktop, filen-office, filen-spellcheck, filen-assistant-eval and filen-releases: relative imports, no alias; filen-shared: './' siblings only",
 			"Import specifiers carry no file extension",
 			"No blank line between external and @/ imports (web lists externals first; mobile interleaves). Match the file being edited",
@@ -112,13 +115,14 @@
 		"todo": "// TODO: ",
 		"block": "/* */"
 	},
-	"eslint": {
+	"lint": {
 		"eqeqeq": true,
 		"noDuplicateImports": true,
 		"unusedVarsIgnorePrefix": "_",
-		"quotesRule": "filen-mobile, filen-shared and filen-assistant-eval: quotes double; filen-office and filen-spellcheck: double with avoidEscape; filen-web and filen-desktop: left to prettier",
-		"presets": "filen-web: typescript-eslint strictTypeChecked + stylisticTypeChecked (type-aware). Every other package: @eslint/js recommended + typescript-eslint recommended (filen-mobile also expo, react, react-hooks, @tanstack/query)",
-		"reactCompiler": "enabled in filen-mobile (app.config.ts experiments.reactCompiler) and filen-web (babel-plugin-react-compiler in vite.config.ts); react-hooks compiler rules are on in both"
+		"quotesRule": "filen-mobile and filen-assistant-*: quotes double; filen-office, filen-shared, filen-spellcheck and filen-encoding-detect: double with avoidEscape; filen-web and filen-desktop: left to oxfmt (eslint-js/quotes, ESLint's own rule run by oxlint)",
+		"presets": "The rule sets of filen-web: typescript-eslint strictTypeChecked + stylisticTypeChecked (type-aware, through oxlint-tsgolint) + react-hooks + react-refresh. Every other package: @eslint/js recommended + typescript-eslint recommended (filen-mobile also eslint-config-expo, react, react-hooks, @tanstack/query). Each oxlint.config.* lists them rule by rule",
+		"reactCompiler": "enabled in filen-mobile (app.config.ts experiments.reactCompiler) and filen-web (babel-plugin-react-compiler in vite.config.ts); react-hooks compiler rules are on in both",
+		"ruleNames": "oxlint names: core rules bare, typescript/<rule>, react/<rule>, import/<rule>; rules run as the original ESLint rule through oxlint's JS plugins: eslint-js/<rule> (ESLint core: no-restricted-syntax, no-restricted-imports(-ts), quotes, no-useless-assignment, no-unsafe-optional-chaining), react-hooks-js/<rule>, and in filen-mobile react-js/, import-js/, expo/, tanstack-query/. Disable comments use these names"
 	},
 	"perPackage": {
 		"filen-mobile": {
@@ -127,7 +131,7 @@
 			"framework": "React Native + Expo",
 			"storePattern": "useCameraUpload.store.ts — named export + default export, Zustand create()",
 			"queryPattern": "useX.query.ts — named fetchData + named useXQuery + named xQueryUpdate + default export",
-			"lint": "eslint --max-warnings 0 --report-unused-disable-directives; src/tests is ignored by ESLint",
+			"lint": "oxlint --max-warnings 0 --report-unused-disable-directives; src/tests, scripts/ and plugins/ are ignored by lint",
 			"restrictions": [
 				"Relative imports forbidden (pattern '.*'); use @/ (src/) or @/modules/* (modules/)",
 				"Import router from @/lib/router, never router/useRouter from expo-router (src/lib/router.ts is the exception)",
@@ -145,7 +149,7 @@
 			"framework": "React + Vite",
 			"nonNull": "no-non-null-assertion AND non-nullable-type-assertion-style are both on, so neither '!' nor a bare null-stripping 'x as T' passes. Narrow with a guard (if (x === undefined) throw/return/continue); for hot bounds-checked indexing use a local throwing at<T>(arr, i) helper, as in packages/filen-shared/src/driveSortEngine.ts",
 			"tsconfig": "verbatimModuleSyntax, exactOptionalPropertyTypes, noUncheckedIndexedAccess on",
-			"lint": "typescript-eslint strictTypeChecked + stylisticTypeChecked; prettier --check is part of pnpm run lint",
+			"lint": "oxlint (type-aware); oxfmt --check is part of pnpm run lint",
 			"restrictions": [
 				"No dynamic import() in app code (only '@/e2e-hooks'); no React.lazy, lazy routes or import.meta.glob: one bundle",
 				"mediabunny only in src/workers/remux.worker.ts and src/workers/remux/** (and tests)",
@@ -157,7 +161,7 @@
 			"relativeImports": "allowed (no path alias)",
 			"framework": "Electron",
 			"tsconfig": "verbatimModuleSyntax, exactOptionalPropertyTypes, noUncheckedIndexedAccess on",
-			"lint": "typescript-eslint recommended + eslint-config-prettier; prettier --check is part of pnpm run lint",
+			"lint": "oxlint; oxfmt --check is part of pnpm run lint",
 			"restrictions": [
 				"@filen/sdk-rs: type imports only; runtime values come from the loaded addon",
 				"src/preload/** may not import node:* or ../main/* (sandboxed preload)",
@@ -201,7 +205,7 @@
 			"relativeImports": "allowed",
 			"framework": "Cloudflare Worker serving the release bucket (src/) plus plain-Node release scripts (scripts/)",
 			"tsconfig": "verbatimModuleSyntax, exactOptionalPropertyTypes, noUncheckedIndexedAccess on",
-			"lint": "typescript-eslint recommended + eslint-config-prettier; prettier --check is part of pnpm run lint",
+			"lint": "oxlint; oxfmt --check is part of pnpm run lint",
 			"restrictions": ["src/** (except src/tests) runs in the Workers runtime: no node:* imports"],
 			"testFiles": "src/tests/**/*.test.ts (vitest, node environment)"
 		},

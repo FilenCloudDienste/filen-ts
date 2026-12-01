@@ -18,7 +18,7 @@ Read(file_path: "$CLAUDE_PROJECT_DIR/.claude/code-style-index.json")
 
 The index contains all formatting rules: indentation, quotes, semicolons, trailing commas, bracket spacing, import ordering, empty-line patterns, JSX formatting, and per-package overrides.
 
-If the index is missing, read the formatter configs (`.prettierrc`, `.editorconfig`, `eslint.config.*`) and a few sibling files instead.
+If the index is missing, read the formatter configs (`.oxfmtrc.json`, `.editorconfig`, `oxlint.config.*`) and a few sibling files instead.
 
 ## Step 2: Apply Exactly
 

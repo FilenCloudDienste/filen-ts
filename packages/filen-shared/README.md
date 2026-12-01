@@ -20,7 +20,7 @@ The entry points are the `exports` map in `package.json`; `src/index.ts` is the 
 
 ## Rules
 
-- Platform-free: everything outside `src/tooling/` runs on Hermes, in the browser and in Node, so it imports no Node, React, React Native or Expo module. `src/dom/` may use DOM types. ESLint enforces this.
+- Platform-free: everything outside `src/tooling/` runs on Hermes, in the browser and in Node, so it imports no Node, React, React Native or Expo module. `src/dom/` may use DOM types. oxlint enforces this.
 - Relative imports stay inside the package (`./`, never `../` out of it), and nothing in `src` imports the package's own barrel.
 - Networking, crypto and auth belong to the Rust SDK (`@filen/sdk-rs`), not here.
 
@@ -30,6 +30,7 @@ Install once at the repo root (`pnpm install`); these run from this directory.
 
 | Command              | Description                                                                   |
 | -------------------- | ----------------------------------------------------------------------------- |
-| `pnpm run lint`      | ESLint                                                                        |
+| `pnpm run lint`      | oxlint plus an oxfmt format check                                             |
 | `pnpm run typecheck` | Type-check the library, the tests, the DOM helpers and the tooling separately |
 | `pnpm test`          | Run the unit tests (Vitest, `src/**/*.test.ts`)                               |
+| `pnpm run format`    | Format the package with oxfmt                                                 |

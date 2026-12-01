@@ -31,7 +31,7 @@ The goal is production-grade maintainability: code the team can confidently chan
 5. **Types are part of the API.** Narrowing types is fine. Widening types or weakening generics is a behavior change.
 6. **Don't fight the codebase — mine it first.** Before writing anything new (function, hook, type, util, constant, component, error message, fetch wrapper, validator), search for similar existing patterns and use them. Match the project's naming, file organization, error handling, and conventions — if the project uses `interface`, you use `interface`. If a similar pattern exists and yours would diverge, either align to it or flag the divergence for discussion. Never introduce a parallel implementation; a second pattern is duplication (Principle 10). Read 2–3 nearby files before proposing new code.
 7. **One concern per pass.** Don't mix renames with structural changes with type tightening. Stage them.
-8. **ESLint rules are gospel.** Configured rules exist for reasons specific to this project — obey them. Never add `eslint-disable` / `eslint-disable-next-line` comments to bypass a rule; fix the underlying issue. Lint failures block the pass.
+8. **Lint rules (oxlint) are gospel.** Configured rules exist for reasons specific to this project — obey them. Never add `eslint-disable` / `oxlint-disable` (or `-next-line`) comments to bypass a rule; fix the underlying issue. Lint failures block the pass.
 9. **Trust the React Compiler — manual memoization is a last resort.** React Compiler 1.0 went stable in October 2025 and is enabled by default in Expo SDK 54+ templates, Next.js 16+, and the official Vite starter. First verify whether the project has it enabled (check `babel.config`, `vite.config`, Next.js config, `app.json`, or the build setup). When it's enabled: don't add `memo` / `useMemo` / `useCallback`, and proactively remove existing ones. The **only** valid reasons to keep or add manual memoization are: (a) a lint rule (the `eslint-plugin-react-hooks` recommended preset now includes Compiler-powered diagnostics) explicitly requires it, (b) profiler measurement proves it's load-bearing, or (c) the project genuinely can't enable Compiler (rare in 2026 — `babel-plugin-react-compiler` works on bare React Native too). When Compiler isn't enabled: still strip obviously cargo-culted memoization (primitives, identity-stable values, single-use callbacks passed to non-memoized children), but leave the rest alone. If you can't determine the Compiler's status, stop and ask.
 10. **DRY aggressively — centralize at the lowest common ancestor.** Two duplicate sites are enough; don't wait for a third. Extract a single source of truth: shared functions, types, constants, hooks, validators. Place it at the lowest common ancestor of its consumers. Duplicated logic across modules is two bugs waiting to diverge.
 11. **One component per file (max two).** Default to one component per file. A second component is acceptable only when it's small, internal (not exported from the file), and tightly coupled to the primary — such that extracting it would harm readability. Three or more components in a file is always a refactor. Co-located hooks, types, constants, and utility functions are fine and don't count toward this limit.
@@ -230,9 +230,9 @@ Dead code is a maintainability tax that grows. Unused files inflate navigation a
 
 **Detection — tools first, then grep:** Check `package.json` for `knip`, `ts-prune`, `depcheck`, `unimported`, or `eslint-plugin-unused-imports`. If present, run them and treat findings as **high confidence**. If not, fall back to manual `Grep`/`Glob` across the entire repo (including non-source files: configs, MD docs, native build files) and report findings with **medium confidence**. Don't suggest installing a new tool unless the user asks.
 
-**Safe to fix (ESLint-caught, behavior-safe):**
+**Safe to fix (lint-caught, behavior-safe):**
 
-- **[P1]** Unused local variables (`@typescript-eslint/no-unused-vars`)
+- **[P1]** Unused local variables (`no-unused-vars`)
 - **[P1]** Unused imports (`unused-imports/no-unused-imports` or equivalent)
 - **[P1]** Unused function parameters when the project has `noUnusedParameters` enabled (otherwise leave: removing changes function arity, which is visible via `Function.prototype.length`)
 - **[P1]** Commented-out blocks of code with no explanation of why they're retained (overlaps with General)
@@ -437,7 +437,7 @@ Report each with: **file (if applicable), the friction it causes, and a suggeste
 - **[P1]** Stale comments — comments that contradict the current code or describe behavior that no longer exists. Update if the _why_ is still relevant; remove if clearly obsolete. **Preserve** comments that include a ticket reference, ownership/author info, or historical context (these may matter externally even if they look stale).
 - **[P1]** Hard-to-follow code (non-obvious algorithms, subtle invariants, deliberate workarounds for bugs/quirks) with no explanatory comment — add a brief comment explaining **why** (not what). Critical rule: only add a comment when you have understood the code well enough to write a real _why_. If you can't figure out the why, **flag it for the team** instead of guessing — a wrong comment is worse than no comment.
 - **[P2]** Inconsistent naming (mixing `isFoo`/`hasFoo`/`fooEnabled` in one file)
-- **[P2]** Style inconsistency that ESLint/Prettier don't catch but the codebase has a clear majority pattern for — event-handler naming (`handleClick` vs `onClick` vs `clickHandler`), file/folder casing (`PascalCase` vs `kebab-case`), import grouping/ordering, default vs named exports, prop destructuring style (`function C({ a, b })` vs `function C(props)`), arrow vs function declarations for components. Match the prevailing pattern in the surrounding files; do not impose a global rewrite — flag widespread inconsistency as a Follow-up.
+- **[P2]** Style inconsistency that the linter and formatter don't catch but the codebase has a clear majority pattern for — event-handler naming (`handleClick` vs `onClick` vs `clickHandler`), file/folder casing (`PascalCase` vs `kebab-case`), import grouping/ordering, default vs named exports, prop destructuring style (`function C({ a, b })` vs `function C(props)`), arrow vs function declarations for components. Match the prevailing pattern in the surrounding files; do not impose a global rewrite — flag widespread inconsistency as a Follow-up.
 - **[P2]** Comments explaining _what_ instead of _why_
 - **[P2]** Misleading names (`getUser` that mutates, `isValid` that fetches) — overlaps with DX section
 
@@ -495,7 +495,7 @@ For each refactor pass, produce the sections below. **Omit empty sections** — 
 - **Never** rewrite working code purely on stylistic preference if it matches project conventions.
 - **Never** change test snapshots unless you have validated the new output is correct.
 - **Never** reformat unrelated code (let the formatter handle that on its own pass).
-- **Never** add `eslint-disable` / `eslint-disable-next-line` comments to bypass a rule. Fix the underlying issue or stop and ask.
+- **Never** add `eslint-disable` / `oxlint-disable` (or `-next-line`) comments to bypass a rule. Fix the underlying issue or stop and ask.
 - **Write tests for genuine coverage gaps you discover** — characterization tests around units you refactored, regression tests for fixed bugs, coverage for previously-untested public exports. Match the project's existing test idioms (Principle 6). **Do not** invent product requirements: when behavior is ambiguous, when new test infrastructure would be required, or when the gap is in a module outside the refactor scope, flag for the user instead of guessing. Never encode "this is what the code currently does" as a test if the current behavior looks buggy — flag the bug per the Bugs section first.
 - **Never** delete a test unless the duplication is _strict_ (same setup, same input, same assertions) — and even then, list every removed test in the report so the user can verify intent.
 - **Never** "fix" a failing test by weakening its assertion — if a test fails, that's a behavior question for the user.
@@ -523,7 +523,7 @@ Halt and ask the user when:
 - The fix needs a new dependency
 - Two smells are in tension (e.g., DRY vs explicitness) and the project's stance is unclear
 - The codebase uses an unusual pattern that may be intentional (framework requirement, codegen target, perf hack, vendor compatibility, regulatory)
-- An ESLint rule appears to require disabling to proceed
+- A lint rule appears to require disabling to proceed
 - You can't determine whether the React Compiler is enabled (don't strip manual memoization until you've confirmed)
 - You can't determine the JS engine for an RN project (skip the Hermes section until you've confirmed)
 - An RN project appears to be on the Legacy Architecture and an upgrade past RN 0.82 is implied (this is a major migration, not a refactor — surface as a project-level decision)

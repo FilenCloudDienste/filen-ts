@@ -52,7 +52,8 @@ Uninstalling (never an update) removes Filen in File Explorer for every Windows 
 
 | Command              | Description                                         |
 | -------------------- | --------------------------------------------------- |
-| `pnpm run lint`      | ESLint plus a Prettier format check                 |
+| `pnpm run lint`      | oxlint plus an oxfmt format check                   |
+| `pnpm run format`    | Format the package with oxfmt                       |
 | `pnpm run typecheck` | `tsc -b --noEmit` over the solution `tsconfig.json` |
 | `pnpm test`          | Unit tests (Vitest, `src/tests/*.test.ts`)          |
 | `pnpm run verify`    | All three, as CI runs them                          |

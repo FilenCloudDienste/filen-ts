@@ -5,7 +5,8 @@ All server communication, encryption and auth go through the Rust SDK (`@filen/s
 
 ## Commands
 
-- `pnpm run verify` = `lint` (eslint, max-warnings 0) → `typecheck` (`typecheck.mjs`) → `test` (vitest). Check exit codes.
+- `pnpm run verify` = `lint` (oxlint, max-warnings 0) → `typecheck` (`typecheck.mjs`: TypeScript 7 through the `typescript7` alias, node_modules diagnostics dropped; `typescript` stays 6 for ts-node, which loads `app.config.ts`) → `test` (vitest). Check exit codes.
+- `pnpm run format` formats with oxfmt (root `.oxfmtrc.json`); lint does not check formatting here.
 - `pnpm run start` (Metro, cache cleared), `pnpm run ios` / `pnpm run android` (plus `:device`, `:release` variants). No Expo Go, no EAS.
 - `pnpm run prebuild:clean` regenerates `ios/` and `android/` (builds the provider Rust crates; slow). `pnpm run clean` = `.expo/`; `pnpm run superclean` (`clean.ts --deep`) also wipes DerivedData and `~/.gradle/`.
 - Ask before running a native build or prebuild.
@@ -65,14 +66,14 @@ A feature contains as needed: `screens/` · `components/` · `hooks/` · `querie
 - **Project decisions override the generic Expo skills**: no Expo Go, no EAS; icons from `@expo/vector-icons`; no expo-blur (crashes Android nested in its BlurTargetView); storage via `src/lib/sqlite.ts` kv + `src/lib/secureStore.ts`; no reanimated `entering`/`exiting` inside FlashList rows.
 - Style: no semicolons, double quotes, tabs, no trailing commas; avoid non-null `!` (convention, not lint-enforced).
 
-### ESLint guardrails (`eslint.config.mjs`)
+### Lint guardrails (`oxlint.config.mts`)
 
 - Store hooks need a selector: a bare `useXStore()` is an error.
 - Navigation via `import { router } from "@/lib/router"` (dedupes double-fired navigation); never `router`/`useRouter` from expo-router.
 - Document picking via `@/lib/documentPicker`; never `expo-document-picker` directly.
 - No `crypto.randomUUID` (Hermes lacks it; use expo-crypto).
 - No `export *` inside `src/features/`. Files under `src/routes/` may not import feature `store`/`queries` (`_layout.tsx` and `+native-intent.ts` exempt).
-- `react-hooks/preserve-manual-memoization` and `react-hooks/hooks` are errors (React Compiler is on).
+- `react-hooks-js/preserve-manual-memoization` and `react-hooks-js/hooks` are errors (React Compiler is on).
 - Ignored: `plugins/`, `scripts/`, `src/tests/`, native dirs and the submodules, so `typecheck` is the only static gate there.
 
 ### i18n

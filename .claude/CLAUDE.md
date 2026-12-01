@@ -35,5 +35,6 @@ The Rust SDK is the backbone of all Filen apps. It handles everything below the 
 ## Verifying changes
 
 - Before calling code done, run the package's own scripts; they are what CI runs: `pnpm run lint`, `pnpm run typecheck`, `pnpm test`. `pnpm run verify` runs all three in filen-mobile, filen-desktop and at the repo root (recursive); the other packages have the three scripts only. Check exit codes, not output.
-- Never run a bare `tsc --noEmit` in filen-web or filen-desktop: their `tsconfig.json` is a solution file (`files: []` plus references) and checks nothing. Their `typecheck` is `tsc -b --noEmit`, and their `lint` includes `prettier --check`.
-- Fix root causes; no `eslint-disable` or `@ts-ignore`.
+- `lint` is oxlint (config in each package's `oxlint.config.ts`, `.mts` in filen-mobile) plus `oxfmt --check` (filen-mobile: oxlint only); `pnpm run format` formats a package with oxfmt (`.oxfmtrc.json`: root, filen-web, filen-desktop). Rules oxlint has no port of run as the original ESLint rule through its JS plugins, under `eslint-js/`, `react-hooks-js/` and similar names; a disable comment uses that name.
+- `typecheck` is TypeScript 7 (`tsc`; in filen-mobile and filen-office, where `typescript` is still 6 for tools that load its JS API, the `typescript7` alias). Never run a bare `tsc --noEmit` in filen-web or filen-desktop: their `tsconfig.json` is a solution file (`files: []` plus references) and checks nothing. Their `typecheck` is `tsc -b --noEmit` (incremental).
+- Fix root causes; no `eslint-disable`/`oxlint-disable` comments or `@ts-ignore`.

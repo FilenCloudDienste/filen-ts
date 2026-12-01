@@ -17,7 +17,7 @@ These files change only by agreement. Everything else in the engine is written a
 | Hosts: worker server and client, in-thread host, encryption                    | `dom/sheet/**`   | `SheetHost`                          |
 | Grid: tile cache, windowing, selection                                         | `react/sheet/**` | `SheetSessionApi`, `SheetTile`       |
 
-Core stays DOM-free and Hermes-safe (the eslint core rules). The in-thread host runs the same session code on the calling thread and passes `Slicing` so that long work yields.
+Core stays DOM-free and Hermes-safe (the lint rules for `src/core`). The in-thread host runs the same session code on the calling thread and passes `Slicing` so that long work yields.
 
 ## Protocol rules
 

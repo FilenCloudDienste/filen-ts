@@ -131,8 +131,9 @@ Never start Metro with `CI=1` (or any `CI` set): Expo then disables file watchin
 
 ```bash
 pnpm run verify   # lint + typecheck + tests, in that order
-pnpm run lint     # eslint, max-warnings 0
-pnpm run typecheck  # incremental tsc --noEmit, node_modules diagnostics dropped (typecheck.mjs)
+pnpm run lint     # oxlint, max-warnings 0
+pnpm run typecheck  # incremental TypeScript 7 tsc --noEmit, node_modules diagnostics dropped (typecheck.mjs)
+pnpm run format   # oxfmt (not checked by lint)
 pnpm run test     # vitest run
 ```
 

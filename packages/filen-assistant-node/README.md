@@ -10,6 +10,7 @@ Node only: never import it from the web app or `@filen/shared`. The desktop app 
 
 | Command              | What it does                                              |
 | -------------------- | --------------------------------------------------------- |
-| `pnpm run lint`      | eslint, then prettier                                     |
+| `pnpm run lint`      | oxlint, then an oxfmt format check                        |
+| `pnpm run format`    | Format the package with oxfmt                             |
 | `pnpm run typecheck` | `tsc -p tsconfig.json`                                    |
 | `pnpm test`          | vitest (`src/tests`): the history mapping, with no model |

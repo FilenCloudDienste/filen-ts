@@ -20,9 +20,9 @@ Install once at the repo root (`pnpm install`); these run from this directory.
 | `pnpm run preview`         | Serve the production build locally                                                            |
 | `pnpm run test`            | Run the unit tests (Vitest)                                                                   |
 | `pnpm run test:e2e`        | Run the end-to-end tests (Playwright)                                                         |
-| `pnpm run lint`            | ESLint plus a Prettier format check                                                           |
+| `pnpm run lint`            | oxlint (type-aware) plus an oxfmt format check                                                |
 | `pnpm run typecheck`       | Type-check without emitting                                                                   |
-| `pnpm run format`          | Format the source with Prettier                                                               |
+| `pnpm run format`          | Format the source with oxfmt                                                                  |
 | `pnpm run gen:error-kinds` | Regenerate the SDK `ErrorKind` list after an sdk-rs bump changes it (CI fails on a stale one) |
 | `pnpm run translate-i18n`  | Translate the English catalog (`src/locales/en`); run by `.github/workflows/i18n-web.yml`     |
 
