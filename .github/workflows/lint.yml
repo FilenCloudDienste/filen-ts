@@ -17,6 +17,7 @@ on:
       - 'pnpm-workspace.yaml'
       - 'patches/**'
       - 'package.json'
+      - '.oxfmtrc.json'
       - '.github/workflows/lint.yml'
 
   pull_request:
@@ -33,6 +34,7 @@ on:
       - 'pnpm-workspace.yaml'
       - 'patches/**'
       - 'package.json'
+      - '.oxfmtrc.json'
       - '.github/workflows/lint.yml'
 
 concurrency:
@@ -83,6 +85,7 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+              - '.oxfmtrc.json'
             filen-desktop:
               - '.github/workflows/lint.yml'
               - 'packages/filen-desktop/**'
@@ -100,6 +103,7 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+              - '.oxfmtrc.json'
             filen-spellcheck:
               - '.github/workflows/lint.yml'
               - 'packages/filen-spellcheck/**'
@@ -107,6 +111,7 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+              - '.oxfmtrc.json'
             filen-encoding-detect:
               - '.github/workflows/lint.yml'
               - 'packages/filen-encoding-detect/**'
@@ -114,6 +119,7 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+              - '.oxfmtrc.json'
             filen-releases:
               - '.github/workflows/lint.yml'
               - 'packages/filen-releases/**'
@@ -122,6 +128,7 @@ jobs:
               - 'pnpm-workspace.yaml'
               - 'patches/**'
               - 'package.json'
+              - '.oxfmtrc.json'
 
   lint-web:
     needs: changes
