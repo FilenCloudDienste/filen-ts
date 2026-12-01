@@ -110,14 +110,27 @@ describe("React Compiler coverage", () => {
 		).toBe(true)
 	})
 
-	it("compiles useListingOpen, DriveRow and DriveTile, so a listing scroll step reuses each cell's menu subtree", () => {
-		// DirectoryListing itself opts out ("use no memo"); only its module-level open hook must compile.
-		const listing = compile("src/features/drive/components/directoryListing.tsx")
+	it("compiles DirectoryListing, useListingOpen, DriveRow and DriveTile, so a listing scroll step reuses each cell's menu subtree", () => {
+		const { events: listing, code } = compileWithCode("src/features/drive/components/directoryListing.tsx")
 
-		expect(listing.filter(event => event.kind !== "CompileSuccess" && event.kind !== "CompileSkip")).toEqual([])
+		expect(listing.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		// The rows the virtualized lists get stay the same object across a selection change or a scroll step.
 		expect(
-			listing.some(event => event.kind === "CompileSuccess" && event.fnName === "useListingOpen" && (event.memoSlots ?? 0) > 0)
-		).toBe(true)
+			unguardedCalls(code, "DirectoryListing", [
+				"filterSharedInByBlocked(",
+				"filterDriveItemsByLocalSearch(",
+				"resolveListingDisplayItems(",
+				"reconcileSelectedItems(",
+				"cachedItemLocations(",
+				"listingSlideshowSource("
+			])
+		).toEqual([])
+
+		for (const fnName of ["DirectoryListing", "useListingOpen"]) {
+			expect(listing.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
+				true
+			)
+		}
 
 		for (const [file, fnName] of [
 			["src/features/drive/components/driveRow.tsx", "DriveRow"],
@@ -130,6 +143,15 @@ describe("React Compiler coverage", () => {
 				true
 			)
 		}
+	})
+
+	// A new key function makes the engine re-lay every row: the list's is kept until the items change, and the thumbnail
+	// ranker (read as a slot frees) keeps its identity across scrolls.
+	it("compiles useDriveVirtualizer, keeping its key function and thumbnail ranker across renders", () => {
+		const { events, code } = compileWithCode("src/features/drive/hooks/useDriveVirtualizer.ts")
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(unguardedCalls(code, "useDriveVirtualizer", ["driveRowKey(", "rowRank("])).toEqual([])
 	})
 
 	it("compiles useDriveListboxNav, so a listing render reuses its row keys and hands rows stable handlers", () => {
@@ -322,12 +344,19 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	it("compiles the Offline section's listbox and rows, leaving only its rows layer to the virtualizer", () => {
+	it("compiles the Offline section's listbox, its rows layer and rows", () => {
 		const events = compile("src/features/offline/components/offlineEntryList.tsx")
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 
-		for (const fnName of ["OfflineEntryList", "OfflineListbox", "OfflineRow", "OfflineRowMenuItems", "OfflineStatus"]) {
+		for (const fnName of [
+			"OfflineEntryList",
+			"OfflineListbox",
+			"OfflineRowsLayer",
+			"OfflineRow",
+			"OfflineRowMenuItems",
+			"OfflineStatus"
+		]) {
 			expect(
 				events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0),
 				fnName
@@ -335,10 +364,13 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	it("compiles a public directory's browser, rows and listbox, leaving only BrowseList to the virtualizer", () => {
+	it("compiles a public directory's browser, list, rows and listbox", () => {
 		const list = compile("src/features/publicLinks/components/browseList.tsx")
 
-		expect(list.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(list.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(list.some(event => event.kind === "CompileSuccess" && event.fnName === "BrowseList" && (event.memoSlots ?? 0) > 0)).toBe(
+			true
+		)
 
 		for (const [file, fnName] of [
 			["src/features/publicLinks/components/directoryBrowser.tsx", "DirectoryBrowser"],
@@ -534,15 +566,14 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	// useVirtualizer opts its host out, so the sidebar tree's window lives in DirectoryTreeRows: a scroll render must
-	// not re-flatten the open levels, and must skip every row it did not move.
-	it("compiles the directory tree and its rows, leaving only DirectoryTreeRows to the virtualizer", () => {
+	// The sidebar tree's window lives in DirectoryTreeRows: a scroll render must not re-flatten the open levels, and must
+	// skip every row it did not move.
+	it("compiles the directory tree, its window and its rows", () => {
 		const { events, code } = compileWithCode("src/features/drive/components/directoryTree.tsx")
 
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
-		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === "DirectoryTreeRows")).toBe(false)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 
-		for (const fnName of ["DirectoryTree", "DirectoryTreeNode", "DirectoryTreeChevron"]) {
+		for (const fnName of ["DirectoryTree", "DirectoryTreeRows", "DirectoryTreeNode", "DirectoryTreeChevron"]) {
 			expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(
 				true
 			)
@@ -966,6 +997,28 @@ describe("React Compiler coverage of virtualized lists", () => {
 
 	it.each(hosts)("compiles every function in %s", { timeout: 60_000 }, path => {
 		expect(compile(path).filter(event => event.kind !== "CompileSuccess")).toEqual([])
+	})
+
+	// A new key, size or range function makes the engine re-lay or re-range every row: each one passed to
+	// useVirtualList must come from a memo slot, not be written inline into the call on every render.
+	it.each(hosts)("keeps %s's row functions across renders", { timeout: 60_000 }, path => {
+		const lines = compileWithCode(path).code.split("\n")
+		// Functions a compiled body builds outside any memo block, so anew on every render.
+		const unguarded = new Set(lines.flatMap(line => /^ {2}const ([\w$]+) = (?:\(|[\w$]+ =>|function)/.exec(line)?.slice(1, 2) ?? []))
+		const fresh: string[] = []
+
+		// The options' names are the engine's own; the compiler writes them inline into the call or into the memoized
+		// object it passes.
+		for (const line of lines) {
+			const option = /^\s*(?:getItemKey|estimateSize|rangeExtractor|measureElement)\b(?:\s*:\s*(.*?))?,?$/.exec(line)
+			const value = option === null ? null : (option[1] ?? line.trim().replace(/,$/, ""))
+
+			if (value !== null && (/^(?:\(|[\w$]+ =>|function)/.test(value) || unguarded.has(value))) {
+				fresh.push(line.trim())
+			}
+		}
+
+		expect(fresh).toEqual([])
 	})
 })
 

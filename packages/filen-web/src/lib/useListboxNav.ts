@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent, type MouseEvent } from "react"
-import { type Virtualizer } from "@tanstack/react-virtual"
+import { type Virtualizer } from "@/lib/virtualList"
 import {
 	clampListboxIndex,
 	isPlainClickDeselect,

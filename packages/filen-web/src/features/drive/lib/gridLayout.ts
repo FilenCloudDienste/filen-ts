@@ -1,6 +1,6 @@
 import { type DriveViewMode } from "@/features/drive/lib/preferences"
 
-// The listing's row/tile geometry, shared between useDriveVirtualizer (react-virtual's estimateSize)
+// The listing's row/tile geometry, shared between useDriveVirtualizer (the virtualized lists' estimateSize)
 // and the thumbnail bounded cache's capacity math (thumbnailUrlCache.ts) — one source so the two can
 // never drift apart. TILE_WIDTH is DriveTile's own fixed w-44 pin (justify-self-center rather than
 // stretching), and TILE_ROW_HEIGHT is derived from the square face + label lines built on top of it.

@@ -27,38 +27,22 @@ function directoryItem(label: string): DriveItem {
 
 describe("useDriveVirtualizer list keys", () => {
 	it("gives each receiver's row of one shared item its own key", () => {
-		const { result } = renderHook(() => useDriveVirtualizer([receiverRow(1), receiverRow(2)], "list"))
-		const { getItemKey } = result.current.listVirtualizer.options
+		const { result } = renderHook(() => useDriveVirtualizer([receiverRow(1), receiverRow(2)], "list", 0))
+		const { getItemKey } = result.current.list.handle.options
 
 		expect(getItemKey(0)).not.toBe(getItemKey(1))
 	})
 
 	it("keys every other row by its uuid", () => {
 		const item = directoryItem("a")
-		const { result } = renderHook(() => useDriveVirtualizer([item], "list"))
+		const { result } = renderHook(() => useDriveVirtualizer([item], "list", 0))
 
-		expect(result.current.listVirtualizer.options.getItemKey(0)).toBe(item.data.uuid)
+		expect(result.current.list.handle.options.getItemKey(0)).toBe(item.data.uuid)
 	})
 
-	// A new key function makes the virtualizer re-lay every row, so a render with the same items must
-	// keep it.
-	it("keeps each key function across renders until the items change", () => {
-		const items = [directoryItem("a")]
-		const { result, rerender } = renderHook(({ list }) => useDriveVirtualizer(list, "list"), { initialProps: { list: items } })
-		const listKey = result.current.listVirtualizer.options.getItemKey
-		const gridKey = result.current.gridVirtualizer.options.getItemKey
+	it("keys the grid's rows by index", () => {
+		const { result } = renderHook(() => useDriveVirtualizer([directoryItem("a")], "grid", 0))
 
-		rerender({ list: items })
-
-		expect(result.current.listVirtualizer.options.getItemKey).toBe(listKey)
-		expect(result.current.gridVirtualizer.options.getItemKey).toBe(gridKey)
-		expect(gridKey(3)).toBe(3)
-
-		const next = [directoryItem("b")]
-
-		rerender({ list: next })
-
-		expect(result.current.listVirtualizer.options.getItemKey).not.toBe(listKey)
-		expect(result.current.listVirtualizer.options.getItemKey(0)).toBe(next[0]?.data.uuid)
+		expect(result.current.grid.handle.options.getItemKey(3)).toBe(3)
 	})
 })

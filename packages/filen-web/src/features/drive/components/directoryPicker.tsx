@@ -1,7 +1,7 @@
 import { Fragment, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import type { UseQueryResult } from "@tanstack/react-query"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, FolderOpenIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { asErrorDTO } from "@/lib/sdk/errors"
@@ -12,7 +12,6 @@ import { PendingState } from "@/components/pendingState"
 import { EmptyMessage, NoResultsMessage } from "@/components/emptyMessage"
 import { SURFACE_RING } from "@/components/ui/surface"
 import { LIST_DIALOG_BODY_CLASS } from "@/components/dialogs/listDialog"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 // Shared UI of the in-dialog drive pickers (move/copy, photos root, chat attach, playlist tracks); their
 // state lives in hooks/useDirectoryPicker.ts, their new-directory row in hooks/usePickerNewDirectory.tsx. Row gating and
@@ -161,7 +160,7 @@ export function PickerListShell({ listingQuery, noResults, filteredOutMessage, c
 	)
 }
 
-// Its own component: useVirtualizer opts its host out of the React Compiler, and a scroll render reaches only this.
+// Its own component, so a scroll render reaches only this.
 function PickerRows({
 	scrollElement,
 	count,
@@ -176,12 +175,9 @@ function PickerRows({
 	// The pinned row above the list: the rows start below it, and it holds the top padding already.
 	leadingHeight: number
 }) {
-	"use no memo"
-
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => PICKER_ROW_HEIGHT,
 		paddingStart: leadingHeight > 0 ? 0 : PICKER_LIST_PADDING,
 		scrollMargin: leadingHeight,
@@ -193,9 +189,9 @@ function PickerRows({
 	return (
 		<ul
 			className="relative w-full shrink-0"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: list.totalSize }}
 		>
-			{virtualizer.getVirtualItems().map(row => (
+			{list.virtualItems.map(row => (
 				<li
 					key={row.key}
 					className="absolute top-0 right-2 left-2"

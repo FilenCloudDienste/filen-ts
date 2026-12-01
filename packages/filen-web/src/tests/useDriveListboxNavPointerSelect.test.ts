@@ -43,7 +43,7 @@ const first = item("a")
 const items = [first, item("b"), item("c")]
 
 function renderNav(listItems: DriveItem[] = items, onOpen: (index: number) => void = vi.fn()) {
-	const virtualizer = { scrollToIndex: vi.fn() } as unknown as DriveVirtualizer["activeVirtualizer"]
+	const virtualizer = { scrollToIndex: vi.fn() } as unknown as DriveVirtualizer["active"]["handle"]
 	const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 
 	return renderHook(() =>

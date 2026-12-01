@@ -24,7 +24,7 @@ interface UseDriveListboxNavParams {
 	items: DriveItem[]
 	viewMode: DriveViewMode
 	columns: number
-	virtualizer: DriveVirtualizer["activeVirtualizer"]
+	virtualizer: DriveVirtualizer["active"]["handle"]
 	itemRefs: DriveVirtualizer["itemRefs"]
 	// A fresh directory/variant must never inherit the previous one's selection or cursor — keyed on
 	// [variant, splat] so both a remount and an in-place param change (deeper nav within drive.$.tsx)

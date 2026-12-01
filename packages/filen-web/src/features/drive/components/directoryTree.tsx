@@ -1,15 +1,8 @@
-import {
-	memo,
-	useCallback,
-	useEffect,
-	useEffectEvent,
-	useLayoutEffect,
-	useRef,
-	useState,
-	type KeyboardEvent as ReactKeyboardEvent
-} from "react"
+import { memo, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { ChevronRightIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { isImeKeydown } from "@filen/shared/keymap"
@@ -40,7 +33,6 @@ import { typeAheadBuffering, typeAheadCharacter, typeAheadIndex } from "@/featur
 import { TREE_EXPAND_SPRING } from "@/features/drive/lib/springLoad"
 import { useDriveClipboardStore } from "@/features/drive/store/useDriveClipboardStore"
 import { hasCommandModifier } from "@/lib/rowKeys"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { Spinner } from "@/components/ui/spinner"
 
 // The drive sidebar's directory tree below its Cloud Drive root row, which the owning surface renders itself and
@@ -200,8 +192,8 @@ interface DirectoryTreeRowsProps {
 	scrollElement: HTMLElement | null
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range change while
-// scrolling; split out so DirectoryTree and each row still compile, and those renders stay here.
+// Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
+// stay here rather than reaching DirectoryTree.
 function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: DirectoryTreeRowsProps) {
 	const { t } = useTranslation("drive")
 	const { rows } = flat
@@ -217,19 +209,46 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 	const focusedIndex = focusKey === null ? -1 : (flat.indexByUuid.get(focusKey) ?? -1)
 	const tabStop = focusedIndex !== -1 ? focusedIndex : activeIndex !== -1 ? activeIndex : rows[0]?.kind === "node" ? 0 : -1
 
+	// Measured again whenever anything in the scroll area changes size, which moves the tree's top.
 	useLayoutEffect(() => {
 		if (scrollElement === null || treeElement === null) {
 			return
 		}
 
-		setScrollMargin(treeElement.getBoundingClientRect().top - scrollElement.getBoundingClientRect().top + scrollElement.scrollTop)
+		const scroller = scrollElement
+		const tree = treeElement
+
+		function measure(): void {
+			setScrollMargin(tree.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop)
+		}
+
+		measure()
+
+		if (typeof ResizeObserver === "undefined") {
+			return
+		}
+
+		const observer = new ResizeObserver(measure)
+
+		for (const child of scroller.children) {
+			observer.observe(child)
+		}
+
+		return () => {
+			observer.disconnect()
+		}
 	}, [scrollElement, treeElement])
 
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): a new function re-lays or
-	// re-ranges every row, so each changes with what it reads and nothing else. The Tab stop stays mounted wherever
-	// the window is, so Tab always reaches the tree.
-	const rangeExtractor = useCallback(
-		(range: Range) => {
+	const virtualList = useVirtualList({
+		count: rows.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_HEIGHT,
+		gap: ROW_GAP,
+		overscan: OVERSCAN,
+		scrollMargin,
+		getItemKey: index => rows[index]?.key ?? index,
+		// The Tab stop stays mounted wherever the window is, so Tab always reaches the tree.
+		rangeExtractor: range => {
 			const indexes = defaultRangeExtractor(range)
 
 			if (tabStop === -1 || indexes.includes(tabStop)) {
@@ -237,21 +256,7 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 			}
 
 			return tabStop < (indexes[0] ?? 0) ? [tabStop, ...indexes] : [...indexes, tabStop]
-		},
-		[tabStop]
-	)
-	const getItemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows])
-
-	const virtualizer = useVirtualizer({
-		count: rows.length,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize: () => ROW_HEIGHT,
-		gap: ROW_GAP,
-		overscan: OVERSCAN,
-		scrollMargin,
-		getItemKey,
-		rangeExtractor
+		}
 	})
 
 	// The current directory's row is scrolled into view when it becomes another one (a navigation, or the row first
@@ -259,7 +264,7 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 	// for), not when the tree merely changes around it.
 	const activeKey = rows[activeIndex]?.key
 	const revealActive = useEffectEvent(() => {
-		virtualizer.scrollToIndex(activeIndex)
+		virtualList.handle.scrollToIndex(activeIndex)
 	})
 
 	useEffect(() => {
@@ -267,18 +272,6 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 			revealActive()
 		}
 	}, [activeKey, scrollElement])
-
-	function focusRow(list: HTMLElement, index: number, framesLeft: number): void {
-		const row = list.querySelector<HTMLElement>(`[role="treeitem"][data-index="${String(index)}"]`)
-
-		if (row !== null) {
-			row.focus()
-		} else if (framesLeft > 0) {
-			requestAnimationFrame(() => {
-				focusRow(list, index, framesLeft - 1)
-			})
-		}
-	}
 
 	function moveFocus(list: HTMLElement, index: number): void {
 		const row = rows[index]
@@ -288,8 +281,8 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 		}
 
 		setFocusKey(row.key)
-		virtualizer.scrollToIndex(index)
-		focusRow(list, index, FOCUS_FRAMES)
+		virtualList.handle.scrollToIndex(index)
+		focusWhenMounted(() => list.querySelector<HTMLElement>(`[role="treeitem"][data-index="${String(index)}"]`), FOCUS_FRAMES)
 	}
 
 	function runAction(list: HTMLElement, action: TreeKeyAction): void {
@@ -361,9 +354,9 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 			aria-label={t("driveTreeLabel")}
 			onKeyDown={handleKeyDown}
 			className="relative w-full"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: virtualList.totalSize }}
 		>
-			{virtualizer.getVirtualItems().map(item => {
+			{virtualList.virtualItems.map(item => {
 				const row = rows[item.index]
 
 				if (row === undefined) {
@@ -458,8 +451,8 @@ interface DirectoryTreeNodeProps {
 	onFocusKey: (key: string) => void
 }
 
-// Memoized: DirectoryTreeRows runs the virtualizer, which opts it out of the React Compiler and re-renders it on every
-// range change while scrolling; its props hold still then, so only a row whose own props changed renders again.
+// Memoized: DirectoryTreeRows re-renders on every range change while scrolling and redraws its window; a row's props
+// hold still then, so only a row whose own props changed renders again.
 const DirectoryTreeNode = memo(function DirectoryTreeNode({ rows, row, index, top, tabbable, tree, onFocusKey }: DirectoryTreeNodeProps) {
 	const path = treeRowPath(rows, index)
 	const active = arraysEqual(path, tree.activePath)

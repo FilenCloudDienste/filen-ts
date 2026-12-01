@@ -32,7 +32,7 @@ function item(label: string): DriveItem {
 function stubVirtualizer() {
 	const scrollToIndex = vi.fn()
 
-	return { scrollToIndex, virtualizer: { scrollToIndex } as unknown as DriveVirtualizer["activeVirtualizer"] }
+	return { scrollToIndex, virtualizer: { scrollToIndex } as unknown as DriveVirtualizer["active"]["handle"] }
 }
 
 describe("useDriveListboxNav — focusCursor", () => {
@@ -43,7 +43,7 @@ describe("useDriveListboxNav — focusCursor", () => {
 		const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 
 		const { result, rerender } = renderHook(
-			(props: { viewMode: DriveViewMode; columns: number; virtualizer: DriveVirtualizer["activeVirtualizer"] }) =>
+			(props: { viewMode: DriveViewMode; columns: number; virtualizer: DriveVirtualizer["active"]["handle"] }) =>
 				useDriveListboxNav({
 					items,
 					viewMode: props.viewMode,

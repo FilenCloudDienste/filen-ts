@@ -85,17 +85,22 @@ vi.mock("@/features/offline/queries/offline", async importOriginal => {
 })
 vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: openStored }))
 vi.mock("@/features/offline/lib/offlineActions", () => ({ retryOffline: vi.fn(), unmarkOffline: vi.fn(), syncOfflineNow: vi.fn() }))
-vi.mock("@tanstack/react-virtual", () => ({
-	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin?: number }) => {
-		offlineMargins.push(scrollMargin ?? 0)
+vi.mock("@/lib/virtualList", () => {
+	// One engine for a list's life, as the real hook's.
+	const handle = { scrollToIndex: () => undefined }
 
-		return {
-			getVirtualItems: () =>
-				Array.from({ length: count }, (_, index) => ({ index, key: index, start: (scrollMargin ?? 0) + index * 40 })),
-			getTotalSize: () => count * 40
+	return {
+		useVirtualList: ({ count, scrollMargin }: { count: number; scrollMargin?: number }) => {
+			offlineMargins.push(scrollMargin ?? 0)
+
+			return {
+				virtualItems: Array.from({ length: count }, (_, index) => ({ index, key: index, start: (scrollMargin ?? 0) + index * 40 })),
+				totalSize: count * 40,
+				handle
+			}
 		}
 	}
-}))
+})
 
 vi.mock("@/features/shell/lib/windowBarSlot", () => ({ useWindowBarSlot: () => document.body }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
@@ -125,19 +130,19 @@ vi.mock("@/features/drive/hooks/useDriveDialogHost", () => ({
 }))
 vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 	useDriveVirtualizer: (items: unknown[]) => {
-		const virtualizer = {
-			scrollToIndex: vi.fn(),
-			getTotalSize: () => items.length * 40,
-			getVirtualItems: () => items.map((_, index) => ({ index, key: index, start: index * 40 }))
+		const virtualList = {
+			handle: { scrollToIndex: vi.fn() },
+			totalSize: items.length * 40,
+			virtualItems: items.map((_, index) => ({ index, key: index, start: index * 40 }))
 		}
 
 		return {
 			setScrollElement: vi.fn(),
 			scrollElement: null,
 			columns: 1,
-			listVirtualizer: virtualizer,
-			gridVirtualizer: virtualizer,
-			activeVirtualizer: virtualizer,
+			list: virtualList,
+			grid: virtualList,
+			active: virtualList,
 			registerRef: vi.fn(),
 			itemRefs: { registerRef: vi.fn(), focusItem: vi.fn() }
 		}

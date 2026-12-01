@@ -68,15 +68,15 @@ vi.mock("@/features/drive/hooks/useDriveDialogHost", () => ({
 }))
 vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 	useDriveVirtualizer: () => {
-		const virtualizer = { scrollToIndex: vi.fn(), getTotalSize: () => 0, getVirtualItems: () => [] }
+		const virtualList = { handle: { scrollToIndex: vi.fn() }, totalSize: 0, virtualItems: [] }
 
 		return {
 			setScrollElement: vi.fn(),
 			scrollElement: null,
 			columns: 1,
-			listVirtualizer: virtualizer,
-			gridVirtualizer: virtualizer,
-			activeVirtualizer: virtualizer,
+			list: virtualList,
+			grid: virtualList,
+			active: virtualList,
 			registerRef: vi.fn(),
 			itemRefs: { registerRef: vi.fn(), focusItem: vi.fn() }
 		}

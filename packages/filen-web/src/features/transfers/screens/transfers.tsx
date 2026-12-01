@@ -388,12 +388,16 @@ function TransfersList({
 		count += 1 + section.end - section.start
 	}
 
+	// The run opens with a heading; the finished section's comes after the active rows, when both show. A number, so
+	// the size function changes only when the sections do (a new one re-lays every row).
+	const secondHeading = headings[1] ?? -1
+
 	useGroupMoves(scrollRef)
 
 	const virtualList = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		estimateSize: index => (headings.includes(index) ? SECTION_HEADING_HEIGHT : ROW_STRIDE),
+		estimateSize: index => (index === 0 || index === secondHeading ? SECTION_HEADING_HEIGHT : ROW_STRIDE),
 		overscan: LIST_OVERSCAN
 	})
 	const virtualItems = virtualList.virtualItems

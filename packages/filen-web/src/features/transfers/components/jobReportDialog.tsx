@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
 import { useVirtualList } from "@/lib/virtualList"
@@ -121,9 +121,11 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 	const { t: tTransfers } = useTranslation("transfers")
 	const navigate = useNavigate()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	const sections = reportSections(job)
+	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
+	// would rebuild it, and the key function with it (re-laying every row), on every render.
+	const sections = useMemo(() => reportSections(job), [job])
 	const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => defaultCollapsedSections(sections))
-	const lines = flattenReportSections(sections, collapsed)
+	const lines = useMemo(() => flattenReportSections(sections, collapsed), [sections, collapsed])
 	const list = useVirtualList({
 		count: lines.length,
 		getScrollElement: () => scrollElement,

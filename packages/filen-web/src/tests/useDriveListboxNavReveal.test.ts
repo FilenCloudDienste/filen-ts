@@ -38,7 +38,7 @@ const SPLAT = "a/b"
 // trivially; the rAF focus poll itself is covered in useRovingItemRefs.test.ts.
 function renderNav(items: DriveItem[], splat = SPLAT) {
 	const scrollToIndex = vi.fn()
-	const virtualizer = { scrollToIndex } as unknown as DriveVirtualizer["activeVirtualizer"]
+	const virtualizer = { scrollToIndex } as unknown as DriveVirtualizer["active"]["handle"]
 	const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 
 	const rendered = renderHook(

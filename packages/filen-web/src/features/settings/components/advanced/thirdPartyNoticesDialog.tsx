@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
 import { useVirtualList } from "@/lib/virtualList"
@@ -65,7 +65,9 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 	const [selected, setSelected] = useState<ThirdPartyNotice | null>(null)
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const payload = useThirdPartyNotices(open)
-	const notices = filterThirdPartyNotices(payload.notices, query)
+	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
+	// would rebuild it, and the key function with it (re-laying every row), on every render.
+	const notices = useMemo(() => filterThirdPartyNotices(payload.notices, query), [payload.notices, query])
 	const repositoryHref = noticeRepositoryHref(selected?.repository ?? null)
 	const list = useVirtualList({
 		count: notices.length,

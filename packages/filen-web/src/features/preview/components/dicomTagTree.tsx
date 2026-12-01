@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState } from "react"
+import { useEffect, useEffectEvent, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, CopyIcon } from "lucide-react"
@@ -91,7 +91,9 @@ export function DicomTagTree({
 		readRoot()
 	}, [])
 
-	const rows = visibleRows(levels, expanded, [])
+	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
+	// would rebuild it, and the key function with it (re-laying every row), on every render.
+	const rows = useMemo(() => visibleRows(levels, expanded, []), [levels, expanded])
 	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,

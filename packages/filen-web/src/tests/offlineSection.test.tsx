@@ -34,13 +34,18 @@ vi.mock("@/features/offline/lib/offlineStore", () => ({
 }))
 vi.mock("@/features/offline/lib/offlineActions", () => actions)
 vi.mock("@/features/openInApp/lib/openInApp", () => ({ openStoredInDefaultApp: openStored }))
-vi.mock("@tanstack/react-virtual", () => ({
-	useVirtualizer: ({ count, scrollMargin }: { count: number; scrollMargin: number }) => ({
-		getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: scrollMargin + index * 40 })),
-		getTotalSize: () => count * 40,
-		scrollToIndex: () => undefined
-	})
-}))
+vi.mock("@/lib/virtualList", () => {
+	// One engine for a list's life, as the real hook's.
+	const handle = { scrollToIndex: () => undefined }
+
+	return {
+		useVirtualList: ({ count, scrollMargin }: { count: number; scrollMargin: number }) => ({
+			virtualItems: Array.from({ length: count }, (_, index) => ({ index, key: index, start: scrollMargin + index * 40 })),
+			totalSize: count * 40,
+			handle
+		})
+	}
+})
 vi.mock("@tanstack/react-router", () => ({
 	createFileRoute: () => (options: object) => ({ options }),
 	redirect: (options: object) => ({ redirect: options }),

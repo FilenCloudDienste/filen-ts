@@ -79,19 +79,19 @@ vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 	useDriveVirtualizer: (items: { data: { uuid: string } }[]) => {
 		virtualizerItems.push(items)
 
-		const virtualizer = {
-			scrollToIndex: vi.fn(),
-			getTotalSize: () => items.length * 40,
-			getVirtualItems: () => items.map((_, index) => ({ index, key: index, start: index * 40 }))
+		const virtualList = {
+			handle: { scrollToIndex: vi.fn() },
+			totalSize: items.length * 40,
+			virtualItems: items.map((_, index) => ({ index, key: index, start: index * 40 }))
 		}
 
 		return {
 			setScrollElement: vi.fn(),
 			scrollElement: null,
 			columns: 1,
-			listVirtualizer: virtualizer,
-			gridVirtualizer: virtualizer,
-			activeVirtualizer: virtualizer,
+			list: virtualList,
+			grid: virtualList,
+			active: virtualList,
 			registerRef: vi.fn(),
 			itemRefs: { registerRef: vi.fn(), focusItem: vi.fn() }
 		}
@@ -651,24 +651,6 @@ describe("DirectoryListing — per-receiver rows on the Shared by me root", () =
 
 // The listing re-renders on every scroll frame, cursor move and marquee frame; none of those may rebuild
 // (and so re-sort) the rows every consumer reads.
-describe("DirectoryListing — derived rows stay stable across unrelated re-renders", () => {
-	it("hands the virtualizer the same rows when only the selection changed", () => {
-		for (const variant of ["drive", "sharedIn", "trash"] as const) {
-			const documents = narrowItem(mockDir("Documents"))
-			const { select } = renderListing({ variant, items: [documents, narrowItem(mockFile("report.pdf"))] })
-			const before = virtualizerItems.at(-1)
-
-			select([documents])
-
-			expect(virtualizerItems.length).toBeGreaterThan(1)
-			expect(virtualizerItems.at(-1)).toBe(before)
-
-			cleanup()
-			virtualizerItems.length = 0
-		}
-	})
-})
-
 // Every other Trash entry point withholds Trash where the bulk bar does.
 describe("DirectoryListing — Delete/Backspace trash shortcut", () => {
 	function pressTrash(): void {

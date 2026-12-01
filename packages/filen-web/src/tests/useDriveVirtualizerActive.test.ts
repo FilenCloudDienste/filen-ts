@@ -56,7 +56,7 @@ describe("useDriveVirtualizer active instance", () => {
 	})
 
 	it("attaches only the active virtualizer to the scroll element", () => {
-		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode), {
+		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0), {
 			initialProps: { mode: "grid" }
 		})
 		const element = scrollContainer(0)
@@ -65,19 +65,19 @@ describe("useDriveVirtualizer active instance", () => {
 			result.current.setScrollElement(element)
 		})
 
-		expect(result.current.gridVirtualizer.scrollElement).toBe(element)
-		expect(result.current.listVirtualizer.scrollElement).toBeNull()
+		expect(result.current.grid.handle.scrollElement).toBe(element)
+		expect(result.current.list.handle.scrollElement).toBeNull()
 
 		rerender({ mode: "list" })
 
-		expect(result.current.listVirtualizer.scrollElement).toBe(element)
-		expect(result.current.gridVirtualizer.scrollElement).toBeNull()
+		expect(result.current.list.handle.scrollElement).toBe(element)
+		expect(result.current.grid.handle.scrollElement).toBeNull()
 	})
 
 	// A re-enabled instance reads no offset when it attaches, so it must start from where the shared element
 	// was scrolled while it was inactive.
 	it("starts a re-enabled virtualizer from the element's current scroll position", () => {
-		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode), {
+		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0), {
 			initialProps: { mode: "grid" }
 		})
 		const element = scrollContainer(0)
@@ -94,8 +94,8 @@ describe("useDriveVirtualizer active instance", () => {
 
 		rerender({ mode: "list" })
 
-		expect(result.current.listVirtualizer.scrollOffset).toBe(ROW_HEIGHT * 50)
-		expect(result.current.listVirtualizer.getVirtualItems().some(row => row.index === 50)).toBe(true)
-		expect(result.current.listVirtualizer.getVirtualItems().some(row => row.index === 0)).toBe(false)
+		expect(result.current.list.handle.scrollOffset).toBe(ROW_HEIGHT * 50)
+		expect(result.current.list.virtualItems.some(row => row.index === 50)).toBe(true)
+		expect(result.current.list.virtualItems.some(row => row.index === 0)).toBe(false)
 	})
 })

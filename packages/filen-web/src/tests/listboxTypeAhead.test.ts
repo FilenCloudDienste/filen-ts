@@ -146,7 +146,7 @@ describe("useDriveListboxNav — type-ahead", () => {
 	let row: HTMLElement
 
 	function renderNav() {
-		const virtualizer = { scrollToIndex: vi.fn() } as unknown as DriveVirtualizer["activeVirtualizer"]
+		const virtualizer = { scrollToIndex: vi.fn() } as unknown as DriveVirtualizer["active"]["handle"]
 		const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 
 		return renderHook(() =>

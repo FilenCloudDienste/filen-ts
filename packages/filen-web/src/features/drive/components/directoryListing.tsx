@@ -1,14 +1,4 @@
-import {
-	useCallback,
-	useEffect,
-	useEffectEvent,
-	useLayoutEffect,
-	useMemo,
-	useRef,
-	useState,
-	type ReactElement,
-	type ReactNode
-} from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
@@ -150,7 +140,7 @@ const EMPTY_LISTING: DriveItem[] = []
 const EMPTY_UUIDS: string[] = []
 
 // Stable identity so a disabled/empty directorySizes read never re-derives the display items — module
-// scope, not recreated per render (a fresh `new Map()` every render would bust that useMemo).
+// scope, not recreated per render (a fresh `new Map()` every render would bust the memoized derivation).
 const EMPTY_DIRECTORY_SIZES: ReadonlyMap<string, number> = new Map()
 
 export interface DirectoryListingProps {
@@ -170,8 +160,8 @@ interface ListingOpenOptions {
 	slideshowSource: SlideshowSource | undefined
 }
 
-// Outside DirectoryListing so the React Compiler memoizes the handler on its inputs ("use no memo" is
-// per function): a fresh one each listing render would bust every mounted row's cached menu subtree.
+// The open handler, memoized on its inputs: a fresh one each listing render would bust every mounted row's cached menu
+// subtree.
 function useListingOpen({
 	items,
 	variant,
@@ -280,11 +270,6 @@ function useListingOpen({
 // list, so no route needs to change again when it does. The current directory's own uuid is always
 // the splat's last segment (null at the root, where the splat is empty).
 export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
-	// Kept out of the React Compiler: the TanStack virtualizers reached through useDriveVirtualizer return
-	// one mutable instance, so row JSX memoized on it would go stale on scroll. The listing re-renders as it
-	// scrolls and on every cursor move and marquee selection change, so its derivations below are memoized by hand.
-	"use no memo"
-
 	const { t } = useTranslation(["drive", "common"])
 	const navigate = useNavigate()
 	// The full ancestor-uuid chain, current directory last. Also handed to the listing query as the
@@ -332,6 +317,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 	// sharedIn ONLY: hide items shared by a blocked user (fail-open — see directoryListing.logic.ts).
 	// Every other variant's listing data passes straight through, untouched.
+	//
+	// The derivations below are memoized by hand: the listing re-renders as it scrolls and on every cursor move and
+	// marquee selection change, and the compiler cannot memoize them itself (each one's mutable range spans the hooks
+	// that follow it), so it would re-filter and re-sort the listing on every one of those renders.
 	const visibleItems = useMemo(
 		() =>
 			variant === "sharedIn"
@@ -483,18 +472,8 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		testIdPrefix: "drive-listing-upload"
 	})
 
-	const {
-		setScrollElement,
-		scrollElement,
-		columns,
-		pendingHeight,
-		listVirtualizer,
-		gridVirtualizer,
-		activeVirtualizer,
-		rankThumbnail,
-		registerRef,
-		itemRefs
-	} = useDriveVirtualizer(sortedItems, effectiveViewMode, pendingRows)
+	const { setScrollElement, scrollElement, columns, pendingHeight, list, grid, active, rankThumbnail, registerRef, itemRefs } =
+		useDriveVirtualizer(sortedItems, effectiveViewMode, pendingRows)
 	// Scrolled away, the pending rows show as one bar pinned over the listing's top.
 	const pendingScrolledAway = useScrolledAway(pendingBlock, scrollElement)
 
@@ -554,7 +533,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		items: sortedItems,
 		viewMode: effectiveViewMode,
 		columns,
-		virtualizer: activeVirtualizer,
+		virtualizer: active.handle,
 		itemRefs,
 		variant,
 		splat,
@@ -1020,15 +999,12 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// The listbox element is where the scoped actions listen. Stable, or every render of the listing would detach and
 	// re-attach all of them.
 	const listboxElementRef = useRef<HTMLDivElement | null>(null)
-	const listboxRef = useCallback(
-		(element: HTMLDivElement | null) => {
-			listboxElementRef.current = element
-			openRef(element)
-			itemMenuRef(element)
-			containingDirectoryRef(element)
-		},
-		[openRef, itemMenuRef, containingDirectoryRef]
-	)
+	const listboxRef = (element: HTMLDivElement | null) => {
+		listboxElementRef.current = element
+		openRef(element)
+		itemMenuRef(element)
+		containingDirectoryRef(element)
+	}
 
 	// preventDefault whenever the listing takes the key — mod+s's browser default (Save Page As) must never fire over it.
 	// It downloads where the selection's menu offers Download enabled (never in the trash, offline or with an undecryptable
@@ -1335,7 +1311,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 									<ItemLocationContext value={itemLocations}>
 										<div
 											role="presentation"
-											style={{ position: "relative", width: "100%", height: activeVirtualizer.getTotalSize() }}
+											style={{ position: "relative", width: "100%", height: active.totalSize }}
 										>
 											<MarqueeRect store={marquee.rectStore} />
 											{hasPendingRows && pendingParentUuid !== undefined ? (
@@ -1347,7 +1323,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 												/>
 											) : null}
 											{effectiveViewMode === "list"
-												? listVirtualizer.getVirtualItems().map(virtualRow => {
+												? list.virtualItems.map(virtualRow => {
 														const item = sortedItems[virtualRow.index]
 
 														if (!item) {
@@ -1383,7 +1359,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 															/>
 														)
 													})
-												: gridVirtualizer.getVirtualItems().map(virtualRow => (
+												: grid.virtualItems.map(virtualRow => (
 														<div
 															key={virtualRow.key}
 															role="presentation"
@@ -1449,7 +1425,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 									onOpenDirectory={search.clear}
 									scrollElement={scrollElement}
 									// Below the hits (and, in the grid, the scroller's top inset).
-									scrollMargin={activeVirtualizer.getTotalSize() + (effectiveViewMode === "grid" ? GRID_INSET : 0)}
+									scrollMargin={active.totalSize + (effectiveViewMode === "grid" ? GRID_INSET : 0)}
 									scrollPadding={effectiveViewMode === "grid" ? GRID_INSET : 0}
 									fallback={null}
 								/>

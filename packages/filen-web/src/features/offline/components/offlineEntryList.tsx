@@ -1,13 +1,11 @@
 import { useEffect, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual"
+import { useVirtualList, type Virtualizer } from "@/lib/virtualList"
 import { ExternalLinkIcon, HardDriveDownloadIcon, RotateCwIcon, Trash2Icon } from "lucide-react"
 import { cn, formatBytes } from "@filen/shared"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
-import { useLatestRef } from "@/lib/useLatestRef"
 import { useTouchLongPress } from "@/lib/useTouchLongPress"
 import { useListboxNav, type ListboxSelection } from "@/lib/useListboxNav"
 import { toggleSelection } from "@/features/publicLinks/lib/browse.logic"
@@ -322,8 +320,7 @@ function OfflineListbox({ rows, onOpenDirectory, scrollElement: sharedScroller, 
 	)
 }
 
-// Kept to the virtualizer alone: useVirtualizer opts a component out of the React Compiler. It hands a scroll handle up
-// once, for the keys to scroll with.
+// The rows alone, so a scroll render reaches only this. It hands its engine up once, for the keys to scroll with.
 function OfflineRowsLayer({
 	count,
 	keyOf,
@@ -343,10 +340,9 @@ function OfflineRowsLayer({
 	above: ReactNode
 	renderRow: (index: number, start: number) => ReactNode
 }) {
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
 		overscan: OVERSCAN,
 		scrollMargin,
@@ -354,26 +350,19 @@ function OfflineRowsLayer({
 		getItemKey: keyOf
 	})
 
-	const latest = useLatestRef(virtualizer)
-	// One handle for the layer's life, whatever the virtualizer does.
-	const [handle] = useState<ScrollTo>(() => ({
-		scrollToIndex: (index, options) => {
-			latest.current.scrollToIndex(index, options)
-		}
-	}))
-
+	// The same engine for the layer's life.
 	useEffect(() => {
-		onVirtualizer(handle)
-	}, [handle, onVirtualizer])
+		onVirtualizer(list.handle)
+	}, [list.handle, onVirtualizer])
 
 	return (
 		<div
 			role="presentation"
 			className="relative w-full"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: list.totalSize }}
 		>
 			{above}
-			{virtualizer.getVirtualItems().map(virtualRow => renderRow(virtualRow.index, virtualRow.start - scrollMargin))}
+			{list.virtualItems.map(virtualRow => renderRow(virtualRow.index, virtualRow.start - scrollMargin))}
 		</div>
 	)
 }

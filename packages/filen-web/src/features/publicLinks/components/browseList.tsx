@@ -11,7 +11,7 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 import { driveItemName } from "@filen/shared"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { type DriveSortBy } from "@/features/drive/lib/sort"
 import { type DriveViewMode } from "@/features/drive/lib/preferences"
@@ -38,7 +38,6 @@ import {
 	type BrowseSelection
 } from "@/features/publicLinks/lib/browse.logic"
 import { type BrowseMenu } from "@/features/publicLinks/components/browseRow"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { useElementSize } from "@/lib/useElementSize"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
@@ -91,8 +90,7 @@ export interface BrowseListProps {
 // with drive's keyboard and pointer selection and its marquee over blank space either way. The browser remounts it per
 // level and per view, so the cursor and scroll start fresh, and as an opened file closes, which resumes them.
 //
-// useVirtualizer opts this component out of the React Compiler, so what the rows get is memoized by hand: the
-// row handlers never change identity.
+// The row handlers read the latest render through one ref, so they keep their identity.
 export function BrowseList({
 	ref,
 	resume,
@@ -113,23 +111,22 @@ export function BrowseList({
 	// The mount's resume until it is spent: its offset as the listbox attaches, its row's focus once it has.
 	const pendingResume = useRef(resume)
 	const { registerRef, focusItem } = useRovingItemRefs()
+	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
+	// would rebuild it, and the key function with it (re-laying every row), on every render.
 	const items = useMemo<DriveItem[]>(() => entries.map(entry => entry.item), [entries])
 	const grid = viewMode === "grid"
 	const { width: contentWidth, height: contentHeight } = useElementSize(scrollElement)
 	const columns = grid ? columnsForWidth(contentWidth, TILE_WIDTH) : 1
 	const rowHeight = grid ? TILE_ROW_HEIGHT : ROW_HEIGHT
-	// A list row is keyed by its entry; a grid row by its index (its tiles carry their own keys).
-	const getItemKey = useCallback((index: number) => (grid ? index : (items[index]?.data.uuid ?? index)), [grid, items])
-
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: Math.ceil(items.length / columns),
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => rowHeight,
 		overscan: grid ? GRID_OVERSCAN : LIST_OVERSCAN,
 		// The grid's padding shifts every row down by GRID_INSET, which the offsets do not know about.
 		scrollPaddingEnd: grid ? GRID_INSET * 2 : 0,
-		getItemKey
+		// A list row is keyed by its entry; a grid row by its index (its tiles carry their own keys).
+		getItemKey: index => (grid ? index : (items[index]?.data.uuid ?? index))
 	})
 
 	// The thumbnail service's objectURL cache holds what this listing can show.
@@ -137,16 +134,13 @@ export function BrowseList({
 		setThumbnailViewport(contentWidth, contentHeight, viewMode)
 	}, [contentWidth, contentHeight, viewMode])
 
-	// Stable while scrolling: the range is read as a generation slot frees.
-	const rankThumbnail = useCallback((index: number) => rowRank(Math.floor(index / columns), virtualizer.range), [columns, virtualizer])
-
 	const nav = useListboxNav({
 		items,
 		keyOf: itemUuid,
 		nameOf: driveItemName,
 		selection,
 		onSelectionChange,
-		virtualizer,
+		virtualizer: list.handle,
 		focusItem,
 		onOpen: index => {
 			const entry = entries[index]
@@ -196,56 +190,41 @@ export function BrowseList({
 		latest.current.nav.focusCursor()
 		latest.current.onResumed()
 	}, [scrollElement, laidOut, latest])
-	const handlePointerSelect = useCallback(
-		(index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => {
-			latest.current.nav.handlePointerSelect(index, event, pointerType)
-		},
-		[latest]
-	)
-	const handleOpen = useCallback(
-		(index: number) => {
-			const entry = latest.current.entries[index]
+	const handlePointerSelect = (index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => {
+		latest.current.nav.handlePointerSelect(index, event, pointerType)
+	}
+	const handleOpen = (index: number) => {
+		const entry = latest.current.entries[index]
 
-			if (entry !== undefined) {
-				latest.current.nav.setCursor(index)
-				latest.current.onOpen(entry)
-			}
-		},
-		[latest]
-	)
-	const handleToggle = useCallback(
-		(index: number) => {
-			const { entries: current, selection: selected, onSelectionChange: change, nav: cursor } = latest.current
-			const entry = current[index]
+		if (entry !== undefined) {
+			latest.current.nav.setCursor(index)
+			latest.current.onOpen(entry)
+		}
+	}
+	const handleToggle = (index: number) => {
+		const { entries: current, selection: selected, onSelectionChange: change, nav: cursor } = latest.current
+		const entry = current[index]
 
-			if (entry !== undefined) {
-				cursor.setCursor(index)
-				change(toggleSelection(selected, entry.item.data.uuid))
-			}
-		},
-		[latest]
-	)
+		if (entry !== undefined) {
+			cursor.setCursor(index)
+			change(toggleSelection(selected, entry.item.data.uuid))
+		}
+	}
 	// A right-click outside the selection retargets it to the entry, as in drive, so the menu acts on what is shown
 	// selected.
-	const handleRetarget = useCallback(
-		(index: number) => {
-			const { entries: current, onSelectionChange: change, nav: cursor } = latest.current
-			const entry = current[index]
+	const handleRetarget = (index: number) => {
+		const { entries: current, onSelectionChange: change, nav: cursor } = latest.current
+		const entry = current[index]
 
-			if (entry !== undefined) {
-				cursor.setCursor(index)
-				change(new Set([entry.item.data.uuid]))
-			}
-		},
-		[latest]
-	)
-	const handleMenuFor = useCallback((entry: BrowseEntry) => latest.current.menuFor(entry), [latest])
-	const handleAction = useCallback(
-		(descriptor: BrowseActionDescriptor, entries: readonly BrowseEntry[]) => {
-			latest.current.onAction(descriptor, entries)
-		},
-		[latest]
-	)
+		if (entry !== undefined) {
+			cursor.setCursor(index)
+			change(new Set([entry.item.data.uuid]))
+		}
+	}
+	const handleMenuFor = (entry: BrowseEntry) => latest.current.menuFor(entry)
+	const handleAction = (descriptor: BrowseActionDescriptor, entries: readonly BrowseEntry[]) => {
+		latest.current.onAction(descriptor, entries)
+	}
 
 	// Scoped to the listbox: Enter opens the cursor row, and is every other control's own key. A row's ⋯
 	// trigger owns its keys.
@@ -278,20 +257,20 @@ export function BrowseList({
 		OUTSIDE_OVERLAYS
 	)
 
-	const listboxRef = useCallback(
-		(element: HTMLDivElement | null) => {
-			// Before the virtualizer attaches, which reads the offset as it does: the rows render where they stood.
-			if (element !== null && pendingResume.current !== null) {
-				element.scrollTop = pendingResume.current.scrollOffset
-			}
+	const listboxRef = (element: HTMLDivElement | null) => {
+		// Before the list attaches, which reads the offset as it does: the rows render where they stood.
+		if (element !== null && pendingResume.current !== null) {
+			element.scrollTop = pendingResume.current.scrollOffset
+		}
 
-			setScrollElement(element)
-			openRef(element)
-			itemMenuRef(element)
-		},
-		[openRef, itemMenuRef]
-	)
+		setScrollElement(element)
+		openRef(element)
+		itemMenuRef(element)
+	}
 
+	// Stable while scrolling: the range is read as a generation slot frees. Memoized by hand, as the compiler leaves
+	// this one unmemoized, and every thumbnail reads it from context.
+	const rankThumbnail = useCallback((index: number) => rowRank(Math.floor(index / columns), list.handle.range), [columns, list.handle])
 	const headerCheck = selectionCheck(entries, selection)
 	const selectAll = (
 		<button
@@ -375,10 +354,10 @@ export function BrowseList({
 					<ThumbnailRankContext value={rankThumbnail}>
 						<div
 							role="presentation"
-							style={{ position: "relative", width: "100%", height: virtualizer.getTotalSize() }}
+							style={{ position: "relative", width: "100%", height: list.totalSize }}
 						>
 							<MarqueeRect store={marquee.rectStore} />
-							{virtualizer.getVirtualItems().map(virtualRow =>
+							{list.virtualItems.map(virtualRow =>
 								grid ? (
 									<div
 										key={virtualRow.key}
