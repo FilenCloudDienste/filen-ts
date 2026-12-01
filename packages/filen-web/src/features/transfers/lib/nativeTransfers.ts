@@ -389,10 +389,6 @@ export async function retryNativeTransfers(rows: readonly Transfer[], origin?: R
 		return
 	}
 
-	if (result.value.status !== "started") {
-		return
-	}
-
 	const skipped = new Set(result.value.skipped.flatMap(index => ids[index] ?? []))
 	const retried = new Set(ids.filter(id => !skipped.has(id)))
 	const store = useTransfersStore.getState()

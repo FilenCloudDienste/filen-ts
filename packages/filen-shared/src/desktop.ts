@@ -1317,8 +1317,12 @@ export interface DesktopUploadParent {
 
 export type DesktopTransferStart = { status: "canceled" } | { status: "started"; ids: string[] }
 
-// `skipped`: indexes of the given ids that did not start.
-export type DesktopUploadStart = { status: "canceled" } | { status: "started"; ids: string[]; skipped: number[] }
+// A retry's start: `ids` the new rows; `skipped` holds indexes of the given ids that did not start (no record).
+export interface DesktopRetryStart {
+	status: "started"
+	ids: string[]
+	skipped: number[]
+}
 
 export type DesktopDownloadDirectoryChoice = { status: "canceled" } | { status: "chosen"; path: string }
 
@@ -1328,7 +1332,7 @@ export interface DesktopTransfers {
 	download(items: DesktopDownloadItem[], options?: { ask?: boolean }): Promise<DesktopTransferResult<DesktopTransferStart>>
 	// Runs failed downloads again from what main kept of them (item, destination); a failed row's record is kept until
 	// it is retried, the user signs out or 10,000 newer ones push it out. `skipped`: indexes of ids main holds no record for.
-	retry(ids: string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
+	retry(ids: string[]): Promise<DesktopTransferResult<DesktopRetryStart>>
 	cancel(ids: string[]): void
 	setPaused(ids: string[], paused: boolean): void
 	// Calls back with a snapshot first, then with every change. Returns the unsubscribe.

@@ -5,6 +5,7 @@ import {
 	DESKTOP_OFFLINE_UUID_RE,
 	type DesktopDownloadDirectoryChoice,
 	type DesktopPrefs,
+	type DesktopRetryStart,
 	type DesktopSdkRef,
 	type DesktopSyncHostState,
 	type DesktopTransfer,
@@ -16,8 +17,7 @@ import {
 	type DesktopTransferProgress,
 	type DesktopTransferResult,
 	type DesktopTransferStart,
-	type DesktopUploadParent,
-	type DesktopUploadStart
+	type DesktopUploadParent
 } from "@filen/shared/desktop"
 import { localCollisionKey, localName, type LocalPlatform } from "@filen/shared/localName"
 import { CHANNELS, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
@@ -159,7 +159,7 @@ export interface TransfersService {
 	onSettledDone(listener: () => void): () => void
 	// Failed page downloads of the signed-in user run again as new rows, each record taken once, one start per
 	// destination; `skipped`: indexes of ids without a record.
-	retry(ids: readonly string[]): Promise<DesktopTransferResult<DesktopUploadStart>>
+	retry(ids: readonly string[]): Promise<DesktopTransferResult<DesktopRetryStart>>
 	cancel(ids: readonly string[]): void
 	setPaused(ids: readonly string[], paused: boolean): void
 	list(): DesktopTransfer[]
@@ -313,7 +313,8 @@ function offlineDirOf(ref: DesktopSdkRef): { ref: OfflineDirRef; uuid: string } 
 }
 
 // Specs in host calls of at most the protocol's SDK size each (usually one). Every start already carries at most
-// TRANSFER_ITEMS_MAX specs (the IPC caps items and ids); a retry can still join items of several starts past the size.
+// TRANSFER_ITEMS_MAX specs (the IPC caps items and ids; a listing caps its entries); a retry can still join items of
+// several starts past the size.
 function batches(specs: readonly NativeTransferSpec[]): NativeTransferSpec[][] {
 	if (sdkValuesFit(specs, specSdkLength)) {
 		return [[...specs]]
