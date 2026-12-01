@@ -36,6 +36,12 @@ async function load() {
 
 afterEach(() => {
 	Reflect.deleteProperty(navigator, "windowControlsOverlay")
+
+	const root = document.documentElement
+
+	delete root.dataset["desktop"]
+	root.removeAttribute("data-window-fullscreen")
+	root.style.removeProperty("--window-zoom")
 })
 
 describe("popupCollisionPadding", () => {
@@ -151,5 +157,44 @@ describe("popupCollisionPadding", () => {
 
 		expect(callback).toHaveBeenCalledTimes(1)
 		expect(popupBandCollisionPadding()).toEqual({ top: 30, right: 189, bottom: 5, left: 5 })
+	})
+
+	it("keeps the macOS traffic lights' inset clear at the left for a popup anchored in the header row", async () => {
+		installOverlay(undefined)
+		document.documentElement.dataset["desktop"] = "darwin"
+
+		const { anchorInWindowBand, popupCollisionPadding, popupBandCollisionPadding, positionerAnchorInBand } = await load()
+		const trigger = (top: number) => ({ getBoundingClientRect: () => new DOMRect(80, top, 32, 32) })
+
+		expect(anchorInWindowBand({ trigger: trigger(12) })).toBe(true)
+		expect(anchorInWindowBand({ event: new MouseEvent("mousemove", { clientY: 56 }) })).toBe(false)
+		expect(positionerAnchorInBand(trigger(40), false)).toBe(true)
+		expect(popupCollisionPadding()).toEqual({ top: 5, right: 5, bottom: 5, left: 5 })
+		expect(popupBandCollisionPadding()).toEqual({ top: 5, right: 5, bottom: 5, left: 85 })
+
+		// Zoomed out the lights keep their DIP size, so the inset grows in CSS px; zoomed in it stays at 5rem.
+		document.documentElement.style.setProperty("--window-zoom", "0.8")
+		anchorInWindowBand({ trigger: trigger(12) })
+
+		expect(popupBandCollisionPadding().left).toBe(105)
+
+		document.documentElement.style.setProperty("--window-zoom", "1.5")
+		anchorInWindowBand({ trigger: trigger(12) })
+
+		expect(popupBandCollisionPadding().left).toBe(85)
+
+		// Native fullscreen hides the lights.
+		document.documentElement.toggleAttribute("data-window-fullscreen", true)
+
+		expect(anchorInWindowBand({ trigger: trigger(12) })).toBe(false)
+		expect(popupBandCollisionPadding()).toEqual({ top: 5, right: 5, bottom: 5, left: 5 })
+	})
+
+	it("sizes the traffic lights' band from the root font size and zoom", async () => {
+		const { trafficLightsBand } = await load()
+
+		expect(trafficLightsBand(16, 1)).toEqual({ height: 0, anchorHeight: 56, left: 80, right: 0 })
+		expect(trafficLightsBand(16, 0.5)).toEqual({ height: 0, anchorHeight: 56, left: 160, right: 0 })
+		expect(trafficLightsBand(20, 2)).toEqual({ height: 0, anchorHeight: 70, left: 100, right: 0 })
 	})
 })
