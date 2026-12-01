@@ -134,6 +134,63 @@ function preconditionResponse(object: StoredObject, request: Request, cacheContr
 	return outcome === 412 ? noStore(412) : null
 }
 
+// The text of a manifest that the Worker derives from the stored bytes.
+export async function serveDerivedText(
+	bucket: ReleasesBucket,
+	key: string,
+	request: Request,
+	cacheControl: string,
+	variant: string,
+	derive: (text: string) => string
+): Promise<Response> {
+	// One get for GET and HEAD alike: the derived length needs the text, and manifests are small.
+	const object = await bucket.get(key)
+
+	// R2 returns a body whenever no onlyIf is passed.
+	if (object === null || !hasBody(object)) {
+		return notFound()
+	}
+
+	// A weak tag: the bytes change with the variant while the stored object stays the same. Last-Modified is left out
+	// for the same reason, so only entity tags validate.
+	const etag = `W/"${object.httpEtag.replace(/^"|"$/g, "")}-${variant}"`
+	const ifMatch = request.headers.get("If-Match")
+
+	// A weak tag never strong-matches (RFC 9110 §13.1.1).
+	if (ifMatch !== null && !entityTags(ifMatch).includes("*")) {
+		await object.body.cancel()
+
+		return noStore(412)
+	}
+
+	const ifNoneMatch = request.headers.get("If-None-Match")
+
+	if (ifNoneMatch !== null) {
+		const tags = entityTags(ifNoneMatch)
+
+		if (tags.includes("*") || tags.includes(etag) || tags.includes(etag.slice(2))) {
+			await object.body.cancel()
+
+			return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": cacheControl } })
+		}
+	}
+
+	const body = new TextEncoder().encode(derive(await object.text()))
+	const headers = new Headers()
+
+	object.writeHttpMetadata(headers)
+
+	if (!headers.has("Content-Type")) {
+		headers.set("Content-Type", "application/octet-stream")
+	}
+
+	headers.set("ETag", etag)
+	headers.set("Cache-Control", cacheControl)
+	headers.set("Content-Length", String(body.byteLength))
+
+	return new Response(request.method === "HEAD" ? null : body, { status: 200, headers })
+}
+
 // HEAD reads metadata only, so it evaluates the preconditions here instead of in R2.
 async function serveHead(bucket: ReleasesBucket, key: string, request: Request, cacheControl: string): Promise<Response> {
 	const object = await bucket.head(key)

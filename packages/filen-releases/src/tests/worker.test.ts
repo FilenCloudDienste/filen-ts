@@ -1,3 +1,4 @@
+import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
 import { DESKTOP_POINTER_KEY } from "../layout.ts"
 import { POINTER_TTL_MS, createWorker } from "../worker.ts"
@@ -5,7 +6,11 @@ import { FakeBucket } from "./fakeBucket.ts"
 
 const ORIGIN = "https://releases.filen.io"
 
-function setup(): { bucket: FakeBucket; clock: { now: number }; fetch: (path: string, method?: string) => Promise<Response> } {
+function setup(): {
+	bucket: FakeBucket
+	clock: { now: number }
+	fetch: (path: string, method?: string, headers?: Record<string, string>) => Promise<Response>
+} {
 	const bucket = new FakeBucket()
 	const clock = { now: 0 }
 	const worker = createWorker(() => clock.now)
@@ -19,7 +24,8 @@ function setup(): { bucket: FakeBucket; clock: { now: number }; fetch: (path: st
 	return {
 		bucket,
 		clock,
-		fetch: (path, method = "GET") => worker.fetch(new Request(`${ORIGIN}${path}`, { method }), { RELEASES: bucket })
+		fetch: (path, method = "GET", headers = {}) =>
+			worker.fetch(new Request(`${ORIGIN}${path}`, { method, headers }), { RELEASES: bucket })
 	}
 }
 
@@ -58,6 +64,78 @@ describe("worker", () => {
 		const pinnedManifest = await fetch("/desktop/releases/4.0.1/latest.yml")
 
 		expect(pinnedManifest.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable")
+	})
+
+	it("served manifest equals the locally staged manifest", async () => {
+		const { bucket, fetch } = setup()
+		const stored = withStagingPercentage("version: 4.0.1\npath: Filen_win.exe\n", 10)
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", stored, "text/yaml")
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":50}\n')
+
+		const staged = await fetch("/desktop/latest/latest.yml")
+		const stagedBody = withStagingPercentage(stored, 50)
+
+		expect(staged.status).toBe(200)
+		expect(staged.headers.get("Cache-Control")).toBe("no-cache")
+		expect(staged.headers.get("Content-Type")).toBe("text/yaml")
+		expect(staged.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(staged.headers.get("Content-Length")).toBe(String(new TextEncoder().encode(stagedBody).byteLength))
+		expect(await staged.text()).toBe(stagedBody)
+
+		const ranged = await fetch("/desktop/latest/latest.yml", "GET", { Range: "bytes=0-3" })
+
+		expect(ranged.status).toBe(200)
+		expect(ranged.headers.get("Content-Range")).toBeNull()
+		expect(await ranged.text()).toBe(stagedBody)
+
+		const head = await fetch("/desktop/latest/latest.yml", "HEAD")
+
+		expect(head.status).toBe(200)
+		expect(head.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(head.headers.get("Content-Length")).toBe(staged.headers.get("Content-Length"))
+		expect(head.body).toBeNull()
+
+		const unchanged = await fetch("/desktop/latest/latest.yml", "GET", { "If-None-Match": 'W/"etag-6-s50"' })
+
+		expect(unchanged.status).toBe(304)
+		expect(unchanged.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(unchanged.body).toBeNull()
+
+		// The pre-staging tag no longer matches.
+		expect((await fetch("/desktop/latest/latest.yml", "GET", { "If-None-Match": '"etag-6"' })).status).toBe(200)
+		expect((await fetch("/desktop/latest/latest.yml", "GET", { "If-Match": '"etag-6"' })).status).toBe(412)
+
+		const pinned = await fetch("/desktop/releases/4.0.1/latest.yml")
+
+		expect(pinned.headers.get("ETag")).toBe('"etag-6"')
+		expect(await pinned.text()).toBe(stored)
+		expect(await (await fetch("/desktop/latest/Filen_win.exe")).text()).toBe("installer")
+	})
+
+	it("a pointer without stagingPercentage serves the manifest fully rolled out", async () => {
+		const { bucket, fetch } = setup()
+		const stored = withStagingPercentage("version: 4.0.1\n", 10)
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", stored)
+
+		const response = await fetch("/desktop/latest/latest.yml")
+		const body = withStagingPercentage(stored, null)
+
+		expect(response.headers.get("ETag")).toBe('W/"etag-6-snone"')
+		expect(response.headers.get("Content-Length")).toBe(String(body.length))
+		expect(await response.text()).toBe(body)
+	})
+
+	it("a 0 % pointer pauses the rollout", async () => {
+		const { bucket, fetch } = setup()
+
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":0}\n')
+
+		const response = await fetch("/desktop/latest/latest.yml")
+
+		expect(response.headers.get("ETag")).toBe('W/"etag-3-s0"')
+		expect(await response.text()).toBe("stagingPercentage: 0\nversion: 4.0.1\n")
 	})
 
 	it("latest of a missing object is a 404", async () => {

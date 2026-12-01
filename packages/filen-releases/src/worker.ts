@@ -1,8 +1,9 @@
 import "./arkJitless.ts"
+import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import type { ReleasesBucket } from "./bucket.ts"
 import { DESKTOP_POINTER_KEY, desktopReleaseKey, isManifestName, isObjectName, isStableVersion } from "./layout.ts"
 import { parsePointer, type ReleasePointer } from "./pointer.ts"
-import { noStore, notFound, serveObject } from "./serve.ts"
+import { noStore, notFound, serveDerivedText, serveObject } from "./serve.ts"
 
 export interface Env {
 	RELEASES: ReleasesBucket
@@ -99,12 +100,18 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 				return unavailable()
 			}
 
-			return serveObject(
-				env.RELEASES,
-				desktopReleaseKey(pointer.version, first),
-				request,
-				isManifestName(first) ? MANIFEST_CACHE : LATEST_CACHE
-			)
+			const key = desktopReleaseKey(pointer.version, first)
+
+			if (isManifestName(first)) {
+				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest.
+				const percentage = pointer.stagingPercentage ?? null
+
+				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `s${percentage ?? "none"}`, text =>
+					withStagingPercentage(text, percentage)
+				)
+			}
+
+			return serveObject(env.RELEASES, key, request, LATEST_CACHE)
 		}
 
 		if (area === "releases" && first !== undefined && isStableVersion(first)) {
