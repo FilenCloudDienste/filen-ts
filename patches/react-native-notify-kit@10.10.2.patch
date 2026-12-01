@@ -94,3 +94,23 @@ index 82b3ea074532e1a9fe830d1e7a2829973009f6ed..f4c553b5cdf3a921116635009b4730a0
                    }
                  } else {
                    Context context = getApplicationContext();
+diff --git a/android/src/main/java/app/notifee/core/model/NotificationAndroidModel.java b/android/src/main/java/app/notifee/core/model/NotificationAndroidModel.java
+index b5298bb47add5298883c3809e572df57052dc923..b64a56f164fa8471edb3b30655ad309fc822c102 100644
+--- a/android/src/main/java/app/notifee/core/model/NotificationAndroidModel.java
++++ b/android/src/main/java/app/notifee/core/model/NotificationAndroidModel.java
+@@ -143,8 +143,13 @@ public class NotificationAndroidModel {
+    * @return int matching a NotificationCompat.FOREGROUND_SERVICE_* constant
+    */
+   public int getForegroundServiceBehavior() {
+-    return mNotificationAndroidBundle.getInt(
+-        "foregroundServiceBehavior", NotificationCompat.FOREGROUND_SERVICE_DEFAULT);
++    // Patched (filen): JS numbers reach the bundle as Double, so getInt always fell back to
++    // DEFAULT and the IMMEDIATE behaviour set for foreground service notifications was lost.
++    Object behavior = mNotificationAndroidBundle.get("foregroundServiceBehavior");
++    if (behavior == null) {
++      return NotificationCompat.FOREGROUND_SERVICE_DEFAULT;
++    }
++    return ObjectUtils.getInt(behavior);
+   }
+ 
+   /**

@@ -146,7 +146,8 @@ patchedDependencies:
   react-native-nitro-modules@0.37.2: patches/react-native-nitro-modules@0.37.2.patch
   # Android foreground service: an ongoing notification is refreshed instead of restarting the service,
   # and service state clears in onDestroy (ForegroundServiceStartNotAllowed / DidNotStartInTime crashes).
-  # Drop once upstream fixes both.
+  # foregroundServiceBehavior is read from the Double JS sends, so the IMMEDIATE behaviour the library sets
+  # for foreground service notifications applies. Drop once upstream fixes all three.
   react-native-notify-kit@10.10.2: patches/react-native-notify-kit@10.10.2.patch
   # The drop animation's completion fires twice, the second time with indices reset to -1, which
   # crashed keyExtractor; the reorder callback is bounds-checked. Drop once upstream fixes it.
