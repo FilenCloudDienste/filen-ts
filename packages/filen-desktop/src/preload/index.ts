@@ -703,8 +703,8 @@ const bridge: DesktopBridge = {
 			ipcRenderer.send(CHANNELS.windowClose)
 		}
 	},
-	setTitleBarColors: style => {
-		ipcRenderer.send(CHANNELS.setTitleBarColors, style)
+	setTitleBarStyle: style => {
+		ipcRenderer.send(CHANNELS.setTitleBarStyle, style)
 	},
 	setWindowLayerOpen: open => {
 		ipcRenderer.send(CHANNELS.setWindowLayer, open)

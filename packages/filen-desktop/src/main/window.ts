@@ -5,14 +5,14 @@ import { FILE_PROVIDER_ARG, VERSION_ARG_PREFIX } from "../shared/channels.ts"
 import { MIN_WINDOW_SIZE, type WindowPlacement } from "./windowState.ts"
 
 // filen-web's --canvas, --muted-foreground and --shell-border (blended over the canvas) in rgb, so the window paints
-// the right colours before the page does; the page then keeps them in sync with its theme (syncTitleBarColors).
+// the right colours before the page does; the page then keeps them in sync with its theme (syncTitleBarStyle).
 export function initialColors(dark: boolean): TitleBarColors {
 	return dark
 		? { color: "rgb(7, 7, 7)", symbolColor: "rgb(161, 161, 161)", border: "rgb(24, 24, 24)" }
 		: { color: "rgb(230, 230, 230)", symbolColor: "rgb(99, 99, 99)", border: "rgb(202, 202, 202)" }
 }
 
-// What the page may send: the opaque rgb() form syncTitleBarColors writes (and initialColors uses), channels 0-255,
+// What the page may send: the opaque rgb() form syncTitleBarStyle writes (and initialColors uses), channels 0-255,
 // so setTitleBarOverlay and setAccentColor never get a value they throw on.
 const rgbColor = /^rgb\((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d), (25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d), (25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\)$/
 

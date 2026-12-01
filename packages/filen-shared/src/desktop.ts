@@ -367,7 +367,7 @@ export interface DesktopBridge {
 	readonly openInApp: DesktopOpenInApp
 	readonly drag: DesktopDrag
 	readonly window: DesktopWindowControls
-	setTitleBarColors(style: TitleBarStyle): void
+	setTitleBarStyle(style: TitleBarStyle): void
 	// A full-window layer is open (macOS moves the traffic lights to centre on its header); ignored elsewhere.
 	setWindowLayerOpen(open: boolean): void
 	// Calls back with the current state right away when it is known, then on every change. Returns the unsubscribe.

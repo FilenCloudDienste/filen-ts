@@ -129,7 +129,7 @@ function applyWindowLayers(): void {
 	}
 
 	if (bridge.platform !== "darwin") {
-		syncTitleBarColors()
+		syncTitleBarStyle()
 
 		return
 	}
@@ -206,7 +206,7 @@ let sentTitleBarStyle = ""
 // Windows and Linux draw minimize/maximize/close over the top band, and Windows 11 a border around the window;
 // keep them on the colours of the top full-window layer and as tall as its header, or on the shell's canvas and strip
 // while none is open.
-export function syncTitleBarColors(): void {
+export function syncTitleBarStyle(): void {
 	if (bridge === undefined || bridge.platform === "darwin") {
 		return
 	}
@@ -251,5 +251,5 @@ export function syncTitleBarColors(): void {
 	}
 
 	sentTitleBarStyle = sent
-	bridge.setTitleBarColors(style)
+	bridge.setTitleBarStyle(style)
 }

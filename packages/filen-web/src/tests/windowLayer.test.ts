@@ -41,19 +41,19 @@ function fakeContext(): CanvasRenderingContext2D {
 }
 
 function fakeBridge(platform: DesktopPlatform) {
-	const setTitleBarColors = vi.fn<DesktopBridge["setTitleBarColors"]>()
+	const setTitleBarStyle = vi.fn<DesktopBridge["setTitleBarStyle"]>()
 	const setWindowLayerOpen = vi.fn<DesktopBridge["setWindowLayerOpen"]>()
 
 	Object.defineProperty(window, "desktop", {
 		configurable: true,
-		value: { platform, setTitleBarColors, setWindowLayerOpen, onWindowState: () => () => undefined }
+		value: { platform, setTitleBarStyle, setWindowLayerOpen, onWindowState: () => () => undefined }
 	})
 
-	return { setTitleBarColors, setWindowLayerOpen }
+	return { setTitleBarStyle, setWindowLayerOpen }
 }
 
-function lastColors(setTitleBarColors: ReturnType<typeof fakeBridge>["setTitleBarColors"]) {
-	return setTitleBarColors.mock.calls.at(-1)?.[0]
+function lastColors(setTitleBarStyle: ReturnType<typeof fakeBridge>["setTitleBarStyle"]) {
+	return setTitleBarStyle.mock.calls.at(-1)?.[0]
 }
 
 beforeEach(() => {
@@ -104,11 +104,11 @@ afterEach(() => {
 
 describe("window layers", () => {
 	it("sends the layer's colours on Windows and the shell's again when it closes", async () => {
-		const { setTitleBarColors } = fakeBridge("win32")
+		const { setTitleBarStyle } = fakeBridge("win32")
 		const { pushWindowLayer } = await import("@/lib/desktop")
 		const layer = pushWindowLayer({ background: "--background", dark: false })
 
-		expect(lastColors(setTitleBarColors)).toEqual({
+		expect(lastColors(setTitleBarStyle)).toEqual({
 			color: rgb("light-background"),
 			symbolColor: rgb("light-muted"),
 			border: rgb("light-border"),
@@ -117,16 +117,16 @@ describe("window layers", () => {
 
 		layer.remove()
 
-		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
 	})
 
 	it("resolves a dark surface in dark tokens under a light theme", async () => {
-		const { setTitleBarColors } = fakeBridge("linux")
+		const { setTitleBarStyle } = fakeBridge("linux")
 		const { pushWindowLayer } = await import("@/lib/desktop")
 
 		pushWindowLayer({ background: "--canvas", dark: true })
 
-		expect(lastColors(setTitleBarColors)).toEqual({
+		expect(lastColors(setTitleBarStyle)).toEqual({
 			color: rgb("dark-canvas"),
 			symbolColor: rgb("dark-muted"),
 			border: rgb("dark-border"),
@@ -136,73 +136,73 @@ describe("window layers", () => {
 	})
 
 	it("re-sends only when the resolved colours change", async () => {
-		const { setTitleBarColors } = fakeBridge("win32")
+		const { setTitleBarStyle } = fakeBridge("win32")
 		const { pushWindowLayer } = await import("@/lib/desktop")
 		const layer = pushWindowLayer({ background: "--background", dark: false })
-		const calls = setTitleBarColors.mock.calls.length
+		const calls = setTitleBarStyle.mock.calls.length
 
 		layer.update({ background: "--background", dark: false })
 
-		expect(setTitleBarColors).toHaveBeenCalledTimes(calls)
+		expect(setTitleBarStyle).toHaveBeenCalledTimes(calls)
 	})
 
 	it("tells main a layer is open until the last one closes", async () => {
-		const { setTitleBarColors } = fakeBridge("linux")
-		const { pushWindowLayer, syncTitleBarColors } = await import("@/lib/desktop")
+		const { setTitleBarStyle } = fakeBridge("linux")
+		const { pushWindowLayer, syncTitleBarStyle } = await import("@/lib/desktop")
 
-		syncTitleBarColors()
+		syncTitleBarStyle()
 
-		expect(lastColors(setTitleBarColors)?.layerOpen).toBe(false)
+		expect(lastColors(setTitleBarStyle)?.layerOpen).toBe(false)
 
 		const layer = pushWindowLayer({ background: "--background", dark: false })
 
-		expect(lastColors(setTitleBarColors)?.layerOpen).toBe(true)
+		expect(lastColors(setTitleBarStyle)?.layerOpen).toBe(true)
 
 		const upper = pushWindowLayer({ background: "black", dark: true })
 
 		layer.remove()
 
-		expect(lastColors(setTitleBarColors)).toMatchObject({ color: "rgb(0, 0, 0)", layerOpen: true })
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: "rgb(0, 0, 0)", layerOpen: true })
 
 		upper.remove()
 
-		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
+		expect(lastColors(setTitleBarStyle)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
 	})
 
 	it("a theme sync while a layer is open resolves the top layer", async () => {
-		const { setTitleBarColors } = fakeBridge("win32")
-		const { pushWindowLayer, syncTitleBarColors } = await import("@/lib/desktop")
+		const { setTitleBarStyle } = fakeBridge("win32")
+		const { pushWindowLayer, syncTitleBarStyle } = await import("@/lib/desktop")
 
 		pushWindowLayer({ background: "--background", dark: false })
 		document.documentElement.classList.add("dark")
-		syncTitleBarColors()
+		syncTitleBarStyle()
 
-		expect(lastColors(setTitleBarColors)?.color).toBe(rgb("dark-background"))
+		expect(lastColors(setTitleBarStyle)?.color).toBe(rgb("dark-background"))
 	})
 
 	it("removing a lower layer keeps the top layer's chrome", async () => {
-		const { setTitleBarColors } = fakeBridge("win32")
+		const { setTitleBarStyle } = fakeBridge("win32")
 		const { pushWindowLayer } = await import("@/lib/desktop")
 		const a = pushWindowLayer({ background: "--background", dark: false })
 		const b = pushWindowLayer({ background: "black", dark: true })
 
 		a.remove()
 
-		expect(lastColors(setTitleBarColors)?.color).toBe("rgb(0, 0, 0)")
+		expect(lastColors(setTitleBarStyle)?.color).toBe("rgb(0, 0, 0)")
 
 		b.remove()
 
-		expect(lastColors(setTitleBarColors)?.color).toBe(rgb("light-canvas"))
+		expect(lastColors(setTitleBarStyle)?.color).toBe(rgb("light-canvas"))
 
-		const calls = setTitleBarColors.mock.calls.length
+		const calls = setTitleBarStyle.mock.calls.length
 
 		b.remove()
 
-		expect(setTitleBarColors).toHaveBeenCalledTimes(calls)
+		expect(setTitleBarStyle).toHaveBeenCalledTimes(calls)
 	})
 
 	it("on macOS sends open on the first layer and closed after the last, never colours", async () => {
-		const { setTitleBarColors, setWindowLayerOpen } = fakeBridge("darwin")
+		const { setTitleBarStyle, setWindowLayerOpen } = fakeBridge("darwin")
 		const { pushWindowLayer } = await import("@/lib/desktop")
 		const a = pushWindowLayer({ background: "--background", dark: false })
 		const b = pushWindowLayer({ background: "black", dark: true })
@@ -211,7 +211,7 @@ describe("window layers", () => {
 		b.remove()
 
 		expect(setWindowLayerOpen.mock.calls).toEqual([[false], [true], [false]])
-		expect(setTitleBarColors).not.toHaveBeenCalled()
+		expect(setTitleBarStyle).not.toHaveBeenCalled()
 	})
 
 	it("tells main no layer is open when the module loads on macOS", async () => {

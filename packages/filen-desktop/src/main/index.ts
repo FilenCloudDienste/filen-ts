@@ -2832,7 +2832,7 @@ if (!instanceLock.held) {
 		BrowserWindow.fromWebContents(event.sender)?.setWindowButtonPosition(trafficLightPosition(open))
 	})
 
-	ipcMain.on(CHANNELS.setTitleBarColors, (event, payload: unknown) => {
+	ipcMain.on(CHANNELS.setTitleBarStyle, (event, payload: unknown) => {
 		if (!isTrusted(event.senderFrame) || PLATFORM === "darwin") {
 			return
 		}

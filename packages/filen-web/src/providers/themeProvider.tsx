@@ -2,7 +2,7 @@
 import * as React from "react"
 import { DEFAULT_THEME_SETTING, isThemeSetting, type ThemeSetting } from "@filen/shared"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
-import { syncTitleBarColors } from "@/lib/desktop"
+import { syncTitleBarStyle } from "@/lib/desktop"
 
 export type Theme = ThemeSetting
 type ResolvedTheme = "dark" | "light"
@@ -70,7 +70,7 @@ function applyTheme(nextTheme: Theme) {
 	root.classList.remove("light", "dark")
 	root.classList.add(resolvedTheme)
 	syncThemeColor(resolvedTheme)
-	syncTitleBarColors()
+	syncTitleBarStyle()
 	restoreTransitions()
 }
 

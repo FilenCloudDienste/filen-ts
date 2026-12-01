@@ -13,7 +13,7 @@ async function renderStrip(platform: DesktopPlatform | undefined) {
 		value:
 			platform === undefined
 				? undefined
-				: { platform, onWindowState: () => () => undefined, setTitleBarColors: vi.fn(), setWindowLayerOpen: vi.fn() }
+				: { platform, onWindowState: () => () => undefined, setTitleBarStyle: vi.fn(), setWindowLayerOpen: vi.fn() }
 	})
 
 	const { TitleStrip } = await import("@/features/shell/components/titleStrip")
