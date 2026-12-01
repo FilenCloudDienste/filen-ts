@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import type { Plugin } from "vite"
 import { WASM_PATH, buildWasm } from "@filen/encoding-detect/build-wasm"
-import { COI_HEADERS } from "./sdk-artifacts-plugin"
+import { COI_HEADERS } from "./sdk-artifacts-plugin.ts"
 
 // @filen/encoding-detect's wasm module (chardetng), served from 'self'. Built from source (cargo, incremental) at build
 // start, and on the dev server's first request for it; a build emits it under /assets/encoding-detect/ with the first 8

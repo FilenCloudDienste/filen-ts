@@ -1,5 +1,5 @@
 import { defineConfig } from "vitest/config"
-import { budget } from "./src/tests/timing"
+import { budget } from "./src/tests/timing.ts"
 
 export default defineConfig({
 	test: {

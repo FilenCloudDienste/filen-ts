@@ -3,7 +3,7 @@ import { createReadStream, readdirSync, statSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { pipeline } from "node:stream/promises"
 import type { Plugin } from "vite"
-import type { AssistantModelFile, AssistantModelManifest } from "../src/features/assistant/runtime/manifest"
+import type { AssistantModelFile, AssistantModelManifest } from "../src/features/assistant/runtime/manifest.ts"
 
 const SPLIT_NAME = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/
 

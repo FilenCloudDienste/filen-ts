@@ -8,7 +8,7 @@
  * so un-awaited callers race exactly like production; copySync()/moveSync()
  * hold the synchronous implementations.
  *
- * vitest.config.ts aliases "expo-file-system" to this file, so tests need no
+ * vitest.config.mts aliases "expo-file-system" to this file, so tests need no
  * vi.mock for it; only the fast/strict/inline variants declare their own.
  *
  * Usage in test files:

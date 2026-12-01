@@ -3,7 +3,7 @@ import { dirname, extname, join, resolve, sep } from "node:path"
 import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
 import type { Plugin, ResolvedConfig } from "vite"
-import { COI_HEADERS } from "./shared"
+import { COI_HEADERS } from "./shared.ts"
 
 export { COI_HEADERS }
 

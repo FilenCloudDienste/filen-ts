@@ -4,25 +4,25 @@ import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { tanstackRouter } from "@tanstack/router-plugin/vite"
 import babel from "@rolldown/plugin-babel"
-import { sdkArtifacts, COI_HEADERS, SDK_ARTIFACTS } from "./vite/sdk-artifacts-plugin"
-import { officeFonts, OFFICE_FONTS_BASE } from "./vite/office-fonts-plugin"
-import { officeHyphenation } from "./vite/office-hyphenation-plugin"
-import { encodingDetectAsset } from "./vite/encoding-detect-plugin"
-import { spellcheckAssets, SPELLCHECK_BASE } from "./vite/spellcheck-assets-plugin"
-import { pdfjsAssets } from "./vite/pdfjs-assets-plugin"
-import { threeAssets } from "./vite/three-assets-plugin"
-import { ocrAssets } from "./vite/ocr-assets-plugin"
+import { sdkArtifacts, COI_HEADERS, SDK_ARTIFACTS } from "./vite/sdk-artifacts-plugin.ts"
+import { officeFonts, OFFICE_FONTS_BASE } from "./vite/office-fonts-plugin.ts"
+import { officeHyphenation } from "./vite/office-hyphenation-plugin.ts"
+import { encodingDetectAsset } from "./vite/encoding-detect-plugin.ts"
+import { spellcheckAssets, SPELLCHECK_BASE } from "./vite/spellcheck-assets-plugin.ts"
+import { pdfjsAssets } from "./vite/pdfjs-assets-plugin.ts"
+import { threeAssets } from "./vite/three-assets-plugin.ts"
+import { ocrAssets } from "./vite/ocr-assets-plugin.ts"
 import {
 	mermaidFrameAsset,
 	MERMAID_FRAME_ASSET_GLOB,
 	MERMAID_FRAME_ASSET_PATTERN,
 	MERMAID_FRAME_HEADERS
-} from "./vite/mermaid-frame-plugin"
-import { SINGLETONS } from "./vite/singletons"
-import { assistantModelDev } from "./vite/assistant-model"
-import { MUPDF_WASM_ALIAS } from "./vite/mupdf-wasm"
-import { filenHostFamily } from "./vite/filenHosts"
-import { isAllowedModelOrigin } from "./src/features/assistant/runtime/manifest"
+} from "./vite/mermaid-frame-plugin.ts"
+import { SINGLETONS } from "./vite/singletons.ts"
+import { assistantModelDev } from "./vite/assistant-model.ts"
+import { MUPDF_WASM_ALIAS } from "./vite/mupdf-wasm.ts"
+import { filenHostFamily } from "./vite/filenHosts.ts"
+import { isAllowedModelOrigin } from "./src/features/assistant/runtime/manifest.ts"
 
 // Vite's header options only reach the responses it serves with a body: the 304 Not Modified that
 // answers a revalidation goes out bare, from the preview's static handler and the dev server's module

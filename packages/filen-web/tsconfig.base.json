@@ -20,6 +20,9 @@
     "noUnusedParameters": true,
     "skipLibCheck": true,
     "noEmit": true,
+    // The Vite and Vitest configs and vite/ name the .ts files they import, as Vite's native config loader (Node
+    // stripping types) needs; the tests that import vite/ type-check those files under the app project too.
+    "allowImportingTsExtensions": true,
     "incremental": true,
     "paths": { "@/*": ["./src/*"] }
   }

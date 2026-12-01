@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, extname, join } from "node:path"
 import type { Plugin } from "vite"
-import { serveListedFiles } from "./shared"
+import { serveListedFiles } from "./shared.ts"
 
 // pdf.js's own data files, served from 'self': the CJK character maps (non-embedded Asian fonts), the standard 14
 // fonts (so documents lay out alike on every platform), the JPEG 2000 / JBIG2 / colour-management decoders with their

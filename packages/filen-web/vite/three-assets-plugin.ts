@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, extname, join } from "node:path"
 import type { Plugin } from "vite"
-import { serveListedFiles } from "./shared"
+import { serveListedFiles } from "./shared.ts"
 
 // The 3D viewer's decoders, served from 'self': Draco (compressed glTF geometry) and Basis Universal (KTX2 textures),
 // the wasm builds three ships. Their loaders ask for them by directory URL plus file name, so they cannot be

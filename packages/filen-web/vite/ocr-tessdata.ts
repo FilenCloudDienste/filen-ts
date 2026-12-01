@@ -3,7 +3,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { gzip as gzipCallback, gzipSync } from "node:zlib"
-import { type PinnedFile, record, sha256 } from "./shared"
+import { type PinnedFile, record, sha256 } from "./shared.ts"
 
 // The text recognition models (tessdata_fast, Apache-2.0) the app serves, pinned to one upstream commit. Committed:
 // ocr-tessdata.json, each model's size and SHA-256 and its gzip size (what a user downloads). Downloaded, verified,

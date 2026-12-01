@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
 import type { Plugin } from "vite"
-import { type PinnedFile, serveListedFiles, verifyPinned } from "./shared"
+import { type PinnedFile, serveListedFiles, verifyPinned } from "./shared.ts"
 
 // @filen/office's hyphenation patterns (assets/hyphenation), served from 'self'. A build emits each file under
 // /assets/office-hyphenation/ with the first 8 hex digits of its manifest SHA-256 in the name (immutable); the dev

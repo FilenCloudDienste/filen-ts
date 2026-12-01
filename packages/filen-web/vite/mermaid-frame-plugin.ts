@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { build, type Plugin, type Rolldown } from "vite"
-import { COI_HEADERS } from "./sdk-artifacts-plugin"
+import { COI_HEADERS } from "./sdk-artifacts-plugin.ts"
 
 // The diagram frame's script (src/mermaidFrame/entry.ts): mermaid and the frame's host, built as ONE classic script of
 // its own, so mermaid never enters the page's bundle. A build emits it at /assets/mermaid-frame-<hash>.js (the first 8

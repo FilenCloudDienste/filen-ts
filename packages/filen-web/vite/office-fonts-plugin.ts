@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, extname, join } from "node:path"
 import type { Plugin } from "vite"
-import { type PinnedFile, record, serveListedFiles, verifyPinned } from "./shared"
+import { type PinnedFile, record, serveListedFiles, verifyPinned } from "./shared.ts"
 
 // @filen/office's bundled document fonts and their licence files, served from 'self' (CSP font-src). A
 // build emits each face under /assets/ with its manifest SHA-256 in the name (cached as immutable, like

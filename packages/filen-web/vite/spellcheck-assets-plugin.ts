@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { gzip as gzipCallback } from "node:zlib"
 import type { Plugin } from "vite"
 import { WASM_PATH, buildWasm } from "@filen/spellcheck/build-wasm"
-import { COI_HEADERS, type PinnedFile, record, sha256, verifyPinned } from "./shared"
+import { COI_HEADERS, type PinnedFile, record, sha256, verifyPinned } from "./shared.ts"
 
 // @filen/spellcheck's wasm engine, its dictionaries and their licence files, served from 'self'. The engine
 // is built from source (cargo, incremental) and the dictionaries from their pinned upstream sources into
