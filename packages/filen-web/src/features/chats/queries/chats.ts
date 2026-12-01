@@ -30,21 +30,32 @@ const CHATS_QUERY_HASH = hashKey(CHATS_QUERY_KEY)
 // The clean read whose list is about to land: what cleanReadCancels takes once it does.
 let pendingCleanRead: number | null = null
 
-queryClient.getQueryCache().subscribe(event => {
-	// A fetch's own write; a patch (setQueryData) is a manual one.
-	if (
-		pendingCleanRead === null ||
-		event.type !== "updated" ||
-		event.action.type !== "success" ||
-		event.action.manual === true ||
-		event.query.queryHash !== CHATS_QUERY_HASH
-	) {
+let landingWatched = false
+
+// Subscribed on the first read rather than at import, so a module that only imports this one adds no listener.
+function watchLanding(): void {
+	if (landingWatched) {
 		return
 	}
 
-	cleanReadCancels = pendingCleanRead
-	pendingCleanRead = null
-})
+	landingWatched = true
+
+	queryClient.getQueryCache().subscribe(event => {
+		// A fetch's own write; a patch (setQueryData) is a manual one.
+		if (
+			pendingCleanRead === null ||
+			event.type !== "updated" ||
+			event.action.type !== "success" ||
+			event.action.manual === true ||
+			event.query.queryHash !== CHATS_QUERY_HASH
+		) {
+			return
+		}
+
+		cleanReadCancels = pendingCleanRead
+		pendingCleanRead = null
+	})
+}
 
 export function markChatsListUnsynced(): void {
 	listRead = null
@@ -97,6 +108,8 @@ focusManager.subscribe(focused => {
 // one-line pass-through no node-environment test can render, so this is exported and unit-tested
 // against a mocked sdkApi instead.
 export async function fetchChats(): Promise<Chat[]> {
+	watchLanding()
+
 	const epoch = currentSocketEpoch()
 	const at = Date.now()
 	const cancels = listFetchCancels
