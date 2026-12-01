@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
-import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
 // `files` list of flat maps. Only that shape is read, so anything else fails parsing instead of being skipped. Lines
@@ -290,7 +290,7 @@ export function sameApartFromStaging(localText: string, liveText: string): boole
 
 /**
  * The stagingPercentage a rollout writes, null meaning no key: pause is 0, percentage the given value, rollback the
- * given value or 100 %. 100 is always null, as a key of 100 excludes an install whose staging id maps to exactly 1.0.
+ * given value or 100 %, in canonical form.
  */
 export function rolloutStaging(mode: RolloutMode, percentage: number | undefined): number | null {
 	const value = mode === "pause" ? 0 : (percentage ?? (mode === "rollback" ? 100 : undefined))
@@ -299,5 +299,5 @@ export function rolloutStaging(mode: RolloutMode, percentage: number | undefined
 		throw new Error("percentage needs a value from 0 to 100")
 	}
 
-	return value === 100 ? null : value
+	return canonicalStagingPercentage(value)
 }
