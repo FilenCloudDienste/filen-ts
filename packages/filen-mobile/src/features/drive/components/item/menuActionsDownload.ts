@@ -219,8 +219,8 @@ export function buildOpenWithButton({ item, id, t }: { item: DriveItem; id: stri
 			const destination = result.data
 
 			// open.file expects a raw filesystem path (on Android it does `new File(path)` and wraps it through
-			// its own FileProvider) — normalizeFilePathForSdk, NOT normalizeFilePathForBlobUtil (which re-adds
-			// the file:// scheme). filen-tmp/ lives under the app cache dir, which blob-util's FileProvider
+			// its own FileProvider) — normalizeFilePathForSdk, never a file:// URL (blob-util percent-decodes
+			// those, which breaks names holding a valid escape such as "%20"). filen-tmp/ lives under the app cache dir, which blob-util's FileProvider
 			// cache-path root covers.
 			const openResult = await run(async () => {
 				const mimeType = await resolveMimeType({ mime: item.data.decryptedMeta?.mime, name: destination.name })

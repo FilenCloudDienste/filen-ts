@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, onTestFinished } from "vitest"
 
 // ------------------------------------------------------------------
 // Hoisted mocks (must be defined before any imports)
@@ -788,7 +788,7 @@ describe("downloadDriveItemToDevice — #24 Android single-file URI decoding", (
 
 		// Paths.join will percent-encode the space → "My%20Document.pdf" in the URI,
 		// but the SDK wrote bytes to the decoded path "My Document.pdf".
-		// The fix: normalizeFilePathForBlobUtil decodes it before passing to MediaStore.
+		// The fix: normalizeFilePathForSdk decodes it before passing to MediaStore.
 		const item = makeFileItem({ name: "My Document.pdf", mime: "application/pdf" })
 
 		const capturedSrc: string[] = []
@@ -820,7 +820,7 @@ describe("downloadDriveItemToDevice — #24 Android single-file URI decoding", (
 		mockNewTmpDir.mockReturnValue(tmpDir)
 
 		// A filename containing a literal "%" gets encoded by Paths.join to "%25".
-		// normalizeFilePathForBlobUtil must decode "%25" back to "%" so the path matches
+		// normalizeFilePathForSdk must decode "%25" back to "%" so the path matches
 		// what the SDK wrote.
 		const item = makeFileItem({ name: "50% off.txt", mime: "text/plain" })
 
@@ -846,6 +846,71 @@ describe("downloadDriveItemToDevice — #24 Android single-file URI decoding", (
 		expect(src).not.toContain("%25")
 		expect(src).toContain("50%")
 		expect(src).toContain("off.txt")
+	})
+
+	// blob-util percent-decodes a file:// source, so a name holding a valid escape must reach it as a
+	// plain path: "Report%202024.pdf" as a URL would name "Report 2024.pdf", which does not exist.
+	it.each(["Report%202024.pdf", "100%25.txt"])("passes a plain path without a scheme for %s", async name => {
+		const tmpDir = new FileSystem.Directory(`${TMP_BASE}/escape-file-test`)
+
+		mockNewTmpDir.mockReturnValue(tmpDir)
+
+		// The real Paths.join percent-encodes the name it appends; the mock appends it raw.
+		const join = FileSystem.Paths.join.bind(FileSystem.Paths)
+		const joinSpy = vi
+			.spyOn(FileSystem.Paths, "join")
+			.mockImplementation((first, ...rest) => join(first, ...rest.map(part => (typeof part === "string" ? encodeURIComponent(part) : part))))
+
+		onTestFinished(() => joinSpy.mockRestore())
+
+		const item = makeFileItem({ name, mime: "application/octet-stream" })
+
+		const capturedSrc: string[] = []
+
+		mockTransfersDownload.mockResolvedValue({ files: [], directories: [] })
+
+		mockCopyToMediaStore.mockImplementation((_meta: unknown, _type: string, src: string) => {
+			capturedSrc.push(src)
+
+			return Promise.resolve(undefined)
+		})
+
+		const result = await downloadDriveItemToDevice({ item })
+
+		expect(result.success).toBe(true)
+		expect(capturedSrc).toEqual([`/cache/filen-tmp/escape-file-test/${name}`])
+	})
+
+	it.each(["Report%202024.pdf", "100%25.txt"])("passes a plain path without a scheme for directory entry %s", async name => {
+		const tmpBase = `${TMP_BASE}/escape-dir-test`
+		const destUri = `${tmpBase}/dir`
+
+		fs.set(tmpBase, "dir")
+
+		mockNewTmpDir.mockReturnValue(new FileSystem.Directory(tmpBase))
+
+		const item = makeDirItem({ name: "dir", uuid: "escape-dir-uuid" })
+
+		mockTransfersDownload.mockImplementation(async () => {
+			fs.set(destUri, "dir")
+			// The real URI of an entry holds its name percent-encoded, as Paths.join writes it.
+			fs.set(`${destUri}/${encodeURIComponent(name)}`, new Uint8Array([1]))
+
+			return { files: [], directories: [] }
+		})
+
+		const captured: { parentFolder: string; src: string }[] = []
+
+		mockCopyToMediaStore.mockImplementation((meta: { parentFolder: string }, _type: string, src: string) => {
+			captured.push({ parentFolder: meta.parentFolder, src })
+
+			return Promise.resolve(undefined)
+		})
+
+		const result = await downloadDriveItemToDevice({ item })
+
+		expect(result.success).toBe(true)
+		expect(captured).toEqual([{ parentFolder: "Filen/dir", src: `/cache/filen-tmp/escape-dir-test/dir/${name}` }])
 	})
 })
 

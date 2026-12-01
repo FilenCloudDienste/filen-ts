@@ -6,7 +6,7 @@ import { type TFunction } from "i18next"
 import { run, runOrThrow, type Result, driveItemName } from "@filen/shared"
 import type { DriveItem } from "@/types"
 import { ensureDirectory, listLocalDirectoryRecursive } from "@/lib/fsUtils"
-import { normalizeFilePathForBlobUtil } from "@/lib/paths"
+import { normalizeFilePathForSdk } from "@/lib/paths"
 import { newTmpDir, newTmpStagedFile } from "@/lib/tmp"
 import { createCompletionGate } from "@/lib/completionGate"
 import { isFileItem } from "@/features/drive/driveSelectors"
@@ -62,6 +62,9 @@ async function copyToPublicDownloads({
 	sourceUri: string
 }): Promise<void> {
 	await removeExistingPublicCopy(`${parentFolder}/${name}`)
+
+	// A plain path, never a file:// URL: blob-util percent-decodes a file:// source, so a real name
+	// such as "Report%202024.pdf" would resolve to a file that does not exist.
 
 	await ReactNativeBlobUtil.default.media.copyToMediaStore(
 		{
@@ -145,7 +148,7 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 						name,
 						parentFolder: "Filen",
 						mimeType: fileMime,
-						sourceUri: normalizeFilePathForBlobUtil(destination.uri)
+						sourceUri: normalizeFilePathForSdk(destination.uri)
 					})
 
 					return
@@ -162,8 +165,8 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 					// copy is still reading from it.
 					const results = await Promise.allSettled(
 						files.map(async entry => {
-							const normalizedEntryPath = normalizeFilePathForBlobUtil(entry.uri)
-							const destinationUriNormalized = normalizeFilePathForBlobUtil(destination.uri)
+							const normalizedEntryPath = normalizeFilePathForSdk(entry.uri)
+							const destinationUriNormalized = normalizeFilePathForSdk(destination.uri)
 
 							// Relative path of this entry inside the destination dir — drives the
 							// public Download/ path (parentFolder) for this entry.

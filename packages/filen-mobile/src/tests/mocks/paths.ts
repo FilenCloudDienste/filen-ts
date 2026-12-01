@@ -12,5 +12,5 @@
 
 import { vi } from "vitest"
 
-export const { normalizeFilePathForSdk, normalizeFilePathForExpo, normalizeFilePathForBlobUtil, stripUriFragmentAndQuery } =
+export const { normalizeFilePathForSdk, normalizeFilePathForExpo, stripUriFragmentAndQuery } =
 	await vi.importActual<typeof import("@/lib/paths")>("@/lib/paths")

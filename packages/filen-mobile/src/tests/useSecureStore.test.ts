@@ -79,8 +79,7 @@ vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 // secureStore.ts imports normalizeFilePathForSdk from @/lib/paths (not @/lib/utils)
 vi.mock("@/lib/paths", () => ({
 	normalizeFilePathForSdk: (path: string) => path.trim().replace(/^file:\/+/, "/"),
-	normalizeFilePathForExpo: (path: string) => `file://${path.trim().replace(/^file:\/+/, "/")}`,
-	normalizeFilePathForBlobUtil: (path: string) => `file://${path.trim().replace(/^file:\/+/, "/")}`
+	normalizeFilePathForExpo: (path: string) => `file://${path.trim().replace(/^file:\/+/, "/")}`
 }))
 
 import { renderHook, act, waitFor } from "@testing-library/react"

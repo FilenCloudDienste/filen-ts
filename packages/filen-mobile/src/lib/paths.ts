@@ -52,10 +52,6 @@ export function normalizeFilePathForExpo(filePath: string): string {
 	return `file://${normalizedPath}`
 }
 
-export function normalizeFilePathForBlobUtil(filePath: string): string {
-	return `file://${normalizeFilePathForSdk(filePath)}`
-}
-
 /**
  * A URI reduced to its path, with any `?query` and `#fragment` dropped.
  *
