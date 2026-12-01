@@ -867,24 +867,41 @@ function modelledOn(node: Node, keep: KeptMarkers | undefined): readonly Mark[] 
 // only the source's part holds.
 // `notes`: note references stay (see KeptMarkers.notes).
 export function freshSlice(slice: Slice, copies?: SourceCopies, origin?: number, target?: number, notes?: boolean): Slice {
-	return new Slice(
-		freshContent(
-			slice.content,
-			copies === undefined
-				? undefined
-				: {
-						keys: NO_KEY_SET,
-						orphans: [],
-						none: true,
-						copies,
-						...(origin === undefined ? {} : { origin }),
-						...(target === undefined ? {} : { target }),
-						...(notes === true ? { notes } : {})
-					}
-		),
-		slice.openStart,
-		slice.openEnd
+	return inTableContext(
+		new Slice(
+			freshContent(
+				slice.content,
+				copies === undefined
+					? undefined
+					: {
+							keys: NO_KEY_SET,
+							orphans: [],
+							none: true,
+							copies,
+							...(origin === undefined ? {} : { origin }),
+							...(target === undefined ? {} : { target }),
+							...(notes === true ? { notes } : {})
+						}
+			),
+			slice.openStart,
+			slice.openEnd
+		)
 	)
+}
+
+// A slice of rows or cells (one cut inside a table or a row: what a selection across cells copies and drags) in
+// the table it came from, as the clipboard carries it. Fitted bare where no row or cell is open, ProseMirror puts
+// the open start's text into the paragraph there and leaves the row or cell it came from empty.
+export function inTableContext(slice: Slice): Slice {
+	const { content, openStart, openEnd } = slice
+	const type = content.firstChild?.type
+
+	if (type === nodes.table_row) return new Slice(Fragment.from(nodes.table.create(null, content)), openStart + 1, openEnd + 1)
+	if (type === nodes.table_cell) {
+		return new Slice(Fragment.from(nodes.table.create(null, nodes.table_row.create(null, content))), openStart + 2, openEnd + 2)
+	}
+
+	return slice
 }
 
 const NO_KEY_SET: ReadonlySet<string> = new Set()
@@ -899,18 +916,20 @@ export function freshSliceKeeping(
 	target?: number,
 	notes?: boolean
 ): Slice {
-	return new Slice(
-		freshContent(slice.content, {
-			keys,
-			orphans: [],
-			renew: true,
-			...(copies === undefined ? {} : { copies }),
-			...(origin === undefined ? {} : { origin }),
-			...(target === undefined ? {} : { target }),
-			...(notes === true ? { notes } : {})
-		}),
-		slice.openStart,
-		slice.openEnd
+	return inTableContext(
+		new Slice(
+			freshContent(slice.content, {
+				keys,
+				orphans: [],
+				renew: true,
+				...(copies === undefined ? {} : { copies }),
+				...(origin === undefined ? {} : { origin }),
+				...(target === undefined ? {} : { target }),
+				...(notes === true ? { notes } : {})
+			}),
+			slice.openStart,
+			slice.openEnd
+		)
 	)
 }
 
@@ -1175,6 +1194,23 @@ export function invariantViolation(tr: Transaction): string | undefined {
 		)
 			return "unwritableCopy"
 
+	// ProseMirror checks the content of the nodes a replace joins at its edges only: the closed nodes of a slice
+	// come in as they are, and fitting can leave one empty (a row whose cell went into a paragraph). No row
+	// without a cell, cell without a block or any other node its type does not allow may come in.
+	for (let index = 0; index < tr.steps.length; index++) {
+		const step = tr.steps[index]
+
+		if (step instanceof ReplaceStep && step.slice.size > 0) {
+			for (const replace of replacesOf(step))
+				if (holdsInvalidContent(replace.slice.content, replace.slice.openStart, replace.slice.openEnd, -1)) return "invalidContent"
+		} else if (
+			step instanceof ReplaceAroundStep &&
+			holdsInvalidContent(step.slice.content, step.slice.openStart, step.slice.openEnd, step.insert)
+		) {
+			return "invalidContent"
+		}
+	}
+
 	for (const range of deletedRanges(tr)) {
 		let violation: string | undefined
 
@@ -1234,6 +1270,29 @@ export function invariantViolation(tr: Transaction): string | undefined {
 	}
 
 	return undefined
+}
+
+// Whether `fragment` (a slice's content, `openStart` and `openEnd` deep open) holds a closed node whose content
+// its type does not allow. The open nodes and those around `gap` (where a ReplaceAroundStep puts what it wraps;
+// -1: none) are the replace's to check.
+function holdsInvalidContent(fragment: Fragment, openStart: number, openEnd: number, gap: number): boolean {
+	const last = fragment.childCount - 1
+	let offset = 0
+
+	for (let index = 0; index <= last; index++) {
+		const node = fragment.child(index)
+		const start = index === 0 ? openStart : 0
+		const end = index === last ? openEnd : 0
+		const inner = gap > offset && gap < offset + node.nodeSize ? gap - offset - 1 : -1
+
+		offset += node.nodeSize
+
+		if (node.isLeaf) continue
+		if (start === 0 && end === 0 && inner < 0 && node.type.contentMatch.matchFragment(node.content)?.validEnd !== true) return true
+		if (!node.isTextblock && holdsInvalidContent(node.content, Math.max(0, start - 1), Math.max(0, end - 1), inner)) return true
+	}
+
+	return false
 }
 
 const writableCopies = new WeakMap<object, boolean>()
@@ -3396,7 +3455,9 @@ export function docxInvariants(options: InvariantOptions = {}): Plugin {
 		props: {
 			transformPasted(slice, view) {
 				// A drag keeps its slice until the drop knows whether it moves (see handleDrop).
-				return view.dragging === null ? freshSlice(slice, options.copies, options.part, options.part, options.notes) : slice
+				return view.dragging === null
+					? freshSlice(slice, options.copies, options.part, options.part, options.notes)
+					: inTableContext(slice)
 			},
 			handleDrop(view, event, slice, moved) {
 				// A move keeps identity (the original is deleted); a drop from outside was parsed from the

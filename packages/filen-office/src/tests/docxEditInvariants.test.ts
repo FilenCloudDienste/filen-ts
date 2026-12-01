@@ -587,6 +587,55 @@ describe("docx editing invariants", () => {
 		expect(cells.filter(cell => cell.includes('w:fill="FF0000"') && cell.includes('<w:tcW w:w="2000" w:type="dxa"/>'))).toHaveLength(2)
 	})
 
+	// Rows cut inside their cells (a selection from one row's cell into the next's), fitted into a paragraph:
+	// bare, ProseMirror moves the first cell's text into the paragraph and leaves that row without a cell (cut
+	// at the end of the cell's text) or that cell without a block (cut before it).
+	describe("rows cut inside their cells", () => {
+		const ROWS =
+			'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>' +
+			`<w:tr><w:tc>${p("r1")}</w:tc></w:tr><w:tr><w:tc>${p("r2")}</w:tc></w:tr></w:tbl>`
+
+		async function opened(from: number): Promise<{ session: DocxEditorSession; slice: Slice; at: number }> {
+			const spec = await openSpec({ body: ROWS + p("after") })
+			const session = new DocxEditorSession(spec.context)
+			const doc = session.state.doc
+
+			return { session, slice: doc.slice(find(doc, "r1", from), find(doc, "r2", 1)), at: find(doc, "after") }
+		}
+
+		for (const [from, emptied] of [
+			[2, "table_row"],
+			[0, "table_cell"]
+		] as const) {
+			it(`refuses a replace that would leave a ${emptied} empty`, async () => {
+				const { session, slice, at } = await opened(from)
+				const doc = session.state.doc
+				const tr = session.state.tr.replaceRange(at, at, slice)
+
+				expect(slice.content.firstChild?.type).toBe(docxSchema.nodes.table_row)
+				expect(() => tr.doc.check()).toThrow(`Invalid content for node ${emptied}`)
+				expect(session.dispatch(tr)).toBe(false)
+				expect(session.state.doc).toBe(doc)
+			})
+		}
+
+		it("pastes and drops them as a table of whole rows", async () => {
+			const { session, slice, at } = await opened(2)
+			const fresh = freshSlice(slice)
+
+			expect(fresh.content.firstChild?.type).toBe(docxSchema.nodes.table)
+			expect(session.dispatch(session.state.tr.replaceRange(at, at, fresh))).toBe(true)
+			session.state.doc.check()
+
+			const pasted = session.state.doc.child(2)
+
+			expect(pasted.type).toBe(docxSchema.nodes.table)
+			expect(pasted.childCount).toBe(2)
+			expect(pasted.textContent).toBe("r")
+			expect(session.state.doc.lastChild?.textContent).toBe("after")
+		})
+	})
+
 	it("keeps a pasted table's own properties, its tracked change with the original", async () => {
 		const tblPr =
 			'<w:tblW w:w="4000" w:type="dxa"/><w:jc w:val="center"/><w:tblInd w:w="144" w:type="dxa"/>' +

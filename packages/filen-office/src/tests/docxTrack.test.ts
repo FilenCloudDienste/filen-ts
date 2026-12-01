@@ -9,7 +9,7 @@ import { Revision, RevisionFlag, type StoryPart } from "@filen/office/core/docx"
 import { DocxEditorSession, docxSchema, type DocxEditContext } from "@filen/office/core/docx/edit"
 import { DocxSaveError, prepareDocxSave, saveDocx } from "@filen/office/core/docx/write"
 import { parseXml } from "@filen/office/core/xml"
-import { isRemarking, markCommand, markInternal } from "../core/docx/edit/invariants/core"
+import { inTableContext, isRemarking, markCommand, markInternal } from "../core/docx/edit/invariants/core"
 import { DocxVerifyError } from "../core/docx/write/failure"
 import type { CheckInput } from "../core/docx/write/checks/index"
 import { revisionChecks } from "../core/docx/write/checks/revisions"
@@ -1137,8 +1137,8 @@ describe("docx tracked changes: recording details", () => {
 
 			return found
 		}
-		// From inside c1 to inside b3, pasted after "After".
-		const slice = original.slice(at("c1") + 1, at("b3") + 1)
+		// From inside c1 to inside b3, pasted after "After" (in its table, as a paste or drag carries it).
+		const slice = inTableContext(original.slice(at("c1") + 1, at("b3") + 1))
 
 		select(session, at("After") + 5)
 		expect(session.dispatch(session.state.tr.replaceSelection(slice))).toBe(true)
@@ -1147,10 +1147,8 @@ describe("docx tracked changes: recording details", () => {
 		const rows: number[] = []
 
 		result.child(result.childCount - 3).forEach(row => rows.push(row.attrs["revision"] as number))
-		expect([shown(result.child(result.childCount - 4)), shown(result.child(result.childCount - 2))]).toEqual([
-			"After[+1+]",
-			" the table"
-		])
+		// The rows go in whole: the text cut in c1 stays in its cell.
+		expect([shown(result.child(result.childCount - 4)), shown(result.child(result.childCount - 2))]).toEqual(["After", " the table"])
 		// Its mark is a new one (the paste split the paragraph), none deleted.
 		expect(result.child(result.childCount - 4).attrs["revision"]).toBe(RevisionFlag.Inserted)
 		expect(rows).toEqual([RevisionFlag.Inserted, RevisionFlag.Inserted, RevisionFlag.Inserted])

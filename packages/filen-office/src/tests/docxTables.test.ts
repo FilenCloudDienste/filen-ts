@@ -13,7 +13,7 @@ import { SetAttrsStep } from "../core/docx/edit/attrs"
 import { TABLE_UNITS } from "../core/docx/edit/handlers/tables"
 import { rightToLeft } from "../core/docx/edit/tables/hits"
 import { tableMap } from "../core/docx/edit/tables/map"
-import { markCommand, markInternal } from "../core/docx/edit/invariants/core"
+import { inTableContext, markCommand, markInternal } from "../core/docx/edit/invariants/core"
 import { TABLES_STAGE } from "../core/docx/edit/invariants/tables"
 import { clearCellRevision, removeCells } from "../core/docx/edit/tables/ops"
 import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
@@ -1169,7 +1169,7 @@ describe("table commands", () => {
 
 		// Rows 1 (deleted) to 3 (inserted), pasted after the table.
 		const doc = session.state.doc
-		const slice = doc.slice(textPos(doc, "a1"), textPos(doc, "c2") + 1)
+		const slice = inTableContext(doc.slice(textPos(doc, "a1"), textPos(doc, "c2") + 1))
 		const after = textPos(doc, "After")
 
 		session.dispatch(session.state.tr.setSelection(TextSelection.create(doc, after)))
