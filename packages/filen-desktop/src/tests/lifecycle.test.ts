@@ -5,7 +5,9 @@ import {
 	appIdentity,
 	closeAction,
 	createSigtermGuard,
-	rearmAfterSquirrel,
+	createSquirrelRearm,
+	rearmOnSquirrelAnswers,
+	SQUIRREL_ANSWERS,
 	SQUIRREL_REARM_DELAY_MS,
 	idleDestroyDue,
 	keepsRendererAlive,
@@ -273,32 +275,121 @@ describe("createSigtermGuard", () => {
 	})
 })
 
-describe("rearmAfterSquirrel", () => {
-	it("arms at once and again once Squirrel's transaction has surely ended, logging the second", () => {
-		const guard = { arm: vi.fn() }
+describe("SigtermGuard.rearm", () => {
+	it("arms again, but never after the listener ran", () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+
+		guard.arm()
+		expect(guard.rearm()).toBe(true)
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+		signals.emit("SIGTERM")
+		expect(guard.rearm()).toBe(false)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+	})
+
+	it("leaves the listener off while a blocking dialog holds it, and the dialog's end arms it", async () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+		const closing = Promise.withResolvers<null>()
+
+		guard.arm()
+
+		const shown = guard.around(true, () => closing.promise)
+
+		expect(guard.rearm()).toBe(false)
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+		closing.resolve(null)
+		await shown
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+	})
+
+	it("arms once the last of overlapping blocking dialogs closed, whichever closes first", async () => {
+		const signals = new EventEmitter()
+		const guard = createSigtermGuard(signals, vi.fn())
+		const first = Promise.withResolvers<null>()
+		const second = Promise.withResolvers<null>()
+
+		guard.arm()
+
+		const one = guard.around(true, () => first.promise)
+		const two = guard.around(true, () => second.promise)
+
+		first.resolve(null)
+		await one
+		expect(signals.listenerCount("SIGTERM")).toBe(0)
+		second.resolve(null)
+		await two
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
+	})
+})
+
+describe("createSquirrelRearm", () => {
+	function harness() {
+		const guard = { rearm: vi.fn(() => true) }
 		const log = vi.fn()
-		const later = vi.fn<(run: () => void, ms: number) => void>()
+		const timers: { run: () => void; ms: number; cancelled: boolean }[] = []
+		const rearm = createSquirrelRearm(
+			guard,
+			(run, ms) => {
+				const timer = { run, ms, cancelled: false }
 
-		rearmAfterSquirrel(guard, "update-downloaded", later, log)
-		expect(guard.arm).toHaveBeenCalledTimes(1)
-		expect(later).toHaveBeenCalledWith(expect.any(Function), SQUIRREL_REARM_DELAY_MS)
+				timers.push(timer)
 
-		later.mock.calls[0]?.[0]()
-		expect(guard.arm).toHaveBeenCalledTimes(2)
+				return () => {
+					timer.cancelled = true
+				}
+			},
+			log
+		)
+
+		return { guard, log, timers, rearm }
+	}
+
+	it("arms at once and again once Squirrel's transaction has surely ended, logging the second", () => {
+		const { guard, log, timers, rearm } = harness()
+
+		rearm("update-downloaded")
+		expect(guard.rearm).toHaveBeenCalledTimes(1)
+		expect(timers[0]?.ms).toBe(SQUIRREL_REARM_DELAY_MS)
+
+		timers[0]?.run()
+		expect(guard.rearm).toHaveBeenCalledTimes(2)
 		expect(log).toHaveBeenCalledWith("quit: SIGTERM listener armed again after Squirrel's update-downloaded")
 	})
 
-	it("re-installs the handler a reset to the default action took away", () => {
-		const signals = new EventEmitter()
-		const onSigterm = vi.fn()
-		const guard = createSigtermGuard(signals, onSigterm)
+	it("keeps one pending second arm, moved to the latest answer", () => {
+		const { timers, rearm } = harness()
 
-		guard.arm()
-		// What Node sees of signal(SIGTERM, SIG_DFL) is nothing; arming again closes and opens the listener's handle,
-		// which installs libuv's handler again.
-		rearmAfterSquirrel(guard, "error", run => run(), vi.fn())
-		expect(signals.listenerCount("SIGTERM")).toBe(1)
-		signals.emit("SIGTERM")
-		expect(onSigterm).toHaveBeenCalledTimes(1)
+		rearm("error")
+		rearm("error")
+		expect(timers).toHaveLength(2)
+		expect(timers[0]?.cancelled).toBe(true)
+		expect(timers[1]?.cancelled).toBe(false)
+	})
+
+	it("logs nothing when the second arm did not arm (the listener ran, or a dialog holds it)", () => {
+		const { guard, log, timers, rearm } = harness()
+
+		rearm("update-not-available")
+		guard.rearm.mockReturnValue(false)
+		timers[0]?.run()
+		expect(log).not.toHaveBeenCalled()
+	})
+})
+
+describe("rearmOnSquirrelAnswers", () => {
+	it("arms again on every answer that ends a transaction, not on checking-for-update", () => {
+		const squirrel = new EventEmitter()
+		const rearm = vi.fn()
+
+		rearmOnSquirrelAnswers(squirrel, rearm)
+
+		for (const event of SQUIRREL_ANSWERS) {
+			squirrel.emit(event)
+		}
+
+		squirrel.emit("checking-for-update")
+		expect(rearm.mock.calls.map(([event]) => event)).toEqual([...SQUIRREL_ANSWERS])
 	})
 })

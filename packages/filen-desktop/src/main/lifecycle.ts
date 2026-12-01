@@ -127,6 +127,9 @@ export interface SigtermGuard {
 	// SIGTERM then waits until they close.
 	around<T>(blocks: boolean, show: () => Promise<T>): Promise<T>
 	aroundSync<T>(show: () => T): T
+	// Arms again after something outside reset the signal's handler (Squirrel.Mac), unless the listener already ran or
+	// a blocking dialog holds it off (its end arms it). Whether it armed.
+	rearm(): boolean
 }
 
 // SIGTERM (the OS, a session or a process manager ending the app; the e2e harness too) runs `onSigterm` once, which
@@ -139,6 +142,8 @@ export interface SigtermGuard {
 export function createSigtermGuard(signals: SignalSource, onSigterm: () => void): SigtermGuard {
 	let armed = false
 	let used = false
+	// Blocking dialogs open now: the listener stays off until the last one closed.
+	let suspended = 0
 
 	const listener = (): void => {
 		armed = false
@@ -157,19 +162,39 @@ export function createSigtermGuard(signals: SignalSource, onSigterm: () => void)
 	}
 
 	// Takes the listener away for a blocking dialog; the returned function puts it back, unless it was used up before.
+	// Whether a blocking dialog took the listener away: it comes back once the last one closed.
+	let takenAway = false
+
 	const disarm = (): (() => void) => {
-		if (!armed) {
-			return () => undefined
+		suspended++
+
+		if (armed) {
+			signals.removeAllListeners("SIGTERM")
+			armed = false
+			takenAway = true
 		}
 
-		signals.removeAllListeners("SIGTERM")
-		armed = false
+		return () => {
+			suspended--
 
-		return arm
+			if (suspended === 0 && takenAway) {
+				takenAway = false
+				arm()
+			}
+		}
 	}
 
 	return {
 		arm,
+		rearm: () => {
+			if (used || suspended > 0) {
+				return false
+			}
+
+			arm()
+
+			return true
+		},
 		around: async (blocks, show) => {
 			const restore = blocks ? disarm() : () => undefined
 
@@ -194,19 +219,42 @@ export function createSigtermGuard(signals: SignalSource, onSigterm: () => void)
 // How long after Squirrel.Mac's answer its staging transaction has surely ended.
 export const SQUIRREL_REARM_DELAY_MS = 2000
 
+// Squirrel.Mac's answers that end one of its transactions. checking-for-update starts one, so it is not among them.
+export const SQUIRREL_ANSWERS = ["update-available", "update-not-available", "update-downloaded", "error"] as const
+
 // Squirrel.Mac runs in the app's process. While it stages an update it ignores SIGHUP, SIGINT, SIGQUIT and SIGTERM, and
 // when its transaction ends it resets them to the default action (SQRLCreateTransaction: signal(..., SIG_DFL)), which
-// takes the listener's handler with it: a SIGTERM then ended the app with no quit at all. Its answer (an update
-// downloaded, an error) can come before that reset, so the listener is armed again at once and once more after it.
-export function rearmAfterSquirrel(
-	guard: Pick<SigtermGuard, "arm">,
-	event: string,
-	later: (run: () => void, ms: number) => void,
+// takes the listener's handler with it: a SIGTERM then ended the app with no quit at all. Its answer can come before
+// that reset, so the listener is armed again at once and once more after it; one pending second arm at a time, moved to
+// the latest answer. The update becoming ready and an install starting arm it too (`rearm`), with no timer.
+export function createSquirrelRearm(
+	guard: Pick<SigtermGuard, "rearm">,
+	later: (run: () => void, ms: number) => () => void,
 	log: (message: string) => void
+): (event: string) => void {
+	let cancel: (() => void) | null = null
+
+	return event => {
+		guard.rearm()
+		cancel?.()
+		cancel = later(() => {
+			cancel = null
+
+			if (guard.rearm()) {
+				log(`quit: SIGTERM listener armed again after Squirrel's ${event}`)
+			}
+		}, SQUIRREL_REARM_DELAY_MS)
+	}
+}
+
+// Every answer of Squirrel's arms the listener again (createSquirrelRearm).
+export function rearmOnSquirrelAnswers(
+	squirrel: { on(event: (typeof SQUIRREL_ANSWERS)[number], listener: () => void): unknown },
+	rearm: (event: string) => void
 ): void {
-	guard.arm()
-	later(() => {
-		guard.arm()
-		log(`quit: SIGTERM listener armed again after Squirrel's ${event}`)
-	}, SQUIRREL_REARM_DELAY_MS)
+	for (const event of SQUIRREL_ANSWERS) {
+		squirrel.on(event, () => {
+			rearm(event)
+		})
+	}
 }

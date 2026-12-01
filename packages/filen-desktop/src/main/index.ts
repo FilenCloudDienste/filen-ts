@@ -119,7 +119,8 @@ import {
 	rendererGoneAction,
 	reopenUrl,
 	createSigtermGuard,
-	rearmAfterSquirrel,
+	createSquirrelRearm,
+	rearmOnSquirrelAnswers,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -1629,17 +1630,20 @@ const sessionEnd = createSessionEnd(source => {
 })
 
 // A SIGTERM ends the app as the OS session's end does: no busy prompt (a user's quit still asks).
-// Squirrel.Mac resets SIGTERM to the default action after staging (lifecycle.ts rearmAfterSquirrel).
-function rearmSigtermAfterSquirrel(event: string): void {
-	rearmAfterSquirrel(
-		sigterm,
-		event,
-		(run, ms) => {
-			setTimeout(run, ms).unref()
-		},
-		info
-	)
-}
+// Squirrel.Mac resets SIGTERM to the default action after staging (lifecycle.ts createSquirrelRearm).
+const rearmSigtermAfterSquirrel = createSquirrelRearm(
+	sigterm,
+	(run, ms) => {
+		const timer = setTimeout(run, ms)
+
+		timer.unref()
+
+		return () => {
+			clearTimeout(timer)
+		}
+	},
+	info
+)
 
 function endBySigterm(): void {
 	info("quit: SIGTERM")
@@ -1667,6 +1671,8 @@ function installUpdateNow(): void {
 	quitting = true
 	installingUpdate = true
 	applyTrayMenu()
+	// Squirrel's install runs its own transaction: the handler it may have reset is back for the quit that follows.
+	sigterm.rearm()
 
 	if (!updater.install()) {
 		warn("updater: nothing to install")
@@ -2868,6 +2874,8 @@ if (!instanceLock.held) {
 	app.on("before-quit", event => {
 		// Every quit asked, whatever follows: a quit that ends the app without its later lines still shows it came.
 		info(`quit: asked${quitting ? " again" : ""}`)
+		// A quit while the update waits installs it on quit (Squirrel on macOS): a SIGTERM meanwhile still ends it cleanly.
+		sigterm.rearm()
 
 		if (quitAfterDrag.defer()) {
 			event.preventDefault()
@@ -3411,12 +3419,7 @@ if (!instanceLock.held) {
 									squirrel.on("update-downloaded", events.downloaded)
 									squirrel.on("error", events.error)
 
-									squirrel.on("update-downloaded", () => {
-										rearmSigtermAfterSquirrel("update-downloaded")
-									})
-									squirrel.on("error", () => {
-										rearmSigtermAfterSquirrel("error")
-									})
+									rearmOnSquirrelAnswers(squirrel, rearmSigtermAfterSquirrel)
 								}
 							: null,
 					now: Date.now,
@@ -3428,6 +3431,8 @@ if (!instanceLock.held) {
 
 						if (ready !== lastReady) {
 							lastReady = ready
+							// Later than Squirrel's answer: its staging transaction has ended by now.
+							sigterm.rearm()
 							maybeRemind()
 						}
 					},
