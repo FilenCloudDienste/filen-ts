@@ -1,0 +1,203 @@
+import { readdirSync, readFileSync } from "node:fs"
+import path from "node:path"
+import { parseArgs } from "node:util"
+// Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
+import { canonicalStagingPercentage, parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"
+
+// Plans a desktop release's R2 upload from the local release directory, before anything goes up.
+//
+//   node scripts/uploadPlan.ts files <dir> <version>
+//     One "<file>\t<key>" line per object, artifacts before manifests.
+//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--manifests-only | --rollback]
+//     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
+//     in <file> (empty: none). Exit 10 in full mode when <version> is already live: the R2 leg is a no-op.
+//
+// Every refusal exits 1 with an ::error:: line.
+
+const usage =
+	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--manifests-only | --rollback]"
+const ALREADY_LIVE = 10
+
+function fail(message: string): never {
+	console.error(`::error::${message}`)
+	process.exit(1)
+}
+
+function attempt<T>(fn: () => T): T {
+	try {
+		return fn()
+	} catch (error) {
+		fail(error instanceof Error ? error.message : String(error))
+	}
+}
+
+// Only regular files go up: a subdirectory or anything else would be silently left behind or misread.
+function releaseFiles(dir: string): string[] {
+	const names: string[] = []
+
+	for (const entry of attempt(() => readdirSync(dir, { withFileTypes: true }))) {
+		if (entry.isDirectory()) {
+			fail(`${path.join(dir, entry.name)} is a directory; a release directory holds only files`)
+		}
+
+		if (!entry.isFile()) {
+			fail(`${path.join(dir, entry.name)} is not a regular file`)
+		}
+
+		names.push(entry.name)
+	}
+
+	return names
+}
+
+const topLine = /^([A-Za-z][\w-]*):(?:\s+(.*))?$/
+
+function unquote(value: string): string {
+	const trimmed = value.trim()
+
+	if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+		return trimmed.slice(1, -1).replaceAll("''", "'")
+	}
+
+	if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+		return trimmed.slice(1, -1)
+	}
+
+	return trimmed
+}
+
+// A manifest's top-level version and stagingPercentage lines; a repeated key is refused.
+function manifestFields(text: string, manifest: string): { version: string | undefined; staging: string | undefined } {
+	const fields = new Map<string, string>()
+
+	for (const line of text.split("\n")) {
+		const match = topLine.exec(line.endsWith("\r") ? line.slice(0, -1) : line)
+		const key = match?.[1]
+
+		if (key !== "version" && key !== "stagingPercentage") {
+			continue
+		}
+
+		if (fields.has(key)) {
+			fail(`${manifest}: more than one top-level ${key}`)
+		}
+
+		fields.set(key, unquote(match?.[2] ?? ""))
+	}
+
+	return { version: fields.get("version"), staging: fields.get("stagingPercentage") }
+}
+
+function newPointer(dir: string, version: string): string {
+	const manifests = releaseFiles(dir).filter(isManifestName).sort()
+
+	if (manifests.length === 0) {
+		fail(`no latest*.yml in ${dir}`)
+	}
+
+	let staging: number | null | undefined
+
+	for (const manifest of manifests) {
+		const fields = manifestFields(
+			attempt(() => readFileSync(path.join(dir, manifest), "utf8")),
+			manifest
+		)
+
+		if (fields.version !== version) {
+			fail(`${manifest}: version ${JSON.stringify(fields.version ?? null)}, expected ${JSON.stringify(version)}`)
+		}
+
+		const value = attempt(() => parseStagingPercentage(fields.staging, manifest))
+
+		if (staging !== undefined && value !== staging) {
+			fail(`the manifests disagree on stagingPercentage (${staging ?? "none"} and ${value ?? "none"} in ${manifest})`)
+		}
+
+		staging = value
+	}
+
+	const canonical = attempt(() => canonicalStagingPercentage(staging ?? null))
+
+	return attempt(() => serializePointer(canonical === null ? { version } : { version, stagingPercentage: canonical }))
+}
+
+// The live pointer's version; null for an empty file or one that does not parse as a pointer.
+function liveVersion(file: string): string | null {
+	const text = attempt(() => readFileSync(file, "utf8"))
+
+	if (text.trim() === "") {
+		return null
+	}
+
+	let json: unknown
+
+	try {
+		json = JSON.parse(text)
+	} catch {
+		return null
+	}
+
+	if (typeof json !== "object" || json === null || !("version" in json)) {
+		return null
+	}
+
+	return typeof json.version === "string" && isStableVersion(json.version) ? json.version : null
+}
+
+const { values, positionals } = attempt(() =>
+	parseArgs({
+		allowPositionals: true,
+		options: {
+			live: { type: "string" },
+			"manifests-only": { type: "boolean", default: false },
+			rollback: { type: "boolean", default: false }
+		}
+	})
+)
+const [command, dir, version, ...extra] = positionals
+
+if (!dir || !version || extra.length > 0) {
+	fail(usage)
+}
+
+if (!isStableVersion(version)) {
+	fail(`Invalid release version: ${JSON.stringify(version)}`)
+}
+
+if (command === "files") {
+	if (values.live !== undefined || values["manifests-only"] || values.rollback) {
+		fail(usage)
+	}
+
+	const plan = attempt(() => uploadOrder(releaseFiles(dir), version))
+
+	process.stdout.write(plan.map(({ file, key }) => `${file}\t${key}\n`).join(""))
+} else if (command === "pointer") {
+	if (values.live === undefined || (values["manifests-only"] && values.rollback)) {
+		fail(usage)
+	}
+
+	const pointer = newPointer(dir, version)
+	const current = liveVersion(values.live)
+
+	if (values["manifests-only"]) {
+		if (current !== version) {
+			fail(`manifests-only needs ${version} live on R2; live: ${current ?? "none or unreadable"}`)
+		}
+	} else if (values.rollback) {
+		if (current === null) {
+			fail("rollback needs a live pointer on R2")
+		}
+
+		if (current === version) {
+			fail(`${version} is already live; nothing to roll back to`)
+		}
+	} else if (current === version) {
+		process.exit(ALREADY_LIVE)
+	}
+
+	process.stdout.write(pointer)
+} else {
+	fail(usage)
+}
