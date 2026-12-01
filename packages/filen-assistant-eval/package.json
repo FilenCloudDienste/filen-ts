@@ -20,7 +20,7 @@
 		"@filen/shared": "workspace:*",
 		"arktype": "2.2.10",
 		"franc-min": "6.2.0",
-		"node-llama-cpp": "3.22.1"
+		"node-llama-cpp": "3.22.4"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",

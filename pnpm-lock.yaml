@@ -226,8 +226,8 @@ importers:
         specifier: 6.2.0
         version: 6.2.0
       node-llama-cpp:
-        specifier: 3.22.1
-        version: 3.22.1(supports-color@8.1.1)(typescript@6.0.3)
+        specifier: 3.22.4
+        version: 3.22.4(supports-color@8.1.1)(typescript@6.0.3)
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1
@@ -260,8 +260,8 @@ importers:
         specifier: workspace:*
         version: link:../filen-shared
       node-llama-cpp:
-        specifier: 3.22.1
-        version: 3.22.1(supports-color@8.1.1)(typescript@6.0.3)
+        specifier: 3.22.4
+        version: 3.22.4(supports-color@8.1.1)(typescript@6.0.3)
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1
@@ -354,8 +354,8 @@ importers:
         specifier: 1.9.0
         version: 1.9.0
       node-llama-cpp:
-        specifier: 3.22.1
-        version: 3.22.1(supports-color@8.1.1)(typescript@6.0.3)
+        specifier: 3.22.4
+        version: 3.22.4(supports-color@8.1.1)(typescript@6.0.3)
       playwright-core:
         specifier: 1.65.1
         version: 1.65.1
@@ -3021,8 +3021,8 @@ packages:
   '@fontsource-variable/inter@5.3.0':
     resolution: {integrity: sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==}
 
-  '@huggingface/jinja@0.5.10':
-    resolution: {integrity: sha512-SgS1D1bglQ94ceD4ZCL6eayUDy9uV1xuyk61OjgSxU5GJh7upqZCKII0JoTYMc6wWsg3JUgaPRX0ElQzXPk3Cw==}
+  '@huggingface/jinja@0.5.13':
+    resolution: {integrity: sha512-jM17MqFily1iyT/1LD3r5w8/CZiyapVB0+7vOw48PfVtzyKsXStmHE4jVTyDAD05Tqv3un1xrS9ILUU1ugQAYQ==}
     engines: {node: '>=18'}
 
   '@humanfs/core@0.19.2':
@@ -3383,93 +3383,93 @@ packages:
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
     engines: {node: '>= 20.19.0'}
 
-  '@node-llama-cpp/linux-arm64@3.22.1':
-    resolution: {integrity: sha512-W+7naKCXX9/eEjjFmRS8vvx91QyLXDbeFxexZc3bh/PtQABZgmRL3C0AtYYXn4YGTj/3Qor4lWZn2tpjZFPLdQ==}
+  '@node-llama-cpp/linux-arm64@3.22.4':
+    resolution: {integrity: sha512-mWkEYNg6DFGzuZaDyCATMn3MPnr2odAIJO0A89j2frcbwZkoTWW0FLUjUluA8aAjJRBRnI+dI6ME/x953VDIYg==}
     engines: {node: '>=20.0.0'}
     cpu: [arm64, x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-armv7l@3.22.1':
-    resolution: {integrity: sha512-v/pHg4BcQHRDna+YYq4vWp44HCFluar4hAiB732Pa5PF89flMXhHSku68tQn+25RJjuc3TtoeY/i57WnX9GrdQ==}
+  '@node-llama-cpp/linux-armv7l@3.22.4':
+    resolution: {integrity: sha512-1igBnysHH8UQhN2pErJVxs+8tW6G6IfSo78YcvM2rAqt+6ixU9Xa57dztNYCAHDtFVlRBHRqK4v7FQF5sfiC5g==}
     engines: {node: '>=20.0.0'}
     cpu: [arm, x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-riscv64@3.22.1':
-    resolution: {integrity: sha512-AUnyUgcIUiGbWce/jWqM13Hs3wPyIZG3mxnR/GXm3/F8g8vNlqCldeVdRS6lyZ0xWQkCowdMQkbdoQuuu7YWOw==}
+  '@node-llama-cpp/linux-riscv64@3.22.4':
+    resolution: {integrity: sha512-X37jMqjF7q7m+WyTtMekEeKfulFB8HNjcKN/Vm6AsNGNrB92W/6angB/98xkG7BUBQYro1qp5H0AICevUljOKA==}
     engines: {node: '>=20.0.0'}
     cpu: [riscv64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-x64-cuda-ext@3.22.1':
-    resolution: {integrity: sha512-4e5ajkiM2aR2WAdB/N/ACk4weEhHvOAIrzxZPsIX0xDFW5+6hhShuy1/vs88SK9NGdgAco9IyE28eYS0H1efpA==}
+  '@node-llama-cpp/linux-x64-cuda-ext@3.22.4':
+    resolution: {integrity: sha512-kls5hmlBb7o2CbqIlV5vmznI5X5Svn/mGwldRj0Phym4H7TPIOwGWsf8QbY7xQIoCw9+JwUHWbJY36xMfW+eKQ==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-x64-cuda@3.22.1':
-    resolution: {integrity: sha512-8rQCjyNNLZJUFit+YpjwlC4hwkKgOMIkB2wuycKBf8NU2O3ySKbiWZQ8aw9ku2nUTXjSnUIrE6KB88itduTBuA==}
+  '@node-llama-cpp/linux-x64-cuda@3.22.4':
+    resolution: {integrity: sha512-Q/il6prM5gHMwqoFjQpW2lRCoQCSKCOwiZidapsYRoI4dDjcXJraVgT1dQugPwAJZ/JLjxxb/VVmJpobmWYbnw==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-x64-vulkan@3.22.1':
-    resolution: {integrity: sha512-bBxqU+JOcBu1nb5Qj2zcMci+JByT1E8EajHvYodyNfVIPkEhXh+/HMwR1/BT7xP08YK0hks+kM8fglER0P8JEg==}
+  '@node-llama-cpp/linux-x64-vulkan@3.22.4':
+    resolution: {integrity: sha512-VczQJ3qbvyC8L3s2FhBpHgZVWlPETHgjdyntw1XzRLIY+fk2xhxrCfw3Qvyrv2mm8weUOmNTjiedC+gHQJyWPw==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/linux-x64@3.22.1':
-    resolution: {integrity: sha512-5uCCDNqWCNfaAm8aR/Uzxbo4HBpKgNF91kCHPepKhgMgV2OAmatoefbOlMihsqCiH2Od35E/eUHQCFbfRBJuOg==}
+  '@node-llama-cpp/linux-x64@3.22.4':
+    resolution: {integrity: sha512-L2dLOzw2AN+FzzpiRS9odeuAmwiDp0xxxGhhanbpDuZbN72Lz+ysa6+spUrBquZY4HDj9UvVNzXWQxSWvA7NIQ==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@node-llama-cpp/mac-arm64-metal@3.22.1':
-    resolution: {integrity: sha512-ZnKeJSCcT7ueulMEktdWxjf4AcgbvaLvWdNYzBuysgMEypD9VjGQmMGAU0O4sybVmiaz3o+rdiYV4AUD4P3M4g==}
+  '@node-llama-cpp/mac-arm64-metal@3.22.4':
+    resolution: {integrity: sha512-Vfj/oLQ9nNdnm8iR0hQzl2MV5iPYroXH45XEQykF39nbKkCBcsuqBOAf3l6vUkt9LbuEWn6COYEyqx6ISBuwhQ==}
     engines: {node: '>=20.0.0'}
     cpu: [arm64, x64]
     os: [darwin]
 
-  '@node-llama-cpp/mac-x64@3.22.1':
-    resolution: {integrity: sha512-z28s8otqJDPGvLrEOK1/8yuvN1bZQIftetvlEaZn9Sbi8nMZlsw4q1Of3oScxhk0V+T20lgzYNGTXPN1tV/bpQ==}
+  '@node-llama-cpp/mac-x64@3.22.4':
+    resolution: {integrity: sha512-JQJ0KB5rjnlNvwoJ9+NBFGmwMLB+dxzv5W8aE7KCn46BiUjSIMP39ZRZFwZ4FthfMYAi/+8s16EklonjiLvBwg==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [darwin]
 
-  '@node-llama-cpp/win-arm64@3.22.1':
-    resolution: {integrity: sha512-//HLMt4nf9KqUPlmvYbLSZXdtSUQgBBsp9D3NuMcJfJSHGRtZ26enh92gE2AqJq5EB/m43mDSdjSpQYq/oa1Pw==}
+  '@node-llama-cpp/win-arm64@3.22.4':
+    resolution: {integrity: sha512-BJr81A4VFGlZBNHnIOCJrwb5v2mMn8PsrG3Edn/T9KYzNKzvitnuqumaD9DVR4PT0vUz2Ead8VLjl9Oms+5iDw==}
     engines: {node: '>=20.0.0'}
     cpu: [arm64, x64]
     os: [win32]
 
-  '@node-llama-cpp/win-x64-cuda-ext@3.22.1':
-    resolution: {integrity: sha512-TybtWp/gNXZ7Bjzty8pqNonltffzOw6GlIdal02VLwEzyIzqxosVgBkksjM3E5xm2+L0RUxsGLmBFPsNUTHQsQ==}
+  '@node-llama-cpp/win-x64-cuda-ext@3.22.4':
+    resolution: {integrity: sha512-Nf3df7qSMsyUM21XCAgczc69ouNOwOe1YJ7eputv3LFYBAhjJpxl6HUVUsypXRZ4yiyoW+wY+ScfSJz9kA3MaA==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [win32]
 
-  '@node-llama-cpp/win-x64-cuda@3.22.1':
-    resolution: {integrity: sha512-2oC1qcnm+ierlkwFp8FdMvl0/9HC0wq3OZXlw1CkrIIwRA/B4vD1fNYEOIwqS500qePGsDQEuzoFB+DKsPBTgw==}
+  '@node-llama-cpp/win-x64-cuda@3.22.4':
+    resolution: {integrity: sha512-/dTAclSuGyIhPhYm/OUuDwBjRiY20zoSSPCK2WRLp/ryvXmIrpx4+GPNjAV+lhWy7TYY0Obhmz21jMuhQYrMgQ==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [win32]
 
-  '@node-llama-cpp/win-x64-vulkan@3.22.1':
-    resolution: {integrity: sha512-Y7S2K9T7kBhnbgTIAoEnn1hrD5QQZT939I8ywd2CqXTMJwst7qPW5H7vCt0nvMQtec96Wd9yf4JoHSNPwberpQ==}
+  '@node-llama-cpp/win-x64-vulkan@3.22.4':
+    resolution: {integrity: sha512-rkiHcMF+vr/kNn7yPGR5dtrtCCUn48iUNz/oCsk5rl1bdQ86zIVpg/FvyQMb1a8gdO9iBqELJLjXWGkFvMUqzg==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [win32]
 
-  '@node-llama-cpp/win-x64@3.22.1':
-    resolution: {integrity: sha512-qffeWJTnQOBNtTFikWl+Vtly4fSORn/OAd6AJCAq8u93IUI0NTKeF7nwKRqA8KCtIOL9KzF+yIQ7plkV+Fm8aQ==}
+  '@node-llama-cpp/win-x64@3.22.4':
+    resolution: {integrity: sha512-5RxMuCV5P2dRlhqWgu/9LypXT2u7FKf8y65Qu0JDd4mTxBhobVt0H0ciwGmmhYi8yhBMWt7R93rlq+RW0oZSgw==}
     engines: {node: '>=20.0.0'}
     cpu: [x64]
     os: [win32]
@@ -4311,8 +4311,8 @@ packages:
   '@simple-git/args-pathspec@1.0.4':
     resolution: {integrity: sha512-EtMX6XjRWSastG2SdkmSQByPtJ9dx/NIjnHbpQPCYt62j4RmSx5rgLTGpw0YCjF5h191gZOmBfheOT23cRSFdw==}
 
-  '@simple-git/argv-parser@1.1.1':
-    resolution: {integrity: sha512-Q9lBcfQ+VQCpQqGJFHe5yooOS5hGdLFFbJ5R+R5aDsnkPCahtn1hSkMcORX65J2Z5lxSkD0lQorMsncuBQxYUw==}
+  '@simple-git/argv-parser@3.0.0':
+    resolution: {integrity: sha512-MhLm6/9J7PiVZghJnaJG4tOc+rTotsSINJkjbUqZA7lYmYklOXdk+d0UZ8Pm8WFcMuxafx3oSUIYYYnPY92GTQ==}
 
   '@sinclair/typebox@0.27.12':
     resolution: {integrity: sha512-hhyNJ+nbR6ZR7pToHvllEFun9TL0sbL+tk/ON75lo+Xas054uez98qRbsuNt7MBCyZKK4+8Yli/OAGZhmfBZ/g==}
@@ -4662,6 +4662,7 @@ packages:
   '@tinyhttp/content-disposition@2.2.4':
     resolution: {integrity: sha512-5Kc5CM2Ysn3vTTArBs2vESUt0AQiWZA86yc1TI3B+lxXmtEq133C1nxXNOgnzhrivdPZIh3zLj5gDnZjoLL5GA==}
     engines: {node: '>=12.17.0'}
+    deprecated: No longer maintained. Use content-disposition@3 instead.
 
   '@tokenizer/token@0.3.0':
     resolution: {integrity: sha512-OvjF+z51L3ov0OyAU0duzsYuvO01PH7x4t6DJx+guahgTnBHkhJdG7soQeTSFLWN3efnHyibZ4Z8l2EuWwJN3A==}
@@ -8853,8 +8854,8 @@ packages:
   node-int64@0.4.0:
     resolution: {integrity: sha512-O5lz91xSOeoXP6DulyHfllpq+Eg00MWitZIbtPfoSEvqIHdl5gfcY6hYzDWnj0qD5tz52PI08u9qUvSVeUBeHw==}
 
-  node-llama-cpp@3.22.1:
-    resolution: {integrity: sha512-bltIipuWmc123H7tMIgDGKSsSrhmhlQYeVUC48XTjVW7XGJJiJJyCdlTMzQ/LiWoPkGDpcL4FviDpgw7qfTiDw==}
+  node-llama-cpp@3.22.4:
+    resolution: {integrity: sha512-858llnlJZTvW8aFP5aBexBZBNZdKndcPTFnPGrobTFnDzw8mT8rdG0hG0mWhQpA7/9woApipXenu4OgM/BhVTQ==}
     engines: {node: '>=20.0.0'}
     hasBin: true
     peerDependencies:
@@ -10074,8 +10075,8 @@ packages:
     resolution: {integrity: sha512-bzyZ1e88w9O1iNJbKnOlvYTrWPDl46O1bG0D3XInv+9tkPrxrN8jUUTiFlDkkmKWgn1M6CfIA13SuGqOa9Korw==}
     engines: {node: '>=14'}
 
-  simple-git@3.36.0:
-    resolution: {integrity: sha512-cGQjLjK8bxJw4QuYT7gxHw3/IouVESbhahSsHrX97MzCL1gu2u7oy38W6L2ZIGECEfIBG4BabsWDPjBxJENv9Q==}
+  simple-git@4.1.0:
+    resolution: {integrity: sha512-FZJESy4Vxahk4eOadmRsWF5TjhCrfpDP563j8jAMbMEi/phIHPDgzN/tDkRIZ2GyQdLKEeXMPXqA8hhWjAdQZA==}
 
   simple-plist@1.3.1:
     resolution: {integrity: sha512-iMSw5i0XseMnrhtIzRb7XpQEXepa9xhWxGUojHBL43SIpQuDQkh3Wpy67ZbDzZVr6EKxvwVChnVpdl8hEVLDiw==}
@@ -13231,7 +13232,7 @@ snapshots:
 
   '@fontsource-variable/inter@5.3.0': {}
 
-  '@huggingface/jinja@0.5.10': {}
+  '@huggingface/jinja@0.5.13': {}
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -13588,46 +13589,46 @@ snapshots:
 
   '@noble/hashes@2.4.0': {}
 
-  '@node-llama-cpp/linux-arm64@3.22.1':
+  '@node-llama-cpp/linux-arm64@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-armv7l@3.22.1':
+  '@node-llama-cpp/linux-armv7l@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-riscv64@3.22.1':
+  '@node-llama-cpp/linux-riscv64@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-x64-cuda-ext@3.22.1':
+  '@node-llama-cpp/linux-x64-cuda-ext@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-x64-cuda@3.22.1':
+  '@node-llama-cpp/linux-x64-cuda@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-x64-vulkan@3.22.1':
+  '@node-llama-cpp/linux-x64-vulkan@3.22.4':
     optional: true
 
-  '@node-llama-cpp/linux-x64@3.22.1':
+  '@node-llama-cpp/linux-x64@3.22.4':
     optional: true
 
-  '@node-llama-cpp/mac-arm64-metal@3.22.1':
+  '@node-llama-cpp/mac-arm64-metal@3.22.4':
     optional: true
 
-  '@node-llama-cpp/mac-x64@3.22.1':
+  '@node-llama-cpp/mac-x64@3.22.4':
     optional: true
 
-  '@node-llama-cpp/win-arm64@3.22.1':
+  '@node-llama-cpp/win-arm64@3.22.4':
     optional: true
 
-  '@node-llama-cpp/win-x64-cuda-ext@3.22.1':
+  '@node-llama-cpp/win-x64-cuda-ext@3.22.4':
     optional: true
 
-  '@node-llama-cpp/win-x64-cuda@3.22.1':
+  '@node-llama-cpp/win-x64-cuda@3.22.4':
     optional: true
 
-  '@node-llama-cpp/win-x64-vulkan@3.22.1':
+  '@node-llama-cpp/win-x64-vulkan@3.22.4':
     optional: true
 
-  '@node-llama-cpp/win-x64@3.22.1':
+  '@node-llama-cpp/win-x64@3.22.4':
     optional: true
 
   '@nodelib/fs.scandir@2.1.5':
@@ -14365,7 +14366,7 @@ snapshots:
 
   '@simple-git/args-pathspec@1.0.4': {}
 
-  '@simple-git/argv-parser@1.1.1':
+  '@simple-git/argv-parser@3.0.0':
     dependencies:
       '@simple-git/args-pathspec': 1.0.4
 
@@ -19895,9 +19896,9 @@ snapshots:
 
   node-int64@0.4.0: {}
 
-  node-llama-cpp@3.22.1(supports-color@8.1.1)(typescript@6.0.3):
+  node-llama-cpp@3.22.4(supports-color@8.1.1)(typescript@6.0.3):
     dependencies:
-      '@huggingface/jinja': 0.5.10
+      '@huggingface/jinja': 0.5.13
       async-retry: 1.3.3
       bytes: 3.1.2
       chalk: 5.6.2
@@ -19918,7 +19919,7 @@ snapshots:
       pretty-ms: 9.3.1
       proper-lockfile: 4.1.2
       semver: 7.8.5
-      simple-git: 3.36.0(supports-color@8.1.1)
+      simple-git: 4.1.0(supports-color@8.1.1)
       slice-ansi: 8.0.0
       stdout-update: 4.0.1
       strip-ansi: 7.2.0
@@ -19926,20 +19927,20 @@ snapshots:
       which: 6.0.1
       yargs: 17.7.3
     optionalDependencies:
-      '@node-llama-cpp/linux-arm64': 3.22.1
-      '@node-llama-cpp/linux-armv7l': 3.22.1
-      '@node-llama-cpp/linux-riscv64': 3.22.1
-      '@node-llama-cpp/linux-x64': 3.22.1
-      '@node-llama-cpp/linux-x64-cuda': 3.22.1
-      '@node-llama-cpp/linux-x64-cuda-ext': 3.22.1
-      '@node-llama-cpp/linux-x64-vulkan': 3.22.1
-      '@node-llama-cpp/mac-arm64-metal': 3.22.1
-      '@node-llama-cpp/mac-x64': 3.22.1
-      '@node-llama-cpp/win-arm64': 3.22.1
-      '@node-llama-cpp/win-x64': 3.22.1
-      '@node-llama-cpp/win-x64-cuda': 3.22.1
-      '@node-llama-cpp/win-x64-cuda-ext': 3.22.1
-      '@node-llama-cpp/win-x64-vulkan': 3.22.1
+      '@node-llama-cpp/linux-arm64': 3.22.4
+      '@node-llama-cpp/linux-armv7l': 3.22.4
+      '@node-llama-cpp/linux-riscv64': 3.22.4
+      '@node-llama-cpp/linux-x64': 3.22.4
+      '@node-llama-cpp/linux-x64-cuda': 3.22.4
+      '@node-llama-cpp/linux-x64-cuda-ext': 3.22.4
+      '@node-llama-cpp/linux-x64-vulkan': 3.22.4
+      '@node-llama-cpp/mac-arm64-metal': 3.22.4
+      '@node-llama-cpp/mac-x64': 3.22.4
+      '@node-llama-cpp/win-arm64': 3.22.4
+      '@node-llama-cpp/win-x64': 3.22.4
+      '@node-llama-cpp/win-x64-cuda': 3.22.4
+      '@node-llama-cpp/win-x64-cuda-ext': 3.22.4
+      '@node-llama-cpp/win-x64-vulkan': 3.22.4
       typescript: 6.0.3
     transitivePeerDependencies:
       - supports-color
@@ -21432,12 +21433,12 @@ snapshots:
 
   signal-exit@4.1.0: {}
 
-  simple-git@3.36.0(supports-color@8.1.1):
+  simple-git@4.1.0(supports-color@8.1.1):
     dependencies:
       '@kwsites/file-exists': 1.1.1(supports-color@8.1.1)
       '@kwsites/promise-deferred': 1.1.1
       '@simple-git/args-pathspec': 1.0.4
-      '@simple-git/argv-parser': 1.1.1
+      '@simple-git/argv-parser': 3.0.0
       debug: 4.4.3(supports-color@8.1.1)
     transitivePeerDependencies:
       - supports-color
