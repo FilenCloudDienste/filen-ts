@@ -5,22 +5,28 @@ import { cn } from "@filen/shared"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
-import { POPUP_EDGE_PADDING, PopupAnchorInBand, anchorInWindowBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import {
+	POPUP_EDGE_PADDING,
+	PopupAnchorInBand,
+	usePopupCollisionPadding,
+	usePopupRootAnchor,
+	usePopupTriggerRef
+} from "@/lib/popupCollisionPadding"
 
 // Notes whether the trigger that opens it sits under the window buttons' band, for the positioner.
 function Select<Value, Multiple extends boolean | undefined = false>({
 	onOpenChange,
 	...props
 }: SelectPrimitive.Root.Props<Value, Multiple>) {
-	const [inBand, setInBand] = React.useState(false)
+	const { anchor, opened } = usePopupRootAnchor(props.open)
 
 	return (
-		<PopupAnchorInBand value={inBand}>
+		<PopupAnchorInBand value={anchor}>
 			<SelectPrimitive.Root
 				{...props}
 				onOpenChange={(open, eventDetails) => {
 					if (open) {
-						setInBand(anchorInWindowBand(eventDetails))
+						opened(eventDetails)
 					}
 
 					onOpenChange?.(open, eventDetails)
@@ -64,6 +70,7 @@ function SelectTrigger({
 	className,
 	size: sizeProp,
 	children,
+	ref,
 	...props
 }: SelectPrimitive.Trigger.Props & {
 	size?: "sm" | "default"
@@ -82,6 +89,7 @@ function SelectTrigger({
 				className
 			)}
 			{...props}
+			ref={usePopupTriggerRef(ref)}
 		>
 			{children}
 			<SelectPrimitive.Icon render={<ChevronDownIcon className="pointer-events-none size-4 text-muted-foreground" />} />
@@ -94,7 +102,7 @@ function SelectTrigger({
 // bottom margins cancel in that layout, so the list stays aligned with the trigger and clamps below the window buttons'
 // strip only when it would reach past it.
 function SelectPositioner({ children }: Pick<SelectPrimitive.Positioner.Props, "children">) {
-	const padding = usePopupCollisionPadding(React.use(PopupAnchorInBand))
+	const padding = usePopupCollisionPadding(React.use(PopupAnchorInBand).inBand)
 	const strip = padding.top > POPUP_EDGE_PADDING
 
 	return (

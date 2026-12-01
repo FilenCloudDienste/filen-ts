@@ -11,7 +11,7 @@ type ButtonProps = ComponentProps<typeof Button>
 
 // Rendered inside the Portal, so only an open tooltip follows the padding.
 function StageTooltipPositioner({ children }: { children: ReactNode }) {
-	const padding = usePopupCollisionPadding(use(PopupAnchorInBand))
+	const padding = usePopupCollisionPadding(use(PopupAnchorInBand).inBand)
 
 	return (
 		<TooltipPrimitive.Positioner

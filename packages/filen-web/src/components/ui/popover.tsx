@@ -1,23 +1,28 @@
 "use client"
 
-import { use, useState } from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 
 import { cn } from "@filen/shared"
 import { SuspendDragRegions } from "@/components/ui/suspendDragRegions"
-import { PopupAnchorInBand, anchorInWindowBand, positionerAnchorInBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import {
+	PopupAnchorInBand,
+	usePopupCollisionPadding,
+	usePopupRootAnchor,
+	usePopupTriggerRef,
+	usePositionerAnchorInBand
+} from "@/lib/popupCollisionPadding"
 
 // Notes whether the trigger that opens it sits under the window buttons' band, for the positioner.
 function Popover<Payload>({ onOpenChange, ...props }: PopoverPrimitive.Root.Props<Payload>) {
-	const [inBand, setInBand] = useState(false)
+	const { anchor, opened } = usePopupRootAnchor(props.open)
 
 	return (
-		<PopupAnchorInBand value={inBand}>
+		<PopupAnchorInBand value={anchor}>
 			<PopoverPrimitive.Root
 				{...props}
 				onOpenChange={(open, eventDetails) => {
 					if (open) {
-						setInBand(anchorInWindowBand(eventDetails))
+						opened(eventDetails)
 					}
 
 					onOpenChange?.(open, eventDetails)
@@ -27,11 +32,12 @@ function Popover<Payload>({ onOpenChange, ...props }: PopoverPrimitive.Root.Prop
 	)
 }
 
-function PopoverTrigger({ ...props }: PopoverPrimitive.Trigger.Props) {
+function PopoverTrigger({ ref, ...props }: PopoverPrimitive.Trigger.Props) {
 	return (
 		<PopoverPrimitive.Trigger
 			data-slot="popover-trigger"
 			{...props}
+			ref={usePopupTriggerRef(ref)}
 		/>
 	)
 }
@@ -43,7 +49,7 @@ function PopoverPositioner({
 	anchor,
 	children
 }: Pick<PopoverPrimitive.Positioner.Props, "align" | "side" | "anchor" | "children">) {
-	const padding = usePopupCollisionPadding(positionerAnchorInBand(anchor, use(PopupAnchorInBand)))
+	const padding = usePopupCollisionPadding(usePositionerAnchorInBand(anchor))
 
 	return (
 		<PopoverPrimitive.Positioner

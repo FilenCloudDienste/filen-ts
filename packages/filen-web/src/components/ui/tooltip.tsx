@@ -1,9 +1,9 @@
-import { use, useState } from "react"
+import { use } from "react"
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 
 import { cn } from "@filen/shared"
 import { isFocusReturn } from "@/components/ui/tooltip.logic"
-import { PopupAnchorInBand, anchorInWindowBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
+import { PopupAnchorInBand, usePopupCollisionPadding, usePopupRootAnchor, usePopupTriggerRef } from "@/lib/popupCollisionPadding"
 
 function TooltipProvider({ ...props }: Omit<TooltipPrimitive.Provider.Props, "delay">) {
 	return (
@@ -18,10 +18,10 @@ function TooltipProvider({ ...props }: Omit<TooltipPrimitive.Provider.Props, "de
 // A trigger given focus back by a closing popup opens no tooltip: it would cover what sits beside the trigger and take
 // the next Escape, which the user meant for the layer under it.
 function Tooltip({ onOpenChange, ...props }: TooltipPrimitive.Root.Props) {
-	const [inBand, setInBand] = useState(false)
+	const { anchor, opened } = usePopupRootAnchor(props.open)
 
 	return (
-		<PopupAnchorInBand value={inBand}>
+		<PopupAnchorInBand value={anchor}>
 			<TooltipPrimitive.Root
 				{...props}
 				onOpenChange={(open, eventDetails) => {
@@ -32,7 +32,7 @@ function Tooltip({ onOpenChange, ...props }: TooltipPrimitive.Root.Props) {
 					}
 
 					if (open) {
-						setInBand(anchorInWindowBand(eventDetails))
+						opened(eventDetails)
 					}
 
 					onOpenChange?.(open, eventDetails)
@@ -42,18 +42,19 @@ function Tooltip({ onOpenChange, ...props }: TooltipPrimitive.Root.Props) {
 	)
 }
 
-function TooltipTrigger({ ...props }: TooltipPrimitive.Trigger.Props) {
+function TooltipTrigger({ ref, ...props }: TooltipPrimitive.Trigger.Props) {
 	return (
 		<TooltipPrimitive.Trigger
 			data-slot="tooltip-trigger"
 			{...props}
+			ref={usePopupTriggerRef(ref)}
 		/>
 	)
 }
 
 // Rendered inside the Portal, so only an open tooltip follows the padding.
 function TooltipPositioner({ side, children }: Pick<TooltipPrimitive.Positioner.Props, "side" | "children">) {
-	const padding = usePopupCollisionPadding(use(PopupAnchorInBand))
+	const padding = usePopupCollisionPadding(use(PopupAnchorInBand).inBand)
 
 	return (
 		<TooltipPrimitive.Positioner
