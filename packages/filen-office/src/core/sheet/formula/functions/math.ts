@@ -5,8 +5,8 @@ import { divError, numError, SheetFunctionPlugin, type PluginCall, type PluginSt
 // ROUNDDOWN, TRUNC, ISEVEN, ISODD and the CEILING and FLOOR family. Each case is the function's page on
 // support.microsoft.com and its ECMA-376 Part 1 §18.17.7 entry:
 // - INT rounds down, toward minus infinity: INT(-8.9) is -9 (the engine truncated it to -8).
-// - MOD's result has the divisor's sign: MOD(-3,2) is 1 (the engine gave JavaScript's remainder, -1); a multiple of
-//   the divisor leaves 0 (below).
+// - MOD's result has the divisor's sign: MOD(-3,2) is 1 (as the engine's has since 3.5); a multiple of the divisor
+//   leaves 0 (below).
 // - The ROUND family rounds decimal digits ("digits 0–4 round down, while digits 5–9 round up", §18.17.7.278) of the
 //   number at the 15 significant digits Excel holds ("Floating-point arithmetic may give inaccurate results in
 //   Excel"): ROUND(1.005,2) is 1.01, ROUNDDOWN(0.29,2) 0.29 and ROUNDDOWN(8.94-8,2) 0.94 as LibreOffice 7.5 gives them,

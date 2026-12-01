@@ -17,7 +17,7 @@
 // - Volatility: "always" for those learn.microsoft.com's "Excel Recalculation" names volatile, and RAND and
 //   RANDARRAY, which return new numbers at every calculation (their pages); "arguments" for INFO, CELL and SUMIF,
 //   volatile depending on their arguments there.
-// - Support: "hyperformula" for the names HyperFormula 3.4.0 registers; "cached" for those that need a network
+// - Support: "hyperformula" for the names HyperFormula 3.5.0 registers; "cached" for those that need a network
 //   service, an add-in, an OLAP connection or a locale's character tables, whose result in the file is kept;
 //   "plugin" for those the app's own engine plugins add (core/sheet/formula/functions); "missing" for the rest, whose
 //   result in the file is kept until a plugin adds them. (A few "hyperformula" functions are replaced by a plugin

@@ -9,7 +9,7 @@ const BUILT_IN = new Set(HyperFormula.getRegisteredFunctionNames("enGB"))
 // The catalogue's "hyperformula" support against the engine itself: exactly the names it registers.
 describe("sheet function catalogue against HyperFormula", () => {
 	it("is read from the engine version the app ships", () => {
-		expect(HyperFormula.version).toBe("3.4.0")
+		expect(HyperFormula.version).toBe("3.5.0")
 	})
 
 	it("marks as calculated by HyperFormula exactly the functions the engine registers", () => {

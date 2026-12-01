@@ -196,7 +196,7 @@
 		"eslint": "^10.16.0",
 		"happy-dom": "^21.0.4",
 		"mupdf": "1.28.6",
-		"node-forge": "1.4.3",
+		"node-forge": "1.4.4",
 		"pdfjs-dist": "6.4.299",
 		"pkijs": "3.4.3",
 		"prettier": "^3.10.1",
@@ -218,9 +218,9 @@
 	},
 	"dependencies": {
 		"@filen/shared": "workspace:*",
-		"brotli": "2.1.0",
+		"brotli": "2.2.0",
 		"fflate": "0.8.3",
-		"hyperformula": "3.4.0"
+		"hyperformula": "3.5.0"
 	},
 	"peerDependencies": {
 		"@codemirror/autocomplete": "^6.20.3",
@@ -259,7 +259,7 @@
 		"@replit/codemirror-lang-svelte": "^6.0.0",
 		"asn1js": "^3.1.0",
 		"mupdf": "1.28.6",
-		"node-forge": "^1.4.3",
+		"node-forge": "^1.4.4",
 		"pdfjs-dist": "^6.4.299",
 		"pkijs": "^3.4.3",
 		"prosemirror-history": "^1.5.2",
