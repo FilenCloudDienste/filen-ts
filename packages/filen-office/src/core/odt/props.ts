@@ -383,7 +383,7 @@ function borderLine(value: string, lineWidths: string | undefined): BorderLine |
 
 	if (style === "none" || style === "hidden" || width === 0) return undefined
 
-	let value_ = "single"
+	let value_: string
 
 	switch (style) {
 		case "double":

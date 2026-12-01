@@ -363,16 +363,17 @@ describe("screen placement", () => {
 
 	it("uses the screens only when the permission is already granted", async () => {
 		const getScreenDetails = vi.fn(() => Promise.resolve({ screens: [laptop, projector], currentScreen: laptop }))
+		// Defined, not assigned: the window's own navigator and screen are accessors without a setter.
 		const opener = (state: string) =>
-			Object.assign(Object.create(window) as Window, {
-				getScreenDetails,
-				navigator: { permissions: { query: () => Promise.resolve({ state }) } },
-				screen: { availWidth: 1440, availHeight: 900 },
-				screenX: 0,
-				screenY: 0,
-				outerWidth: 1440,
-				outerHeight: 900
-			})
+			Object.create(window, {
+				getScreenDetails: { value: getScreenDetails },
+				navigator: { value: { permissions: { query: () => Promise.resolve({ state }) } } },
+				screen: { value: { availWidth: 1440, availHeight: 900 } },
+				screenX: { value: 0 },
+				screenY: { value: 0 },
+				outerWidth: { value: 1440 },
+				outerHeight: { value: 900 }
+			}) as Window
 		const prompt = createScreenPlacement(opener("prompt"))
 
 		expect(await prompt.refresh()).toBe(false)

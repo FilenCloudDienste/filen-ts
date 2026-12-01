@@ -109,7 +109,7 @@ export class GlDevice {
 		canvas.className = "fo-show-gl"
 		canvas.setAttribute("aria-hidden", "true")
 
-		let gl: WebGL2RenderingContext | null = null
+		let gl: WebGL2RenderingContext | null
 
 		try {
 			gl = canvas.getContext("webgl2", {

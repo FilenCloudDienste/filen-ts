@@ -235,8 +235,8 @@ export async function soak(bytes: Uint8Array, options: SoakOptions = {}): Promis
 	let commentStep = 0
 	let bytesOut: Uint8Array | undefined
 	let text = ""
-	let clearedHeapMb = 0
-	let historyLimitMb = 0
+	let clearedHeapMb: number
+	let historyLimitMb: number
 	let passes = 0
 
 	// The last save's bytes and text are read after its memory is: the harness holds nothing across saves.

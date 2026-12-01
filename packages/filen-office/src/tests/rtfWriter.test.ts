@@ -413,6 +413,16 @@ function noted(count: number): Uint8Array {
 	return latin1(`${NOTED_HEADER}${body}}`)
 }
 
+// A list table's lists 1..count, one level each.
+function manyLists(count: number): string {
+	let lists = ""
+
+	for (let k = 1; k <= count; k++)
+		lists += `{\\list\\listtemplateid${k}{\\listlevel\\levelnfc0\\levelstartat1{\\leveltext\\'02\\'00.;}\\fi-360\\li720}\\listid${k}}`
+
+	return lists
+}
+
 describe("RTF writer, large documents", () => {
 	it("proves and saves a document of thousands of footnotes in time linear in their count", { timeout: budget(120_000) }, async () => {
 		const source = await opened(noted(5000))
@@ -481,19 +491,13 @@ describe("RTF writer, large documents", () => {
 	})
 
 	it("adds a list after 200,000 lists of the source, numbering it after the largest", { timeout: budget(120_000) }, async () => {
-		let lists = ""
-
-		for (let k = 1; k <= 200_000; k++)
-			lists += `{\\list\\listtemplateid${k}{\\listlevel\\levelnfc0\\levelstartat1{\\leveltext\\'02\\'00.;}\\fi-360\\li720}\\listid${k}}`
-
+		// The 200,000 lists are a temporary of the source text: nothing holds them while the source is written.
 		const source = await opened(
 			latin1(
-				`${NOTED_HEADER}{\\*\\listtable${lists}}{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}` +
+				`${NOTED_HEADER}{\\*\\listtable${manyLists(200_000)}}{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}` +
 					"\\pard\\plain\\ls1\\ilvl0 Item one\\par\n\\pard\\plain Plain\\par\n}"
 			)
 		)
-
-		lists = ""
 
 		const written = await writeRtf(source, {
 			parts: new Map([

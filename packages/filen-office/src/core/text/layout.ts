@@ -1326,7 +1326,7 @@ export class ParagraphLayouter {
 		const text = p.text
 		let low = start
 		let lowWidth = 0
-		let high = end
+		let high: number
 		let step = 1
 
 		for (;;) {

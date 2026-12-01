@@ -61,7 +61,7 @@ function attach(context: PdfEngineContext, channel: PdfByteChannel, password: st
 	const { mupdf, host } = context
 	const reader = new SyncRangeReader(channel.buffer, channel.port, channel.length, { deadlineMs: host.readDeadlineMs, now: host.now })
 	const stream = new mupdf.Stream(syncRangeStreamHandle(reader))
-	let document: Mupdf.PDFDocument | null = null
+	let document: Mupdf.PDFDocument | null
 
 	try {
 		document = mupdf.Document.openDocument(stream, "application/pdf").asPDF()

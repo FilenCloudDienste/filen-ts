@@ -234,7 +234,6 @@ function sourceRegion(context: DocxEditContext, part: StoryPart, parent: Node, i
 	let at = pos
 	let sectPr = NO_SOURCE
 	let breaks = 0
-	let updatable = true
 
 	for (let k = index; k < parent.childCount; k++) {
 		const block = parent.child(k)
@@ -256,7 +255,7 @@ function sourceRegion(context: DocxEditContext, part: StoryPart, parent: Node, i
 		at += block.nodeSize
 
 		if (item === toc.last) {
-			updatable = breaks <= 1 && rebuildable(part, toc) && tocOptions(parseFieldCode(toc.instruction)).supported
+			const updatable = breaks <= 1 && rebuildable(part, toc) && tocOptions(parseFieldCode(toc.instruction)).supported
 
 			return {
 				from: pos,

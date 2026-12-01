@@ -65,7 +65,7 @@ export class DocxMediaCache {
 	// too large or not an image the platform shows. Every acquire needs one release.
 	acquire(partName: string, type: string): Promise<string | undefined> {
 		const key = `${type}\u0000${partName}`
-		let entry = this.entries.get(key)
+		const entry = this.entries.get(key)
 
 		if (entry !== undefined) {
 			this.entries.delete(key)
@@ -87,7 +87,6 @@ export class DocxMediaCache {
 			load: Promise.resolve(undefined)
 		}
 
-		entry = created
 		this.entries.set(key, created)
 		created.load = (async () => {
 			if (type.length === 0) {

@@ -52,7 +52,7 @@ describe("3D transition frames", () => {
 	})
 
 	it(`writes a second of a fracture's frames in ≤ ${String(CSS_LIMIT_MS)} ms CPU`, { timeout: budget(60_000) }, () => {
-		Reflect.set(globalThis, "CSS", { supports: () => true })
+		vi.stubGlobal("CSS", { supports: () => true })
 		// happy-dom has no canvas: a 2D context that draws nothing (the frames' cost is the CSS written).
 		const nothing = (): void => undefined
 		const context = {
@@ -103,7 +103,6 @@ describe("3D transition frames", () => {
 
 			expect(spent).toBeLessThan(budget(CSS_LIMIT_MS))
 		} finally {
-			Reflect.deleteProperty(globalThis, "CSS")
 			vi.restoreAllMocks()
 			host.remove()
 		}

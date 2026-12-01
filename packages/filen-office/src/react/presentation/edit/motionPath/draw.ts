@@ -300,7 +300,7 @@ export class PathDrawing {
 
 		if (extra > 0 && this.pointer !== undefined) {
 			out[k++] = this.pointer.x
-			out[k++] = this.pointer.y
+			out[k] = this.pointer.y
 		}
 
 		return out

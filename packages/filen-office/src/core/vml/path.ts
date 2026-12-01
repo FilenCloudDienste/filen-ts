@@ -267,7 +267,7 @@ export class PathScanner {
 				expecting = true
 				i++
 			} else {
-				if (expecting && values > 0 && values++ < MAX_COMMAND_VALUES) onValue("")
+				if (expecting && values > 0 && values < MAX_COMMAND_VALUES) onValue("")
 
 				break
 			}

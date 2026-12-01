@@ -268,7 +268,9 @@ describe("xlsx reader fuzz", () => {
 			try {
 				outcome = await exercise(bytes)
 			} catch (error) {
-				throw new Error(`mutant ${n} (seed ${SEED}): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
+				throw new Error(`mutant ${n} (seed ${SEED}): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`, {
+					cause: error
+				})
 			}
 
 			const elapsed = performance.now() - started

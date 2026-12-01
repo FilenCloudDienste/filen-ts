@@ -148,7 +148,7 @@ const XFRM_CHILDREN: ReadonlySet<string> = new Set(["off", "ext", "chOff", "chEx
 // Whether the shape's own a:xfrm (or p:xfrm of a graphic frame) is one an attribute rewrite reproduces: only
 // off/ext (chOff/chExt on a group), or none at all (an inherited box gets one inserted).
 export function xfrmProves(document: XmlDocument, element: number): boolean {
-	let xfrm = -1
+	let xfrm: number
 
 	switch (document.localName(element)) {
 		case "sp":

@@ -753,8 +753,6 @@ export class Translator implements PropsSink {
 		const attributes = this.attributes(node)
 		const styleName = attributes.get("text:style-name")
 		const style = this.styles.paragraph(styleName, this.scope)
-		let pPr = ""
-
 		for (const reason of style.reasons) this.lossy(reason)
 		let pageBreak = this.breakAfter
 
@@ -854,7 +852,7 @@ export class Translator implements PropsSink {
 
 		const outline = heading ? Number(attributes.get("text:outline-level") ?? "0") : 0
 
-		pPr = `${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${head}${numPr}${props.tail}${outline >= 1 && outline <= 9 ? `<w:outlineLvl w:val="${outline - 1}"/>` : ""}`
+		const pPr = `${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${head}${numPr}${props.tail}${outline >= 1 && outline <= 9 ? `<w:outlineLvl w:val="${outline - 1}"/>` : ""}`
 
 		const runs = new Runs(this)
 
@@ -1637,7 +1635,7 @@ function datePicture(style: OdfDataStyle | undefined): string | undefined {
 
 // A link target after "#": percent-decoded, without LibreOffice's "|outline" style suffixes.
 function decodeAnchor(target: string): string {
-	let decoded = target
+	let decoded: string
 
 	try {
 		decoded = decodeURIComponent(target)

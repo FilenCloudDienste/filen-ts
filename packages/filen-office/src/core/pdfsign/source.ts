@@ -37,10 +37,9 @@ export async function readExactly(source: PdfByteSource, offset: number, length:
 	if (first.length === 0 || first.length > length) throw new PdfSourceError()
 
 	const out = new Uint8Array(length)
-	let filled = 0
-
 	out.set(first)
-	filled = first.length
+
+	let filled = first.length
 
 	while (filled < length) {
 		const chunk = await source.read(offset + filled, length - filled)

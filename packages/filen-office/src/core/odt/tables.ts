@@ -230,8 +230,6 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 					continue
 				}
 
-				skip = 0
-
 				const span = Math.max(
 					1,
 					Math.min(gridCount - column, Number(cellAttributes.get("table:number-columns-spanned") ?? "1") || 1)

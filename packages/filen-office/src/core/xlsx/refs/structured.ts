@@ -114,7 +114,7 @@ export function rewriteStructured(text: string, context: string | null, tables: 
 		}
 
 		const start = index
-		let table: string | null = null
+		let table: string | null
 
 		if (isNameChar(code) && (code < 48 || code > 57)) {
 			let end = index

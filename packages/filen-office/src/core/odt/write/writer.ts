@@ -5363,14 +5363,10 @@ async function write(
 			doc.expected = expected
 		}
 
-		let write: OdtWrite | undefined = new OdtWrite(doc, { prove: false, forced })
-		const result = await write.run(job)
+		const written = await writeRound(source, plan, doc, forced, options.spanProof !== false, job)
+		const { result, span } = written
 
-		expected = await expectedOf(plan, doc, result, job)
-
-		const span = options.spanProof === false || !result.contentChanged ? undefined : write.spanPlan(result, await sourcePackage(source))
-
-		write = undefined
+		expected = written.expected
 
 		// The write's parsed bodies, unit trees and style sheet make way for the proof's reading (a next round reads
 		// them again).
@@ -5416,6 +5412,27 @@ async function write(
 	}
 
 	throw new OdtWriteRefusal("proof", "the written file does not settle")
+}
+
+// One round's write. The OdtWrite lives only in this frame, so it is collectable once the round moves on to its proof.
+async function writeRound(
+	source: OdtSource,
+	plan: OdtPlan,
+	doc: EditedDocument,
+	forced: Set<number>,
+	spanProof: boolean,
+	job: RtfJob | undefined
+): Promise<{
+	readonly result: WriteResult
+	readonly expected: { blocks: string[]; sections: string[] }
+	readonly span: SpanPlan | undefined
+}> {
+	const write = new OdtWrite(doc, { prove: false, forced })
+	const result = await write.run(job)
+	const expected = await expectedOf(plan, doc, result, job)
+	const span = !spanProof || !result.contentChanged ? undefined : write.spanPlan(result, await sourcePackage(source))
+
+	return { result, expected, span }
 }
 
 // Both proofs of `written` as the file of `edits` (bytes the writer need not have written: what a test hands in):

@@ -1569,7 +1569,7 @@ export function convertSvm(bytes: Bytes): SvmConversion {
 	const out = new Output(width, height)
 	const gdi = new Gdi(out, { kind: "wmf", frameWidth: width, frameHeight: height }, [1, 0, 0, 1, 0, 0], [0, 0], [width, height])
 	const player = new Player(gdi, out, { ox: header.mode.x, oy: header.mode.y, sx, sy, unit }, 0)
-	let truncated = false
+	let truncated: boolean
 
 	try {
 		truncated = !player.play(bytes, header.actions, header.count)

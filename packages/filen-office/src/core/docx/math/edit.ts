@@ -151,7 +151,7 @@ export function equationTree(node: Node, part: StoryPart, view?: OmmlRevisionVie
 	if (cached !== undefined) return cached
 
 	const source = sourceOf(node, part)
-	let tree: MathElement | null = null
+	let tree: MathElement | null
 
 	try {
 		tree =

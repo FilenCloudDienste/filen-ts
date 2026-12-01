@@ -180,7 +180,7 @@ describe("SmartArt layout of random definitions", () => {
 				expect(finite(result), `seed ${seed}`).toBe(true)
 				expect(result.ruleSteps).toBeLessThanOrEqual(DEFAULT_SMARTART_BUDGETS.maxRuleSteps)
 			} catch (error) {
-				if (!(error instanceof SmartArtError)) throw new Error(`seed ${seed}: ${String(error)}`)
+				if (!(error instanceof SmartArtError)) throw new Error(`seed ${seed}: ${String(error)}`, { cause: error })
 
 				reasons.set(error.reason, (reasons.get(error.reason) ?? 0) + 1)
 			}

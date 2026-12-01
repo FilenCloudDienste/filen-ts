@@ -337,7 +337,7 @@ export async function runOffice(office: Office, options: InteropOptions, log: (l
 			)
 
 		// G7
-		let g7: EntryResult["g7"] = {}
+		let g7: EntryResult["g7"]
 
 		try {
 			const resaved = conversion(path, "docx")

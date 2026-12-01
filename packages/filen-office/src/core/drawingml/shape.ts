@@ -535,7 +535,6 @@ class ShapeWalker {
 	group(reader: DrawingReader, node: number, frame: Frame, depth: number): void {
 		const grpSpPr = propertiesOf(reader, node, "grpSpPr")
 		const xfrm = readXfrm(reader, reader.child(grpSpPr, D.A, "xfrm"))
-		let matrix = frame.matrix
 		let child: Frame
 
 		if (xfrm === undefined || xfrm.childW === 0 || xfrm.childH === 0) {
@@ -544,7 +543,7 @@ class ShapeWalker {
 		} else {
 			const box = this.box(xfrm, frame)
 
-			matrix = multiply(
+			const matrix = multiply(
 				frame.matrix,
 				boxMatrix(
 					box.x / EMU_PER_PX,

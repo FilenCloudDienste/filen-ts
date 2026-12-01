@@ -422,7 +422,7 @@ export class SheetDataReader {
 		let style = 0
 		let type = T_NUMBER
 		let metadata = -1
-		let tagEnd = -1
+		let tagEnd: number
 		let empty = false
 
 		this.cellRow = -1

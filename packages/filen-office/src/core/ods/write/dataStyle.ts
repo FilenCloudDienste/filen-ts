@@ -73,7 +73,7 @@ function sectionMarkup(section: NumFmtSection, palette: readonly number[]): Sect
 	let numberAt = -1
 	let integersLeft = section.integerDigits
 	let pointSeen = false
-	let kind: Section["kind"] = "number"
+	let kind: Section["kind"]
 	let elapsed = false
 	let digitsWritten = false
 	const tokens = section.tokens

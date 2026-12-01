@@ -130,7 +130,7 @@ export function parseCsvRecords(text: string, delimiter: string, limits: CsvLimi
 			if (i >= length) {
 				fields[width++] = ""
 
-				if (++cellCount > maxCells) throw new Error("spreadsheet: too many cells")
+				if (cellCount + 1 > maxCells) throw new Error("spreadsheet: too many cells")
 				if (width > maxColumns) throw new Error("spreadsheet: too many columns")
 
 				rows.push(fields.slice(0, width))

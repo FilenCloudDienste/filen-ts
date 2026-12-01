@@ -278,7 +278,7 @@ export function applyShapeAndSlideEdits(opened: OpenedDeck): { readonly changes:
 		deck.nodes.get(deck.layouts[0] ?? (0 as SlideRef))
 
 	if (layout !== undefined) {
-		const ref = slideRef(nextRef++)
+		const ref = slideRef(nextRef)
 		const shapes: ShapeNode[] = []
 		let id = 2
 

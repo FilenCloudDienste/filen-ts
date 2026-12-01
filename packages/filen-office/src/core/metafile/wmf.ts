@@ -169,7 +169,7 @@ export function convertWmf(bytes: Bytes, nested: (bytes: Uint8Array) => Metafile
 
 	const out = new Output(width, height)
 	const gdi = new Gdi(out, { kind: "wmf", frameWidth: width, frameHeight: height }, [1, 0, 0, 1, 0, 0], windowOrg, windowExt)
-	let truncated = false
+	let truncated: boolean
 
 	try {
 		truncated = play(bytes, at, gdi)

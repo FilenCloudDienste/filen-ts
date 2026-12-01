@@ -85,7 +85,7 @@ export class FittedPictures {
 	// made (the full picture is shown then).
 	acquire(partName: string, source: string, size: FittedSize): { readonly key: string; readonly url: Promise<string | undefined> } {
 		const key = `${partName}\u0000${String(size.width)}x${String(size.height)}`
-		let entry = this.entries.get(key)
+		const entry = this.entries.get(key)
 
 		if (entry !== undefined) {
 			this.entries.delete(key)
@@ -97,7 +97,6 @@ export class FittedPictures {
 
 		const created: FittedEntry = { key, url: undefined, bytes: 0, refs: 1, load: Promise.resolve(undefined) }
 
-		entry = created
 		this.entries.set(key, created)
 		created.load = scaledCopy(source, size).then(
 			blob => {

@@ -1156,7 +1156,7 @@ export function convertPict(bytes: Bytes): PictConversion {
 	const out = new Output(width, height)
 	const gdi = new Gdi(out, { kind: "wmf", frameWidth: width, frameHeight: height }, [1, 0, 0, 1, 0, 0], [0, 0], [width, height])
 	const player = new Player(gdi, out, version, frame, sx, sy)
-	let truncated = false
+	let truncated: boolean
 
 	try {
 		truncated = !player.play(reader)

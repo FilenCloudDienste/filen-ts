@@ -253,7 +253,7 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 							: TREE_SECTIONS.has(sectionName)
 								? MAX_TREE_ELEMENTS
 								: Number.POSITIVE_INFINITY
-				let end = -1
+				let end: number
 
 				scanner.elements = 0
 				scanner.beginElement(lt)

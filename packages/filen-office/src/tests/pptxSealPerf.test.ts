@@ -66,7 +66,7 @@ describe.skipIf(!existsSync(SHAPING))("pptxSealPerf", () => {
 			const file = await encryptedOfficeFile(agileStreams(thirtyMegabytes(), PASSWORD, { spinCount: 1000 }))
 			let size = 0
 			let best = Number.POSITIVE_INFINITY
-			let peak = 0
+			let peak: number
 
 			// A fresh session per run, one shape on slide 4 moved.
 			const edited = async (): Promise<SealedSession> => {

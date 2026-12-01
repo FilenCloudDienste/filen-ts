@@ -1271,7 +1271,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 		for (const type of request.types) {
 			const handler = this.registry.command(type)
-			let reason: SheetRefusal["reason"] | null = null
+			let reason: SheetRefusal["reason"] | null
 
 			if (handler === undefined || (kind !== undefined && !runsOn(handler.info, kind))) reason = "unsupported"
 			else if (handler.info.write && (this.declined || this.writability.state === "viewOnly")) reason = "readOnly"

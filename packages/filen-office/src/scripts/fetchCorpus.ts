@@ -111,7 +111,7 @@ async function download(file: CorpusFile, path: string): Promise<Failure | null>
 
 async function downloadFrom(url: string, file: CorpusFile, path: string): Promise<Failure | null> {
 	const part = `${path}.part`
-	let detail = ""
+	let detail: string
 
 	for (let attempt = 1; ; attempt++) {
 		let retryAfter: string | null = null
@@ -155,7 +155,7 @@ async function downloadFrom(url: string, file: CorpusFile, path: string): Promis
 
 // Whether the source still serves the file, by a HEAD request (no body); null when it does.
 async function probe(file: CorpusFile): Promise<Failure | null> {
-	let detail = ""
+	let detail: string
 
 	for (let attempt = 1; ; attempt++) {
 		let retryAfter: string | null = null

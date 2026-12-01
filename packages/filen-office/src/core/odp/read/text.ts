@@ -370,7 +370,7 @@ export function levelProps(context: OdpContext, level: OdfListLevel | undefined,
 		out.indent = emu(-(labelWidth ?? 0))
 	}
 
-	let bullet: Bullet = { kind: "none" }
+	let bullet: Bullet
 
 	if (level.kind === "bullet") {
 		const char = attributes.get("text:bullet-char") ?? ""

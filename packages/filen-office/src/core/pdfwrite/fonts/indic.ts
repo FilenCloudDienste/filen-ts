@@ -850,8 +850,6 @@ function finalSyllable(buffer: GlyphBuffer, plan: Plan, start: number, end: numb
 
 				buffer.mergeClusters(target, i + 1)
 				buffer.move(i, target)
-
-				if (target <= base && base < i) base++
 			}
 
 			break

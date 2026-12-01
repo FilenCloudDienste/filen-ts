@@ -267,10 +267,27 @@ export class Plan implements EmitContext {
 
 		sort()
 
-		let first: RtfOut | undefined = new RtfOut()
-		const firstRun = { next: 0, at: 0 }
+		const once = yield* this.firstWriting(size, due)
 
-		while (!this.copyOn(firstRun, size, first, due)) yield
+		if (once !== undefined) return once
+
+		sort()
+
+		const out = new RtfOut()
+		const run = { next: 0, at: 0 }
+
+		while (!this.copyOn(run, size, out, due)) yield
+
+		return joinChunks(out.finish())
+	}
+
+	// The first writing: the file when it adds no table entry, else undefined (the blocks are written again). Its chunks
+	// live only in this frame, so they go before the second writing's are made.
+	private *firstWriting(size: number, due: (() => boolean) | undefined): Generator<void, Uint8Array | undefined> {
+		const first = new RtfOut()
+		const run = { next: 0, at: 0 }
+
+		while (!this.copyOn(run, size, first, due)) yield
 
 		for (const splice of this.splices) {
 			if (!splice.applied) throw new RtfWriteRefusal("lostEdit", `an edit at ${splice.start} has no place`)
@@ -284,23 +301,12 @@ export class Plan implements EmitContext {
 		this.written = 0
 		this.tableEntries()
 
-		// No entry added: the second writing would be the first.
-		if (this.splices.length === count) {
-			this.written = written
+		// An entry added: the second writing differs from the first.
+		if (this.splices.length !== count) return undefined
 
-			return joinChunks(first.finish())
-		}
+		this.written = written
 
-		// The first writing's chunks go before the second's are made.
-		first = undefined
-		sort()
-
-		const out = new RtfOut()
-		const run = { next: 0, at: 0 }
-
-		while (!this.copyOn(run, size, out, due)) yield
-
-		return joinChunks(out.finish())
+		return joinChunks(first.finish())
 	}
 
 	private tableEntries(): void {

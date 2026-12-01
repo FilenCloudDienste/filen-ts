@@ -1084,7 +1084,7 @@ export function* featurePartsSteps(
 
 			if (name === undefined) continue
 
-			let formula: string | null = null
+			let formula: string | null
 
 			if (named.name === "table:named-range") {
 				const translated = rangeAddress(named.attributes.get("table:cell-range-address") ?? "")

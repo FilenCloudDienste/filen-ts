@@ -2173,9 +2173,9 @@ function decodePixels(
 		let o = y * width * 4
 
 		for (let x = 0; x < width; x++) {
-			let r = 0
-			let g = 0
-			let bl = 0
+			let r: number
+			let g: number
+			let bl: number
 			let a = 255
 
 			switch (bits) {

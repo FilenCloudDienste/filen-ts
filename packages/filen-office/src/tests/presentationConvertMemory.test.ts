@@ -12,7 +12,7 @@ import { odpBytes } from "./odpFixtures"
 const MB = 1024 * 1024
 
 function deck(name: string, size: number, frame: string, mediaType: string): Uint8Array {
-	let data: Uint8Array | undefined = new Uint8Array(size)
+	const data = new Uint8Array(size)
 
 	// An MP4 file type box, so the medium sniffs as one.
 	data.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])
@@ -21,8 +21,6 @@ function deck(name: string, size: number, frame: string, mediaType: string): Uin
 		body: `<draw:page draw:name="One" draw:master-page-name="M"><draw:frame draw:name="Clip" svg:x="6cm" svg:y="1cm" svg:width="8cm" svg:height="4.5cm">${frame}</draw:frame></draw:page>`,
 		extra: [{ name, data, mediaType }]
 	})
-
-	data = undefined
 
 	return file
 }

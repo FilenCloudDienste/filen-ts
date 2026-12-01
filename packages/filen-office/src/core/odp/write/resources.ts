@@ -123,7 +123,7 @@ function gradientChanges(
 	let start: ColorModel
 	let end: ColorModel
 	let border = 0
-	let geometry = ""
+	let geometry: string
 
 	if (fill.path !== undefined) {
 		// Outside in: ODF's start colour is the outer one.

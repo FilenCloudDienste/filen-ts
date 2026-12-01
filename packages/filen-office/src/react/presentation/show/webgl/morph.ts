@@ -290,8 +290,8 @@ export async function prepareMorph(request: ShowTransitionRequest, device: GlDev
 	const size = toSource.slideSize
 	const dpr = morphPixelRatio([fromShapes, toShapes], { w: size.cx / 9525, h: size.cy / 9525 }, request.widthPx, request.dpr)
 	// The worker answers an atlas plan with ShowLayer (protocol.ts ShowLayer.atlas).
-	let fromLayers: readonly ShowLayer[] = []
-	let toLayers: readonly ShowLayer[] = []
+	let fromLayers: readonly ShowLayer[]
+	let toLayers: readonly ShowLayer[]
 
 	try {
 		;[fromLayers, toLayers] = await Promise.all([

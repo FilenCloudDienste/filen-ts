@@ -440,8 +440,6 @@ export async function sortRange(
 
 	const before = new StoreSnapshot(store, true)
 	const shownBefore = new Map(document.shownResults.get(sheet) ?? [])
-	let formulas = false
-
 	if (moves.length > 0) {
 		// A shared formula a moved cell belongs to becomes formulas of their own first (its master or a child moving
 		// would leave the others reading a master that is not there).
@@ -472,7 +470,15 @@ export async function sortRange(
 			cells = gatherCells(store, area, rows, lineCount)
 		}
 
-		formulas = await writeMoves(document, model, cells, moves, rows, firstLine, slicing === undefined ? undefined : sliceClock(slicing))
+		const formulas = await writeMoves(
+			document,
+			model,
+			cells,
+			moves,
+			rows,
+			firstLine,
+			slicing === undefined ? undefined : sliceClock(slicing)
+		)
 		document.workbook.changes.sheetRows(sheet)
 
 		if (formulas) document.workbook.changes.formulasChanged()

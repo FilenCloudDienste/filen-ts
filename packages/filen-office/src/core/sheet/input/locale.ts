@@ -398,7 +398,6 @@ function readTextNumber(text: string, reader: TextNumberReader): number | undefi
 	const trailing = currency ? undefined : reader.currencies.find(symbol => body.endsWith(symbol))
 
 	if (trailing !== undefined) {
-		currency = true
 		body = body.slice(0, -trailing.length).trimEnd()
 	} else if (!parenthesised && !currency && body.endsWith("%")) {
 		percent = true

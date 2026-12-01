@@ -50,7 +50,7 @@ export function dibToBmp(dib: Uint8Array): Uint8Array {
 
 	const view = new DataView(dib.buffer, dib.byteOffset, dib.byteLength)
 	const headerSize = view.getUint32(0, true)
-	let palette = 0
+	let palette: number
 
 	if (headerSize === 12) {
 		const bits = view.getUint16(10, true)

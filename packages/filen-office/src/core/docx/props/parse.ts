@@ -179,7 +179,7 @@ export function parseWidth(r: PropsReader, node: number): WidthProps {
 
 	if (raw !== undefined && raw.trim().endsWith("%")) type = "pct"
 
-	let value = 0
+	let value: number
 
 	if (type === "pct") {
 		value = percentOrFiftieths(r, node, "w") ?? 0

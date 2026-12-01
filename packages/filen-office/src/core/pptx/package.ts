@@ -249,7 +249,7 @@ async function openParts(opc: OpcPackage, options: PptxOpenOptions): Promise<Ppt
 
 	// Package limits and media classes from the central directory, before any other part is read.
 	const notices: MediaNotice[] = []
-	let media: ReadonlySet<string> = new Set()
+	let media: ReadonlySet<string>
 	{
 		let targets: ReadonlySet<string> = new Set()
 		const candidates = mediaCandidates(entries, contentTypes)

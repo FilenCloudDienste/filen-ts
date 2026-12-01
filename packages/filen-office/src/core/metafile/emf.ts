@@ -130,7 +130,7 @@ function playEmf(bytes: Bytes, head: Header, nested: NestedConverter, usePlus: b
 	const out = new Output(head.width, head.height)
 	const gdi = new Gdi(out, { kind: "emf", pxPerMmX: head.pxPerMmX, pxPerMmY: head.pxPerMmY }, head.deviceToOutput, [0, 0], [1, 1])
 	const plus = usePlus ? new EmfPlus(gdi, bytes, nested) : undefined
-	let truncated = false
+	let truncated: boolean
 
 	if (plus !== undefined) gdi.suppress = true
 

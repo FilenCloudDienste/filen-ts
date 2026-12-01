@@ -344,7 +344,7 @@ function renameTable(context: CopyContext, markup: string): string {
 	const document = parseXml(encodeUtf8(markup))
 	const root = document.documentElement()
 	const name = tableName(document, root) ?? "Table"
-	let next = ""
+	let next: string
 
 	for (let n = 2; ; n++) {
 		next = `${name}_${String(n)}`

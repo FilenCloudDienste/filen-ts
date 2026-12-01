@@ -864,7 +864,7 @@ export function inlineControlAround(part: StoryPart, doc: Node, from: number, to
 	const firstIndex = $from.index()
 	// Children overlapping the range: [firstIndex, lastIndex]; an empty range sees the nodes on both sides.
 	let first = firstIndex
-	let last = firstIndex
+	let last: number
 	let keys: string[]
 
 	if (from === to) {
