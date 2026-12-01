@@ -143,8 +143,8 @@ vi.mock("@/features/drive/driveDownload", () => ({
 
 vi.mock("react-native-blob-util", () => ({
 	default: {
-		android: {
-			actionViewIntent: vi.fn()
+		open: {
+			file: vi.fn()
 		}
 	}
 }))

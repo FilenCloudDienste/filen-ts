@@ -37,7 +37,7 @@ vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 
 vi.mock("react-native-blob-util", () => ({
 	default: {
-		MediaCollection: {
+		media: {
 			copyToMediaStore: mockCopyToMediaStore
 		},
 		fs: {

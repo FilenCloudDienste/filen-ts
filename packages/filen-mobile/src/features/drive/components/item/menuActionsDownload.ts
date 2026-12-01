@@ -218,20 +218,17 @@ export function buildOpenWithButton({ item, id, t }: { item: DriveItem; id: stri
 			// OS cache — reclaimed under cache pressure and by the Advanced "Clean up temporary files" sweep.
 			const destination = result.data
 
-			// actionViewIntent expects a raw filesystem path (it does `new File(path)` and wraps it through
+			// open.file expects a raw filesystem path (on Android it does `new File(path)` and wraps it through
 			// its own FileProvider) — normalizeFilePathForSdk, NOT normalizeFilePathForBlobUtil (which re-adds
 			// the file:// scheme). filen-tmp/ lives under the app cache dir, which blob-util's FileProvider
 			// cache-path root covers.
 			const openResult = await run(async () => {
 				const mimeType = await resolveMimeType({ mime: item.data.decryptedMeta?.mime, name: destination.name })
 
-				// No chooserTitle argument on purpose: passing one makes blob-util wrap the intent in
-				// Intent.createChooser(), which returns a fresh ACTION_CHOOSER intent WITHOUT the
-				// FLAG_ACTIVITY_NEW_TASK that the underlying ACTION_VIEW intent carries — startActivity()
-				// from our (non-Activity) app context then throws. Omitting it keeps the flagged VIEW intent;
-				// Android still shows its own "Open with" picker when more than one app can handle the type.
+				// open.file, not open.chooser: it starts the plain ACTION_VIEW intent, and Android still shows
+				// its own "Open with" picker (with the "always" option) when more than one app can handle the type.
 				await withSystemPresentation(() =>
-					ReactNativeBlobUtil.default.android.actionViewIntent(normalizeFilePathForSdk(destination.uri), mimeType)
+					ReactNativeBlobUtil.default.open.file(normalizeFilePathForSdk(destination.uri), { mime: mimeType })
 				)
 			})
 

@@ -63,7 +63,7 @@ async function copyToPublicDownloads({
 }): Promise<void> {
 	await removeExistingPublicCopy(`${parentFolder}/${name}`)
 
-	await ReactNativeBlobUtil.default.MediaCollection.copyToMediaStore(
+	await ReactNativeBlobUtil.default.media.copyToMediaStore(
 		{
 			name,
 			parentFolder,
