@@ -46,4 +46,8 @@ if (own.length > 0) {
 	console.log(`\nFound ${own.length} error${own.length === 1 ? "" : "s"} in ${files.size} file${files.size === 1 ? "" : "s"}.`)
 }
 
-process.exit(own.length === 0 && (result.status === 0 || diagnostics.length > 0) ? 0 : 1)
+// A run that only found errors under node_modules passes; one that tsc did not finish (killed by a signal, out of
+// memory, any other crash: a status other than TypeScript 7's 1 for "errors found", or a stack on stderr) fails.
+const finished = result.signal === null && (result.status === 0 || (result.status === 1 && diagnostics.length > 0 && result.stderr.length === 0))
+
+process.exit(own.length === 0 && finished ? 0 : 1)
