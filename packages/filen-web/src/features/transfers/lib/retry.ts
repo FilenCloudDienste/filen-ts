@@ -12,8 +12,8 @@ export function canRetry(transfer: Transfer): boolean {
 	return transfer.status === "error" && (transfer.retry !== undefined || transfer.offlineItem !== undefined)
 }
 
-// A failed file upload whose File is gone (a desktop app native upload reads paths the page never held): the picker
-// opens on its directory instead.
+// A failed file upload whose File is gone (a desktop app open-in-app save, the only native upload left, reads a path
+// the page never held): the picker opens on its directory instead.
 export function canUploadAgain(transfer: Transfer): boolean {
 	return transfer.direction === "upload" && transfer.status === "error" && transfer.retry === undefined && !isDirectoryRunRow(transfer)
 }
