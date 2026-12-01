@@ -16,7 +16,7 @@ import { SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
 
 // Chain P's P18, inside N-1's update launch (FILEN_DESKTOP_TEST_UPDATE_INSTALL=quit, so the update waits for Restart):
 // once N is ready, Settings > Desktop > Updates shows N-1's version, N as ready and Restart now; with a sync pass
-// running (a 50 MB file and 1000 small ones in the two-way pair) Restart now asks first and a cancel leaves N-1
+// running (a 50 MB file and 1000 small ones in a pair) Restart now asks first and a cancel leaves N-1
 // running; once the pass is done Restart now asks nothing and starts the install, which P1 (the update scenario) then
 // verifies.
 
@@ -48,7 +48,7 @@ export interface UpdateRowCheck {
 	nextVersion: string
 	// main.log from before the update launch.
 	mark: LogMark
-	// The two-way pair's root, where the busy file goes.
+	// The root of the pair the busy files go to.
 	busyPair: string
 	// Once the busy file synced: what N must hold untouched now includes it.
 	rebaseline(): Promise<void>

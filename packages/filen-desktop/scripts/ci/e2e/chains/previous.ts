@@ -113,6 +113,9 @@ export function gap5Checks(platform: Platform, offlineSpike: boolean): Gap5Check
 	return offlineSpike ? [] : ["diskFull", ...(platform === "win" ? (["fileLock"] as const) : []), "proxy"]
 }
 
+// Where P18 writes the files that keep a sync pass busy: a localToRemote pair no later check counts.
+const P18_BUSY_PAIR = "e2e-l2r"
+
 // How long the drive's mount may take to answer a directory read before the first chooser.
 const DRIVE_SETTLE_MS = 30_000
 const CONVERGE_TIMEOUT_MS = 8 * 60 * 1000
@@ -817,10 +820,12 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 					prevVersion: options.prevVersion ?? fail("--prev-version is required"),
 					nextVersion: options.nextVersion,
 					mark,
-					busyPair: rootOf("e2e-twoway"),
-					// The busy file synced on both sides: N must hold it untouched too (P4).
+					// Not the two-way pair: P12's deletion guard there (max(10, half of what it tracks)) is sized for its own
+					// tree, and a thousand more tracked files would let the purge it holds through.
+					busyPair: rootOf(P18_BUSY_PAIR),
+					// The busy file synced: N must hold it untouched too (P4).
 					rebaseline: async () => {
-						state.local?.set("e2e-twoway", await snapshotOf("e2e-twoway"))
+						state.local?.set(P18_BUSY_PAIR, await snapshotOf(P18_BUSY_PAIR))
 						state.cloud =
 							(await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)
 						findings.attach("previous-baseline-cloud-p18.jsonl", snapshotText(state.cloud))
