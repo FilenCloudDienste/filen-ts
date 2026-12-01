@@ -3,6 +3,7 @@ import SdkWorker from "@/workers/sdk.worker.ts?worker"
 import type { SdkWorkerApi } from "@/workers/sdk.worker"
 import { trackSdkCalls } from "@/e2e-hooks/sdkCalls"
 import { installOwedLocksHandoff, onLockEvent } from "@/lib/sdk/owedLocks"
+import { installCachePageState } from "@/lib/sdk/cachePageState"
 import { watchSessionHealth } from "@/lib/sdk/sessionHealth"
 import { trackSessionEpoch } from "@/lib/sdk/sessionEpoch"
 import { log } from "@/lib/log"
@@ -36,6 +37,10 @@ const remote = Comlink.wrap<SdkWorkerApi>(worker)
 // hands its locks to the next page on pagehide.
 void remote.setLockSink(Comlink.proxy(onLockEvent))
 installOwedLocksHandoff()
+// The page's lifecycle, for the SDK's search cache shared by the account's tabs (lib/sdk/cachePageState.ts).
+installCachePageState(state => {
+	void remote.setCachePageState(state)
+})
 
 // Every call's rejection also reaches the session check (lib/sdk/sessionHealth.ts), so an API key the server no
 // longer accepts signs the user out wherever it first shows. A session change bumps the epoch (lib/sdk/sessionEpoch.ts),

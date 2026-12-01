@@ -12,6 +12,7 @@ import {
 	EntryNameErrorJS,
 	parseName,
 	type Client,
+	type CachePageState,
 	type AnyFile,
 	type AnyItemWithContext,
 	type ArchiveEntryId,
@@ -318,6 +319,23 @@ let lockSink: ((event: LockEvent) => void) | null = null
 // How long a deliberate sign-out waits for the client's lock releases before the wipe goes on; a release still
 // unanswered then lapses by its lease TTL.
 const SIGN_OUT_LOCK_RELEASE_TIMEOUT_MS = 3_000
+
+// How long a user's sign-out waits for the persisted search cache to be deleted; a purge still running then is
+// recorded in OPFS and carried out by the next tab to open the cache.
+const SIGN_OUT_CACHE_PURGE_TIMEOUT_MS = 5_000
+
+// What the page last reported of its lifecycle (lib/sdk/cachePageState.ts). The search cache's worker hears none of
+// the page's events; the tab holding an account's shared cache hands it to a visible tab by them. Each client made
+// live is told the latest, so a sign-in while the page is hidden starts from the page's real state.
+let cachePageState: CachePageState = "visible"
+
+function applyCachePageState(c: Client): void {
+	try {
+		c.setCachePageState(cachePageState)
+	} catch (e) {
+		log.warn("sdk.worker", "setCachePageState failed", e)
+	}
+}
 
 // The listener goes with the client: a freed client reports nothing more, and the next one is attached anew.
 function attachLockSink(c: Client): void {
@@ -1056,6 +1074,7 @@ function adoptClient(next: Client): void {
 	releaseProbeUnauth()
 	clearDirectoryCache()
 	attachLockSink(next)
+	applyCachePageState(next)
 }
 
 // Null the live client FIRST so any subsequent authed op fails fast via requireClient() instead of
@@ -3694,16 +3713,32 @@ const api = {
 	// close()/free() on handles that belong to THIS client; releasing it first would race that.
 	// Detached first, so no new op takes a lock, then the releases still in flight get a bounded wait on the
 	// detached handle: a sign-out that cut them short would leave the next sign-in waiting out the leases.
-	async logout(): Promise<void> {
+	// A user's sign-out (`purgeCache`) also deletes the search cache the SDK keeps in OPFS, alongside that wait;
+	// one cut short stays recorded in OPFS and the next tab to open the cache deletes it first. Dropping a
+	// stale or imported client keeps it: the account may still be signed in.
+	async logout(options?: { purgeCache?: boolean }): Promise<void> {
 		await searchEngine.shutdown()
 		const prev = detachClient()
 		if (prev !== null) {
-			const waited = await runTimeout(() => prev.waitForLockReleases(), SIGN_OUT_LOCK_RELEASE_TIMEOUT_MS)
+			const [waited, purged] = await Promise.all([
+				runTimeout(() => prev.waitForLockReleases(), SIGN_OUT_LOCK_RELEASE_TIMEOUT_MS),
+				options?.purgeCache === true ? runTimeout(() => prev.purgeCache(), SIGN_OUT_CACHE_PURGE_TIMEOUT_MS) : null
+			])
 			if (!waited.success) {
 				log.warn("sdk.worker", "lock releases did not finish before sign-out; continuing", waited.error)
 			}
+			if (purged !== null && !purged.success) {
+				log.warn("sdk.worker", "search cache purge did not finish before sign-out; the next cache open completes it", purged.error)
+			}
 		}
 		freeClientLater(prev)
+	},
+	// Forwarded by lib/sdk/cachePageState.ts on every visibilitychange, pagehide and pageshow; kept for the next client.
+	setCachePageState(state: CachePageState): void {
+		cachePageState = state
+		if (client !== null) {
+			applyCachePageState(client)
+		}
 	},
 	// Registered once by lib/sdk/client.ts before any client exists; attaches to a live client too.
 	setLockSink(sink: (event: LockEvent) => void): void {

@@ -18,6 +18,7 @@ vi.mock("@/workers/sdk.worker.ts?worker", () => ({
 }))
 vi.mock("comlink", () => ({ wrap: () => ({ setLockSink: () => Promise.resolve() }), proxy: (value: unknown) => value }))
 vi.mock("@/lib/sdk/owedLocks", () => ({ installOwedLocksHandoff: vi.fn(), onLockEvent: vi.fn() }))
+vi.mock("@/lib/sdk/cachePageState", () => ({ installCachePageState: vi.fn() }))
 vi.mock("@/e2e-hooks/sdkCalls", () => ({ trackSdkCalls: (remote: unknown) => remote }))
 
 const { log } = await import("@/lib/log")

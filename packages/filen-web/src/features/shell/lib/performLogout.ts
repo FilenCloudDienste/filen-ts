@@ -262,7 +262,8 @@ async function signOut(run: SignOutRun): Promise<boolean> {
 		clearQueryCache: () => {
 			queryClient.clear()
 		},
-		sdkLogout: () => sdkApi.logout(),
+		// A user's sign-out also deletes the search cache the SDK keeps in OPFS.
+		sdkLogout: () => sdkApi.logout({ purgeCache: true }),
 		clearSession,
 		// A conversation write already past its checks, in any tab, lands before the wipe, never after it. Each
 		// account's keyboard shortcuts survive it (keyed by account, so the next account never inherits them).
