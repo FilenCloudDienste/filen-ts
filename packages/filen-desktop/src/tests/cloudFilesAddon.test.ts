@@ -925,6 +925,9 @@ describe("createCloudFilesAddon", () => {
 		expect(addon.heldPendingUploads()).toBe(9)
 		procs[0]?.exit(1)
 		await settle()
+		// Down and not started again yet (the crash's backoff): nothing uploads, so nothing is held as busy.
+		expect(procs).toHaveLength(1)
+		expect(addon.heldPendingUploads()).toBe(0)
 		await vi.advanceTimersByTimeAsync(1000)
 		await settle()
 		expect(procs).toHaveLength(2)

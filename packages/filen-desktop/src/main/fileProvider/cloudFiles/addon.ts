@@ -108,8 +108,9 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	// null when the helper cannot say (registered but not serving, still looking at the root, busy with another request
 	// past the wait), which may mean some.
 	pendingUploads(): Promise<number | null>
-	// The helper's last pendingUploads event, without asking it: 0 before one came, after its helper went away and once
-	// the root is removed. For what must not wait on the helper (a quit's or a restart's confirm).
+	// The helper's last pendingUploads event, without asking it: 0 before one came, while no helper runs (a crash's
+	// backoff, a helper stopped for good) and once the root is removed. For what must not wait on the helper (a quit's or
+	// a restart's confirm).
 	heldPendingUploads(): number
 	// Unregisters every root but `keepUser`'s the helper's index still names (an elevated uninstall's, a failed
 	// teardown's) and deletes data directories it does not know. For a launch without a user who has it on (addDomain
@@ -611,7 +612,8 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 				info(`cloud-files: session ${value.cleared ? "cleared" : "was not there"}`)
 				await idleWhenUnused()
 			}),
-		heldPendingUploads: () => pendingCount ?? 0,
+		// A helper that is not running uploads nothing, whatever it counted last.
+		heldPendingUploads: () => (helper.running() ? (pendingCount ?? 0) : 0),
 		pendingUploads: async () => {
 			// A root registered in this run is asked about even while its helper is away (it starts again), as it may hold
 			// what is not uploaded yet.
