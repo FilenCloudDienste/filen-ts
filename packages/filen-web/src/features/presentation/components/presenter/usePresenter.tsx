@@ -38,7 +38,7 @@ import { Button } from "@/components/ui/button"
 import { DEFAULT_SLIDE_SIZE } from "@/features/presentation/components/deckChrome.logic"
 import { InkToolbar } from "@/features/presentation/components/presenter/inkToolbar"
 import { PRESENTER_START, presenterReduce, type PresenterPosition } from "@/features/presentation/components/presenter/presenter.logic"
-import { PresenterView } from "@/features/presentation/components/presenter/presenterView"
+import { PresenterSameWindowLayer, PresenterView } from "@/features/presentation/components/presenter/presenterView"
 import { usePresentationShowBindings } from "@/features/presentation/lib/keymap/show"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { createScreenWakeLock } from "@/lib/media/wakeLock"
@@ -88,8 +88,6 @@ export interface PresenterOptions {
 	// Where focus goes back to once "Keep ink annotations?" is answered (the slide the show started from).
 	readonly returnFocus?: () => HTMLElement | null
 }
-
-const PRESENTER_Z = 2147483600
 
 class PresenterLive {
 	controller: ShowController | undefined
@@ -449,12 +447,7 @@ export function usePresenter({ deck, editable, fullscreen, fullscreenActive, ret
 			<>
 				{mode === "window" && container !== undefined ? createPortal(view(false), container) : null}
 				{mode === "sameWindow" && !audienceShown && !position.ended ? (
-					<div
-						className="fixed inset-0"
-						style={{ zIndex: PRESENTER_Z }}
-					>
-						{view(true)}
-					</div>
+					<PresenterSameWindowLayer>{view(true)}</PresenterSameWindowLayer>
 				) : null}
 				<AlertDialog
 					open={keepPrompt}

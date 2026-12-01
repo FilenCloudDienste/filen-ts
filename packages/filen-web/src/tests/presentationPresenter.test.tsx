@@ -17,6 +17,7 @@ import { PRESENTER_START, presenterNext, presenterReduce } from "@/features/pres
 import { usePresenter, type PresenterSession } from "@/features/presentation/components/presenter/usePresenter"
 import { PRESENTATION_SHOW_ACTIONS, presentationShowBindings } from "@/features/presentation/lib/keymap/show"
 import { toast } from "sonner"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 import "@/lib/i18n"
 
 // The presenter side of the slideshow: its key table, where the show is from the controller's events, the
@@ -28,6 +29,8 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvDelete: () => Promise.resolve()
 }))
 
+vi.mock("@/lib/useWindowLayer", () => ({ useWindowLayer: vi.fn() }))
+
 const slides = [
 	{ ref: slideRef(10), hidden: false },
 	{ ref: slideRef(11), hidden: true },
@@ -37,6 +40,7 @@ const slides = [
 afterEach(() => {
 	cleanup()
 	vi.restoreAllMocks()
+	vi.mocked(useWindowLayer).mockClear()
 })
 
 describe("show key table", () => {
@@ -269,6 +273,76 @@ describe("presenter view", () => {
 			emit({ type: "ended" })
 		})
 		expect(close).toHaveBeenCalled()
+	})
+
+	// The bar holding the clocks and the slide count.
+	function presenterBarClasses(root: ParentNode): string[] {
+		const count = Array.from(root.querySelectorAll("span")).find(span => span.textContent === "Slide 1 of 3")
+
+		return count?.parentElement?.className.split(" ") ?? []
+	}
+
+	it("the same-window presenter bar clears the window buttons and drags", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const { controller, emit } = testController()
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={deckOf()}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		act(() => {
+			session?.openPresenter()
+			session?.attach(controller)
+			emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+		})
+
+		expect(presenterBarClasses(document)).toEqual(
+			expect.arrayContaining(["min-h-14", "pl-(--layer-inset-left)", "pr-(--layer-inset-right)", "app-region-chrome"])
+		)
+		expect(useWindowLayer).toHaveBeenCalledWith({ background: "--background", dark: false })
+	})
+
+	it("the separate-window presenter bar keeps its compact padding", () => {
+		const popupDocument = document.implementation.createHTMLDocument("")
+		const popup = {
+			document: popupDocument,
+			closed: false,
+			focus: vi.fn(),
+			close: vi.fn(),
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn()
+		}
+
+		vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window)
+
+		const { controller, emit } = testController()
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={deckOf()}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		act(() => {
+			session?.openPresenter()
+			session?.attach(controller)
+			emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+		})
+
+		const classes = presenterBarClasses(popupDocument)
+
+		expect(classes).toContain("px-3")
+		expect(classes).not.toContain("app-region-chrome")
+		expect(useWindowLayer).not.toHaveBeenCalled()
 	})
 
 	it("asks to keep ink after the show and adds it as one op per slide", async () => {

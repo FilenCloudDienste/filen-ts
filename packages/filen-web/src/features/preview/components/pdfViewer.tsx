@@ -33,6 +33,8 @@ import { pdfEngineMemory } from "@/features/pdf/session/engineWorker"
 import { driveItemName, formatBytes } from "@filen/shared"
 import { PdfReaderShell, type PdfSignatures } from "@/features/preview/components/pdfReaderShell"
 import { PDFJS } from "@/features/preview/lib/pdfjsModule"
+import type { WindowLayerSurface } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 export interface PdfViewerProps {
 	item: DriveItem
@@ -397,6 +399,8 @@ const DRAFT_HOST: PdfEditHost = {
 
 const NO_SIGNED_VERSION = (): void => undefined
 
+const DRAFT_SURFACE: WindowLayerSurface = { background: "--background", dark: false }
+
 // Extracted pages as a new, unsaved PDF over the one they came from (its own full-screen layer, the editor's ribbon and
 // tools on a second engine): Save makes it a file beside `item`, named as Extract said; closing it unsaved asks first,
 // and neither closes nor discards while its save runs. The PDF behind stays as it was (its view, its changes) and keeps
@@ -426,6 +430,8 @@ export function PdfDraftDocument({
 	const name = batchCopyNames(driveItemName(item), [draft.suffix], new Set())[0] ?? driveItemName(item)
 	const history = edit.history
 	const saving = history?.saving === true
+
+	useWindowLayer(DRAFT_SURFACE)
 
 	// Mod+S in the draft's layer saves the draft (the overlay's Save stands down for a layer over it).
 	useAction(
@@ -500,7 +506,7 @@ export function PdfDraftDocument({
 					initialFocus={popupRef}
 					className="fixed inset-0 z-50 flex flex-col bg-background outline-none"
 				>
-					<header className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
+					<header className="flex h-14 shrink-0 items-center gap-2 border-b pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome">
 						<DialogPrimitive.Title className="min-w-0 truncate font-heading text-sm font-medium">{name}</DialogPrimitive.Title>
 						<span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
 							{t("previewPdfDraftUnsaved")}

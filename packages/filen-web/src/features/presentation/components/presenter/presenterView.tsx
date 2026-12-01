@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	AArrowDownIcon,
@@ -42,6 +42,8 @@ import {
 	type PresenterPosition
 } from "@/features/presentation/components/presenter/presenter.logic"
 import { cn } from "@filen/shared"
+import type { WindowLayerSurface } from "@/lib/desktop"
+import { useWindowLayer } from "@/lib/useWindowLayer"
 
 // The presenter view: the slide on stage (with the ink drawn on it, mirrored to the audience), the next slide or
 // animation, the speaker notes at a size the presenter picks, the time presenting and the time of day, where the
@@ -185,6 +187,24 @@ function Clocks({ timer, setTimer }: { timer: ShowTimer; setTimer: (timer: ShowT
 	)
 }
 
+const PRESENTER_Z = 2147483600
+
+const PRESENTER_SURFACE: WindowLayerSurface = { background: "--background", dark: false }
+
+// The presenter view over this window (the popup was blocked): a full-window layer for the window chrome.
+export function PresenterSameWindowLayer({ children }: { children: ReactNode }) {
+	useWindowLayer(PRESENTER_SURFACE)
+
+	return (
+		<div
+			className="fixed inset-0 bg-background"
+			style={{ zIndex: PRESENTER_Z }}
+		>
+			{children}
+		</div>
+	)
+}
+
 export function PresenterView({
 	deck,
 	position,
@@ -273,7 +293,12 @@ export function PresenterView({
 				if (event.key !== "Tab") event.stopPropagation()
 			}}
 		>
-			<div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-1.5">
+			<div
+				className={cn(
+					"flex flex-wrap items-center gap-2 border-b border-border py-1.5",
+					sameWindow === undefined ? "px-3" : "min-h-14 pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome"
+				)}
+			>
 				<Clocks
 					timer={timer}
 					setTimer={onTimer}

@@ -66,6 +66,10 @@ import type { DriveItem } from "@/features/drive/lib/item"
 import type { PdfDraft, PdfPagesController } from "@/features/pdf/pages/pagesController"
 import type { PreviewAccessMode } from "@/features/preview/lib/accessMode"
 
+vi.mock("@/lib/useWindowLayer", () => ({ useWindowLayer: vi.fn() }))
+
+import { useWindowLayer } from "@/lib/useWindowLayer"
+
 registerAllActions()
 
 function item(favorited: boolean): DriveItem {
@@ -85,6 +89,7 @@ afterEach(() => {
 	cleanup()
 	harness.sources = []
 	harness.saving = false
+	vi.mocked(useWindowLayer).mockClear()
 })
 
 describe("BufferedPdf", () => {
@@ -141,6 +146,20 @@ describe("PdfDraftDocument", () => {
 			/>
 		)
 	}
+
+	it("gives the draft layer the preview header's insets and drag region", () => {
+		mount({ closeDraft: vi.fn() } as unknown as PdfPagesController)
+
+		const titleId = screen.getByRole("dialog").getAttribute("aria-labelledby") ?? ""
+		const header = document.getElementById(titleId)?.parentElement
+		const classes = header?.className.split(" ") ?? []
+
+		expect(header?.tagName).toBe("HEADER")
+		expect(classes).toEqual(
+			expect.arrayContaining(["h-14", "pl-(--layer-inset-left)", "pr-(--layer-inset-right)", "app-region-chrome"])
+		)
+		expect(useWindowLayer).toHaveBeenCalledWith({ background: "--background", dark: false })
+	})
 
 	it("opens no discard question on Escape while its save runs", () => {
 		harness.saving = true
