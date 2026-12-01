@@ -17,7 +17,7 @@
 	},
 	"scripts": {
 		"build:wasm": "node scripts/build-wasm.mjs",
-		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+		"typecheck": "node node_modules/typescript7/bin/tsc -p tsconfig.json && node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
 		"test": "vitest run",
 		"test:rust": "cargo test --manifest-path crate/Cargo.toml",
 		"lint": "eslint src/ scripts/ && prettier --check \"{src,scripts}/**/*.{ts,mjs}\"",
@@ -33,6 +33,7 @@
 		"eslint": "^10.16.0",
 		"prettier": "^3.10.1",
 		"typescript": "~6.0.3",
+		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
 		"vitest": "^5.1.2"
 	}

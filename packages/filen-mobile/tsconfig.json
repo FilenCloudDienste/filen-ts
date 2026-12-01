@@ -53,10 +53,7 @@
 
 		// Advanced
 		"skipLibCheck": true,
-		"skipDefaultLibCheck": true,
-		"suppressExcessPropertyErrors": false,
-		"suppressImplicitAnyIndexErrors": false,
-		"noStrictGenericChecks": false
+		"skipDefaultLibCheck": true
 	},
 	"ts-node": {
 		"compilerOptions": {

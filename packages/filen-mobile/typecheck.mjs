@@ -1,42 +1,49 @@
 #!/usr/bin/env node
 
-import ts from "typescript"
+// Typechecks the app with TypeScript 7 (the "typescript7" alias; "typescript" stays on 6 for ts-node, which loads
+// app.config.ts). Packages that ship .ts sources get checked as part of the program, so diagnostics in files under
+// node_modules are dropped and only the app's own decide the exit code.
+import { spawnSync } from "node:child_process"
+import { createRequire } from "node:module"
+import { dirname, join } from "node:path"
 
-const configFilePath = ts.findConfigFile("./", ts.sys.fileExists, "tsconfig.json")
-const configFile = ts.readConfigFile(configFilePath, ts.sys.readFile)
-
-const compilerOptions = ts.parseJsonConfigFileContent(configFile.config, ts.sys, "./", {
-	noEmit: true
+const tsc = join(dirname(createRequire(import.meta.url).resolve("typescript7/package.json")), "bin", "tsc")
+const result = spawnSync(process.execPath, [tsc, "-p", "tsconfig.json", "--noEmit", "--incremental", "--pretty", "false"], {
+	encoding: "utf8",
+	maxBuffer: 256 * 1024 * 1024
 })
 
-const program = ts.createIncrementalProgram({
-	rootNames: compilerOptions.fileNames,
-	options: compilerOptions.options
-})
+if (result.error) {
+	throw result.error
+}
 
-const preEmitDiagnostics = ts.getPreEmitDiagnostics(program)
-const emitResult = program.emit()
-const buildInfoEmitResult = program.emitBuildInfo()
+// One diagnostic is its first line ("file(line,col): error TS…" or a global "error TS…") plus the indented lines
+// that continue it.
+const diagnostics = []
 
-const diagnostics = [...preEmitDiagnostics, ...emitResult.diagnostics, ...buildInfoEmitResult.diagnostics].filter(
-	it => !it.file.fileName.includes("node_modules")
-)
+for (const line of result.stdout.split("\n")) {
+	if (line.length === 0) {
+		continue
+	}
 
-const errorCount = ts.getErrorCountForSummary(diagnostics)
-const filesInError = ts.getFilesInErrorForSummary(diagnostics)
-const diagnosticsReporter = ts.createDiagnosticReporter(ts.sys, true)
-
-const reportDiagnostics = diagnostics => {
-	for (const diagnostic of diagnostics) {
-		diagnosticsReporter(diagnostic)
+	if (/^\s/.test(line) && diagnostics.length > 0) {
+		diagnostics[diagnostics.length - 1].push(line)
+	} else {
+		diagnostics.push([line])
 	}
 }
 
-const reportSummary = (errorCount, filesInError) => {
-	console.log(ts.getErrorSummaryText(errorCount, filesInError, ts.sys.newLine, ts.sys))
+const own = diagnostics.filter(([first]) => !/^[^(]*node_modules/.test(first))
+const files = new Set(own.map(([first]) => /^(.+?)\(\d+,\d+\)/.exec(first)?.[1]).filter(file => file !== undefined))
+
+for (const diagnostic of own) {
+	console.log(diagnostic.join("\n"))
 }
 
-reportDiagnostics(diagnostics)
-reportSummary(errorCount, filesInError)
+process.stderr.write(result.stderr)
 
-process.exit(errorCount === 0 ? 0 : 1)
+if (own.length > 0) {
+	console.log(`\nFound ${own.length} error${own.length === 1 ? "" : "s"} in ${files.size} file${files.size === 1 ? "" : "s"}.`)
+}
+
+process.exit(own.length === 0 && (result.status === 0 || diagnostics.length > 0) ? 0 : 1)

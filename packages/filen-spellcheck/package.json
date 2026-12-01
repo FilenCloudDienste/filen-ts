@@ -22,7 +22,7 @@
 	"scripts": {
 		"build:wasm": "node scripts/build-wasm.mjs",
 		"build:dictionaries": "node scripts/build-dictionaries.ts",
-		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+		"typecheck": "node node_modules/typescript7/bin/tsc -p tsconfig.json && node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
 		"test": "vitest run",
 		"test:rust": "cargo test --manifest-path crate/Cargo.toml",
 		"test:miri": "cargo +nightly-2026-02-20 miri test --manifest-path crate/Cargo.toml --ignore-rust-version boundary::",
@@ -39,6 +39,7 @@
 		"eslint": "^10.16.0",
 		"prettier": "^3.10.1",
 		"typescript": "~6.0.3",
+		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
 		"vitest": "^5.1.2"
 	}

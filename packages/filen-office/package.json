@@ -126,7 +126,11 @@
 		"./react/code": "./src/react/code/index.ts"
 	},
 	"scripts": {
-		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.react.json && tsc -p tsconfig.test.json && tsc -p tsconfig.dom-test.json",
+		"typecheck": "pnpm run \"/^typecheck:/\"",
+		"typecheck:core": "node node_modules/typescript7/bin/tsc -p tsconfig.json",
+		"typecheck:react": "node node_modules/typescript7/bin/tsc -p tsconfig.react.json",
+		"typecheck:test": "node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
+		"typecheck:dom-test": "node node_modules/typescript7/bin/tsc -p tsconfig.dom-test.json",
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"bench": "node --expose-gc --import tsx src/bench/bench.ts",
@@ -213,6 +217,7 @@
 		"tesseract.js-core": "7.0.0",
 		"tsx": "4.23.15",
 		"typescript": "~6.0.3",
+		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
 		"vitest": "^5.1.2"
 	},

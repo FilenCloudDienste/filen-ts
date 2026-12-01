@@ -59,7 +59,11 @@
 		"./driveKeepBoth": "./src/driveKeepBoth.ts"
 	},
 	"scripts": {
-		"typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && tsc -p tsconfig.dom.json && tsc -p tsconfig.tooling.json",
+		"typecheck": "pnpm run \"/^typecheck:/\"",
+		"typecheck:src": "node node_modules/typescript7/bin/tsc -p tsconfig.json",
+		"typecheck:test": "node node_modules/typescript7/bin/tsc -p tsconfig.test.json",
+		"typecheck:dom": "node node_modules/typescript7/bin/tsc -p tsconfig.dom.json",
+		"typecheck:tooling": "node node_modules/typescript7/bin/tsc -p tsconfig.tooling.json",
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"lint": "eslint src/ && prettier --check \"**/*.{ts,mjs}\"",
@@ -77,6 +81,7 @@
 		"happy-dom": "^21.0.4",
 		"prettier": "^3.10.1",
 		"typescript": "~6.0.3",
+		"typescript7": "npm:typescript@7.0.2",
 		"typescript-eslint": "^8.74.0",
 		"vitest": "^5.1.2"
 	},

@@ -54,7 +54,7 @@ export function xmpMetadata(options: {
 // what the document said; a forbidden control character has no XML form).
 function escapeXml(text: string): string {
 	return text
-		.replace(/[^\t\n\r -퟿-�\u{10000}-\u{10FFFF}]/gu, "")
+		.replace(/[^\t\n\r -\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "")
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
