@@ -6,6 +6,8 @@
 	"name": "filen-web",
 	"main": "cloudflare/worker.ts",
 	"compatibility_date": "2026-09-30",
+	// Pinned so a change to the wrangler default cannot change what deploy uploads.
+	"upload_source_maps": true,
 	"assets": {
 		"directory": "dist",
 		"binding": "ASSETS",

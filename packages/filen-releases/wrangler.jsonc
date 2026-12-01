@@ -5,6 +5,8 @@
 	"name": "filen-releases",
 	"main": "src/worker.ts",
 	"compatibility_date": "2026-09-30",
+	// Pinned so a change to the wrangler default cannot change what deploy uploads.
+	"upload_source_maps": true,
 	// Served only on the custom domain.
 	"workers_dev": false,
 	"preview_urls": false,
