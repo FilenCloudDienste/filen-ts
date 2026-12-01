@@ -1779,6 +1779,7 @@
 		"previewCodeGoToLine": "Přejít na řádek",
 		"previewCodeLineRangeTo": "až",
 		"previewCodeMatchCase": "rozlišovat velikost písmen",
+		"previewCodeMoreLines": "Další řádky: {{lines}}",
 		"previewCodeNext": "další",
 		"previewCodeNoDiagnostics": "Žádná diagnostika",
 		"previewCodeOnLine": "na řádku",

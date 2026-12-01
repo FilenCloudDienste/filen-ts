@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Đi tới dòng",
 		"previewCodeLineRangeTo": "đến",
 		"previewCodeMatchCase": "khớp chữ hoa/thường",
+		"previewCodeMoreLines": "{{lines}} dòng nữa",
 		"previewCodeNext": "tiếp",
 		"previewCodeNoDiagnostics": "Không có chẩn đoán",
 		"previewCodeOnLine": "trên dòng",

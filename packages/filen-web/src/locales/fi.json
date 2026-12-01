@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Siirry riville",
 		"previewCodeLineRangeTo": "–",
 		"previewCodeMatchCase": "sama kirjainkoko",
+		"previewCodeMoreLines": "{{lines}} riviä lisää",
 		"previewCodeNext": "seuraava",
 		"previewCodeNoDiagnostics": "Ei diagnostiikkaa",
 		"previewCodeOnLine": "rivillä",

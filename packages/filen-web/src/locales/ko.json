@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "줄로 이동",
 		"previewCodeLineRangeTo": "~",
 		"previewCodeMatchCase": "대/소문자 구분",
+		"previewCodeMoreLines": "{{lines}}줄 더 보기",
 		"previewCodeNext": "다음",
 		"previewCodeNoDiagnostics": "진단 결과 없음",
 		"previewCodeOnLine": "줄 번호",

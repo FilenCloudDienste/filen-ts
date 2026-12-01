@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "লাইনে যান",
 		"previewCodeLineRangeTo": "থেকে",
 		"previewCodeMatchCase": "বড়/ছোট হাতের অক্ষর মেলান",
+		"previewCodeMoreLines": "আরও {{lines}}টি লাইন",
 		"previewCodeNext": "পরবর্তী",
 		"previewCodeNoDiagnostics": "কোনো ডায়াগনস্টিকস নেই",
 		"previewCodeOnLine": "লাইনে",

@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "Gå till rad",
 		"previewCodeLineRangeTo": "till",
 		"previewCodeMatchCase": "matcha gemener/versaler",
+		"previewCodeMoreLines": "{{lines}} rader till",
 		"previewCodeNext": "nästa",
 		"previewCodeNoDiagnostics": "Ingen diagnostik",
 		"previewCodeOnLine": "på rad",

@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "转到行",
 		"previewCodeLineRangeTo": "至",
 		"previewCodeMatchCase": "区分大小写",
+		"previewCodeMoreLines": "还有 {{lines}} 行",
 		"previewCodeNext": "下一个",
 		"previewCodeNoDiagnostics": "无诊断信息",
 		"previewCodeOnLine": "位于行",

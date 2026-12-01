@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "पंक्ति पर जाएँ",
 		"previewCodeLineRangeTo": "से",
 		"previewCodeMatchCase": "केस मिलाएँ",
+		"previewCodeMoreLines": "{{lines}} और पंक्तियाँ",
 		"previewCodeNext": "अगला",
 		"previewCodeNoDiagnostics": "कोई निदान नहीं",
 		"previewCodeOnLine": "पंक्ति",

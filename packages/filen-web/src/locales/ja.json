@@ -1594,6 +1594,7 @@
 		"previewCodeGoToLine": "指定行へ移動",
 		"previewCodeLineRangeTo": "～",
 		"previewCodeMatchCase": "大文字と小文字を区別",
+		"previewCodeMoreLines": "さらに {{lines}} 行",
 		"previewCodeNext": "次へ",
 		"previewCodeNoDiagnostics": "診断結果はありません",
 		"previewCodeOnLine": "行",
