@@ -1,6 +1,6 @@
 import { formatBytesFixed } from "@filen/shared"
 import type { AssistantDocumentCoverage, AssistantDocumentKind } from "@filen/shared/assistant"
-import type { AssistantKey } from "@/lib/i18n"
+import type { AssistantKey, AnyNamespaceKey } from "@/lib/i18n"
 import type { TranscriptEntry, TranscriptStep, TurnActions } from "@/features/assistant/store/transcript"
 import {
 	NOTE_FLAG_ARGS,
@@ -44,9 +44,11 @@ const UNIT_WORDS: Readonly<Record<AssistantDocumentKind, DocumentUnitWord>> = {
 	text: "part"
 }
 
-type ExtractKey = Extract<AssistantKey, `assistantStepReading${string}`>
-type CoveredKey = Extract<AssistantKey, `assistantCovered${string}`>
-type ReadRestKey = Extract<AssistantKey, `assistantReadRest${string}`>
+// These strings take the unit numbers.
+type AssistantKeyWithVariables = AnyNamespaceKey<"assistant">
+type ExtractKey = Extract<AssistantKeyWithVariables, `assistantStepReading${string}`>
+type CoveredKey = Extract<AssistantKeyWithVariables, `assistantCovered${string}`>
+type ReadRestKey = Extract<AssistantKeyWithVariables, `assistantReadRest${string}`>
 
 const EXTRACT_KEYS: Readonly<Record<DocumentUnitWord, { one: ExtractKey; many: ExtractKey }>> = {
 	page: { one: "assistantStepReadingPage", many: "assistantStepReadingPages" },
@@ -351,7 +353,7 @@ const TOOL_SUBJECT_KEYS = {
 	open_playlist: "assistantStepOpenPlaylist",
 	play: "assistantStepPlay",
 	add_tracks_to_playlist: "assistantStepAddTracksToPlaylist"
-} as const satisfies Record<string, AssistantKey>
+} as const satisfies Record<string, AssistantKeyWithVariables>
 
 export type ToolSubjectKey = (typeof TOOL_SUBJECT_KEYS)[keyof typeof TOOL_SUBJECT_KEYS]
 

@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
 import { desktopPlatform } from "@/lib/desktop"
-import { type NamespaceKey } from "@/lib/i18n"
+import { type AnyNamespaceKey, type NamespaceKey } from "@/lib/i18n"
 import {
 	discardAttention,
 	NEEDS_ATTENTION_ID,
@@ -27,7 +27,7 @@ const KIND_KEYS = {
 	copyMissing: "transfersAttentionCopyMissing",
 	editedCopy: "transfersAttentionEditedCopy",
 	savedAsVersion: "transfersAttentionSavedAsVersion"
-} as const satisfies Record<DesktopOpenAttentionKind, TransfersKey>
+} as const satisfies Record<DesktopOpenAttentionKind, AnyNamespaceKey<"transfers">>
 
 // Already in Filen, or no copy left to act on: the notice only goes.
 function saved(kind: DesktopOpenAttentionKind): boolean {

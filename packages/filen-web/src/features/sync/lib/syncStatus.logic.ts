@@ -20,7 +20,7 @@ import {
 	type DesktopSyncResolvedConflicts,
 	type DesktopSyncActionKind
 } from "@filen/shared/desktop"
-import type { SyncKey } from "@/lib/i18n"
+import type { AnyNamespaceKey, SyncKey } from "@/lib/i18n"
 
 // The rail's one-glance state: anything the user has to act on wins over a running pass.
 export type SyncAggregate = "idle" | "syncing" | "attention"
@@ -162,11 +162,12 @@ export const HALT_KEY: Record<DesktopSyncHalt, SyncKey> = {
 	remoteRootDeleted: "haltRemoteRootDeleted"
 }
 
-export const SCAN_GAP_KEY: Record<DesktopSyncScanGap["cause"], SyncKey> = {
+// "unreadable" takes the kind of entry that could not be read.
+export const SCAN_GAP_KEY = {
 	unreadable: "scanGapUnreadable",
 	changedDuringScan: "scanGapChangedDuringScan",
 	nonUtf8Name: "scanGapNonUtf8Name"
-}
+} as const satisfies Record<DesktopSyncScanGap["cause"], AnyNamespaceKey<"sync">>
 
 export const HELD_REASON_KEY: Record<DesktopSyncHeldReason, SyncKey> = {
 	scanIncomplete: "heldScanIncomplete",

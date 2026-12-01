@@ -768,8 +768,9 @@ export function describeEvent(entry: EventEntry, ctx: EventModelContext): EventD
 		tone: kindTone(entry.type === "ok" ? entry.event.kind.type : knownKindType(entry.raw.type)),
 		titleKey: parts.titleKey,
 		values: parts.values,
-		// Spread: an interface carries no index signature for t's options.
-		title: ctx.t(parts.titleKey, { ...parts.values }),
+		// Spread: an interface carries no index signature for t's options. The key is picked at run time with its values,
+		// which t() cannot pair; the default (never used: every key ships in English, the fallback) lets the pair through.
+		title: ctx.t(parts.titleKey, { ...parts.values, defaultValue: "" }),
 		device,
 		deviceLabel: label,
 		secondary

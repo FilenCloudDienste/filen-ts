@@ -2,6 +2,7 @@ import { isCopyJobRunning } from "@filen/shared"
 import { isCopyTrashPending, type CopyJob } from "@/features/drive/lib/copy.logic"
 import { RESULT_TOAST_MS, RESULT_TOAST_WITH_PROBLEMS_MS } from "@/lib/toastDurations"
 import { type ErrorDTO } from "@/lib/sdk/errors"
+import type { NamespaceKey } from "@/lib/i18n"
 
 // Pure reads of a copy job for its progress card, so what the card says is testable without rendering.
 
@@ -55,11 +56,10 @@ export type CopyJobStatusKey =
 	| "transfersCopyTrashed"
 	| "transfersCopyMovingToTrash"
 
-export interface CopyJobKeyStatus {
-	kind: "key"
-	key: CopyJobStatusKey
-	count?: number
-}
+// A status whose string counts takes the count; the others take nothing.
+export type CopyJobKeyStatus =
+	| { kind: "key"; key: Extract<CopyJobStatusKey, NamespaceKey<"transfers">>; count?: never }
+	| { kind: "key"; key: Exclude<CopyJobStatusKey, NamespaceKey<"transfers">>; count: number }
 
 // The line under the title. A failed copy's error is put into words where it's shown, so the text
 // follows the language; what its stop's move to the trash did follows it.

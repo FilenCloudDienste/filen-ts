@@ -13,7 +13,7 @@ import {
 import { LINE_FLOATS } from "@filen/office/core/text"
 import { RECT_FLOATS } from "@filen/office/dom/docx"
 import { indexAnnotations, placeBalloons, type BalloonLayout, type DocxAnnotationIndex, type DocxPageFrame } from "@filen/office/react/docx"
-import type { PreviewKey } from "@/lib/i18n"
+import type { AnyNamespaceKey, PreviewKey } from "@/lib/i18n"
 import { formatShortDate } from "@/lib/formatDate"
 import { STANDARD_SWATCHES, fromTwips, lengthUnit, type DocxLengthUnit } from "@/features/preview/components/docxEditor.logic"
 
@@ -615,9 +615,12 @@ export function changeTitle(revision: Pick<EditAnnotationRevision, "kind" | "tar
 
 // ---- what a formatting change changed, in Word's words --------------------------------------------------------
 
-export type ReviewTranslate = (key: PreviewKey, values?: Readonly<Record<string, string | number>>) => string
+// The review card's words: some take values (a colour's percentage, a length), so any preview key goes.
+export type ReviewKey = AnyNamespaceKey<"preview">
 
-const THEME_COLOR_KEYS: Readonly<Record<string, PreviewKey>> = {
+export type ReviewTranslate = (key: ReviewKey, values?: Readonly<Record<string, string | number>>) => string
+
+const THEME_COLOR_KEYS: Readonly<Record<string, ReviewKey>> = {
 	dark1: "previewOfficeColorText1",
 	text1: "previewOfficeColorText1",
 	light1: "previewOfficeColorBackground1",
@@ -636,11 +639,11 @@ const THEME_COLOR_KEYS: Readonly<Record<string, PreviewKey>> = {
 	followedHyperlink: "previewDocxFormatFollowedHyperlink"
 }
 
-const STANDARD_COLOR_KEYS: Readonly<Record<string, PreviewKey>> = Object.fromEntries(
+const STANDARD_COLOR_KEYS: Readonly<Record<string, ReviewKey>> = Object.fromEntries(
 	STANDARD_SWATCHES.map(swatch => [swatch.rgb, swatch.label.name])
 )
 
-const TOGGLE_KEYS: Readonly<Record<EditFormatToggle, readonly [PreviewKey, PreviewKey]>> = {
+const TOGGLE_KEYS: Readonly<Record<EditFormatToggle, readonly [ReviewKey, ReviewKey]>> = {
 	bold: ["previewDocxFormatBold", "previewDocxFormatNotBold"],
 	italic: ["previewDocxFormatItalic", "previewDocxFormatNotItalic"],
 	strike: ["previewDocxFormatStrike", "previewDocxFormatNotStrike"],
@@ -651,7 +654,7 @@ const TOGGLE_KEYS: Readonly<Record<EditFormatToggle, readonly [PreviewKey, Previ
 }
 
 // A theme font's name by slot, as Word writes it ("+Body", "+Body Asian", "+Body CS").
-const THEME_FONT_KEYS: Readonly<Record<string, PreviewKey>> = {
+const THEME_FONT_KEYS: Readonly<Record<string, ReviewKey>> = {
 	"body:default": "previewDocxFormatThemeBody",
 	"headings:default": "previewDocxFormatThemeHeadings",
 	"body:asian": "previewDocxFormatThemeBodyAsian",
@@ -660,20 +663,20 @@ const THEME_FONT_KEYS: Readonly<Record<string, PreviewKey>> = {
 	"headings:complex": "previewDocxFormatThemeHeadingsComplex"
 }
 
-const SCRIPT_KEYS: Readonly<Record<string, PreviewKey>> = {
+const SCRIPT_KEYS: Readonly<Record<string, ReviewKey>> = {
 	default: "previewDocxFormatDefault",
 	asian: "previewDocxFormatAsian",
 	complex: "previewDocxFormatComplex"
 }
 
-const UNDERLINE_KEYS: Readonly<Record<string, PreviewKey>> = {
+const UNDERLINE_KEYS: Readonly<Record<string, ReviewKey>> = {
 	double: "previewDocxFormatDoubleUnderline",
 	thick: "previewDocxFormatThickUnderline",
 	dotted: "previewDocxFormatDottedUnderline",
 	wave: "previewDocxFormatWaveUnderline"
 }
 
-const ALIGN_KEYS: Readonly<Record<string, PreviewKey>> = {
+const ALIGN_KEYS: Readonly<Record<string, ReviewKey>> = {
 	left: "previewDocxFormatLeft",
 	center: "previewDocxFormatCentered",
 	right: "previewDocxFormatRight",
@@ -681,7 +684,7 @@ const ALIGN_KEYS: Readonly<Record<string, PreviewKey>> = {
 	distribute: "previewDocxFormatDistributed"
 }
 
-const INDENT_KEYS: Readonly<Record<string, PreviewKey>> = {
+const INDENT_KEYS: Readonly<Record<string, ReviewKey>> = {
 	left: "previewDocxFormatIndentLeft",
 	right: "previewDocxFormatIndentRight",
 	firstLine: "previewDocxFormatIndentFirstLine",

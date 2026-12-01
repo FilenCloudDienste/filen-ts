@@ -18,8 +18,9 @@ export function formatRelativeTime(timestamp: number, t: TFunction, now: number)
 		timestamp,
 		// TFunction's overloaded signature isn't itself assignable to a plain (key, options?) => string
 		// under this app's exactOptionalPropertyTypes — narrowing `opts` before calling keeps each branch
-		// concrete instead of a union-with-undefined, which is what TFunction actually accepts.
-		(key, opts) => (opts === undefined ? t(key) : t(key, opts)),
+		// concrete instead of a union-with-undefined, which is what TFunction actually accepts. Only "just now"
+		// comes without a count, and only it takes none.
+		(key, opts) => (opts === undefined ? t("relativeJustNow") : t(key, opts)),
 		{
 			justNow: "relativeJustNow",
 			minutesAgo: "relativeMinutesAgo",

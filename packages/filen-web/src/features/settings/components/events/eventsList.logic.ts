@@ -181,7 +181,9 @@ export function eventTitleSegments(description: EventDescription, t: TFunction<"
 		return [{ text: description.title, strong: false }]
 	}
 
-	return t(description.titleKey, values)
+	// A key picked at run time with the values built for it: t() cannot pair the two unions, so the default (never
+	// used: every key ships in English, the fallback) lets the pair through as the event model built it.
+	return t(description.titleKey, { ...values, defaultValue: "" })
 		.split(MARK)
 		.flatMap((part, i): TitleSegment[] => {
 			if (i % 2 === 0) {

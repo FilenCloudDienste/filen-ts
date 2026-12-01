@@ -40,9 +40,9 @@ const SKIP_REASON_KEYS: Record<SkipReasonType, ArchiveKey> = {
 	omitted: "archiveReportSkipped_omitted"
 }
 
-const KEPT_REASON_KEYS: Record<KeptReason<unknown>["type"], ArchiveKey> = {
+// The data left after the last entry is stated with its size, where the note is put into words.
+const KEPT_REASON_KEYS: Record<Exclude<KeptReason<unknown>["type"], "unaccountedData">, ArchiveKey> = {
 	incomplete: "archiveReportKept_incomplete",
-	unaccountedData: "archiveReportKept_unaccountedData",
 	hashMismatch: "archiveReportKept_hashMismatch",
 	hashUnavailable: "archiveReportKept_hashUnavailable",
 	changed: "archiveReportKept_changed",
@@ -73,7 +73,7 @@ export function skipReasonKey(reason: string): ArchiveKey {
 	return SKIP_REASON_KEYS[isSkipReason(reason) ? reason : "unsupportedType"]
 }
 
-export function keptReasonKey(reason: KeptReason<unknown>["type"]): ArchiveKey {
+export function keptReasonKey(reason: Exclude<KeptReason<unknown>["type"], "unaccountedData">): ArchiveKey {
 	return KEPT_REASON_KEYS[reason]
 }
 

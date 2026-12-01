@@ -1,4 +1,4 @@
-import i18n from "i18next"
+import i18n, { type ParseKeysWithoutVariables } from "i18next"
 import { initReactI18next } from "react-i18next"
 import { EN_CATALOGS, type EnNamespace } from "@/lib/i18n/catalog"
 
@@ -12,7 +12,13 @@ import { EN_CATALOGS, type EnNamespace } from "@/lib/i18n/catalog"
 // The keymap's `ActionDef.descriptionKey` composes these into namespace-PREFIXED literals
 // (`ShortcutDescriptionKey`, lib/keymap/registry.ts) — a bare key would only ever resolve in
 // whichever namespace `t` happened to default to.
-export type NamespaceKey<N extends EnNamespace> = Extract<keyof (typeof EN_CATALOGS)[N], string>
+//
+// `NamespaceKey` (and the per-namespace aliases) holds only the keys `t()` takes without options: their string has
+// no variables, as a label, a table of labels or a prop naming one needs. A key whose string has variables is typed
+// as `AnyNamespaceKey` where it is passed on with them, so a raw `{{name}}` can never reach the UI.
+export type AnyNamespaceKey<N extends EnNamespace> = Extract<keyof (typeof EN_CATALOGS)[N], string>
+
+export type NamespaceKey<N extends EnNamespace> = Extract<AnyNamespaceKey<N>, ParseKeysWithoutVariables<N>>
 
 export type CommonKey = NamespaceKey<"common">
 

@@ -105,7 +105,7 @@ export function DriveJobToast({ jobId, onHeightChange, onDismiss, onRetried, onS
 				className="flex flex-col gap-2 p-4 transition-opacity duration-400 [[data-sonner-toast][data-expanded=false][data-front=false]_&]:opacity-0"
 			>
 				<div className="flex items-start gap-2">
-					<p className="min-w-0 flex-1 truncate font-medium">{t(model.title.key, model.title.values)}</p>
+					<p className="min-w-0 flex-1 truncate font-medium">{t(model.title.key, { ...model.title.values, defaultValue: "" })}</p>
 					<Button
 						variant="ghost"
 						size="icon-xs"

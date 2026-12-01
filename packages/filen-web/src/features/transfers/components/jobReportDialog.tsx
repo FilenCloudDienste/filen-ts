@@ -187,7 +187,7 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 			<DialogHeader>
 				<DialogTitle>{t("archiveReportTitle")}</DialogTitle>
 				<DialogDescription>
-					{tTransfers(title.key, title.values)}
+					{tTransfers(title.key, { ...title.values, defaultValue: "" })}
 					{summary === null ? null : (
 						<>
 							<br />

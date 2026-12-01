@@ -2,6 +2,7 @@ import { cappedTotal, isJobRunning, summarizeDispositions, type JobDisposition, 
 import { isExtractTrashPending, type CompressJob, type ExtractJob } from "@/features/drive/lib/archiveJobs.logic"
 import { RESULT_TOAST_MS, RESULT_TOAST_WITH_PROBLEMS_MS } from "@/lib/toastDurations"
 import { type ErrorDTO } from "@/lib/sdk/errors"
+import type { NamespaceKey } from "@/lib/i18n"
 
 // Pure reads of a compress or extract job for its progress card, the copy card's siblings
 // (copyJobToast.logic.ts), so what the card says is testable without rendering.
@@ -92,11 +93,10 @@ export type ArchiveJobStatusKey =
 	| "transfersExtractTrashFailed"
 	| "transfersExtractMovingToTrash"
 
-export interface ArchiveJobKeyStatus {
-	kind: "key"
-	key: ArchiveJobStatusKey
-	count?: number
-}
+// A status whose string counts takes the count; the others take nothing.
+export type ArchiveJobKeyStatus =
+	| { kind: "key"; key: Extract<ArchiveJobStatusKey, NamespaceKey<"transfers">>; count?: never }
+	| { kind: "key"; key: Exclude<ArchiveJobStatusKey, NamespaceKey<"transfers">>; count: number }
 
 // The line under the title. Errors are put into words where they're shown, so the text follows the
 // language. A refusal part way through states no total, so neededBytes can be unknown.

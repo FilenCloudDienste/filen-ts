@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent } from "@/components/ui/popover"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
-import type { AssistantKey } from "@/lib/i18n"
+import type { AnyNamespaceKey } from "@/lib/i18n"
 import { modelAcceptsMessages } from "@/features/assistant/store/assistantSession"
 import { transformAssistantText } from "@/features/assistant/store/assistantTransform"
 import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
@@ -46,14 +46,14 @@ const BODY_KEYS = {
 	placeholder: "assistantShapeTransformPlaceholder",
 	textBox: "assistantShapeTransformTextBox",
 	shape: "assistantShapeTransformShape"
-} as const satisfies Readonly<Record<ShapeTransformTarget["body"], AssistantKey>>
+} as const satisfies Readonly<Record<ShapeTransformTarget["body"], AnyNamespaceKey<"assistant">>>
 
 const SKIP_KEYS = {
 	field: "assistantShapeTransformSkipField",
 	"too-long": "assistantShapeTransformSkipTooLong",
 	empty: "assistantShapeTransformSkipEmpty",
 	unreadable: "assistantShapeTransformSkipUnreadable"
-} as const satisfies Readonly<Record<ShapeTransformSkip["reason"], AssistantKey>>
+} as const satisfies Readonly<Record<ShapeTransformSkip["reason"], AnyNamespaceKey<"assistant">>>
 
 // A box's name in the popover: its kind, numbered in the slide's order among the boxes of the request.
 function useBoxName(request: ShapeTransformRequest): (target: ShapeTransformTarget) => string {

@@ -775,8 +775,9 @@ export function SqliteViewer({ item }: { item: DriveItem }) {
 	const worker = useOwnedWorker<SqliteBrowseWorkerApi>(createSqliteWorker, item.data.uuid, "sqlite-browse")
 	const [labels] = useState<SqliteLabels>(() => ({
 		null: t("previewSqliteNull"),
-		text: t("previewSqliteLargeText"),
-		blob: t("previewSqliteBlob")
+		// Templates the browser fills per cell: the size placeholder is passed through as itself.
+		text: t("previewSqliteLargeText", { size: "{{size}}" }),
+		blob: t("previewSqliteBlob", { size: "{{size}}" })
 	}))
 	const owned = worker.status === "ready" ? worker.owned : null
 	const { state, retry, unreadable } = useSqliteOpen(item, owned, labels)

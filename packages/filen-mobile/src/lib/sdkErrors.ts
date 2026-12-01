@@ -1,7 +1,7 @@
 import { FilenSdkError, ErrorKind } from "@filen/sdk-rs"
 import { isNetworkClassErrorKind, isPermanentRejection } from "@filen/shared"
 import i18n from "@/lib/i18n"
-import { type en } from "@/locales/en"
+import type { ParseKeysWithoutVariables } from "i18next"
 import { classifyProbeErrorKind, type ProbeOutcome } from "@filen/shared/reachability"
 
 export function unwrapSdkError(error: unknown): FilenSdkError | null {
@@ -59,7 +59,8 @@ export function classifyReachabilityProbeError(error: unknown): ProbeOutcome {
 	})
 }
 
-const ERROR_KEY_BY_KIND: Partial<Record<ErrorKind, keyof typeof en>> = {
+// Labels: none takes a variable.
+const ERROR_KEY_BY_KIND: Partial<Record<ErrorKind, ParseKeysWithoutVariables>> = {
 	[ErrorKind.BadRecoveryKey]: "bad_recovery_key",
 	[ErrorKind.FolderNotFound]: "directory_not_found",
 	[ErrorKind.WrongPassword]: "wrong_password",

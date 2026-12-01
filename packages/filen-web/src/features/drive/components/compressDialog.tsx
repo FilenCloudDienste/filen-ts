@@ -82,6 +82,12 @@ const METHOD_LABEL_KEYS: Record<ZipMethodId | SevenZMethodId, ArchiveKey> = {
 	copy: "archiveMethodCopy"
 }
 
+// Through a parameter of the union type: indexed by a method type parameter, the key would stay generic, which
+// t() cannot check.
+function methodLabelKey(method: ZipMethodId | SevenZMethodId): ArchiveKey {
+	return METHOD_LABEL_KEYS[method]
+}
+
 const AES_LABEL_KEYS: Record<AesStrength, ArchiveKey> = {
 	aes128: "archiveAes128",
 	aes192: "archiveAes192",
@@ -688,7 +694,7 @@ function MethodSelect<M extends ZipMethodId | SevenZMethodId>({ id, value, metho
 
 	return (
 		<Select
-			items={methods.map(method => ({ value: method, label: t(METHOD_LABEL_KEYS[method]) }))}
+			items={methods.map(method => ({ value: method, label: t(methodLabelKey(method)) }))}
 			value={value}
 			onValueChange={next => {
 				const method = methods.find(candidate => candidate === next)
@@ -711,7 +717,7 @@ function MethodSelect<M extends ZipMethodId | SevenZMethodId>({ id, value, metho
 							key={method}
 							value={method}
 						>
-							{t(METHOD_LABEL_KEYS[method])}
+							{t(methodLabelKey(method))}
 						</SelectItem>
 					))}
 				</SelectGroup>

@@ -86,6 +86,8 @@ export type JobCardStatus =
 	| { kind: "quota"; neededBytes: number | null; freeBytes: number }
 	| { kind: "password"; wrong: boolean }
 
+// The title's key with the values its producer built for it (copyJobTitle, archiveJobTitle check the pairs). The card
+// passes them on with a default t() needs for a key and values it cannot pair; every key ships in English.
 export interface JobCardTitle {
 	key: CopyJobTitle["key"] | ArchiveJobTitle["key"]
 	values: Readonly<Record<string, string | number>>
