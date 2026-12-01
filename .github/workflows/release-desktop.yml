@@ -3,18 +3,23 @@
 #
 # Order: preflight (tag, version, secrets) -> one web build and the arm64 Cloud Files helper -> signed per-platform
 # builds, each checked against the feed contract -> real-install and update tests (desktop-e2e.yml) -> SHA256SUMS ->
-# a draft GitHub release with every artifact and SHA256SUMS, read back against SHA256SUMS -> the R2 feed through
-# scripts/uploadFeed.sh, at 100 % -> the GitHub release made public. A failure at any step leaves the feed untouched.
-# Staging, pausing and rolling back a published release is rollout-desktop.yml's job. The old CDN is not part of any
-# workflow.
+# a draft GitHub release with every artifact and SHA256SUMS, read back against SHA256SUMS -> R2 through
+# scripts/uploadFeed.sh (artifacts, manifests, SHA256SUMS, then the current.json pointer), at 100 % ->
+# releases.filen.io read back (feed and SHA256SUMS) -> the GitHub release made public. A failure at any step leaves
+# the feed untouched. A tag older than the live version uploads its files to R2 and leaves the pointer on the newer
+# one. Staging, pausing and rolling back a published release is rollout-desktop.yml's job.
+# The 3.x feed is maintained by hand outside CI.
 #
-# Secrets (names only; values live in the repository settings):
+# Secrets (names only; values live in the repository or organization settings):
 #   CSC_LINK, CSC_KEY_PASSWORD      Developer ID Application certificate (.p12, base64) of Team 7YTW5D2K7P and its
 #                                   password; the installed Macs only accept an update signed by that team.
 #   APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD
 #                                   Apple ID and app-specific password used to notarize the apps and disk images.
 #   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
 #                                   Service principal allowed to sign with the Azure Trusted Signing account below.
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID
+#                                   R2 API token (S3 access key pair) allowed to write the releases bucket, and the
+#                                   Cloudflare account that holds it.
 name: Release desktop
 
 on:
@@ -30,6 +35,9 @@ env:
   APT_NET: -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
   # Must equal the publish url in packages/filen-desktop/electron-builder.ts; scripts/checkPackage.ts enforces it.
   DESKTOP_FEED_URL: https://cdn.filen.io/@filen/desktop/release/latest/
+  # The R2 bucket scripts/uploadFeed.sh writes, and the feed the release Worker serves from it, read back after upload.
+  RELEASES_BUCKET: filen-releases
+  DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
 
 jobs:
   preflight:
@@ -67,12 +75,14 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         # electron-builder skips notarization and signing silently without them, which would ship builds the
-        # installed clients refuse. The R2 upload credentials join this list together with the R2 upload leg of
-        # scripts/uploadFeed.sh.
+        # installed clients refuse; without the R2 ones the release would build for an hour and fail at the upload.
         run: |
           missing=0
-          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Secret ${name} is not set."
               missing=1
@@ -578,7 +588,9 @@ jobs:
     concurrency:
       group: release-desktop
       cancel-in-progress: false
-    timeout-minutes: 90
+    # Two uploads and two read-backs of every artifact, plus verifyFeed.ts's manifest retries (at most about 52
+    # minutes for a feed that never matches).
+    timeout-minutes: 120
     permissions:
       contents: write
     env:
@@ -591,6 +603,7 @@ jobs:
           sparse-checkout: |
             packages/filen-desktop/scripts
             packages/filen-shared/src
+            packages/filen-releases
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -629,8 +642,47 @@ jobs:
           diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
             <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
       # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests, then the pointer. A
-      # re-run whose version is already live leaves R2 as it is.
+      # re-run whose version is already live leaves R2 as it is; a tag older than the live version uploads its files
+      # and leaves the pointer (output pointer: written, unchanged or left).
       - name: Upload to the feed
+        id: feed
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bash packages/filen-desktop/scripts/uploadFeed.sh release "${GITHUB_REF_NAME#filen-desktop@}"
+      # Reads the feed back as an installed client does. Skipped when a newer version is live: the feed serves that one.
+      - name: Verify the served feed
+        if: steps.feed.outputs.pointer != 'left'
+        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_R2_FEED_URL}"
+      # A mismatch or failure stops the job before the GitHub release is made public. When a newer version is live,
+      # this version's stored copies are read back from its own directory instead, every file against SHA256SUMS.
+      - name: Verify SHA256SUMS on R2
+        env:
+          POINTER: ${{ steps.feed.outputs.pointer }}
+        run: |
+          set -euo pipefail
+          fetch=(curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -H 'Cache-Control: no-cache')
+          if [ "${POINTER}" != "left" ]; then
+            "${fetch[@]}" "${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS
+            exit 0
+          fi
+          base="${DESKTOP_R2_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"
+          "${fetch[@]}" "${base}SHA256SUMS" | cmp - release/SHA256SUMS
+          rm -rf r2readback
+          mkdir r2readback
+          while IFS= read -r name; do
+            "${fetch[@]}" -o "r2readback/${name}" "${base}$(jq -rn --arg name "${name}" '$name | @uri')"
+          done < <(sed -E 's/^[0-9a-f]{64} [ *]//' release/SHA256SUMS)
+          cd r2readback
+          sha256sum --strict -c ../release/SHA256SUMS
+      # Not marked Latest when a newer version is live.
       - name: Publish the GitHub release
-        run: gh release edit "${GITHUB_REF_NAME}" --draft=false
+        env:
+          POINTER: ${{ steps.feed.outputs.pointer }}
+        run: |
+          if [ "${POINTER}" = "left" ]; then
+            gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false
+          else
+            gh release edit "${GITHUB_REF_NAME}" --draft=false
+          fi

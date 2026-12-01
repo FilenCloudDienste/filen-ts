@@ -1,0 +1,169 @@
+import { readFileSync } from "node:fs"
+import { describe, expect, it } from "vitest"
+import { DESKTOP_FEED_URL, RELEASES_BUCKET } from "../layout.ts"
+
+// Text checks on the desktop release and rollout workflows and the upload seam they share: R2 is the feed's only
+// upload target, and every read-back targets the R2 feed.
+
+function read(path: string): string {
+	return readFileSync(new URL(path, import.meta.url), "utf8")
+}
+
+const workflows = {
+	release: read("../../../../.github/workflows/release-desktop.yml"),
+	rollout: read("../../../../.github/workflows/rollout-desktop.yml")
+}
+const seam = read("../../../filen-desktop/scripts/uploadFeed.sh")
+const r2Secrets = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID"]
+
+// Each step from its "- name:" line up to the next step's.
+function steps(text: string): { name: string; body: string; at: number }[] {
+	const pattern = /^ {6}- name: (.+)$/gm
+	const starts = [...text.matchAll(pattern)]
+
+	return starts.map((match, index) => ({
+		name: match[1] ?? "",
+		body: text.slice(match.index, starts[index + 1]?.index ?? text.length),
+		at: match.index
+	}))
+}
+
+function step(text: string, name: string): { body: string; at: number } {
+	const found = steps(text).filter(candidate => candidate.name === name)
+
+	expect(found, name).toHaveLength(1)
+
+	return found[0] ?? { body: "", at: -1 }
+}
+
+function seamStep(text: string): { body: string; at: number } {
+	const found = steps(text).filter(candidate => candidate.body.includes("bash packages/filen-desktop/scripts/uploadFeed.sh "))
+
+	expect(found).toHaveLength(1)
+
+	return found[0] ?? { body: "", at: -1 }
+}
+
+function verifySteps(text: string): { body: string; at: number }[] {
+	return steps(text).filter(candidate => candidate.body.includes("node packages/filen-desktop/scripts/verifyFeed.ts "))
+}
+
+describe.each(Object.entries(workflows))("%s-desktop.yml", (_, text) => {
+	it("names the layout bucket", () => {
+		expect(/^ {2}RELEASES_BUCKET: (\S+)$/m.exec(text)?.[1]).toBe(RELEASES_BUCKET)
+	})
+
+	it("reads the layout feed", () => {
+		expect(/^ {2}DESKTOP_R2_FEED_URL: (\S+)$/m.exec(text)?.[1]).toBe(DESKTOP_FEED_URL)
+	})
+
+	it("checks out the seam, its shared modules and the upload plan", () => {
+		const checkout = /sparse-checkout: \|\n((?: {12}\S+\n)+)/.exec(text)?.[1] ?? ""
+
+		expect(checkout.split("\n").map(line => line.trim())).toEqual(
+			expect.arrayContaining(["packages/filen-desktop/scripts", "packages/filen-shared/src", "packages/filen-releases"])
+		)
+	})
+
+	it("passes the R2 secrets to the seam", () => {
+		const { body } = seamStep(text)
+
+		for (const secret of r2Secrets) {
+			expect(body).toContain(`${secret}: \${{ secrets.${secret} }}`)
+		}
+	})
+
+	it("reads the R2 feed back once, after the upload", () => {
+		const verify = verifySteps(text)
+
+		expect(verify).toHaveLength(1)
+		expect(verify[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}"')
+		expect(verify[0]?.at).toBeGreaterThan(seamStep(text).at)
+	})
+
+	it("has no CDN upload and names the CDN only for the builder's publish url", () => {
+		expect(text).not.toContain("DESKTOP_FEED_UPLOAD_URL")
+		expect(text).not.toContain("DESKTOP_FEED_UPLOAD_TOKEN")
+
+		for (const line of text.split("\n").filter(candidate => candidate.includes("cdn.filen.io"))) {
+			expect(line).toMatch(/^ {2}DESKTOP_FEED_URL: /)
+		}
+	})
+})
+
+describe("release-desktop.yml", () => {
+	const text = workflows.release
+
+	it("checks the R2 secrets in preflight", () => {
+		const { body } = step(text, "Verify signing and upload secrets are set")
+		const loop = /for name in (.+); do/.exec(body)?.[1]?.split(" ") ?? []
+
+		for (const secret of r2Secrets) {
+			expect(body).toContain(`${secret}: \${{ secrets.${secret} }}`)
+			expect(loop).toContain(secret)
+		}
+	})
+
+	it("hashes, attaches, uploads and reads back before the release goes public", () => {
+		const order = [
+			step(text, "Write SHA256SUMS").at,
+			step(text, "Attach artifacts to a draft GitHub release").at,
+			seamStep(text).at,
+			verifySteps(text)[0]?.at ?? -1,
+			step(text, "Verify SHA256SUMS on R2").at,
+			step(text, "Publish the GitHub release").at
+		]
+
+		expect(order.every(at => at >= 0)).toBe(true)
+		expect(order).toEqual([...order].sort((a, b) => a - b))
+	})
+
+	it("reads SHA256SUMS back from the R2 feed", () => {
+		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
+	})
+})
+
+describe("rollout-desktop.yml", () => {
+	const text = workflows.rollout
+
+	it("checks the R2 secrets", () => {
+		const { body } = step(text, "Verify the R2 secrets are set")
+		const loop = /for name in (.+); do/.exec(body)?.[1]?.split(" ") ?? []
+
+		expect(loop).toEqual(r2Secrets)
+	})
+
+	it("reads the live feed from R2 in rollout.ts", () => {
+		const rollout = steps(text).filter(candidate => candidate.body.includes("node packages/filen-desktop/scripts/rollout.ts "))
+
+		expect(rollout).toHaveLength(1)
+		expect(rollout[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}"')
+	})
+
+	it("checks only the manifests after rewriting the pointer", () => {
+		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}" --manifests-only')
+	})
+})
+
+describe("uploadFeed.sh", () => {
+	it("plans the pointer, then the files, and writes the pointer last", () => {
+		const pointer = seam.indexOf('uploadPlan.ts" pointer')
+		const files = seam.indexOf('uploadPlan.ts" files')
+		const write = seam.indexOf('"s3://${RELEASES_BUCKET}/desktop/current.json"')
+
+		expect(pointer).toBeGreaterThan(-1)
+		expect(files).toBeGreaterThan(pointer)
+		expect(write).toBeGreaterThan(files)
+		expect(seam.lastIndexOf("s3://")).toBe(write + 1)
+	})
+
+	it("requires the R2 environment", () => {
+		expect(seam).toContain("for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID RELEASES_BUCKET; do")
+	})
+
+	it("has no CDN upload", () => {
+		expect(seam).not.toContain("DESKTOP_FEED_UPLOAD_URL")
+		expect(seam).not.toContain("DESKTOP_FEED_UPLOAD_TOKEN")
+		expect(seam).not.toContain("cdn.filen.io")
+	})
+})

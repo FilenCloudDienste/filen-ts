@@ -15,7 +15,9 @@
 #   the key only when present) before any upload.
 #   Full mode: upload every file in <dir> under desktop/releases/<version>/: artifacts and SHA256SUMS first, then the
 #   manifests; then write the pointer last. If the live pointer already names <version>, full mode is an R2 no-op: no
-#   uploads, and the pointer is left untouched.
+#   uploads, and the pointer is left untouched. If the live pointer names a newer version (builds of two tags can
+#   overlap, so an older tag may publish after a newer one), the version's objects are uploaded and the pointer is left
+#   on the newer version.
 #   --manifests-only (the rollout workflow's percentage and pause modes): rewrite only the pointer, from the version
 #   and stagingPercentage of the manifests in <dir>. <version> must already be live.
 #   --rollback (the rollout workflow's rollback mode): rewrite only the pointer, to <version>, with the manifests'
@@ -24,7 +26,12 @@
 #   The release Worker serves each manifest byte-identical to <dir> by injecting stagingPercentage with
 #   withStagingPercentage.
 #
-# Until the R2 leg is implemented, upload_r2 fails, so a release can never skip the feed silently.
+# Environment: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID and RELEASES_BUCKET, all required; the
+# R2 leg refuses before any read or write when one is empty. The AWS CLI talks to R2's S3 API; the pointer and the
+# upload order come from packages/filen-releases/scripts/uploadPlan.ts (plain Node, no node_modules).
+#
+# Outcome: on GitHub Actions the step output `pointer` is `written`, `unchanged` (the version was already live) or
+# `left` (a newer version is live), so the caller reads the served feed back only when it names <version>.
 #
 # Exit: non-zero on the first failure.
 #
@@ -84,9 +91,103 @@ if [ "${mode}" = "full" ] && [ ! -f "${dir}/SHA256SUMS" ]; then
 	fail "no SHA256SUMS in ${dir}"
 fi
 
+# Records the outcome for the calling workflow step; a no-op outside GitHub Actions.
+outcome() {
+	if [ -n "${GITHUB_OUTPUT:-}" ]; then
+		echo "pointer=$1" >> "${GITHUB_OUTPUT}"
+	fi
+}
+
 upload_r2() {
-	echo "::error::the R2 upload leg is not implemented yet" >&2
-	exit 1
+	local name missing=0
+
+	for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID RELEASES_BUCKET; do
+		if [ -z "${!name:-}" ]; then
+			echo "::error::${name} is not set" >&2
+			missing=1
+		fi
+	done
+
+	if [ "${missing}" -ne 0 ]; then
+		exit 1
+	fi
+
+	export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}" AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}" AWS_DEFAULT_REGION=auto AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
+	local endpoint="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+	local scripts
+	scripts="$(dirname "$0")/../../filen-releases/scripts"
+	tmp="$(mktemp -d)"
+	trap 'rm -rf "${tmp}"' EXIT
+
+	# The live pointer; a bucket without one reads as empty.
+	if ! aws s3api get-object --endpoint-url "${endpoint}" --bucket "${RELEASES_BUCKET}" --key desktop/current.json "${tmp}/live.json" > /dev/null 2> "${tmp}/stderr"; then
+		if grep -q -e NoSuchKey -e '(404)' "${tmp}/stderr"; then
+			: > "${tmp}/live.json"
+		else
+			cat "${tmp}/stderr" >&2
+			fail "could not read desktop/current.json from R2"
+		fi
+	fi
+
+	local mode_flag=()
+
+	case "${mode}" in
+		manifests-only) mode_flag=(--manifests-only) ;;
+		rollback)
+			mode_flag=(--rollback)
+
+			if ! aws s3api head-object --endpoint-url "${endpoint}" --bucket "${RELEASES_BUCKET}" --key "desktop/releases/${version}/latest.yml" > /dev/null 2> "${tmp}/stderr"; then
+				cat "${tmp}/stderr" >&2
+				fail "${version} is not on R2"
+			fi
+			;;
+	esac
+
+	# Computed and validated before any upload. 10: already live; 11: older than the live version (full mode only).
+	local status=0
+	node "${scripts}/uploadPlan.ts" pointer "${dir}" "${version}" --live "${tmp}/live.json" ${mode_flag[@]+"${mode_flag[@]}"} > "${tmp}/current.json" || status=$?
+
+	local write_pointer=true
+
+	case "${status}" in
+		0) ;;
+		10)
+			echo "::notice::${version} is already live on R2; nothing to upload"
+			outcome unchanged
+			return 0
+			;;
+		11)
+			if [ "${mode}" != "full" ]; then
+				exit 11
+			fi
+
+			write_pointer=false
+			;;
+		*) exit "${status}" ;;
+	esac
+
+	if [ "${mode}" = "full" ]; then
+		node "${scripts}/uploadPlan.ts" files "${dir}" "${version}" > "${tmp}/files"
+
+		local file key
+
+		while IFS=$'\t' read -r -u 3 file key; do
+			aws s3 cp --endpoint-url "${endpoint}" --only-show-errors "${dir}/${file}" "s3://${RELEASES_BUCKET}/${key}"
+		done 3< "${tmp}/files"
+	fi
+
+	if [ "${write_pointer}" = false ]; then
+		local live
+		live="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "${tmp}/live.json")"
+		echo "::warning::${version} is older than the live ${live}; uploaded, pointer left"
+		outcome left
+		return 0
+	fi
+
+	# Last, once every object it names is on R2.
+	aws s3 cp --endpoint-url "${endpoint}" --only-show-errors --content-type application/json "${tmp}/current.json" "s3://${RELEASES_BUCKET}/desktop/current.json"
+	outcome written
 }
 
 upload_r2

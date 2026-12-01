@@ -15,7 +15,11 @@
 #               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
 #               and offers the older one to installs below it.
 #
-# The old CDN is maintained by hand and is never touched here.
+# Secrets (names only; values live in the repository or organization settings): R2_ACCESS_KEY_ID,
+# R2_SECRET_ACCESS_KEY and CLOUDFLARE_ACCOUNT_ID, the R2 API token (S3 access key pair) allowed to write the releases
+# bucket and the Cloudflare account that holds it.
+#
+# The 3.x feed is maintained by hand outside CI.
 name: Rollout desktop
 
 on:
@@ -55,6 +59,8 @@ env:
   # The served feed, read by rollout.ts and verifyFeed.ts. DESKTOP_FEED_URL in release-desktop.yml stays the
   # builder's publish url that scripts/checkPackage.ts checks.
   DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
+  # The R2 bucket scripts/uploadFeed.sh writes.
+  RELEASES_BUCKET: filen-releases
 
 jobs:
   rollout:
@@ -62,7 +68,6 @@ jobs:
     # verifyFeed.ts tries each of the four manifests up to 20 times, 30 s apart, one after the other, each request
     # aborted after 10 s (scripts/feed.ts): at most about 52 minutes before it reports a feed that never matches.
     timeout-minutes: 60
-    # The R2 credentials are added here together with the R2 upload leg of scripts/uploadFeed.sh.
     env:
       MODE: ${{ inputs.mode }}
       VERSION: ${{ inputs.version }}
@@ -75,6 +80,20 @@ jobs:
             echo "::error::Dispatch this workflow from main, not ${GITHUB_REF}."
             exit 1
           fi
+      - name: Verify the R2 secrets are set
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=0
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Secret ${name} is not set."
+              missing=1
+            fi
+          done
+          exit "${missing}"
       - name: Validate the inputs
         run: |
           if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -95,6 +114,7 @@ jobs:
           sparse-checkout: |
             packages/filen-desktop/scripts
             packages/filen-shared/src
+            packages/filen-releases
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -114,6 +134,10 @@ jobs:
           fi
           node packages/filen-desktop/scripts/rollout.ts "${args[@]}"
       - name: Rewrite the R2 pointer
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           if [ "${MODE}" = "rollback" ]; then
