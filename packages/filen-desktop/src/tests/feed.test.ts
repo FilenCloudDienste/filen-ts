@@ -7,6 +7,7 @@ import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
 import {
+	appendFeedFiles,
 	fetchFresh,
 	parseFeed,
 	rewriteFeed,
@@ -201,6 +202,70 @@ describe("rewriteFeed", () => {
 
 	it("throws on a manifest it cannot parse", () => {
 		expect(() => rewriteFeed("version: 4.0.0\n", new Map())).toThrow("manifest: no files entries")
+	})
+})
+
+describe("appendFeedFiles", () => {
+	const x64 = { url: "Filen_win_x64.exe", sha512: "winX64==", size: 510, isAdminRightsRequired: true }
+	const arm64 = { url: "Filen_win_arm64.exe", sha512: "winArm64==", size: 520, isAdminRightsRequired: true }
+	const perArch = [x64, arm64]
+
+	it("appends per-architecture installers after the universal one", () => {
+		const text = appendFeedFiles(win, perArch)
+		const feed = parseFeed(text, "latest.yml")
+
+		expect(feed.files.map(file => file.url)).toEqual(["Filen_win.exe", "Filen_win_x64.exe", "Filen_win_arm64.exe"])
+		expect(feed.files.every(file => file.isAdminRightsRequired)).toBe(true)
+		expect(feed.top.get("path")).toBe("Filen_win.exe")
+		expect(feed.top.get("sha512")).toBe("winExe==")
+		expect(feed.files[1]).toEqual(x64)
+		expect(text).toBe(
+			win.replace(
+				"    isAdminRightsRequired: true\n",
+				[
+					"    isAdminRightsRequired: true",
+					"  - url: Filen_win_x64.exe",
+					"    sha512: winX64==",
+					"    size: 510",
+					"    isAdminRightsRequired: true",
+					"  - url: Filen_win_arm64.exe",
+					"    sha512: winArm64==",
+					"    size: 520",
+					"    isAdminRightsRequired: true",
+					""
+				].join("\n")
+			)
+		)
+	})
+
+	it("writes isAdminRightsRequired only when set", () => {
+		const feed = parseFeed(appendFeedFiles(linux, [{ url: "extra.zip", sha512: "zip==", size: 1, isAdminRightsRequired: false }]), "m")
+
+		expect(feed.files.at(-1)).toEqual({ url: "extra.zip", sha512: "zip==", size: 1, isAdminRightsRequired: false })
+		expect(appendFeedFiles(linux, [{ url: "extra.zip", sha512: "zip==", size: 1, isAdminRightsRequired: false }])).not.toMatch(
+			/extra\.zip\n(?:.*\n){2}\s+isAdminRightsRequired/
+		)
+	})
+
+	it("refuses to list an installer twice", () => {
+		expect(() => appendFeedFiles(win, [{ ...x64, url: "Filen_win.exe" }])).toThrow(/Filen_win\.exe/)
+		expect(() => appendFeedFiles(win, [x64, x64])).toThrow(/Filen_win_x64\.exe/)
+		expect(() => appendFeedFiles(appendFeedFiles(win, perArch), perArch)).toThrow(/Filen_win_x64\.exe/)
+	})
+
+	it("rewriteFeed keeps the appended entries' hashes in sync", () => {
+		const text = appendFeedFiles(win, perArch)
+		const actual = hashesOf(text)
+
+		actual.set("Filen_win_x64.exe", { sha512: "fresh==", size: 511 })
+
+		const result = rewriteFeed(text, actual)
+		const feed = parseFeed(result.text, "latest.yml")
+
+		expect(result.changed).toEqual(["Filen_win_x64.exe"])
+		expect(result.text).toBe(text.replace("winX64==", "fresh==").replace("size: 510", "size: 511"))
+		expect(feed.top.get("sha512")).toBe("winExe==")
+		expect(feed.files.map(file => file.sha512)).toEqual(["winExe==", "fresh==", "winArm64=="])
 	})
 })
 

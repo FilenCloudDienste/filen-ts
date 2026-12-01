@@ -36,7 +36,7 @@ import { authVersionCheck, LEGACY_PIN, LEGACY_SHA512, OLDER_PIN, pinFor } from "
 import { wizardStep } from "../../scripts/ci/e2e/windows.ts"
 import { MAX_LOGINS_PER_RUN, plan, type PlanInput } from "../../scripts/ci/e2ePlan.ts"
 import { OLDER_DEEP_ENTRIES, OLDER_INSTALL_ENTRIES, weekday } from "../../scripts/ci/olderPlan.ts"
-import type { Target } from "../../scripts/ci/targets.ts"
+import { type Target, updateFileFor } from "../../scripts/ci/targets.ts"
 import { LEGACY_KEYS, legacySession } from "../main/legacyData.ts"
 
 const dirs: string[] = []
@@ -905,5 +905,29 @@ describe("chain L prefs precondition", () => {
 
 		await expect(requireLegacyPrefs(page, read)).rejects.toThrow(/localStorage \{"minimizeToTray":false,"startMinimized":true\}/)
 		expect(calls).toEqual([])
+	})
+})
+
+describe("updateFileFor", () => {
+	it("the older scenario expects the universal installer, every other the machine's", () => {
+		for (const arch of ["x64", "arm64"] as const) {
+			const win = { platform: "win", updateFile: `Filen_win_${arch}.exe` } as const
+
+			expect(updateFileFor(win, "older")).toBe("Filen_win.exe")
+
+			for (const scenario of ["previous", "legacy", "update-kill", "update-flow"] as const) {
+				expect(updateFileFor(win, scenario)).toBe(`Filen_win_${arch}.exe`)
+			}
+		}
+
+		for (const target of [
+			{ platform: "mac", updateFile: "Filen_mac_arm64.zip" },
+			{ platform: "linux", updateFile: "Filen_linux_x86_64.AppImage" },
+			{ platform: "linux", updateFile: "Filen_linux_arm64.deb" }
+		] as const) {
+			for (const scenario of ["previous", "legacy", "older", "update-kill", "update-flow"] as const) {
+				expect(updateFileFor(target, scenario)).toBe(target.updateFile)
+			}
+		}
 	})
 })

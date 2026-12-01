@@ -460,20 +460,15 @@ jobs:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: pnpm run dist -- --win --x64 --arm64
-      # Direct downloads keep the 3.x per-architecture installers. A second NSIS pass builds them into their own
-      # directory; only the installers and their blockmaps join the release, since the updater uses the universal
-      # installer that latest.yml names.
+      # A second NSIS pass builds the per-architecture installers (the 3.x download names) into their own directory;
+      # the installers and their blockmaps join the release, and latest.yml lists the installers after the universal
+      # one, which pre-6.8 clients take, so 6.8+ clients download only their architecture.
       - name: Build and sign the per-architecture installers
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          pnpm run dist -- --win nsis --x64 --arm64 -c.nsis.buildUniversalInstaller=false "-c.nsis.artifactName=Filen_win_\${arch}.\${ext}" -c.directories.output=release-per-arch
-          for arch in x64 arm64; do
-            cp "release-per-arch/Filen_win_${arch}.exe" "release-per-arch/Filen_win_${arch}.exe.blockmap" release/
-          done
+        run: node scripts/distWinArch.ts
       - name: Verify signatures
         shell: pwsh
         run: |

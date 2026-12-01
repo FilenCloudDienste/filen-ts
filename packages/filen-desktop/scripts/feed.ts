@@ -208,6 +208,54 @@ export function rewriteFeed(
 	return { text: out.join("\n"), changed: [...changed] }
 }
 
+/**
+ * Lists `files` after the manifest's last `files` entry, in electron-builder's entry shape (isAdminRightsRequired only
+ * when set). The root `path` and `sha512` keep naming files[0]. A url already listed, or listed twice, throws: clients
+ * pick the first entry that matches, so a second one would never be read.
+ */
+export function appendFeedFiles(text: string, files: readonly FeedFile[]): string {
+	const listed = new Set(parseFeed(text, "manifest").files.map(file => file.url))
+
+	for (const file of files) {
+		if (listed.has(file.url)) {
+			throw new Error(`manifest: ${file.url} is already listed`)
+		}
+
+		listed.add(file.url)
+	}
+
+	const lines = text.split("\n")
+	let inFiles = false
+	let last = -1
+
+	for (const [index, line] of lines.entries()) {
+		if (entryStart.test(line) || entryLine.test(line)) {
+			if (inFiles) {
+				last = index
+			}
+
+			continue
+		}
+
+		inFiles = line === "files:"
+	}
+
+	if (last === -1) {
+		throw new Error("manifest: no files entries to append after")
+	}
+
+	const added = files.flatMap(file => [
+		`  - url: ${file.url}`,
+		`    sha512: ${file.sha512}`,
+		`    size: ${String(file.size)}`,
+		...(file.isAdminRightsRequired ? ["    isAdminRightsRequired: true"] : [])
+	])
+
+	lines.splice(last + 1, 0, ...added)
+
+	return lines.join("\n")
+}
+
 /** The manifest's top-level stagingPercentage: null when absent (100 %); a value outside 0-100 throws. */
 export function stagingPercentage(feed: Feed, manifest: string): number | null {
 	return parseStagingPercentage(feed.top.get("stagingPercentage"), manifest)

@@ -32,9 +32,7 @@ const extras: Record<FeedPlatform, string[]> = {
 	mac: [],
 	win: [
 		"Filen_win.exe.blockmap",
-		"Filen_win_x64.exe",
 		"Filen_win_x64.exe.blockmap",
-		"Filen_win_arm64.exe",
 		"Filen_win_arm64.exe.blockmap",
 		"Filen_win_x64.zip",
 		"Filen_win_arm64.zip"
@@ -56,7 +54,14 @@ async function contracts(): Promise<Record<string, ManifestContract>> {
 			}
 		}
 		case "win":
-			return { "latest.yml": { files: ["Filen_win.exe"], first: "Filen_win.exe", adminRights: true } }
+			// The universal installer first for pre-6.8 clients; 6.8+ pick the per-architecture one by process.arch.
+			return {
+				"latest.yml": {
+					files: ["Filen_win.exe", "Filen_win_x64.exe", "Filen_win_arm64.exe"],
+					first: "Filen_win.exe",
+					adminRights: true
+				}
+			}
 		case "linux":
 			return {
 				"latest-linux.yml": { files: ["Filen_linux_x86_64.AppImage", "Filen_linux_amd64.deb", "Filen_linux_x86_64.rpm"] },

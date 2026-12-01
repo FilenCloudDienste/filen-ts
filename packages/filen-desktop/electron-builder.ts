@@ -194,9 +194,10 @@ const config: Configuration = {
 		createStartMenuShortcut: true,
 		deleteAppDataOnUninstall: true,
 		include: "build/installer.nsh",
-		// One universal installer, the file latest.yml names: with ${arch} in the name, electron-builder also writes a
-		// per-architecture installer in the same pass and lists it in latest.yml, where electron-updater prefers it.
-		// The release's second pass names its per-architecture installers itself.
+		// latest.yml lists this universal installer first, for pre-6.8 electron-updater clients, which take files[0].
+		// The per-architecture installers (scripts/distWinArch.ts, a second pass) come next; 6.8+ clients pick them by
+		// process.arch, so an x64 build running under emulation on Windows on Arm stays x64. A client's first
+		// per-architecture update downloads in full, as it has no blockmap of that installer yet.
 		artifactName: "Filen_win.${ext}"
 	},
 	linux: {

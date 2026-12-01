@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import path from "node:path"
 import { hashFile } from "../../feed.ts"
 import { errorMessage, fail, holds, runBounded, section, serveFeed, startXvfb, waitFor, type FeedServer } from "../support.ts"
-import type { Arch, Format, Platform, Target } from "../targets.ts"
+import { type Arch, type Format, type Platform, type Target, updateFileFor } from "../targets.ts"
 import { createFindings, type Findings } from "./findings.ts"
 import {
 	feedFor,
@@ -122,13 +122,14 @@ async function killWindowsInstaller({ target, findings, options, token }: Runnin
 		// The old uninstaller (run by the new installer) removes the old files before the new ones are unpacked.
 		await waitFor("the installer to remove Filen.exe", INSTALL_WAIT_MS, () => (existsSync(target.executable) ? null : true), 25)
 
-		const killed = spawnSync("taskkill.exe", ["/F", "/T", "/IM", target.updateFile], { encoding: "utf8", timeout: 30_000 })
+		const installerImage = updateFileFor(target, "update-kill")
+		const killed = spawnSync("taskkill.exe", ["/F", "/T", "/IM", installerImage], { encoding: "utf8", timeout: 30_000 })
 
 		if (killed.status !== 0) {
-			fail(`taskkill ${target.updateFile}: ${`${killed.stdout}${killed.stderr}`.trim() || String(killed.status)}`)
+			fail(`taskkill ${installerImage}: ${`${killed.stdout}${killed.stderr}`.trim() || String(killed.status)}`)
 		}
 
-		return `killed ${target.updateFile}; Filen.exe ${existsSync(target.executable) ? "back already" : "still missing"}, uninstall entry ${target.registeredVersion() ?? "gone"}`
+		return `killed ${installerImage}; Filen.exe ${existsSync(target.executable) ? "back already" : "still missing"}, uninstall entry ${target.registeredVersion() ?? "gone"}`
 	})
 	await findings.check("update-kill: a manual reinstall of N recovers the install and keeps the app data", async () => {
 		target.kill(target.mainProcesses().map(found => found.pid))
@@ -367,7 +368,10 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 			chmodSync(path.join(shim, "mv"), 0o755)
 		}
 
-		const served = await feedFor(target, nextDir, nextVersion, undefined, "r2", { dir: prevDir, version: prevVersion })
+		const served = await feedFor(target, updateFileFor(target, "update-kill"), nextDir, nextVersion, undefined, "r2", {
+			dir: prevDir,
+			version: prevVersion
+		})
 
 		served.failed?.catch((error: unknown) => {
 			ranges.violation = error

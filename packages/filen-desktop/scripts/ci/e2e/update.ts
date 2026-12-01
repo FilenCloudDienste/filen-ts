@@ -20,7 +20,7 @@ import {
 	type FeedFaultPlan,
 	type FeedServer
 } from "../support.ts"
-import { linuxProcessReport, type AppProcess, type Arch, type Format, type Platform, type Target } from "../targets.ts"
+import { linuxProcessReport, type AppProcess, type Arch, type Format, type Platform, type Target, updateFileFor } from "../targets.ts"
 import type { Findings } from "./findings.ts"
 import { legacyUpdateHook } from "./legacyHook.ts"
 import { startR2Feed } from "./r2Feed.ts"
@@ -259,11 +259,12 @@ export type FeedVia = "r2" | "plain"
 // without it may send multi-range requests; electron-updater falls back to a full download there.
 const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
 
-// What a feed serves for one update. `updatePath` is where the updater fetches the update file, as the feed logs it: the
+// What a feed serves for one update of `updateFile` (updateFileFor: the file the from-version downloads). `updatePath` is where the updater fetches the update file, as the feed logs it: the
 // bare name on the plain feed, the versioned release path on the r2 feed (the Worker's manifests name it there).
 // `blockmapPaths` are the only places the updater may fetch a blockmap from: N's, and N-1's when `previous` is stored.
 export async function feedFor(
 	target: Target,
+	updateFile: string,
 	nextDir: string,
 	nextVersion: string,
 	plan?: FeedFaultPlan,
@@ -293,10 +294,10 @@ export async function feedFor(
 		fail(`${target.manifest} offers ${feed.top.get("version") ?? "no version"}, expected ${nextVersion}`)
 	}
 
-	const entry = feed.files.find(file => file.url === target.updateFile)
+	const entry = feed.files.find(file => file.url === updateFile)
 
 	if (!entry) {
-		fail(`${target.manifest} does not list ${target.updateFile}, the file this install downloads`)
+		fail(`${target.manifest} does not list ${updateFile}, the file this install downloads`)
 	}
 
 	// Every listed file that exists, so the updater's own selection runs against the real manifest.
@@ -311,7 +312,7 @@ export async function feedFor(
 			strictRanges,
 			...(previous === undefined ? {} : { previous })
 		})
-		const updatePath = `${server.releasePath}${target.updateFile}`
+		const updatePath = `${server.releasePath}${updateFile}`
 
 		console.log(
 			`r2 feed ${server.url} serving ${names.join(", ")} and their blockmaps under ${server.releasePath}${previous === undefined ? "" : `, and ${previous.version}'s blockmaps`}; multi-range requests ${strictRanges ? "fail the run" : "logged only"}`
@@ -325,7 +326,7 @@ export async function feedFor(
 			updatePath,
 			blockmapPaths: [
 				`${updatePath}.blockmap`,
-				...(previous === undefined ? [] : [`/desktop/releases/${previous.version}/${target.updateFile}.blockmap`])
+				...(previous === undefined ? [] : [`/desktop/releases/${previous.version}/${updateFile}.blockmap`])
 			]
 		}
 	}
@@ -334,7 +335,7 @@ export async function feedFor(
 
 	console.log(`feed ${server.url} serving ${names.join(", ")}`)
 
-	return { server, size: entry.size, sha512: entry.sha512, failed: null, updatePath: target.updateFile, blockmapPaths: [] }
+	return { server, size: entry.size, sha512: entry.sha512, failed: null, updatePath: updateFile, blockmapPaths: [] }
 }
 
 // The installed app's rclone: built for the runner's CPU and the pinned release.
@@ -441,6 +442,7 @@ export async function runUpdate({
 	// The old release this update starts from (null: N-1), and the install as it left it (its own Linux executable).
 	const pin = pinFor(scenario)
 	const legacy = pin !== null
+	const updateFile = updateFileFor(target, scenario)
 	const fromVersion = pin?.version ?? prevVersion ?? fail("--prev-version is required")
 	const from = pin === null ? target : installedBy(target, pin)
 
@@ -495,6 +497,7 @@ export async function runUpdate({
 			? () => undefined
 			: await runFaultLaunch({
 					target,
+					updateFile,
 					nextDir,
 					nextVersion,
 					fromVersion,
@@ -507,6 +510,7 @@ export async function runUpdate({
 		const via: FeedVia = scenario === "previous" ? "r2" : "plain"
 		const served = await feedFor(
 			target,
+			updateFile,
 			nextDir,
 			nextVersion,
 			undefined,
@@ -586,7 +590,7 @@ export async function runUpdate({
 		// fast start, as when nothing but the updater runs, can get there before the first look). Each look is kept for
 		// the failure.
 		// On the r2 feed the update may come in ranges: done once the updater staged it, which it does only verified.
-		const staged = path.join(target.updaterCache, "pending", target.updateFile)
+		const staged = path.join(target.updaterCache, "pending", updateFile)
 		const fetched = () =>
 			served.server.requests.some(
 				request => request.path === served.updatePath && request.status === 200 && request.bytes === served.size
@@ -788,7 +792,7 @@ export async function runUpdate({
 			const download = feed.requests.find(request => request.path === served.updatePath && request.status === 200)
 
 			if (!download || download.bytes !== served.size) {
-				fail(`${target.updateFile} was not downloaded in full from the feed (expected ${String(served.size)} bytes)`)
+				fail(`${updateFile} was not downloaded in full from the feed (expected ${String(served.size)} bytes)`)
 			}
 		} else {
 			if (ranges.violation !== null) {
@@ -806,7 +810,7 @@ export async function runUpdate({
 			const multi = parts.filter(request => request.range?.includes(",") === true)
 
 			if (multi.length > 0) {
-				fail(`${target.updateFile} came in multi-range parts: ${multi.map(request => request.range ?? "").join("; ")}`)
+				fail(`${updateFile} came in multi-range parts: ${multi.map(request => request.range ?? "").join("; ")}`)
 			}
 
 			// The AppImage updater moves the staged file over the executable, which is checked below.
@@ -816,8 +820,8 @@ export async function runUpdate({
 
 			console.log(
 				whole
-					? `${target.updateFile} downloaded whole`
-					: `${target.updateFile} downloaded in ${String(parts.length)} single ranges (${String(parts.reduce((sum, request) => sum + request.bytes, 0))} of ${String(served.size)} bytes)`
+					? `${updateFile} downloaded whole`
+					: `${updateFile} downloaded in ${String(parts.length)} single ranges (${String(parts.reduce((sum, request) => sum + request.bytes, 0))} of ${String(served.size)} bytes)`
 			)
 		}
 

@@ -848,6 +848,16 @@ jobs:
         run: |
           read -ra targets <<< "${NEXT_TARGETS}"
           pnpm run dist -- "${targets[@]}"
+      # The per-architecture installers, listed in latest.yml after the universal one, as the release builds them.
+      - name: Build N's per-architecture installers
+        if: ${{ !inputs.candidate-from-run && matrix.os == 'windows' }}
+        env:
+          CSC_LINK: ${{ matrix.sign && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.sign && secrets.CSC_KEY_PASSWORD || '' }}
+          AZURE_TENANT_ID: ${{ matrix.sign && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ matrix.sign && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ matrix.sign && secrets.AZURE_CLIENT_SECRET || '' }}
+        run: node scripts/distWinArch.ts
       - name: Build N-1
         if: needs.plan.outputs.spike == '' || needs.plan.outputs.spike == 'offline'
         env:

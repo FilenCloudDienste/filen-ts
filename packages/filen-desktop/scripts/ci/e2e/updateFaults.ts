@@ -278,6 +278,8 @@ async function truncatedUpdate(nextDir: string, manifest: string, updateFile: st
 
 export interface FaultLaunchOptions {
 	target: Target
+	// The file N-1 downloads (updateFileFor).
+	updateFile: string
 	nextDir: string
 	nextVersion: string
 	fromVersion: string
@@ -314,19 +316,18 @@ export function stepLogProblems(step: FaultStep, segment: string): string[] {
 // the run if any of the launch's own checks failed (a no-op with a chain's findings): called after the real update, so
 // that a fault never hides the update's own result.
 export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() => void> {
-	const { target, nextDir, nextVersion, fromVersion, work, stop } = options
+	const { target, updateFile, nextDir, nextVersion, fromVersion, work, stop } = options
 	const own = options.findings === undefined
 	const findings = options.findings ?? createFindings("update-faults", path.join(work, "update-faults"))
 
 	section(`update faults: ${fromVersion} against a failing feed`)
 
 	const entry =
-		parseFeed(readFileSync(path.join(nextDir, target.manifest), "utf8"), target.manifest).files.find(
-			file => file.url === target.updateFile
-		) ?? fail(`${target.manifest} does not list ${target.updateFile}`)
-	const truncated = target.platform === "mac" ? await truncatedUpdate(nextDir, target.manifest, target.updateFile) : null
+		parseFeed(readFileSync(path.join(nextDir, target.manifest), "utf8"), target.manifest).files.find(file => file.url === updateFile) ??
+		fail(`${target.manifest} does not list ${updateFile}`)
+	const truncated = target.platform === "mac" ? await truncatedUpdate(nextDir, target.manifest, updateFile) : null
 	const steps = faultSteps(target.platform, truncated)
-	const { server } = await feedFor(target, nextDir, nextVersion, faultPlan(steps, target.manifest, target.updateFile))
+	const { server } = await feedFor(target, updateFile, nextDir, nextVersion, faultPlan(steps, target.manifest, updateFile))
 	const manifests = () => server.requests.filter(request => request.path === target.manifest)
 	let pids: number[] = []
 
@@ -361,9 +362,7 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 					const gate = server.requests.indexOf(manifests()[ordinal - 1] ?? fail(`check ${String(ordinal)} never came`))
 
 					await waitFor(`the download to stall at ${String(STALL_AT * 100)}%`, step.nextWithinMs, () =>
-						server.requests.some(
-							(request, at) => at > gate && request.path === target.updateFile && request.bytes >= stallBytes
-						)
+						server.requests.some((request, at) => at > gate && request.path === updateFile && request.bytes >= stallBytes)
 							? true
 							: null
 					)

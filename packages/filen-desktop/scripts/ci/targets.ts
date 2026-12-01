@@ -255,7 +255,7 @@ async function bounded(
 	return result.status
 }
 
-function windows(): Target {
+function windows(arch: Arch): Target {
 	const installDir = path.join(process.env["ProgramFiles"] ?? "C:\\Program Files", "Filen")
 	const executable = path.join(installDir, "Filen.exe")
 	const appData = process.env["APPDATA"] ?? path.join(home, "AppData", "Roaming")
@@ -306,7 +306,8 @@ function windows(): Target {
 		format: "nsis",
 		installer: "Filen_win.exe",
 		manifest: "latest.yml",
-		updateFile: "Filen_win.exe",
+		// electron-updater 6.8+ picks the installer for process.arch; older clients take files[0] (updateFileFor).
+		updateFile: `Filen_win_${arch}.exe`,
 		executable,
 		userData: path.join(appData, "@filen", "desktop"),
 		updaterCache: path.join(localAppData, UPDATER_CACHE),
@@ -672,7 +673,7 @@ function linux(arch: Arch, format: "deb" | "rpm" | "AppImage"): Target {
 
 function create(platform: Platform, arch: Arch, format: Format): Target {
 	if (platform === "win" && format === "nsis") {
-		return windows()
+		return windows(arch)
 	}
 
 	if (platform === "mac" && format === "dmg") {
@@ -684,6 +685,16 @@ function create(platform: Platform, arch: Arch, format: Format): Target {
 	}
 
 	return fail(`no ${format} target on ${platform}`)
+}
+
+export type UpdateScenario = "previous" | "legacy" | "older" | "update-kill" | "update-flow"
+
+/**
+ * The file a scenario's from-version downloads from the manifest. On Windows the older release (electron-updater 6.5)
+ * takes files[0], the universal installer; every other from-version (6.8 and later) the installer for its arch.
+ */
+export function updateFileFor(target: Pick<Target, "platform" | "updateFile">, scenario: UpdateScenario): string {
+	return target.platform === "win" && scenario === "older" ? "Filen_win.exe" : target.updateFile
 }
 
 // Every target passes the disposable-machine guard before anything can reset or install it.
