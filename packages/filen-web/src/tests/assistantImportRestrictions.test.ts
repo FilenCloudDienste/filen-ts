@@ -9,11 +9,11 @@ const IMPORT_RULES = ["no-restricted-imports", "@typescript-eslint/no-restricted
 // The rules as the real config resolves them for a file, run on their own over an untyped TS
 // fixture: the typed config would need the fixture inside the TS project.
 async function lintImports(file: string, source: string): Promise<string[]> {
-	const config = (await new ESLint({ cwd: PACKAGE_ROOT }).calculateConfigForFile(file)) as Linter.Config
+	const config = await new ESLint({ cwd: PACKAGE_ROOT }).calculateConfigForFile(file)
 	const rules: Linter.RulesRecord = {}
 
 	for (const name of IMPORT_RULES) {
-		const rule = config.rules?.[name]
+		const rule = config?.rules?.[name]
 
 		if (rule !== undefined) {
 			rules[name] = rule

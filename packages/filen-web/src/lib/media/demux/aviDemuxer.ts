@@ -1,4 +1,4 @@
-import { InputFormat, type AudioCodec, type Demuxer, type Input, type VideoCodec } from "mediabunny"
+import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
 	annexBNal,
 	avcConfigCodecString,
@@ -858,7 +858,7 @@ class AviInputFormat extends InputFormat {
 		return head !== null && fourcc(head, 0) === "RIFF" && fourcc(head, 8) === "AVI " ? 0 : null
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, "video/x-msvideo", openAvi)
 	}
 }

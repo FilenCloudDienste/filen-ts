@@ -44,7 +44,7 @@ function setUp(
 }
 
 describe("remuxOpenFailure", () => {
-	it.each([
+	it.each<[Error, string]>([
 		[new IdrUnreachableError(12), "open-gop-start"],
 		[new SourceReadError(new Error("download failed")), "network"],
 		[new DOMException("codecs", "NotSupportedError"), "media-error"],

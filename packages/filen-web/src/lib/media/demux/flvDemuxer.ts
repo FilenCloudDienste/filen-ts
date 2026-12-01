@@ -1,4 +1,4 @@
-import { InputFormat, type AudioCodec, type Demuxer, type Input, type VideoCodec } from "mediabunny"
+import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
 	flvAudioTag,
 	flvVideoTag,
@@ -419,7 +419,7 @@ class FlvInputFormat extends InputFormat {
 		return head !== null && head[0] === 0x46 && head[1] === 0x4c && head[2] === 0x56 && head[3] === 1 ? 0 : null
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, "video/x-flv", openFlv)
 	}
 }

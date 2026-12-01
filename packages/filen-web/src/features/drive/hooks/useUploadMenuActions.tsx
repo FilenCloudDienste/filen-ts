@@ -90,9 +90,7 @@ export function useUploadMenuActions({
 			return undefined
 		}
 
-		// `webkitdirectory` has no slot in React's InputHTMLAttributes (it IS a real HTMLInputElement
-		// property — lib.dom.d.ts declares it — just not one React's JSX typings expose), so it's set
-		// imperatively on the real DOM node instead of a typed-spread hack.
+		// `webkitdirectory` is set here, on the node this ref callback already attaches the cancel listener to.
 		input.webkitdirectory = true
 		input.addEventListener("cancel", settlePicker)
 

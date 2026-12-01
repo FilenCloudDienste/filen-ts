@@ -340,7 +340,7 @@ export default defineConfig(({ mode }) => ({
 		// which the HMR client would otherwise take as this server's host.
 		...(process.env["FILEN_DESKTOP_HMR_PORT"] === undefined
 			? {}
-			: { hmr: { protocol: "ws", host: "localhost", clientPort: Number(process.env["FILEN_DESKTOP_HMR_PORT"]) } })
+			: { ws: { protocol: "ws", host: "localhost", clientPort: Number(process.env["FILEN_DESKTOP_HMR_PORT"]) } })
 	},
 	// The preview headers are set by responseHeaders() (plugins above), not preview.headers. The preview's static
 	// handler re-sends preview.headers (server.headers unless set) on every file it serves, after that middleware, so

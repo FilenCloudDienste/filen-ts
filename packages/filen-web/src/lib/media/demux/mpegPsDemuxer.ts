@@ -1,4 +1,4 @@
-import { InputFormat, type AudioCodec, type Demuxer, type Input, type VideoCodec } from "mediabunny"
+import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
 	BitReader,
 	BlockSource,
@@ -886,7 +886,7 @@ class MpegPsInputFormat extends InputFormat {
 		return head !== null && head[0] === 0 && head[1] === 0 && head[2] === 1 && head[3] === MPEG_PS_PACK ? 0 : null
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, "video/mpeg", openMpegPs)
 	}
 }

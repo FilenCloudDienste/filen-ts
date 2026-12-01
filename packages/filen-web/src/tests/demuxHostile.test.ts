@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { BufferSource, CustomSource, EncodedPacketSink, Input, InputFormat, type Demuxer, type InputTrack } from "mediabunny"
+import { BufferSource, CustomSource, EncodedPacketSink, Input, InputFormat, type InputTrack } from "mediabunny"
 import { ASF_SIMPLE_INDEX, parseAsfHeader } from "@filen/shared/videos"
 import { ASF } from "@/lib/media/demux/asfDemuxer"
 import { AVI, KeyIndexBuilder } from "@/lib/media/demux/aviDemuxer"
@@ -330,7 +330,7 @@ class PictureFormat extends InputFormat {
 		return Promise.resolve(0)
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, this.mimeType, () => Promise.resolve(this.reader))
 	}
 }

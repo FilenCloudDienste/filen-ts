@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { BufferSource, EncodedPacketSink, Input, InputFormat, type Demuxer } from "mediabunny"
+import { BufferSource, EncodedPacketSink, Input, InputFormat } from "mediabunny"
 import { PacketDemuxer, packetDemuxerOf, type ContainerReader, type DemuxPacket } from "@/lib/media/demux/packetDemuxer"
 
 // A container of fixed 64 KiB units, each one audio packet whose payload the reader assembled; 0.1 s apiece.
@@ -66,7 +66,7 @@ class FakeFormat extends InputFormat {
 		return Promise.resolve(0)
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, this.mimeType, () => Promise.resolve(this.reader))
 	}
 }

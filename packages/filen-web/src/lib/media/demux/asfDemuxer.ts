@@ -1,4 +1,4 @@
-import { InputFormat, type AudioCodec, type Demuxer, type Input, type VideoCodec } from "mediabunny"
+import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
 	ASF_DATA_HEADER_BYTES,
 	ASF_HEADER,
@@ -678,7 +678,7 @@ class AsfInputFormat extends InputFormat {
 		return head !== null && isGuid(head, 0, ASF_HEADER) ? 0 : null
 	}
 
-	public override _createDemuxer(input: Input): Demuxer {
+	public override _createDemuxer(input: Input): PacketDemuxer {
 		return new PacketDemuxer(input, "video/x-ms-asf", openAsf)
 	}
 }

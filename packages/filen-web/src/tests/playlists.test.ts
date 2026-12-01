@@ -44,6 +44,9 @@ async function freshPlaylists() {
 		import("@/queries/client")
 	])
 
+	// A factory-mocked module keeps its instance across vi.resetModules(): the cache is emptied here instead.
+	clientModule.queryClient.clear()
+
 	return {
 		...playlistsLib,
 		...playlistsQueries,
