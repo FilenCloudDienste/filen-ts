@@ -30,7 +30,9 @@ export type FillSourceCell =
 // What target k (0-based, counted away from the source) takes: its source cell as it is (formulas moved), or a
 // value of its own, formatted as that source cell.
 export type FillValue =
-	{ readonly kind: "copy" } | { readonly kind: "number"; readonly value: number } | { readonly kind: "text"; readonly text: string }
+	| { readonly kind: "copy" }
+	| { readonly kind: "number"; readonly value: number }
+	| { readonly kind: "text"; readonly text: string }
 
 export type FillMode = "auto" | "alternate"
 

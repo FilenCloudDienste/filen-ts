@@ -15,7 +15,8 @@ import type { PdfStampImage } from "@/features/pdf/annotations/stampImage"
 // A comment being written in the Comments panel: a new sticky note at a point, or the note of an annotation that has
 // none yet.
 export type PdfComposing =
-	{ readonly kind: "note"; readonly page: number; readonly at: PdfPoint } | { readonly kind: "comment"; readonly ref: PdfAnnotationRef }
+	| { readonly kind: "note"; readonly page: number; readonly at: PdfPoint }
+	| { readonly kind: "comment"; readonly ref: PdfAnnotationRef }
 
 // A stamp picture waiting for its place, or a place waiting for its picture (a click with no picture chosen yet).
 export interface PdfStampPlacement {

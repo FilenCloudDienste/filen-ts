@@ -205,7 +205,8 @@ export class ParagraphScanner {
 			// Cleared direct formatting keeps only the base's script flags (as formatting does).
 			const direct = marks.plain.isInSet(marksOf) === undefined ? props : undefined
 			const lang = marks.lang.isInSet(marksOf)?.attrs as
-				{ latin: string | null; eastAsia: string | null; bidi: string | null } | undefined
+				| { latin: string | null; eastAsia: string | null; bidi: string | null }
+				| undefined
 
 			facts = {
 				skip: (direct?.noProof ?? style.noProof) || (direct?.vanish ?? style.vanish) || (direct?.specVanish ?? style.specVanish),

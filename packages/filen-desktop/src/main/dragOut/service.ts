@@ -24,7 +24,9 @@ import type { DragTemp } from "./temp.ts"
 
 // The native side per platform. The addon getters load on first use; Windows' throws when its file does not load.
 export type DragOutNative =
-	{ mode: "promise"; addon(): DragOutAddonMac | null } | { mode: "virtual"; addon(): DragOutAddonWin | null } | { mode: "staged" }
+	| { mode: "promise"; addon(): DragOutAddonMac | null }
+	| { mode: "virtual"; addon(): DragOutAddonWin | null }
+	| { mode: "staged" }
 
 // The part of an Electron NativeImage the drag reads.
 export interface DragIcon {

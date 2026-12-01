@@ -20,7 +20,8 @@ export type PageRangeError =
 	| { readonly kind: "reversed"; readonly part: string }
 
 export type PageRangeResult =
-	{ readonly ok: true; readonly ranges: readonly PageRange[] } | { readonly ok: false; readonly error: PageRangeError }
+	| { readonly ok: true; readonly ranges: readonly PageRange[] }
+	| { readonly ok: false; readonly error: PageRangeError }
 
 const PART = /^(\d*)-(\d*)$|^(\d+)$/
 // A part longer than this is not a page number anyone typed; refused before it reaches Number().

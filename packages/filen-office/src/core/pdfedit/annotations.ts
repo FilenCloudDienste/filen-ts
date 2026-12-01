@@ -12,7 +12,16 @@ export type PdfRgb = readonly [number, number, number]
 
 export type PdfMarkupKind = "Highlight" | "Underline" | "StrikeOut" | "Squiggly"
 export type PdfLineEnding =
-	"None" | "Square" | "Circle" | "Diamond" | "OpenArrow" | "ClosedArrow" | "Butt" | "ROpenArrow" | "RClosedArrow" | "Slash"
+	| "None"
+	| "Square"
+	| "Circle"
+	| "Diamond"
+	| "OpenArrow"
+	| "ClosedArrow"
+	| "Butt"
+	| "ROpenArrow"
+	| "RClosedArrow"
+	| "Slash"
 export type PdfTextAlign = "left" | "center" | "right"
 // The review states of the Review state model (ISO 32000-2 §12.5.6.4, table 172).
 export type PdfReviewState = "None" | "Accepted" | "Rejected" | "Cancelled" | "Completed"
@@ -71,7 +80,9 @@ export interface PdfCommentThread {
 // A link annotation's target: an external URL the shared link policy (classifyLink) allows, as it normalised it; a
 // page of the document; or none (refused, unparsable or unresolved). Nothing navigates in the engine.
 export type PdfLinkTarget =
-	{ readonly kind: "uri"; readonly uri: string } | { readonly kind: "page"; readonly page: number } | { readonly kind: "none" }
+	| { readonly kind: "uri"; readonly uri: string }
+	| { readonly kind: "page"; readonly page: number }
+	| { readonly kind: "none" }
 
 export interface PdfLinkInfo {
 	readonly page: number

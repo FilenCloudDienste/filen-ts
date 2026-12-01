@@ -12,7 +12,11 @@ const UPLOAD_KBPS_FLOOR = 16
 export type SpeedConfig = {
 	[
 		K in
-			"concurrency" | "rateLimitPerSec" | "fileIoMemoryBudget" | "uploadBandwidthKilobytesPerSec" | "downloadBandwidthKilobytesPerSec"
+			| "concurrency"
+			| "rateLimitPerSec"
+			| "fileIoMemoryBudget"
+			| "uploadBandwidthKilobytesPerSec"
+			| "downloadBandwidthKilobytesPerSec"
 	]-?: Exclude<JsClientConfig[K], undefined>
 }
 

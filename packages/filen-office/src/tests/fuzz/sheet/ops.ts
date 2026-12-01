@@ -47,7 +47,9 @@ export const KNOWN_REFUSALS: ReadonlySet<string> = new Set([
 ])
 
 export type Outcome =
-	{ readonly kind: "applied" } | { readonly kind: "refused"; readonly refusal: SheetRefusal } | { readonly kind: "noop" }
+	| { readonly kind: "applied" }
+	| { readonly kind: "refused"; readonly refusal: SheetRefusal }
+	| { readonly kind: "noop" }
 
 export interface OpContext {
 	readonly session: SheetSession<XlsxDocument>

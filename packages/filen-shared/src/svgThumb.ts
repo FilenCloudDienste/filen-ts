@@ -11,7 +11,8 @@ import { svgRootStart } from "./svgProlog"
 // once, for the <img>, and a second DOM parse here would double the main-thread cost for nothing.
 
 export type SvgThumbSource =
-	{ type: "ok"; markup: string; width: number; height: number } | { type: "rejected"; reason: "unsupported" | "corrupt" }
+	| { type: "ok"; markup: string; width: number; height: number }
+	| { type: "rejected"; reason: "unsupported" | "corrupt" }
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 

@@ -43,7 +43,10 @@ export interface SearchSnapshotDTO {
 export type SequencedSnapshotDTO = SearchSnapshotDTO & { seq: number }
 
 export type SearchPush =
-	({ type: "snapshot" } & SequencedSnapshotDTO) | { type: "resync"; resyncing: boolean } | { type: "heartbeat" } | { type: "rootDeleted" }
+	| ({ type: "snapshot" } & SequencedSnapshotDTO)
+	| { type: "resync"; resyncing: boolean }
+	| { type: "heartbeat" }
+	| { type: "rootDeleted" }
 
 // `keepMs`: how long the queries' handle stays registered after the last one, so the next costs no resync.
 export interface QueryTiming {

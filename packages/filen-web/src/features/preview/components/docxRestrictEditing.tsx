@@ -35,7 +35,10 @@ const EDITS: readonly { readonly edit: DocxProtectionEdit; readonly key: Protect
 ]
 
 type ProtectKey =
-	"previewDocxRestrictReadOnly" | "previewDocxRestrictTrackedChanges" | "previewDocxRestrictComments" | "previewDocxRestrictForms"
+	| "previewDocxRestrictReadOnly"
+	| "previewDocxRestrictTrackedChanges"
+	| "previewDocxRestrictComments"
+	| "previewDocxRestrictForms"
 
 // The Protect group's buttons and their dialogs. `lockTracking`: the group offers Lock Tracking too.
 export function DocxProtectButtons({ controls, lockTracking }: { controls: DocxProtectionControls; lockTracking: boolean }) {

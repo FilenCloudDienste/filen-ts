@@ -566,7 +566,18 @@ export function AltTextDialog({
 // ---- action ------------------------------------------------------------------------------------------------------
 
 type ActionChoice =
-	"keep" | "none" | "next" | "previous" | "first" | "last" | "lastViewed" | "end" | "slide" | "url" | "customShow" | "media"
+	| "keep"
+	| "none"
+	| "next"
+	| "previous"
+	| "first"
+	| "last"
+	| "lastViewed"
+	| "end"
+	| "slide"
+	| "url"
+	| "customShow"
+	| "media"
 
 const JUMPS: readonly { readonly value: ActionChoice & Extract<Action, { kind: "internal" }>["jump"]; readonly label: PreviewKey }[] = [
 	{ value: "next", label: "previewPptxActionNext" },

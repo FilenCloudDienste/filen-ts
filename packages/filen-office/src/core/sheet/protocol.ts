@@ -459,7 +459,14 @@ export interface SheetLayoutPatch {
 //   modifyPassword the file's password to modify was not given
 //   incomplete     a text file longer than a sheet: only its first SHEET_MAX_ROWS records were read
 export type SheetViewOnlyReason =
-	"legacyFormat" | "lossy" | "tooLarge" | "unsafe" | "signed" | "readOnlyRecommended" | "modifyPassword" | "incomplete"
+	| "legacyFormat"
+	| "lossy"
+	| "tooLarge"
+	| "unsafe"
+	| "signed"
+	| "readOnlyRecommended"
+	| "modifyPassword"
+	| "incomplete"
 
 // A workbook opens unproven: the gate runs once the app says the user set out to edit (SheetSessionApi.intent),
 // and an edit sent before the verdict waits for it.
@@ -576,7 +583,8 @@ export interface SheetAxisSpan {
 // them: an insert puts each span's count before it, a delete takes every span; spans are where they are before the
 // edit, in any order, and none may overlap another (refused: multipleSelection, "overlapping"). One undo step.
 export type SheetAxisMove = { readonly sheet: SheetId; readonly axis: SheetAxis } & (
-	{ readonly at: number; readonly count: number } | { readonly spans: readonly SheetAxisSpan[] }
+	| { readonly at: number; readonly count: number }
+	| { readonly spans: readonly SheetAxisSpan[] }
 )
 
 // Columnar cell entries: rows[i], cols[i], inputs[i].

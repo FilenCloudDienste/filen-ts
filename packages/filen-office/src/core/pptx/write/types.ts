@@ -146,7 +146,9 @@ export interface PptxSaveOptions {
 }
 
 export type PptxSaveOutcome =
-	{ readonly kind: "unchanged" } | { readonly kind: "written"; readonly report: WriteZipReport; readonly revision: number } | Refused
+	| { readonly kind: "unchanged" }
+	| { readonly kind: "written"; readonly report: WriteZipReport; readonly revision: number }
+	| Refused
 
 // The splice writer: the `data` parts of a save serialized at the snapshot (before any copy streams), then the zip.
 export interface SpliceWriter {

@@ -6,7 +6,18 @@ import { isRecord } from "./internal"
 export type AssistantToolEffect = "read" | "navigate" | "additive" | "modifying"
 
 export type AssistantToolGroup =
-	"files" | "insights" | "shared" | "organize" | "batch" | "trash" | "restore" | "notes" | "chats" | "audio" | "navigation" | "help"
+	| "files"
+	| "insights"
+	| "shared"
+	| "organize"
+	| "batch"
+	| "trash"
+	| "restore"
+	| "notes"
+	| "chats"
+	| "audio"
+	| "navigation"
+	| "help"
 
 // "answer" routes a request to a plain text reply without any tools.
 export type AssistantRoute = AssistantToolGroup | "answer"

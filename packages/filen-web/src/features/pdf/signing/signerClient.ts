@@ -24,7 +24,8 @@ export interface PdfSigner {
 }
 
 export type OpenPdfSignerResult =
-	{ readonly ok: true; readonly signer: PdfSigner } | { readonly ok: false; readonly reason: PdfSignerLoadFailure }
+	| { readonly ok: true; readonly signer: PdfSigner }
+	| { readonly ok: false; readonly reason: PdfSignerLoadFailure }
 
 interface SignerWorker {
 	readonly remote: Comlink.Remote<PdfSignerApi>

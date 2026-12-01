@@ -759,7 +759,9 @@ function* scanSteps(
 			node.type === nodes.table
 				? undefined
 				: (TABLE_MARKS.find(type => type.isInSet(node.marks) !== undefined)?.isInSet(node.marks)?.attrs["value"] as
-						RowOverrides | CellOverrides | undefined)
+						| RowOverrides
+						| CellOverrides
+						| undefined)
 		const table = tableProps ?? cellProps
 		// A cell's w:cellMerge is a property change (below), no insertion or deletion of the cell.
 		const flags = typeof revision === "number" ? (node.type === nodes.table_cell ? revision & ~RevisionFlag.Merged : revision) : 0

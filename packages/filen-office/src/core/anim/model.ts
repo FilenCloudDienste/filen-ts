@@ -22,7 +22,15 @@ export interface TimingTree {
 export type TimeNodeKind = "par" | "seq" | "excl"
 
 export type TimeNodeType =
-	"clickEffect" | "withEffect" | "afterEffect" | "mainSeq" | "interactiveSeq" | "clickPar" | "withGroup" | "afterGroup" | "tmRoot"
+	| "clickEffect"
+	| "withEffect"
+	| "afterEffect"
+	| "mainSeq"
+	| "interactiveSeq"
+	| "clickPar"
+	| "withGroup"
+	| "afterGroup"
+	| "tmRoot"
 
 export type PresetClass = "entr" | "exit" | "emph" | "path" | "verb" | "mediacall"
 

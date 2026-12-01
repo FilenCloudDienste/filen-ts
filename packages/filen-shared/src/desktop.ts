@@ -315,7 +315,9 @@ export interface DesktopAssistantLoadOptions {
 }
 
 export type DesktopAssistantUpdate =
-	{ type: "text"; text: string } | { type: "progress"; processed: number; total: number } | { type: "call"; index: number; name: string }
+	| { type: "text"; text: string }
+	| { type: "progress"; processed: number; total: number }
+	| { type: "call"; index: number; name: string }
 
 export type DesktopAssistantEvent =
 	| { kind: "download"; receivedBytes: number; waiting: boolean }
@@ -472,7 +474,12 @@ export interface DesktopSyncImportNote {
 // Why deletions were held back for approval.
 // restoreUnfinished: a restore of held deletions has not landed yet, so what it would put back stays held.
 export type DesktopSyncHeldReason =
-	"scanIncomplete" | "firstSyncWithDeletions" | "remoteUnconverged" | "remoteEmptied" | "exceededThreshold" | "restoreUnfinished"
+	| "scanIncomplete"
+	| "firstSyncWithDeletions"
+	| "remoteUnconverged"
+	| "remoteEmptied"
+	| "exceededThreshold"
+	| "restoreUnfinished"
 
 // Why a pass applies nothing: two items on one side resolve to the same path (only a mode switch adopting the
 // destination across such a pair refuses).
@@ -755,7 +762,8 @@ export type DesktopSyncResult<T> = { ok: true; value: T } | { ok: false; error: 
 // What replaceRemoteRoot did once it removed the old pair: the pair is on the new cloud directory, paused with its dry run,
 // or the new one could not be added (`error`) and the old one is gone all the same; its local files stay.
 export type DesktopSyncReplaced =
-	{ status: "added"; pairId: string; plan: DesktopSyncPlan | null } | { status: "removed"; error: DesktopSyncError }
+	| { status: "added"; pairId: string; plan: DesktopSyncPlan | null }
+	| { status: "removed"; error: DesktopSyncError }
 
 // A dry run held in the shell for paging; released by the page, on navigation, or after five minutes.
 export interface DesktopSyncPlan {
@@ -881,7 +889,8 @@ export type DesktopMountsRoleState = "off" | "starting" | "running" | "stopping"
 // What mounts the drive: macFUSE when installed, else rclone's NFS mount (macOS); WinFsp; Linux fuse3. `installable`:
 // the app ships an installer for the missing one.
 export type DesktopFuseStatus =
-	{ state: "ready"; provider: "macFuse" | "nfsMount" | "winFsp" | "fuse3" } | { state: "missing"; installable: boolean }
+	| { state: "ready"; provider: "macFuse" | "nfsMount" | "winFsp" | "fuse3" }
+	| { state: "missing"; installable: boolean }
 
 export type DesktopMountsErrorCode =
 	| "hostUnavailable"
@@ -1013,7 +1022,8 @@ export type DesktopMountPointChoice =
 export type DesktopCredentialProtocol = Exclude<DesktopServeProtocol, "nfs">
 
 export type DesktopServeCredentials =
-	{ kind: "basic"; user: string; password: string } | { kind: "s3"; accessKeyId: string; secretAccessKey: string }
+	| { kind: "basic"; user: string; password: string }
+	| { kind: "s3"; accessKeyId: string; secretAccessKey: string }
 
 // An address a server can listen on: loopback, one LAN interface's IPv4 address, or every interface ("0.0.0.0").
 export interface DesktopListenAddress {
@@ -1214,7 +1224,8 @@ export type DesktopExplorerItem = { type: "file"; uuid: string; stableUuid: stri
 // What the page opens for it: "share" the public link dialog (files and directories), "versions" the version history
 // (files only).
 export type DesktopExplorerCommand =
-	{ action: "share"; item: DesktopExplorerItem } | { action: "versions"; item: Extract<DesktopExplorerItem, { type: "file" }> }
+	| { action: "share"; item: DesktopExplorerItem }
+	| { action: "versions"; item: Extract<DesktopExplorerItem, { type: "file" }> }
 
 // Drive uploads and downloads the native host runs on real paths. SDK values cross as `stringifyEnvelope` strings
 // (@filen/shared/session, bigint-safe) of the wasm shapes the page holds; main never reads them.
@@ -1504,7 +1515,14 @@ export interface DesktopOpenItem {
 // kept locally. copyMissing: the copy on this device (its directory too) can no longer be found. editedCopy: the cloud file was newer, the edit went up as `copyName`. savedAsVersion: a file named
 // `copyName` was already there (an edited copy, or Upload to Filen…), so the edit went up as a new version of it.
 export type DesktopOpenAttentionKind =
-	"fileGone" | "parentGone" | "storageFull" | "refused" | "unreadable" | "copyMissing" | "editedCopy" | "savedAsVersion"
+	| "fileGone"
+	| "parentGone"
+	| "storageFull"
+	| "refused"
+	| "unreadable"
+	| "copyMissing"
+	| "editedCopy"
+	| "savedAsVersion"
 
 // `copyName`: the edited copy's name (editedCopy, savedAsVersion only). `at` is epoch ms.
 export interface DesktopOpenAttention {

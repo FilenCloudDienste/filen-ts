@@ -58,7 +58,8 @@ export interface DocxSettings {
 	readonly writeProtection: WriteProtection | undefined
 	readonly characterSpacingControl: string | undefined
 	readonly themeFontLanguages:
-		{ readonly latin: string | undefined; readonly eastAsia: string | undefined; readonly bidi: string | undefined } | undefined
+		| { readonly latin: string | undefined; readonly eastAsia: string | undefined; readonly bidi: string | undefined }
+		| undefined
 	// w:clrSchemeMapping attributes as written (bg1, t1, accent1... -> ST_WmlColorSchemeIndex values).
 	readonly colorSchemeMapping: Readonly<Record<string, string>> | undefined
 	// MS-DOCX §2.3.1 compatSetting: off (the default) lets a table style keep its font size and justification

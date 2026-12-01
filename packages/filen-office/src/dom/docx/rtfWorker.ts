@@ -160,7 +160,8 @@ export type DocxRtfOpened =
 	| { readonly ok: false; readonly notRtf: boolean }
 
 export type DocxRtfWritten =
-	({ readonly ok: true } & DocxRtfSaved) | { readonly ok: false; readonly reason: string; readonly message: string }
+	| ({ readonly ok: true } & DocxRtfSaved)
+	| { readonly ok: false; readonly reason: string; readonly message: string }
 
 export interface DocxRtfServer {
 	open(id: number, bytes: Uint8Array, format?: DocxSourceFormat): Promise<DocxRtfOpened>

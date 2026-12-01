@@ -8,7 +8,8 @@ import { SURFACE_RING } from "@/components/ui/surface"
 import { suggestionOptionId } from "@/features/chats/components/thread/composerSuggestions.logic"
 
 export type ComposerSuggestionList =
-	{ kind: "mention"; items: readonly ChatParticipant[] } | { kind: "emoji"; items: readonly EmojiSuggestion[] }
+	| { kind: "mention"; items: readonly ChatParticipant[] }
+	| { kind: "emoji"; items: readonly EmojiSuggestion[] }
 
 const OPTION_CLASS = "flex w-full cursor-default items-center gap-2.5 rounded-xl px-2 py-1.5 text-left"
 

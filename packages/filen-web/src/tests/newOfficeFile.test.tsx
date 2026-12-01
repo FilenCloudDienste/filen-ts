@@ -111,7 +111,12 @@ async function openOpenDocument(): Promise<void> {
 }
 
 type Entry =
-	"Document (.docx)" | "Spreadsheet (.xlsx)" | "Presentation (.pptx)" | "Text (.odt)" | "Spreadsheet (.ods)" | "Presentation (.odp)"
+	| "Document (.docx)"
+	| "Spreadsheet (.xlsx)"
+	| "Presentation (.pptx)"
+	| "Text (.odt)"
+	| "Spreadsheet (.ods)"
+	| "Presentation (.odp)"
 
 async function choose(entry: Entry): Promise<HTMLInputElement> {
 	if (entry.endsWith("(.odt)") || entry.endsWith("(.ods)") || entry.endsWith("(.odp)")) await openOpenDocument()

@@ -63,7 +63,9 @@ export interface DocxRtfDocument {
 }
 
 export type DocxRtfOpen =
-	{ readonly kind: "opened"; readonly document: DocxRtfDocument } | { readonly kind: "notRtf" } | { readonly kind: "aborted" }
+	| { readonly kind: "opened"; readonly document: DocxRtfDocument }
+	| { readonly kind: "notRtf" }
+	| { readonly kind: "aborted" }
 
 export interface DocxRtf {
 	open(bytes: Uint8Array, options?: { readonly signal?: DocxAbortSignal }): Promise<DocxRtfOpen>

@@ -251,7 +251,9 @@ export function sameFormatting(nodeMarks: readonly Mark[], base: RunBase | undef
 // own kept (with a new w:id when `id` is given: a source run written as several runs must not repeat one),
 // left out (accepted, rejected, or a copy without it), or one the editor recorded (`markup`) instead.
 export type RunChange =
-	{ readonly kind: "keep"; readonly id?: number } | { readonly kind: "strip" } | { readonly kind: "new"; readonly markup: string }
+	| { readonly kind: "keep"; readonly id?: number }
+	| { readonly kind: "strip" }
+	| { readonly kind: "new"; readonly markup: string }
 
 const KEEP: RunChange = { kind: "keep" }
 

@@ -46,7 +46,9 @@ export interface ImageEditState {
 }
 
 export type EnterImageEditOutcome =
-	{ status: "ready"; state: ImageEditState } | { status: "refused"; messageKey: PreviewKey } | { status: "cancelled" }
+	| { status: "ready"; state: ImageEditState }
+	| { status: "refused"; messageKey: PreviewKey }
+	| { status: "cancelled" }
 
 // The formats whose editing source our own code decodes from the whole file, or ("mupdf") a document engine draws.
 type EditDecoder = "heic" | "qoi" | "jxl" | "mupdf"

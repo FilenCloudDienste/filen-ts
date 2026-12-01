@@ -6,7 +6,8 @@ import { isLegacySheetKind } from "@/features/spreadsheet/lib/sheetKind"
 import { fileStem } from "@/features/spreadsheet/save/sheetSave.logic"
 
 export type SheetXlsxCopy =
-	{ readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly refusal: SheetRefusal | null }
+	| { readonly ok: true; readonly bytes: Uint8Array }
+	| { readonly ok: false; readonly refusal: SheetRefusal | null }
 
 // Which open files Save as .xlsx: a text file (its cells as they now are, edits included) and a legacy workbook
 // (.xls or .xlt, opened from its conversion, view-only).

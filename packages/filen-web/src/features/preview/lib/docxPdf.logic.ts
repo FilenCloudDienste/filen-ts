@@ -15,7 +15,8 @@ export function pdfTitle(fileName: string): string {
 }
 
 export type PdfProgressText =
-	{ readonly key: "previewDocxPdfPreparing" } | { readonly key: "previewDocxPdfProgress"; readonly done: number; readonly total: number }
+	| { readonly key: "previewDocxPdfPreparing" }
+	| { readonly key: "previewDocxPdfProgress"; readonly done: number; readonly total: number }
 
 // Pages are counted once the painter runs; laying the document out comes before and shows as preparing.
 export function pdfProgressText(progress: DocxPdfProgress | null): PdfProgressText {

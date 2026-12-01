@@ -38,10 +38,19 @@ import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts } fro
 
 // The calls a jobs worker makes on the port (jobs/registry.ts JobSession).
 export type JobPortMethod =
-	"render" | "media" | "freshParts" | "image" | "deckInfo" | "exportSlides" | "notesPage" | "faces" | "pdfSecurity"
+	| "render"
+	| "media"
+	| "freshParts"
+	| "image"
+	| "deckInfo"
+	| "exportSlides"
+	| "notesPage"
+	| "faces"
+	| "pdfSecurity"
 
 export type ToJobsPort =
-	{ readonly t: "call"; readonly id: number; readonly method: JobPortMethod; readonly args: readonly unknown[] } | { readonly t: "close" }
+	| { readonly t: "call"; readonly id: number; readonly method: JobPortMethod; readonly args: readonly unknown[] }
+	| { readonly t: "close" }
 
 export type FromJobsPort =
 	| { readonly t: "result"; readonly id: number; readonly value: unknown }

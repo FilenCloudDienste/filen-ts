@@ -116,7 +116,8 @@ export function installIndirect(licenseKey: string): void {
 
 		for (const col of [0, 3]) {
 			const vertex = graph.addressMapping.getCell({ sheet: 0, row: 0, col }) as
-				{ getCellValue?: unknown; isComputed?: () => boolean } | undefined
+				| { getCellValue?: unknown; isComputed?: () => boolean }
+				| undefined
 			const prototype = vertex === undefined ? undefined : (Object.getPrototypeOf(vertex) as { getCellValue?: unknown })
 			const read = prototype?.getCellValue
 

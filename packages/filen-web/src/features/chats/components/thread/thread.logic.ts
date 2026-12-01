@@ -31,7 +31,9 @@ export interface ThreadMessageRow {
 }
 
 export type ThreadRow =
-	{ kind: "time"; key: string; timestamp: bigint } | { kind: "unread"; key: typeof UNREAD_DIVIDER_KEY } | ThreadMessageRow
+	| { kind: "time"; key: string; timestamp: bigint }
+	| { kind: "unread"; key: typeof UNREAD_DIVIDER_KEY }
+	| ThreadMessageRow
 
 // Virtualizer estimates: each kind's real one-line height, so most rows measure in without changing the
 // total size (a size change mid-scroll cancels Chromium's animated keyboard scroll).

@@ -147,7 +147,10 @@ export const COPY_CARD_FAILURES_SHOWN = 20
 export const COPY_CARD_ACTIVE_SHOWN = 5
 
 export type CopyJobNoteKey =
-	"transfersCopyRenamedNote" | "transfersCopySkippedNote" | "transfersCopySavedAsVersionNote" | "transfersCopyPropagationNote"
+	| "transfersCopyRenamedNote"
+	| "transfersCopySkippedNote"
+	| "transfersCopySavedAsVersionNote"
+	| "transfersCopyPropagationNote"
 
 // The notes the details section lists, each with its count; zero counts are left out.
 export function copyJobNotes(job: CopyJob): { key: CopyJobNoteKey; count: number }[] {

@@ -25,7 +25,14 @@ import {
 // different directories). The directory shape a retry is handed back stays the app's own.
 
 export type ExtractJobPhase =
-	"waitingForWorker" | "scanning" | "extracting" | "finishing" | "disposingSources" | "done" | "cancelled" | "failed"
+	| "waitingForWorker"
+	| "scanning"
+	| "extracting"
+	| "finishing"
+	| "disposingSources"
+	| "done"
+	| "cancelled"
+	| "failed"
 
 export interface ExtractEntryRef {
 	archive: string
@@ -40,7 +47,10 @@ export interface ExtractRetry<TDir> {
 }
 
 export type ExtractStage =
-	{ type: "createDirectory" } | { type: "upload" } | { type: "finalize" } | { type: "registeredAsVersion"; existingFile: string }
+	| { type: "createDirectory" }
+	| { type: "upload" }
+	| { type: "finalize" }
+	| { type: "registeredAsVersion"; existingFile: string }
 
 export interface ExtractFailureInput<TDir, TError> {
 	entry: ExtractEntryRef
@@ -608,7 +618,8 @@ export function extractHasIssues(job: ExtractJob<unknown, unknown, unknown>): bo
 }
 
 export type ExtractSettlement<TDir, TError extends JobErrorLike> =
-	{ report: ExtractReportInput<TDir, TError>; maxBytes: number | undefined } | { error: TError }
+	| { report: ExtractReportInput<TDir, TError>; maxBytes: number | undefined }
+	| { error: TError }
 
 function settledOutcome<TError extends JobErrorLike>(
 	job: ExtractJob<unknown, unknown, TError>,

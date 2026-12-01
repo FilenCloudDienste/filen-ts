@@ -503,7 +503,10 @@ export async function expectTextPreview(page: Page, listbox: Locator, name: stri
 
 // Where the browser's "Extract selected" / "Extract all" go.
 export type BrowserExtractTarget =
-	{ besideNewFolder: true } | { beside: true } | { tree: readonly string[] } | { picker: readonly string[] }
+	| { besideNewFolder: true }
+	| { beside: true }
+	| { tree: readonly string[] }
+	| { picker: readonly string[] }
 
 export interface ArchiveBrowserPO {
 	// The preview overlay holding the browser.

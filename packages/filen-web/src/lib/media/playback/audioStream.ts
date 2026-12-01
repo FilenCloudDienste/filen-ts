@@ -25,7 +25,8 @@ export interface DecodedAudioStream {
 
 // What is decoded: a drive or public link file, or any origin the SDK worker reads (an archive's entry).
 export type DecodedAudioSubject =
-	{ readonly file: AnyFile; readonly access: "authed" | "anon" } | { readonly origin: ByteOrigin; readonly access: OriginAccess }
+	| { readonly file: AnyFile; readonly access: "authed" | "anon" }
+	| { readonly origin: ByteOrigin; readonly access: OriginAccess }
 
 // Rejects with AudioUnsupportedError (isAudioUnsupported) when nothing in the file can be decoded, and with
 // another error when the service worker cannot take the stream (the caller falls back to MediaSource).

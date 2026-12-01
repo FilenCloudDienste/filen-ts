@@ -51,7 +51,8 @@ const DECK = ["pptx", "pptm", "potx", "ppsx", "odp"] as const
 const ACCEPTED_REFUSALS: readonly string[] = ["needsPassword", "rightsManaged", "unsupportedEncryption", "nothing"]
 
 type Outcome =
-	{ readonly kind: "pdf"; readonly bytes: Uint8Array; readonly pages: number } | { readonly kind: "refused"; readonly reason: string }
+	| { readonly kind: "pdf"; readonly bytes: Uint8Array; readonly pages: number }
+	| { readonly kind: "refused"; readonly reason: string }
 
 function qpdfBinary(): string | undefined {
 	const configured = process.env["FILEN_OFFICE_QPDF"]

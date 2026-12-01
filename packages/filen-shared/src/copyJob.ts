@@ -273,7 +273,8 @@ export function copyMaxBytes(info: StorageCounters | undefined): number | undefi
 }
 
 export type CopySettlement<TFailure, TRetryable, TError extends CopyJobErrorLike> =
-	{ report: CopyReportInput<TFailure, TRetryable, TError>; maxBytes: number | undefined } | { error: TError }
+	| { report: CopyReportInput<TFailure, TRetryable, TError>; maxBytes: number | undefined }
+	| { error: TError }
 
 // The report is authoritative once the job is over, so it replaces what the updates accumulated.
 export function settleCopyJob<

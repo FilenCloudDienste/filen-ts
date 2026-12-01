@@ -9,7 +9,14 @@ import type { ZOrder } from "../../../core/presentation/edit/ops"
 // keys matched by physical key), so the canvas and the shortcuts list agree.
 
 export type ObjectCommand =
-	"selectAll" | "duplicate" | "group" | "ungroup" | "bringToFront" | "sendToBack" | "bringForward" | "sendBackward"
+	| "selectAll"
+	| "duplicate"
+	| "group"
+	| "ungroup"
+	| "bringToFront"
+	| "sendToBack"
+	| "bringForward"
+	| "sendBackward"
 
 export const OBJECT_COMMANDS: readonly ObjectCommand[] = [
 	"selectAll",

@@ -35,9 +35,9 @@ export type CheckedCall<Service> = (service: Service, page: Page, args: unknown[
 // A call whose arguments are checked as a whole tuple, so an extra one fails too; `what` names the bridge in the error.
 export function checkedCalls<Service>(what: string) {
 	return <S extends Type<readonly unknown[]>>(
-			schema: S,
-			run: (service: Service, page: Page, args: S["inferOut"]) => unknown
-		): CheckedCall<Service> =>
+		schema: S,
+		run: (service: Service, page: Page, args: S["inferOut"]) => unknown
+	): CheckedCall<Service> =>
 		(service, page, args) => {
 			const valid: S["inferOut"] | type.errors = schema(args)
 

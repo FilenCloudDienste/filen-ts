@@ -48,7 +48,8 @@ function keep<V>(map: Map<string, V>, key: string, value: V, max: number): void 
 }
 
 export type SubtitleLoad =
-	{ status: "ok"; cues: CueStore; encoding: string; confident: boolean } | { status: "tooLarge" | "unreadable" | "unavailable" }
+	| { status: "ok"; cues: CueStore; encoding: string; confident: boolean }
+	| { status: "tooLarge" | "unreadable" | "unavailable" }
 
 function encodingKey(uuid: string): string {
 	return `${SUBTITLE_ENCODING_KV_PREFIX}${uuid}`

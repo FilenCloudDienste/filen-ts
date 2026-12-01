@@ -6,7 +6,16 @@ import { searchTokens } from "./search"
 // same way.
 
 export type AppHelpSection =
-	"account" | "security" | "appearance" | "keyboard" | "office" | "audio" | "assistant" | "advanced" | "billing" | "desktop"
+	| "account"
+	| "security"
+	| "appearance"
+	| "keyboard"
+	| "office"
+	| "audio"
+	| "assistant"
+	| "advanced"
+	| "billing"
+	| "desktop"
 
 type AppHelpRow = {
 	readonly id: string

@@ -669,7 +669,9 @@ export class DocxEditorSession {
 				// A tracked property change names the properties before it (its w:pPrChange) too.
 				const before = (
 					marks.paragraph_change.isInSet(node.marks)?.attrs["value"] as
-						{ props?: { before?: Record<string, unknown> } } | null | undefined
+						| { props?: { before?: Record<string, unknown> } }
+						| null
+						| undefined
 				)?.props?.before
 
 				if (before !== undefined) out.add(before[attr])

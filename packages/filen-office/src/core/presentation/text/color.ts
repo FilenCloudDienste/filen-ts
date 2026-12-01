@@ -16,7 +16,9 @@ export type ColorResolver = (color: ColorModel) => Rgba | undefined
 // A picture fill on text draws in its mean colour, which is unknown without decoding: the run's solid fallback
 // (`fallback`) stands in, as LibreOffice 7.5 draws picture-filled text.
 export type TextFill =
-	{ readonly kind: "color"; readonly color: Rgba } | { readonly kind: "paint"; readonly paint: Paint } | { readonly kind: "none" }
+	| { readonly kind: "color"; readonly color: Rgba }
+	| { readonly kind: "paint"; readonly paint: Paint }
+	| { readonly kind: "none" }
 
 export function resolveTextFill(fill: FillProps | "none", color: ColorResolver, fallback: Rgba): TextFill {
 	if (fill === "none") return { kind: "none" }

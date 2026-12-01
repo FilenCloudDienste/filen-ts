@@ -62,7 +62,8 @@ export type DocxPdfFace =
 	  }
 
 export type DocxPdfLinkTarget =
-	{ readonly kind: "external"; readonly href: string } | { readonly kind: "internal"; readonly anchor: string }
+	| { readonly kind: "external"; readonly href: string }
+	| { readonly kind: "internal"; readonly anchor: string }
 
 // The structure a paragraph belongs to. Table cells are listed from the outermost table in.
 export interface DocxPdfRole {

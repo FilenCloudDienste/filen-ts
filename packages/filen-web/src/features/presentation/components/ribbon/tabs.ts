@@ -34,7 +34,14 @@ import { viewGroups } from "@/features/presentation/components/ribbon/view"
 export type PresentationTabId = "home" | "insert" | "design" | "transitions" | "animations" | "slideShow" | "review" | "view" | "arrange"
 
 export type PresentationContextualTabId =
-	"shapeFormat" | "picture" | "table" | "chart" | "video" | "audio" | "smartartDesign" | "smartartFormat"
+	| "shapeFormat"
+	| "picture"
+	| "table"
+	| "chart"
+	| "video"
+	| "audio"
+	| "smartartDesign"
+	| "smartartFormat"
 
 // What the selection holds, for the contextual tabs.
 export type PresentationSelectionKind = "shape" | "text" | "picture" | "table" | "chart" | "video" | "audio" | "smartart"

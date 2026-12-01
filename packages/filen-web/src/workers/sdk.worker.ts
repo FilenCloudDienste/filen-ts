@@ -240,7 +240,8 @@ export type { SlimExtractEvent } from "@/lib/sdk/jobErrors"
 // stays the single source of truth for every boot-failure reason the app can hit, wherever it's
 // actually detected.
 export type BootResult =
-	{ ok: true; threads: number } | { ok: false; reason: "artifacts" | "coi" | "pool" | "async-runtime" | "opfs"; detail: string }
+	| { ok: true; threads: number }
+	| { ok: false; reason: "artifacts" | "coi" | "pool" | "async-runtime" | "opfs"; detail: string }
 
 let client: Client | null = null
 

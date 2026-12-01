@@ -23,7 +23,15 @@ import {
 // archive and error shapes stay the app's own.
 
 export type CompressJobPhase =
-	"scanning" | "waitingForWorker" | "compressing" | "finishing" | "verifying" | "disposingSources" | "done" | "cancelled" | "failed"
+	| "scanning"
+	| "waitingForWorker"
+	| "compressing"
+	| "finishing"
+	| "verifying"
+	| "disposingSources"
+	| "done"
+	| "cancelled"
+	| "failed"
 
 export interface CompressJobCounts {
 	filesDone: number
@@ -371,7 +379,8 @@ export function compressHasIssues(job: CompressJob<unknown, unknown>): boolean {
 }
 
 export type CompressSettlement<TArchive, TError extends JobErrorLike> =
-	{ report: CompressReportInput<TArchive, TError>; maxBytes: number | undefined } | { error: TError }
+	| { report: CompressReportInput<TArchive, TError>; maxBytes: number | undefined }
+	| { error: TError }
 
 function isPasswordError(error: JobErrorLike): boolean {
 	return error.kind === "ArchivePasswordRequired" || error.kind === "ArchiveWrongPassword"

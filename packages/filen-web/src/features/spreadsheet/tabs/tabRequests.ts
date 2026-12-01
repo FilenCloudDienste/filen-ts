@@ -7,7 +7,15 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // protection prompts and the menu's own gating.
 
 export type SheetTabRequest =
-	"rename" | "delete" | "duplicate" | "moveLeft" | "moveRight" | "hide" | "unhide" | "protectSheet" | "protectWorkbook"
+	| "rename"
+	| "delete"
+	| "duplicate"
+	| "moveLeft"
+	| "moveRight"
+	| "hide"
+	| "unhide"
+	| "protectSheet"
+	| "protectWorkbook"
 
 const listeners = new WeakMap<SheetGridModel, Set<(request: SheetTabRequest) => void>>()
 

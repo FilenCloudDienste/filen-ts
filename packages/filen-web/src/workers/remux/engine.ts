@@ -128,7 +128,8 @@ function bytesOf(source: AllowSharedBufferSource | undefined): Uint8Array | null
 // A track the demuxer reads, with FFmpeg's decoder where mediabunny has none for its codec (TrueHD, ALAC);
 // or a bare AC-3/E-AC-3/DTS stream, which no demuxer reads.
 type AudioSource =
-	{ kind: "track"; track: InputAudioTrack; codec: AudioCodec | null; ffmpeg: ProbedCodec | null } | { kind: "raw"; info: RawStreamInfo }
+	| { kind: "track"; track: InputAudioTrack; codec: AudioCodec | null; ffmpeg: ProbedCodec | null }
+	| { kind: "raw"; info: RawStreamInfo }
 
 // The one track id a bare stream is opened under.
 const RAW_TRACK_ID = 1

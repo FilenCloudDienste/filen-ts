@@ -120,7 +120,14 @@ const MAC = isMacPlatform()
 
 // The sheet tabs' commands the keyboard asks for (sheetTabs.tsx takes them).
 type TabShortcut =
-	"renameSheet" | "deleteSheet" | "duplicateSheet" | "moveSheetLeft" | "moveSheetRight" | "hideSheet" | "unhideSheet" | "protectSheet"
+	| "renameSheet"
+	| "deleteSheet"
+	| "duplicateSheet"
+	| "moveSheetLeft"
+	| "moveSheetRight"
+	| "hideSheet"
+	| "unhideSheet"
+	| "protectSheet"
 
 const TAB_REQUESTS: Readonly<Record<TabShortcut, SheetTabRequest>> = {
 	renameSheet: "rename",

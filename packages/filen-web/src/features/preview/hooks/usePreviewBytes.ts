@@ -6,7 +6,8 @@ import { loadOriginBytes } from "@/features/preview/lib/origin/loadBytes"
 import { type PreviewLoad, usePreviewFetch } from "@/features/preview/hooks/usePreviewFetch"
 
 export type UsePreviewBytesResult =
-	Exclude<PreviewLoad<Uint8Array>, { status: "success" }> | { status: "success"; bytes: Uint8Array; refetch: () => void }
+	| Exclude<PreviewLoad<Uint8Array>, { status: "success" }>
+	| { status: "success"; bytes: Uint8Array; refetch: () => void }
 
 // Loads one file's whole decrypted buffer for the preview overlay, with usePreviewFetch's lifecycle.
 //

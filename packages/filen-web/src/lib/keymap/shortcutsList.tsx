@@ -49,7 +49,8 @@ const MODIFIER_TOKENS: ReadonlySet<string> = new Set(["shift", "alt", "ctrl", "m
 const FILTERS: readonly ShortcutFilter[] = ["all", "changed", "conflicts", "unset"]
 
 type ListRow =
-	(VirtualRow & { kind: "group"; group: ShortcutGroup; folded: boolean }) | (VirtualRow & { kind: "action"; action: ResolvedAction })
+	| (VirtualRow & { kind: "group"; group: ShortcutGroup; folded: boolean })
+	| (VirtualRow & { kind: "action"; action: ResolvedAction })
 
 // The one shortcuts list in the app, rendered by BOTH surfaces (Settings → Keyboard, and the `?` dialog as the compact
 // variant) so neither can drift from the other or from the registry: search by name or by pressed keys, filters,

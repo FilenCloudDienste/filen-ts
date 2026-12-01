@@ -26,7 +26,9 @@ export interface PlacementKey {
 }
 
 export type PlacementStep =
-	{ readonly kind: "move"; readonly rect: PlacementRect } | { readonly kind: "commit" } | { readonly kind: "cancel" }
+	| { readonly kind: "move"; readonly rect: PlacementRect }
+	| { readonly kind: "commit" }
+	| { readonly kind: "cancel" }
 
 function pageBox(page: PlacementPage): PdfRect {
 	return [0, 0, page.width, page.height]

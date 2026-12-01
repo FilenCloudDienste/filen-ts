@@ -783,7 +783,8 @@ export function cutMemory(editor: PagedEditor): CutMemory {
 // comments (as in Word) rather than leaving them out.
 export class CutMemory {
 	private cut:
-		{ readonly session: DocxEditorSession; readonly text: string; readonly slice: Slice; readonly ids: readonly string[] } | undefined
+		| { readonly session: DocxEditorSession; readonly text: string; readonly slice: Slice; readonly ids: readonly string[] }
+		| undefined
 
 	forget(): void {
 		this.cut = undefined

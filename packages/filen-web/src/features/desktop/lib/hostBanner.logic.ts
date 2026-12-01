@@ -2,7 +2,12 @@ import type { DesktopSyncHostState } from "@filen/shared/desktop"
 
 // The banner keys for the one native host Sync and Mounts share; each section's catalog words them its own way.
 export type HostBannerKey =
-	"hostStarting" | "hostRestarting" | "hostCrashLoop" | "hostAddonMissing" | "hostBaselineInUse" | "hostKeychainLocked"
+	| "hostStarting"
+	| "hostRestarting"
+	| "hostCrashLoop"
+	| "hostAddonMissing"
+	| "hostBaselineInUse"
+	| "hostKeychainLocked"
 
 // What the host banner says, and whether it offers retryHost. null: nothing worth a banner.
 export function hostBanner(host: DesktopSyncHostState): { key: HostBannerKey; retry: boolean; tone: "info" | "warning" } | null {

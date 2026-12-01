@@ -177,7 +177,8 @@ export type ClipRequest =
 	| { readonly kind: "slides"; readonly slides: readonly SlideRef[]; readonly cut?: boolean }
 
 export type ClipResult =
-	{ readonly ok: true; readonly clip: PresentationClip } | { readonly ok: false; readonly refusal: PresentationRefusal }
+	| { readonly ok: true; readonly clip: PresentationClip }
+	| { readonly ok: false; readonly refusal: PresentationRefusal }
 
 // A part a clip names, for a paste into another deck.
 export interface ClipPart {
@@ -187,11 +188,13 @@ export interface ClipPart {
 }
 
 export type ClipPartsResult =
-	{ readonly ok: true; readonly parts: readonly ClipPart[] } | { readonly ok: false; readonly refusal: PresentationRefusal }
+	| { readonly ok: true; readonly parts: readonly ClipPart[] }
+	| { readonly ok: false; readonly refusal: PresentationRefusal }
 
 // Slides of this deck as a paste into another takes them (engine/clip.ts clipSlides).
 export type ClipSlidesResult =
-	{ readonly ok: true; readonly slides: readonly ImportedSlide[] } | { readonly ok: false; readonly refusal: PresentationRefusal }
+	| { readonly ok: true; readonly slides: readonly ImportedSlide[] }
+	| { readonly ok: false; readonly refusal: PresentationRefusal }
 
 export interface FindOptions {
 	readonly caseSensitive?: boolean

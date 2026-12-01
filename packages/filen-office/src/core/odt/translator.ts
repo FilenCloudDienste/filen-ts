@@ -1006,7 +1006,8 @@ export class Translator implements PropsSink {
 		runs: Runs,
 		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
 		span:
-			{ readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string } | undefined,
+			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
+			| undefined,
 		state: InlineState
 	): void {
 		this.enter()
@@ -1019,7 +1020,8 @@ export class Translator implements PropsSink {
 		runs: Runs,
 		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
 		span:
-			{ readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string } | undefined,
+			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
+			| undefined,
 		state: InlineState
 	): void {
 		const document = this.document
@@ -1263,7 +1265,8 @@ export class Translator implements PropsSink {
 		runs: Runs,
 		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
 		span:
-			{ readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string } | undefined,
+			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
+			| undefined,
 		state: InlineState
 	): void {
 		const attributes = this.attributes(node)

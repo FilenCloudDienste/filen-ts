@@ -8,7 +8,18 @@ import { applyColorTransforms, hslToRgb, rgbToHex, type ColorTransform, type Val
 // word/theme/theme1.xml (DrawingML, ECMA-376 Part 1 §20.1.6): the colour scheme and the major/minor fonts.
 
 export type SchemeSlot =
-	"dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4" | "accent5" | "accent6" | "hlink" | "folHlink"
+	| "dk1"
+	| "lt1"
+	| "dk2"
+	| "lt2"
+	| "accent1"
+	| "accent2"
+	| "accent3"
+	| "accent4"
+	| "accent5"
+	| "accent6"
+	| "hlink"
+	| "folHlink"
 
 export const SCHEME_SLOTS: readonly SchemeSlot[] = [
 	"dk1",

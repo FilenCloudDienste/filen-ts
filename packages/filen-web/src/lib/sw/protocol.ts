@@ -133,7 +133,10 @@ export const SW_MSG_CANCEL_DOWNLOAD = "FILEN_SW_CANCEL_DOWNLOAD"
 // SDK walks its items). A cancel, from the page or the browser's own download UI, is a failure of kind
 // "Cancelled".
 export type SwDownloadStatus =
-	{ type: "progress"; bytes: number; total: number | null } | { type: "reading" } | { type: "done" } | { type: "failed"; error: ErrorDTO }
+	| { type: "progress"; bytes: number; total: number | null }
+	| { type: "reading" }
+	| { type: "done" }
+	| { type: "failed"; error: ErrorDTO }
 
 // A streaming download repeats its latest progress this often even when no byte moved, and the page
 // fails a watched download that stays silent for SW_DOWNLOAD_STALL_MS: a worker the browser terminated

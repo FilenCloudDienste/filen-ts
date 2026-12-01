@@ -29,7 +29,9 @@ export const INITIAL_ADD_PAIR_FORM: AddPairForm = { local: null, remote: null, m
 
 // What the local step shows for a choice: a refusal blocks it, warnings never do.
 export type LocalChoiceOutcome =
-	{ kind: "canceled" } | { kind: "refused"; path: string; key: SyncKey } | { kind: "ok"; choice: LocalChoice; warningKeys: SyncKey[] }
+	| { kind: "canceled" }
+	| { kind: "refused"; path: string; key: SyncKey }
+	| { kind: "ok"; choice: LocalChoice; warningKeys: SyncKey[] }
 
 export function localChoiceOutcome(choice: DesktopSyncLocalRootChoice): LocalChoiceOutcome {
 	switch (choice.status) {

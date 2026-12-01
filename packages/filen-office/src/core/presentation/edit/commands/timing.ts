@@ -66,7 +66,8 @@ export interface EffectRow {
 }
 
 export type SlideEffects =
-	{ readonly kind: "effects"; readonly rows: readonly EffectRow[] } | { readonly kind: "unsupported"; readonly detail: string }
+	| { readonly kind: "effects"; readonly rows: readonly EffectRow[] }
+	| { readonly kind: "unsupported"; readonly detail: string }
 
 function targetOf(node: TimeNode): AnimTarget | undefined {
 	if (node.kind === "behavior") {

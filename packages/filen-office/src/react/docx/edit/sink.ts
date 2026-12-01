@@ -55,7 +55,8 @@ export interface EditSinkOptions {
 	readonly window?: number
 	// The painted caret on screen (client px) and the width of its column, or undefined when it is not drawn.
 	readonly caretClientRect: () =>
-		{ readonly left: number; readonly top: number; readonly height: number; readonly width?: number } | undefined
+		| { readonly left: number; readonly top: number; readonly height: number; readonly width?: number }
+		| undefined
 	// Page Up / Page Down.
 	readonly pageMove?: (dir: 1 | -1, extend: boolean) => boolean
 	// The app's find (Mod+F), with its replace row (Ctrl+H): the browser's would search the hidden text.

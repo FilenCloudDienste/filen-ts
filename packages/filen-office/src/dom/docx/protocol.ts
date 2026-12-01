@@ -25,7 +25,13 @@ export type { DrawingData } from "../../core/drawingml/data"
 //   unsupportedEncryption  an encryption scheme Filen does not implement
 //   damagedEncryption      a malformed encrypted container
 export type DocxErrorReason =
-	DocxOpenFailure | "needsPassword" | "rightsManaged" | "unsupportedEncryption" | "damagedEncryption" | "malformed" | "failed"
+	| DocxOpenFailure
+	| "needsPassword"
+	| "rightsManaged"
+	| "unsupportedEncryption"
+	| "damagedEncryption"
+	| "malformed"
+	| "failed"
 
 export interface DocxOpenInfo {
 	readonly variant: DocxVariant

@@ -151,15 +151,13 @@ export function pageSvgRasterizer(scope: unknown): SvgRasterizer | undefined {
 			image.src = url
 			await image.decode()
 
-			const canvas = new (
-				Offscreen as new (
-					width: number,
-					height: number
-				) => {
-					getContext(kind: "2d"): { drawImage(image: unknown, x: number, y: number, w: number, h: number): void } | null
-					transferToImageBitmap(): BitmapLike
-				}
-			)(prepared.width, prepared.height)
+			const canvas = new (Offscreen as new (
+				width: number,
+				height: number
+			) => {
+				getContext(kind: "2d"): { drawImage(image: unknown, x: number, y: number, w: number, h: number): void } | null
+				transferToImageBitmap(): BitmapLike
+			})(prepared.width, prepared.height)
 			const context = canvas.getContext("2d")
 
 			if (context === null) return undefined

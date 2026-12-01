@@ -28,7 +28,10 @@ import type { PreviewSubtitleOption, PreviewSubtitles } from "@/features/preview
 // the menu is open.
 
 type SubtitleLabelKey =
-	"previewMediaSubtitleUnknownLanguage" | "previewMediaSubtitleForced" | "previewMediaSubtitleSdh" | "previewMediaSubtitleEmbedded"
+	| "previewMediaSubtitleUnknownLanguage"
+	| "previewMediaSubtitleForced"
+	| "previewMediaSubtitleSdh"
+	| "previewMediaSubtitleEmbedded"
 
 // "English · Forced · Embedded": the language, the track's own title, then its flags.
 function subtitleLabel(option: PreviewSubtitleOption, uiLanguage: string, t: (key: SubtitleLabelKey) => string): string {

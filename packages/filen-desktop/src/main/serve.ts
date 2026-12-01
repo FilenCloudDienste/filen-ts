@@ -11,7 +11,9 @@ export interface RequestInfo {
 }
 
 export type Resolution =
-	{ kind: "file"; relPath: string; onMissing: "index" | "notFound" } | { kind: "brokenDownload" } | { kind: "notFound" }
+	| { kind: "file"; relPath: string; onMissing: "index" | "notFound" }
+	| { kind: "brokenDownload" }
+	| { kind: "notFound" }
 
 // The service worker owns /sw/ (filen-web src/lib/sw/protocol.ts). A request for it that reaches the shell is one
 // the worker never saw; the page navigates to that URL to save, so anything but a failed load replaces the app.

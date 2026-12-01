@@ -205,7 +205,8 @@ export function readPixelModule(dataSet: DataSet, littleEndian: boolean): PixelM
 }
 
 export type ImageVerdict =
-	{ readonly status: "ok"; readonly color: SampleColor } | { readonly status: "noImage" | "unsupported" | "damaged" | "tooLarge" }
+	| { readonly status: "ok"; readonly color: SampleColor }
+	| { readonly status: "noImage" | "unsupported" | "damaged" | "tooLarge" }
 
 // The colour model the frames decode to, by decoder (a JPEG decoded by the browser is RGB whatever the tag says; a
 // JPEG 2000 decoder has applied its own colour transform), or null for a pairing the viewer does not draw.

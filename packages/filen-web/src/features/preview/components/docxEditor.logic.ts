@@ -308,7 +308,8 @@ export function slotCommands(slot: DocxToolbarSlot): DocxToolbarCommand[] {
 // One form of a command a menu offers as its own item (Insert ▸ Form control ▸ Checkbox): the command to run,
 // or the input to ask for (requestInput with the command's type and this detail) where it needs more.
 export type DocxCommandVariant =
-	{ readonly label: PreviewKey; readonly command: DocxEditorCommand } | { readonly label: PreviewKey; readonly input: string }
+	| { readonly label: PreviewKey; readonly command: DocxEditorCommand }
+	| { readonly label: PreviewKey; readonly input: string }
 
 const VARIANTS: Readonly<Partial<Record<DocxEditorCommandType, readonly DocxCommandVariant[]>>> = {
 	"control.insert": CONTROL_INSERT_VARIANTS,
@@ -1490,7 +1491,8 @@ export function docxEditStrings(t: (key: PreviewKey) => string): DocxEditStrings
 // author gate asks for a name to turn it on, never to turn it off); New Comment, Link, Equation, Table, Symbol and Page
 // Setup open their input, as their toolbar items do.
 export type DocxHostKeyAction =
-	{ readonly kind: "execute"; readonly command: DocxEditorCommand } | { readonly kind: "input"; readonly type: DocxEditorCommandType }
+	| { readonly kind: "execute"; readonly command: DocxEditorCommand }
+	| { readonly kind: "input"; readonly type: DocxEditorCommandType }
 
 export function hostKeyAction(
 	type: DocxEditorCommandType,

@@ -47,7 +47,8 @@ export interface ArchiveHandle {
 // What opening an archive gave: its handle, or why it cannot be opened (one inside another archive, or bytes the page
 // holds, need the SDK's nested reader).
 export type ArchiveHandleResult =
-	{ readonly type: "opened"; readonly handle: ArchiveHandle } | { readonly type: "refused"; readonly reason: "needsArchiveReader" }
+	| { readonly type: "opened"; readonly handle: ArchiveHandle }
+	| { readonly type: "refused"; readonly reason: "needsArchiveReader" }
 
 export type ArchiveRefusal = Extract<ArchiveHandleResult, { type: "refused" }>["reason"]
 

@@ -2364,7 +2364,11 @@ export function SheetGrid({
 		}
 
 		const direction = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" }[event.key] as
-			"up" | "down" | "left" | "right" | undefined
+			| "up"
+			| "down"
+			| "left"
+			| "right"
+			| undefined
 
 		// Enter mode: an arrow commits and moves, as Excel does.
 		if (direction !== undefined && entry.mode === "enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {

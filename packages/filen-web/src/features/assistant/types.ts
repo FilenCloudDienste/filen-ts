@@ -272,7 +272,8 @@ export type AssistantTransformError = "too-long" | "model-unavailable" | "cancel
 // `text` is the model's output as Accept applies it, never rewritten for display; `foreignLinks` are the links and
 // addresses in it the selection did not hold. `truncated`: it stopped at its length limit.
 export type AssistantTransformOutcome =
-	{ ok: true; text: string; truncated: boolean; foreignLinks: readonly string[] } | { ok: false; error: AssistantTransformError }
+	| { ok: true; text: string; truncated: boolean; foreignLinks: readonly string[] }
+	| { ok: false; error: AssistantTransformError }
 
 export interface AssistantTransformer {
 	run: (request: AssistantTransformRequest) => Promise<AssistantTransformOutcome>
@@ -339,7 +340,8 @@ export interface AssistantFormFillRequest {
 
 // "too-long": the details do not fit.
 export type AssistantFormFillOutcome =
-	({ ok: true } & FormFillResult) | { ok: false; error: "too-long" | "model-unavailable" | "cancelled" | "failed" }
+	| ({ ok: true } & FormFillResult)
+	| { ok: false; error: "too-long" | "model-unavailable" | "cancelled" | "failed" }
 
 export interface AssistantFormFiller {
 	run: (request: AssistantFormFillRequest) => Promise<AssistantFormFillOutcome>

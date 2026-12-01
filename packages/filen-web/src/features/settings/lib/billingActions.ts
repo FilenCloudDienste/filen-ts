@@ -147,7 +147,9 @@ export interface WithdrawalRequest {
 // "unconfirmed": the server reported an error after recording the withdrawal, so its confirmation email may be
 // missing.
 export type WithdrawalOutcome =
-	{ status: "received"; at: bigint } | { status: "unconfirmed"; at: bigint } | { status: "error"; dto: ErrorDTO }
+	| { status: "received"; at: bigint }
+	| { status: "unconfirmed"; at: bigint }
+	| { status: "error"; dto: ErrorDTO }
 
 export async function withdrawSubscription(request: WithdrawalRequest): Promise<WithdrawalOutcome> {
 	if (!onlineManager.isOnline()) {

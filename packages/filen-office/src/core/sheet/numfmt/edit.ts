@@ -6,7 +6,17 @@ import { MAX_NUMFMT_LENGTH, SectionKind, Tok, type NumFmt, type NumFmtSection } 
 // as files hold them (MS-OI29500 §2.1.712 b).
 
 export type NumFmtCategory =
-	"general" | "number" | "currency" | "accounting" | "date" | "time" | "percentage" | "fraction" | "scientific" | "text" | "custom"
+	| "general"
+	| "number"
+	| "currency"
+	| "accounting"
+	| "date"
+	| "time"
+	| "percentage"
+	| "fraction"
+	| "scientific"
+	| "text"
+	| "custom"
 
 export interface NumberFormatPreset {
 	readonly category: Exclude<NumFmtCategory, "custom">

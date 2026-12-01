@@ -99,7 +99,8 @@ export type JobRun = {
 // The page and a jobs worker: `session` is the port to the presentation worker's jobsPort, `output` the port the
 // job's bytes are pulled through (the save port's pull protocol).
 export type ToPresentationJobsWorker =
-	(JobRun & { readonly session: PortLike; readonly output: PortLike }) | { readonly t: "abort"; readonly id: number }
+	| (JobRun & { readonly session: PortLike; readonly output: PortLike })
+	| { readonly t: "abort"; readonly id: number }
 
 export type FromPresentationJobsWorker =
 	| { readonly t: "progress"; readonly id: number; readonly done: number; readonly total: number }

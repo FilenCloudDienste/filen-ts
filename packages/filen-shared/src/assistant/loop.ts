@@ -234,7 +234,17 @@ export interface AssistantToolExecutor {
 // before it in the same step. "discarded": a call announced early that never reached the dispatcher; it did
 // not run. "repeated": the same call already ran this request, so it was not run again.
 export type AssistantToolCallStatus =
-	"preparing" | "queued" | "running" | "confirming" | "ok" | "error" | "invalid" | "blocked" | "declined" | "discarded" | "repeated"
+	| "preparing"
+	| "queued"
+	| "running"
+	| "confirming"
+	| "ok"
+	| "error"
+	| "invalid"
+	| "blocked"
+	| "declined"
+	| "discarded"
+	| "repeated"
 
 export type AssistantToolCallRecord = {
 	id: string

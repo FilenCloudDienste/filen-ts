@@ -59,7 +59,8 @@ function objects(bytes: Uint8Array, start: number, end: number): AsfObject[] {
 // A stream the header declares; `specific` is its type-specific data (a WAVEFORMATEX, or the picture size and a
 // BITMAPINFOHEADER), for a demuxer.
 export type AsfStream = { number: number; specific: Uint8Array } & (
-	{ video: ProbeVideo } | { audio: Pick<ProbeAudio, "codec" | "codecString" | "ch" | "rate"> }
+	| { video: ProbeVideo }
+	| { audio: Pick<ProbeAudio, "codec" | "codecString" | "ch" | "rate"> }
 )
 
 type Stream = AsfStream

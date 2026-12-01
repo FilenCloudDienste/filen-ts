@@ -148,7 +148,10 @@ export function choiceFor(
 }
 
 export type ResolvedName =
-	{ action: "keep"; name: string } | { action: "merge"; name: string } | { action: "rename"; name: string } | { action: "skip" }
+	| { action: "keep"; name: string }
+	| { action: "merge"; name: string }
+	| { action: "rename"; name: string }
+	| { action: "skip" }
 
 // What each candidate becomes: its name kept (no conflict, or Replace), merged, renamed (Keep both, the SDK's naming
 // free of every held name and every other candidate's) or skipped. Without an answer (a cancel) every conflict skips.

@@ -70,7 +70,8 @@ export const CHANGE_KIND_KEYS = {
 } as const satisfies Record<PdfChangeKind, string>
 
 export type SignatureReasonKey =
-	(typeof INVALID_REASON_KEYS)[PdfSignatureInvalidReason] | (typeof UNVERIFIABLE_REASON_KEYS)[PdfSignatureUnverifiableReason]
+	| (typeof INVALID_REASON_KEYS)[PdfSignatureInvalidReason]
+	| (typeof UNVERIFIABLE_REASON_KEYS)[PdfSignatureUnverifiableReason]
 
 export type SignatureStateKey =
 	| "previewPdfSignatureStateUnchanged"
@@ -104,7 +105,9 @@ export function stateKey(signature: PdfSignatureInfo): SignatureStateKey {
 }
 
 export type CertificationKey =
-	"previewPdfSignatureCertifiedNone" | "previewPdfSignatureCertifiedForms" | "previewPdfSignatureCertifiedAnnotations"
+	| "previewPdfSignatureCertifiedNone"
+	| "previewPdfSignatureCertifiedForms"
+	| "previewPdfSignatureCertifiedAnnotations"
 
 export function certificationKey(level: PdfSignatureInfo["certification"]): CertificationKey | null {
 	switch (level) {

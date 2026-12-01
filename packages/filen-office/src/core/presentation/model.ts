@@ -716,7 +716,18 @@ export interface OpaqueRef {
 
 // p:clrMap: each logical slot to a theme slot.
 export type ClrMapKey =
-	"bg1" | "tx1" | "bg2" | "tx2" | "accent1" | "accent2" | "accent3" | "accent4" | "accent5" | "accent6" | "hlink" | "folHlink"
+	| "bg1"
+	| "tx1"
+	| "bg2"
+	| "tx2"
+	| "accent1"
+	| "accent2"
+	| "accent3"
+	| "accent4"
+	| "accent5"
+	| "accent6"
+	| "hlink"
+	| "folHlink"
 
 export type ClrMap = { readonly [K in ClrMapKey]: SchemeSlot }
 

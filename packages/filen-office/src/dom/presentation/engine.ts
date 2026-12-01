@@ -212,7 +212,9 @@ export interface OpenRequest {
 }
 
 export type OpenOutcome =
-	{ readonly kind: "opened"; readonly deck: Deck; readonly package: OpenedPackage } | { readonly kind: "needsPassword" } | Refused
+	| { readonly kind: "opened"; readonly deck: Deck; readonly package: OpenedPackage }
+	| { readonly kind: "needsPassword" }
+	| Refused
 
 export interface OpenCapability {
 	open(request: OpenRequest): Promise<OpenOutcome>

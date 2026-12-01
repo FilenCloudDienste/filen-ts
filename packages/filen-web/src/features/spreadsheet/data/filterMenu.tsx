@@ -42,7 +42,9 @@ const ROWS = 9
 const LIMIT = 10_000
 
 type Values =
-	{ readonly status: "loading" } | { readonly status: "ready"; readonly values: SheetFilterValues } | { readonly status: "unavailable" }
+	| { readonly status: "loading" }
+	| { readonly status: "ready"; readonly values: SheetFilterValues }
+	| { readonly status: "unavailable" }
 
 export function FilterMenu({
 	model,

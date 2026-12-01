@@ -40,7 +40,9 @@ export function toEngineMessage(message: AssistantChatMessage): ChatCompletionMe
 
 // What a generation reports to the page while it runs, through one callback.
 export type GenerationUpdate =
-	{ type: "text"; text: string } | { type: "progress"; processed: number; total: number } | { type: "call"; index: number; name: string }
+	| { type: "text"; text: string }
+	| { type: "progress"; processed: number; total: number }
+	| { type: "call"; index: number; name: string }
 
 export interface ChunkChanges {
 	text: boolean

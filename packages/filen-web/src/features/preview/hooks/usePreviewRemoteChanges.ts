@@ -50,7 +50,8 @@ export type OwnChangeKind = "remove" | "move" | "restore"
 // elsewhere (`theirs`), or it was trashed or deleted. `afterSave`: asked once the overlay's own save
 // settled, before a spreadsheet reported whether edits made during that save are still unsaved.
 export type RemoteChangePrompt =
-	{ kind: "revised"; frozenUuid: string; theirs: DriveItem; afterSave?: boolean } | { kind: "deleted"; frozenUuid: string }
+	| { kind: "revised"; frozenUuid: string; theirs: DriveItem; afterSave?: boolean }
+	| { kind: "deleted"; frozenUuid: string }
 
 interface UsePreviewRemoteChangesParams {
 	variant: DriveVariant

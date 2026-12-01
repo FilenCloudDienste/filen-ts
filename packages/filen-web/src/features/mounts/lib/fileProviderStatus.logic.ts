@@ -70,7 +70,16 @@ export function fileProviderSwitchLocked(state: DesktopFileProviderState | null,
 // What the card explains under it, most fundamental first.
 // `failed` tells the state's own failure (Windows), `error` the page's.
 export type FileProviderCallout =
-	"translocated" | "elevated" | "lockBlocked" | "held" | "rootHeld" | "needsEnabling" | "notRegistered" | "unbranded" | "failed" | "error"
+	| "translocated"
+	| "elevated"
+	| "lockBlocked"
+	| "held"
+	| "rootHeld"
+	| "needsEnabling"
+	| "notRegistered"
+	| "unbranded"
+	| "failed"
+	| "error"
 
 export function fileProviderCallouts(
 	state: DesktopFileProviderState | null,

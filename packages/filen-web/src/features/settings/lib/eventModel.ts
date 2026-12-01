@@ -895,7 +895,8 @@ export function createEventDescriber(ctx: EventModelContext): EventDescriber {
 export type EventDayKind = "today" | "yesterday" | "earlier"
 
 export type EventListRow =
-	{ type: "day"; key: string; day: EventDayKind; dayStart: number } | { type: "event"; key: string; entry: EventEntry }
+	| { type: "day"; key: string; day: EventDayKind; dayStart: number }
+	| { type: "event"; key: string; entry: EventEntry }
 
 function startOfDay(ms: number): number {
 	return new Date(ms).setHours(0, 0, 0, 0)

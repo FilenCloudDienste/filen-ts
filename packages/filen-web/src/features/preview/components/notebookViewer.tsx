@@ -31,7 +31,9 @@ const NOTEBOOK_IMAGE_BPP = 4
 const HTML_MOUNT_MARGIN = 1200
 
 type ReadingState =
-	{ status: "pending" } | { status: "done"; reading: NotebookReading; urls: ReadonlyMap<Blob, string> } | { status: "failed" }
+	| { status: "pending" }
+	| { status: "done"; reading: NotebookReading; urls: ReadonlyMap<Blob, string> }
+	| { status: "failed" }
 
 // The read, with an object URL for each image, revoked when the notebook goes.
 function useNotebookReading(text: string, fileBytes: number): ReadingState {

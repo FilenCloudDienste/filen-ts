@@ -31,7 +31,8 @@ const ANCHOR_WORDS = 6
 const ANCHOR_MIN_CHARS = 12
 
 export type MupdfPageOutput =
-	ImageBitmap | { readonly rgba: Uint8ClampedArray<ArrayBuffer>; readonly width: number; readonly height: number }
+	| ImageBitmap
+	| { readonly rgba: Uint8ClampedArray<ArrayBuffer>; readonly width: number; readonly height: number }
 
 export interface MupdfReader {
 	// The document at the current layout (PdfPages, find, outline, print).

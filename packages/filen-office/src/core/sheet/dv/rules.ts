@@ -13,7 +13,14 @@ export type DvType = "none" | "whole" | "decimal" | "list" | "date" | "time" | "
 
 // §18.18.20 ST_DataValidationOperator.
 export type DvOperator =
-	"between" | "notBetween" | "equal" | "notEqual" | "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual"
+	| "between"
+	| "notBetween"
+	| "equal"
+	| "notEqual"
+	| "lessThan"
+	| "lessThanOrEqual"
+	| "greaterThan"
+	| "greaterThanOrEqual"
 
 // §18.18.18 ST_DataValidationErrorStyle.
 export type DvErrorStyle = "stop" | "warning" | "information"

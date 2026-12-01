@@ -94,7 +94,8 @@ export interface PdfDocumentSummary {
 }
 
 export type PdfOpenResult =
-	{ readonly status: "open"; readonly document: PdfDocumentSummary; readonly access: PdfAccess } | { readonly status: "password" }
+	| { readonly status: "open"; readonly document: PdfDocumentSummary; readonly access: PdfAccess }
+	| { readonly status: "password" }
 
 // What the accepted password unlocked: an owner password lifts the document's restrictions.
 export type PdfAccess = "none" | "user" | "owner"

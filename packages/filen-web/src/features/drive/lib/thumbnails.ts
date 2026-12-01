@@ -49,7 +49,9 @@ export type ThumbGeneratorCategory = Exclude<ThumbnailCategory, "none">
 // no blacklist strike). Collapsing the two, as the old null did, made three undecodable RAW files
 // indistinguishable from three flaky downloads.
 export type ThumbGenerationResult =
-	{ type: "bytes"; bytes: Uint8Array } | { type: "unavailable"; reason: "unsupported" | "overBudget" | "corrupt" } | { type: "failed" }
+	| { type: "bytes"; bytes: Uint8Array }
+	| { type: "unavailable"; reason: "unsupported" | "overBudget" | "corrupt" }
+	| { type: "failed" }
 
 // `signal` aborts once no cell has wanted the generation for DROP_GRACE_MS. A generator stops only where
 // stopping still saves real work (before its expensive part starts, or a download not yet half done)

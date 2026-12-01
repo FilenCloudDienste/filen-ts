@@ -84,7 +84,14 @@ export interface FontsProps {
 
 // ST_Theme (§17.18.96).
 export type ThemeFontRef =
-	"majorAscii" | "majorHAnsi" | "majorEastAsia" | "majorBidi" | "minorAscii" | "minorHAnsi" | "minorEastAsia" | "minorBidi"
+	| "majorAscii"
+	| "majorHAnsi"
+	| "majorEastAsia"
+	| "majorBidi"
+	| "minorAscii"
+	| "minorHAnsi"
+	| "minorEastAsia"
+	| "minorBidi"
 
 export interface UnderlineProps extends ColorProps {
 	// ST_Underline: "single", "words", "double", "thick", "dotted", "dash", "wave", "none"...

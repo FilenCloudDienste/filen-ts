@@ -15,7 +15,8 @@ import type { ByteOrigin } from "@/lib/sdk/byteOrigin"
 import { log } from "@/lib/log"
 
 export type UseRawPreviewResult =
-	Exclude<PreviewLoad<RawPreviewResult>, { status: "success" }> | { status: "success"; preview: RawPreviewResult; refetch: () => void }
+	| Exclude<PreviewLoad<RawPreviewResult>, { status: "success" }>
+	| { status: "success"; preview: RawPreviewResult; refetch: () => void }
 
 // The drive file whose stored copy an offline preview reads (the SDK's from-stream call buffers the whole container, up
 // to its 64 MiB `max_source_bytes`, where online it reads a chunk or two). Never a public link's file or an archive entry.

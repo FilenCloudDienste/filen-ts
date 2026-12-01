@@ -45,7 +45,8 @@ export class PageThumbnails {
 	private queue: { readonly id: string; readonly page: number }[] = []
 	private width = 0
 	private running:
-		{ readonly id: string; readonly page: number; readonly width: number; readonly controller: AbortController } | undefined = undefined
+		| { readonly id: string; readonly page: number; readonly width: number; readonly controller: AbortController }
+		| undefined = undefined
 	private disposed = false
 	// Bumped on every change, for useSyncExternalStore.
 	version = 0

@@ -43,7 +43,9 @@ const MAX_DEPTH = 3
 const FOLDED_RECIPIENTS = 2
 
 type ReadingState =
-	{ status: "pending" } | { status: "done"; reading: EmailReading; cidUrls: ReadonlyMap<string, CidPicture> } | { status: "failed" }
+	| { status: "pending" }
+	| { status: "done"; reading: EmailReading; cidUrls: ReadonlyMap<string, CidPicture> }
+	| { status: "failed" }
 
 type View = "html" | "text" | "source"
 

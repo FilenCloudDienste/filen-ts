@@ -9,7 +9,8 @@ import type { MarqueeContentRect } from "@/features/drive/lib/marquee.logic"
 export const TIMELINE_HEADER_HEIGHT = 40
 
 export type TimelineRow =
-	{ kind: "header"; key: string; year: number; month: number } | { kind: "tiles"; key: string; start: number; end: number }
+	| { kind: "header"; key: string; year: number; month: number }
+	| { kind: "tiles"; key: string; start: number; end: number }
 
 export interface PhotosTimeline {
 	rows: TimelineRow[]

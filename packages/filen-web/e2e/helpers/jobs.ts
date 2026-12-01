@@ -184,7 +184,14 @@ export async function clearJobCards(page: Page, kinds: readonly JobKind[] = ["co
 }
 
 export type CardButtonName =
-	"Pause" | "Resume" | "Cancel" | "View report" | "Enter password" | "Try again" | "Retry failed" | "Show in directory"
+	| "Pause"
+	| "Resume"
+	| "Cancel"
+	| "View report"
+	| "Enter password"
+	| "Try again"
+	| "Retry failed"
+	| "Show in directory"
 
 export function cardButton(card: Locator, name: CardButtonName): Locator {
 	return card.getByRole("button", { name, exact: true })

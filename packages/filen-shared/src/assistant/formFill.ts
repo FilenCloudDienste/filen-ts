@@ -113,7 +113,8 @@ export function formFillPrompt(fields: readonly FormFillField[], details: string
 }
 
 export type FormFillValue =
-	{ readonly kind: "text"; readonly text: string } | { readonly kind: "choice"; readonly values: readonly string[] }
+	| { readonly kind: "text"; readonly text: string }
+	| { readonly kind: "choice"; readonly values: readonly string[] }
 
 export interface FormFillEntry {
 	readonly field: FormFillField

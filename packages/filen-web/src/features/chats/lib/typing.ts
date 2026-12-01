@@ -108,7 +108,9 @@ export function typingUserName(user: ChatTypingUser): string {
 // footer indicator and the sidebar-row preview override render through, so the copy never diverges.
 // Pure; null when nobody is typing.
 export type TypingText =
-	{ key: "chatTypingSingle"; name: string } | { key: "chatTypingDouble"; name: string; other: string } | { key: "chatTypingSeveral" }
+	| { key: "chatTypingSingle"; name: string }
+	| { key: "chatTypingDouble"; name: string; other: string }
+	| { key: "chatTypingSeveral" }
 
 export function typingText(users: readonly ChatTypingUser[]): TypingText | null {
 	const first = users[0]

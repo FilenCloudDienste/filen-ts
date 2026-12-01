@@ -33,7 +33,10 @@ import { getPreviewBytes, joinPreviewBytes, loadPreviewBytes } from "@/features/
 export type AnonDownloadProgress = (loaded: number, total: number | null) => void
 
 export type AnonDownloadOutcome =
-	{ status: "success" } | { status: "cancelled" } | { status: "too-large" } | { status: "error"; dto: ErrorDTO }
+	| { status: "success" }
+	| { status: "cancelled" }
+	| { status: "too-large" }
+	| { status: "error"; dto: ErrorDTO }
 
 // Picks an FSA file off the calling user gesture. MUST be the first awaited call in a handler
 // (showSaveFilePicker has to run synchronously off the gesture) — callers invoke the start* functions

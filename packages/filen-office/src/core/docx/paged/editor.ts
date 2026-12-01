@@ -215,8 +215,8 @@ export class PagedEditor {
 	// a story's consecutive applies folded into one change.
 	private readonly behind: { readonly story: EditedStory; pending: PendingChange }[] = []
 	private enabledOf:
-		{ readonly base: DocxEditorSnapshot["enabled"]; readonly enabled: Readonly<Record<DocxEditorCommandType, boolean>> } | undefined =
-		undefined
+		| { readonly base: DocxEditorSnapshot["enabled"]; readonly enabled: Readonly<Record<DocxEditorCommandType, boolean>> }
+		| undefined = undefined
 
 	constructor(init: {
 		readonly session: DocxEditorSession

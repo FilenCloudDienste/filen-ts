@@ -17,7 +17,10 @@ export function hasUnsyncedChatSends(inflightMessages: InflightChatMessages, inf
 }
 
 export type LogoutConfirmBodyKey =
-	"logoutConfirmBody" | "logoutConfirmBodyUnsynced" | "logoutConfirmBodyTransfers" | "logoutConfirmBodyUnsyncedTransfers"
+	| "logoutConfirmBody"
+	| "logoutConfirmBodyUnsynced"
+	| "logoutConfirmBodyTransfers"
+	| "logoutConfirmBodyUnsyncedTransfers"
 
 // Signing out cancels running transfers as well as dropping queued edits, so the confirm names
 // whichever of the two it is about to cost.

@@ -7,7 +7,8 @@ import type { PdfTool, PdfToolKeyEvent } from "@/features/pdf/tools/registry"
 // pdf.escape and pdf.delete are bound, the arrows, Space).
 
 export type PdfSurfaceKey =
-	{ readonly kind: "tool"; readonly tool: PdfTool } | { readonly kind: "key"; readonly key: PdfToolKeyEvent["key"] }
+	| { readonly kind: "tool"; readonly tool: PdfTool }
+	| { readonly kind: "key"; readonly key: PdfToolKeyEvent["key"] }
 
 type Arrow = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
 

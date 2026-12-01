@@ -48,7 +48,9 @@ export function classifyResourceUrl(raw: string, base: string, assets: readonly 
 }
 
 export type DataUrlResult =
-	{ status: "ok"; bytes: Uint8Array<ArrayBuffer>; type: string } | { status: "overBudget" } | { status: "malformed" }
+	| { status: "ok"; bytes: Uint8Array<ArrayBuffer>; type: string }
+	| { status: "overBudget" }
+	| { status: "malformed" }
 
 const PERCENT = 0x25
 

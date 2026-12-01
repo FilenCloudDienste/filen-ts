@@ -101,7 +101,18 @@ export const TextStyleFloat = { LETTER_SPACING: 0, SCALE_X: 1, EM: 2, ASCENT: 3,
 
 // What a layer is, for painting order, selection and the show.
 export type LayerRole =
-	"master" | "layout" | "placeholder" | "shape" | "picture" | "table" | "chart" | "smartart" | "media" | "ole" | "ink" | "group"
+	| "master"
+	| "layout"
+	| "placeholder"
+	| "shape"
+	| "picture"
+	| "table"
+	| "chart"
+	| "smartart"
+	| "media"
+	| "ole"
+	| "ink"
+	| "group"
 
 // The text body a slide's top-level shape holds (SlideLayer.box.body).
 export type ShapeBodyKind = "placeholder" | "textBox" | "shape" | "table"

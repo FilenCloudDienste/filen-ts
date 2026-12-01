@@ -12,7 +12,10 @@ export interface PickerNewDirectoryDraft {
 }
 
 export type PickerNewDirectoryError =
-	{ kind: "empty" } | { kind: "taken" } | { kind: "name"; reason: EntryNameErrorKindJS } | { kind: "failed"; message: string }
+	| { kind: "empty" }
+	| { kind: "taken" }
+	| { kind: "name"; reason: EntryNameErrorKindJS }
+	| { kind: "failed"; message: string }
 
 // What the listing already held can answer: a blank name, or one an item there already has (names are unique per
 // directory case-insensitively). Null: the SDK is asked next.

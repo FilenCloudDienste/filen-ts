@@ -69,7 +69,8 @@ export async function downloaded(page: Page, dialog: Locator): Promise<Buffer> {
 }
 
 export type PdfjsRead =
-	{ readonly status: "open"; readonly text: string; readonly permissions: readonly number[] | null } | { readonly status: "password" }
+	| { readonly status: "open"; readonly text: string; readonly permissions: readonly number[] | null }
+	| { readonly status: "password" }
 
 // The file's text and permissions as pdf.js reads them, or "password" when it asks for one.
 export async function pdfjsRead(bytes: Uint8Array, password?: string): Promise<PdfjsRead> {

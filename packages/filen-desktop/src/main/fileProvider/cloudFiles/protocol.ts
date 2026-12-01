@@ -307,7 +307,8 @@ export interface CloudFilesReplyError {
 export type CloudFilesActivityEntry = { kind: string; path: string; to?: string; failure?: string }
 
 export type CloudFilesSkippedEntry =
-	{ path: string; name: string | null; reason: string } | { dirUuid: string; name: string | null; reason: string }
+	| { path: string; name: string | null; reason: string }
+	| { dirUuid: string; name: string | null; reason: string }
 
 // `brandingLeft`, present (true) only when an elevated run left what showed the root in File Explorer, which the helper's
 // next run as the user clears.
@@ -564,7 +565,9 @@ export const helperMessageSchema = tagged<CloudFilesMessage>()(MESSAGE_SCHEMAS)
 // What one helper line holds. `invalid` names the line's `t` when it had a known one, for the log; nothing of the line's
 // values is kept, as a line can echo paths. `mismatch` is a hello of another protocol version, whatever else it says.
 export type ParsedLine =
-	{ kind: "message"; message: CloudFilesMessage } | { kind: "mismatch"; protocol: number } | { kind: "invalid"; t: MessageName | null }
+	| { kind: "message"; message: CloudFilesMessage }
+	| { kind: "mismatch"; protocol: number }
+	| { kind: "invalid"; t: MessageName | null }
 
 function isMessageName(value: unknown): value is MessageName {
 	return typeof value === "string" && Object.hasOwn(MESSAGE_SCHEMAS, value)

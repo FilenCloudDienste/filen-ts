@@ -368,7 +368,8 @@ export const tableOps: readonly EditOp[] = [
 			const table = scriptTable(session)
 			const cell = table?.node.firstChild?.firstChild
 			const value = cell?.marks.find(mark => mark.type === docxSchema.marks.cell_props)?.attrs["value"] as
-				{ readonly change?: { readonly id?: number } } | undefined
+				| { readonly change?: { readonly id?: number } }
+				| undefined
 			const id = value?.change?.id
 
 			if (!done || id === undefined) return done

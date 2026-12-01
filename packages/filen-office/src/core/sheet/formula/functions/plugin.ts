@@ -320,7 +320,8 @@ function installSequenceCap(): void {
 	sequenceInstalled = true
 
 	const sequence = HyperFormula.getFunctionPlugin("SEQUENCE")?.prototype as unknown as
-		{ sequence?: (this: FunctionPlugin, ast: PluginCall, state: PluginState) => unknown } | undefined
+		| { sequence?: (this: FunctionPlugin, ast: PluginCall, state: PluginState) => unknown }
+		| undefined
 
 	if (sequence === undefined) throw new Error("No SEQUENCE")
 

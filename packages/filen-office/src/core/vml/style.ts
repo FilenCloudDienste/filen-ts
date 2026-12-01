@@ -118,10 +118,24 @@ export function parseNumbers(text: string | undefined, fallback: readonly number
 
 export type HorizontalPosition = "absolute" | "left" | "center" | "right" | "inside" | "outside"
 export type HorizontalRelative =
-	"margin" | "page" | "text" | "char" | "left-margin-area" | "right-margin-area" | "inner-margin-area" | "outer-margin-area"
+	| "margin"
+	| "page"
+	| "text"
+	| "char"
+	| "left-margin-area"
+	| "right-margin-area"
+	| "inner-margin-area"
+	| "outer-margin-area"
 export type VerticalPosition = "absolute" | "top" | "center" | "bottom" | "inside" | "outside"
 export type VerticalRelative =
-	"margin" | "page" | "text" | "line" | "top-margin-area" | "bottom-margin-area" | "inner-margin-area" | "outer-margin-area"
+	| "margin"
+	| "page"
+	| "text"
+	| "line"
+	| "top-margin-area"
+	| "bottom-margin-area"
+	| "inner-margin-area"
+	| "outer-margin-area"
 export type VmlWrapType = "square" | "tight" | "through" | "topAndBottom" | "none"
 export type VmlWrapSide = "both" | "left" | "right" | "largest"
 export type VmlTextAnchor =

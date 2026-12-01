@@ -301,7 +301,11 @@ export function gridKeyAction({
 }
 
 export type RowsKeyAction =
-	{ kind: "none" } | { kind: "move"; row: number; column: number } | { kind: "open" } | { kind: "play" } | { kind: "back" }
+	| { kind: "none" }
+	| { kind: "move"; row: number; column: number }
+	| { kind: "open" }
+	| { kind: "play" }
+	| { kind: "back" }
 
 // Roving focus over the home rows: Left/Right within a row, Up/Down to the neighbouring row keeping the column
 // (clamped to its length), Home/End to a row's ends, Esc back.

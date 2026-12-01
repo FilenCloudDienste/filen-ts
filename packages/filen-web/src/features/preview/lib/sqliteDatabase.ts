@@ -74,7 +74,8 @@ export function readsInRanges(origin: ByteOrigin): boolean {
 }
 
 export type SqliteOpenOutcome =
-	{ readonly ok: true; readonly database: SqliteDatabase } | { readonly ok: false; readonly reason: SqliteOpenError["reason"] }
+	| { readonly ok: true; readonly database: SqliteDatabase }
+	| { readonly ok: false; readonly reason: SqliteOpenError["reason"] }
 
 export interface SqliteOpenOptions {
 	readonly access: OriginAccess

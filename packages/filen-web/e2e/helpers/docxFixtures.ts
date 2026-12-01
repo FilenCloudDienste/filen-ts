@@ -391,7 +391,11 @@ export const DOCX_VIEWER_TEXT = {
 } as const
 
 export type DocxViewerFile =
-	keyof typeof DOCX_VIEWER_TEXT | "viewer-archive.7z" | "viewer-archive.zip" | "viewer-encrypted.docx" | "viewer-legacy.docx"
+	| keyof typeof DOCX_VIEWER_TEXT
+	| "viewer-archive.7z"
+	| "viewer-archive.zip"
+	| "viewer-encrypted.docx"
+	| "viewer-legacy.docx"
 
 export const VIEWER_ENTRY_NAME = "viewer-entry.docx"
 // The viewer documents the zip holds beside VIEWER_ENTRY_NAME.

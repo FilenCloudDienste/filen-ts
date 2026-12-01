@@ -1,5 +1,13 @@
 export type ZipErrorCode =
-	"notZip" | "compoundFile" | "truncated" | "corrupt" | "encrypted" | "unsupported" | "duplicateName" | "tooManyEntries" | "tooLarge"
+	| "notZip"
+	| "compoundFile"
+	| "truncated"
+	| "corrupt"
+	| "encrypted"
+	| "unsupported"
+	| "duplicateName"
+	| "tooManyEntries"
+	| "tooLarge"
 
 export class ZipError extends Error {
 	readonly code: ZipErrorCode
@@ -13,7 +21,12 @@ export class ZipError extends Error {
 }
 
 export type OpcErrorCode =
-	"invalidPartName" | "duplicatePart" | "missingPart" | "missingContentType" | "invalidContentTypes" | "invalidRelationships"
+	| "invalidPartName"
+	| "duplicatePart"
+	| "missingPart"
+	| "missingContentType"
+	| "invalidContentTypes"
+	| "invalidRelationships"
 
 export class OpcError extends Error {
 	readonly code: OpcErrorCode

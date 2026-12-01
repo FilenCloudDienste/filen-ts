@@ -93,7 +93,17 @@ export interface SnappedEdge {
 
 // Why the copy path cannot be used (ExportPlan.transcodeReasons).
 export type TranscodeReason =
-	"precise" | "crop" | "flip" | "resize" | "quality" | "adjust" | "text" | "speed" | "videoCodec" | "keyframes" | "gop"
+	| "precise"
+	| "crop"
+	| "flip"
+	| "resize"
+	| "quality"
+	| "adjust"
+	| "text"
+	| "speed"
+	| "videoCodec"
+	| "keyframes"
+	| "gop"
 
 // What in a recipe this browser (or this source) cannot export; any of them refuses the export (ExportPlan.blockers).
 export type ExportBlocker = TranscodeReason | "gain" | "audioCodec"
@@ -186,7 +196,9 @@ export type VideoSaveRefusal = "offline" | "quota" | "unavailable" | "gop" | "no
 // before the upload started (`currentUuid`: its version now, null when it is gone), for the remote-change dialog.
 // "error" is a fault worth a retry (the recipe is kept): a failed upload, a stalled or lost worker.
 export type VideoSaveOutcome =
-	ExportOutcome | { status: "refused"; reason: VideoSaveRefusal } | { status: "remoteChanged"; currentUuid: string | null }
+	| ExportOutcome
+	| { status: "refused"; reason: VideoSaveRefusal }
+	| { status: "remoteChanged"; currentUuid: string | null }
 
 // One of VideoEditClient.filterThumbnails' answers.
 export interface FilterThumbnail {

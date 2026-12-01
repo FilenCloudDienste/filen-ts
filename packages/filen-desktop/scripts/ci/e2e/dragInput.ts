@@ -18,7 +18,12 @@ export interface Rect {
 // "held": the button is still down from the previous gesture (a drag going on across helper runs); a later move is a
 // drag even where the helper cannot read the button's state.
 export type Primitive =
-	{ op: "move"; at: Point } | { op: "down" } | { op: "held" } | { op: "up" } | { op: "escape" } | { op: "sleep"; ms: number }
+	| { op: "move"; at: Point }
+	| { op: "down" }
+	| { op: "held" }
+	| { op: "up" }
+	| { op: "escape" }
+	| { op: "sleep"; ms: number }
 
 // One frame at 60 Hz: what a mouse reports at, and how often the drag loops (OLE, AppKit, X DnD) see motion.
 export const FRAME_MS = 16
