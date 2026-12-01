@@ -247,8 +247,8 @@ export function formatRelativeTime(
 ): string {
 	return formatRelativeTimeCore(
 		toDate(timestamp).getTime(),
-		// Only "just now" comes without a count, and only it takes none.
-		(key, count) => (count === undefined ? t("relative_just_now") : t(key, count)),
+		// Only "just now" comes without the { count } options, and only it takes none.
+		(key, opts) => (opts === undefined ? t("relative_just_now") : t(key, opts)),
 		{
 			justNow: "relative_just_now",
 			minutesAgo: "relative_minutes_ago",
