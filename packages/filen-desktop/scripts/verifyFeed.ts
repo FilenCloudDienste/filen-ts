@@ -3,18 +3,21 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
-import { hashStream, parseFeed } from "./feed.ts"
+import { hashStream, parseFeed, stagingPercentage } from "./feed.ts"
 
 // Reads the published feed back the way an installed client does: each manifest must be byte-identical to the one
-// released, and every file it lists must download with the listed sha512 and size. Manifests are retried for a while
-// so a CDN still serving the previous release is not mistaken for a failure.
+// released (and carry a valid stagingPercentage, if any), and every file it lists must download with the listed sha512
+// and size. Manifests are retried for a while so a cache still serving the previous copy is not mistaken for a
+// failure. --manifests-only checks the manifests alone and downloads no file (a rollout that only rewrote them).
 //
-//   node scripts/verifyFeed.ts <dir> <feed url>
+//   node scripts/verifyFeed.ts <dir> <feed url> [--manifests-only]
 
-const [dir, feedArg] = process.argv.slice(2)
+const args = process.argv.slice(2)
+const manifestsOnly = args.includes("--manifests-only")
+const [dir, feedArg, ...extra] = args.filter(arg => arg !== "--manifests-only")
 
-if (!dir || !feedArg) {
-	console.error("usage: node scripts/verifyFeed.ts <dir> <feed url>")
+if (!dir || !feedArg || extra.length > 0) {
+	console.error("usage: node scripts/verifyFeed.ts <dir> <feed url> [--manifests-only]")
 	process.exit(1)
 }
 
@@ -60,6 +63,15 @@ if (manifests.length === 0) {
 
 for (const manifest of manifests) {
 	const local = await readFile(path.join(dir, manifest), "utf8")
+	const feed = parseFeed(local, manifest)
+
+	try {
+		stagingPercentage(feed, manifest)
+	} catch (error) {
+		failures.push(error instanceof Error ? error.message : String(error))
+
+		continue
+	}
 
 	if (!(await remoteManifest(manifest, local))) {
 		failures.push(`${feedUrl}${manifest} does not match the released manifest`)
@@ -67,7 +79,11 @@ for (const manifest of manifests) {
 		continue
 	}
 
-	for (const file of parseFeed(local, manifest).files) {
+	if (manifestsOnly) {
+		continue
+	}
+
+	for (const file of feed.files) {
 		const response = await fetchFresh(file.url)
 
 		if (!response.ok || !response.body) {

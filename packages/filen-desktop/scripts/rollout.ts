@@ -1,0 +1,81 @@
+import { readdir, readFile, writeFile } from "node:fs/promises"
+import path from "node:path"
+// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
+import { parseFeed, rolloutRefusal, rolloutStaging, type Feed, type RolloutMode } from "./feed.ts"
+
+// Stages, pauses or rolls back the desktop update feed by rewriting stagingPercentage in local copies of the
+// manifests, which the upload leg then publishes as the feed's pointer. Refuses unless every local manifest is
+// <version> and the live feed serves <version> (percentage, pause) or a strictly newer version (rollback). pause writes
+// 0; percentage the given value; rollback the given value or, without one, no key. 100 always writes no key.
+//
+//   node scripts/rollout.ts <dir> <feed url> <percentage|pause|rollback> <version> [<0-100>]
+
+const usage = "usage: node scripts/rollout.ts <dir> <feed url> <percentage|pause|rollback> <version> [<0-100>]"
+const modes: readonly RolloutMode[] = ["percentage", "pause", "rollback"]
+const [dir, feedArg, modeArg, version, percentageArg, ...extra] = process.argv.slice(2)
+const mode = modes.find(candidate => candidate === modeArg)
+
+if (
+	!dir ||
+	!feedArg ||
+	!mode ||
+	!version ||
+	extra.length > 0 ||
+	(mode === "percentage" && percentageArg === undefined) ||
+	(mode === "pause" && percentageArg !== undefined)
+) {
+	console.error(usage)
+	process.exit(1)
+}
+
+function fail(message: string): never {
+	console.error(`::error::${message}`)
+	process.exit(1)
+}
+
+const feedUrl = feedArg.endsWith("/") ? feedArg : `${feedArg}/`
+const manifests = (await readdir(dir)).filter(name => /^latest.*\.yml$/.test(name)).sort()
+
+if (manifests.length === 0) {
+	fail(`no latest*.yml in ${dir}`)
+}
+
+let staging: number | null
+
+try {
+	staging = rolloutStaging(mode, parseStagingPercentage(percentageArg, "percentage") ?? undefined)
+} catch (error) {
+	fail(error instanceof Error ? error.message : String(error))
+}
+
+const texts = new Map<string, string>()
+const local: Feed[] = []
+const live: Feed[] = []
+
+for (const manifest of manifests) {
+	const text = await readFile(path.join(dir, manifest), "utf8")
+	const response = await fetch(new URL(encodeURIComponent(manifest), feedUrl), {
+		cache: "no-store",
+		headers: { "Cache-Control": "no-cache" }
+	}).catch((error: unknown) => fail(`${feedUrl}${manifest}: ${error instanceof Error ? error.message : String(error)}`))
+
+	if (!response.ok) {
+		fail(`${feedUrl}${manifest}: HTTP ${response.status}`)
+	}
+
+	texts.set(manifest, text)
+	local.push(parseFeed(text, manifest))
+	live.push(parseFeed(await response.text(), manifest))
+}
+
+const refusal = rolloutRefusal(mode, version, local, live)
+
+if (refusal !== null) {
+	fail(`${mode} ${version} refused: ${refusal}`)
+}
+
+for (const [manifest, text] of texts) {
+	await writeFile(path.join(dir, manifest), withStagingPercentage(text, staging))
+	console.log(`${manifest}: ${mode} ${version}, stagingPercentage ${staging === null ? "none (100 %)" : staging}`)
+}

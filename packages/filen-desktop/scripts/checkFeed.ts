@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
-import { feedManifests, hashFile, isFeedPlatform, parseFeed, type FeedPlatform } from "./feed.ts"
+import { feedManifests, hashFile, isFeedPlatform, parseFeed, stagingPercentage, type FeedPlatform } from "./feed.ts"
 
 // The feed contract the installed 3.x clients depend on, checked on one platform's release output before anything is
 // published. Every name here is frozen: the installed apps poll exactly these manifests and download exactly these
@@ -98,6 +98,12 @@ for (const [manifest, contract] of Object.entries(expected)) {
 
 	if ([...urls].sort().join() !== [...contract.files].sort().join()) {
 		failures.push(`${manifest}: files are [${urls.join(", ")}], expected [${contract.files.join(", ")}]`)
+	}
+
+	try {
+		stagingPercentage(feed, manifest)
+	} catch (error) {
+		failures.push(error instanceof Error ? error.message : String(error))
 	}
 
 	if (contract.first !== undefined && urls[0] !== contract.first) {

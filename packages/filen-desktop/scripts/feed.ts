@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
+// Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { parseStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
 // `files` list of flat maps. Only that shape is read, so anything else fails parsing instead of being skipped. Lines
@@ -198,4 +200,83 @@ export function rewriteFeed(
 	})
 
 	return { text: out.join("\n"), changed: [...changed] }
+}
+
+/** The manifest's top-level stagingPercentage: null when absent (100 %); a value outside 0-100 throws. */
+export function stagingPercentage(feed: Feed, manifest: string): number | null {
+	return parseStagingPercentage(feed.top.get("stagingPercentage"), manifest)
+}
+
+export type RolloutMode = "percentage" | "pause" | "rollback"
+
+const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/
+
+// Negative when a is older than b, compared numerically per part (4.0.9 is older than 4.0.10).
+function compareVersions(a: string, b: string): number {
+	const left = stableVersion.exec(a)
+	const right = stableVersion.exec(b)
+
+	if (!left || !right) {
+		return Number.NaN
+	}
+
+	for (let part = 1; part <= 3; part++) {
+		const difference = Number(left[part]) - Number(right[part])
+
+		if (difference !== 0) {
+			return difference
+		}
+	}
+
+	return 0
+}
+
+/**
+ * Why a rollout must not touch the feed, or null. Every local manifest must be `version`; the live copy of each must
+ * serve it (percentage, pause) or something strictly newer (rollback, which re-points to an older stored release).
+ */
+export function rolloutRefusal(mode: RolloutMode, version: string, local: readonly Feed[], live: readonly Feed[]): string | null {
+	if (!stableVersion.test(version)) {
+		return `${version} is not a stable X.Y.Z version`
+	}
+
+	if (local.length === 0 || local.length !== live.length) {
+		return `${local.length} local manifests but ${live.length} live ones`
+	}
+
+	for (const feed of local) {
+		const found = feed.top.get("version") ?? "missing"
+
+		if (found !== version) {
+			return `a local manifest is version ${found}, expected ${version}`
+		}
+	}
+
+	for (const feed of live) {
+		const served = feed.top.get("version") ?? "missing"
+
+		if (mode === "rollback" && !(compareVersions(version, served) < 0)) {
+			return `the live feed serves ${served}; a rollback needs a version older than it, got ${version}`
+		}
+
+		if (mode !== "rollback" && served !== version) {
+			return `the live feed serves ${served}, not ${version}`
+		}
+	}
+
+	return null
+}
+
+/**
+ * The stagingPercentage a rollout writes, null meaning no key: pause is 0, percentage the given value, rollback the
+ * given value or 100 %. 100 is always null, as a key of 100 excludes an install whose staging id maps to exactly 1.0.
+ */
+export function rolloutStaging(mode: RolloutMode, percentage: number | undefined): number | null {
+	const value = mode === "pause" ? 0 : (percentage ?? (mode === "rollback" ? 100 : undefined))
+
+	if (value === undefined) {
+		throw new Error("percentage needs a value from 0 to 100")
+	}
+
+	return value === 100 ? null : value
 }

@@ -1,5 +1,9 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
-import { parseFeed, rewriteFeed } from "../../scripts/feed.ts"
+import { parseFeed, rewriteFeed, rolloutRefusal, rolloutStaging, stagingPercentage } from "../../scripts/feed.ts"
 
 // The shape electron-builder 26 writes (js-yaml dump, two-space list indent, quoted ISO releaseDate), with the
 // minimumSystemVersion line scripts/dist.ts prepends to the Mac manifest.
@@ -177,5 +181,79 @@ describe("rewriteFeed", () => {
 
 	it("throws on a manifest it cannot parse", () => {
 		expect(() => rewriteFeed("version: 4.0.0\n", new Map())).toThrow("manifest: no files entries")
+	})
+})
+
+describe("stagingPercentage", () => {
+	it("stagingPercentage reads the parsed top-level key", () => {
+		expect(stagingPercentage(parseFeed(win, "latest.yml"), "latest.yml")).toBeNull()
+		expect(stagingPercentage(parseFeed(`stagingPercentage: 25\n${win}`, "latest.yml"), "latest.yml")).toBe(25)
+		expect(() => stagingPercentage(parseFeed(`stagingPercentage: 101\n${win}`, "latest.yml"), "latest.yml")).toThrow(
+			'latest.yml: stagingPercentage must be an integer from 0 to 100, got "101"'
+		)
+	})
+})
+
+describe("rolloutRefusal", () => {
+	const at = (version: string) => parseFeed(win.replace("version: 4.0.0", `version: ${version}`), "latest.yml")
+
+	it("refuses a version the live feed does not serve", () => {
+		for (const mode of ["percentage", "pause"] as const) {
+			expect(rolloutRefusal(mode, "4.0.1", [at("4.0.1")], [at("4.0.2")])).toMatch(/4\.0\.2/)
+		}
+	})
+
+	it("refuses manifests of another version", () => {
+		expect(rolloutRefusal("percentage", "4.0.1", [at("4.0.1"), at("4.0.0")], [at("4.0.1"), at("4.0.1")])).toMatch(/4\.0\.0/)
+		expect(rolloutRefusal("rollback", "4.0.1", [at("4.0.0")], [at("4.0.2")])).toMatch(/4\.0\.0/)
+	})
+
+	it("refuses a version that is not a stable release", () => {
+		expect(rolloutRefusal("percentage", "4.0.1-beta.1", [at("4.0.1-beta.1")], [at("4.0.1-beta.1")])).toMatch(/4\.0\.1-beta\.1/)
+	})
+
+	it("refuses without manifests or without a live copy of each", () => {
+		expect(rolloutRefusal("pause", "4.0.1", [], [])).not.toBeNull()
+		expect(rolloutRefusal("pause", "4.0.1", [at("4.0.1"), at("4.0.1")], [at("4.0.1")])).not.toBeNull()
+	})
+
+	it("100 percent writes no key", async () => {
+		expect(rolloutStaging("percentage", 100)).toBeNull()
+		expect(rolloutStaging("percentage", 50)).toBe(50)
+		expect(rolloutStaging("percentage", 0)).toBe(0)
+		expect(rolloutStaging("pause", undefined)).toBe(0)
+		expect(rolloutStaging("rollback", undefined)).toBeNull()
+		expect(rolloutStaging("rollback", 100)).toBeNull()
+		expect(rolloutStaging("rollback", 20)).toBe(20)
+
+		const dir = await mkdtemp(path.join(tmpdir(), "filen-rollout-"))
+
+		try {
+			const file = path.join(dir, "latest.yml")
+
+			await writeFile(file, `stagingPercentage: 10\n${win}`)
+			await writeFile(file, withStagingPercentage(await readFile(file, "utf8"), rolloutStaging("percentage", 100)))
+			expect(await readFile(file, "utf8")).toBe(win)
+
+			await writeFile(file, withStagingPercentage(await readFile(file, "utf8"), rolloutStaging("percentage", 50)))
+			expect((await readFile(file, "utf8")).split("\n").filter(line => line.startsWith("stagingPercentage:"))).toEqual([
+				"stagingPercentage: 50"
+			])
+		} finally {
+			await rm(dir, { recursive: true, force: true })
+		}
+	})
+
+	it("rollback accepts only an older version", () => {
+		expect(rolloutRefusal("rollback", "4.0.1", [at("4.0.1")], [at("4.0.2")])).toBeNull()
+		expect(rolloutRefusal("rollback", "4.0.2", [at("4.0.2")], [at("4.0.2")])).toMatch(/4\.0\.2/)
+		expect(rolloutRefusal("rollback", "4.0.3", [at("4.0.3")], [at("4.0.2")])).toMatch(/4\.0\.2/)
+		expect(rolloutRefusal("rollback", "4.0.9", [at("4.0.9")], [at("4.0.10")])).toBeNull()
+		expect(rolloutRefusal("rollback", "4.0.10", [at("4.0.10")], [at("4.0.9")])).toMatch(/4\.0\.9/)
+	})
+
+	it("returns null when they match", () => {
+		expect(rolloutRefusal("percentage", "4.0.1", [at("4.0.1")], [at("4.0.1")])).toBeNull()
+		expect(rolloutRefusal("pause", "4.0.1", [at("4.0.1"), at("4.0.1")], [at("4.0.1"), at("4.0.1")])).toBeNull()
 	})
 })
