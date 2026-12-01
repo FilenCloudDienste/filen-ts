@@ -301,6 +301,21 @@ describe("rolloutRefusal", () => {
 		expect(rolloutRefusal("pause", "4.0.1", [at("4.0.1"), at("4.0.1")], [at("4.0.1")])).not.toBeNull()
 	})
 
+	it("promotes only past an older live version or none", () => {
+		expect(rolloutRefusal("promote", "4.0.2", [at("4.0.2")], [at("4.0.1")])).toBeNull()
+		expect(rolloutRefusal("promote", "4.0.10", [at("4.0.10")], [at("4.0.9")])).toBeNull()
+		expect(rolloutRefusal("promote", "4.0.2", [at("4.0.2"), at("4.0.2")], [null, null])).toBeNull()
+		expect(rolloutRefusal("promote", "4.0.2", [at("4.0.2"), at("4.0.2")], [at("4.0.1"), null])).toBeNull()
+		expect(rolloutRefusal("promote", "4.0.2", [at("4.0.2")], [at("4.0.2")])).toMatch(/newer/)
+		expect(rolloutRefusal("promote", "4.0.1", [at("4.0.1")], [at("4.0.2")])).toMatch(/newer/)
+	})
+
+	it("refuses a missing live copy outside promote", () => {
+		for (const mode of ["percentage", "pause", "rollback"] as const) {
+			expect(rolloutRefusal(mode, "4.0.1", [at("4.0.1")], [null])).not.toBeNull()
+		}
+	})
+
 	it("100 percent writes no key", async () => {
 		expect(rolloutStaging("percentage", 100)).toBeNull()
 		expect(rolloutStaging("percentage", 50)).toBe(50)
@@ -309,6 +324,8 @@ describe("rolloutRefusal", () => {
 		expect(rolloutStaging("rollback", undefined)).toBeNull()
 		expect(rolloutStaging("rollback", 100)).toBeNull()
 		expect(rolloutStaging("rollback", 20)).toBe(20)
+		expect(rolloutStaging("promote", undefined)).toBeNull()
+		expect(rolloutStaging("promote", 20)).toBe(20)
 
 		const dir = await mkdtemp(path.join(tmpdir(), "filen-rollout-"))
 

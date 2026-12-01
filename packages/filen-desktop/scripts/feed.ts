@@ -261,15 +261,17 @@ export function stagingPercentage(feed: Feed, manifest: string): number | null {
 	return parseStagingPercentage(feed.top.get("stagingPercentage"), manifest)
 }
 
-export type RolloutMode = "percentage" | "pause" | "rollback"
+export type RolloutMode = "percentage" | "pause" | "rollback" | "promote"
 
 const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/
 
 /**
  * Why a rollout must not touch the feed, or null. Every local manifest must be `version`; the live copy of each must
- * serve it (percentage, pause) or something strictly newer (rollback, which re-points to an older stored release).
+ * serve it (percentage, pause), something strictly newer (rollback, which re-points to an older stored release) or
+ * something strictly older (promote, which points to a newer stored release). A null live copy is one the feed does not
+ * serve; only promote accepts it, as the feed has no pointer yet or the live version lacks that manifest.
  */
-export function rolloutRefusal(mode: RolloutMode, version: string, local: readonly Feed[], live: readonly Feed[]): string | null {
+export function rolloutRefusal(mode: RolloutMode, version: string, local: readonly Feed[], live: readonly (Feed | null)[]): string | null {
 	if (!stableVersion.test(version)) {
 		return `${version} is not a stable X.Y.Z version`
 	}
@@ -291,7 +293,23 @@ export function rolloutRefusal(mode: RolloutMode, version: string, local: readon
 	}
 
 	for (const feed of live) {
+		if (feed === null) {
+			if (mode !== "promote") {
+				return "the live feed does not serve every manifest"
+			}
+
+			continue
+		}
+
 		const served = feed.top.get("version") ?? "missing"
+
+		if (mode === "promote") {
+			if (!(compareStableVersions(served, version) < 0)) {
+				return `the live feed serves ${served}; a promote needs a version newer than it, got ${version}`
+			}
+
+			continue
+		}
 
 		if (mode === "rollback" && !(compareStableVersions(version, served) < 0)) {
 			return `the live feed serves ${served}; a rollback needs a version older than it, got ${version}`
@@ -319,7 +337,7 @@ export function sameApartFromStaging(localText: string, liveText: string, versio
  * given value or 100 %, in canonical form.
  */
 export function rolloutStaging(mode: RolloutMode, percentage: number | undefined): number | null {
-	const value = mode === "pause" ? 0 : (percentage ?? (mode === "rollback" ? 100 : undefined))
+	const value = mode === "pause" ? 0 : (percentage ?? (mode === "rollback" || mode === "promote" ? 100 : undefined))
 
 	if (value === undefined) {
 		throw new Error("percentage needs a value from 0 to 100")

@@ -11,7 +11,7 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 //
 //   node scripts/uploadPlan.ts files <dir> <version>
 //     One "<file>\t<key>\t<content type>" line per object, artifacts before manifests.
-//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback]
+//   node scripts/uploadPlan.ts pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback | --promote]
 //     The pointer to write last, from the manifests' version and stagingPercentage, checked against the live pointer
 //     in <file> (empty: none). --stored (full mode only) says <version> is already on R2. In full mode, printing
 //     nothing:
@@ -20,11 +20,12 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 //           the pointer.
 //       11  a newer version is live: upload the version's objects and leave the pointer.
 //     A stored version with no live pointer is uploaded again and pointed at, as a run that failed before its pointer.
+//     --manifests-only needs <version> live; --rollback a newer live version; --promote an older one or none.
 //
 // Every refusal exits 1 with an ::error:: line.
 
 const usage =
-	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--manifests-only | --rollback]"
+	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored | --manifests-only | --rollback | --promote]"
 const ALREADY_LIVE = 10
 const OLDER_THAN_LIVE = 11
 const STORED_NOT_LIVE = 12
@@ -147,7 +148,8 @@ const { values, positionals } = attempt(() =>
 			live: { type: "string" },
 			stored: { type: "boolean", default: false },
 			"manifests-only": { type: "boolean", default: false },
-			rollback: { type: "boolean", default: false }
+			rollback: { type: "boolean", default: false },
+			promote: { type: "boolean", default: false }
 		}
 	})
 )
@@ -162,7 +164,7 @@ if (!isStableVersion(version)) {
 }
 
 if (command === "files") {
-	if (values.live !== undefined || values.stored || values["manifests-only"] || values.rollback) {
+	if (values.live !== undefined || values.stored || values["manifests-only"] || values.rollback || values.promote) {
 		fail(usage)
 	}
 
@@ -170,7 +172,10 @@ if (command === "files") {
 
 	process.stdout.write(plan.map(({ file, key, contentType }) => `${file}\t${key}\t${contentType}\n`).join(""))
 } else if (command === "pointer") {
-	if (values.live === undefined || [values.stored, values["manifests-only"], values.rollback].filter(Boolean).length > 1) {
+	if (
+		values.live === undefined ||
+		[values.stored, values["manifests-only"], values.rollback, values.promote].filter(Boolean).length > 1
+	) {
 		fail(usage)
 	}
 
@@ -188,6 +193,15 @@ if (command === "files") {
 
 		if (current === version) {
 			fail(`${version} is already live; nothing to roll back to`)
+		}
+
+		if (!(compareStableVersions(current, version) > 0)) {
+			fail(`rollback needs a live version newer than ${version}; live: ${current}`)
+		}
+	} else if (values.promote) {
+		// Points a stored release past the live one, as when a release run stopped before writing its pointer.
+		if (current !== null && !(compareStableVersions(current, version) < 0)) {
+			fail(`promote needs a live version older than ${version}; live: ${current}`)
 		}
 	} else if (current === version) {
 		process.exit(ALREADY_LIVE)

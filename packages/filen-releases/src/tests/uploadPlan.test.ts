@@ -298,10 +298,57 @@ describe("uploadPlan pointer", () => {
 		expect(result.stdout).toBe("")
 	})
 
+	it("rollback refuses a live version older than the target", () => {
+		release()
+
+		const result = pointer('{"version":"4.0.0"}\n', "--rollback")
+
+		expect(result.status).toBe(1)
+		expect(result.stdout).toBe("")
+		expect(result.stderr).toContain("::error::rollback needs a live version newer than 4.0.1")
+	})
+
 	it("rollback refuses without a live pointer", () => {
 		release()
 
 		expect(pointer("", "--rollback").status).toBe(1)
+	})
+
+	it("promote points at a version newer than the live one", () => {
+		release({}, { win: 30, mac: 30 })
+
+		const result = pointer('{"version":"4.0.0"}\n', "--promote")
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1","stagingPercentage":30}\n')
+	})
+
+	it("promote points the feed when no pointer exists", () => {
+		release()
+
+		const result = pointer("", "--promote")
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe('{"version":"4.0.1"}\n')
+	})
+
+	it("promote refuses the live version and an older one", () => {
+		release()
+
+		for (const live of ['{"version":"4.0.1"}\n', '{"version":"4.0.10"}\n']) {
+			const result = pointer(live, "--promote")
+
+			expect(result.status).toBe(1)
+			expect(result.stdout).toBe("")
+			expect(result.stderr).toContain("::error::")
+		}
+	})
+
+	it("refuses promote with another mode", () => {
+		release()
+
+		expect(pointer('{"version":"4.0.0"}\n', "--promote", "--rollback").status).toBe(1)
+		expect(pointer('{"version":"4.0.0"}\n', "--promote", "--stored").status).toBe(1)
 	})
 
 	it("refuses both modes at once", () => {

@@ -49,11 +49,15 @@ CI runs all four. A tag `filen-releases@<version>` matching `package.json`'s `ve
 
 ## Rollback
 
-Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and not be the live one. The pointer then names it, with the staging its GitHub-release manifests carry. It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
+Dispatch `rollout-desktop.yml` with `mode: rollback` and the older `version`. The version must be stable, exist on R2 and be older than the live one. The pointer then names it, with the staging its GitHub-release manifests carry. It is visible within 30 s per isolate. Clients already on the newer version do not downgrade (electron-updater never does without `allowDowngrade`); the rollback stops further installs of the bad version.
+
+## Promote
+
+Dispatch `rollout-desktop.yml` with `mode: promote` and a newer `version`. The version must be stable, exist on R2 and be newer than the live one, or no pointer may exist yet. The pointer then names it, with the given percentage or, without one, the staging its GitHub-release manifests carry. This finishes a release run that stopped after uploading its files but before writing the pointer.
 
 ## Re-run recovery
 
-A desktop release re-run whose version is already live on R2 leaves R2 as it is, verifies the served feed and finishes the GitHub release.
+A desktop release re-run whose version is already on R2 (`desktop/releases/<version>/latest.yml` exists) uploads nothing and never moves the pointer, so a rollout's staging or a rollback survives it. It reads the version's own stored copies back (or the served feed when it does write the pointer) and finishes the GitHub release, marked Latest only when the pointer names it. A run that stopped before its pointer write is finished with `mode: promote`.
 
 ## Legacy 3.x feed
 

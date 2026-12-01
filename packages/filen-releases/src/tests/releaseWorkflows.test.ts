@@ -152,6 +152,22 @@ describe("rollout-desktop.yml", () => {
 		expect(rollout[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}"')
 	})
 
+	it("offers every rollout mode and maps rollback and promote to their seam flags", () => {
+		const options = /options:\n((?: {10}- \S+\n)+)/.exec(text)?.[1] ?? ""
+
+		expect(
+			options
+				.split("\n")
+				.map(line => line.replace("- ", "").trim())
+				.filter(Boolean)
+		).toEqual(["percentage", "pause", "rollback", "promote"])
+
+		const { body } = seamStep(text)
+
+		expect(body).toContain('if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then')
+		expect(body).toContain('flag="--${MODE}"')
+	})
+
 	it("checks only the manifests after rewriting the pointer", () => {
 		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}" --manifests-only')
 	})
@@ -167,6 +183,11 @@ describe("uploadFeed.sh", () => {
 		expect(files).toBeGreaterThan(pointer)
 		expect(write).toBeGreaterThan(files)
 		expect(seam.lastIndexOf("s3://")).toBe(write + 1)
+	})
+
+	it("accepts the rollout flags", () => {
+		expect(seam).toContain('usage="usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]"')
+		expect(seam).toContain('--promote) mode="promote" ;;')
 	})
 
 	it("requires the R2 environment", () => {

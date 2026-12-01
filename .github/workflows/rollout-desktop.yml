@@ -1,4 +1,4 @@
-# Stages, pauses or rolls back the published desktop update feed by rewriting only the R2 pointer
+# Stages, pauses, rolls back or promotes the published desktop update feed by rewriting only the R2 pointer
 # (desktop/current.json): no GitHub release asset changes and no manifest or artifact upload. Every mode takes the
 # version's manifests from its GitHub release, lets scripts/rollout.ts check them against the live feed and write the
 # new stagingPercentage into local copies, publishes the pointer through scripts/uploadFeed.sh and reads the served
@@ -14,6 +14,10 @@
 #               manifests carry, as every release ships at 100). Installs already on a newer version do not downgrade
 #               (electron-updater's allowDowngrade is false); the rollback stops further adoption of the bad version
 #               and offers the older one to installs below it.
+#   promote     Points the feed to a newer stable version stored on R2 than the live one, or to any stored version
+#               when no pointer exists yet, with the given percentage or, without one, 100. It finishes a release run
+#               that stopped after uploading its files but before writing the pointer: a re-run of that release
+#               uploads nothing and never moves the pointer.
 #
 # Secrets (names only; values live in the repository or organization settings): R2_ACCESS_KEY_ID,
 # R2_SECRET_ACCESS_KEY and CLOUDFLARE_ACCOUNT_ID, the R2 API token (S3 access key pair) allowed to write the releases
@@ -26,19 +30,20 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: percentage stages the live version, pause writes 0, rollback re-points to an older version on R2
+        description: percentage stages the live version, pause writes 0, rollback and promote re-point to an older or newer version on R2
         type: choice
         options:
           - percentage
           - pause
           - rollback
+          - promote
         required: true
       version:
-        description: Version (x.y.z); the live one for percentage and pause, an older one stored on R2 for rollback
+        description: Version (x.y.z); the live one for percentage and pause, one stored on R2 for rollback (older) and promote (newer)
         type: string
         required: true
       percentage:
-        description: 0-100; required for percentage, ignored for pause, optional for rollback
+        description: 0-100; required for percentage, ignored for pause, optional for rollback and promote
         type: string
         required: false
 
@@ -124,7 +129,8 @@ jobs:
       - name: Download the version's manifests
         run: gh release download "filen-desktop@${VERSION}" --pattern 'latest*.yml' --dir manifests
       # Refuses unless the live feed allows the mode (percentage and pause: the version is live and the manifests match
-      # it; rollback: the live version is newer), then writes the new stagingPercentage into the local copies.
+      # it; rollback: the live version is newer; promote: the live version is older, or the feed serves none), then
+      # writes the new stagingPercentage into the local copies.
       - name: Rewrite the staging in the manifests
         run: |
           set -euo pipefail
@@ -140,8 +146,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          if [ "${MODE}" = "rollback" ]; then
-            flag=--rollback
+          if [ "${MODE}" = "rollback" ] || [ "${MODE}" = "promote" ]; then
+            flag="--${MODE}"
           else
             flag=--manifests-only
           fi

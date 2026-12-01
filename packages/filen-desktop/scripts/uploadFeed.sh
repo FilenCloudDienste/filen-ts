@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The one upload seam of the desktop update feed. Both release-desktop.yml and rollout-desktop.yml publish through it.
 #
-# Usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback]. The two flags are mutually exclusive.
+# Usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]. The flags are mutually exclusive.
 #
 # Inputs:
 #   <dir> holds one version's artifacts, its latest*.yml and SHA256SUMS (full mode), or only its latest*.yml
-#   (--manifests-only and --rollback). The manifests carry the desired stagingPercentage; an absent key means 100.
+#   (--manifests-only, --rollback and --promote). The manifests carry the desired stagingPercentage; an absent key means 100.
 #
 # Up front the script refuses when any manifest's version differs from <version>. It checks with grep/sed, so no Node
 # is needed.
@@ -23,7 +23,10 @@
 #   and stagingPercentage of the manifests in <dir>. <version> must already be live.
 #   --rollback (the rollout workflow's rollback mode): rewrite only the pointer, to <version>, with the manifests'
 #   stagingPercentage. The R2 leg first checks that desktop/releases/<version>/ exists on R2 and is not already the
-#   live version; otherwise it refuses with exit 1. Nothing else is uploaded or changed.
+#   live version, and that the live version is newer; otherwise it refuses with exit 1. Nothing else is uploaded or
+#   changed.
+#   --promote (the rollout workflow's promote mode): as --rollback, but the live version must be older, or there must
+#   be no pointer. It finishes a release run that stopped before its pointer write, which a re-run never moves.
 #   The release Worker serves each manifest byte-identical to <dir> by injecting stagingPercentage with
 #   withStagingPercentage.
 #
@@ -41,7 +44,7 @@
 # format, sorted by name).
 set -euo pipefail
 
-usage="usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback]"
+usage="usage: uploadFeed.sh <dir> <version> [--manifests-only | --rollback | --promote]"
 
 fail() {
 	echo "::error::$1" >&2
@@ -60,6 +63,7 @@ if [ "$#" -eq 3 ]; then
 	case "$3" in
 		--manifests-only) mode="manifests-only" ;;
 		--rollback) mode="rollback" ;;
+		--promote) mode="promote" ;;
 		*) fail "${usage}" ;;
 	esac
 fi
@@ -161,8 +165,8 @@ upload_r2() {
 			fi
 			;;
 		manifests-only) mode_flag=(--manifests-only) ;;
-		rollback)
-			mode_flag=(--rollback)
+		rollback | promote)
+			mode_flag=("--${mode}")
 
 			if ! stored; then
 				fail "${version} is not on R2"
