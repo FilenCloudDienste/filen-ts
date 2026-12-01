@@ -34,6 +34,7 @@ import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { MiddleEllipsis } from "@/components/middleEllipsis"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
+import { translatePair } from "@/lib/i18n/translatePair"
 
 type Line = JobReportLine<ErrorDTO>
 
@@ -187,7 +188,7 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 			<DialogHeader>
 				<DialogTitle>{t("archiveReportTitle")}</DialogTitle>
 				<DialogDescription>
-					{tTransfers(title.key, { ...title.values, defaultValue: "" })}
+					{translatePair(tTransfers, title.key, title.values)}
 					{summary === null ? null : (
 						<>
 							<br />

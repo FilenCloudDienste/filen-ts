@@ -9,6 +9,7 @@ import {
 } from "@/features/settings/lib/eventModel"
 import type { EventEntry } from "@/features/settings/lib/eventsPagination"
 import { middleEllipsis } from "@/lib/middleEllipsis"
+import { translatePair } from "@/lib/i18n/translatePair"
 
 export const EVENT_ROW_HEIGHT = 60
 export const DAY_HEADER_HEIGHT = 32
@@ -181,9 +182,7 @@ export function eventTitleSegments(description: EventDescription, t: TFunction<"
 		return [{ text: description.title, strong: false }]
 	}
 
-	// A key picked at run time with the values built for it: t() cannot pair the two unions, so the default (never
-	// used: every key ships in English, the fallback) lets the pair through as the event model built it.
-	return t(description.titleKey, { ...values, defaultValue: "" })
+	return translatePair(t, description.titleKey, values)
 		.split(MARK)
 		.flatMap((part, i): TitleSegment[] => {
 			if (i % 2 === 0) {

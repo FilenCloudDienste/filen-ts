@@ -15,6 +15,7 @@ import { fileIconKey, type FileIconKey } from "@/features/drive/lib/icon.logic"
 import type { EventEntry } from "@/features/settings/lib/eventsPagination"
 import type { DriveKey, EventsKey } from "@/lib/i18n"
 import { MISLEADING_CHARACTER } from "@/lib/sdk/archiveListing"
+import { translatePair } from "@/lib/i18n/translatePair"
 
 // The pure model behind Settings → Events: what each event is (category, sentence, tone, icon), the
 // row's second line, search text, day grouping, new-device detection and the security summary. Every
@@ -768,9 +769,7 @@ export function describeEvent(entry: EventEntry, ctx: EventModelContext): EventD
 		tone: kindTone(entry.type === "ok" ? entry.event.kind.type : knownKindType(entry.raw.type)),
 		titleKey: parts.titleKey,
 		values: parts.values,
-		// Spread: an interface carries no index signature for t's options. The key is picked at run time with its values,
-		// which t() cannot pair; the default (never used: every key ships in English, the fallback) lets the pair through.
-		title: ctx.t(parts.titleKey, { ...parts.values, defaultValue: "" }),
+		title: translatePair(ctx.t, parts.titleKey, parts.values),
 		device,
 		deviceLabel: label,
 		secondary
