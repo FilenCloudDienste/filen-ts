@@ -121,10 +121,10 @@ function JobReportBody({ job, onClose }: { job: DriveJob; onClose: () => void })
 	const { t: tTransfers } = useTranslation("transfers")
 	const navigate = useNavigate()
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
-	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
-	// would rebuild it, and the key function with it (re-laying every row), on every render.
-	const sections = useMemo(() => reportSections(job), [job])
+	const sections = reportSections(job)
 	const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => defaultCollapsedSections(sections))
+	// Memoized by hand: the key and size functions capture it, which holds it mutable across the hook call, so the
+	// compiler would rebuild it, and the key function with it (laying out every row again), on every render.
 	const lines = useMemo(() => flattenReportSections(sections, collapsed), [sections, collapsed])
 	const list = useVirtualList({
 		count: lines.length,

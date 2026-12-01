@@ -97,7 +97,7 @@ export function ContactSectionsList({
 }: ContactSectionsListProps) {
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	// Memoized by hand: the key and size functions capture it, which holds it mutable across the hook call, so the
-	// compiler would rebuild it, and those functions with it (re-laying every row), on every render.
+	// compiler would rebuild it, and those functions with it (laying out every row again), on every render.
 	const { items, layouts } = useMemo(() => flatSections(sections), [sections])
 	const activeIndexes = sections.map(view => activeIndexFor(view.section.key, view.uuids))
 	// The cursor rows, as a string: the range function changes with them and nothing else.

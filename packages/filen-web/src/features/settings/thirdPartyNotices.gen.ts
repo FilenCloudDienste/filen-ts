@@ -7,7 +7,7 @@
 // with the package; its SPDX id and repository are given instead rather than borrowing another package's
 // copyright. More than one entry means the declared license is a conjunction — every text applies.
 //
-// npm:  pnpm licenses list --json --prod --no-optional --filter @filen/web... (670 name@version packages)
+// npm:  pnpm licenses list --json --prod --no-optional --filter @filen/web... (669 name@version packages)
 // rust: filen-rs @ filen-js@0.5.41 (882 crates)  [resolved via: --filen-rs]
 // vendored: FFmpeg 9.0.2, Emscripten 7.0.0-git, musl 1.2.6 (src/vendor/ffmpeg-decoders/manifest.json)
 //   FFmpeg (AAC encoder) n9.1-dev-2902-g60a2818f76d, Emscripten 4.0.21, musl as bundled with Emscripten 4.0.21 (@mediabunny/aac-encoder README provenance)

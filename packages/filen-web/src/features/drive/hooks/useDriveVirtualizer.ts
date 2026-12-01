@@ -54,7 +54,7 @@ export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode,
 		paddingStart: pendingHeight,
 		overscan: LIST_OVERSCAN,
 		// By row, not uuid: the Shared by me root lists one item once per receiver. The compiler keeps this function
-		// until the items change; a new one makes the engine re-lay every row.
+		// until the items change; a new one makes the engine lay out every row again.
 		getItemKey: index => {
 			const item = items[index]
 

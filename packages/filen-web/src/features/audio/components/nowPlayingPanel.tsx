@@ -97,7 +97,9 @@ function QueueList({
 		getScrollElement: () => listRef.current,
 		estimateSize: () => rowHeight,
 		overscan: ROW_OVERSCAN,
-		initialRect: { width: 0, height: INITIAL_VIEWPORT_HEIGHT }
+		initialRect: { width: 0, height: INITIAL_VIEWPORT_HEIGHT },
+		// The pointer type can change under a hybrid device: the rows are laid again at the new height.
+		sizeKey: rowHeight
 	})
 	const virtualRows = list.virtualItems
 	const firstRow = virtualRows.at(0)
@@ -109,11 +111,6 @@ function QueueList({
 			list.handle.scrollToIndex(openIndex, { align: "center" })
 		}
 	}, [openIndex, list.handle])
-
-	// The pointer type can change under a hybrid device: re-lay the rows at the new height.
-	useEffect(() => {
-		list.handle.measure()
-	}, [rowHeight, list.handle])
 
 	return (
 		<ul

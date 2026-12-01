@@ -145,8 +145,8 @@ describe("React Compiler coverage", () => {
 		}
 	})
 
-	// A new key function makes the engine re-lay every row: the list's is kept until the items change, and the thumbnail
-	// ranker (read as a slot frees) keeps its identity across scrolls.
+	// A new key function makes the engine lay out every row again: the list's is kept until the items change, and the
+	// thumbnail ranker (read as a slot frees) keeps its identity across scrolls.
 	it("compiles useDriveVirtualizer, keeping its key function and thumbnail ranker across renders", () => {
 		const { events, code } = compileWithCode("src/features/drive/hooks/useDriveVirtualizer.ts")
 
@@ -342,6 +342,22 @@ describe("React Compiler coverage", () => {
 				true
 			)
 		}
+	})
+
+	// The entry store keeps its identity while an archive streams in, and in search mode the rows view does too: the
+	// rows' reads of the store must be memoized on the snapshot, new with every notification, or a search hit keeps a
+	// directory's old child count or date.
+	it("memoizes the archive list's rows on the listing snapshot, not on its mutable store", () => {
+		const { events, code } = compileWithCode("src/features/archive/components/archiveEntryList.tsx")
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+
+		const lines = compiledBodyLines(code, "ArchiveEntryList", ["entryOf(snapshot"])
+		const rowsAt = lines.findIndex(line => line.includes("entryOf(snapshot"))
+		const guard = lines.slice(0, rowsAt).findLast(line => /^\s*if \(\$\[\d+\] !==/.test(line)) ?? ""
+
+		expect(guard).toMatch(/\$\[\d+\] !== snapshot\b/)
+		expect(lines.some(line => /\bstore\.(size|modified|dirModified|childDirs|dirPath)\(/.test(line))).toBe(false)
 	})
 
 	it("compiles the Offline section's listbox, its rows layer and rows", () => {
@@ -580,6 +596,16 @@ describe("React Compiler coverage", () => {
 		}
 
 		expect(unguardedCalls(code, "DirectoryTree", ["flattenDirectoryTree(", "openTreeParents(", "treeLevels("])).toEqual([])
+	})
+
+	// Sizes that change with the count unchanged reach the engine only through sizeKey (the engine reads a new size
+	// function only when it lays the rows out again for another reason).
+	it.each([
+		["src/features/preview/components/docxNavigationPane.tsx", "PagesTab", "sizeKey: layout"],
+		["src/features/transfers/screens/transfers.tsx", "TransfersList", "sizeKey: secondHeading"],
+		["src/features/audio/components/nowPlayingPanel.tsx", "QueueList", "sizeKey: rowHeight"]
+	])("has %s's %s size its rows again when their sizes change", (file, fnName, option) => {
+		expect(compiledBodyLines(compileWithCode(file).code, fnName, [option]).length).toBeGreaterThan(0)
 	})
 
 	it("compiles DriveSidebar, so non-drive navigations skip the mounted directory tree", () => {
@@ -1004,8 +1030,9 @@ describe("React Compiler coverage of virtualized lists", () => {
 		expect(compile(path).filter(event => event.kind !== "CompileSuccess")).toEqual([])
 	})
 
-	// A new key, size or range function makes the engine re-lay or re-range every row: each one passed to
-	// useVirtualList must come from a memo slot, not be written inline into the call on every render.
+	// A new key function makes the engine lay out every row again and a new range function makes it work out the
+	// range again; a size or measure function built anew is wasted, and a sign of a captured value left unmemoized.
+	// Each one passed to useVirtualList must come from a memo slot, not be written inline into the call every render.
 	it.each(hosts)("keeps %s's row functions across renders", { timeout: 60_000 }, path => {
 		const lines = compileWithCode(path).code.split("\n")
 		// Functions a compiled body builds outside any memo block, so anew on every render.

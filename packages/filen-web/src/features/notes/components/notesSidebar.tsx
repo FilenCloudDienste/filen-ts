@@ -1146,7 +1146,7 @@ function NotesSidebarList({
 		}
 
 		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-		focusWhenMounted(() => rowStop(list, result.index), 3)
+		focusWhenMounted(list, () => rowStop(list, result.index), 3)
 	}
 
 	if (fallback !== null) {

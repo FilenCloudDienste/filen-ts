@@ -92,7 +92,7 @@ export function DicomTagTree({
 	}, [])
 
 	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
-	// would rebuild it, and the key function with it (re-laying every row), on every render.
+	// would rebuild it, and the key function with it (laying out every row again), on every render.
 	const rows = useMemo(() => visibleRows(levels, expanded, []), [levels, expanded])
 	const list = useVirtualList({
 		count: rows.length,

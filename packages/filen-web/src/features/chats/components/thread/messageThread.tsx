@@ -543,7 +543,7 @@ function ThreadList({
 			list.handle.scrollToIndex(index, { align: "auto" })
 		}
 
-		focusWhenMounted(target, FOCUS_ATTEMPTS - 1)
+		focusWhenMounted(list.handle, target, FOCUS_ATTEMPTS - 1)
 	}
 
 	// ↑/↓ on a focused message move to the next message, the list's own cursor keys (drive's listbox convention: not

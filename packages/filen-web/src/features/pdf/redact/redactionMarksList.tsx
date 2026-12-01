@@ -133,7 +133,7 @@ function MarkRows({
 		}
 
 		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-		focusWhenMounted(() => removeButton(index), 3)
+		focusWhenMounted(list.handle, () => removeButton(index), 3)
 	})
 
 	return (

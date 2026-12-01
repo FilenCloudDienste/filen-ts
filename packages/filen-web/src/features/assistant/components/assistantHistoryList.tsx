@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type ReactNode } from "react"
+import type { CSSProperties, ReactNode } from "react"
 import { useVirtualList } from "@/lib/virtualList"
 import type { ConversationMeta, HistoryGroup } from "@/features/assistant/store/history.logic"
 
@@ -54,9 +54,7 @@ export function AssistantHistoryList({
 	// A row's <li>, placed by `style` (absolute, in its list).
 	renderRow: (meta: ConversationMeta, style: CSSProperties) => ReactNode
 }) {
-	// Memoized by hand: the key and size functions capture it, which holds it mutable across the hook call, so the
-	// compiler would rebuild it, and those functions with it (re-laying every row), on every render.
-	const { items, layouts } = useMemo(() => flatGroups(groups), [groups])
+	const { items, layouts } = flatGroups(groups)
 	const list = useVirtualList({
 		count: items.length,
 		getScrollElement: () => scrollElement,

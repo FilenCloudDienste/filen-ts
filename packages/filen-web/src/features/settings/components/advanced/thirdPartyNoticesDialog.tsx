@@ -66,7 +66,7 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const payload = useThirdPartyNotices(open)
 	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
-	// would rebuild it, and the key function with it (re-laying every row), on every render.
+	// would rebuild it, and the key function with it (laying out every row again), on every render.
 	const notices = useMemo(() => filterThirdPartyNotices(payload.notices, query), [payload.notices, query])
 	const repositoryHref = noticeRepositoryHref(selected?.repository ?? null)
 	const list = useVirtualList({

@@ -51,6 +51,18 @@ export function resolveCursorIndex(targetUuid: string | null, uuids: readonly st
 	return clampListboxIndex(fallbackIndex, uuids.length)
 }
 
+// A roving cursor tracked by id with its last index (for resolveCursorIndex once that item is gone).
+export interface TrackedCursor {
+	readonly id: string | null
+	readonly index: number
+}
+
+// The cursor moved to `id` at `index`: the previous object when it is already there, so a state update with it (a
+// focus event inside the cursor's own row) renders nothing.
+export function movedCursor(previous: TrackedCursor, id: string | null, index: number): TrackedCursor {
+	return previous.id === id && previous.index === index ? previous : { id, index }
+}
+
 // The plain-Arrow/Home/End cursor target for one key press, or null for a key this listbox does not
 // move on. `step` is how far a vertical arrow jumps (1 in a single-column list, `columns` in a grid);
 // `horizontal` enables Left/Right, which a single-column list has no axis for. The result is raw —

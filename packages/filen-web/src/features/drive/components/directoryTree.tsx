@@ -209,7 +209,8 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 	const focusedIndex = focusKey === null ? -1 : (flat.indexByUuid.get(focusKey) ?? -1)
 	const tabStop = focusedIndex !== -1 ? focusedIndex : activeIndex !== -1 ? activeIndex : rows[0]?.kind === "node" ? 0 : -1
 
-	// Measured again whenever anything in the scroll area changes size, which moves the tree's top.
+	// Measured again whenever anything in the scroll area changes size or a section comes or goes, which moves the
+	// tree's top.
 	useLayoutEffect(() => {
 		if (scrollElement === null || treeElement === null) {
 			return
@@ -228,14 +229,30 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 			return
 		}
 
-		const observer = new ResizeObserver(measure)
+		const sizes = new ResizeObserver(measure)
 
 		for (const child of scroller.children) {
-			observer.observe(child)
+			sizes.observe(child)
 		}
 
+		// A section mounted later is watched from then on; one added or removed above the tree moves it at once.
+		const sections = new MutationObserver(records => {
+			for (const record of records) {
+				for (const node of record.addedNodes) {
+					if (node instanceof Element) {
+						sizes.observe(node)
+					}
+				}
+			}
+
+			measure()
+		})
+
+		sections.observe(scroller, { childList: true })
+
 		return () => {
-			observer.disconnect()
+			sizes.disconnect()
+			sections.disconnect()
 		}
 	}, [scrollElement, treeElement])
 
@@ -282,7 +299,7 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 
 		setFocusKey(row.key)
 		virtualList.handle.scrollToIndex(index)
-		focusWhenMounted(() => list.querySelector<HTMLElement>(`[role="treeitem"][data-index="${String(index)}"]`), FOCUS_FRAMES)
+		focusWhenMounted(list, () => list.querySelector<HTMLElement>(`[role="treeitem"][data-index="${String(index)}"]`), FOCUS_FRAMES)
 	}
 
 	function runAction(list: HTMLElement, action: TreeKeyAction): void {

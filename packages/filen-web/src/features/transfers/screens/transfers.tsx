@@ -40,7 +40,7 @@ import {
 } from "@/features/transfers/lib/rowKeys.logic"
 import { showJobToast } from "@/features/transfers/lib/jobToast"
 import { useIsOnline } from "@/lib/useIsOnline"
-import { clampListboxIndex, listboxKeyTarget, resolveCursorIndex } from "@/features/drive/lib/listbox"
+import { clampListboxIndex, listboxKeyTarget, movedCursor, resolveCursorIndex, type TrackedCursor } from "@/features/drive/lib/listbox"
 import { hasCommandModifier } from "@/lib/rowKeys"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { TransferRow } from "@/features/transfers/components/transferRow"
@@ -388,8 +388,8 @@ function TransfersList({
 		count += 1 + section.end - section.start
 	}
 
-	// The run opens with a heading; the finished section's comes after the active rows, when both show. A number, so
-	// the size function changes only when the sections do (a new one re-lays every row).
+	// The run opens with a heading; the finished section's comes after the active rows, when both show. A transfer
+	// moving between the sections moves that heading with the count unchanged, so the rows are sized again then.
 	const secondHeading = headings[1] ?? -1
 
 	useGroupMoves(scrollRef)
@@ -398,6 +398,7 @@ function TransfersList({
 		count,
 		getScrollElement: () => scrollElement,
 		estimateSize: index => (index === 0 || index === secondHeading ? SECTION_HEADING_HEIGHT : ROW_STRIDE),
+		sizeKey: secondHeading,
 		overscan: LIST_OVERSCAN
 	})
 	const virtualItems = virtualList.virtualItems
@@ -424,7 +425,7 @@ function TransfersList({
 
 	// Roving cursor: the one row in the Tab order, tracked by id so a row settling (and moving to the finished
 	// section) keeps it, and by its last index for when that row is removed.
-	const [cursor, setCursor] = useState<{ id: string | null; index: number }>({ id: null, index: 0 })
+	const [cursor, setCursor] = useState<TrackedCursor>({ id: null, index: 0 })
 	const cursorIndex = resolveCursorIndex(cursor.id, rowIds, cursor.index)
 	const tabStopId = rowIds[cursorIndex]
 	// A row the cursor moved to that the virtualizer has yet to mount, focused once it has.
@@ -454,7 +455,7 @@ function TransfersList({
 			return
 		}
 
-		setCursor({ id, index })
+		setCursor(previous => movedCursor(previous, id, index))
 		pendingFocusRef.current = id
 		virtualList.handle.scrollToIndex(rowRunIndex[index] ?? 0)
 		focusPending()
@@ -481,7 +482,7 @@ function TransfersList({
 		const index = id === null ? -1 : rowIds.indexOf(id)
 
 		if (id !== null && index !== -1) {
-			setCursor({ id, index })
+			setCursor(previous => movedCursor(previous, id, index))
 		}
 	}
 
@@ -524,7 +525,7 @@ function TransfersList({
 				const neighbour = rowIds[index + 1] ?? rowIds[index - 1]
 
 				pendingFocusRef.current = neighbour ?? null
-				setCursor({ id: neighbour ?? null, index })
+				setCursor(previous => movedCursor(previous, neighbour ?? null, index))
 				useTransfersStore.getState().remove(row.transfer.id)
 				pruneSettledDriveJobs()
 			}

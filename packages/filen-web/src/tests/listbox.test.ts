@@ -9,6 +9,7 @@ import {
 	listboxKeyTargetIsInteractive,
 	listboxPageStep,
 	listboxRangeItems,
+	movedCursor,
 	resolveCursorIndex,
 	selectionAwareLinkClick,
 	touchTapIntent
@@ -288,5 +289,23 @@ describe("selectionAwareLinkClick", () => {
 
 		expect(event.preventDefault).not.toHaveBeenCalled()
 		expect(onPointerSelect).toHaveBeenCalledWith(event)
+	})
+})
+
+// The transfers list sets its cursor from every focus event inside a row: one that does not move it must keep the same
+// state object, or each focus would render the whole list again.
+describe("movedCursor", () => {
+	it("keeps the previous cursor when it is already there", () => {
+		const cursor = { id: "a", index: 2 }
+
+		expect(movedCursor(cursor, "a", 2)).toBe(cursor)
+	})
+
+	it("moves to a new id or index", () => {
+		const cursor = { id: "a", index: 2 }
+
+		expect(movedCursor(cursor, "b", 2)).toEqual({ id: "b", index: 2 })
+		expect(movedCursor(cursor, "a", 3)).toEqual({ id: "a", index: 3 })
+		expect(movedCursor(cursor, null, 2)).toEqual({ id: null, index: 2 })
 	})
 })

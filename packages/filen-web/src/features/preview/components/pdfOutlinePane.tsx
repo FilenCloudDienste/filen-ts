@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react"
+import { useEffect, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react"
 import { resolveDestination, type PdfDestination, type PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
@@ -112,7 +113,6 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set())
 	const [focused, setFocused] = useState(0)
-	const focusAfterRender = useRef(false)
 	const resolved = resolvedOf(document, outline)
 	// Taken again as destinations resolve (the cache is outside React state).
 	const [seen, setSeen] = useState<Resolution>(() => ({ resolved }))
@@ -145,14 +145,6 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 			setSeen({ resolved })
 		})
 	}, [document, outline, rows, first, last, resolved])
-
-	// Focus follows a key that moved it, once the row is rendered.
-	useEffect(() => {
-		if (!focusAfterRender.current || scrollElement === null) return
-
-		focusAfterRender.current = false
-		scrollElement.querySelector<HTMLElement>(`[data-item="${String(focused)}"]`)?.focus()
-	})
 
 	const go = (index: number): void => {
 		const dest = outline[index]?.dest ?? null
@@ -192,8 +184,10 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 
 		if (move.kind === "focus") {
 			setFocused(move.index)
-			focusAfterRender.current = true
 			list.handle.scrollToIndex(Math.max(0, rows.indexOf(move.index)))
+			// Focus follows the key once the row is rendered: one scrolled in from outside the window mounts a frame or
+			// a few later.
+			focusWhenMounted(list.handle, () => scrollElement?.querySelector<HTMLElement>(`[data-item="${String(move.index)}"]`), 3)
 		} else toggle(move.index)
 	}
 

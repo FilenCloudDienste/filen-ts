@@ -1,4 +1,4 @@
-import { useLayoutEffect, useReducer, useState, useSyncExternalStore } from "react"
+import { useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import {
 	Virtualizer,
 	elementScroll,
@@ -19,11 +19,19 @@ export type VirtualListOptions<TScroll extends Element, TItem extends Element = 
 > &
 	Partial<Pick<VirtualizerOptions<TScroll, TItem>, Observed>> & {
 		/**
-		 * Also re-render when the range, scroll offset, scrolling flag or measurements change, and return them.
-		 * Only for lists that read them while rendering (sticky headers); every other list re-renders only when
-		 * the drawn rows or the total size change.
+		 * Also re-render when the range, the scrolling flag or the measurements change, and return them with the
+		 * scroll offset. The engine notifies on those changes only, never on each scroll event, so `scrollOffset` is
+		 * the offset as of the last of them: right for what follows the range (a pinned section header), not for
+		 * anything placed per pixel. Only for lists that read them while rendering; every other list re-renders only
+		 * when the drawn rows or the total size change.
 		 */
 		scrollState?: boolean
+		/**
+		 * The engine reads `estimateSize` again only when the row keys, count or paddings change, never because the
+		 * function did. A list whose estimated sizes change on their own passes what they depend on here: when it
+		 * changes, every row is sized again (and any measured size is dropped, so not for measured rows).
+		 */
+		sizeKey?: unknown
 	}
 
 /**
@@ -35,9 +43,11 @@ export interface VirtualList<TScroll extends Element, TItem extends Element = El
 	readonly totalSize: number
 	/**
 	 * The engine, the same instance for the list's life: for imperative calls (scrollToIndex, measureElement as a
-	 * ref, scrollToOffset) and reads inside callbacks. Never read its state (range, scrollOffset, measurementsCache,
-	 * getVirtualItems()) while rendering: a compiled component memoizes on this stable reference and keeps the
-	 * value it read first. Pass `scrollState: true` and read the snapshot fields instead.
+	 * ref, scrollToOffset) and reads inside event handlers, effects and the engine's own callbacks. Never read its
+	 * state (range, scrollOffset, measurementsCache, getVirtualItems(), options) while rendering, also not through
+	 * a copy of the handle or inside a function the render itself calls: a compiled component memoizes on this
+	 * stable reference and keeps the value it read first. Pass `scrollState: true` and read the snapshot fields
+	 * instead. The lint guard (oxlint.config.ts) catches the direct forms only.
 	 */
 	readonly handle: Virtualizer<TScroll, TItem>
 }
@@ -104,19 +114,19 @@ function sameItems(previous: readonly VirtualItem[], next: readonly VirtualItem[
 
 // The engine's current state, as the previous snapshot when nothing a consumer can see changed.
 function read<TScroll extends Element, TItem extends Element>(
-	handle: Virtualizer<TScroll, TItem>,
+	engine: Virtualizer<TScroll, TItem>,
 	previous: Snapshot<TScroll, TItem> | null,
 	scrollState: boolean
 ): Snapshot<TScroll, TItem> {
-	const items = handle.getVirtualItems()
-	const totalSize = handle.getTotalSize()
-	const range = handle.range
-	const scrollOffset = handle.scrollOffset ?? 0
-	const isScrolling = handle.isScrolling
-	const measurements = handle.measurementsCache
+	const items = engine.getVirtualItems()
+	const totalSize = engine.getTotalSize()
+	const range = engine.range
+	const scrollOffset = engine.scrollOffset ?? 0
+	const isScrolling = engine.isScrolling
+	const measurements = engine.measurementsCache
 
 	if (previous === null) {
-		return { virtualItems: items, totalSize, handle, range, scrollOffset, isScrolling, measurements }
+		return { virtualItems: items, totalSize, handle: engine, range, scrollOffset, isScrolling, measurements }
 	}
 
 	const itemsSame = sameItems(previous.virtualItems, items)
@@ -137,7 +147,7 @@ function read<TScroll extends Element, TItem extends Element>(
 	return {
 		virtualItems: itemsSame ? previous.virtualItems : items,
 		totalSize,
-		handle,
+		handle: engine,
 		range,
 		scrollOffset,
 		isScrolling,
@@ -232,6 +242,16 @@ export function useVirtualList<TScroll extends Element, TItem extends Element>(
 
 	useLayoutEffect(() => {
 		handle._willUpdate()
+	})
+
+	// Sized again once committed, so the notify it raises is drawn by the catch-up below, before paint.
+	const sizedFor = useRef(options.sizeKey)
+
+	useLayoutEffect(() => {
+		if (!Object.is(sizedFor.current, options.sizeKey)) {
+			sizedFor.current = options.sizeKey
+			handle.measure()
+		}
 	})
 
 	// Attaching to the scroll element notifies from the layout effect above, before useSyncExternalStore has

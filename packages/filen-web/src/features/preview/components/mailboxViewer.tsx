@@ -2,6 +2,7 @@ import { useContext, useEffect, useEffectEvent, useState } from "react"
 import { useTranslation } from "react-i18next"
 import * as Comlink from "comlink"
 import { useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { ArrowLeftIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { EmailViewer } from "@/features/preview/components/emailViewer"
@@ -345,9 +346,8 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 	// Brings row `row` into view and focuses it once it is laid out.
 	const focusRow = (row: number): void => {
 		list.handle.scrollToIndex(row)
-		requestAnimationFrame(() => {
-			scrollElement?.querySelector<HTMLElement>(`[data-row="${String(row)}"] button`)?.focus()
-		})
+		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
+		focusWhenMounted(list.handle, () => scrollElement?.querySelector<HTMLElement>(`[data-row="${String(row)}"] button`), 3)
 	}
 
 	// On a narrow screen the list is hidden once a message opens: focus goes to the way back.

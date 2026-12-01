@@ -661,7 +661,9 @@ function PagesTab({ editor, handleRef, pages, focusEditor }: TabProps & { pages:
 		getScrollElement: () => scroller,
 		initialRect: INITIAL_RECT,
 		estimateSize: index => thumbnailSize(layout, index) + THUMB_LABEL,
-		overscan: 2
+		overscan: 2,
+		// Pages laid out again can change size with the same count: each slot is sized again with them.
+		sizeKey: layout
 	})
 
 	useEffect(() => {

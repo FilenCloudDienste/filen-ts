@@ -1,14 +1,4 @@
-import {
-	useCallback,
-	useEffect,
-	useImperativeHandle,
-	useMemo,
-	useRef,
-	useState,
-	type CSSProperties,
-	type MouseEvent,
-	type Ref
-} from "react"
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type MouseEvent, type Ref } from "react"
 import { useTranslation } from "react-i18next"
 import { driveItemName } from "@filen/shared"
 import { useVirtualList } from "@/lib/virtualList"
@@ -111,9 +101,7 @@ export function BrowseList({
 	// The mount's resume until it is spent: its offset as the listbox attaches, its row's focus once it has.
 	const pendingResume = useRef(resume)
 	const { registerRef, focusItem } = useRovingItemRefs()
-	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
-	// would rebuild it, and the key function with it (re-laying every row), on every render.
-	const items = useMemo<DriveItem[]>(() => entries.map(entry => entry.item), [entries])
+	const items: DriveItem[] = entries.map(entry => entry.item)
 	const grid = viewMode === "grid"
 	const { width: contentWidth, height: contentHeight } = useElementSize(scrollElement)
 	const columns = grid ? columnsForWidth(contentWidth, TILE_WIDTH) : 1

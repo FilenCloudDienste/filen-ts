@@ -3,9 +3,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { createElement } from "react"
 import { createRoot } from "react-dom/client"
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, render, renderHook } from "@testing-library/react"
 import { Virtualizer, observeElementOffset, observeElementRect, elementScroll, type VirtualizerOptions } from "@tanstack/virtual-core"
-import { observeElementOffsetFromAttach, type VirtualList } from "@/lib/virtualList"
+import { observeElementOffsetFromAttach, useVirtualList, type VirtualList } from "@/lib/virtualList"
 import { stubElementSize } from "@/tests/stubElementSize"
 import { VirtualListConsumer, type Row } from "@/tests/compiled/virtualListConsumer"
 
@@ -244,5 +244,43 @@ describe("useVirtualList in a compiled component", () => {
 			host.remove()
 			;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean | undefined }).IS_REACT_ACT_ENVIRONMENT = previous
 		}
+	})
+})
+
+// Sizes that change on their own (the Word pane's page thumbnails after a relayout, the transfers list's second
+// heading moving): the engine reads a new size function only once something else lays the rows out again.
+describe("useVirtualList sizeKey", () => {
+	function useSized(size: number, sizeKey?: number) {
+		return useVirtualList({
+			count: 10,
+			getScrollElement: () => null,
+			estimateSize: () => size,
+			...(sizeKey === undefined ? {} : { sizeKey })
+		})
+	}
+
+	it("is what lays the rows out again at their new size", () => {
+		const { result, rerender } = renderHook(({ size }: { size: number }) => useSized(size, size), { initialProps: { size: 20 } })
+
+		expect(result.current.totalSize).toBe(200)
+
+		rerender({ size: 30 })
+
+		expect(result.current.totalSize).toBe(300)
+	})
+
+	// When this fails after a virtual-core bump, the engine re-reads a new size function itself and sizeKey can go.
+	it("is needed: a new size function alone leaves the rows at their old size", () => {
+		const { result, rerender } = renderHook(({ size }: { size: number }) => useSized(size), { initialProps: { size: 20 } })
+
+		rerender({ size: 30 })
+
+		expect(result.current.totalSize).toBe(200)
+	})
+
+	it("keeps the first layout on mount", () => {
+		const { result } = renderHook(() => useSized(20, 1))
+
+		expect(result.current.totalSize).toBe(200)
 	})
 })

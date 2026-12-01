@@ -4,7 +4,7 @@ import { useVirtualList } from "@/lib/virtualList"
 import { type ContextMenu as ContextMenuPrimitive } from "@base-ui/react/context-menu"
 import { ArrowDownIcon, ArrowUpIcon, CheckIcon, MinusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
-import { ENTRY_FLAG, skipReasonOf } from "@/lib/sdk/archiveListing"
+import { ENTRY_FLAG, skipReasonOf, type SkipReason } from "@/lib/sdk/archiveListing"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
 import { isImeKeydown } from "@filen/shared/keymap"
@@ -22,6 +22,7 @@ import {
 	rowSkip,
 	SKIP_LABEL_KEYS,
 	type BrowserListKeyAction,
+	type EntryRowKind,
 	type ReadingRow,
 	type RowPosition
 } from "@/features/archive/lib/archiveBrowser.logic"
@@ -86,14 +87,55 @@ const SORT_LABEL_KEYS = {
 	modified: "previewArchiveColumnModified"
 } as const
 
+interface EntryView {
+	isDir: boolean
+	name: string
+	kind: EntryRowKind
+	size: number
+	modified: number
+	childCount: number
+	check: RowCheck
+	selectable: boolean
+	skip: SkipReason | null
+	flags: number
+	storedPath: string | null
+	linkTarget: string | null
+	parentPath: string
+}
+
+// What the row at `ref` shows, read from the listing as of `snapshot`. Taking the snapshot (not its store, which
+// keeps its identity while it fills) is what makes a compiled caller read it again on every notification.
+function entryOf(snapshot: ListingSnapshot, ref: RowRef, searchMode: boolean, selection: Selection): EntryView {
+	const store = snapshot.store
+	const isDir = isDirRef(ref)
+	const dir = isDir ? dirOfRef(ref) : -1
+	const flags = rowFlags(store, ref)
+
+	return {
+		isDir,
+		name: rowName(store, ref),
+		kind: entryRowKind(store, ref),
+		size: isDir ? -1 : store.size(ref),
+		modified: isDir ? store.dirModified(dir) : store.modified(ref),
+		childCount: isDir ? store.childDirs(dir).length + store.childEntries(dir).length : 0,
+		check: rowCheck(store, selection, ref),
+		selectable: isSelectable(store, ref),
+		skip: skipReasonOf(rowSkip(store, ref)),
+		flags,
+		storedPath: isDir || !hasFlag(flags, ENTRY_FLAG.rewritten) ? null : (store.storedPath(ref) ?? null),
+		linkTarget: isDir ? null : (store.link(ref)?.target ?? null),
+		parentPath: searchMode ? store.dirPath(isDir ? store.dirParent(dir) : store.parent(ref)) : ""
+	}
+}
+
 // The archive browser's entries: one focusable listbox holding the selection state, its cursor named by
 // aria-activedescendant, so no row carries an input of its own (a focused input would read as text
 // editing and stop the overlay's Left/Right paging). Keys are taken here, before the overlay's own
 // handler: each handled one is stopped there, Left/Right never are.
 //
 // The row handlers read the latest callbacks, so they keep their identity, and every row's props are primitives.
-// The entry store is mutable; `rows` is a new view with every listing notification, which is what the rows'
-// reads of the store are memoized on.
+// The entry store is mutable and keeps its identity while an archive streams in: what a row shows is read through the
+// snapshot (entryOf), a new object with every listing notification, which is what the compiled rows memoize on.
 export function ArchiveEntryList({
 	listId,
 	escapeLeaves,
@@ -126,7 +168,6 @@ export function ArchiveEntryList({
 	// A keyboard menu asked for while the cursor row was out of the mounted rows.
 	const menuPending = useRef(false)
 	const handlers = useLatestRef({ onPointer, onOpen, onCheck })
-	const store = snapshot.store
 	const cursorIndex = positionIndex(rows, cursor)
 	const bindings = useBindings()
 	const menuHost = useContext(EntryMenuContext)
@@ -411,14 +452,8 @@ export function ArchiveEntryList({
 							<MarqueeRect store={marquee.rectStore} />
 							{virtualRows.map(virtualRow => {
 								const ref = rows.at(virtualRow.index)
-								const isDir = isDirRef(ref)
-								const dir = isDir ? dirOfRef(ref) : -1
-								const skip = skipReasonOf(rowSkip(store, ref))
-								const flags = rowFlags(store, ref)
-								const parent = isDir ? store.dirParent(dir) : store.parent(ref)
-								const parentPath = searchMode ? store.dirPath(parent) : ""
-								const kind = entryRowKind(store, ref)
-								const selectable = isSelectable(store, ref)
+								const entry = entryOf(snapshot, ref, searchMode, selection)
+								const { isDir, skip, flags, kind, selectable } = entry
 
 								return (
 									<ArchiveEntryRow
@@ -428,20 +463,20 @@ export function ArchiveEntryList({
 										index={virtualRow.index}
 										total={rows.count}
 										start={virtualRow.start}
-										name={rowName(store, ref)}
+										name={entry.name}
 										kind={kind}
-										size={isDir ? -1 : store.size(ref)}
-										modified={isDir ? store.dirModified(dir) : store.modified(ref)}
-										childCount={isDir ? store.childDirs(dir).length + store.childEntries(dir).length : 0}
-										check={rowCheck(store, selection, ref)}
+										size={entry.size}
+										modified={entry.modified}
+										childCount={entry.childCount}
+										check={entry.check}
 										selectable={selectable}
 										cursor={virtualRow.index === cursorIndex}
 										skipLabel={skip === null ? null : t(SKIP_LABEL_KEYS[skip])}
 										encrypted={hasFlag(flags, ENTRY_FLAG.encrypted)}
 										misleading={hasFlag(flags, ENTRY_FLAG.misleading)}
-										storedPath={isDir || !hasFlag(flags, ENTRY_FLAG.rewritten) ? null : (store.storedPath(ref) ?? null)}
-										linkTarget={isDir ? null : (store.link(ref)?.target ?? null)}
-										parentPath={parentPath === "" ? null : parentPath}
+										storedPath={entry.storedPath}
+										linkTarget={isDir ? null : entry.linkTarget}
+										parentPath={entry.parentPath === "" ? null : entry.parentPath}
 										menu={kind === "file" && selectable}
 										onPointer={handlePointer}
 										onOpen={handleOpen}

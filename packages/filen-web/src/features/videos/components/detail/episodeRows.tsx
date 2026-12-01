@@ -138,7 +138,7 @@ export function EpisodeRows({ count, rowKey, renderRow }: EpisodeRowsProps) {
 		}
 
 		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-		focusWhenMounted(() => rowControl(list, to, slot), 3)
+		focusWhenMounted(list, () => rowControl(list, to, slot), 3)
 	}
 
 	const virtualItems = virtualList.virtualItems

@@ -654,8 +654,8 @@ function PhotoGridRows({
 		},
 		gap: GRID_GAP,
 		overscan: GRID_OVERSCAN,
-		// Changing with the timeline is what makes the engine re-read row sizes (it re-lays rows only when its key
-		// function changes); the same function otherwise, so a scroll frame re-lays nothing.
+		// Changing with the timeline is what makes the engine read row sizes again (it lays rows out again only when
+		// its key function changes); the same function otherwise, so a scroll frame lays out nothing.
 		getItemKey: index => timeline.rows[index]?.key ?? index
 	})
 
