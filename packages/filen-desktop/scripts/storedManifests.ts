@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { writeSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
@@ -14,8 +15,9 @@ import { fetchFresh, manifestRequestTimeoutMs, summedManifests } from "./feed.ts
 
 const [dir, feedArg, version, ...extra] = process.argv.slice(2)
 
+// Written synchronously: process.exit does not wait for a pending write to a pipe (asynchronous on macOS).
 function fail(message: string): never {
-	console.error(`::error::${message}`)
+	writeSync(2, `::error::${message}\n`)
 	process.exit(1)
 }
 

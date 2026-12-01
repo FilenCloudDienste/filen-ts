@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs"
+import { readdirSync, readFileSync, writeSync } from "node:fs"
 import path from "node:path"
 import { parseArgs } from "node:util"
 // Relative, not @filen/shared: the plain-Node CI jobs that run this script have no node_modules to resolve it from.
@@ -32,8 +32,9 @@ const OLDER_THAN_LIVE = 11
 const STORED_BEHIND_LIVE = 12
 const STORED_AFTER_PUBLISH = 13
 
+// Written synchronously: process.exit does not wait for a pending write to a pipe (asynchronous on macOS).
 function fail(message: string): never {
-	console.error(`::error::${message}`)
+	writeSync(2, `::error::${message}\n`)
 	process.exit(1)
 }
 

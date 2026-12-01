@@ -1,3 +1,4 @@
+import { writeSync } from "node:fs"
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
@@ -42,8 +43,9 @@ if (
 	process.exit(1)
 }
 
+// Written synchronously: process.exit does not wait for a pending write to a pipe (asynchronous on macOS).
 function fail(message: string): never {
-	console.error(`::error::${message}`)
+	writeSync(2, `::error::${message}\n`)
 	process.exit(1)
 }
 
