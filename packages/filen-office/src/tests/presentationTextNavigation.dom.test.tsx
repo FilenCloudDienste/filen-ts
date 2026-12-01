@@ -2,7 +2,7 @@
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { EditorState, TextSelection } from "prosemirror-state"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { rgba } from "../core/drawingml/index"
 import { moveParagraphs } from "../core/presentation/edit/commands/text"
 import type { DeckOp } from "../core/presentation/edit/ops"
@@ -18,6 +18,7 @@ import { PresentationTextEditor } from "../react/presentation/edit/text/TextEdit
 import { createTextEditing } from "../react/presentation/edit/text/editing"
 import { APPLE_TEXT_BINDINGS, DEFAULT_TEXT_BINDINGS, defaultTextBindings, textKeyCommand } from "../react/presentation/edit/text/keys"
 import { cellStep, placeholderNavigation, type TextNavigation } from "../react/presentation/edit/text/navigate"
+import { queueSelectionChange } from "./queuedSelectionChange.dom"
 import { FakeMeasurer, testFont } from "./textFixtures"
 
 // The keys that leave a body for another one or rework its paragraphs, as PowerPoint's: Enter on a shape opens it
@@ -150,8 +151,15 @@ function paragraphs(doc: { forEach: (f: (node: { textContent: string; attrs: Rec
 	return out
 }
 
+let unqueue: () => void
+
+beforeEach(() => {
+	unqueue = queueSelectionChange()
+})
+
 afterEach(() => {
 	document.body.replaceChildren()
+	unqueue()
 })
 
 describe("Enter on a shape selected as an object", () => {

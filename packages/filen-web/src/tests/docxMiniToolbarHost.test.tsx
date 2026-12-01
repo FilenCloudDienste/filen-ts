@@ -2,12 +2,13 @@
 
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { TextSelection } from "prosemirror-state"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
 import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
+import { queueSelectionChange } from "@filen/office/testing/selectionChange"
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 
@@ -150,9 +151,16 @@ async function nextFrame(): Promise<void> {
 	)
 }
 
+let unqueue: () => void
+
+beforeEach(() => {
+	unqueue = queueSelectionChange()
+})
+
 afterEach(() => {
 	cleanup()
 	hooks.hosts.length = 0
+	unqueue()
 })
 
 describe("The Word editor's Mini toolbar", () => {

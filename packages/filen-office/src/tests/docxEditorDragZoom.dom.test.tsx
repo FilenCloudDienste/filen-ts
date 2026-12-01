@@ -9,6 +9,7 @@ import { anchoredScrollTop } from "../react/docx/viewport"
 import { buildDocx, p } from "./docxSynthetic"
 import { emptyDocxDocument } from "./docxDocumentStubs.dom"
 import { pagedEditor } from "./pagedDomFixtures"
+import { queueSelectionChange } from "./queuedSelectionChange.dom"
 
 // Double- and triple-click drags by whole words and paragraphs, and zooming keeping the view on its place.
 
@@ -92,8 +93,10 @@ describe("anchoredScrollTop", () => {
 describe("DocxEditor pointer and zoom", () => {
 	let container: HTMLDivElement
 	let root: Root
+	let unqueue: () => void
 
 	beforeEach(() => {
+		unqueue = queueSelectionChange()
 		container = document.createElement("div")
 		document.body.appendChild(container)
 		root = createRoot(container)
@@ -102,6 +105,7 @@ describe("DocxEditor pointer and zoom", () => {
 	afterEach(() => {
 		act(() => root.unmount())
 		container.remove()
+		unqueue()
 	})
 
 	const mount = async (editor: PagedEditor, zoom = 1) => {
