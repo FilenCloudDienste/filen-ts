@@ -1,0 +1,226 @@
+import { describe, expect, it } from "vitest"
+import { DESKTOP_POINTER_KEY } from "../layout.ts"
+import { POINTER_TTL_MS, createWorker } from "../worker.ts"
+import { FakeBucket } from "./fakeBucket.ts"
+
+const ORIGIN = "https://releases.filen.io"
+
+function setup(): { bucket: FakeBucket; clock: { now: number }; fetch: (path: string, method?: string) => Promise<Response> } {
+	const bucket = new FakeBucket()
+	const clock = { now: 0 }
+	const worker = createWorker(() => clock.now)
+
+	bucket.put("desktop/releases/4.0.0/latest.yml", "version: 4.0.0\n")
+	bucket.put("desktop/releases/4.0.0/Filen_win.exe", "old installer")
+	bucket.put("desktop/releases/4.0.1/latest.yml", "version: 4.0.1\n")
+	bucket.put("desktop/releases/4.0.1/Filen_win.exe", "installer")
+	bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1"}\n')
+
+	return {
+		bucket,
+		clock,
+		fetch: (path, method = "GET") => worker.fetch(new Request(`${ORIGIN}${path}`, { method }), { RELEASES: bucket })
+	}
+}
+
+function pointerGets(bucket: FakeBucket): number {
+	return bucket.calls.filter(call => call === `get ${DESKTOP_POINTER_KEY}`).length
+}
+
+function expectUnavailable(response: Response): void {
+	expect(response.status).toBe(503)
+	expect(response.headers.get("Cache-Control")).toBe("no-store")
+	expect(response.headers.get("Retry-After")).toBe("60")
+}
+
+describe("worker", () => {
+	it("latest resolves through the pointer", async () => {
+		const { fetch } = setup()
+
+		const manifest = await fetch("/desktop/latest/latest.yml")
+
+		expect(manifest.status).toBe(200)
+		expect(manifest.headers.get("Cache-Control")).toBe("no-cache")
+		expect(await manifest.text()).toBe("version: 4.0.1\n")
+
+		const installer = await fetch("/desktop/latest/Filen_win.exe")
+
+		expect(installer.status).toBe(200)
+		expect(installer.headers.get("Cache-Control")).toBe("public, max-age=300")
+		expect(await installer.text()).toBe("installer")
+
+		const pinned = await fetch("/desktop/releases/4.0.0/Filen_win.exe")
+
+		expect(pinned.status).toBe(200)
+		expect(pinned.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable")
+		expect(await pinned.text()).toBe("old installer")
+
+		const pinnedManifest = await fetch("/desktop/releases/4.0.1/latest.yml")
+
+		expect(pinnedManifest.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable")
+	})
+
+	it("latest of a missing object is a 404", async () => {
+		const { fetch } = setup()
+		const response = await fetch("/desktop/latest/Filen_mac.dmg")
+
+		expect(response.status).toBe(404)
+		expect(response.headers.get("Cache-Control")).toBe("no-store")
+	})
+
+	it("current.json is not public", async () => {
+		const { bucket, fetch } = setup()
+
+		expect((await fetch("/desktop/current.json")).status).toBe(404)
+		expect(bucket.calls).toEqual([])
+
+		// Resolves to the version directory, never to the pointer object.
+		expect((await fetch("/desktop/latest/current.json")).status).toBe(404)
+		expect(bucket.calls).toEqual([`get ${DESKTOP_POINTER_KEY}`, "get desktop/releases/4.0.1/current.json"])
+	})
+
+	it("latest without a pointer is 503 no-store", async () => {
+		const bucket = new FakeBucket()
+		const worker = createWorker(() => 0)
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", "version: 4.0.1\n")
+
+		expectUnavailable(await worker.fetch(new Request(`${ORIGIN}/desktop/latest/latest.yml`), { RELEASES: bucket }))
+		expectUnavailable(await worker.fetch(new Request(`${ORIGIN}/desktop/latest/`), { RELEASES: bucket }))
+		// "Missing" is memoised too.
+		expect(pointerGets(bucket)).toBe(1)
+	})
+
+	it.each(["", "{", '{"version":"4.0"}', '{"version":"4.0.1","stagingPercentage":101}'])("corrupt pointer is 503 (%j)", async text => {
+		const { bucket, fetch } = setup()
+
+		bucket.put(DESKTOP_POINTER_KEY, text)
+
+		expectUnavailable(await fetch("/desktop/latest/Filen_win.exe"))
+	})
+
+	it("pointer memo expires after 30 s", async () => {
+		const { bucket, clock, fetch } = setup()
+
+		expect(await (await fetch("/desktop/latest/latest.yml")).text()).toBe("version: 4.0.1\n")
+
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.0"}\n')
+		clock.now = POINTER_TTL_MS - 1
+
+		expect(await (await fetch("/desktop/latest/latest.yml")).text()).toBe("version: 4.0.1\n")
+		expect(pointerGets(bucket)).toBe(1)
+
+		clock.now = POINTER_TTL_MS
+
+		expect(await (await fetch("/desktop/latest/latest.yml")).text()).toBe("version: 4.0.0\n")
+		expect(pointerGets(bucket)).toBe(2)
+	})
+
+	it("a failed pointer read is not memoised", async () => {
+		const { bucket, fetch } = setup()
+		const get = bucket.get.bind(bucket)
+		let fail = true
+
+		bucket.get = async (key, options) => {
+			if (fail) {
+				fail = false
+
+				throw new Error("R2 unavailable")
+			}
+
+			return get(key, options)
+		}
+
+		await expect(fetch("/desktop/latest/latest.yml")).rejects.toThrow("R2 unavailable")
+		expect((await fetch("/desktop/latest/latest.yml")).status).toBe(200)
+	})
+
+	it("concurrent requests share one pointer read", async () => {
+		const { bucket, fetch } = setup()
+		const responses = await Promise.all([fetch("/desktop/latest/latest.yml"), fetch("/desktop/latest/Filen_win.exe")])
+
+		expect(responses.map(response => response.status)).toEqual([200, 200])
+		expect(pointerGets(bucket)).toBe(1)
+	})
+
+	it.each([
+		"/desktop/latest/..%2Fcurrent.json",
+		"/desktop/latest/a%2Fb",
+		"/desktop/latest/a%5Cb",
+		"/desktop/latest/%E0%A4%A",
+		"/desktop/latest/%00",
+		"/desktop/latest/a/b",
+		"/desktop/releases/latest/x",
+		"/desktop/releases/4.0/x",
+		"/desktop/releases/4.0.1-beta.1/x",
+		"/desktop/releases/4.0.1/a/b",
+		"/desktop//latest/x",
+		"/desktop/current.json",
+		"/other",
+		"/"
+	])("refuses traversal and malformed segments (%s)", async path => {
+		const { bucket, fetch } = setup()
+		const response = await fetch(path)
+
+		expect(response.status).toBe(404)
+		expect(response.headers.get("Cache-Control")).toBe("no-store")
+		expect(bucket.calls).toEqual([])
+	})
+
+	it("index pages are not served yet", async () => {
+		const { bucket, fetch } = setup()
+
+		expect((await fetch("/desktop/")).status).toBe(404)
+		expect((await fetch("/desktop/releases/4.0.1/")).status).toBe(404)
+		expect(bucket.calls).toEqual([])
+	})
+
+	it("redirects", async () => {
+		const { bucket, fetch } = setup()
+
+		const desktop = await fetch("/desktop")
+
+		expect(desktop.status).toBe(301)
+		expect(desktop.headers.get("Location")).toBe("/desktop/")
+		expect(desktop.headers.get("Cache-Control")).toBe("no-store")
+
+		const version = await fetch("/desktop/releases/4.0.1")
+
+		expect(version.status).toBe(301)
+		expect(version.headers.get("Location")).toBe("/desktop/releases/4.0.1/")
+		expect(version.headers.get("Cache-Control")).toBe("no-store")
+		expect(bucket.calls).toEqual([])
+
+		expect((await fetch("/desktop/releases/4.0")).status).toBe(404)
+
+		const latest = await fetch("/desktop/latest/")
+
+		expect(latest.status).toBe(302)
+		expect(latest.headers.get("Location")).toBe("/desktop/releases/4.0.1/")
+		expect(latest.headers.get("Cache-Control")).toBe("no-store")
+	})
+
+	it("other methods are 405", async () => {
+		const { bucket, fetch } = setup()
+
+		for (const method of ["POST", "PUT", "DELETE", "OPTIONS"]) {
+			const response = await fetch("/desktop/latest/Filen_win.exe", method)
+
+			expect(response.status).toBe(405)
+			expect(response.headers.get("Allow")).toBe("GET, HEAD")
+			expect(response.headers.get("Cache-Control")).toBe("no-store")
+		}
+
+		expect(bucket.calls).toEqual([])
+	})
+
+	it("HEAD of latest is a 200 without a body", async () => {
+		const { fetch } = setup()
+		const response = await fetch("/desktop/latest/Filen_win.exe", "HEAD")
+
+		expect(response.status).toBe(200)
+		expect(response.headers.get("Content-Length")).toBe("9")
+		expect(response.headers.get("Cache-Control")).toBe("public, max-age=300")
+		expect(response.body).toBeNull()
+	})
+})
