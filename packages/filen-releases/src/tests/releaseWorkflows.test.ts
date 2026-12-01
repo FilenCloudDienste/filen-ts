@@ -118,6 +118,18 @@ describe("release-desktop.yml", () => {
 		expect(order).toEqual([...order].sort((a, b) => a - b))
 	})
 
+	it("reads the served feed back only when this run wrote the pointer", () => {
+		expect(verifySteps(text)[0]?.body).toContain("if: steps.feed.outputs.pointer == 'written'")
+	})
+
+	it("marks the release Latest only when the pointer names it", () => {
+		const { body } = step(text, "Publish the GitHub release")
+
+		expect(body).toContain('if [ "${POINTER}" = "left" ]; then')
+		expect(body).toContain("--draft=false --latest=false")
+		expect(body).toContain("--draft=false --latest\n")
+	})
+
 	it("reads SHA256SUMS back from the R2 feed", () => {
 		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
 	})

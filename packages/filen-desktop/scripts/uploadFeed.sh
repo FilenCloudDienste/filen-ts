@@ -13,11 +13,12 @@
 # The only leg is R2 (upload_r2):
 #   Pointer first: compute and validate desktop/current.json ({ "version": "<version>", "stagingPercentage": N }, with
 #   the key only when present) before any upload.
-#   Full mode: upload every file in <dir> under desktop/releases/<version>/: artifacts and SHA256SUMS first, then the
-#   manifests; then write the pointer last. If the live pointer already names <version>, full mode is an R2 no-op: no
-#   uploads, and the pointer is left untouched. If the live pointer names a newer version (builds of two tags can
+#   Full mode: upload every file in <dir> under desktop/releases/<version>/, each with its content type: artifacts and
+#   SHA256SUMS first, then the manifests; then write the pointer last. A version already stored on R2
+#   (desktop/releases/<version>/latest.yml exists) is a re-run: nothing is uploaded and the pointer never moves, so a
+#   rollout's staging or a rollback stays as it is. If the live pointer names a newer version (builds of two tags can
 #   overlap, so an older tag may publish after a newer one), the version's objects are uploaded and the pointer is left
-#   on the newer version.
+#   on the newer version. A stored version with no live pointer at all is uploaded again and pointed at.
 #   --manifests-only (the rollout workflow's percentage and pause modes): rewrite only the pointer, from the version
 #   and stagingPercentage of the manifests in <dir>. <version> must already be live.
 #   --rollback (the rollout workflow's rollback mode): rewrite only the pointer, to <version>, with the manifests'
@@ -30,8 +31,9 @@
 # R2 leg refuses before any read or write when one is empty. The AWS CLI talks to R2's S3 API; the pointer and the
 # upload order come from packages/filen-releases/scripts/uploadPlan.ts (plain Node, no node_modules).
 #
-# Outcome: on GitHub Actions the step output `pointer` is `written`, `unchanged` (the version was already live) or
-# `left` (a newer version is live), so the caller reads the served feed back only when it names <version>.
+# Outcome: on GitHub Actions the step output `pointer` is `written` (the pointer now names <version>), `live` (a
+# re-run of the live version; the pointer was kept) or `left` (the pointer names another version). The caller reads
+# the served feed back only after `written`, and otherwise the version's own stored copies.
 #
 # Exit: non-zero on the first failure.
 #
@@ -98,6 +100,26 @@ outcome() {
 	fi
 }
 
+# Exit 0 when desktop/releases/<version>/latest.yml is on R2 and 1 when it is not; any other failure stops the script.
+# latest.yml is the last object a full upload writes before the pointer.
+stored() {
+	if aws s3api head-object --endpoint-url "${endpoint}" --bucket "${RELEASES_BUCKET}" --key "desktop/releases/${version}/latest.yml" > /dev/null 2> "${tmp}/stderr"; then
+		return 0
+	fi
+
+	if grep -q -e NoSuchKey -e '(404)' "${tmp}/stderr"; then
+		return 1
+	fi
+
+	cat "${tmp}/stderr" >&2
+	fail "could not check desktop/releases/${version}/ on R2"
+}
+
+# The live pointer's version, for messages; uploadPlan.ts has already parsed it.
+live_version() {
+	node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "${tmp}/live.json"
+}
+
 upload_r2() {
 	local name missing=0
 
@@ -114,7 +136,7 @@ upload_r2() {
 
 	export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}" AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}" AWS_DEFAULT_REGION=auto AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 
-	local endpoint="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+	endpoint="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
 	local scripts
 	scripts="$(dirname "$0")/../../filen-releases/scripts"
 	tmp="$(mktemp -d)"
@@ -133,36 +155,42 @@ upload_r2() {
 	local mode_flag=()
 
 	case "${mode}" in
+		full)
+			if stored; then
+				mode_flag=(--stored)
+			fi
+			;;
 		manifests-only) mode_flag=(--manifests-only) ;;
 		rollback)
 			mode_flag=(--rollback)
 
-			if ! aws s3api head-object --endpoint-url "${endpoint}" --bucket "${RELEASES_BUCKET}" --key "desktop/releases/${version}/latest.yml" > /dev/null 2> "${tmp}/stderr"; then
-				cat "${tmp}/stderr" >&2
+			if ! stored; then
 				fail "${version} is not on R2"
 			fi
 			;;
 	esac
 
-	# Computed and validated before any upload. 10: already live; 11: older than the live version (full mode only).
+	# Computed and validated before any upload. Full mode only: 10 the version is live, 11 a newer version is live,
+	# 12 the version is stored but not live.
 	local status=0
 	node "${scripts}/uploadPlan.ts" pointer "${dir}" "${version}" --live "${tmp}/live.json" ${mode_flag[@]+"${mode_flag[@]}"} > "${tmp}/current.json" || status=$?
 
-	local write_pointer=true
+	if [ "${status}" -ge 10 ] && [ "${status}" -le 12 ] && [ "${mode}" != "full" ]; then
+		exit "${status}"
+	fi
 
 	case "${status}" in
 		0) ;;
 		10)
-			echo "::notice::${version} is already live on R2; nothing to upload"
-			outcome unchanged
+			echo "::notice::${version} is already live on R2; nothing uploaded, pointer kept"
+			outcome live
 			return 0
 			;;
-		11)
-			if [ "${mode}" != "full" ]; then
-				exit 11
-			fi
-
-			write_pointer=false
+		11) ;;
+		12)
+			echo "::notice::${version} is already on R2 and the live pointer names $(live_version); nothing uploaded, pointer left"
+			outcome left
+			return 0
 			;;
 		*) exit "${status}" ;;
 	esac
@@ -170,17 +198,15 @@ upload_r2() {
 	if [ "${mode}" = "full" ]; then
 		node "${scripts}/uploadPlan.ts" files "${dir}" "${version}" > "${tmp}/files"
 
-		local file key
+		local file key type
 
-		while IFS=$'\t' read -r -u 3 file key; do
-			aws s3 cp --endpoint-url "${endpoint}" --only-show-errors "${dir}/${file}" "s3://${RELEASES_BUCKET}/${key}"
+		while IFS=$'\t' read -r -u 3 file key type; do
+			aws s3 cp --endpoint-url "${endpoint}" --only-show-errors --content-type "${type}" "${dir}/${file}" "s3://${RELEASES_BUCKET}/${key}"
 		done 3< "${tmp}/files"
 	fi
 
-	if [ "${write_pointer}" = false ]; then
-		local live
-		live="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "${tmp}/live.json")"
-		echo "::warning::${version} is older than the live ${live}; uploaded, pointer left"
+	if [ "${status}" -eq 11 ]; then
+		echo "::warning::${version} is older than the live $(live_version); uploaded, pointer left"
 		outcome left
 		return 0
 	fi

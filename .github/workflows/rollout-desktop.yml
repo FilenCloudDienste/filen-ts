@@ -49,7 +49,7 @@ concurrency:
   # Shared with release-desktop.yml's publish job and never cancelled, so the pointer is written by one run at a time
   # and a rollout waits only behind a publish, never behind a release's builds. GitHub keeps one pending run per
   # concurrency group: a third dispatch replaces the queued one, and a rollout dispatched while a publish is queued
-  # replaces that publish (re-run it; a re-run whose version is already live leaves R2 as it is).
+  # replaces that publish (re-run it; a re-run whose version is already on R2 leaves R2 as it is).
   group: release-desktop
   cancel-in-progress: false
 

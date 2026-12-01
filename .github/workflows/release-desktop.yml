@@ -7,7 +7,7 @@
 # scripts/uploadFeed.sh (artifacts, manifests, SHA256SUMS, then the current.json pointer), at 100 % ->
 # releases.filen.io read back (feed and SHA256SUMS) -> the GitHub release made public. A failure at any step leaves
 # the feed untouched. A tag older than the live version uploads its files to R2 and leaves the pointer on the newer
-# one. Staging, pausing and rolling back a published release is rollout-desktop.yml's job.
+# one; a re-run of a version already on R2 uploads nothing and leaves the pointer as it is. Staging, pausing and rolling back a published release is rollout-desktop.yml's job.
 # The 3.x feed is maintained by hand outside CI.
 #
 # Secrets (names only; values live in the repository or organization settings):
@@ -584,7 +584,7 @@ jobs:
     # Shared with rollout-desktop.yml and never cancelled: one run at a time touches the GitHub release and R2, and an
     # upload is not interrupted halfway. Only this job is in the group, so a rollout never waits behind a release's
     # builds. GitHub keeps one pending run per concurrency group: a newer queued publish or rollout replaces a queued
-    # publish, which is then re-run (a re-run whose version is already live leaves R2 as it is).
+    # publish, which is then re-run (a re-run whose version is already on R2 leaves R2 as it is).
     concurrency:
       group: release-desktop
       cancel-in-progress: false
@@ -642,8 +642,9 @@ jobs:
           diff <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
             <(sed -E 's/^[0-9a-f]{64} [ *]//' SHA256SUMS | LC_ALL=C sort)
       # Uploads the release to the R2 feed: artifacts and SHA256SUMS first, then the manifests, then the pointer. A
-      # re-run whose version is already live leaves R2 as it is; a tag older than the live version uploads its files
-      # and leaves the pointer (output pointer: written, unchanged or left).
+      # re-run (the version already on R2) uploads nothing and never moves the pointer, so a rollout's staging or a
+      # rollback survives it; a tag older than the live version uploads its files and leaves the pointer. Output
+      # pointer: written (it now names this version), live (a re-run of the live version) or left.
       - name: Upload to the feed
         id: feed
         env:
@@ -651,21 +652,30 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bash packages/filen-desktop/scripts/uploadFeed.sh release "${GITHUB_REF_NAME#filen-desktop@}"
-      # Reads the feed back as an installed client does. Skipped when a newer version is live: the feed serves that one.
+      # Reads the feed back as an installed client does, once this run has pointed it at the version. Otherwise the
+      # served manifests may carry a rollout's staging or name another version, and the next step reads back the
+      # version's own stored copies instead.
       - name: Verify the served feed
-        if: steps.feed.outputs.pointer != 'left'
+        if: steps.feed.outputs.pointer == 'written'
         run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_R2_FEED_URL}"
-      # A mismatch or failure stops the job before the GitHub release is made public. When a newer version is live,
-      # this version's stored copies are read back from its own directory instead, every file against SHA256SUMS.
+      # A mismatch or failure stops the job before the GitHub release is made public. The served copy is retried for
+      # longer than the Worker keeps the previous pointer (30 s). Without a new pointer, this version's stored copies
+      # are read back from its own directory instead, every file against SHA256SUMS.
       - name: Verify SHA256SUMS on R2
         env:
           POINTER: ${{ steps.feed.outputs.pointer }}
         run: |
           set -euo pipefail
           fetch=(curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -H 'Cache-Control: no-cache')
-          if [ "${POINTER}" != "left" ]; then
-            "${fetch[@]}" "${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS
-            exit 0
+          if [ "${POINTER}" = "written" ]; then
+            for attempt in 1 2 3 4 5 6; do
+              if "${fetch[@]}" "${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS; then
+                exit 0
+              fi
+              echo "SHA256SUMS on R2: no match (attempt ${attempt}/6)"
+              sleep 15
+            done
+            exit 1
           fi
           base="${DESKTOP_R2_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"
           "${fetch[@]}" "${base}SHA256SUMS" | cmp - release/SHA256SUMS
@@ -676,7 +686,7 @@ jobs:
           done < <(sed -E 's/^[0-9a-f]{64} [ *]//' release/SHA256SUMS)
           cd r2readback
           sha256sum --strict -c ../release/SHA256SUMS
-      # Not marked Latest when a newer version is live.
+      # Marked Latest only when the feed's pointer names this version.
       - name: Publish the GitHub release
         env:
           POINTER: ${{ steps.feed.outputs.pointer }}
@@ -684,5 +694,5 @@ jobs:
           if [ "${POINTER}" = "left" ]; then
             gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false
           else
-            gh release edit "${GITHUB_REF_NAME}" --draft=false
+            gh release edit "${GITHUB_REF_NAME}" --draft=false --latest
           fi
