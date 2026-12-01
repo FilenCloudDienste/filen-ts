@@ -483,12 +483,15 @@ test.describe("archive browser", () => {
 		const { list } = browser
 
 		await expect(browser.row("f000000")).toBeVisible({ timeout: LISTING_TIMEOUT_MS })
-		await expect(browser.status("Reading the archive…")).toHaveCount(0, { timeout: LISTING_TIMEOUT_MS })
 		await expect(list).toBeFocused()
 
+		// Select all is one rule on the root, so its count follows the listing as it streams in: reaching every entry is
+		// what says the listing ended. The reading banner can't, as it only shows after a delay. However the count is grouped.
 		await page.keyboard.press(`${await resolveModKey(page)}+a`)
-		// However the count is grouped.
-		await expect(browser.footerSummary()).toHaveText(/^100[,.\s\u00a0\u202f]?000 files selected · 0 B$/)
+		await expect(browser.footerSummary()).toHaveText(/^100[,.\s\u00a0\u202f]?000 files selected · 0 B$/, {
+			timeout: LISTING_TIMEOUT_MS
+		})
+		await expect(browser.status("Reading the archive…")).toHaveCount(0)
 
 		// Long tasks only exist in Chromium's PerformanceObserver; counted from here, over the scrolling.
 		await page.evaluate(() => {
