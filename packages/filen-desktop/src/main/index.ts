@@ -374,9 +374,26 @@ const signOutFlow = createSignOut({
 		stopHost: async userId => {
 			// Before the host stops: its rows end cancelled, never interrupted. Their staging files go once it has
 			// stopped writing them. Open copies stop being watched now; their edits move to Downloads once it stopped.
-			const releaseCopies = userId === null ? null : openInAppService.signedOut(userId)
-			const discardStaging = transfersService.signedOut()
-			const discardDragTemp = dragOut.signedOut()
+			let before: {
+				releaseCopies: (() => Promise<void>) | null
+				discardStaging: () => Promise<void>
+				discardDragTemp: () => Promise<void>
+			}
+
+			try {
+				before = {
+					releaseCopies: userId === null ? null : openInAppService.signedOut(userId),
+					discardStaging: transfersService.signedOut(),
+					discardDragTemp: dragOut.signedOut()
+				}
+			} catch (error) {
+				// The host stops all the same: while the sign-out holds it, an empty vault no longer does.
+				await nativeSupervisor.signedOut()
+
+				throw error
+			}
+
+			const { releaseCopies, discardStaging, discardDragTemp } = before
 			const stopped = nativeSupervisor.signedOut()
 
 			syncService.signedOut()

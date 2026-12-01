@@ -211,7 +211,9 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let inFlight = 0
 	let quitting = false
 	// From signingOut() until signedOut(): the vault is empty, yet the sign-out still calls the host (rclone's uploads
-	// and cache) before it stops it itself.
+	// and cache) before it stops it itself. Held exactly as long as the sign-out runs, whose steps before the stop
+	// (the file provider's teardown, unbounded on macOS) never end the sign-out early: one that hangs leaves the wipe
+	// undone whether or not the host runs, and a quit stops the host regardless (stop() ignores this).
 	let signingOut = false
 	// A failure only retry() or another user clears (the keychain one clears itself once the vault reads).
 	let stuck = false
@@ -276,7 +278,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			void serial(async () => {
 				const child = current
 
-				if (child === null || quitting || subscribed || inFlight > 0 || (await deps.demand(child.userId))) {
+				// A sign-out's calls need it until signedOut() stops it.
+				if (child === null || quitting || signingOut || subscribed || inFlight > 0 || (await deps.demand(child.userId))) {
 					return
 				}
 

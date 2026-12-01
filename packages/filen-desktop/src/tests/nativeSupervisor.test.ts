@@ -699,9 +699,61 @@ describe("createNativeSupervisor", () => {
 		await supervisor.signedOut()
 		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
 		expect(supervisor.state()).toEqual({ state: "off" })
+	})
 
-		// Released: a later empty vault stops a host again.
+	it("a sign-out whose vault clear failed releases the host to an empty vault again", async () => {
+		const { supervisor, vault, last } = harness()
+
+		supervisor.ensure("launch")
+		await settle()
+		ready(last())
+		supervisor.signingOut(true)
+		await vault.clear()
+		supervisor.ensure("held")
+		await settle()
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+
 		supervisor.signingOut(false)
+		supervisor.ensure("released")
+		await settle()
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+		expect(supervisor.state()).toEqual({ state: "off" })
+	})
+
+	it("the idle stop leaves the host to a running sign-out", async () => {
+		const { supervisor, vault, deps, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+
+		const result = supervisor.call("listPairs", {})
+
+		await settle()
+		ready(last())
+		await settle()
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: [] })
+		await result
+		await settle()
+		// The idle stop is armed; the sign-out begins before it fires.
+		supervisor.signingOut(true)
+		await vault.clear()
+		await settle(IDLE_STOP_MS)
+		expect(last().sent.some(message => message.t === "shutdown")).toBe(false)
+
+		await supervisor.signedOut()
+		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+	})
+
+	it("a sign-out's call with no host running answers unavailable and starts none", async () => {
+		const { supervisor, vault, forks } = harness()
+
+		supervisor.signingOut(true)
+		await vault.clear()
+
+		const cleared = supervisor.callMounts("clearCache", { stateDir: "/s", dir: "/c" }, "1")
+
+		await settle()
+		expect(await cleared).toEqual({ ok: false, error: { code: "hostUnavailable" } })
+		expect(forks).toHaveLength(0)
 	})
 
 	it("an empty vault without a sign-out stops the host", async () => {
