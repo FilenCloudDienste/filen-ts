@@ -4,6 +4,8 @@ import {
 	drawsOwnBorder,
 	initialColors,
 	TITLE_BAR_OVERLAY_HEIGHT,
+	LAYER_HEADER_HEIGHT,
+	layerRowHeight,
 	titleBarOverlayOf,
 	titleBarStyleSchema,
 	trafficLightPosition,
@@ -100,7 +102,7 @@ describe("windowOptions accent colour", () => {
 })
 
 describe("titleBarStyleSchema", () => {
-	const shell = (dark: boolean) => ({ ...initialColors(dark), layerHeight: null })
+	const shell = (dark: boolean) => ({ ...initialColors(dark), layerOpen: false })
 
 	it("takes the colours the window and the page use", () => {
 		for (const dark of [true, false]) {
@@ -108,7 +110,7 @@ describe("titleBarStyleSchema", () => {
 		}
 
 		expect(
-			titleBarStyleSchema({ color: "rgb(0, 0, 0)", symbolColor: "rgb(255, 255, 255)", border: "rgb(9, 99, 199)", layerHeight: 56 })
+			titleBarStyleSchema({ color: "rgb(0, 0, 0)", symbolColor: "rgb(255, 255, 255)", border: "rgb(9, 99, 199)", layerOpen: true })
 		).not.toBeInstanceOf(type.errors)
 	})
 
@@ -119,21 +121,50 @@ describe("titleBarStyleSchema", () => {
 		}
 	)
 
-	it.each([29, 121, 56.5, -1, "56", undefined])("refuses the layer height %j", layerHeight => {
-		expect(titleBarStyleSchema({ ...initialColors(true), layerHeight })).toBeInstanceOf(type.errors)
+	it.each([56, "true", null, undefined])("refuses the layer flag %j", layerOpen => {
+		expect(titleBarStyleSchema({ ...initialColors(true), layerOpen })).toBeInstanceOf(type.errors)
+	})
+})
+
+describe("layerRowHeight", () => {
+	it("matches the 56 px header at 100% zoom", () => {
+		expect(LAYER_HEADER_HEIGHT).toBe(56)
+		expect(layerRowHeight(1)).toBe(56)
+	})
+
+	it.each([
+		[1.1, 62],
+		[1.25, 70],
+		[0.8, 45],
+		[0.67, 38],
+		[2, 112]
+	])("scales with the page zoom (%f -> %i DIP)", (zoom, height) => {
+		expect(layerRowHeight(zoom)).toBe(height)
+	})
+
+	it("stays within the strip height and Chromium's 500% zoom", () => {
+		expect(layerRowHeight(0.25)).toBe(TITLE_BAR_OVERLAY_HEIGHT)
+		expect(layerRowHeight(5)).toBe(280)
+		expect(layerRowHeight(9)).toBe(280)
+	})
+
+	it("falls back to the header height on a broken zoom factor", () => {
+		expect(layerRowHeight(Number.NaN)).toBe(56)
 	})
 })
 
 describe("titleBarOverlayOf", () => {
-	it("grows the overlay to an open layer's header and keeps its colours", () => {
-		expect(titleBarOverlayOf({ ...colors, layerHeight: 56 })).toEqual({
+	it("grows the overlay to an open layer's header at the page zoom and keeps its colours", () => {
+		expect(titleBarOverlayOf({ ...colors, layerOpen: true }, 1)).toEqual({
 			color: colors.color,
 			symbolColor: colors.symbolColor,
 			height: 56
 		})
+		expect(titleBarOverlayOf({ ...colors, layerOpen: true }, 1.5).height).toBe(84)
 	})
 
-	it("returns to the strip height once no layer is open", () => {
-		expect(titleBarOverlayOf({ ...colors, layerHeight: null }).height).toBe(TITLE_BAR_OVERLAY_HEIGHT)
+	it("returns to the strip height once no layer is open, whatever the zoom", () => {
+		expect(titleBarOverlayOf({ ...colors, layerOpen: false }, 1).height).toBe(TITLE_BAR_OVERLAY_HEIGHT)
+		expect(titleBarOverlayOf({ ...colors, layerOpen: false }, 2).height).toBe(TITLE_BAR_OVERLAY_HEIGHT)
 	})
 })

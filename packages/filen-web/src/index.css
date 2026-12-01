@@ -77,7 +77,7 @@
    Linux: the window-controls overlay, a band across the top whose controls sit at the right. macOS: the
    traffic lights at x 10-70, y 8-22, gone in fullscreen. --window-inset-right is the width the controls take
    at the right (0 on macOS, in a browser and while the overlay is hidden). A full-window layer's top bar sits
-   in the controls row, which grows to the header's height while the layer is open (lib/desktop.ts):
+   in the controls row, which grows to the header's 56 px while the layer is open (lib/desktop.ts):
    --layer-inset-left before its first control (clear of the macOS lights) and --layer-inset-right after its last
    (the controls plus a 0.75rem gap). A panel in the top-left corner starts
    --window-inset-corner down. The shell row and the announcement strip pad their top by --shell-row-pad-top:

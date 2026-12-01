@@ -83,12 +83,12 @@ describe("window layers", () => {
 			color: rgb("light-background"),
 			symbolColor: rgb("light-muted"),
 			border: rgb("light-border"),
-			layerHeight: 56
+			layerOpen: true
 		})
 
 		layer.remove()
 
-		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerHeight: null })
+		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
 	})
 
 	it("resolves a dark surface in dark tokens under a light theme", async () => {
@@ -101,7 +101,7 @@ describe("window layers", () => {
 			color: rgb("dark-canvas"),
 			symbolColor: rgb("dark-muted"),
 			border: rgb("dark-border"),
-			layerHeight: 56
+			layerOpen: true
 		})
 		expect(document.body.querySelector(".dark")).toBeNull()
 	})
@@ -117,33 +117,27 @@ describe("window layers", () => {
 		expect(setTitleBarColors).toHaveBeenCalledTimes(calls)
 	})
 
-	it("grows the controls overlay to the layer's header on open and update, and back to the strip on close", async () => {
+	it("tells main a layer is open until the last one closes", async () => {
 		const { setTitleBarColors } = fakeBridge("linux")
 		const { pushWindowLayer, syncTitleBarColors } = await import("@/lib/desktop")
 
 		syncTitleBarColors()
 
-		expect(lastColors(setTitleBarColors)?.layerHeight).toBeNull()
+		expect(lastColors(setTitleBarColors)?.layerOpen).toBe(false)
 
 		const layer = pushWindowLayer({ background: "--background", dark: false })
 
-		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(56)
+		expect(lastColors(setTitleBarColors)?.layerOpen).toBe(true)
 
-		layer.update({ background: "--background", dark: false, headerHeight: 64 })
-
-		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-background"), layerHeight: 64 })
-
-		const lower = pushWindowLayer({ background: "black", dark: true, headerHeight: 40 })
-
-		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(40)
-
-		lower.remove()
-
-		expect(lastColors(setTitleBarColors)?.layerHeight).toBe(64)
+		const upper = pushWindowLayer({ background: "black", dark: true })
 
 		layer.remove()
 
-		expect(lastColors(setTitleBarColors)?.layerHeight).toBeNull()
+		expect(lastColors(setTitleBarColors)).toMatchObject({ color: "rgb(0, 0, 0)", layerOpen: true })
+
+		upper.remove()
+
+		expect(lastColors(setTitleBarColors)).toMatchObject({ color: rgb("light-canvas"), layerOpen: false })
 	})
 
 	it("a theme sync while a layer is open resolves the top layer", async () => {

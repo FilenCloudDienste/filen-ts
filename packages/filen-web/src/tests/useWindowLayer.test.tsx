@@ -18,9 +18,7 @@ vi.mock("@/lib/desktop", () => ({
 
 		return {
 			update: (next: WindowLayerSurface) => {
-				layers.events.push(
-					`update ${id} ${next.background} ${String(next.dark)}${next.headerHeight === undefined ? "" : ` ${String(next.headerHeight)}`}`
-				)
+				layers.events.push(`update ${id} ${next.background} ${String(next.dark)}`)
 			},
 			remove: () => {
 				layers.events.push(`remove ${id}`)
@@ -70,19 +68,6 @@ describe("useWindowLayer", () => {
 			"push 1 --background false",
 			"update 1 --background false"
 		])
-	})
-
-	it("passes a header height change through as an update", () => {
-		const { rerender } = renderHook<undefined, { surface: WindowLayerSurface | null }>(
-			({ surface }) => {
-				useWindowLayer(surface)
-			},
-			{ initialProps: { surface: viewing } }
-		)
-
-		rerender({ surface: { ...viewing, headerHeight: 64 } })
-
-		expect(layers.events).toEqual(["push 0 --background false", "update 0 --background false", "update 0 --background false 64"])
 	})
 
 	it("removes the layer on unmount", () => {

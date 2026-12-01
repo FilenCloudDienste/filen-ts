@@ -19,20 +19,30 @@ const rgbColor = /^rgb\((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d), (25[0-5]|2[0-4]\d|1\d
 // The web reserves this band through env(titlebar-area-height) on Windows and Linux.
 export const TITLE_BAR_OVERLAY_HEIGHT = 30
 
-// The tallest layer header the overlay grows to.
-export const MAX_LAYER_HEADER_HEIGHT = 120
+// A full-window layer's header in CSS px (filen-web's h-14).
+export const LAYER_HEADER_HEIGHT = 56
 
-export const titleBarStyleSchema = type({
-	color: rgbColor,
-	symbolColor: rgbColor,
-	border: rgbColor,
-	layerHeight: type(`${TITLE_BAR_OVERLAY_HEIGHT} <= number.integer <= ${MAX_LAYER_HEADER_HEIGHT}`).or("null")
-})
+// The overlay at Chromium's 500% zoom limit.
+const MAX_LAYER_ROW_HEIGHT = LAYER_HEADER_HEIGHT * 5
 
-// The overlay for a page style: the controls on the layer's colours and as tall as its header, back to the strip
-// height once no layer is open.
-export function titleBarOverlayOf(style: TitleBarStyle): { color: string; symbolColor: string; height: number } {
-	return { color: style.color, symbolColor: style.symbolColor, height: style.layerHeight ?? TITLE_BAR_OVERLAY_HEIGHT }
+export const titleBarStyleSchema = type({ color: rgbColor, symbolColor: rgbColor, border: rgbColor, layerOpen: "boolean" })
+
+// The overlay height is in DIP and the header in CSS px, so the row follows the page zoom. It never drops below the
+// shell's strip, which keeps the caption buttons' hit target at low zoom.
+export function layerRowHeight(zoomFactor: number): number {
+	const height = Math.round(LAYER_HEADER_HEIGHT * zoomFactor)
+
+	return Number.isFinite(height) ? Math.min(MAX_LAYER_ROW_HEIGHT, Math.max(TITLE_BAR_OVERLAY_HEIGHT, height)) : LAYER_HEADER_HEIGHT
+}
+
+// The overlay for a page style at a zoom factor: the controls on the layer's colours and as tall as its header, back
+// to the strip height once no layer is open.
+export function titleBarOverlayOf(style: TitleBarStyle, zoomFactor: number): { color: string; symbolColor: string; height: number } {
+	return {
+		color: style.color,
+		symbolColor: style.symbolColor,
+		height: style.layerOpen ? layerRowHeight(zoomFactor) : TITLE_BAR_OVERLAY_HEIGHT
+	}
 }
 
 // Windows 11 (build 22000) rounds and borders frameless windows itself; Windows 10 draws neither, and rounding there

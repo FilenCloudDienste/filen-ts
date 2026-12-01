@@ -16,10 +16,10 @@ export interface TitleBarColors {
 	border: string
 }
 
-// What the controls overlay shows: its colours, and the open full-window layer's header height in px, which the
-// overlay grows to so the controls centre on that header; null while no layer is open (the shell's own strip).
+// What the controls overlay shows: its colours, and whether a full-window layer is open, whose 56 px header the
+// overlay then grows to so the controls centre on it (the shell's own strip otherwise).
 export interface TitleBarStyle extends TitleBarColors {
-	layerHeight: number | null
+	layerOpen: boolean
 }
 
 // `drawsBorder`: the OS draws no window border (Windows 10), so the page draws one while the window is neither

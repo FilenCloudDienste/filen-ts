@@ -44,6 +44,7 @@ import type {
 	DesktopPlatform,
 	DesktopSyncHostState,
 	DesktopUpdateState,
+	TitleBarStyle,
 	WindowState
 } from "@filen/shared/desktop"
 import { desktopPinSchema } from "@filen/shared/desktopLock"
@@ -1708,7 +1709,31 @@ let assistantHidden = false
 let menuReady = false
 let pendingMenuActions: readonly DesktopMenuAction[] = []
 
+// Windows and Linux: each window's last title bar style from its page, so a zoom change re-sizes an open layer's row.
+const titleBarStyles = new WeakMap<BrowserWindow, TitleBarStyle>()
+
+function applyTitleBarStyle(window: BrowserWindow, style: TitleBarStyle): void {
+	titleBarStyles.set(window, style)
+	window.setTitleBarOverlay(titleBarOverlayOf(style, window.webContents.getZoomFactor()))
+}
+
+// After a zoom change: the open layer's row follows the header's new size.
+function rescaleTitleBarLayer(window: BrowserWindow | null): void {
+	const style = window === null || window.isDestroyed() ? undefined : titleBarStyles.get(window)
+
+	if (window !== null && style?.layerOpen === true) {
+		applyTitleBarStyle(window, style)
+	}
+}
+
 function resetPageState(): void {
+	// A new or crashed page has no layer; the strip comes back even if the page never reports again.
+	const style = mainWindow === null || mainWindow.isDestroyed() ? undefined : titleBarStyles.get(mainWindow)
+
+	if (mainWindow !== null && style?.layerOpen === true) {
+		applyTitleBarStyle(mainWindow, { ...style, layerOpen: false })
+	}
+
 	unloadHolds = 0
 	pageLoaded = false
 	audioPlaying = false
@@ -2081,6 +2106,15 @@ function createWindow(): void {
 	})
 
 	window.webContents.on("did-navigate", resetPageState)
+
+	// Ctrl+wheel: the request comes before the new zoom applies.
+	if (PLATFORM !== "darwin") {
+		window.webContents.on("zoom-changed", () => {
+			setImmediate(() => {
+				rescaleTitleBarLayer(window)
+			})
+		})
+	}
 
 	const rememberUrl = (_event: unknown, url: string) => {
 		if (mainWindow === window && classifyNavigation(url, APP_ORIGIN) === "inApp") {
@@ -2811,7 +2845,9 @@ if (!instanceLock.held) {
 
 		const window = BrowserWindow.fromWebContents(event.sender)
 
-		window?.setTitleBarOverlay(titleBarOverlayOf(style))
+		if (window !== null) {
+			applyTitleBarStyle(window, style)
+		}
 
 		// Windows 11 draws the border in this colour (a no-op on Windows 10, which gets the page's border).
 		if (PLATFORM === "win32") {
@@ -2996,6 +3032,7 @@ if (!instanceLock.held) {
 
 		if (isTrusted(event.senderFrame) && !(step instanceof type.errors)) {
 			event.sender.setZoomLevel(zoomLevelAfter(event.sender.getZoomLevel(), step))
+			rescaleTitleBarLayer(BrowserWindow.fromWebContents(event.sender))
 		}
 	})
 
