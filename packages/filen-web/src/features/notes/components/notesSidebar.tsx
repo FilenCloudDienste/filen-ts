@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
+import {
+	useEffect,
+	useEffectEvent,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type ReactNode
+} from "react"
 import { isImeKeydown } from "@filen/shared/keymap"
 import { selectedNoteUuidFromPath } from "@/features/notes/lib/route"
 import { useTranslation } from "react-i18next"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList } from "@/lib/virtualList"
+import { focusWhenMounted } from "@/lib/focusWhenMounted"
 import { useShallow } from "zustand/shallow"
 import {
 	PlusIcon,
@@ -92,7 +102,6 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { multiSelectionRingUuids } from "@/lib/useListPointerSelection"
 
 // First-pass size estimates only — a note row is two lines, three with tags, and the notes view
@@ -996,9 +1005,9 @@ interface NotesSidebarListProps {
 	onToggleSelect: ListPointerSelection["toggleAt"]
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range
-// change while scrolling; split out so NotesSidebar itself compiles and those renders stay here. Mounted in
-// every state, so the virtualizer and its measurement cache live exactly as long as the sidebar.
+// Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
+// stay here rather than reaching NotesSidebar. Mounted in every state, so the list and its measurement cache live
+// exactly as long as the sidebar.
 function NotesSidebarList({
 	rows,
 	headerIndices,
@@ -1023,22 +1032,9 @@ function NotesSidebarList({
 	onPointerSelect,
 	onToggleSelect
 }: NotesSidebarListProps) {
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): a new extractor
-	// re-runs the range, so it changes with the header positions and nothing else.
-	const rangeExtractor = useCallback(
-		(range: Range) => {
-			const indexes = defaultRangeExtractor(range)
-			const active = activeHeaderIndex(headerIndices, range.startIndex)
-
-			return active === -1 || active >= (indexes[0] ?? 0) ? indexes : [active, ...indexes]
-		},
-		[headerIndices]
-	)
-
-	const virtualizer = useVirtualizer({
+	const virtualList = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: index => {
 			const kind = rows[index]?.kind
 
@@ -1051,7 +1047,15 @@ function NotesSidebarList({
 
 			return row !== undefined ? sidebarRowKey(row) : index
 		},
-		rangeExtractor
+		// The section header in view stays mounted, to be pinned.
+		rangeExtractor: range => {
+			const indexes = defaultRangeExtractor(range)
+			const active = activeHeaderIndex(headerIndices, range.startIndex)
+
+			return active === -1 || active >= (indexes[0] ?? 0) ? indexes : [active, ...indexes]
+		},
+		// The pinned header is read off the range at render.
+		scrollState: true
 	})
 
 	// The pinned header's <li>, set by its ref below.
@@ -1059,8 +1063,9 @@ function NotesSidebarList({
 
 	// The pinned header gives way to the next one (pinnedHeaderPush). Written straight to its element on every scroll,
 	// since the list re-renders only when its range changes, and after every render, which may pin another header.
-	// Reads the virtualizer's measurements and offset only, never the layout.
-	const pushPinnedHeader = useCallback(() => {
+	// Reads the engine's measurements and offset only, never the layout.
+	const { handle } = virtualList
+	const pushPinnedHeader = () => {
 		const pinned = pinnedRef.current
 
 		if (pinned === null) {
@@ -1070,45 +1075,38 @@ function NotesSidebarList({
 		const index = Number(pinned.dataset["index"])
 		const next = nextHeaderIndex(headerIndices, index)
 		const push = pinnedHeaderPush(
-			virtualizer.measurementsCache[index]?.size ?? HEADER_ROW_HEIGHT,
-			next !== undefined ? virtualizer.measurementsCache[next]?.start : undefined,
-			virtualizer.scrollOffset ?? 0
+			handle.measurementsCache[index]?.size ?? HEADER_ROW_HEIGHT,
+			next !== undefined ? handle.measurementsCache[next]?.start : undefined,
+			handle.scrollOffset ?? 0
 		)
 
 		pinned.style.transform = push > 0 ? `translateY(${String(-push)}px)` : ""
-	}, [headerIndices, virtualizer])
+	}
 
 	useLayoutEffect(pushPinnedHeader)
 
-	// Registered after the virtualizer's own scroll listener (a layout effect), so its offset is already current here.
+	const pushOnScroll = useEffectEvent(pushPinnedHeader)
+
+	// Registered after the engine's own scroll listener (a layout effect), so its offset is already current here.
 	useEffect(() => {
 		if (scrollElement === null) {
 			return
 		}
 
-		scrollElement.addEventListener("scroll", pushPinnedHeader, { passive: true })
+		const onScroll = () => {
+			pushOnScroll()
+		}
+
+		scrollElement.addEventListener("scroll", onScroll, { passive: true })
 
 		return () => {
-			scrollElement.removeEventListener("scroll", pushPinnedHeader)
+			scrollElement.removeEventListener("scroll", onScroll)
 		}
-	}, [scrollElement, pushPinnedHeader])
+	}, [scrollElement])
 
-	// The focus stop (note link, tag button) of the row at `index`, once the virtualizer has it mounted.
+	// The focus stop (note link, tag button) of the row at `index`, once the list has it mounted.
 	function rowStop(list: Element, index: number): HTMLElement | null {
 		return list.querySelector<HTMLElement>(`li[data-index="${String(index)}"] [data-notes-row]`)
-	}
-
-	// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
-	function focusRow(list: Element, index: number, framesLeft: number): void {
-		const stop = rowStop(list, index)
-
-		if (stop !== null) {
-			stop.focus()
-		} else if (framesLeft > 0) {
-			requestAnimationFrame(() => {
-				focusRow(list, index, framesLeft - 1)
-			})
-		}
 	}
 
 	// Arrow keys, Home and End move between rows and Left/Right fold tags (notesRowKeyTarget), from a row's own
@@ -1144,20 +1142,21 @@ function NotesSidebarList({
 		const list = event.currentTarget
 
 		if (rowStop(list, result.index) === null) {
-			virtualizer.scrollToIndex(result.index)
+			virtualList.handle.scrollToIndex(result.index)
 		}
 
-		focusRow(list, result.index, 3)
+		// A row scrolled in from outside the window mounts on a later frame; a few are plenty.
+		focusWhenMounted(() => rowStop(list, result.index), 3)
 	}
 
 	if (fallback !== null) {
 		return fallback
 	}
 
-	const virtualItems = virtualizer.getVirtualItems()
+	const virtualItems = virtualList.virtualItems
 	// The section header in view stays mounted (rangeExtractor) and pinned: rendered sticky, in flow at the
 	// list's top, instead of at its own offset. Read off the range those items were cut from.
-	const stickyIndex = activeHeaderIndex(headerIndices, virtualizer.range?.startIndex ?? -1)
+	const stickyIndex = activeHeaderIndex(headerIndices, virtualList.range?.startIndex ?? -1)
 
 	return (
 		// A plain list, deliberately neither tree nor listbox: both patterns owe a single-Tab-stop roving
@@ -1171,7 +1170,7 @@ function NotesSidebarList({
 			aria-label={label}
 			onKeyDown={handleKeyDown}
 			className="relative w-full"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: virtualList.totalSize }}
 		>
 			{virtualItems.map(virtualRow => {
 				const row = rows[virtualRow.index]
@@ -1189,7 +1188,7 @@ function NotesSidebarList({
 						aria-posinset={virtualRow.index + 1}
 						aria-setsize={rows.length}
 						ref={element => {
-							virtualizer.measureElement(element)
+							virtualList.handle.measureElement(element)
 
 							if (sticky) {
 								pinnedRef.current = element

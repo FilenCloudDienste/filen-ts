@@ -1,10 +1,10 @@
-import { useCallback, useLayoutEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual"
+import { useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList } from "@/lib/virtualList"
 import { cn } from "@filen/shared"
 import type { ContactSection } from "@/features/contacts/components/contactsList.logic"
 import type { ContactSectionKey } from "@/features/contacts/lib/selection"
 import { SURFACE_RING } from "@/components/ui/surface"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 
 export interface ContactSectionView {
 	section: ContactSection
@@ -62,22 +62,10 @@ function rowsHeight(count: number): number {
 	return count === 0 ? 0 : count * (ROW_HEIGHT + ROW_DIVIDER) - ROW_DIVIDER
 }
 
-// The contacts page's sections as one window over a flat list of section heads and rows, each section still its own
-// listbox: an account with hundreds of contacts mounts what is in view. Every row's height is fixed, so the layout is
-// known without measuring. Each section's cursor row stays mounted, so Tab always reaches its listbox. Its own file,
-// as useVirtualizer opts it out of the React Compiler (the page stays compiled).
-export function ContactSectionsList({
-	sections,
-	bottomPadding,
-	activeIndexFor,
-	onKeyDown,
-	renderRow,
-	revealRef
-}: ContactSectionsListProps) {
-	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+// The flat list of section heads and rows, with where each section's lie in it.
+function flatSections(sections: readonly ContactSectionView[]): { items: FlatItem[]; layouts: SectionLayout[] } {
 	const items: FlatItem[] = []
 	const layouts: SectionLayout[] = []
-	const activeIndexes: number[] = []
 
 	for (const [sectionIndex, view] of sections.entries()) {
 		layouts.push({
@@ -91,38 +79,39 @@ export function ContactSectionsList({
 		for (let index = 0; index < view.uuids.length; index++) {
 			items.push({ kind: "row", section: sectionIndex, index })
 		}
-
-		activeIndexes.push(activeIndexFor(view.section.key, view.uuids))
 	}
 
-	const pinned = layouts.flatMap((layout, sectionIndex) => {
-		const active = activeIndexes[sectionIndex] ?? -1
+	return { items, layouts }
+}
 
-		return active >= 0 ? [layout.firstRow + active] : []
-	})
-	const pinnedKey = pinned.join(",")
+// The contacts page's sections as one window over a flat list of section heads and rows, each section still its own
+// listbox: an account with hundreds of contacts mounts what is in view. Every row's height is fixed, so the layout is
+// known without measuring. Each section's cursor row stays mounted, so Tab always reaches its listbox.
+export function ContactSectionsList({
+	sections,
+	bottomPadding,
+	activeIndexFor,
+	onKeyDown,
+	renderRow,
+	revealRef
+}: ContactSectionsListProps) {
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	// Memoized by hand: the key and size functions capture it, which holds it mutable across the hook call, so the
+	// compiler would rebuild it, and those functions with it (re-laying every row), on every render.
+	const { items, layouts } = useMemo(() => flatSections(sections), [sections])
+	const activeIndexes = sections.map(view => activeIndexFor(view.section.key, view.uuids))
+	// The cursor rows, as a string: the range function changes with them and nothing else.
+	const pinnedKey = layouts
+		.flatMap((layout, sectionIndex) => {
+			const active = activeIndexes[sectionIndex] ?? -1
 
-	// Memoized by hand: a new extractor re-runs the range, so it changes with the pinned rows and nothing else.
-	const rangeExtractor = useCallback(
-		(range: Range) => {
-			const indexes = defaultRangeExtractor(range)
-			const missing =
-				pinnedKey === ""
-					? []
-					: pinnedKey
-							.split(",")
-							.map(Number)
-							.filter(index => !indexes.includes(index))
+			return active >= 0 ? [layout.firstRow + active] : []
+		})
+		.join(",")
 
-			return missing.length === 0 ? indexes : [...missing, ...indexes].sort((a, b) => a - b)
-		},
-		[pinnedKey]
-	)
-
-	const virtualizer = useVirtualizer({
+	const list = useVirtualList({
 		count: items.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: index => {
 			const item = items[index]
 
@@ -156,7 +145,20 @@ export function ContactSectionsList({
 
 			return item.kind === "head" ? `head:${view.section.key}` : `${view.section.key}:${view.uuids[item.index] ?? String(item.index)}`
 		},
-		rangeExtractor
+		rangeExtractor: range => {
+			const indexes = defaultRangeExtractor(range)
+			const missing =
+				pinnedKey === ""
+					? []
+					: pinnedKey
+							.split(",")
+							.map(Number)
+							.filter(index => !indexes.includes(index))
+
+			return missing.length === 0 ? indexes : [...missing, ...indexes].sort((a, b) => a - b)
+		},
+		// Each section's box is placed off the measurements at render.
+		scrollState: true
 	})
 
 	useLayoutEffect(() => {
@@ -165,12 +167,12 @@ export function ContactSectionsList({
 			const layout = layouts[sectionIndex]
 
 			if (layout !== undefined) {
-				virtualizer.scrollToIndex(layout.firstRow + index)
+				list.handle.scrollToIndex(layout.firstRow + index)
 			}
 		}
 	})
 
-	const virtualItems = virtualizer.getVirtualItems()
+	const virtualItems = list.virtualItems
 
 	function renderSection(view: ContactSectionView, sectionIndex: number): ReactNode {
 		const layout = layouts[sectionIndex]
@@ -179,7 +181,7 @@ export function ContactSectionsList({
 			return null
 		}
 
-		const top = (virtualizer.measurementsCache[layout.headIndex]?.start ?? 0) + layout.gapBefore
+		const top = (list.measurements[layout.headIndex]?.start ?? 0) + layout.gapBefore
 		const rowsTop = top + layout.headingHeight
 		const height = rowsHeight(view.uuids.length)
 		const active = activeIndexes[sectionIndex] ?? -1
@@ -258,7 +260,7 @@ export function ContactSectionsList({
 		>
 			<div
 				className="relative mx-auto w-full max-w-3xl"
-				style={{ height: virtualizer.getTotalSize() }}
+				style={{ height: list.totalSize }}
 			>
 				{sections.map(renderSection)}
 			</div>

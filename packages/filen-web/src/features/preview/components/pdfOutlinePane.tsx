@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useVirtualList } from "@/lib/virtualList"
 import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react"
 import { resolveDestination, type PdfDestination, type PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { scheduleIdle } from "@filen/shared/dom/scheduleIdle"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { cn } from "@filen/shared"
 import {
 	currentSection,
@@ -21,8 +20,7 @@ import {
 // The document's outline as a tree beside the pages (the viewer's left pane, the editor's rail tab): the bookmarks as
 // rows, collapsible, the arrow keys moving through them and Enter going to one; the section the current page is in is
 // marked. A row's destination is resolved (which on a ranged file can read the page tree) only once it is on screen
-// or near it, in idle time, and kept with the document. Its own file, as useVirtualizer opts it out of the React
-// Compiler.
+// or near it, in idle time, and kept with the document.
 
 const ROW_HEIGHT = 28
 const OVERSCAN = 8
@@ -50,6 +48,54 @@ function resolvedOf(document: PdfDomDocument, outline: readonly PdfOutlineItem[]
 	return resolved
 }
 
+// The cache as of the last destination resolved: a new object each time, so what render reads from the cache through
+// it is read again then rather than kept from an earlier render.
+interface Resolution {
+	readonly resolved: Map<number, number | null>
+}
+
+// The section the page is in, as far as the destinations resolved so far tell.
+function sectionAt(resolution: Resolution, page: number): number | null {
+	return currentSection(resolution.resolved, page)
+}
+
+// Resolves the items `wanted` names in idle time, one per slot, into `resolved`, calling `onResolved` after each.
+// Returns the stop.
+function resolveInIdle(
+	document: PdfDomDocument,
+	outline: readonly PdfOutlineItem[],
+	wanted: number[],
+	resolved: Map<number, number | null>,
+	onResolved: () => void
+): () => void {
+	let live = true
+	let cancel = (): void => undefined
+	const step = (): void => {
+		const index = wanted.shift()
+
+		if (!live || index === undefined) return
+
+		const dest = outline[index]?.dest ?? null
+		const done = dest === null ? Promise.resolve(null) : resolveDestination(document, dest)
+
+		void done.then(to => {
+			resolved.set(index, to?.page ?? null)
+
+			if (!live) return
+
+			onResolved()
+			cancel = scheduleIdle(step)
+		})
+	}
+
+	cancel = scheduleIdle(step)
+
+	return () => {
+		live = false
+		cancel()
+	}
+}
+
 export interface PdfOutlinePaneProps {
 	readonly document: PdfDomDocument
 	readonly outline: readonly PdfOutlineItem[]
@@ -66,26 +112,25 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set())
 	const [focused, setFocused] = useState(0)
-	// Bumped as destinations resolve (the cache is outside React state).
-	const [, setResolvedCount] = useState(0)
 	const focusAfterRender = useRef(false)
 	const resolved = resolvedOf(document, outline)
-	// Memoized by hand: useVirtualizer opts this component out of the compiler, and it re-renders on every range,
-	// page and resolved destination.
-	const rows = useMemo(() => visibleRows(outline, collapsed), [outline, collapsed])
-	const virtualizer = useVirtualizer({
+	// Taken again as destinations resolve (the cache is outside React state).
+	const [seen, setSeen] = useState<Resolution>(() => ({ resolved }))
+	const resolution = seen.resolved === resolved ? seen : { resolved }
+	const rows = visibleRows(outline, collapsed)
+	const list = useVirtualList({
 		count: rows.length,
 		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
 		estimateSize: () => ROW_HEIGHT,
-		overscan: OVERSCAN
+		overscan: OVERSCAN,
+		// The rows on screen are resolved off the range.
+		scrollState: true
 	})
-	const range = virtualizer.range
-	const first = range?.startIndex ?? 0
-	const last = range?.endIndex ?? -1
-	const current = currentSection(resolved, page)
-	const positions = useMemo(() => outlinePositions(outline), [outline])
-	const virtualRows = virtualizer.getVirtualItems()
+	const first = list.range?.startIndex ?? 0
+	const last = list.range?.endIndex ?? -1
+	const current = sectionAt(resolution, page)
+	const positions = outlinePositions(outline)
+	const virtualRows = list.virtualItems
 	// The roving tab stop is the focused row while it is rendered; scrolled away, the tree itself takes Tab and hands
 	// focus to the first row on screen.
 	const focusedRendered = virtualRows.some(row => rows[row.index] === focused)
@@ -96,29 +141,9 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 
 		if (wanted.length === 0) return
 
-		let live = true
-		let cancel = scheduleIdle(function step() {
-			const index = wanted.shift()
-
-			if (!live || index === undefined) return
-
-			const dest = outline[index]?.dest ?? null
-			const done = dest === null ? Promise.resolve(null) : resolveDestination(document, dest)
-
-			void done.then(to => {
-				resolved.set(index, to?.page ?? null)
-
-				if (!live) return
-
-				setResolvedCount(count => count + 1)
-				cancel = scheduleIdle(step)
-			})
+		return resolveInIdle(document, outline, wanted, resolved, () => {
+			setSeen({ resolved })
 		})
-
-		return () => {
-			live = false
-			cancel()
-		}
 	}, [document, outline, rows, first, last, resolved])
 
 	// Focus follows a key that moved it, once the row is rendered.
@@ -168,7 +193,7 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 		if (move.kind === "focus") {
 			setFocused(move.index)
 			focusAfterRender.current = true
-			virtualizer.scrollToIndex(Math.max(0, rows.indexOf(move.index)))
+			list.handle.scrollToIndex(Math.max(0, rows.indexOf(move.index)))
 		} else toggle(move.index)
 	}
 
@@ -205,7 +230,7 @@ export function PdfOutlinePane({ document, outline, page, onGo, onClose, classNa
 			>
 				<div
 					className="relative w-full"
-					style={{ height: virtualizer.getTotalSize() }}
+					style={{ height: list.totalSize }}
 				>
 					{virtualRows.map(row => {
 						const index = rows[row.index]

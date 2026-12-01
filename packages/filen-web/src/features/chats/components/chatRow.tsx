@@ -56,9 +56,8 @@ export interface ChatRowProps {
 // row-level context menu (right-click) and ⋯ trigger (hover-revealed), both rendering the SAME shared
 // descriptor list (chatMenu.logic.ts) the thread header's own menu uses.
 //
-// Memoized: its host (chatsSidebar.tsx's ChatsVirtualList) runs the virtualizer, which opts it out of the React
-// Compiler and re-renders it on every range change; with identity-stable props from there, only a row whose own
-// props changed (its selection, its chat) renders again.
+// Memoized: its host (chatsSidebar.tsx's ChatsVirtualList) re-renders on every range change and redraws its window;
+// with identity-stable props from there, only a row whose own props changed (its selection, its chat) renders again.
 export const ChatRow = memo(function ChatRow({
 	chat,
 	selected,

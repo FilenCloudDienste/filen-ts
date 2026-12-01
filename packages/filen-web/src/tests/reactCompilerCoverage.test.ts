@@ -456,8 +456,8 @@ describe("React Compiler coverage", () => {
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
 	})
 
-	// useVirtualizer opts its host out, so it lives in each sidebar's list child; its scroll-driven renders must
-	// not reach the sidebar, and the sidebar's row model must not rebuild on an unrelated render.
+	// Each sidebar's virtualized list lives in its list child, so its scroll-driven renders do not reach the sidebar, and
+	// the sidebar's row model must not rebuild on an unrelated render.
 	it.each([
 		[
 			"src/features/notes/components/notesSidebar.tsx",
@@ -477,11 +477,11 @@ describe("React Compiler coverage", () => {
 			"ChatsSidebar",
 			["chatsWithoutBlockedOneOnOne(", "filterChats(", "buildChatList(", "new Map(", ".sort()"]
 		]
-	])("compiles %s, leaving only its list child to the virtualizer", (file, fnName, derivations) => {
+	])("compiles %s and its list child", (file, fnName, derivations) => {
 		const { events, code } = compileWithCode(file)
 
 		expect(events.some(event => event.kind === "CompileSuccess" && event.fnName === fnName && (event.memoSlots ?? 0) > 0)).toBe(true)
-		expect(events.filter(event => event.kind !== "CompileSuccess")).toHaveLength(1)
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
 		expect(unguardedCalls(code, fnName, derivations)).toEqual([])
 	})
 

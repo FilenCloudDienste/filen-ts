@@ -1,8 +1,9 @@
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
 import type { Options } from "react-hotkeys-hook"
-import { defaultRangeExtractor, useVirtualizer, type Range, type VirtualItem } from "@tanstack/react-virtual"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList, type VirtualItem } from "@/lib/virtualList"
 import { useShallow } from "zustand/shallow"
 import { SearchIcon, MessagesSquareIcon, SquarePenIcon, ChevronDownIcon } from "lucide-react"
 import type { Chat } from "@filen/sdk-rs"
@@ -53,7 +54,6 @@ import { PendingState } from "@/components/pendingState"
 import { ListFilterInput } from "@/components/listFilterInput"
 import { SidebarNotice } from "@/components/sidebarNotice"
 import { BULK_BAR_MIN_SELECTION } from "@/components/selectionActionBar"
-import { observeElementOffsetFromAttach } from "@/lib/virtualScroll"
 import { multiSelectionRingUuids } from "@/lib/useListPointerSelection"
 
 // Next/previous conversation also work in the message field (Slack's Alt+↑/↓): a chord the textarea has no use for.
@@ -613,11 +613,11 @@ function createRowHandlerCache(initial: ChatListCallbacks): RowHandlerCache {
 	}
 }
 
-// Owns the virtualizer, which opts its host out of the React Compiler and re-renders it on every range
-// change while scrolling; split out so ChatsSidebar itself compiles and those renders stay here. Mounted in
-// every state, so the virtualizer lives exactly as long as the sidebar.
+// Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
+// stay here rather than reaching ChatsSidebar. Mounted in every state, so the list lives exactly as long as the
+// sidebar.
 //
-// One virtualizer over the flat item list, rendered as a listbox per section: each listbox is a static box,
+// One virtualized list over the flat item list, rendered as a listbox per section: each listbox is a static box,
 // so its absolutely positioned options still lay out against the shared list container. Headers stay
 // mounted however far the list scrolls, as each names its listbox.
 export function ChatsVirtualList({
@@ -644,33 +644,26 @@ export function ChatsVirtualList({
 		rowHandlers.setLatest({ onAction, onPointerSelect, onToggleSelect })
 	})
 
-	// Memoized by hand (useVirtualizer opts this component out of the React Compiler): the virtualizer
-	// recomputes its window whenever the extractor changes.
-	const rangeExtractor = useCallback(
-		(range: Range) => {
+	const list = useVirtualList({
+		count: items.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: index => (items[index]?.kind === "header" ? SECTION_HEADER_HEIGHT : CHAT_ROW_HEIGHT),
+		overscan: 10,
+		getItemKey: index => items[index]?.key ?? index,
+		// Headers stay mounted however far the list scrolls.
+		rangeExtractor: range => {
 			const indexes = defaultRangeExtractor(range)
 			const missing = headerIndexes.filter(index => !indexes.includes(index))
 
 			return missing.length === 0 ? indexes : [...missing, ...indexes].sort((a, b) => a - b)
-		},
-		[headerIndexes]
-	)
-
-	const virtualizer = useVirtualizer({
-		count: items.length,
-		getScrollElement: () => scrollElement,
-		observeElementOffset: observeElementOffsetFromAttach,
-		estimateSize: index => (items[index]?.kind === "header" ? SECTION_HEADER_HEIGHT : CHAT_ROW_HEIGHT),
-		overscan: 10,
-		getItemKey: index => items[index]?.key ?? index,
-		rangeExtractor
+		}
 	})
 
 	if (fallback !== null) {
 		return fallback
 	}
 
-	const virtualItems = virtualizer.getVirtualItems()
+	const virtualItems = list.virtualItems
 
 	function renderSection(section: ChatSection): ReactNode {
 		const listboxId = `${baseId}-${section}`
@@ -763,7 +756,7 @@ export function ChatsVirtualList({
 			role="group"
 			aria-label={label}
 			className="relative w-full"
-			style={{ height: virtualizer.getTotalSize() }}
+			style={{ height: list.totalSize }}
 		>
 			{CHAT_SECTIONS.map(renderSection)}
 		</div>

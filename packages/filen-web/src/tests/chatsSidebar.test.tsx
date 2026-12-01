@@ -7,8 +7,7 @@ import { QueryClient } from "@tanstack/react-query"
 import type { Chat, ChatParticipant } from "@filen/sdk-rs"
 import { EMPTY_BLOCKED_USERS } from "@filen/shared"
 
-// The sidebar's virtualized list re-renders on every range change (useVirtualizer opts it out of the React
-// Compiler). A conversation row that stays mounted across a range change must not render again, and a selection
+// The sidebar's virtualized list re-renders on every range change. A conversation row that stays mounted across a range change must not render again, and a selection
 // change renders only the row whose selection flipped. Row renders are counted through the row's typing-label hook,
 // which runs once per ChatRow render.
 
