@@ -525,6 +525,8 @@ describe("change detection", () => {
 		sync.emit(drive(2n, fileNew(newFile(parent.uuid, "DOC.txt"))))
 		await advance(2_000)
 		await until(() => offline.items().some(item => item.uuid === next.uuid), "adopted")
+		// The old copy is removed after the store stops naming it, so the item swap alone does not mean it is gone.
+		await until(() => stored(old.uuid) === null, "old copy removed")
 		await advance(5_000)
 
 		expect(methods(sync, base)).toEqual(["getDirOptional", "listDir"])
