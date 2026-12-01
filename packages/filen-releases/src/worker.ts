@@ -1,7 +1,8 @@
 import "./arkJitless.ts"
-import { withStagingPercentage } from "@filen/shared/stagingPercentage"
+import { canonicalStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
 import type { ReleasesBucket } from "./bucket.ts"
 import { DESKTOP_POINTER_KEY, desktopReleaseKey, isManifestName, isObjectName, isStableVersion } from "./layout.ts"
+import { compareVersionsDesc, listAll, renderIndex, type IndexRow } from "./listing.ts"
 import { parsePointer, type ReleasePointer } from "./pointer.ts"
 import { noStore, notFound, serveDerivedText, serveObject } from "./serve.ts"
 
@@ -15,6 +16,8 @@ export const POINTER_TTL_MS = 30_000
 const MANIFEST_CACHE = "no-cache"
 const LATEST_CACHE = "public, max-age=300"
 const RELEASE_CACHE = "public, max-age=31536000, immutable"
+const INDEX_CACHE = "public, max-age=60"
+const RELEASES_PREFIX = "desktop/releases/"
 
 // No release is live yet (first deploy) or the pointer is malformed: ask clients to come back, never cache the answer.
 function unavailable(): Response {
@@ -34,6 +37,19 @@ function pathSegments(pathname: string): string[] | null {
 	} catch {
 		return null
 	}
+}
+
+function indexPage(request: Request, title: string, rows: IndexRow[]): Response {
+	const body = new TextEncoder().encode(renderIndex(title, rows))
+
+	return new Response(request.method === "HEAD" ? null : body, {
+		status: 200,
+		headers: {
+			"Content-Type": "text/html; charset=utf-8",
+			"Cache-Control": INDEX_CACHE,
+			"Content-Length": String(body.byteLength)
+		}
+	})
 }
 
 export function createWorker(now: () => number = Date.now): { fetch(request: Request, env: Env): Promise<Response> } {
@@ -71,9 +87,48 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 		return memo.pointer
 	}
 
+	// Versions newest first; only the pointer's version is marked, and never with its rollout.
+	async function desktopIndex(request: Request, env: Env): Promise<Response> {
+		const [pointer, listed] = await Promise.all([currentPointer(env), listAll(env.RELEASES, RELEASES_PREFIX)])
+		const versions = listed.prefixes
+			.map(prefix => prefix.slice(RELEASES_PREFIX.length, -1))
+			.filter(isStableVersion)
+			.sort(compareVersionsDesc)
+
+		return indexPage(request, "Filen desktop releases", [
+			{ href: "/", label: "../" },
+			...versions.map(version => ({
+				href: `/desktop/releases/${version}/`,
+				label: `${version}/`,
+				...(version === pointer?.version ? { note: "latest" } : {})
+			}))
+		])
+	}
+
+	async function versionIndex(request: Request, env: Env, version: string): Promise<Response> {
+		const prefix = `${RELEASES_PREFIX}${version}/`
+		const { objects } = await listAll(env.RELEASES, prefix)
+
+		if (objects.length === 0) {
+			return notFound()
+		}
+
+		return indexPage(request, `Filen desktop ${version}`, [
+			{ href: "/desktop/", label: "../" },
+			...objects.map(object => {
+				const name = object.key.slice(prefix.length)
+
+				return { href: `/desktop/releases/${version}/${name}`, label: name, size: object.size, uploaded: object.uploaded }
+			})
+		])
+	}
+
 	async function route(request: Request, env: Env, segments: string[]): Promise<Response> {
+		if (segments.length === 1 && segments[0] === "") {
+			return indexPage(request, "Filen releases", [{ href: "/desktop/", label: "Desktop" }])
+		}
+
 		if (segments[0] !== "desktop") {
-			// "/" is the landing page, added with the index.
 			return notFound()
 		}
 
@@ -82,6 +137,14 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 		}
 
 		const [, area, first, second] = segments
+
+		if (area === "" && segments.length === 2) {
+			return desktopIndex(request, env)
+		}
+
+		if (area === "releases" && first !== undefined && isStableVersion(first) && second === "" && segments.length === 4) {
+			return versionIndex(request, env, first)
+		}
 
 		if (area === "latest" && first !== undefined && segments.length === 3) {
 			if (first === "") {
@@ -103,10 +166,8 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			const key = desktopReleaseKey(pointer.version, first)
 
 			if (isManifestName(first)) {
-				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest. 100 is a
-				// full rollout, which carries no key.
-				const percentage =
-					pointer.stagingPercentage === undefined || pointer.stagingPercentage === 100 ? null : pointer.stagingPercentage
+				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest.
+				const percentage = canonicalStagingPercentage(pointer.stagingPercentage ?? null)
 
 				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `s${percentage ?? "none"}`, text =>
 					withStagingPercentage(text, percentage)
@@ -126,7 +187,6 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			}
 		}
 
-		// Includes the "/desktop/" and "/desktop/releases/<version>/" indexes, added later.
 		return notFound()
 	}
 
@@ -138,7 +198,17 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 
 			const segments = pathSegments(new URL(request.url).pathname)
 
-			return segments === null ? notFound() : route(request, env, segments)
+			if (segments === null) {
+				return notFound()
+			}
+
+			try {
+				return await route(request, env, segments)
+			} catch (error) {
+				console.error(error)
+
+				return unavailable()
+			}
 		}
 	}
 }

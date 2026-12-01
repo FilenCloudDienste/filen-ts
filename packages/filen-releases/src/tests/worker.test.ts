@@ -1,5 +1,5 @@
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { DESKTOP_POINTER_KEY } from "../layout.ts"
 import { POINTER_TTL_MS, createWorker } from "../worker.ts"
 import { FakeBucket } from "./fakeBucket.ts"
@@ -39,7 +39,15 @@ function expectUnavailable(response: Response): void {
 	expect(response.headers.get("Retry-After")).toBe("60")
 }
 
+function silenceErrors(): ReturnType<typeof vi.spyOn> {
+	return vi.spyOn(console, "error").mockImplementation(() => undefined)
+}
+
 describe("worker", () => {
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
 	it("latest resolves through the pointer", async () => {
 		const { fetch } = setup()
 
@@ -222,8 +230,29 @@ describe("worker", () => {
 			return get(key, options)
 		}
 
-		await expect(fetch("/desktop/latest/latest.yml")).rejects.toThrow("R2 unavailable")
+		const logged = silenceErrors()
+
+		expectUnavailable(await fetch("/desktop/latest/latest.yml"))
+		expect(logged).toHaveBeenCalledOnce()
 		expect((await fetch("/desktop/latest/latest.yml")).status).toBe(200)
+	})
+
+	it("a failed manifest read is 503 no-store", async () => {
+		const { bucket, fetch } = setup()
+		const get = bucket.get.bind(bucket)
+
+		bucket.get = async (key, options) => {
+			const object = await get(key, options)
+
+			return key.endsWith("latest.yml") && object !== null && "text" in object
+				? { ...object, text: () => Promise.reject(new Error("stream reset")) }
+				: object
+		}
+
+		const logged = silenceErrors()
+
+		expectUnavailable(await fetch("/desktop/latest/latest.yml"))
+		expect(logged).toHaveBeenCalledOnce()
 	})
 
 	it("concurrent requests share one pointer read", async () => {
@@ -248,21 +277,14 @@ describe("worker", () => {
 		"/desktop//latest/x",
 		"/desktop/current.json",
 		"/other",
-		"/"
+		"//",
+		"/desktop/releases//"
 	])("refuses traversal and malformed segments (%s)", async path => {
 		const { bucket, fetch } = setup()
 		const response = await fetch(path)
 
 		expect(response.status).toBe(404)
 		expect(response.headers.get("Cache-Control")).toBe("no-store")
-		expect(bucket.calls).toEqual([])
-	})
-
-	it("index pages are not served yet", async () => {
-		const { bucket, fetch } = setup()
-
-		expect((await fetch("/desktop/")).status).toBe(404)
-		expect((await fetch("/desktop/releases/4.0.1/")).status).toBe(404)
 		expect(bucket.calls).toEqual([])
 	})
 
