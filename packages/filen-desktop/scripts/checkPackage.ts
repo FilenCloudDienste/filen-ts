@@ -13,7 +13,7 @@ import { MAC_TEAM } from "./signRclone.ts"
 
 // Checks the unpacked apps electron-builder leaves in release/: the web build, Electron's and Chromium's license files, tray assets, the sync addon and rclone
 // (both built for the app's arch) and, on Windows, WinFsp's installer made it in, and the app-update.yml baked into
-// each app polls the frozen feed with no channel. On Linux, rclone must be the binary whose sha256 the main bundle
+// each app polls the builder config's feed with no channel and single-range requests. On Linux, rclone must be the binary whose sha256 the main bundle
 // carries, and the deb and rpm, where built, must install 3.x's executable name as a link to it. With --signed, the Windows one must also pin the publisher, which is what makes the updater verify an
 // update's signature, and rclone.exe must carry the publisher's valid Authenticode signature; on macOS the addon and
 // rclone must carry the team's valid signature (the hardened runtime loads nothing else), rclone with the hardened
@@ -343,6 +343,10 @@ for (const arch of archs) {
 
 	if (url === undefined || normalise(url) !== normalise(feedUrl)) {
 		failures.push(`${updateYml}: url is ${url ?? "missing"}, expected ${feedUrl}`)
+	}
+
+	if (!/^useMultipleRangeRequest:\s*false\s*$/m.test(text)) {
+		failures.push(`${updateYml}: useMultipleRangeRequest is not false (R2 serves one range per request)`)
 	}
 
 	if (/^channel:/m.test(text)) {

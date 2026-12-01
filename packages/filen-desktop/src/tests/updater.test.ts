@@ -144,6 +144,8 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	autoDownload = false
 	autoInstallOnAppQuit = false
 	feed: string | null = null
+	// The options of the last setFeedURL call.
+	feedOptions: { provider: "generic"; url: string; useMultipleRangeRequest?: boolean } | null = null
 	// Checks started afresh, not the calls that joined a pending one.
 	checks = 0
 	// downloadUpdate calls (a download without autoDownload).
@@ -162,8 +164,9 @@ class FakeEngine extends EventEmitter implements UpdaterEngine {
 	private offered: Promise<string[]> | null = null
 	private readonly inFlight = new Set<CancellationToken>()
 
-	setFeedURL(options: { provider: "generic"; url: string }): void {
+	setFeedURL(options: { provider: "generic"; url: string; useMultipleRangeRequest?: boolean }): void {
 		this.feed = options.url
+		this.feedOptions = options
 	}
 
 	// A request that never answers (a stalled connection): only abortRequests ends it, with a CancellationError as the
@@ -406,6 +409,15 @@ describe("startUpdater", () => {
 		h.engine.nextCheck = () => Promise.resolve(null)
 		await vi.advanceTimersByTimeAsync(TEST_UPDATE_CHECK_INTERVAL_MS)
 		expect(h.engine.checks).toBe(2)
+	})
+
+	it("test feed keeps the shipped options", async () => {
+		const h = harness({ testFeed: "http://127.0.0.1:43210/" })
+
+		startUpdater(h.deps)
+		h.engine.nextCheck = () => Promise.resolve(null)
+		await vi.advanceTimersByTimeAsync(UPDATE_FIRST_CHECK_DELAY_MS)
+		expect(h.engine.feedOptions).toEqual({ provider: "generic", url: "http://127.0.0.1:43210/", useMultipleRangeRequest: false })
 	})
 
 	describe("watchdog", () => {

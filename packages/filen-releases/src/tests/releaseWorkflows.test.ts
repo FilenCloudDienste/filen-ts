@@ -53,8 +53,9 @@ describe.each(Object.entries(workflows))("%s-desktop.yml", (_, text) => {
 		expect(/^ {2}RELEASES_BUCKET: (\S+)$/m.exec(text)?.[1]).toBe(RELEASES_BUCKET)
 	})
 
-	it("reads the layout feed", () => {
-		expect(/^ {2}DESKTOP_R2_FEED_URL: (\S+)$/m.exec(text)?.[1]).toBe(DESKTOP_FEED_URL)
+	it("names the layout feed once, as DESKTOP_FEED_URL", () => {
+		expect([...text.matchAll(/^ {2}DESKTOP_FEED_URL: (\S+)$/gm)].map(match => match[1])).toEqual([DESKTOP_FEED_URL])
+		expect(text).not.toContain("DESKTOP_R2_FEED_URL")
 	})
 
 	it("checks out the seam, its shared modules and the upload plan", () => {
@@ -77,17 +78,14 @@ describe.each(Object.entries(workflows))("%s-desktop.yml", (_, text) => {
 		const verify = verifySteps(text)
 
 		expect(verify).toHaveLength(1)
-		expect(verify[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}"')
+		expect(verify[0]?.body).toContain('"${DESKTOP_FEED_URL}"')
 		expect(verify[0]?.at).toBeGreaterThan(seamStep(text).at)
 	})
 
-	it("has no CDN upload and names the CDN only for the builder's publish url", () => {
+	it("never names the CDN", () => {
 		expect(text).not.toContain("DESKTOP_FEED_UPLOAD_URL")
 		expect(text).not.toContain("DESKTOP_FEED_UPLOAD_TOKEN")
-
-		for (const line of text.split("\n").filter(candidate => candidate.includes("cdn.filen.io"))) {
-			expect(line).toMatch(/^ {2}DESKTOP_FEED_URL: /)
-		}
+		expect(text).not.toContain("cdn.filen.io")
 	})
 })
 
@@ -145,7 +143,7 @@ describe("release-desktop.yml", () => {
 	})
 
 	it("reads SHA256SUMS back from the R2 feed", () => {
-		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
+		expect(step(text, "Verify SHA256SUMS on R2").body).toContain('"${DESKTOP_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS')
 	})
 })
 
@@ -163,7 +161,7 @@ describe("rollout-desktop.yml", () => {
 		const rollout = steps(text).filter(candidate => candidate.body.includes("node packages/filen-desktop/scripts/rollout.ts "))
 
 		expect(rollout).toHaveLength(1)
-		expect(rollout[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}"')
+		expect(rollout[0]?.body).toContain('"${DESKTOP_FEED_URL}"')
 	})
 
 	it("offers every rollout mode and maps rollback and promote to their seam flags", () => {
@@ -185,15 +183,13 @@ describe("rollout-desktop.yml", () => {
 	it("takes every mode's manifests from their stored copies on R2, never from the GitHub release", () => {
 		const { body } = step(text, "Download the version's manifests")
 
-		expect(body).toContain(
-			'run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"'
-		)
+		expect(body).toContain('run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_FEED_URL}" "${VERSION}"')
 		expect(text).not.toMatch(/\bgh release\b(?! edit filen-desktop@<version> --latest)/)
 		expect(text).not.toContain("GH_TOKEN")
 	})
 
 	it("checks only the manifests after rewriting the pointer", () => {
-		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_R2_FEED_URL}" --manifests-only')
+		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_FEED_URL}" --manifests-only')
 	})
 })
 

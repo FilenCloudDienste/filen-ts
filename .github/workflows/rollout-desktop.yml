@@ -61,9 +61,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The served feed, read by rollout.ts and verifyFeed.ts. DESKTOP_FEED_URL in release-desktop.yml stays the
-  # builder's publish url that scripts/checkPackage.ts checks.
-  DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
+  # The served feed, read by storedManifests.ts, rollout.ts and verifyFeed.ts; the builder's publish url.
+  DESKTOP_FEED_URL: https://releases.filen.io/desktop/latest/
   # The R2 bucket scripts/uploadFeed.sh writes.
   RELEASES_BUCKET: filen-releases
 
@@ -129,14 +128,14 @@ jobs:
       # The version's stored copies on R2 through the Worker's versioned route, checked against its stored SHA256SUMS:
       # exactly what the pointer will serve, whatever state the GitHub release is in.
       - name: Download the version's manifests
-        run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_R2_FEED_URL}" "${VERSION}"
+        run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_FEED_URL}" "${VERSION}"
       # Refuses unless the live feed allows the mode (percentage and pause: the version is live and the manifests match
       # it; rollback: the live version is newer; promote: the live version is older, or the feed serves none), then
       # writes the new stagingPercentage into the local copies.
       - name: Rewrite the staging in the manifests
         run: |
           set -euo pipefail
-          args=(manifests "${DESKTOP_R2_FEED_URL}" "${MODE}" "${VERSION}")
+          args=(manifests "${DESKTOP_FEED_URL}" "${MODE}" "${VERSION}")
           if [ "${MODE}" != "pause" ] && [ -n "${PERCENTAGE}" ]; then
             args+=("${PERCENTAGE}")
           fi
@@ -155,4 +154,4 @@ jobs:
           fi
           bash packages/filen-desktop/scripts/uploadFeed.sh manifests "${VERSION}" "${flag}"
       - name: Verify the served manifests
-        run: node packages/filen-desktop/scripts/verifyFeed.ts manifests "${DESKTOP_R2_FEED_URL}" --manifests-only
+        run: node packages/filen-desktop/scripts/verifyFeed.ts manifests "${DESKTOP_FEED_URL}" --manifests-only

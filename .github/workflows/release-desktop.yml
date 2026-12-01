@@ -36,11 +36,11 @@ permissions:
 env:
   # apt-get gives up on a stalled mirror after 30 s and retries, instead of waiting out the job's timeout.
   APT_NET: -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-  # Must equal the publish url in packages/filen-desktop/electron-builder.ts; scripts/checkPackage.ts enforces it.
-  DESKTOP_FEED_URL: https://cdn.filen.io/@filen/desktop/release/latest/
-  # The R2 bucket scripts/uploadFeed.sh writes, and the feed the release Worker serves from it, read back after upload.
+  # The feed the release Worker serves, read back after upload. Must equal the publish url in
+  # packages/filen-desktop/electron-builder.ts; scripts/checkPackage.ts enforces it.
+  DESKTOP_FEED_URL: https://releases.filen.io/desktop/latest/
+  # The R2 bucket scripts/uploadFeed.sh writes.
   RELEASES_BUCKET: filen-releases
-  DESKTOP_R2_FEED_URL: https://releases.filen.io/desktop/latest/
 
 jobs:
   preflight:
@@ -692,7 +692,7 @@ jobs:
       # version's own stored copies instead.
       - name: Verify the served feed
         if: steps.feed.outputs.pointer == 'written'
-        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_R2_FEED_URL}"
+        run: node packages/filen-desktop/scripts/verifyFeed.ts release "${DESKTOP_FEED_URL}"
       # A mismatch or failure stops the job before the GitHub release is made public. The served copy is retried for
       # longer than the Worker keeps the previous pointer (30 s). Without a new pointer, this version's stored copies
       # are read back from its own directory instead, every file against SHA256SUMS.
@@ -704,7 +704,7 @@ jobs:
           fetch=(curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors -H 'Cache-Control: no-cache')
           if [ "${POINTER}" = "written" ]; then
             for attempt in 1 2 3 4 5 6; do
-              if "${fetch[@]}" "${DESKTOP_R2_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS; then
+              if "${fetch[@]}" "${DESKTOP_FEED_URL}SHA256SUMS" | cmp - release/SHA256SUMS; then
                 exit 0
               fi
               echo "SHA256SUMS on R2: no match (attempt ${attempt}/6)"
@@ -712,7 +712,7 @@ jobs:
             done
             exit 1
           fi
-          base="${DESKTOP_R2_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"
+          base="${DESKTOP_FEED_URL%latest/}releases/${GITHUB_REF_NAME#filen-desktop@}/"
           "${fetch[@]}" "${base}SHA256SUMS" | cmp - release/SHA256SUMS
           rm -rf r2readback
           mkdir r2readback

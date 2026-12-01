@@ -64,7 +64,7 @@ export interface UpdaterEngine {
 	logger: Logger | null
 	autoDownload: boolean
 	autoInstallOnAppQuit: boolean
-	setFeedURL(options: { provider: "generic"; url: string }): void
+	setFeedURL(options: { provider: "generic"; url: string; useMultipleRangeRequest?: boolean }): void
 	on(event: "error", listener: (error: Error) => void): unknown
 	on(event: "checking-for-update", listener: () => void): unknown
 	on(event: "update-available", listener: (info: UpdateInfo) => void): unknown
@@ -259,7 +259,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 		engine.autoInstallOnAppQuit = true
 
 		if (testFeed !== null) {
-			engine.setFeedURL({ provider: "generic", url: testFeed })
+			engine.setFeedURL({ provider: "generic", url: testFeed, useMultipleRangeRequest: false })
 			log.info(`updater: test feed ${testFeed}`)
 		}
 

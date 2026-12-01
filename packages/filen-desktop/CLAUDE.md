@@ -30,7 +30,7 @@ native/dragOut/win/   Rust napi-rs addon for Explorer drag-out (crate filen-drag
 native/mac/     Swift Node-API addon for macOS (quarantine; built per arch to build/native/mac-<arch>/filen-mac.node, macOS 13 floor)
 native/shared/  Node-API module map and value helpers every Swift addon compiles with (scripts/swiftAddon.ts)
 scripts/        build, dev, staging, packaging, feed and package checks; scripts/ci/ holds the e2e tests (e2e.ts)
-electron-builder.ts   packaging config; everything 3.x clients can observe (appId, names, feed URL) is frozen
+electron-builder.ts   packaging config; everything 3.x clients can observe is frozen (appId, names; the 4.x feed is releases.filen.io)
 ```
 
 The renderer is filen-web itself; desktop-only UI lives there behind `window.desktop`.

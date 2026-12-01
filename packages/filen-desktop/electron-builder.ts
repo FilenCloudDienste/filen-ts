@@ -6,8 +6,10 @@ import { appexSource, installAppex, signMac } from "./scripts/fileProviderAppex.
 import { legacyLinkFpmMapping, stageLegacyExecutableLink } from "./scripts/legacyExecutable.ts"
 import { signRclone } from "./scripts/signRclone.ts"
 
-// Everything here that installed 3.x clients can observe (appId, productName, artifact names, feed URL, install
-// locations, Linux package name) is frozen: changing any of it stops the fleet from upgrading in place.
+// The identity installed 3.x clients observe (appId, productName, artifact names, install locations, Linux package
+// name) is frozen: changing any of it stops the fleet from upgrading in place. The feed URL of 4.x builds is
+// releases.filen.io. The 3.x CDN feed is maintained by hand outside CI, and a 4.x build installed through it polls
+// releases.filen.io from then on.
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
 const archs: ("x64" | "arm64")[] = ["x64", "arm64"]
@@ -120,8 +122,8 @@ const config: Configuration = {
 	npmRebuild: false,
 	nodeGypRebuild: false,
 	// No channel, and none derived from a prerelease version: a channel renames the feed manifests the installed
-	// clients poll.
-	publish: [{ provider: "generic", url: "https://cdn.filen.io/@filen/desktop/release/latest/" }],
+	// clients poll. R2 serves one range per request, so differential downloads ask for one range at a time.
+	publish: [{ provider: "generic", url: "https://releases.filen.io/desktop/latest/", useMultipleRangeRequest: false }],
 	detectUpdateChannel: false,
 	electronFuses: {
 		runAsNode: false,

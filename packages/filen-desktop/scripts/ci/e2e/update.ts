@@ -258,6 +258,8 @@ export type FeedVia = "r2" | "plain"
 // An installed app whose app-update.yml carries this is held to single-range requests on the r2 feed. A from-version
 // without it may send multi-range requests; electron-updater falls back to a full download there.
 const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
+// The feed every 4.x build polls, as its app-update.yml names it.
+const R2_FEED = /^url:\s*https:\/\/releases\.filen\.io\/desktop\/latest\/\s*$/m
 
 // What a feed serves for one update of `updateFile` (updateFileFor: the file the from-version downloads). `updatePath`
 // is where the updater fetches the update file, as the feed logs it: the bare name on the plain feed, the versioned
@@ -777,6 +779,15 @@ export async function runUpdate({
 		if (!existsSync(marker) || readFileSync(marker, "utf8") !== token) {
 			fail(`${marker} did not survive the update: userData was removed or replaced`)
 		}
+
+		// N, as installed, polls the R2 feed with single-range requests.
+		target.resource("app-update.yml", file => {
+			const text = readFileSync(file, "utf8")
+
+			if (!R2_FEED.test(text) || !SINGLE_RANGES.test(text)) {
+				fail(`${file}: app-update.yml does not name the R2 feed with single-range requests`)
+			}
+		})
 
 		// One log, both versions: the new app started on the very userData the old one used.
 		if (!legacy) {
