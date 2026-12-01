@@ -367,7 +367,7 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 			chmodSync(path.join(shim, "mv"), 0o755)
 		}
 
-		const served = await feedFor(target, nextDir, nextVersion, undefined, "r2")
+		const served = await feedFor(target, nextDir, nextVersion, undefined, "r2", { dir: prevDir, version: prevVersion })
 
 		served.failed?.catch((error: unknown) => {
 			ranges.violation = error

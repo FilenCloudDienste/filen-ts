@@ -25,6 +25,8 @@ The release-download Worker for `releases.filen.io`, serving Filen release artif
 
 Object responses carry an `ETag` (and `Last-Modified`, except a manifest under `/desktop/latest/`, whose bytes depend on the pointer), answer conditional requests (304/412) and a single `Range` (206/416).
 
+A manifest under `/desktop/latest/` also names its files by their versioned path: every bare file name in `files[].url` and the legacy `path` becomes `../releases/<version>/<name>`. electron-updater finds the installed version's blockmap by swapping the version inside a file's URL, so a differential download asks for `/desktop/releases/<installed>/<name>.blockmap`. Hashes and sizes are unchanged, and the downloaded file keeps its bare name.
+
 ## Layout and pointer
 
 - `desktop/releases/<version>/<name>`: a stable release's artifacts and its electron-updater manifests. Artifacts are uploaded before the manifests that name them, and an uploaded version is never rewritten.

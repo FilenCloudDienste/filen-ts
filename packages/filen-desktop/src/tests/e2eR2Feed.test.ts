@@ -1,14 +1,23 @@
+import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { promisify } from "node:util"
+import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { createWorker } from "@filen/releases/worker"
+import type { UpdateInfo } from "electron-updater"
+import { Provider, resolveFiles } from "electron-updater/out/providers/Provider.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { parseFeed } from "../../scripts/feed.ts"
 import { RELEASES_WORKER_ENV, startR2Feed, type R2FeedServer, type ReleasesWorker } from "../../scripts/ci/e2e/r2Feed.ts"
 
 const dirs: string[] = []
 const servers: R2FeedServer[] = []
-const MANIFEST = "version: 4.0.1\nfiles:\n  - url: Filen_mac_arm64.zip\n    size: 1000\npath: Filen_mac_arm64.zip\n"
 const ZIP = Buffer.alloc(1000, 7)
+const ZIP_SHA512 = createHash("sha512").update(ZIP).digest("base64")
+const MANIFEST = `version: 4.0.1\nfiles:\n  - url: Filen_mac_arm64.zip\n    sha512: ${ZIP_SHA512}\n    size: 1000\npath: Filen_mac_arm64.zip\nsha512: ${ZIP_SHA512}\n`
+const SERVED = withVersionedFileUrls(MANIFEST, "4.0.1")
 
 afterEach(async () => {
 	for (const server of servers.splice(0)) {
@@ -31,14 +40,19 @@ function releaseDir(): string {
 	return dir
 }
 
-async function start(strictRanges: boolean, worker: () => ReleasesWorker = createWorker): Promise<R2FeedServer> {
+async function start(
+	strictRanges: boolean,
+	worker: () => ReleasesWorker = createWorker,
+	previous?: { dir: string; version: string }
+): Promise<R2FeedServer> {
 	const dir = releaseDir()
 	const server = await startR2Feed({
 		dir,
 		version: "4.0.1",
 		names: ["latest-mac.yml", "Filen_mac_arm64.zip"],
 		strictRanges,
-		worker
+		worker,
+		...(previous === undefined ? {} : { previous })
 	})
 
 	servers.push(server)
@@ -69,8 +83,9 @@ describe("e2e R2 feed", () => {
 		const response = await fetch(`${server.url}latest-mac.yml`)
 
 		expect(response.status).toBe(200)
-		expect(await response.text()).toBe(MANIFEST)
-		expect(server.requests).toEqual([{ path: "latest-mac.yml", status: 200, bytes: MANIFEST.length }])
+		expect(await response.text()).toBe(SERVED)
+		expect(server.requests).toEqual([{ path: "latest-mac.yml", status: 200, bytes: SERVED.length }])
+		expect(server.releasePath).toBe("/desktop/releases/4.0.1/")
 	})
 
 	it("refuses to start when the Worker serves before the pointer", async () => {
@@ -89,12 +104,14 @@ describe("e2e R2 feed", () => {
 
 	it("single ranges pass", async () => {
 		const server = await start(true)
-		const response = await fetch(`${server.url}Filen_mac_arm64.zip`, { headers: { Range: "bytes=0-99" } })
+		const response = await fetch(new URL("../releases/4.0.1/Filen_mac_arm64.zip", server.url), { headers: { Range: "bytes=0-99" } })
 
 		expect(response.status).toBe(206)
 		expect((await response.arrayBuffer()).byteLength).toBe(100)
 		expect(server.ranges).toEqual(["bytes=0-99"])
-		expect(server.requests).toEqual([{ path: "Filen_mac_arm64.zip", status: 206, bytes: 100, range: "bytes=0-99" }])
+		expect(server.requests).toEqual([
+			{ path: "/desktop/releases/4.0.1/Filen_mac_arm64.zip", status: 206, bytes: 100, range: "bytes=0-99" }
+		])
 	})
 
 	it("strict mode fails on a multi-range request", async () => {
@@ -135,6 +152,73 @@ describe("e2e R2 feed", () => {
 		const again = await fetch(`${server.url}Filen_mac_arm64.zip`, { headers: { "If-None-Match": etag } })
 
 		expect(again.status).toBe(304)
+	})
+
+	it("the updater resolves the served urls to the versioned files and the installed version's blockmap", async () => {
+		const previous = mkdtempSync(path.join(os.tmpdir(), "filen-e2e-r2-prev-"))
+
+		dirs.push(previous)
+		writeFileSync(path.join(previous, "Filen_mac_arm64.zip.blockmap"), "old blockmap")
+		writeFileSync(path.join(previous, "Filen_mac_arm64.zip"), "not stored")
+
+		const server = await start(false, createWorker, { dir: previous, version: "4.0.0" })
+		const served = await (await fetch(`${server.url}latest-mac.yml`)).text()
+		const feed = parseFeed(served, "latest-mac.yml")
+		const info: UpdateInfo = {
+			version: feed.top.get("version") ?? "",
+			files: feed.files.map(file => ({ url: file.url, sha512: file.sha512, size: file.size })),
+			path: feed.top.get("path") ?? "",
+			sha512: feed.top.get("sha512") ?? "",
+			releaseDate: ""
+		}
+		const [file] = resolveFiles(info, new URL(server.url))
+
+		expect(file?.url.pathname).toBe("/desktop/releases/4.0.1/Filen_mac_arm64.zip")
+		// The cached update keeps the bare name (AppUpdater's getCacheUpdateFileName).
+		expect(path.basename(decodeURIComponent(file?.url.pathname ?? ""))).toBe("Filen_mac_arm64.zip")
+
+		const [oldBlockmap, newBlockmap] = await Provider.prototype.getBlockMapFiles.call(
+			null,
+			file?.url ?? new URL(server.url),
+			"4.0.0",
+			"4.0.1"
+		)
+
+		expect(oldBlockmap?.pathname).toBe("/desktop/releases/4.0.0/Filen_mac_arm64.zip.blockmap")
+		expect(newBlockmap?.pathname).toBe("/desktop/releases/4.0.1/Filen_mac_arm64.zip.blockmap")
+		expect(await (await fetch(oldBlockmap ?? "")).text()).toBe("old blockmap")
+		expect(await (await fetch(newBlockmap ?? "")).text()).toBe("blockmap")
+		// Only the installed release's blockmaps are stored beside it.
+		expect((await fetch(new URL("/desktop/releases/4.0.0/Filen_mac_arm64.zip", server.url))).status).toBe(404)
+	})
+
+	it("refuses to store the installed release over the served one", async () => {
+		const previous = mkdtempSync(path.join(os.tmpdir(), "filen-e2e-r2-prev-"))
+
+		dirs.push(previous)
+
+		await expect(start(false, createWorker, { dir: previous, version: "4.0.1" })).rejects.toThrow(/cannot be stored beside 4\.0\.1/)
+	})
+
+	it("verifyFeed reads the Worker's feed back", async () => {
+		const server = await start(false)
+		const local = mkdtempSync(path.join(os.tmpdir(), "filen-e2e-r2-verify-"))
+
+		dirs.push(local)
+		writeFileSync(path.join(local, "latest-mac.yml"), MANIFEST)
+
+		const { stdout } = await promisify(execFile)(process.execPath, [
+			path.join(import.meta.dirname, "../../scripts/verifyFeed.ts"),
+			local,
+			server.url
+		])
+
+		expect(stdout).toContain("latest-mac.yml: published copy matches")
+		expect(stdout).toContain("../releases/4.0.1/Filen_mac_arm64.zip: served copy matches (1000 bytes)")
+		expect(server.requests.map(request => `${String(request.status)} ${request.path}`)).toEqual([
+			"200 latest-mac.yml",
+			"200 /desktop/releases/4.0.1/Filen_mac_arm64.zip"
+		])
 	})
 
 	it("startR2Feed without a worker needs the bundle", async () => {

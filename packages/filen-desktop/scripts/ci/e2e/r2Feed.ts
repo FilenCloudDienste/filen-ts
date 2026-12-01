@@ -29,12 +29,17 @@ export interface R2FeedOptions {
 	names: readonly string[]
 	// A multi-range request fails the run instead of being logged only.
 	strictRanges: boolean
+	// The installed release: its blockmaps are stored under its version, where the served manifest's file urls send
+	// the updater for the old blockmap of a differential download.
+	previous?: { dir: string; version: string }
 	// A fresh Worker per call (the Worker's createWorker); defaults to the bundle's. The pre-launch probe gets its own,
 	// because a Worker remembers a missing pointer for a while.
 	worker?: () => ReleasesWorker
 }
 
 export interface R2FeedServer extends FeedServer {
+	// Where the release files are requested (/desktop/releases/<X.Y.Z>/): the served manifests name them there.
+	releasePath: string
 	// Every Range header sent, in order.
 	ranges: string[]
 	// Rejects at the first multi-range request when strictRanges is set; never settles otherwise.
@@ -180,7 +185,8 @@ function place(from: string, to: string): void {
  * hard-linked) and is removed on close().
  *
  * The Worker serves stable versions only; a prerelease is stored under its X.Y.Z, which only names the directory: the
- * updater reads the version from the manifest.
+ * updater reads the version from the manifest. The Worker points the manifest's file urls at that directory, so a
+ * prerelease's old blockmap url (the manifest version swapped for the installed one in the path) is its new one.
  */
 export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer> {
 	const workerFor = options.worker ?? (await bundledWorker())
@@ -193,6 +199,21 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 
 	for (const name of names) {
 		place(path.join(options.dir, name), path.join(releaseDir, name))
+	}
+
+	if (options.previous !== undefined) {
+		const { dir, version } = options.previous
+		const previousDir = path.join(root, "desktop", "releases", version)
+
+		if (!/^\d+\.\d+\.\d+$/.test(version) || version === release) {
+			fail(`${version} cannot be stored beside ${release} as the installed release`)
+		}
+
+		mkdirSync(previousDir, { recursive: true })
+
+		for (const name of readdirSync(dir).filter(entry => entry.endsWith(".blockmap"))) {
+			place(path.join(dir, name), path.join(previousDir, name))
+		}
 	}
 
 	const bucket = fsBucket(root)
@@ -309,6 +330,7 @@ export async function startR2Feed(options: R2FeedOptions): Promise<R2FeedServer>
 
 	return {
 		url,
+		releasePath: `/desktop/releases/${release}/`,
 		requests,
 		ranges,
 		failed,

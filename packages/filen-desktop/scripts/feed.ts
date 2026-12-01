@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import type { Readable } from "node:stream"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
+import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
 
 // The electron-updater manifests (latest*.yml) as electron-builder writes them: flat top-level scalars plus one
@@ -282,10 +283,11 @@ export function rolloutRefusal(mode: RolloutMode, version: string, local: readon
 
 /**
  * Whether a local manifest is the live one apart from its stagingPercentage, so staging or pausing the live release
- * republishes exactly its hashes and sizes.
+ * republishes exactly its hashes and sizes. The live copy is the one the release Worker serves for `version`, with its
+ * file urls pointed at that version's release files.
  */
-export function sameApartFromStaging(localText: string, liveText: string): boolean {
-	return withStagingPercentage(localText, null) === withStagingPercentage(liveText, null)
+export function sameApartFromStaging(localText: string, liveText: string, version: string): boolean {
+	return withVersionedFileUrls(withStagingPercentage(localText, null), version) === withStagingPercentage(liveText, null)
 }
 
 /**

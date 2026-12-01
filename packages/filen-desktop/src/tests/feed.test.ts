@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
 import { parseFeed, rewriteFeed, rolloutRefusal, rolloutStaging, sameApartFromStaging, stagingPercentage } from "../../scripts/feed.ts"
@@ -265,9 +266,14 @@ describe("rolloutRefusal", () => {
 	})
 
 	it("compares local and live manifests apart from stagingPercentage", () => {
-		expect(sameApartFromStaging(win, `stagingPercentage: 30\n${win}`)).toBe(true)
-		expect(sameApartFromStaging(`stagingPercentage: 10\n${win}`, win)).toBe(true)
-		expect(sameApartFromStaging(win, win.replace("size: 500", "size: 501"))).toBe(false)
+		const live = withVersionedFileUrls(win, "4.0.0")
+
+		expect(sameApartFromStaging(win, `stagingPercentage: 30\n${live}`, "4.0.0")).toBe(true)
+		expect(sameApartFromStaging(`stagingPercentage: 10\n${win}`, live, "4.0.0")).toBe(true)
+		expect(sameApartFromStaging(win, live.replace("size: 500", "size: 501"), "4.0.0")).toBe(false)
+		// The live copy names the versioned files the Worker serves; one with bare names or another version is not it.
+		expect(sameApartFromStaging(win, win, "4.0.0")).toBe(false)
+		expect(sameApartFromStaging(win, live, "4.0.1")).toBe(false)
 	})
 
 	it("returns null when they match", () => {

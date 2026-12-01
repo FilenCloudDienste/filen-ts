@@ -1,4 +1,5 @@
 import "./arkJitless.ts"
+import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { canonicalStagingPercentage, withStagingPercentage } from "@filen/shared/stagingPercentage"
 import type { ReleasesBucket } from "./bucket.ts"
 import { DESKTOP_POINTER_KEY, desktopReleaseKey, isManifestName, isObjectName, isStableVersion } from "./layout.ts"
@@ -170,11 +171,13 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			const key = desktopReleaseKey(pointer.version, first)
 
 			if (isManifestName(first)) {
-				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest.
+				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest. File urls
+				// name the version's immutable copies, where the updater finds the installed version's blockmap.
+				const { version } = pointer
 				const percentage = canonicalStagingPercentage(pointer.stagingPercentage ?? null)
 
-				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `s${percentage ?? "none"}`, text =>
-					withStagingPercentage(text, percentage)
+				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `${version}-s${percentage ?? "none"}`, text =>
+					withStagingPercentage(withVersionedFileUrls(text, version), percentage)
 				)
 			}
 

@@ -1,3 +1,4 @@
+import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { DESKTOP_POINTER_KEY } from "../layout.ts"
@@ -82,12 +83,12 @@ describe("worker", () => {
 		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":50}\n')
 
 		const staged = await fetch("/desktop/latest/latest.yml")
-		const stagedBody = withStagingPercentage(stored, 50)
+		const stagedBody = withStagingPercentage(withVersionedFileUrls(stored, "4.0.1"), 50)
 
 		expect(staged.status).toBe(200)
 		expect(staged.headers.get("Cache-Control")).toBe("no-cache")
 		expect(staged.headers.get("Content-Type")).toBe("text/yaml")
-		expect(staged.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(staged.headers.get("ETag")).toBe('W/"etag-6-4.0.1-s50"')
 		expect(staged.headers.get("Content-Length")).toBe(String(new TextEncoder().encode(stagedBody).byteLength))
 		expect(await staged.text()).toBe(stagedBody)
 
@@ -100,14 +101,14 @@ describe("worker", () => {
 		const head = await fetch("/desktop/latest/latest.yml", "HEAD")
 
 		expect(head.status).toBe(200)
-		expect(head.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(head.headers.get("ETag")).toBe('W/"etag-6-4.0.1-s50"')
 		expect(head.headers.get("Content-Length")).toBe(staged.headers.get("Content-Length"))
 		expect(head.body).toBeNull()
 
-		const unchanged = await fetch("/desktop/latest/latest.yml", "GET", { "If-None-Match": 'W/"etag-6-s50"' })
+		const unchanged = await fetch("/desktop/latest/latest.yml", "GET", { "If-None-Match": 'W/"etag-6-4.0.1-s50"' })
 
 		expect(unchanged.status).toBe(304)
-		expect(unchanged.headers.get("ETag")).toBe('W/"etag-6-s50"')
+		expect(unchanged.headers.get("ETag")).toBe('W/"etag-6-4.0.1-s50"')
 		expect(unchanged.body).toBeNull()
 
 		// The pre-staging tag no longer matches.
@@ -121,6 +122,66 @@ describe("worker", () => {
 		expect(await (await fetch("/desktop/latest/Filen_win.exe")).text()).toBe("installer")
 	})
 
+	it("served manifests point at the versioned release files", async () => {
+		const { bucket, fetch } = setup()
+		const stored = [
+			"version: 4.0.1",
+			"files:",
+			"  - url: Filen_win.exe",
+			"    sha512: winExe==",
+			"    size: 500",
+			"    blockMapSize: 1234",
+			"    isAdminRightsRequired: true",
+			"  - url: https://example.com/Filen_other.exe",
+			"    sha512: other==",
+			"    size: 7",
+			"path: Filen_win.exe",
+			"sha512: winExe==",
+			""
+		].join("\n")
+
+		bucket.put("desktop/releases/4.0.1/latest.yml", stored)
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.1","stagingPercentage":20}\n')
+
+		const response = await fetch("/desktop/latest/latest.yml")
+
+		expect(response.headers.get("ETag")).toBe('W/"etag-6-4.0.1-s20"')
+		expect(await response.text()).toBe(
+			[
+				"stagingPercentage: 20",
+				"version: 4.0.1",
+				"files:",
+				"  - url: ../releases/4.0.1/Filen_win.exe",
+				"    sha512: winExe==",
+				"    size: 500",
+				"    blockMapSize: 1234",
+				"    isAdminRightsRequired: true",
+				"  - url: https://example.com/Filen_other.exe",
+				"    sha512: other==",
+				"    size: 7",
+				"path: ../releases/4.0.1/Filen_win.exe",
+				"sha512: winExe==",
+				""
+			].join("\n")
+		)
+
+		// The relative url resolves against the feed to the immutable copy, which the Worker serves.
+		const file = new URL("../releases/4.0.1/Filen_win.exe", `${ORIGIN}/desktop/latest/`)
+
+		expect(file.pathname).toBe("/desktop/releases/4.0.1/Filen_win.exe")
+		expect(await (await fetch(file.pathname)).text()).toBe("installer")
+		expect(await (await fetch("/desktop/releases/4.0.1/latest.yml")).text()).toBe(stored)
+	})
+
+	it("the manifest tag follows the pointer's version", async () => {
+		const { bucket, fetch } = setup()
+
+		bucket.put("desktop/releases/4.0.0/latest.yml", "version: 4.0.1\n")
+		bucket.put(DESKTOP_POINTER_KEY, '{"version":"4.0.0"}\n')
+
+		expect((await fetch("/desktop/latest/latest.yml")).headers.get("ETag")).toMatch(/-4\.0\.0-snone"$/)
+	})
+
 	it("a pointer without stagingPercentage serves the manifest fully rolled out", async () => {
 		const { bucket, fetch } = setup()
 		const stored = withStagingPercentage("version: 4.0.1\n", 10)
@@ -130,7 +191,7 @@ describe("worker", () => {
 		const response = await fetch("/desktop/latest/latest.yml")
 		const body = withStagingPercentage(stored, null)
 
-		expect(response.headers.get("ETag")).toBe('W/"etag-6-snone"')
+		expect(response.headers.get("ETag")).toBe('W/"etag-6-4.0.1-snone"')
 		expect(response.headers.get("Content-Length")).toBe(String(body.length))
 		expect(await response.text()).toBe(body)
 	})
@@ -144,7 +205,7 @@ describe("worker", () => {
 
 		const response = await fetch("/desktop/latest/latest.yml")
 
-		expect(response.headers.get("ETag")).toBe('W/"etag-6-snone"')
+		expect(response.headers.get("ETag")).toBe('W/"etag-6-4.0.1-snone"')
 		expect(await response.text()).toBe(withStagingPercentage(stored, null))
 	})
 
@@ -155,7 +216,7 @@ describe("worker", () => {
 
 		const response = await fetch("/desktop/latest/latest.yml")
 
-		expect(response.headers.get("ETag")).toBe('W/"etag-3-s0"')
+		expect(response.headers.get("ETag")).toBe('W/"etag-3-4.0.1-s0"')
 		expect(await response.text()).toBe("stagingPercentage: 0\nversion: 4.0.1\n")
 	})
 

@@ -259,13 +259,24 @@ export type FeedVia = "r2" | "plain"
 // without it may send multi-range requests; electron-updater falls back to a full download there.
 const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
 
+// What a feed serves for one update. `updatePath` is where the updater fetches the update file, as the feed logs it: the
+// bare name on the plain feed, the versioned release path on the r2 feed (the Worker's manifests name it there).
+// `blockmapPaths` are the only places the updater may fetch a blockmap from: N's, and N-1's when `previous` is stored.
 export async function feedFor(
 	target: Target,
 	nextDir: string,
 	nextVersion: string,
 	plan?: FeedFaultPlan,
-	via: FeedVia = "plain"
-): Promise<{ server: FeedServer; size: number; sha512: string; failed: Promise<never> | null }> {
+	via: FeedVia = "plain",
+	previous?: { dir: string; version: string }
+): Promise<{
+	server: FeedServer
+	size: number
+	sha512: string
+	failed: Promise<never> | null
+	updatePath: string
+	blockmapPaths: string[]
+}> {
 	if (via === "r2" && plan !== undefined) {
 		fail("the update fault launch serves its faults through serveFeed, never the r2 feed")
 	}
@@ -293,20 +304,37 @@ export async function feedFor(
 
 	if (via === "r2") {
 		const strictRanges = target.resource("app-update.yml", file => SINGLE_RANGES.test(readFileSync(file, "utf8")))
-		const server = await startR2Feed({ dir: nextDir, version: nextVersion, names, strictRanges })
+		const server = await startR2Feed({
+			dir: nextDir,
+			version: nextVersion,
+			names,
+			strictRanges,
+			...(previous === undefined ? {} : { previous })
+		})
+		const updatePath = `${server.releasePath}${target.updateFile}`
 
 		console.log(
-			`r2 feed ${server.url} serving ${names.join(", ")} and their blockmaps; multi-range requests ${strictRanges ? "fail the run" : "logged only"}`
+			`r2 feed ${server.url} serving ${names.join(", ")} and their blockmaps under ${server.releasePath}${previous === undefined ? "" : `, and ${previous.version}'s blockmaps`}; multi-range requests ${strictRanges ? "fail the run" : "logged only"}`
 		)
 
-		return { server, size: entry.size, sha512: entry.sha512, failed: server.failed }
+		return {
+			server,
+			size: entry.size,
+			sha512: entry.sha512,
+			failed: server.failed,
+			updatePath,
+			blockmapPaths: [
+				`${updatePath}.blockmap`,
+				...(previous === undefined ? [] : [`/desktop/releases/${previous.version}/${target.updateFile}.blockmap`])
+			]
+		}
 	}
 
 	const server = await serveFeed(nextDir, names, plan)
 
 	console.log(`feed ${server.url} serving ${names.join(", ")}`)
 
-	return { server, size: entry.size, sha512: entry.sha512, failed: null }
+	return { server, size: entry.size, sha512: entry.sha512, failed: null, updatePath: target.updateFile, blockmapPaths: [] }
 }
 
 // The installed app's rclone: built for the runner's CPU and the pinned release.
@@ -477,7 +505,14 @@ export async function runUpdate({
 		const mark = logMark(target)
 		// N-1 -> N as it ships; the 3.x releases keep the plain feed.
 		const via: FeedVia = scenario === "previous" ? "r2" : "plain"
-		const served = await feedFor(target, nextDir, nextVersion, undefined, via)
+		const served = await feedFor(
+			target,
+			nextDir,
+			nextVersion,
+			undefined,
+			via,
+			via === "r2" && prevDir !== null && prevVersion !== null ? { dir: prevDir, version: prevVersion } : undefined
+		)
 		const ranges: { violation: unknown } = { violation: null }
 
 		served.failed?.catch((error: unknown) => {
@@ -554,12 +589,12 @@ export async function runUpdate({
 		const staged = path.join(target.updaterCache, "pending", target.updateFile)
 		const fetched = () =>
 			served.server.requests.some(
-				request => request.path === target.updateFile && request.status === 200 && request.bytes === served.size
+				request => request.path === served.updatePath && request.status === 200 && request.bytes === served.size
 			) ||
 			(via === "r2" && existsSync(staged))
 		// Every byte of the update file the feed has sent so far, over all requests.
 		const sentBytes = () =>
-			served.server.requests.filter(request => request.path === target.updateFile).reduce((sum, request) => sum + request.bytes, 0)
+			served.server.requests.filter(request => request.path === served.updatePath).reduce((sum, request) => sum + request.bytes, 0)
 		let seen = "nothing looked at yet"
 		const look = (): string => {
 			seen = describeProcesses([...from.mainProcesses(), ...(from === target ? [] : target.mainProcesses())])
@@ -750,7 +785,7 @@ export async function runUpdate({
 		}
 
 		if (via === "plain") {
-			const download = feed.requests.find(request => request.path === target.updateFile && request.status === 200)
+			const download = feed.requests.find(request => request.path === served.updatePath && request.status === 200)
 
 			if (!download || download.bytes !== served.size) {
 				fail(`${target.updateFile} was not downloaded in full from the feed (expected ${String(served.size)} bytes)`)
@@ -760,12 +795,12 @@ export async function runUpdate({
 				throw ranges.violation
 			}
 
-			const fetches = feed.requests.filter(request => request.path === target.updateFile)
+			const fetches = feed.requests.filter(request => request.path === served.updatePath)
 			const whole = fetches.some(request => request.status === 200 && request.bytes === served.size)
 			const parts = fetches.filter(request => request.status === 206)
 
 			if (!whole && parts.length === 0) {
-				fail(`${target.updateFile} was fetched neither whole (${String(served.size)} bytes) nor in ranges from the feed`)
+				fail(`${served.updatePath} was fetched neither whole (${String(served.size)} bytes) nor in ranges from the feed`)
 			}
 
 			const multi = parts.filter(request => request.range?.includes(",") === true)
@@ -786,10 +821,24 @@ export async function runUpdate({
 			)
 		}
 
+		// On the r2 feed, a blockmap asked for anywhere else means the served manifest did not name the versioned files.
+		if (via === "r2") {
+			const blockmaps = feed.requests.filter(request => request.path.endsWith(".blockmap"))
+			const misplaced = blockmaps.filter(request => !served.blockmapPaths.includes(request.path))
+
+			if (misplaced.length > 0) {
+				fail(
+					`the updater asked for ${misplaced.map(request => request.path).join(", ")}: blockmaps come only from ${served.blockmapPaths.join(" or ")}`
+				)
+			}
+
+			console.log(`blockmap requests: ${blockmaps.map(request => `${String(request.status)} ${request.path}`).join(", ") || "none"}`)
+		}
+
 		const strays = feed.requests.filter(
 			request =>
 				(request.status === 200 || (via === "r2" && request.status === 206)) &&
-				request.path !== target.updateFile &&
+				request.path !== served.updatePath &&
 				!request.path.endsWith(".yml") &&
 				!(via === "r2" && request.path.endsWith(".blockmap"))
 		)

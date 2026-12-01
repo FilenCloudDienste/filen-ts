@@ -1,5 +1,9 @@
 // The R2 bucket layout. Imported by the Worker and, without node_modules, by the plain-Node release scripts: it must
-// keep no imports and only erasable syntax.
+// keep only erasable syntax and import nothing but import-free filen-shared modules, by relative path.
+
+import { isObjectName } from "../../filen-shared/src/releaseFiles.ts"
+
+export { isObjectName }
 
 export const RELEASES_BUCKET = "filen-releases"
 
@@ -19,24 +23,6 @@ export function isStableVersion(v: string): boolean {
 // An electron-updater manifest (latest.yml, latest-mac.yml, latest-linux.yml, ...).
 export function isManifestName(name: string): boolean {
 	return MANIFEST_NAME.test(name)
-}
-
-// A single path segment that cannot escape or split its version directory.
-export function isObjectName(name: string): boolean {
-	if (name.length === 0 || name === "." || name === "..") {
-		return false
-	}
-
-	for (let i = 0; i < name.length; i++) {
-		const code = name.charCodeAt(i)
-
-		// C0 controls, "/", "\" and DEL.
-		if (code < 0x20 || code === 0x2f || code === 0x5c || code === 0x7f) {
-			return false
-		}
-	}
-
-	return true
 }
 
 export function desktopReleaseKey(version: string, name: string): string {

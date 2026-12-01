@@ -7,7 +7,8 @@ import { parseFeed, rolloutRefusal, rolloutStaging, sameApartFromStaging, type F
 // Stages, pauses or rolls back the desktop update feed by rewriting stagingPercentage in local copies of the
 // manifests, which the upload leg then publishes as the feed's pointer. Refuses unless every local manifest is
 // <version> and the live feed serves <version> (percentage, pause; then each local copy must equal the live one apart
-// from stagingPercentage) or a strictly newer version (rollback). pause writes
+// from stagingPercentage, once its file urls name <version>'s release files as the Worker serves them) or a strictly
+// newer version (rollback). pause writes
 // 0; percentage the given value; rollback the given value or, without one, no key. 100 always writes no key.
 //
 //   node scripts/rollout.ts <dir> <feed url> <percentage|pause|rollback> <version> [<0-100>]
@@ -86,7 +87,7 @@ if (refusal !== null) {
 }
 
 for (const [manifest, text] of texts) {
-	if (mode !== "rollback" && !sameApartFromStaging(text, liveTexts.get(manifest) ?? "")) {
+	if (mode !== "rollback" && !sameApartFromStaging(text, liveTexts.get(manifest) ?? "", version)) {
 		fail(`${mode} ${version} refused: ${manifest} differs from the live copy apart from stagingPercentage`)
 	}
 }
