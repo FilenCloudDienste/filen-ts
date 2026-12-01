@@ -354,6 +354,7 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 	// AppImage: an mv that always fails, first on the app's PATH.
 	const shim = format === "AppImage" ? mkdtempSync(path.join(work, "mv-shim-")) : null
 	let feed: FeedServer | null = null
+	const ranges: { violation: unknown } = { violation: null }
 
 	try {
 		await installFrom(target, path.join(prevDir, target.installer), prevVersion, signed)
@@ -366,7 +367,12 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 			chmodSync(path.join(shim, "mv"), 0o755)
 		}
 
-		feed = (await feedFor(target, nextDir, nextVersion)).server
+		const served = await feedFor(target, nextDir, nextVersion, undefined, "r2")
+
+		served.failed?.catch((error: unknown) => {
+			ranges.violation = error
+		})
+		feed = served.server
 
 		section(`update-kill: ${prevVersion} -> ${nextVersion}, its installer killed`)
 
@@ -414,8 +420,21 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 		findings.attach("update-kill-main.log", tail(mainLog, 400))
 		findings.attach(
 			"update-kill-feed.txt",
-			feed?.requests.map(request => `${String(request.status)} ${request.path} ${String(request.bytes)}`).join("\n") ?? "(no feed)"
+			feed?.requests
+				.map(
+					request =>
+						`${String(request.status)} ${request.path} ${String(request.bytes)}${request.range === undefined ? "" : ` ${request.range}`}`
+				)
+				.join("\n") ?? "(no feed)"
 		)
+
+		if (ranges.violation !== null) {
+			const { violation } = ranges
+
+			await findings.check("the updater sent single ranges only", () => {
+				throw violation
+			})
+		}
 
 		try {
 			findings.info("installer processes left", (await installerProcesses(target)).join("; ") || "none")

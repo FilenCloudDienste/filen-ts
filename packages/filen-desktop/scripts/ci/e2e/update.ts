@@ -23,6 +23,7 @@ import {
 import { linuxProcessReport, type AppProcess, type Arch, type Format, type Platform, type Target } from "../targets.ts"
 import type { Findings } from "./findings.ts"
 import { legacyUpdateHook } from "./legacyHook.ts"
+import { startR2Feed } from "./r2Feed.ts"
 import { installedBy, updateEnvFor, verifyLegacyLink } from "./olderUpdate.ts"
 import { finishUpdateWizard } from "./windows.ts"
 import { installerProcesses, logMark, logSince, runFaultLaunch } from "./updateFaults.ts"
@@ -250,12 +251,25 @@ async function hookedUpdateLaunch(
 	}
 }
 
+// How an update feed is served: "r2" through the release Worker over a local R2 layout (scripts/ci/e2e/r2Feed.ts), as
+// it ships; "plain" whole files only (serveFeed), for the 3.x updates and the fault launch.
+export type FeedVia = "r2" | "plain"
+
+// An installed app whose app-update.yml carries this is held to single-range requests on the r2 feed. A from-version
+// without it may send multi-range requests; electron-updater falls back to a full download there.
+const SINGLE_RANGES = /^useMultipleRangeRequest:\s*false\s*$/m
+
 export async function feedFor(
 	target: Target,
 	nextDir: string,
 	nextVersion: string,
-	plan?: FeedFaultPlan
-): Promise<{ server: FeedServer; size: number; sha512: string }> {
+	plan?: FeedFaultPlan,
+	via: FeedVia = "plain"
+): Promise<{ server: FeedServer; size: number; sha512: string; failed: Promise<never> | null }> {
+	if (via === "r2" && plan !== undefined) {
+		fail("the update fault launch serves its faults through serveFeed, never the r2 feed")
+	}
+
 	const manifestPath = path.join(nextDir, target.manifest)
 
 	if (!existsSync(manifestPath)) {
@@ -276,11 +290,23 @@ export async function feedFor(
 
 	// Every listed file that exists, so the updater's own selection runs against the real manifest.
 	const names = [target.manifest, ...feed.files.map(file => file.url).filter(url => existsSync(path.join(nextDir, url)))]
+
+	if (via === "r2") {
+		const strictRanges = target.resource("app-update.yml", file => SINGLE_RANGES.test(readFileSync(file, "utf8")))
+		const server = await startR2Feed({ dir: nextDir, version: nextVersion, names, strictRanges })
+
+		console.log(
+			`r2 feed ${server.url} serving ${names.join(", ")} and their blockmaps; multi-range requests ${strictRanges ? "fail the run" : "logged only"}`
+		)
+
+		return { server, size: entry.size, sha512: entry.sha512, failed: server.failed }
+	}
+
 	const server = await serveFeed(nextDir, names, plan)
 
 	console.log(`feed ${server.url} serving ${names.join(", ")}`)
 
-	return { server, size: entry.size, sha512: entry.sha512 }
+	return { server, size: entry.size, sha512: entry.sha512, failed: null }
 }
 
 // The installed app's rclone: built for the runner's CPU and the pinned release.
@@ -449,8 +475,14 @@ export async function runUpdate({
 					stop: hooks?.stopFaultLaunch
 				})
 		const mark = logMark(target)
-		const served = await feedFor(target, nextDir, nextVersion)
+		// N-1 -> N as it ships; the 3.x releases keep the plain feed.
+		const via: FeedVia = scenario === "previous" ? "r2" : "plain"
+		const served = await feedFor(target, nextDir, nextVersion, undefined, via)
+		const ranges: { violation: unknown } = { violation: null }
 
+		served.failed?.catch((error: unknown) => {
+			ranges.violation = error
+		})
 		feed = served.server
 
 		section(`launch ${fromVersion} against the local feed`)
@@ -518,10 +550,13 @@ export async function runUpdate({
 		// The old app running, or already gone because its updater fetched the whole update and quit to install it (a
 		// fast start, as when nothing but the updater runs, can get there before the first look). Each look is kept for
 		// the failure.
+		// On the r2 feed the update may come in ranges: done once the updater staged it, which it does only verified.
+		const staged = path.join(target.updaterCache, "pending", target.updateFile)
 		const fetched = () =>
 			served.server.requests.some(
 				request => request.path === target.updateFile && request.status === 200 && request.bytes === served.size
-			)
+			) ||
+			(via === "r2" && existsSync(staged))
 		// Every byte of the update file the feed has sent so far, over all requests.
 		const sentBytes = () =>
 			served.server.requests.filter(request => request.path === target.updateFile).reduce((sum, request) => sum + request.bytes, 0)
@@ -566,6 +601,10 @@ export async function runUpdate({
 		let signs: string[] = []
 
 		for (;;) {
+			if (ranges.violation !== null) {
+				throw ranges.violation
+			}
+
 			signs = await installSigns(probe, fromVersion, nextVersion)
 
 			const now = Date.now()
@@ -710,14 +749,49 @@ export async function runUpdate({
 			}
 		}
 
-		const download = feed.requests.find(request => request.path === target.updateFile && request.status === 200)
+		if (via === "plain") {
+			const download = feed.requests.find(request => request.path === target.updateFile && request.status === 200)
 
-		if (!download || download.bytes !== served.size) {
-			fail(`${target.updateFile} was not downloaded in full from the feed (expected ${String(served.size)} bytes)`)
+			if (!download || download.bytes !== served.size) {
+				fail(`${target.updateFile} was not downloaded in full from the feed (expected ${String(served.size)} bytes)`)
+			}
+		} else {
+			if (ranges.violation !== null) {
+				throw ranges.violation
+			}
+
+			const fetches = feed.requests.filter(request => request.path === target.updateFile)
+			const whole = fetches.some(request => request.status === 200 && request.bytes === served.size)
+			const parts = fetches.filter(request => request.status === 206)
+
+			if (!whole && parts.length === 0) {
+				fail(`${target.updateFile} was fetched neither whole (${String(served.size)} bytes) nor in ranges from the feed`)
+			}
+
+			const multi = parts.filter(request => request.range?.includes(",") === true)
+
+			if (multi.length > 0) {
+				fail(`${target.updateFile} came in multi-range parts: ${multi.map(request => request.range ?? "").join("; ")}`)
+			}
+
+			// The AppImage updater moves the staged file over the executable, which is checked below.
+			if (format !== "AppImage" && (await hashFile(staged))?.sha512 !== served.sha512) {
+				fail(`${staged}, the update the updater staged, does not match the manifest's sha512`)
+			}
+
+			console.log(
+				whole
+					? `${target.updateFile} downloaded whole`
+					: `${target.updateFile} downloaded in ${String(parts.length)} single ranges (${String(parts.reduce((sum, request) => sum + request.bytes, 0))} of ${String(served.size)} bytes)`
+			)
 		}
 
 		const strays = feed.requests.filter(
-			request => request.status === 200 && request.path !== target.updateFile && !request.path.endsWith(".yml")
+			request =>
+				(request.status === 200 || (via === "r2" && request.status === 206)) &&
+				request.path !== target.updateFile &&
+				!request.path.endsWith(".yml") &&
+				!(via === "r2" && request.path.endsWith(".blockmap"))
 		)
 
 		if (strays.length > 0) {
@@ -767,7 +841,12 @@ export async function runUpdate({
 
 		console.log("--- feed requests")
 		console.log(
-			feed?.requests.map(request => `${String(request.status)} ${request.path} ${String(request.bytes)}`).join("\n") ?? "(no feed)"
+			feed?.requests
+				.map(
+					request =>
+						`${String(request.status)} ${request.path} ${String(request.bytes)}${request.range === undefined ? "" : ` ${request.range}`}`
+				)
+				.join("\n") ?? "(no feed)"
 		)
 		console.log("--- main processes")
 

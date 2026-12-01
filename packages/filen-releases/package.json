@@ -5,6 +5,10 @@
 	"license": "AGPLv3",
 	"private": true,
 	"type": "module",
+	"exports": {
+		"./worker": "./src/worker.ts",
+		"./bucket": "./src/bucket.ts"
+	},
 	"scripts": {
 		"lint": "eslint . && prettier --check \"**/*.ts\"",
 		"typecheck": "tsc --noEmit",

@@ -510,6 +510,43 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The release-download Worker (packages/filen-releases) bundled for the update feed of `previous` and `update-kill`
+  # (scripts/ci/e2e/r2Feed.ts), which test jobs at install depth import under plain Node, without node_modules.
+  # patches/ comes along because pnpm reads the workspace's patched dependencies on any install.
+  releases-worker:
+    needs: plan
+    if: ${{ needs.plan.outputs.spike != 'cloud' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: |
+            packages/filen-releases
+            packages/filen-shared
+            patches
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter "@filen/releases..."
+      - name: Bundle the Worker
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: pnpm --filter @filen/releases run bundle
+      - name: Upload the bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-e2e-releases-worker
+          path: packages/filen-releases/.wrangler/bundle/worker.js
+          if-no-files-found: error
+          retention-days: 1
+
   # Filen in File Explorer's helper for arm64, built natively as the release's job of the same name builds it (its
   # heif-decoder feature does not cross-build), for the Windows build below. A release builds it before calling this
   # workflow, and that run's artifact of the same name is the one the Windows build downloads.
@@ -854,8 +891,8 @@ jobs:
 
   test:
     name: ${{ matrix.spike && format('{0} ', matrix.spike) || '' }}${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.format }}${{ matrix.deep && ' deep' || '' }}${{ matrix.lane && format(' {0}', matrix.lane) || '' }}
-    needs: [plan, build, session]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.session.result == 'success' || needs.session.result == 'skipped') }}
+    needs: [plan, build, session, releases-worker]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.releases-worker.result == 'success' && (needs.session.result == 'success' || needs.session.result == 'skipped') }}
     # Deep entries share the e2e account. P11's listing drop holds its drive-write lock (every client of the account
     # waits to write meanwhile, up to 150 s), so P11 runs in turn across entries and overlapping runs (an entry may
     # wait up to 40 min for it); checks outside P11 can meet that hold (scripts/ci/e2e/chains/offlineListing.ts).
@@ -909,6 +946,15 @@ jobs:
         with:
           name: desktop-${{ matrix.os }}
           path: packages/filen-desktop/release
+      - name: Download the release Worker
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: desktop-e2e-releases-worker
+          path: ${{ runner.temp }}/releases-worker
+      # The release Worker behind the r2 update feed (scripts/ci/e2e/r2Feed.ts); the runner context is step-level only.
+      - name: Point the harness at the release Worker
+        shell: bash
+        run: echo "FILEN_E2E_RELEASES_WORKER=${RUNNER_TEMP}/releases-worker/worker.js" >> "${GITHUB_ENV}"
       - name: Download N-1
         if: ${{ !matrix.spike || matrix.deepPrevious }}
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

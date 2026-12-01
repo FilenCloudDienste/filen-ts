@@ -252,6 +252,8 @@ export interface FeedRequest {
 	path: string
 	status: number
 	bytes: number
+	// The Range header, where the feed records it (scripts/ci/e2e/r2Feed.ts).
+	range?: string
 }
 
 export interface FeedServer {

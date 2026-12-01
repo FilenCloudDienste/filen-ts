@@ -300,6 +300,9 @@ importers:
       '@filen/assistant-node':
         specifier: workspace:*
         version: link:../filen-assistant-node
+      '@filen/releases':
+        specifier: workspace:*
+        version: link:../filen-releases
       '@filen/sdk-rs':
         specifier: 0.5.39
         version: 0.5.39(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
