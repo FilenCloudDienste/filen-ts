@@ -66,10 +66,10 @@ index 02fdacdeb0f2fd5f47b8caa6be511200b8cd502a..31e99e314834122cbba7b8bd98d3b85b
      app.notifee.core.model.NotificationAndroidModel android =
          NotificationModel.fromBundle(notificationBundle).getAndroid();
 diff --git a/android/src/main/java/app/notifee/core/NotificationManager.java b/android/src/main/java/app/notifee/core/NotificationManager.java
-index 61200d03b2b006c43847769f66fd44b21db500aa..ea420858aad81fa700c7fc044705bd9b5f0c3617 100644
+index 82b3ea074532e1a9fe830d1e7a2829973009f6ed..f4c553b5cdf3a921116635009b4730a0669033e8 100644
 --- a/android/src/main/java/app/notifee/core/NotificationManager.java
 +++ b/android/src/main/java/app/notifee/core/NotificationManager.java
-@@ -711,11 +711,19 @@ class NotificationManager {
+@@ -749,11 +749,19 @@ class NotificationManager {
                  }
  
                  if (androidBundle.getAsForegroundService()) {

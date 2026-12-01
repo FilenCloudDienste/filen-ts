@@ -1,8 +1,8 @@
 diff --git a/android/src/main/java/com/reactnativemenu/MenuView.kt b/android/src/main/java/com/reactnativemenu/MenuView.kt
-index c45f5cc8ee16db610686fe5b6bef9f3372c6944b..e752d9873984757fd08b4d002640224906429b65 100644
+index 66f2bf816c839095bcf9a636715988c3984a7fbf..ed24f882b62d15e4ce59e942ca0f4c477747ed3c 100644
 --- a/android/src/main/java/com/reactnativemenu/MenuView.kt
 +++ b/android/src/main/java/com/reactnativemenu/MenuView.kt
-@@ -72,6 +72,11 @@ class MenuView(private val mContext: ReactContext) : ReactViewGroup(mContext) {
+@@ -98,6 +98,11 @@ class MenuView(private val mContext: ReactContext) : ReactViewGroup(mContext) {
    }
  
    override fun onDetachedFromWindow() {
@@ -14,7 +14,7 @@ index c45f5cc8ee16db610686fe5b6bef9f3372c6944b..e752d9873984757fd08b4d0026402249
      super.onDetachedFromWindow()
      if (mIsMenuDisplayed) {
        mPopupMenu.dismiss()
-@@ -218,6 +223,12 @@ class MenuView(private val mContext: ReactContext) : ReactViewGroup(mContext) {
+@@ -244,6 +249,12 @@ class MenuView(private val mContext: ReactContext) : ReactViewGroup(mContext) {
    }
  
    private fun prepareMenu() {

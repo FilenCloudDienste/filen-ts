@@ -1,5 +1,5 @@
 diff --git a/src/components/ReorderableListCore.tsx b/src/components/ReorderableListCore.tsx
-index 7f1ca891f1823026054ffe167dbea79d27422284..ae92313639b81bdf888f4d3f35cce70461f07504 100644
+index 1ed661b30013aa0d1dc676de41c39271591b412f..0001344781e8f998adb00e5586f295a10f866ea1 100644
 --- a/src/components/ReorderableListCore.tsx
 +++ b/src/components/ReorderableListCore.tsx
 @@ -507,7 +507,19 @@ const ReorderableListCore = <T,>(

@@ -82,7 +82,7 @@ patchedDependencies:
   '@filen/sdk-rs@0.5.41': patches/@filen__sdk-rs@0.5.41.patch
   # Android: a detached MenuView's TouchDelegate opened the menu at the window origin; cleared on detach.
   # Drop once upstream fixes it.
-  '@react-native-menu/menu@2.0.0': patches/@react-native-menu__menu@2.0.0.patch
+  '@react-native-menu/menu@2.3.6': patches/@react-native-menu__menu@2.3.6.patch
   # applyInitialScrollAdjustment recomputed only part of the layout table, so a horizontal list with
   # initialScrollIndex (the drive preview pager) opened on the wrong item. Drop once Shopify/flash-list#2307
   # is fixed.
@@ -146,10 +146,10 @@ patchedDependencies:
   # Android foreground service: an ongoing notification is refreshed instead of restarting the service,
   # and service state clears in onDestroy (ForegroundServiceStartNotAllowed / DidNotStartInTime crashes).
   # Drop once upstream fixes both.
-  react-native-notify-kit@10.9.0: patches/react-native-notify-kit@10.9.0.patch
+  react-native-notify-kit@10.10.2: patches/react-native-notify-kit@10.10.2.patch
   # The drop animation's completion fires twice, the second time with indices reset to -1, which
   # crashed keyExtractor; the reorder callback is bounds-checked. Drop once upstream fixes it.
-  react-native-reorderable-list@0.18.2: patches/react-native-reorderable-list@0.18.2.patch
+  react-native-reorderable-list@0.18.3: patches/react-native-reorderable-list@0.18.3.patch
   # iOS 26 back-swipe and edge-pan recognizers delayed touch-down on pushed screens (a long press
   # became a tap); delaysTouchesBegan set to NO. Drop once upstream fixes it.
   react-native-screens@4.30.1: patches/react-native-screens@4.30.1.patch
