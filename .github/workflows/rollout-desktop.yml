@@ -59,8 +59,8 @@ env:
 jobs:
   rollout:
     runs-on: ubuntu-latest
-    # verifyFeed.ts tries each of the four manifests up to 20 times, 30 s apart, one after the other: about 38 minutes
-    # before it reports a feed that never matches.
+    # verifyFeed.ts tries each of the four manifests up to 20 times, 30 s apart, one after the other, each request
+    # aborted after 10 s (scripts/feed.ts): at most about 52 minutes before it reports a feed that never matches.
     timeout-minutes: 60
     # The R2 credentials are added here together with the R2 upload leg of scripts/uploadFeed.sh.
     env:

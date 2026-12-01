@@ -5,7 +5,7 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
 import { withVersionedFileUrls } from "../../filen-shared/src/releaseFiles.ts"
-import { hashStream, parseFeed, stagingPercentage, type Feed } from "./feed.ts"
+import { fetchFresh, fileRequestTimeoutMs, hashStream, manifestRequestTimeoutMs, parseFeed, stagingPercentage, type Feed } from "./feed.ts"
 
 // Reads the published feed back the way an installed client does: each manifest must be byte-identical to the one
 // released (and carry a valid stagingPercentage, if any) once its file urls name the version's release files, as the
@@ -29,26 +29,27 @@ const attempts = 20
 const retryDelayMs = 30_000
 const failures: string[] = []
 
-async function fetchFresh(url: URL): Promise<Response> {
-	return fetch(url, { cache: "no-store", headers: { "Cache-Control": "no-cache" } })
-}
-
 async function remoteManifest(name: string, local: string): Promise<boolean> {
 	for (let attempt = 1; attempt <= attempts; attempt++) {
-		const response = await fetchFresh(new URL(encodeURIComponent(name), feedUrl)).catch((error: unknown) => {
-			console.log(`${name}: ${error instanceof Error ? error.message : String(error)}`)
+		let outcome: string
 
-			return null
-		})
-		const text = response?.ok ? await response.text() : null
+		try {
+			const response = await fetchFresh(new URL(encodeURIComponent(name), feedUrl), manifestRequestTimeoutMs)
 
-		if (text === local) {
-			console.log(`${name}: published copy matches`)
+			if (!response.ok) {
+				outcome = `HTTP ${response.status}`
+			} else if ((await response.text()) === local) {
+				console.log(`${name}: published copy matches`)
 
-			return true
+				return true
+			} else {
+				outcome = "differs"
+			}
+		} catch (error) {
+			outcome = error instanceof Error ? error.message : String(error)
 		}
 
-		console.log(`${name}: ${text === null ? `HTTP ${response?.status ?? "error"}` : "differs"} (attempt ${attempt}/${attempts})`)
+		console.log(`${name}: ${outcome} (attempt ${attempt}/${attempts})`)
 
 		if (attempt < attempts) {
 			await sleep(retryDelayMs)
@@ -94,15 +95,23 @@ for (const manifest of manifests) {
 	for (const file of feed.files) {
 		// As electron-updater resolves it: against the feed url.
 		const url = new URL(file.url, feedUrl)
-		const response = await fetchFresh(url)
+		let actual: { sha512: string; size: number }
 
-		if (!response.ok || !response.body) {
-			failures.push(`${url.href}: HTTP ${response.status}`)
+		try {
+			const response = await fetchFresh(url, fileRequestTimeoutMs)
+
+			if (!response.ok || !response.body) {
+				failures.push(`${url.href}: HTTP ${response.status}`)
+
+				continue
+			}
+
+			actual = await hashStream(Readable.fromWeb(response.body as WebReadableStream<Uint8Array>))
+		} catch (error) {
+			failures.push(`${url.href}: ${error instanceof Error ? error.message : String(error)}`)
 
 			continue
 		}
-
-		const actual = await hashStream(Readable.fromWeb(response.body as WebReadableStream<Uint8Array>))
 
 		if (actual.size !== file.size || actual.sha512 !== file.sha512) {
 			failures.push(`${url.href}: served bytes do not match ${manifest} (size ${actual.size}, expected ${file.size})`)

@@ -2,7 +2,16 @@ import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 // Relative, not @filen/shared: the plain-Node CI jobs that run these scripts have no node_modules to resolve it from.
 import { parseStagingPercentage, withStagingPercentage } from "../../filen-shared/src/stagingPercentage.ts"
-import { parseFeed, rolloutRefusal, rolloutStaging, sameApartFromStaging, type Feed, type RolloutMode } from "./feed.ts"
+import {
+	fetchFresh,
+	manifestRequestTimeoutMs,
+	parseFeed,
+	rolloutRefusal,
+	rolloutStaging,
+	sameApartFromStaging,
+	type Feed,
+	type RolloutMode
+} from "./feed.ts"
 
 // Stages, pauses or rolls back the desktop update feed by rewriting stagingPercentage in local copies of the
 // manifests, which the upload leg then publishes as the feed's pointer. Refuses unless every local manifest is
@@ -58,16 +67,15 @@ const live: Feed[] = []
 
 for (const manifest of manifests) {
 	const text = await readFile(path.join(dir, manifest), "utf8")
-	const response = await fetch(new URL(encodeURIComponent(manifest), feedUrl), {
-		cache: "no-store",
-		headers: { "Cache-Control": "no-cache" }
-	}).catch((error: unknown) => fail(`${feedUrl}${manifest}: ${error instanceof Error ? error.message : String(error)}`))
+	const liveText = await fetchFresh(new URL(encodeURIComponent(manifest), feedUrl), manifestRequestTimeoutMs)
+		.then(async response => {
+			if (!response.ok) {
+				throw new Error(`HTTP ${response.status}`)
+			}
 
-	if (!response.ok) {
-		fail(`${feedUrl}${manifest}: HTTP ${response.status}`)
-	}
-
-	const liveText = await response.text()
+			return response.text()
+		})
+		.catch((error: unknown) => fail(`${feedUrl}${manifest}: ${error instanceof Error ? error.message : String(error)}`))
 
 	try {
 		local.push(parseFeed(text, manifest))

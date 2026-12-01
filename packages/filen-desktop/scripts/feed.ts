@@ -31,6 +31,16 @@ export const feedManifests = {
 
 export type FeedPlatform = keyof typeof feedManifests
 
+// Deadlines for one feed request, body included, so a server that stops answering fails that request instead of
+// holding the job until its own timeout.
+export const manifestRequestTimeoutMs = 10_000
+export const fileRequestTimeoutMs = 15 * 60_000
+
+// Fetches past every cache, aborting (TimeoutError) once timeoutMs has passed, also while the body is being read.
+export async function fetchFresh(url: URL, timeoutMs: number): Promise<Response> {
+	return fetch(url, { cache: "no-store", headers: { "Cache-Control": "no-cache" }, signal: AbortSignal.timeout(timeoutMs) })
+}
+
 export function isFeedPlatform(value: string | undefined): value is FeedPlatform {
 	return value !== undefined && Object.hasOwn(feedManifests, value)
 }

@@ -1,10 +1,20 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer, type Server } from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { withVersionedFileUrls } from "@filen/shared/releaseFiles"
 import { withStagingPercentage } from "@filen/shared/stagingPercentage"
 import { describe, expect, it } from "vitest"
-import { parseFeed, rewriteFeed, rolloutRefusal, rolloutStaging, sameApartFromStaging, stagingPercentage } from "../../scripts/feed.ts"
+import {
+	fetchFresh,
+	parseFeed,
+	rewriteFeed,
+	rolloutRefusal,
+	rolloutStaging,
+	sameApartFromStaging,
+	stagingPercentage
+} from "../../scripts/feed.ts"
 
 // The shape electron-builder 26 writes (js-yaml dump, two-space list indent, quoted ISO releaseDate), with the
 // minimumSystemVersion line scripts/dist.ts prepends to the Mac manifest.
@@ -279,5 +289,46 @@ describe("rolloutRefusal", () => {
 	it("returns null when they match", () => {
 		expect(rolloutRefusal("percentage", "4.0.1", [at("4.0.1")], [at("4.0.1")])).toBeNull()
 		expect(rolloutRefusal("pause", "4.0.1", [at("4.0.1"), at("4.0.1")], [at("4.0.1"), at("4.0.1")])).toBeNull()
+	})
+})
+
+describe("fetchFresh", () => {
+	// A server that sends the headers when `headers` is set, then never finishes the response.
+	async function stalling(headers: boolean): Promise<{ server: Server; url: URL }> {
+		const server = createServer((_request, response) => {
+			if (headers) {
+				response.writeHead(200, { "Content-Type": "text/plain" })
+				response.write("partial")
+			}
+		})
+
+		await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+
+		return { server, url: new URL(`http://127.0.0.1:${String((server.address() as AddressInfo).port)}/latest.yml`) }
+	}
+
+	it("aborts a request whose answer never starts", async () => {
+		const { server, url } = await stalling(false)
+
+		try {
+			await expect(fetchFresh(url, 100)).rejects.toMatchObject({ name: "TimeoutError" })
+		} finally {
+			server.closeAllConnections()
+			server.close()
+		}
+	})
+
+	it("aborts a body that stops arriving", async () => {
+		const { server, url } = await stalling(true)
+
+		try {
+			const response = await fetchFresh(url, 200)
+
+			expect(response.status).toBe(200)
+			await expect(response.text()).rejects.toMatchObject({ name: "TimeoutError" })
+		} finally {
+			server.closeAllConnections()
+			server.close()
+		}
 	})
 })
