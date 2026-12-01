@@ -2036,6 +2036,9 @@ function confirmUnload(window: BrowserWindow | null, action: string, detail = sh
 
 	const options = busyConfirmOptions(action, detail)
 
+	// The box blocks main until it is answered, and a batched line with it: what led to it is on disk first.
+	fileLog.flushSync()
+
 	return (window === null ? dialog.showMessageBoxSync(options) : dialog.showMessageBoxSync(window, options)) === BUSY_CONFIRM_PROCEED
 }
 
