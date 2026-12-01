@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { type ChildProcess, spawn } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
@@ -175,6 +175,8 @@ interface Flow {
 	env: NodeJS.ProcessEnv
 	// The launches' stdout and stderr.
 	output: string
+	// The harness's latest launch as spawned: how it ended is told when a quit left no trace in main.log.
+	launched: ChildProcess | null
 	// The running N-1's main processes (the harness's latest launch, until it asks it to quit); empty while none runs.
 	instance: number[]
 	// Every main process a harness launch started, and that launch's ordinal for the report.
@@ -351,7 +353,7 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 	const fd = openSync(flow.output, "a", 0o600)
 
 	try {
-		target.launch(flow.env, [], fd)
+		flow.launched = target.launch(flow.env, [], fd)
 	} finally {
 		// The child holds its own copy.
 		closeSync(fd)
@@ -433,6 +435,34 @@ async function quitGracefully(flow: Flow, what: string): Promise<void> {
 	await waitFor(`${what} to quit`, EXIT_TIMEOUT_MS, () =>
 		processesAt(flow.target).some(entry => pids.includes(entry.pid)) ? null : true
 	)
+}
+
+// How the launch asked to quit ended, for a quit that left no install line: its exit code or signal, whether main
+// logged its quit at all (before-quit's line goes to the output file synchronously), and a crash report.
+async function howItEnded(flow: Flow, mark: LogMark, pids: readonly number[]): Promise<string> {
+	const child = flow.launched
+	const exit =
+		child === null
+			? "no launch held"
+			: child.exitCode === null && child.signalCode === null
+				? `the launched process ${String(child.pid)} is not reported exited`
+				: `the launched process ${String(child.pid)} exited with code ${String(child.exitCode)}, signal ${String(child.signalCode)}`
+	const text = logSince(flow.target, mark)
+	const quitLines = text.split("\n").filter(line => line.includes("quit:") || line.includes("updater:"))
+	const reports: string[] = []
+
+	for (const pid of pids) {
+		const report = await osFor(flow.target)
+			.crashReport(flow.target.executable, pid)
+			.catch((error: unknown) => `crash report of ${String(pid)} unreadable: ${errorMessage(error)}`)
+
+		if (report !== null) {
+			reports.push(report.slice(0, report.indexOf("\n")))
+			flow.findings.attach(`update-flow-crash-${String(pid)}.txt`, report)
+		}
+	}
+
+	return `${exit}; main.log since the quit: ${quitLines.length === 0 ? "no quit or updater line" : quitLines.join(" | ")}; ${reports.length === 0 ? "no crash report" : reports.join(", ")}`
 }
 
 // The installed file's identity: electron-updater moves a new AppImage over the old one, a new inode.
@@ -530,8 +560,12 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 	const mark = logMark(target)
 	const identity = fileIdentity(target.executable)
 
+	const quitPids = [...flow.instance]
+
 	await quitGracefully(flow, `N-1 with ${offered} waiting`)
-	await waitForLog(flow, mark, quitInstallLog(offered), SETTLE_MS)
+	await waitForLog(flow, mark, quitInstallLog(offered), SETTLE_MS).catch(async (error: unknown) =>
+		fail(`${errorMessage(error)}; ${await howItEnded(flow, mark, quitPids)}`)
+	)
 
 	const installers = new Set<string>()
 	const relaunched = new Set<number>()
@@ -928,6 +962,7 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 				launches: [],
 				gone: [],
 				instanceSince: 0,
+				launched: null,
 				signal: abort.signal
 			}
 
