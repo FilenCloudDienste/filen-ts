@@ -123,7 +123,7 @@
 		"zustand": "^5.1.0"
 	},
 	"devDependencies": {
-		"@anthropic-ai/sdk": "1.2.0",
+		"@anthropic-ai/sdk": "1.14.0",
 		"@babel/core": "^8.1.4",
 		"@babel/plugin-syntax-jsx": "^8.0.1",
 		"@babel/preset-typescript": "^8.0.7",
