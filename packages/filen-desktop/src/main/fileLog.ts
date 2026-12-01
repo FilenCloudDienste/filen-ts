@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs"
-import { mkdir, readFile, stat } from "node:fs/promises"
+import { closeSync, constants, mkdirSync, openSync, renameSync, statSync, writeSync } from "node:fs"
+import { mkdir, open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { errorCode } from "./atomicFile.ts"
 import { redact } from "./redact.ts"
@@ -11,6 +11,15 @@ export const LOG_FILE_MAX_BYTES = 1024 * 1024
 export const LOG_LINE_MAX_LENGTH = 4096
 
 export type LogLevel = "info" | "warn" | "error"
+
+// Positional writes: no O_APPEND, which would ignore a batch's place.
+const WRITE_FLAGS = constants.O_WRONLY | constants.O_CREAT
+
+interface Batch {
+	data: Buffer
+	// Its byte offset in the current file.
+	at: number
+}
 
 export interface FileLog {
 	write(level: LogLevel, message: string): void
@@ -42,6 +51,8 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 	let tail: Promise<void> = Promise.resolve()
 	let scheduled = false
 	let sync = false
+	// The batch on the thread pool, until its write completed or a flushSync took it over.
+	let inFlight: Batch | null = null
 
 	// The pending lines as one batch, cut to the byte budget; null when there are none.
 	function take(): Buffer | null {
@@ -70,8 +81,40 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 		console.warn(`log write failed: ${errorCode(error)}`)
 	}
 
-	// The directory and the file's size are found off the caller's path once; the batch itself is taken and appended
-	// (rotated when due) synchronously, so it never lands after lines a flushSync wrote meanwhile.
+	// Where a batch goes in the current file: rotated first when it would outgrow it (once a megabyte, so the rename is
+	// synchronous on either path and a batch's place never moves under it).
+	function reserve(data: Buffer, known: number): number {
+		let at = known
+
+		if (at > 0 && at + data.length > LOG_FILE_MAX_BYTES) {
+			try {
+				renameSync(current, previous)
+				at = 0
+			} catch (error) {
+				// Windows refuses while a batch's write still holds the file open: this batch goes on the current file, a
+				// later one rotates.
+				console.warn(`log rotation deferred: ${errorCode(error)}`)
+			}
+		}
+
+		size = at + data.length
+
+		return at
+	}
+
+	function writeAtSync(batch: Batch): void {
+		const fd = openSync(current, WRITE_FLAGS, 0o600)
+
+		try {
+			writeSync(fd, batch.data, 0, batch.data.length, batch.at)
+		} finally {
+			closeSync(fd)
+		}
+	}
+
+	// A batch is written at its place in the file on the thread pool. A flushSync before it completes writes it itself:
+	// a batch it took over is not written again once that is seen, and one already handed to the pool puts the same bytes
+	// at the same place, so nothing is duplicated or reordered.
 	async function flush(): Promise<void> {
 		if (pending.length === 0) {
 			scheduled = false
@@ -98,13 +141,53 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			}
 		}
 
-		flushSync()
-	}
-
-	function flushSync(): void {
 		const data = take()
 
 		if (data === null) {
+			return
+		}
+
+		let batch: Batch
+
+		try {
+			batch = { data, at: reserve(data, size) }
+		} catch (error) {
+			failed(error)
+
+			return
+		}
+
+		inFlight = batch
+
+		try {
+			const handle = await open(current, WRITE_FLAGS, 0o600)
+
+			try {
+				if (inFlight === batch) {
+					await handle.write(data, 0, data.length, batch.at)
+				}
+			} finally {
+				await handle.close()
+			}
+		} catch (error) {
+			if (inFlight === batch) {
+				failed(error)
+			}
+		} finally {
+			if (inFlight === batch) {
+				inFlight = null
+			}
+		}
+	}
+
+	function flushSync(): void {
+		const taken = inFlight
+
+		inFlight = null
+
+		const data = take()
+
+		if (taken === null && data === null) {
 			return
 		}
 
@@ -114,13 +197,13 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 				size = statSync(current, { throwIfNoEntry: false })?.size ?? 0
 			}
 
-			if (size > 0 && size + data.length > LOG_FILE_MAX_BYTES) {
-				renameSync(current, previous)
-				size = 0
+			if (taken !== null) {
+				writeAtSync(taken)
 			}
 
-			appendFileSync(current, data, { mode: 0o600 })
-			size += data.length
+			if (data !== null) {
+				writeAtSync({ data, at: reserve(data, size) })
+			}
 		} catch (error) {
 			failed(error)
 		}
@@ -176,6 +259,7 @@ export function createFileLog(directory: string, now: () => Date = () => new Dat
 			const cleared = tail.then(async () => {
 				pending = ""
 				size = null
+				inFlight = null
 				await remove(directory)
 			})
 

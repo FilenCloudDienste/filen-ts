@@ -65,6 +65,31 @@ describe("createFileLog", () => {
 		expect(await log.read()).toBe("[2026-10-26T12:00:00.000Z] INFO one\n[2026-10-26T12:00:00.000Z] INFO two\n")
 	})
 
+	it("writes a batch a flushSync took over once, wherever its own write was", async () => {
+		const line = (text: string) => `[2026-10-26T12:00:00.000Z] INFO ${text}\n`
+
+		// From still opening the file to written: the takeover lands at every point of the batch's write.
+		for (let ticks = 1; ticks <= 8; ticks++) {
+			const logs = path.join(directory, `logs-${String(ticks)}`)
+			const log = createFileLog(logs, () => AT)
+
+			log.write("info", "one")
+			await log.read()
+			log.write("info", "two")
+
+			for (let tick = 0; tick < ticks; tick++) {
+				await new Promise(resolve => setImmediate(resolve))
+			}
+
+			log.flushSync()
+			log.write("info", "three")
+			log.flushSync()
+
+			expect(await log.read()).toBe(line("one") + line("two") + line("three"))
+			expect(readFileSync(path.join(logs, "main.log"), "utf8")).toBe(line("one") + line("two") + line("three"))
+		}
+	})
+
 	it("writes every line at once after syncFromNow, before the next tick", () => {
 		const log = createFileLog(path.join(directory, "logs"), () => AT)
 		const file = path.join(directory, "logs", "main.log")
