@@ -18,6 +18,7 @@ type UpdateRowState =
 	| { kind: "checking" }
 	| { kind: "upToDate"; at: number }
 	| { kind: "downloadFailed" }
+	| { kind: "prepareFailed" }
 	| { kind: "checkFailed" }
 	| { kind: "idle" }
 
@@ -42,9 +43,10 @@ function rowState(state: DesktopUpdateState | null): UpdateRowState {
 		return { kind: "checking" }
 	}
 
-	// The check reached the feed, but the update it found never arrived: never read as up to date.
-	if (state.downloadFailed) {
-		return { kind: "downloadFailed" }
+	// The check reached the feed, but the update it found never arrived or could not be prepared: never read as up to
+	// date.
+	if (state.failure !== null) {
+		return { kind: state.failure === "download" ? "downloadFailed" : "prepareFailed" }
 	}
 
 	if (state.lastCheck !== null) {
@@ -159,6 +161,13 @@ export function UpdateSettings() {
 
 		case "downloadFailed": {
 			description = t("settingsUpdatesDownloadFailed")
+			action = checkButton(asking)
+
+			break
+		}
+
+		case "prepareFailed": {
+			description = t("settingsUpdatesPrepareFailed")
 			action = checkButton(asking)
 
 			break

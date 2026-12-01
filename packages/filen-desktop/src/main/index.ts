@@ -1727,7 +1727,7 @@ function updateInstallFailed(): void {
 
 function currentUpdateState(): DesktopUpdateState {
 	return updater === null
-		? { available: false, ready: null, checking: false, downloading: null, lastCheck: null, downloadFailed: false }
+		? { available: false, ready: null, checking: false, downloading: null, lastCheck: null, failure: null }
 		: { available: true, ...updater.status() }
 }
 

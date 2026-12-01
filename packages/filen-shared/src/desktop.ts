@@ -157,8 +157,10 @@ export interface DesktopUpdateState {
 	downloading: { version: string; percent: number } | null
 	// The last check that settled: when, and whether it reached the feed (not whether an update was found or arrived).
 	lastCheck: { at: number; ok: boolean } | null
-	// The last check found an update whose download failed or was refused, so nothing waits until a later check.
-	downloadFailed: boolean
+	// The last check found an update that is not waiting, until a later check: its download failed ("download"), or on
+	// macOS it could not be prepared for the install ("prepare": the system's updater refused it, did not take it or
+	// failed to install it).
+	failure: "download" | "prepare" | null
 }
 
 export interface DesktopApp {

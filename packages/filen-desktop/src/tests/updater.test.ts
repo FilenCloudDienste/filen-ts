@@ -612,9 +612,24 @@ describe("startUpdater", () => {
 				checking: false,
 				downloading: null,
 				lastCheck: { at: 1000, ok: true },
-				downloadFailed: true
+				failure: "prepare"
 			})
 			expect(h.onInstallFailed).not.toHaveBeenCalled()
+		})
+
+		it("a Squirrel refusal stays a failed preparation when the download's promise then rejects", async () => {
+			const h = harness({ mac: true })
+			const updater = startUpdater(h.deps)
+			const download = Promise.withResolvers<string[]>()
+
+			h.engine.nextCheck = () =>
+				Promise.resolve(available("4.0.1", { downloadPromise: download.promise, cancellationToken: new CancellationToken() }))
+			expect(await updater.checkNow()).toBe("downloading")
+			h.native?.error(new Error("code signature invalid"))
+			download.reject(new Error("code signature invalid"))
+			await vi.advanceTimersByTimeAsync(0)
+			expect(updater.status().checking).toBe(false)
+			expect(updater.status().failure).toBe("prepare")
 		})
 
 		it("a Squirrel that never answers is recorded until a late answer makes the update ready", async () => {
@@ -626,10 +641,10 @@ describe("startUpdater", () => {
 			download.finish()
 			await vi.advanceTimersByTimeAsync(SQUIRREL_WAIT_MS)
 			expect(updater.status().downloading).toBeNull()
-			expect(updater.status().downloadFailed).toBe(true)
+			expect(updater.status().failure).toBe("prepare")
 
 			h.native?.downloaded()
-			expect(updater.status().downloadFailed).toBe(false)
+			expect(updater.status().failure).toBeNull()
 			expect(updater.ready()).toBe("4.0.1")
 		})
 
@@ -656,6 +671,8 @@ describe("startUpdater", () => {
 			await vi.advanceTimersByTimeAsync(0)
 			expect(h.onInstallFailed).toHaveBeenCalledOnce()
 			expect(updater.ready()).toBeNull()
+			// Told apart from a failed download: the update arrived, Squirrel did not install it.
+			expect(updater.status().failure).toBe("prepare")
 			expect(updater.install()).toBe(false)
 		})
 	})
@@ -826,7 +843,7 @@ describe("startUpdater", () => {
 			expect(updater.status().downloading).toBeNull()
 			expect(updater.status().lastCheck).toEqual({ at: 1000, ok: true })
 			// Never read as up to date: the newer version failed to arrive.
-			expect(updater.status().downloadFailed).toBe(true)
+			expect(updater.status().failure).toBe("download")
 			// electron-updater deleted the old installer with the failed download: a quit only logs "No update filepath".
 			expect(h.engine.autoInstallOnAppQuit).toBe(true)
 			expect(h.warnings.some(line => line.includes("check failed: 404"))).toBe(true)
@@ -964,7 +981,7 @@ describe("startUpdater", () => {
 			h.engine.nextCheck = () =>
 				Promise.resolve(available("4.0.1", { downloadPromise: download.promise, cancellationToken: new CancellationToken() }))
 			expect(await updater.checkNow()).toBe("downloading")
-			expect(updater.status().downloadFailed).toBe(false)
+			expect(updater.status().failure).toBeNull()
 			h.onChange.mockClear()
 			download.reject(new Error("ENOSPC"))
 			await vi.advanceTimersByTimeAsync(0)
@@ -973,14 +990,14 @@ describe("startUpdater", () => {
 				checking: false,
 				downloading: null,
 				lastCheck: { at: 1000, ok: true },
-				downloadFailed: true
+				failure: "download"
 			})
 			expect(h.onChange).toHaveBeenCalled()
 
 			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.0") })
 			h.time = 5000
 			expect(await updater.checkNow()).toBe("upToDate")
-			expect(updater.status().downloadFailed).toBe(false)
+			expect(updater.status().failure).toBeNull()
 			expect(updater.status().lastCheck).toEqual({ at: 5000, ok: true })
 		})
 
@@ -993,14 +1010,14 @@ describe("startUpdater", () => {
 			expect(updater.install()).toBe(true)
 			await recheck
 			await vi.advanceTimersByTimeAsync(0)
-			expect(updater.status().downloadFailed).toBe(false)
+			expect(updater.status().failure).toBeNull()
 		})
 
 		it("records the last successful check", async () => {
 			const h = harness()
 			const updater = startUpdater(h.deps)
 
-			expect(updater.status()).toEqual({ ready: null, checking: false, downloading: null, lastCheck: null, downloadFailed: false })
+			expect(updater.status()).toEqual({ ready: null, checking: false, downloading: null, lastCheck: null, failure: null })
 			h.engine.nextCheck = () => Promise.resolve({ isUpdateAvailable: false, updateInfo: info("4.0.0") })
 			expect(await updater.checkNow()).toBe("upToDate")
 			await vi.advanceTimersByTimeAsync(0)

@@ -8,7 +8,7 @@ const idle: DesktopUpdateState = {
 	checking: false,
 	downloading: null,
 	lastCheck: null,
-	downloadFailed: false
+	failure: null
 }
 
 describe("update state in the preload", () => {

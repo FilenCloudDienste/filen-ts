@@ -56,7 +56,7 @@ const idle: DesktopUpdateState = {
 	checking: false,
 	downloading: null,
 	lastCheck: null,
-	downloadFailed: false
+	failure: null
 }
 
 function show(state: DesktopUpdateState): void {
@@ -93,14 +93,21 @@ describe("update settings row", () => {
 		["check failed", { ...idle, lastCheck: { at: NOW, ok: false } }, "settingsUpdatesCheckFailed", "settingsUpdatesCheckNow", false],
 		[
 			"download failed",
-			{ ...idle, lastCheck: { at: NOW, ok: true }, downloadFailed: true },
+			{ ...idle, lastCheck: { at: NOW, ok: true }, failure: "download" },
 			"settingsUpdatesDownloadFailed",
 			"settingsUpdatesCheckNow",
 			false
 		],
 		[
+			"prepare failed (macOS)",
+			{ ...idle, lastCheck: { at: NOW, ok: true }, failure: "prepare" },
+			"settingsUpdatesPrepareFailed",
+			"settingsUpdatesCheckNow",
+			false
+		],
+		[
 			"checking after a failed download",
-			{ ...idle, checking: true, lastCheck: { at: NOW, ok: true }, downloadFailed: true },
+			{ ...idle, checking: true, lastCheck: { at: NOW, ok: true }, failure: "prepare" },
 			"settingsUpdatesChecking",
 			"settingsUpdatesCheckNow",
 			true

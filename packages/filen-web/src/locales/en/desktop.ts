@@ -152,8 +152,10 @@ export const desktop = {
 	settingsUpdatesUpToDate: "You're up to date. Checked {{time}}",
 	/** Settings > Desktop — update row status when the last check could not reach the update feed */
 	settingsUpdatesCheckFailed: "Couldn't check for updates. Filen tries again within the hour.",
-	/** Settings > Desktop — update row status when a check found an update but it failed to download or could not be prepared, so nothing waits to install */
+	/** Settings > Desktop — update row status when a check found an update but it failed to download, so nothing waits to install */
 	settingsUpdatesDownloadFailed: "Couldn't download the update. Filen tries again within the hour.",
+	/** Settings > Desktop — update row status on macOS when a downloaded update could not be prepared for installing (the system's updater refused or failed it), so nothing waits to install */
+	settingsUpdatesPrepareFailed: "Couldn't prepare the update. Filen tries again within the hour.",
 	/** Settings > Desktop — update row status in a build without an updater (development builds) */
 	settingsUpdatesUnavailable: "This build does not update itself.",
 	/** Settings > Desktop — update row button that checks for an update now */

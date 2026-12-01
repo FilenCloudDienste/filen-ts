@@ -33,6 +33,8 @@ export function shouldCheckForUpdate(state: UpdateCheckState): boolean {
 
 export type UpdateCheckOutcome = "upToDate" | "downloading" | "ready" | "failed"
 
+export type UpdateFailure = "download" | "prepare"
+
 export interface UpdateStatus {
 	ready: string | null
 	checking: boolean
@@ -41,9 +43,10 @@ export interface UpdateStatus {
 	downloading: { version: string; percent: number } | null
 	// The last check that settled: when, and whether it reached the feed.
 	lastCheck: { at: number; ok: boolean } | null
-	// The last check's download failed, stalled or was refused by Squirrel, so nothing waits; cleared by the next check that
-	// settles or a download that becomes ready.
-	downloadFailed: boolean
+	// Why the update the last check found is not waiting: its download failed or stalled ("download"), or on macOS
+	// Squirrel refused it, did not answer or failed to install it ("prepare"). Cleared by the next check that settles or
+	// a download that becomes ready.
+	failure: UpdateFailure | null
 }
 
 export interface UpdaterLog {
@@ -198,7 +201,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	let phase: PromiseWithResolvers<UpdateCheckOutcome> | null = null
 	let downloading: UpdateStatus["downloading"] = null
 	let lastCheck: UpdateStatus["lastCheck"] = null
-	let downloadFailed = false
+	let failure: UpdateFailure | null = null
 	// Outside macOS: the waiting update was withdrawn, so its installer must not run on quit until another is ready.
 	let withdrawn = false
 	const stall = stallWatch(UPDATE_STALL_MS, () => {
@@ -225,7 +228,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 	function markReady(version: string): void {
 		state.ready = version
 		downloading = null
-		downloadFailed = false
+		failure = null
 		withdrawn = false
 
 		if (loaded !== null) {
@@ -329,7 +332,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 				settleSquirrel()
 				// Nothing installs until a later check hands the download to Squirrel again.
 				state.ready = null
-				downloadFailed = true
+				failure = "prepare"
 				deps.onChange()
 				installFailed(error.message)
 			}
@@ -364,7 +367,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			log.warn(`updater: Squirrel did not answer within ${String(SQUIRREL_WAIT_MS / 1000)} s`)
 			// Nothing waits meanwhile. The staged version stays, so a late answer still makes it ready; the next check hands
 			// it over again.
-			downloadFailed = true
+			failure = "prepare"
 			pending.resolve()
 
 			if (squirrel === pending) {
@@ -416,7 +419,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 			if (ok !== null) {
 				lastCheck = { at: deps.now(), ok }
-				downloadFailed = false
+				failure = null
 			}
 
 			current.resolve(outcome)
@@ -508,9 +511,10 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 			settleSquirrel()
 			log.warn(`updater: check failed: ${errorMessage(error)}`)
 
-			// The manifest was read but its download never arrived (not one cancelled for an install).
+			// The manifest was read but its download never arrived (not one cancelled for an install). Squirrel's refusal
+			// during this check stays as told.
 			if (settled && installAfterCheck === null && state.ready === null) {
-				downloadFailed = true
+				failure ??= "download"
 			}
 		} finally {
 			if (installAfterCheck === null) {
@@ -588,7 +592,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 
 	return {
 		ready: () => state.ready,
-		status: () => ({ ready: state.ready, checking: state.checking, downloading, lastCheck, downloadFailed }),
+		status: () => ({ ready: state.ready, checking: state.checking, downloading, lastCheck, failure }),
 		checkNow: check,
 		install: () => {
 			const updater = loaded

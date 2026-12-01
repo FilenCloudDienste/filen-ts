@@ -18,7 +18,7 @@ const idle: DesktopUpdateState = {
 	checking: false,
 	downloading: null,
 	lastCheck: null,
-	downloadFailed: false
+	failure: null
 }
 
 function fakeApp() {
