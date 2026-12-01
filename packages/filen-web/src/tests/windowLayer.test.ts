@@ -65,10 +65,39 @@ beforeEach(() => {
 	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((() => fakeContext()) as never)
 })
 
+class FakeOverlay extends EventTarget {
+	visible = true
+	height = 30
+
+	getTitlebarAreaRect(): DOMRect {
+		return new DOMRect(0, 0, 800, this.height)
+	}
+
+	change(visible: boolean, height: number): void {
+		this.visible = visible
+		this.height = height
+		this.dispatchEvent(new Event("geometrychange"))
+	}
+}
+
+function installOverlay(): FakeOverlay {
+	const overlay = new FakeOverlay()
+
+	Object.defineProperty(navigator, "windowControlsOverlay", { configurable: true, value: overlay })
+
+	return overlay
+}
+
+function shellStripHeight(): string {
+	return document.documentElement.style.getPropertyValue("--shell-strip-height")
+}
+
 afterEach(() => {
 	vi.restoreAllMocks()
 	vi.resetModules()
 	Reflect.deleteProperty(window, "desktop")
+	Reflect.deleteProperty(navigator, "windowControlsOverlay")
+	document.documentElement.style.removeProperty("--shell-strip-height")
 	document.getElementById("tokens")?.remove()
 	document.documentElement.classList.remove("dark")
 })
@@ -202,5 +231,77 @@ describe("window layers", () => {
 			layer.remove()
 			layer.remove()
 		}).not.toThrow()
+	})
+})
+
+describe("shell strip height", () => {
+	it("follows the overlay while no layer is open", async () => {
+		const overlay = installOverlay()
+
+		fakeBridge("win32")
+		await import("@/lib/desktop")
+
+		expect(shellStripHeight()).toBe("30px")
+
+		overlay.change(true, 25)
+
+		expect(shellStripHeight()).toBe("25px")
+	})
+
+	it("holds still while a layer is open and follows the overlay again after the last one closed", async () => {
+		const overlay = installOverlay()
+
+		fakeBridge("linux")
+
+		const { pushWindowLayer } = await import("@/lib/desktop")
+		const layer = pushWindowLayer({ background: "--background", dark: false })
+
+		overlay.change(true, 56)
+
+		expect(shellStripHeight()).toBe("30px")
+
+		layer.remove()
+
+		// Main has not put the row back yet: the overlay still reads the layer's height.
+		expect(shellStripHeight()).toBe("30px")
+
+		overlay.change(true, 30)
+
+		expect(shellStripHeight()).toBe("30px")
+
+		overlay.change(true, 25)
+
+		expect(shellStripHeight()).toBe("25px")
+	})
+
+	it("is 0 while the overlay is hidden, a layer open or not, and the held strip once it shows again", async () => {
+		const overlay = installOverlay()
+
+		fakeBridge("win32")
+
+		const { pushWindowLayer } = await import("@/lib/desktop")
+
+		pushWindowLayer({ background: "black", dark: true })
+		overlay.change(false, 0)
+
+		expect(shellStripHeight()).toBe("0px")
+
+		overlay.change(true, 56)
+
+		expect(shellStripHeight()).toBe("30px")
+	})
+
+	it("is left to the stylesheet on macOS and in a browser", async () => {
+		installOverlay()
+		fakeBridge("darwin")
+		await import("@/lib/desktop")
+
+		expect(shellStripHeight()).toBe("")
+
+		vi.resetModules()
+		Reflect.deleteProperty(window, "desktop")
+		await import("@/lib/desktop")
+
+		expect(shellStripHeight()).toBe("")
 	})
 })

@@ -81,13 +81,16 @@
    --layer-inset-left before its first control (clear of the macOS lights) and --layer-inset-right after its last
    (the controls plus a 0.75rem gap). A panel in the top-left corner starts
    --window-inset-corner down. The shell row and the announcement strip pad their top by --shell-row-pad-top:
-   0.5rem with no band (macOS, browser, fullscreen), 0 under the band. */
+   0.5rem with no band (macOS, browser, fullscreen), 0 under the band. The shell reads the band's height through
+   --shell-strip-height, which lib/desktop.ts holds at the shell's strip while a layer is open, so the hidden shell
+   never re-lays out for the layer's taller row; --window-inset-top stays live for what opens over a layer. */
 :root {
 	--window-inset-top: env(titlebar-area-height, 0px);
 	--window-inset-left: 0px;
 	--window-inset-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
-	--window-inset-corner: var(--window-inset-top);
-	--shell-row-pad-top: max(0px, calc(0.5rem - var(--window-inset-top)));
+	--shell-strip-height: env(titlebar-area-height, 0px);
+	--window-inset-corner: var(--shell-strip-height);
+	--shell-row-pad-top: max(0px, calc(0.5rem - var(--shell-strip-height)));
 	--layer-inset-left: max(1rem, var(--window-inset-left));
 	--layer-inset-right: max(1rem, calc(var(--window-inset-right) + 0.75rem));
 }

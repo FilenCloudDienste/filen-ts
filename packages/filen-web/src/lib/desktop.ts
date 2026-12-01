@@ -91,6 +91,38 @@ if (bridge?.platform === "darwin") {
 	bridge.setWindowLayerOpen(false)
 }
 
+// Windows and Linux: the shell's own strip height (index.css --shell-strip-height), the controls overlay's height while
+// no layer is open and 0 while the overlay is hidden (fullscreen). It holds still while a layer is open, whose taller
+// row would otherwise re-lay out the hidden shell, and show it at the layer's row height on close until main has put
+// the row back: it follows the overlay again from the first geometry change after the last layer closed.
+const controlsOverlay = bridge === undefined || bridge.platform === "darwin" ? undefined : navigator.windowControlsOverlay
+let shellStripHeight = 0
+let sentShellStripHeight = ""
+
+function syncShellStripHeight(): void {
+	if (controlsOverlay === undefined) {
+		return
+	}
+
+	const visible = controlsOverlay.visible
+
+	if (visible && windowLayers.length === 0) {
+		shellStripHeight = controlsOverlay.getTitlebarAreaRect().height
+	}
+
+	const height = `${String(visible ? shellStripHeight : 0)}px`
+
+	if (height !== sentShellStripHeight) {
+		sentShellStripHeight = height
+		document.documentElement.style.setProperty("--shell-strip-height", height)
+	}
+}
+
+if (controlsOverlay !== undefined) {
+	controlsOverlay.addEventListener("geometrychange", syncShellStripHeight)
+	syncShellStripHeight()
+}
+
 function applyWindowLayers(): void {
 	if (bridge === undefined) {
 		return

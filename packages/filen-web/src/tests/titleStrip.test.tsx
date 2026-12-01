@@ -38,6 +38,8 @@ describe("TitleStrip", () => {
 
 		expect(band?.className).toContain("app-region-drag")
 		expect(band?.className).toContain("overflow-hidden")
+		// The shell's own strip height, held while a layer is open (lib/desktop.ts), never the live overlay height.
+		expect(band?.className).toContain("h-(--shell-strip-height)")
 	})
 
 	it("shows no wordmark on macOS or in a browser", async () => {
