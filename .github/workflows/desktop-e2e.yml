@@ -1014,7 +1014,8 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       # No RPM-based runners exist: the rpm runs as root in a Fedora container of the runner's architecture, with the
-      # runner's Node mounted in. GITHUB_ACTIONS goes in too, for the scripts' disposable-machine guard.
+      # runner's Node mounted in. GITHUB_ACTIONS goes in too, for the scripts' disposable-machine guard, and the release
+      # Worker bundle (outside the workspace, under the runner's temp) with FILEN_E2E_RELEASES_WORKER naming it there.
       - name: Pull Fedora
         if: matrix.format == 'rpm'
         run: docker pull "${FEDORA_IMAGE}"
@@ -1051,6 +1052,8 @@ jobs:
         run: >-
           docker run --rm --shm-size=2g -e GITHUB_ACTIONS
           -v "${GITHUB_WORKSPACE}:/work" -v "$(dirname "$(command -v node)"):/opt/host-node:ro"
+          -v "$(dirname "${FILEN_E2E_RELEASES_WORKER}"):/opt/releases-worker:ro"
+          -e FILEN_E2E_RELEASES_WORKER=/opt/releases-worker/worker.js
           -w /work/packages/filen-desktop "${FEDORA_IMAGE}"
           bash -ec 'dnf install --assumeyes --quiet xorg-x11-server-Xvfb && /opt/host-node/node scripts/ci/e2e.ts "$@"'
           e2e --scenario previous ${{ env.TEST_ARGS }}
@@ -1076,6 +1079,8 @@ jobs:
         run: >-
           docker run --rm --shm-size=2g -e GITHUB_ACTIONS
           -v "${GITHUB_WORKSPACE}:/work" -v "$(dirname "$(command -v node)"):/opt/host-node:ro"
+          -v "$(dirname "${FILEN_E2E_RELEASES_WORKER}"):/opt/releases-worker:ro"
+          -e FILEN_E2E_RELEASES_WORKER=/opt/releases-worker/worker.js
           -w /work/packages/filen-desktop "${FEDORA_IMAGE}"
           bash -ec 'dnf install --assumeyes --quiet xorg-x11-server-Xvfb && /opt/host-node/node scripts/ci/e2e.ts "$@"'
           e2e --scenario legacy ${{ env.TEST_ARGS }}
