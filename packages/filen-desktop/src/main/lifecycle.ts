@@ -109,3 +109,18 @@ export function acquireInstanceLock(context: InstanceLockContext): { held: boole
 		context.sleep(RELAUNCH_LOCK_RETRY_MS)
 	}
 }
+
+// SIGTERM (the OS's and process managers' quit, the e2e harness's too) quits as a user's quit does: before-quit and
+// will-quit run, so a waiting update still installs. Node holds the signal for the whole run, so this never depends on
+// Chromium's own handler, which takes one signal only and was not in place on macOS once Squirrel had staged an update
+// (the process ended by the signal's default action, with no quit line). A second SIGTERM while quitting asks again.
+export function quitOnSigterm(
+	signals: { on(event: "SIGTERM", listener: () => void): unknown },
+	quit: () => void,
+	log: (message: string) => void
+): void {
+	signals.on("SIGTERM", () => {
+		log("quit: SIGTERM received")
+		quit()
+	})
+}

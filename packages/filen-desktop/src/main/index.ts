@@ -114,6 +114,7 @@ import {
 	idleDestroyDue,
 	rendererGoneAction,
 	reopenUrl,
+	quitOnSigterm,
 	startsHidden,
 	UPDATER_RELAUNCH_ENV
 } from "./lifecycle.ts"
@@ -289,6 +290,13 @@ function warn(message: string): void {
 }
 
 info(`Filen ${app.getVersion()} starting (Electron ${process.versions.electron}, ${PLATFORM} ${process.arch} ${os.release()})`)
+quitOnSigterm(
+	process,
+	() => {
+		app.quit()
+	},
+	info
+)
 
 // Packaged builds carry the web build as a resource; development serves filen-web's own dist or FILEN_DESKTOP_WEB_DIST.
 const webDist = app.isPackaged

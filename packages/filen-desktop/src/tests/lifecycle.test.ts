@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest"
+import { EventEmitter } from "node:events"
+import { describe, expect, it, vi } from "vitest"
 import {
 	acquireInstanceLock,
 	appIdentity,
@@ -9,6 +10,7 @@ import {
 	RELAUNCH_LOCK_WAIT_MS,
 	rendererGoneAction,
 	reopenUrl,
+	quitOnSigterm,
 	startsHidden
 } from "../main/lifecycle.ts"
 import { SHUTDOWN_TIMEOUT_MS } from "../main/native/supervisor.ts"
@@ -177,5 +179,21 @@ describe("reopenUrl", () => {
 	it("never reopens a URL outside the app", () => {
 		expect(reopenUrl("https://filen.io/", origin)).toBe("filen://app/")
 		expect(reopenUrl("filen://appx/drive", origin)).toBe("filen://app/")
+	})
+})
+
+describe("quitOnSigterm", () => {
+	it("quits gracefully on every SIGTERM and says so in the log", () => {
+		const signals = new EventEmitter()
+		const quit = vi.fn()
+		const log = vi.fn()
+
+		quitOnSigterm(signals, quit, log)
+		signals.emit("SIGTERM")
+		signals.emit("SIGTERM")
+
+		expect(quit).toHaveBeenCalledTimes(2)
+		expect(log).toHaveBeenCalledWith("quit: SIGTERM received")
+		expect(signals.listenerCount("SIGTERM")).toBe(1)
 	})
 })
