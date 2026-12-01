@@ -20,6 +20,10 @@ let listRead: { epoch: number; at: number } | null = null
 // Bumped by every patch that would cancel an in-flight list read (cancelInFlightIfCached).
 let listFetchCancels = 0
 
+// listFetchCancels as the latest list read no patch cancelled began under: equal to it once a read begun after the
+// latest such patch (the patch's own re-read of a mounted list) has landed in the cache.
+let cleanReadCancels: number | null = null
+
 export function markChatsListUnsynced(): void {
 	listRead = null
 }
@@ -80,6 +84,7 @@ export async function fetchChats(): Promise<Chat[]> {
 	// reaches the cache and the read can't count as its latest.
 	if (listFetchCancels === cancels) {
 		listRead = epoch !== null && socketLiveSince(epoch) ? { epoch, at } : null
+		cleanReadCancels = cancels
 	}
 
 	return chats
@@ -109,9 +114,10 @@ function fetchChatsQuery(): Promise<Chat[]> {
 
 // An authoritative list read that goes through the cache, so it joins a fetch a mounted useChats()
 // already has in flight instead of issuing its own listChats, and lands in the cache on resolve. A
-// patch landing mid-read cancels it, and a cancelled read settles with the patched cache (or rejects,
-// when it joined another caller's fetch) rather than the server list, so it reads once more. That
-// second read starts after the patch, so its result cannot overwrite it.
+// patch landing mid-read cancels it, and a cancelled read settles with the patched cache (or rejects)
+// rather than the server list, so it reads once more. That second read starts after the patch, so its
+// result cannot overwrite it; when a read begun after the patch (its own re-read of a mounted list) has
+// already landed, as it can before the cancelled read settles, that list is the answer and nothing is read.
 export async function chatsQueryFetch(): Promise<Chat[]> {
 	const cancelsBefore = listFetchCancels
 
@@ -127,7 +133,9 @@ export async function chatsQueryFetch(): Promise<Chat[]> {
 		}
 	}
 
-	return fetchChatsQuery()
+	const landed = cleanReadCancels === listFetchCancels ? queryClient.getQueryData<Chat[]>(CHATS_QUERY_KEY) : undefined
+
+	return landed ?? fetchChatsQuery()
 }
 
 // A cache miss (nobody has mounted the chats list yet) defaults to [] so the patch still lands for
