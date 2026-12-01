@@ -60,9 +60,10 @@ describe("worker", () => {
 
 		const installer = await fetch("/desktop/latest/Filen_win.exe")
 
-		expect(installer.status).toBe(200)
-		expect(installer.headers.get("Cache-Control")).toBe("public, max-age=300")
-		expect(await installer.text()).toBe("installer")
+		expect(installer.status).toBe(302)
+		expect(installer.headers.get("Location")).toBe("/desktop/releases/4.0.1/Filen_win.exe")
+		expect(installer.headers.get("Cache-Control")).toBe("no-store")
+		expect(installer.body).toBeNull()
 
 		const pinned = await fetch("/desktop/releases/4.0.0/Filen_win.exe")
 
@@ -119,7 +120,7 @@ describe("worker", () => {
 
 		expect(pinned.headers.get("ETag")).toBe('"etag-6"')
 		expect(await pinned.text()).toBe(stored)
-		expect(await (await fetch("/desktop/latest/Filen_win.exe")).text()).toBe("installer")
+		expect((await fetch("/desktop/latest/Filen_win.exe")).headers.get("Location")).toBe("/desktop/releases/4.0.1/Filen_win.exe")
 	})
 
 	it("served manifests point at the versioned release files", async () => {
@@ -220,12 +221,34 @@ describe("worker", () => {
 		expect(await response.text()).toBe("stagingPercentage: 0\nversion: 4.0.1\n")
 	})
 
-	it("latest of a missing object is a 404", async () => {
-		const { fetch } = setup()
+	it("latest of a missing object redirects to the version, where it is a 404", async () => {
+		const { bucket, fetch } = setup()
 		const response = await fetch("/desktop/latest/Filen_mac.dmg")
+
+		expect(response.status).toBe(302)
+		expect(response.headers.get("Location")).toBe("/desktop/releases/4.0.1/Filen_mac.dmg")
+		// The redirect reads only the pointer.
+		expect(bucket.calls).toEqual([`get ${DESKTOP_POINTER_KEY}`])
+
+		const missing = await fetch("/desktop/releases/4.0.1/Filen_mac.dmg")
+
+		expect(missing.status).toBe(404)
+		expect(missing.headers.get("Cache-Control")).toBe("no-store")
+	})
+
+	it("latest of a manifest that is not stored is a 404", async () => {
+		const { fetch } = setup()
+		const response = await fetch("/desktop/latest/latest-mac.yml")
 
 		expect(response.status).toBe(404)
 		expect(response.headers.get("Cache-Control")).toBe("no-store")
+	})
+
+	it("latest redirects encode the file name", async () => {
+		const { fetch } = setup()
+		const response = await fetch("/desktop/latest/Filen%20Setup%20%23x.exe")
+
+		expect(response.headers.get("Location")).toBe("/desktop/releases/4.0.1/Filen%20Setup%20%23x.exe")
 	})
 
 	it("current.json is not public", async () => {
@@ -235,7 +258,10 @@ describe("worker", () => {
 		expect(bucket.calls).toEqual([])
 
 		// Resolves to the version directory, never to the pointer object.
-		expect((await fetch("/desktop/latest/current.json")).status).toBe(404)
+		const latest = await fetch("/desktop/latest/current.json")
+
+		expect(latest.headers.get("Location")).toBe("/desktop/releases/4.0.1/current.json")
+		expect((await fetch("/desktop/releases/4.0.1/current.json")).status).toBe(404)
 		expect(bucket.calls).toEqual([`get ${DESKTOP_POINTER_KEY}`, "get desktop/releases/4.0.1/current.json"])
 	})
 
@@ -320,7 +346,7 @@ describe("worker", () => {
 		const { bucket, fetch } = setup()
 		const responses = await Promise.all([fetch("/desktop/latest/latest.yml"), fetch("/desktop/latest/Filen_win.exe")])
 
-		expect(responses.map(response => response.status)).toEqual([200, 200])
+		expect(responses.map(response => response.status)).toEqual([200, 302])
 		expect(pointerGets(bucket)).toBe(1)
 	})
 
@@ -388,13 +414,22 @@ describe("worker", () => {
 		expect(bucket.calls).toEqual([])
 	})
 
-	it("HEAD of latest is a 200 without a body", async () => {
+	it("HEAD of latest redirects as GET does", async () => {
 		const { fetch } = setup()
 		const response = await fetch("/desktop/latest/Filen_win.exe", "HEAD")
 
+		expect(response.status).toBe(302)
+		expect(response.headers.get("Location")).toBe("/desktop/releases/4.0.1/Filen_win.exe")
+		expect(response.body).toBeNull()
+	})
+
+	it("HEAD of a release file is a 200 without a body", async () => {
+		const { fetch } = setup()
+		const response = await fetch("/desktop/releases/4.0.1/Filen_win.exe", "HEAD")
+
 		expect(response.status).toBe(200)
 		expect(response.headers.get("Content-Length")).toBe("9")
-		expect(response.headers.get("Cache-Control")).toBe("public, max-age=300")
+		expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable")
 		expect(response.body).toBeNull()
 	})
 })

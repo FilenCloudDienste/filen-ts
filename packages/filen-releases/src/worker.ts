@@ -15,7 +15,6 @@ export interface Env {
 export const POINTER_TTL_MS = 30_000
 
 const MANIFEST_CACHE = "no-cache"
-const LATEST_CACHE = "public, max-age=300"
 const RELEASE_CACHE = "public, max-age=31536000, immutable"
 const INDEX_CACHE = "public, max-age=60"
 const RELEASES_PREFIX = "desktop/releases/"
@@ -168,20 +167,25 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 				return unavailable()
 			}
 
-			const key = desktopReleaseKey(pointer.version, first)
-
-			if (isManifestName(first)) {
-				// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest. File urls
-				// name the version's immutable copies, where the updater finds the installed version's blockmap.
-				const { version } = pointer
-				const percentage = canonicalStagingPercentage(pointer.stagingPercentage ?? null)
-
-				return serveDerivedText(env.RELEASES, key, request, MANIFEST_CACHE, `${version}-s${percentage ?? "none"}`, text =>
-					withStagingPercentage(withVersionedFileUrls(text, version), percentage)
-				)
+			// Any file but a manifest redirects to the version's immutable copy: a download, resumed or not, never splices two
+			// versions, and no cache keeps serving a version the pointer has left.
+			if (!isManifestName(first)) {
+				return redirect(302, `/desktop/releases/${pointer.version}/${encodeURIComponent(first)}`)
 			}
 
-			return serveObject(env.RELEASES, key, request, LATEST_CACHE)
+			// The rollout lives in the pointer, so a rollout change rewrites one small object and no manifest. File urls name
+			// the version's immutable copies, where the updater finds the installed version's blockmap.
+			const { version } = pointer
+			const percentage = canonicalStagingPercentage(pointer.stagingPercentage ?? null)
+
+			return serveDerivedText(
+				env.RELEASES,
+				desktopReleaseKey(version, first),
+				request,
+				MANIFEST_CACHE,
+				`${version}-s${percentage ?? "none"}`,
+				text => withStagingPercentage(withVersionedFileUrls(text, version), percentage)
+			)
 		}
 
 		if (area === "releases" && first !== undefined && isStableVersion(first)) {

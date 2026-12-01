@@ -142,6 +142,15 @@ describe("e2e R2 feed", () => {
 		expect(await response.text()).toBe("blockmap")
 	})
 
+	it("redirects a file under latest/ to the version's copy", async () => {
+		const server = await start(false)
+		const response = await fetch(`${server.url}Filen_mac_arm64.zip`, { redirect: "manual" })
+
+		expect(response.status).toBe(302)
+		expect(response.headers.get("Location")).toBe(ZIP_PATH)
+		expect(server.requests).toEqual([{ path: "Filen_mac_arm64.zip", status: 302, bytes: 0 }])
+	})
+
 	it("lists a version that is not stored as empty, as R2 does", async () => {
 		const server = await start(false)
 		const response = await fetch(new URL("/desktop/releases/9.9.9/", server.url))
