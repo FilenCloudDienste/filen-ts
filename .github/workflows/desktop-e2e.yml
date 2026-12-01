@@ -764,7 +764,10 @@ jobs:
       - name: Install rpm
         timeout-minutes: 10
         if: matrix.os == 'linux'
-        run: sudo apt-get ${APT_NET} update && sudo apt-get ${APT_NET} install --yes --no-install-recommends rpm
+        run: |
+          read -ra apt_net <<< "${APT_NET}"
+          sudo apt-get "${apt_net[@]}" update
+          sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends rpm
       - name: Set up pnpm
         uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
       - name: Set up Node
@@ -971,9 +974,10 @@ jobs:
           # Chain D: an X11 file manager that takes the drops.
           DRAG_PACKAGES: ${{ matrix.dragout && 'thunar' || '' }}
         run: |
-          sudo apt-get ${APT_NET} update
-          # shellcheck disable=SC2086
-          sudo apt-get ${APT_NET} install --yes --no-install-recommends xvfb ${DEEP_PACKAGES} ${DRAG_PACKAGES}
+          read -ra apt_net <<< "${APT_NET}"
+          read -ra packages <<< "${DEEP_PACKAGES} ${DRAG_PACKAGES}"
+          sudo apt-get "${apt_net[@]}" update
+          sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends xvfb "${packages[@]}"
           # electron-updater asks for root through the first of these it finds, and none can prompt without a desktop
           # session. Hidden, it falls back to sudo (passwordless here) and still takes its non-root install path.
           for prompt in gksudo kdesudo pkexec beesu; do
@@ -1089,7 +1093,9 @@ jobs:
       - name: Prepare the keyring chain
         timeout-minutes: 10
         if: ${{ !cancelled() && matrix.keyring }}
-        run: sudo apt-get ${APT_NET} install --yes --no-install-recommends dbus-bin dbus-daemon gnome-keyring libsecret-tools
+        run: |
+          read -ra apt_net <<< "${APT_NET}"
+          sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends dbus-bin dbus-daemon gnome-keyring libsecret-tools
       - name: Keyring chain K, no sign-in
         if: ${{ !cancelled() && matrix.keyring }}
         timeout-minutes: 45
