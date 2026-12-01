@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Nem sikerült frissítéseket keresni. A Filen egy órán belül újra próbálkozik.",
 		"settingsUpdatesCheckNow": "Ellenőrzés most",
 		"settingsUpdatesChecking": "Frissítések keresése…",
+		"settingsUpdatesDownloadFailed": "Nem sikerült letölteni a frissítést. A Filen egy órán belül újra megpróbálja.",
 		"settingsUpdatesDownloadingButton": "Letöltés: {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "A Filen {{version}} letöltése…",
 		"settingsUpdatesReady": "A Filen {{version}} készen áll. A Filen újraindításakor települ.",

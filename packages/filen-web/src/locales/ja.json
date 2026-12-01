@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "アップデートを確認できませんでした。Filenは1時間以内に再試行します。",
 		"settingsUpdatesCheckNow": "今すぐ確認",
 		"settingsUpdatesChecking": "アップデートを確認しています…",
+		"settingsUpdatesDownloadFailed": "アップデートをダウンロードできませんでした。Filen は1時間以内に再試行します。",
 		"settingsUpdatesDownloadingButton": "ダウンロード中 {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Filen {{version}}をダウンロードしています…",
 		"settingsUpdatesReady": "Filen {{version}}の準備ができました。Filenの再起動時にインストールされます。",

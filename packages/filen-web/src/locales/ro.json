@@ -10155,6 +10155,7 @@
 		"settingsUpdatesCheckFailed": "Nu s-au putut căuta actualizări. Filen reîncearcă în decurs de o oră.",
 		"settingsUpdatesCheckNow": "Verifică acum",
 		"settingsUpdatesChecking": "Se caută actualizări…",
+		"settingsUpdatesDownloadFailed": "Actualizarea nu a putut fi descărcată. Filen va încerca din nou în decurs de o oră.",
 		"settingsUpdatesDownloadingButton": "Se descarcă {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Se descarcă Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} este pregătit. Se instalează la repornirea Filen.",

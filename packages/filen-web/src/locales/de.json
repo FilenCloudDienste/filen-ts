@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Suche nach Updates fehlgeschlagen. Filen versucht es innerhalb der nächsten Stunde erneut.",
 		"settingsUpdatesCheckNow": "Jetzt prüfen",
 		"settingsUpdatesChecking": "Suche nach Updates…",
+		"settingsUpdatesDownloadFailed": "Das Update konnte nicht heruntergeladen werden. Filen versucht es innerhalb der nächsten Stunde erneut.",
 		"settingsUpdatesDownloadingButton": "Herunterladen: {{percent}} %",
 		"settingsUpdatesDownloadingStatus": "Filen {{version}} wird heruntergeladen…",
 		"settingsUpdatesReady": "Filen {{version}} ist bereit. Das Update wird beim Neustart von Filen installiert.",

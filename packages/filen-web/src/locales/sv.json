@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Det gick inte att söka efter uppdateringar. Filen försöker igen inom en timme.",
 		"settingsUpdatesCheckNow": "Sök nu",
 		"settingsUpdatesChecking": "Söker efter uppdateringar…",
+		"settingsUpdatesDownloadFailed": "Det gick inte att ladda ner uppdateringen. Filen försöker igen inom en timme.",
 		"settingsUpdatesDownloadingButton": "Laddar ner {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Laddar ner Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} är klar. Den installeras när Filen startas om.",

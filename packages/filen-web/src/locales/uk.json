@@ -10641,6 +10641,7 @@
 		"settingsUpdatesCheckFailed": "Не вдалося перевірити наявність оновлень. Filen спробує знову протягом години.",
 		"settingsUpdatesCheckNow": "Перевірити зараз",
 		"settingsUpdatesChecking": "Перевірка наявності оновлень…",
+		"settingsUpdatesDownloadFailed": "Не вдалося завантажити оновлення. Filen спробує ще раз протягом години.",
 		"settingsUpdatesDownloadingButton": "Завантаження {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Завантаження Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} готовий. Оновлення встановиться під час перезапуску Filen.",

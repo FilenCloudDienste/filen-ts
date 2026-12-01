@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Không thể kiểm tra bản cập nhật. Filen sẽ thử lại trong vòng một giờ.",
 		"settingsUpdatesCheckNow": "Kiểm tra ngay",
 		"settingsUpdatesChecking": "Đang kiểm tra bản cập nhật…",
+		"settingsUpdatesDownloadFailed": "Không thể tải xuống bản cập nhật. Filen sẽ thử lại trong vòng một giờ.",
 		"settingsUpdatesDownloadingButton": "Đang tải xuống {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Đang tải xuống Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} đã sẵn sàng. Bản cập nhật sẽ được cài đặt khi Filen khởi động lại.",

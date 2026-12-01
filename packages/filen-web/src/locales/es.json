@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "No se pudo buscar actualizaciones. Filen lo volverá a intentar en la próxima hora.",
 		"settingsUpdatesCheckNow": "Comprobar ahora",
 		"settingsUpdatesChecking": "Buscando actualizaciones…",
+		"settingsUpdatesDownloadFailed": "No se pudo descargar la actualización. Filen lo volverá a intentar en menos de una hora.",
 		"settingsUpdatesDownloadingButton": "Descargando {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Descargando Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} está listo. Se instalará cuando Filen se reinicie.",

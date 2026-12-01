@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Impossible de rechercher des mises à jour. Filen réessaiera dans l'heure.",
 		"settingsUpdatesCheckNow": "Vérifier maintenant",
 		"settingsUpdatesChecking": "Recherche de mises à jour…",
+		"settingsUpdatesDownloadFailed": "Impossible de télécharger la mise à jour. Filen réessaiera dans l'heure.",
 		"settingsUpdatesDownloadingButton": "Téléchargement {{percent}} %",
 		"settingsUpdatesDownloadingStatus": "Téléchargement de Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} est prêt. Il s'installera au redémarrage de Filen.",

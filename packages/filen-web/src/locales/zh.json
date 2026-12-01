@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "无法检查更新。Filen 将在一小时内重试。",
 		"settingsUpdatesCheckNow": "立即检查",
 		"settingsUpdatesChecking": "正在检查更新…",
+		"settingsUpdatesDownloadFailed": "无法下载更新。Filen 将在一小时内重试。",
 		"settingsUpdatesDownloadingButton": "正在下载 {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "正在下载 Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} 已准备就绪，将在 Filen 重启时安装。",

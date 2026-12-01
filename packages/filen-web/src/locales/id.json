@@ -9669,6 +9669,7 @@
 		"settingsUpdatesCheckFailed": "Tidak dapat memeriksa pembaruan. Filen akan mencoba lagi dalam satu jam.",
 		"settingsUpdatesCheckNow": "Periksa sekarang",
 		"settingsUpdatesChecking": "Memeriksa pembaruan…",
+		"settingsUpdatesDownloadFailed": "Tidak dapat mengunduh pembaruan. Filen akan mencoba lagi dalam satu jam.",
 		"settingsUpdatesDownloadingButton": "Mengunduh {{percent}}%",
 		"settingsUpdatesDownloadingStatus": "Mengunduh Filen {{version}}…",
 		"settingsUpdatesReady": "Filen {{version}} siap. Pembaruan akan dipasang saat Filen dimulai ulang.",
