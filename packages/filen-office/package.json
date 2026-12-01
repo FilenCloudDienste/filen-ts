@@ -193,7 +193,7 @@
 		"@types/react-dom": "~19.3.0",
 		"asn1js": "3.1.0",
 		"eslint": "^10.16.0",
-		"happy-dom": "^20.14.0",
+		"happy-dom": "^21.0.4",
 		"mupdf": "1.28.6",
 		"node-forge": "1.4.3",
 		"pdfjs-dist": "6.4.299",
