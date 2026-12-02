@@ -341,9 +341,15 @@ async function sendPart(
 /**
  * The update feed on the loopback interface: only the named files in `dir`, whole files only (no Range, so the
  * updater takes its full-download path and every request is one complete transfer that can be asserted on). With
- * `plan`, a request may get a fault instead (FeedFault).
+ * `plan`, a request may get a fault instead (FeedFault). With `unref`, neither it nor its connections keep the
+ * process alive.
  */
-export async function serveFeed(dir: string, names: readonly string[], plan?: FeedFaultPlan): Promise<FeedServer> {
+export async function serveFeed(
+	dir: string,
+	names: readonly string[],
+	plan?: FeedFaultPlan,
+	{ unref = false }: { unref?: boolean } = {}
+): Promise<FeedServer> {
 	const allowed = new Set(names)
 	const requests: FeedRequest[] = []
 	const ordinals = new Map<string, number>()
@@ -482,6 +488,13 @@ export async function serveFeed(dir: string, names: readonly string[], plan?: Fe
 		server.once("error", reject)
 		server.listen(0, "127.0.0.1", resolve)
 	})
+
+	if (unref) {
+		server.unref()
+		server.on("connection", socket => {
+			socket.unref()
+		})
+	}
 
 	const { port } = server.address() as AddressInfo
 

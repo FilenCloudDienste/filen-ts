@@ -29,7 +29,7 @@ import { redactor } from "../redact.ts"
 import { type SignIn, signInMode } from "../seed.ts"
 import { type Credentials, harnessSession, type HarnessRemote, mask, secretsOf, takeCredentials } from "../session.ts"
 import { filesHolding, localSnapshot, type Snapshot } from "../snapshot.ts"
-import { runUpdate, START_TIMEOUT_MS, tail, type UpdateHooks, type UpdateOptions } from "../update.ts"
+import { noUpdateFeed, runUpdate, START_TIMEOUT_MS, tail, TEST_FEED_ENV, type UpdateHooks, type UpdateOptions } from "../update.ts"
 
 // What the deep chains share: the account (credentials, the handed session, the redacted findings), the run's local and
 // cloud directories, launching and quitting 4.x with its debugging port, reading the window.desktop contract, and the
@@ -508,9 +508,9 @@ export interface Chain {
 	page(): Page
 	syncOverview(): Promise<DesktopSyncOverview>
 	mountsOverview(): Promise<DesktopMountsOverview>
-	// Launches 4.x with its debugging port and connects to its page; a launch that shows no page (startMinimized) gets a
-	// second instance, which shows the window, sent once more when no page follows. Returns whether it started hidden.
-	// `extra` reaches this launch only.
+	// Launches 4.x with its debugging port, on the feed that offers no update (update.ts noUpdateFeed), and connects to
+	// its page; a launch that shows no page (startMinimized) gets a second instance, which shows the window, sent once
+	// more when no page follows. Returns whether it started hidden. `extra` reaches this launch only.
 	connect(extra?: LaunchExtra): Promise<boolean>
 	// Asks 4.x's main processes to quit gracefully, failing on an unclean exit or a crash report: as the OS does
 	// (DesktopOs.requestQuit: a SIGTERM ends the app without asking), or with `by` "user" as a user's quit does
@@ -607,7 +607,11 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 
 			chain.launchMark = outputMark(appOutput)
 
-			const launched = await launchDebuggable(target, false, appOutput, chain.launchVia ?? undefined, extra)
+			const feed = await noUpdateFeed(target, work)
+			const launched = await launchDebuggable(target, false, appOutput, chain.launchVia ?? undefined, {
+				...extra,
+				env: { [TEST_FEED_ENV]: feed.url, ...extra?.env }
+			})
 
 			chain.launched = launched
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -52,6 +52,25 @@ export const TEST_FEED_ENV = "FILEN_DESKTOP_TEST_UPDATE_FEED"
 export const TEST_FEED_LOG = "updater: test feed"
 export const TEST_UPDATE_INSTALL_ENV = "FILEN_DESKTOP_TEST_UPDATE_INSTALL"
 export const MARKER = "e2e.marker"
+
+// The feed every launch of N outside the update scenarios checks: its manifest offers 0.0.0, below every build, and
+// electron-updater never downgrades, so it answers "no update" and a release on the live feed never changes what a
+// chain sees. One per process, which it never keeps alive.
+let noUpdate: Promise<FeedServer> | null = null
+
+export function noUpdateFeed(target: Pick<Target, "manifest">, work: string): Promise<FeedServer> {
+	noUpdate ??= (async () => {
+		mkdirSync(work, { recursive: true })
+
+		const dir = mkdtempSync(path.join(work, "no-update-feed-"))
+
+		writeFileSync(path.join(dir, target.manifest), "version: 0.0.0\n")
+
+		return serveFeed(dir, [target.manifest], undefined, { unref: true })
+	})()
+
+	return noUpdate
+}
 
 export const START_TIMEOUT_MS = 3 * 60 * 1000
 // Download, Squirrel staging or the installer, the swap and the relaunch; the 3.x NSIS update also runs WinFSP's MSI.
