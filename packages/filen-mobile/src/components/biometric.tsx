@@ -26,6 +26,7 @@ import events from "@/lib/events"
 import logger from "@/lib/logger"
 import { withSystemPresentation, systemPresentation, useSystemPresentationStore } from "@/lib/systemPresentation"
 import usePipStore from "@/stores/usePip.store"
+import useAppLockoutStore from "@/stores/useAppLockout.store"
 import { ROOT_OVERLAY_CLASSES } from "@/components/rootOverlay"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
@@ -52,6 +53,23 @@ export const PIP_STOP_GRACE_MS = 1500
 // PiP-start event — the reducer then locks normally; a PiP-start arriving within this window of
 // that lock retro-unlocks it (the window is bounded so a genuinely stale start event fails closed).
 export const PIP_START_RETRO_UNLOCK_MS = 2500
+
+// The lockout the overlay shows and enforces: the later of the stored one and the in-memory one
+// (useAppLockoutStore), which survives a failed secureStore write. lockSeconds drives the countdown ring.
+export function effectiveLockout(
+	stored: TBiometric,
+	memory: { lockedUntil: number; lockedMultiplier: number }
+): { lockedUntil: number; lockSeconds: number } {
+	if (!stored.enabled) {
+		return { lockedUntil: 0, lockSeconds: 0 }
+	}
+
+	if (memory.lockedUntil > stored.lockedUntil) {
+		return { lockedUntil: memory.lockedUntil, lockSeconds: memory.lockedMultiplier }
+	}
+
+	return { lockedUntil: stored.lockedUntil, lockSeconds: stored.lockedMultiplier }
+}
 
 export function remainingMs(now: number, lockedUntil: number): number {
 	return Math.max(0, lockedUntil - now)
@@ -378,10 +396,18 @@ async function promptPin(biometric: EnabledBiometric): Promise<PinResult> {
 }
 
 async function applyAuthFailure(biometric: EnabledBiometric): Promise<void> {
+	// Keep the lockout in memory as well (useAppLockoutStore), so a failed write below cannot drop it. Escalate
+	// from the higher of the stored and in-memory multipliers, so repeated failed writes still escalate.
+	const lockout = nextLockState({
+		lockedMultiplier: Math.max(biometric.lockedMultiplier, useAppLockoutStore.getState().lockedMultiplier)
+	})
+
+	useAppLockoutStore.getState().setLockout(lockout)
+
 	try {
 		await secureStore.set(BIOMETRIC_SECURE_STORE_KEY, {
 			...biometric,
-			...nextLockState(biometric)
+			...lockout
 		} satisfies TBiometric)
 	} catch (e) {
 		logger.warn("biometric", "Failed to persist lock-escalation state after failed auth attempt", { error: e })
@@ -396,6 +422,8 @@ async function applyAuthSuccess(biometric: EnabledBiometric, onSuccess: () => vo
 	// best-effort and swallow a write failure (the stale lockedUntil/lockedMultiplier is harmless once `show`
 	// is false). Never couple setAuthenticated(true) to secureStore.set.
 	onSuccess()
+
+	useAppLockoutStore.getState().clearLockout()
 
 	const result = await run(() =>
 		secureStore.set(BIOMETRIC_SECURE_STORE_KEY, {
@@ -416,6 +444,14 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 	const biometric = await secureStore.get<TBiometric>(BIOMETRIC_SECURE_STORE_KEY)
 
 	if (!biometric?.enabled) {
+		return
+	}
+
+	// The overlay shows the countdown instead of prompting while locked out; enforce the lockout here too, so no
+	// caller can prompt through it.
+	if (Date.now() < effectiveLockout(biometric, useAppLockoutStore.getState()).lockedUntil) {
+		alerts.error(i18n.t("app_locked"))
+
 		return
 	}
 
@@ -718,7 +754,12 @@ function Biometric() {
 
 	const [, setLockTick] = useState<number>(0)
 
-	const lockedUntil = biometric.enabled ? biometric.lockedUntil : 0
+	const memoryLockedUntil = useAppLockoutStore(state => state.lockedUntil)
+	const memoryLockedMultiplier = useAppLockoutStore(state => state.lockedMultiplier)
+	const { lockedUntil, lockSeconds } = effectiveLockout(biometric, {
+		lockedUntil: memoryLockedUntil,
+		lockedMultiplier: memoryLockedMultiplier
+	})
 	const show = biometric.enabled && !authenticated
 	const locked = biometric.enabled && new Date().getTime() < lockedUntil
 
@@ -928,8 +969,8 @@ function Biometric() {
 	if (locked && biometric.enabled) {
 		return (
 			<Locked
-				lockedUntil={biometric.lockedUntil}
-				lockSeconds={biometric.lockedMultiplier}
+				lockedUntil={lockedUntil}
+				lockSeconds={lockSeconds}
 			/>
 		)
 	}

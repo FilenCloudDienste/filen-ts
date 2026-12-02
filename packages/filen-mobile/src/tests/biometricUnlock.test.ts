@@ -60,7 +60,8 @@ vi.mock("@/components/ui/text", () => ({ default: "Text" }))
 vi.mock("@/components/ui/pressables", () => ({ PressableOpacity: "PressableOpacity" }))
 vi.mock("@/components/ui/animated", () => ({ AnimatedView: "AnimatedView" }))
 
-import { attemptUnlock } from "@/components/biometric"
+import { attemptUnlock, effectiveLockout } from "@/components/biometric"
+import useAppLockoutStore from "@/stores/useAppLockout.store"
 import { biometricErrorFallsBackToPin, biometricsAvailable, type Biometric } from "@/features/settings/biometric"
 
 function lock(over: Partial<Extract<Biometric, { enabled: true }>> = {}): Biometric {
@@ -86,7 +87,12 @@ function passcodeEntered(value: string): void {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	vi.restoreAllMocks()
+	useAppLockoutStore.getState().clearLockout()
 	mocks.stored = null
+	mocks.secureStoreSet.mockReset().mockImplementation(async (_key: string, value: unknown) => {
+		mocks.stored = value
+	})
 	mocks.hasHardwareAsync.mockResolvedValue(true)
 	mocks.isEnrolledAsync.mockResolvedValue(true)
 	// mockReset, not just clearAllMocks: a queued once-value a failed test left unconsumed must not leak on.
@@ -283,4 +289,151 @@ it("does nothing when the lock is disabled", async () => {
 	expect(mocks.authenticateAsync).not.toHaveBeenCalled()
 	expect(mocks.promptInput).not.toHaveBeenCalled()
 	expect(onUnlocked).not.toHaveBeenCalled()
+})
+
+describe("attemptUnlock lockout gate", () => {
+	const NOW = 1_000_000_000
+
+	function at(ms: number): void {
+		vi.spyOn(Date, "now").mockReturnValue(ms)
+	}
+
+	it("prompts for nothing while the stored lockout runs", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true, lockedUntil: NOW + 5_000, lockedMultiplier: 4 })
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+		expect(mocks.alertsError).toHaveBeenCalledWith("app_locked")
+	})
+
+	it("still locks out after a wrong passcode when the lockout cannot be saved", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		mocks.secureStoreSet.mockRejectedValue(new Error("keychain unavailable"))
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		// The stored lock never changed, yet the next attempt within the lockout window is refused.
+		expect(mocks.stored).toMatchObject({ lockedUntil: 0, lockedMultiplier: 1 })
+		mocks.promptInput.mockClear()
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+	})
+
+	it("keeps escalating the lockout across failed saves", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		mocks.secureStoreSet.mockRejectedValue(new Error("keychain unavailable"))
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		// First lockout: 2 s. After it, a second wrong passcode must lock for 4 s, not 2 s again.
+		at(NOW + 2_001)
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		at(NOW + 2_001 + 3_999)
+		mocks.promptInput.mockClear()
+
+		await attemptUnlock(false, vi.fn())
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+
+		at(NOW + 2_001 + 4_001)
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it("blocks the biometric prompt too during a lockout that could not be saved", async () => {
+		at(NOW)
+		mocks.stored = lock()
+		mocks.secureStoreSet.mockRejectedValue(new Error("keychain unavailable"))
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked)
+
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+	})
+
+	it("keeps the saved and in-memory lockouts identical when the save works", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		const { lockedUntil, lockedMultiplier } = useAppLockoutStore.getState()
+
+		expect(mocks.stored).toMatchObject({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+		expect({ lockedUntil, lockedMultiplier }).toEqual({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+	})
+
+	it("clears the in-memory lockout after a successful unlock", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		mocks.secureStoreSet.mockRejectedValue(new Error("keychain unavailable"))
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		at(NOW + 2_001)
+		passcodeEntered("1234")
+
+		await attemptUnlock(false, vi.fn())
+
+		// Unlocked: a wrong passcode now starts again from the initial 2 s lockout, not 4 s.
+		passcodeEntered("0000")
+
+		await attemptUnlock(false, vi.fn())
+
+		at(NOW + 2_001 + 2_001)
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+})
+
+describe("effectiveLockout (what the overlay counts down and enforces)", () => {
+	it("uses the in-memory lockout when a failed save left the stored one behind", () => {
+		expect(effectiveLockout(lock({ lockedUntil: 0, lockedMultiplier: 1 }), { lockedUntil: 5_000, lockedMultiplier: 4 })).toEqual({
+			lockedUntil: 5_000,
+			lockSeconds: 4
+		})
+	})
+
+	it("uses the stored lockout when it ends later (e.g. after an app restart cleared memory)", () => {
+		expect(effectiveLockout(lock({ lockedUntil: 9_000, lockedMultiplier: 8 }), { lockedUntil: 0, lockedMultiplier: 1 })).toEqual({
+			lockedUntil: 9_000,
+			lockSeconds: 8
+		})
+	})
+
+	it("is no lockout while the lock is disabled", () => {
+		expect(effectiveLockout({ enabled: false }, { lockedUntil: 5_000, lockedMultiplier: 4 })).toEqual({ lockedUntil: 0, lockSeconds: 0 })
+	})
 })
