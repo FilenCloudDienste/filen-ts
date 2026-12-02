@@ -532,6 +532,73 @@ describe("reachability: socket reconnect", () => {
 	})
 })
 
+describe("reachability: network back", () => {
+	it("tells the app when the socket coming up ends an unreachable answer, without asking the connected socket", async () => {
+		const { reachability, probe, outcomes, setSocket } = setup()
+		const reconnect = vi.fn()
+		const networkBack = vi.fn()
+
+		outcomes.push("unreachable")
+		reachability.setProbe(probe)
+		reachability.setSocketReconnect(reconnect)
+		reachability.setNetworkBack(networkBack)
+		reachability.start()
+		await settle()
+		expect(reachability.getReachable()).toBe(false)
+		expect(networkBack).not.toHaveBeenCalled()
+
+		setSocket(true)
+		expect(reachability.getReachable()).toBe(true)
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		expect(networkBack).toHaveBeenLastCalledWith("reachable")
+		expect(reconnect).not.toHaveBeenCalled()
+	})
+
+	it("tells nothing on the first answer after launch or on re-checks that stay reachable", async () => {
+		const { reachability, probe } = setup()
+		const networkBack = vi.fn()
+
+		reachability.setProbe(probe)
+		reachability.setNetworkBack(networkBack)
+		reachability.start()
+		await settle()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 5)
+
+		expect(probe.mock.calls.length).toBeGreaterThan(1)
+		expect(networkBack).not.toHaveBeenCalled()
+	})
+
+	it("tells on an interface coming up or changing and on becoming active with an interface up, with the socket connected", async () => {
+		const { reachability, probe, setActive, setSocket } = setup()
+		const networkBack = vi.fn()
+
+		reachability.setProbe(probe)
+		reachability.setNetworkBack(networkBack)
+		reachability.start()
+		await settle()
+		setSocket(true)
+
+		reachability.setInterface(true, "wifi")
+		reachability.setInterface(true, "wifi")
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		expect(networkBack).toHaveBeenLastCalledWith("interface")
+
+		reachability.setInterface(false, "none")
+		setActive(false)
+		setActive(true)
+		expect(networkBack).toHaveBeenCalledTimes(1)
+
+		reachability.setInterface(true, "cellular")
+		expect(networkBack).toHaveBeenCalledTimes(2)
+
+		setActive(false)
+		expect(networkBack).toHaveBeenCalledTimes(2)
+		setActive(true)
+		expect(networkBack).toHaveBeenCalledTimes(3)
+		expect(networkBack).toHaveBeenLastCalledWith("active")
+	})
+})
+
 describe("reachability: host", () => {
 	it("ignores host notifications that repeat the current active or socket state", async () => {
 		const { reachability, probe, setActive, setSocket } = setup()

@@ -50,10 +50,13 @@ export interface ReachabilityHost<Signal extends { readonly aborted: boolean }> 
  *
  * The same evidence that the network may be back (a network interface coming up or changing, becoming
  * active, Filen answering again) asks the SDK to cut its socket's reconnect backoff short, through the
- * hook auth registers, while no authenticated socket is up.
+ * hook auth registers, while no authenticated socket is up. The app hears of it through its own hook
+ * whatever the socket's state: the socket may come back before anything else learns the network did.
  */
-/** Why the socket is asked to reconnect: an interface came up or changed, the app became active, Filen answered again. */
-export type SocketReconnectReason = "interface" | "active" | "reachable"
+/** Why the network may be back: an interface came up or changed, the app became active, Filen answered again. */
+export type NetworkBackReason = "interface" | "active" | "reachable"
+
+export type SocketReconnectReason = NetworkBackReason
 
 export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private interfaceConnected: boolean | null = null
@@ -65,6 +68,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private started = false
 	private probe: ReachabilityProbe<Signal> | null = null
 	private reconnectSocket: ((reason: SocketReconnectReason) => void) | null = null
+	private networkBack: ((reason: NetworkBackReason) => void) | null = null
 	private probePending = false
 	private inFlight = false
 	// Bumped on every interface change; a probe started under an older one answers for a network that is gone.
@@ -122,6 +126,11 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 	public setSocketReconnect(reconnect: (reason: SocketReconnectReason) => void): void {
 		this.reconnectSocket = reconnect
+	}
+
+	/** Called on each sign the network may be back, transitions only, whether or not the socket is up. */
+	public setNetworkBack(networkBack: (reason: NetworkBackReason) => void): void {
+		this.networkBack = networkBack
 	}
 
 	/** Subscribes to the active state, the socket and the certificate state. Idempotent. */
@@ -344,8 +353,13 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	}
 
 	// A connected socket has nothing to cut short; otherwise the SDK ignores the call while it has no socket
-	// (signed out, or inactive with the socket closed) and coalesces a burst into one attempt.
-	private networkMayBeBack(reason: SocketReconnectReason): void {
+	// (signed out, or inactive with the socket closed) and coalesces a burst into one attempt. Becoming active
+	// with no interface is no sign for the app.
+	private networkMayBeBack(reason: NetworkBackReason): void {
+		if (this.networkBack && this.interfaceConnected !== false) {
+			this.networkBack(reason)
+		}
+
 		if (this.reconnectSocket && !this.host.isSocketConnected()) {
 			this.reconnectSocket(reason)
 		}
