@@ -211,6 +211,36 @@ export function installStartEnd(
 	return now - from >= INSTALL_START_TIMEOUT_MS ? { kind: "stalled", sinceMs: now - from } : null
 }
 
+// One look during the wait for N to start.
+export interface RelaunchLook {
+	// A main process of the old app or of N runs.
+	running: boolean
+	// Processes installing an update (installerProcesses); null where listing them failed.
+	installers: number | null
+	// The installed app's version; null where it cannot be read (an AppImage, files mid-swap).
+	installed: string | null
+}
+
+// The wait for N to start at `now`: idle while no app runs, nothing installs and the installed app is still
+// `fromVersion`; `idleSince` is when that began (null: not idle). Idle for GONE_GRACE_MS, the update will not finish and
+// the wait ends (`endedMs`, how long it was idle); a slow install keeps the whole UPDATE_TIMEOUT_MS.
+export function relaunchIdle(
+	now: number,
+	idleSince: number | null,
+	look: RelaunchLook,
+	fromVersion: string
+): { idleSince: number | null; endedMs: number | null } {
+	const idle = !look.running && look.installers === 0 && look.installed !== null && sameVersion(look.installed, fromVersion)
+
+	if (!idle) {
+		return { idleSince: null, endedMs: null }
+	}
+
+	const since = idleSince ?? now
+
+	return { idleSince: since, endedMs: now - since >= GONE_GRACE_MS ? now - since : null }
+}
+
 // How a launched process ended: Windows' exit codes are NTSTATUS values (0xC0000005 an access violation), shown in hex.
 export function describeExit(exit: { code: number | null; signal: string | null } | null): string {
 	if (exit === null) {
@@ -740,6 +770,34 @@ export async function runUpdate({
 			}
 		}
 
+		// The cheap looks first: the process list, then the installed version, then the installers.
+		const relaunchLook = async (): Promise<RelaunchLook> => {
+			if (processesAt(from).length > 0 || (from !== target && processesAt(target).length > 0)) {
+				return { running: true, installers: null, installed: null }
+			}
+
+			let installed: string | null = null
+
+			try {
+				installed = probe.installedVersion?.() ?? null
+			} catch {
+				// Mid-install, the files can be gone for a moment.
+			}
+
+			if (installed === null || !sameVersion(installed, fromVersion)) {
+				return { running: false, installers: null, installed }
+			}
+
+			const installers = await probe.installers().catch((error: unknown) => {
+				console.log(`listing installer processes: ${errorMessage(error)}`)
+
+				return null
+			})
+
+			return { running: false, installers: installers?.length ?? null, installed }
+		}
+		let idleSince: number | null = null
+
 		await waitFor(
 			`the relaunched app to log "Filen ${nextVersion} starting"`,
 			UPDATE_TIMEOUT_MS,
@@ -752,6 +810,20 @@ export async function runUpdate({
 
 				if (wizard !== null && !wizard.startsWith("Finish clicked")) {
 					await finishWizard()
+				}
+
+				const idle = relaunchIdle(Date.now(), idleSince, await relaunchLook(), fromVersion)
+
+				idleSince = idle.idleSince
+
+				if (idle.endedMs !== null) {
+					const exit = launchEnd.exit
+
+					fail(
+						`the update will not finish: for ${seconds(0, idle.endedMs)} no app ran, no installer ran and the installed app stayed ${fromVersion} ` +
+							`(${fromVersion}'s update launch: ${describeExit(exit)}${exit === null ? "" : `, ${seconds(launchedAt, exit.at)} after it started`}; install signs: ${signs.join("; ")}); ` +
+							`output in ${path.basename(output)}; ${legacy ? "3.x's log" : "main.log"} ends:\n${oldLog().split("\n").slice(-20).join("\n")}`
+					)
 				}
 
 				return null

@@ -14,6 +14,8 @@ import {
 	installStartEnd,
 	type InstallProbe,
 	processesAt,
+	relaunchIdle,
+	type RelaunchLook,
 	textFrom
 } from "../../scripts/ci/e2e/update.ts"
 import { serveFeed, type FeedFaultPlan, type FeedServer } from "../../scripts/ci/support.ts"
@@ -316,6 +318,33 @@ describe("e2e update install start", () => {
 
 		expect(installStartEnd(gone + GONE_GRACE_MS - 1, started, null, gone)).toBeNull()
 		expect(installStartEnd(gone + GONE_GRACE_MS, started, progress, gone)).toEqual({ kind: "gone", sinceMs: GONE_GRACE_MS })
+	})
+
+	it("ends the wait for N once no app runs, nothing installs and the old version stays, and only then", () => {
+		const start = 2_000_000
+		const idle: RelaunchLook = { running: false, installers: 0, installed: "3.0.47" }
+
+		// 3.0.47 on macOS: gone 1.5 s into its install, no ShipIt, still 3.0.47; a minute later, not 25.
+		expect(relaunchIdle(start, null, idle, "3.0.47")).toEqual({ idleSince: start, endedMs: null })
+		expect(relaunchIdle(start + GONE_GRACE_MS - 1, start, idle, "3.0.47")).toEqual({ idleSince: start, endedMs: null })
+		expect(relaunchIdle(start + GONE_GRACE_MS, start, idle, "3.0.47")).toEqual({ idleSince: start, endedMs: GONE_GRACE_MS })
+
+		// Anything still going on resets it: an app running, an installer (ShipIt, NSIS, apt), a changed or unreadable
+		// install, installers that could not be listed.
+		for (const look of [
+			{ ...idle, running: true },
+			{ ...idle, installers: 1 },
+			{ ...idle, installers: null },
+			{ ...idle, installed: "4.0.1" },
+			{ ...idle, installed: null }
+		]) {
+			expect(relaunchIdle(start + GONE_GRACE_MS, start, look, "3.0.47")).toEqual({ idleSince: null, endedMs: null })
+		}
+
+		// The same version spelled by a package manager.
+		expect(relaunchIdle(start + GONE_GRACE_MS, start, { ...idle, installed: "4.0.0~beta.1" }, "4.0.0-beta.1").endedMs).toBe(
+			GONE_GRACE_MS
+		)
 	})
 
 	it("names how the launched old app ended, a Windows NTSTATUS in hex", () => {
