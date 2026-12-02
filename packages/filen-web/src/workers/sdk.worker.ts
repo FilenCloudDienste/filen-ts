@@ -1071,8 +1071,8 @@ function adoptClient(next: Client): void {
 	clearEntryReaders()
 	entryLeaseReaders.clear()
 	archiveReaders.clear()
-	client?.free()
-	client = next
+	freeWhenIdle(client)
+	client = trackCalls(next)
 	releaseProbeUnauth()
 	clearDirectoryCache()
 	attachLockSink(next)
@@ -1080,13 +1080,11 @@ function adoptClient(next: Client): void {
 }
 
 // Null the live client FIRST so any subsequent authed op fails fast via requireClient() instead of
-// racing the teardown, then defer the actual free(): an in-flight wasm call still holds this handle
-// and freeing it mid-flight is not verified safe, so hand the free to a later task rather than
-// tearing the handle down inside this turn. Shared by logout() and by any op whose adoptClient()
-// already succeeded but a later step then failed — a caller-visible failure must never leave the
-// worker holding a client the caller believes is dead.
+// racing the teardown, then free it once its calls still in flight settled (freeWhenIdle). Shared by logout() and by
+// any op whose adoptClient() already succeeded but a later step then failed — a caller-visible failure must never
+// leave the worker holding a client the caller believes is dead.
 function releaseClient(): void {
-	freeClientLater(detachClient())
+	freeWhenIdle(detachClient())
 }
 
 // Everything releaseClient does but the free: the caller still has the handle, for a last call on it.
@@ -1105,11 +1103,78 @@ function detachClient(): Client | null {
 	return prev
 }
 
-function freeClientLater(prev: Client | null): void {
-	if (prev !== null) {
-		setTimeout(() => {
-			prev.free()
-		}, 0)
+// The wasm calls each live client has running. An async method borrows its client until it settles, and free() during
+// one throws ("attempted to take ownership of Rust value while it was borrowed", uncaught) and leaks the handle. Some
+// take no abort (a move waits for drive-write as long as other clients hold it), so a client let go is freed once its
+// last call settled.
+interface ClientCalls {
+	running: number
+	onIdle: (() => void) | null
+}
+
+const clientCalls = new WeakMap<Client, ClientCalls>()
+
+// `c` behind a counter of its promise-returning calls; every client made live goes through here (adoptClient).
+function trackCalls(c: Client): Client {
+	const calls: ClientCalls = { running: 0, onIdle: null }
+	const settled = (): void => {
+		calls.running -= 1
+
+		if (calls.running === 0) {
+			calls.onIdle?.()
+		}
+	}
+	// One wrapper per method, made on first use.
+	const wrappers = new Map<PropertyKey, (...args: unknown[]) => unknown>()
+	const tracked = new Proxy(c, {
+		get(target, key) {
+			const value: unknown = Reflect.get(target, key)
+
+			if (typeof value !== "function") {
+				return value
+			}
+
+			let wrapper = wrappers.get(key)
+
+			if (wrapper === undefined) {
+				wrapper = (...args: unknown[]): unknown => {
+					const result: unknown = Reflect.apply(value, target, args)
+
+					if (result instanceof Promise) {
+						calls.running += 1
+						result.then(settled, settled)
+					}
+
+					return result
+				}
+				wrappers.set(key, wrapper)
+			}
+
+			return wrapper
+		}
+	})
+
+	clientCalls.set(tracked, calls)
+
+	return tracked
+}
+
+function freeWhenIdle(prev: Client | null): void {
+	if (prev === null) {
+		return
+	}
+
+	const calls = clientCalls.get(prev)
+
+	if (calls === undefined || calls.running === 0) {
+		prev.free()
+
+		return
+	}
+
+	calls.onIdle = () => {
+		calls.onIdle = null
+		prev.free()
 	}
 }
 
@@ -3722,6 +3787,13 @@ const api = {
 		await searchEngine.shutdown()
 		const prev = detachClient()
 		if (prev !== null) {
+			// The calls that take an abort end now; the rest settle on their own before the client is freed.
+			for (const controls of transferControls.values()) {
+				controls.abort.abort()
+			}
+			for (const controller of previewAborts.values()) {
+				controller.abort()
+			}
 			const [waited, purged] = await Promise.all([
 				runTimeout(() => prev.waitForLockReleases(), SIGN_OUT_LOCK_RELEASE_TIMEOUT_MS),
 				options?.purgeCache === true ? runTimeout(() => prev.purgeCache(), SIGN_OUT_CACHE_PURGE_TIMEOUT_MS) : null
@@ -3737,7 +3809,7 @@ const api = {
 			// another account's cache sweeps it.
 			log.warn("sdk.worker", "search cache purge skipped at sign-out: no live client")
 		}
-		freeClientLater(prev)
+		freeWhenIdle(prev)
 	},
 	// Forwarded by lib/sdk/cachePageState.ts at install and on every visibilitychange, pagehide and pageshow; kept for
 	// the next client.

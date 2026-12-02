@@ -108,15 +108,26 @@ describe("sdk worker locks", () => {
 		expect(client.free).toHaveBeenCalledOnce()
 	})
 
-	it("goes on with the sign-out when the releases do not finish in time", async () => {
+	it("goes on with the sign-out when the releases do not finish in time, freeing the client once they did", async () => {
 		const client = nextClient
 		await api.injectClient(BLOB)
-		client.waitForLockReleases.mockImplementationOnce(() => new Promise<void>(() => undefined))
+		let settle: () => void = () => undefined
+		client.waitForLockReleases.mockImplementationOnce(
+			() =>
+				new Promise<void>(resolve => {
+					settle = resolve
+				})
+		)
 		vi.useFakeTimers()
 
 		const loggedOut = api.logout()
 		await vi.advanceTimersByTimeAsync(3_000)
 		await loggedOut
+
+		// The wait still borrows the client: freeing it now would throw.
+		expect(client.free).not.toHaveBeenCalled()
+
+		settle()
 		await vi.runAllTimersAsync()
 
 		expect(client.free).toHaveBeenCalledOnce()
