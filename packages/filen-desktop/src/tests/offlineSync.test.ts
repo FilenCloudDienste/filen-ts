@@ -71,18 +71,24 @@ function engine(files: OfflineFs = fsp): OfflineEngine {
 	return created
 }
 
-// Lets pending I/O and promise chains run without moving the fake clock (unless `step`).
+// Lets pending I/O and promise chains run without moving the fake clock (unless `step`). Gives up only after 2000 turns
+// and 5 s of real time (hrtime is not faked): real disk and SQLite work can take longer than 2000 turns under a loaded
+// parallel run.
 async function until(check: () => boolean, label = "condition", step = 0): Promise<void> {
-	for (let i = 0; i < 2_000; i++) {
+	const started = process.hrtime.bigint()
+
+	for (let i = 0; ; i++) {
 		if (check()) {
 			return
+		}
+
+		if (i >= 2_000 && process.hrtime.bigint() - started >= 5_000_000_000n) {
+			throw new Error(`timed out waiting for ${label}`)
 		}
 
 		await new Promise<void>(resolve => setImmediate(resolve))
 		await vi.advanceTimersByTimeAsync(step)
 	}
-
-	throw new Error(`timed out waiting for ${label}`)
 }
 
 async function settle(): Promise<void> {
