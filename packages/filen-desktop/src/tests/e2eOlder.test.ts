@@ -32,7 +32,16 @@ import { configureLegacy, type LegacySyncPair, quitExpression, requireLegacyPref
 import { evaluateInMain, hookReady, hookScript, type HookState } from "../../scripts/ci/e2e/legacyHook.ts"
 import { execFnAddress, installedBy, legacyLinkProblems, promptShim, updateEnvFor } from "../../scripts/ci/e2e/olderUpdate.ts"
 import { describeStored, LEGACY_SDK_CONFIG_SHAPE, legacySeed } from "../../scripts/ci/e2e/seed.ts"
-import { authVersionCheck, LEGACY_PIN, LEGACY_SHA512, OLDER_PIN, pinFor } from "../../scripts/ci/legacy.ts"
+import {
+	authVersionCheck,
+	LEGACY_PIN,
+	LEGACY_SHA512,
+	MAC_UPDATE_EXIT_ISSUE,
+	MAC_UPDATE_EXIT_RANGE,
+	macUpdateExits,
+	OLDER_PIN,
+	pinFor
+} from "../../scripts/ci/legacy.ts"
 import { wizardStep } from "../../scripts/ci/e2e/windows.ts"
 import { MAX_LOGINS_PER_RUN, plan, type PlanInput } from "../../scripts/ci/e2ePlan.ts"
 import { OLDER_DEEP_ENTRIES, OLDER_INSTALL_ENTRIES, weekday } from "../../scripts/ci/olderPlan.ts"
@@ -120,6 +129,17 @@ describe("3.0.47 pin", () => {
 		expect(pinFor("legacy")).toBe(LEGACY_PIN)
 		expect(pinFor("previous")).toBeNull()
 		expect(pinFor("toString")).toBeNull()
+	})
+
+	it("counts 3.0.46-3.0.50 and nothing else as releases whose macOS update exits before it installs", () => {
+		expect(MAC_UPDATE_EXIT_RANGE).toEqual({ first: "3.0.46", last: "3.0.50" })
+		expect(MAC_UPDATE_EXIT_ISSUE).toMatch(/^3\.0\.46-3\.0\.50 on macOS: /)
+		expect(["3.0.46", "3.0.47", "3.0.49", "3.0.50", " 3.0.48 "].map(macUpdateExits)).toEqual([true, true, true, true, true])
+		expect(["3.0.45", "3.0.51", "3.0.55", "3.1.47", "2.0.47", "4.0.1", "3.0.47-beta.1", "", "x"].map(macUpdateExits)).toEqual(
+			Array.from({ length: 9 }, () => false)
+		)
+		expect(macUpdateExits(OLDER_PIN.version)).toBe(true)
+		expect(macUpdateExits(LEGACY_PIN.version)).toBe(false)
 	})
 
 	it("drops only 3.0.47's chain for an account whose auth version it cannot sign in to, failing nothing", () => {

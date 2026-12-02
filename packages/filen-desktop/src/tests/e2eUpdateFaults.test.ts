@@ -11,6 +11,9 @@ import {
 	INSTALL_SIGNS,
 	INSTALL_START_TIMEOUT_MS,
 	installSigns,
+	MAC_EXIT_GONE_MS,
+	macExitVerdict,
+	type MacExitLook,
 	installStartEnd,
 	type InstallProbe,
 	processesAt,
@@ -344,6 +347,43 @@ describe("e2e update install start", () => {
 		// The same version spelled by a package manager.
 		expect(relaunchIdle(start + GONE_GRACE_MS, start, { ...idle, installed: "4.0.0~beta.1" }, "4.0.0-beta.1").endedMs).toBe(
 			GONE_GRACE_MS
+		)
+	})
+
+	it("tells 3.0.47's known macOS update exit from an update that went through and from anything else", () => {
+		const known: MacExitLook = { goneMs: 1700, installers: [], installed: "3.0.47", nextStarted: false }
+		const exited = macExitVerdict(known, "3.0.47", "4.0.1")
+
+		expect(exited.kind).toBe("exited")
+		expect(exited.kind === "exited" ? exited.detail : "").toMatch(
+			/^3\.0\.47 gone 1\.7 s after "Installing update" was seen, no ShipIt .* still 3\.0\.47$/
+		)
+		expect(macExitVerdict({ ...known, goneMs: 0 }, "3.0.47", "4.0.1").kind).toBe("exited")
+
+		// The issue did not reproduce: N came up or is installed.
+		expect(macExitVerdict({ ...known, nextStarted: true }, "3.0.47", "4.0.1")).toEqual({ kind: "updated", detail: "4.0.1 started" })
+		expect(macExitVerdict({ ...known, goneMs: null, installed: "4.0.1" }, "3.0.47", "4.0.1")).toEqual({
+			kind: "updated",
+			detail: "4.0.1 installed"
+		})
+
+		// Neither: a failure of its own, each cause named.
+		const unexpected = (look: Partial<MacExitLook>): string => {
+			const verdict = macExitVerdict({ ...known, ...look }, "3.0.47", "4.0.1")
+
+			return verdict.kind === "unexpected" ? verdict.problem : `not unexpected: ${verdict.kind}`
+		}
+
+		expect(unexpected({ goneMs: null })).toBe(
+			`3.0.47 still ran ${String(MAC_EXIT_GONE_MS / 1000)}.0 s after logging "Installing update"`
+		)
+		expect(unexpected({ installers: ["812 /Applications/Filen.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt"] })).toMatch(
+			/^an installer ran: 812 .*ShipIt$/
+		)
+		expect(unexpected({ installed: null })).toBe("the installed version could not be read")
+		expect(unexpected({ installed: "3.0.55" })).toBe("the installed app is 3.0.55")
+		expect(unexpected({ goneMs: null, installed: null })).toBe(
+			`3.0.47 still ran ${String(MAC_EXIT_GONE_MS / 1000)}.0 s after logging "Installing update"; the installed version could not be read`
 		)
 	})
 

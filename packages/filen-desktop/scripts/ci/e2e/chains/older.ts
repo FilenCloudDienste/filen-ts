@@ -26,6 +26,8 @@ import { pidsOf } from "./common.ts"
 // profile wipe test N alone, which chain L does from 3.0.55, and are recorded as not run. 3.0.47's web (0.1.87) turns
 // the network drive off when it fails to start, so where it cannot mount N must import it off. On macOS its start waits
 // on FUSE-T's administrator prompt instead, a known 3.0.47 limitation (FUSE_T_PROMPT_ISSUE): the drive stays on.
+// Its macOS update exits before it installs (scripts/ci/legacy.ts MAC_UPDATE_EXIT_ISSUE): the update step records that
+// as known and installs N from its dmg, as such a user does, and the checks after the update run on that N.
 // Its @filen/sync (0.1.101) leaves 0-byte files out (LegacyPin.syncsEmptyFiles): it converges without each pair's empty
 // file on the unseeded side, and N must carry it there (L10, a held pair's once L16 starts it).
 

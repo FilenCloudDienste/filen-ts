@@ -22,8 +22,9 @@ export const LEGACY_SHA512: Readonly<Record<string, string>> = {
 	"Filen_linux_aarch64.rpm": "ZF15bnKudTh59f56z2DSoNOmqVRk43gkySt/py4o7H7KDW1k8GV7ZAu9gx/tL7D4oqwoT13ingnlLelE1UQQcw=="
 }
 
-// Every old release the e2e tests install, by scenario: chain L's 3.0.55, and 3.0.47 (gap 1), an older 3.x that still
-// updates straight to 4.x (the feed has no channel). Each is pinned the same way: its old repository's release, the
+// Every old release the e2e tests install, by scenario: chain L's 3.0.55, and 3.0.47 (gap 1), an older 3.x the same
+// feed offers 4.x to (it has no channel). On Windows and Linux it updates straight to 4.x; on macOS it cannot
+// (MAC_UPDATE_EXIT_ISSUE), and its users install 4.x from the dmg once. Each is pinned the same way: its old repository's release, the
 // installers' sha512 from that release's latest*.yml. What differs between them is what the harness has to make up
 // for: 3.0.47 has no E2E hook (its update launch gets one through its Node inspector, scripts/ci/e2e/legacyHook.ts),
 // installs its Linux executable as @filendesktop (4.x's deb and rpm ship that name as a link, scripts/legacyExecutable.ts),
@@ -111,6 +112,33 @@ export const OLDER_PIN: LegacyPin = {
 	winRcloneOutlivesExit: true,
 	winUpdateWizard: true,
 	besideUserData: ["network-drive", "s3", "webdav"]
+}
+
+// The 3.x releases whose macOS update never installs: after quitAndInstall they exit on a fixed 1.5 s timer, and with
+// autoInstallOnAppQuit off Squirrel.Mac only starts staging the update there, which takes longer; nothing installs and
+// nothing relaunches. Fixed in 3.0.51.
+export const MAC_UPDATE_EXIT_RANGE = { first: "3.0.46", last: "3.0.50" } as const
+
+export const MAC_UPDATE_EXIT_ISSUE =
+	"3.0.46-3.0.50 on macOS: the app exits 1.5 s after quitAndInstall, before Squirrel.Mac staged the update, so nothing installs (fixed in 3.0.51; its users install 4.x from the dmg once)"
+
+function versionParts(version: string): [number, number, number] | null {
+	const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version.trim())
+
+	return match === null ? null : [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+function compareParts(a: readonly number[], b: readonly number[]): number {
+	return (a[0] ?? 0) - (b[0] ?? 0) || (a[1] ?? 0) - (b[1] ?? 0) || (a[2] ?? 0) - (b[2] ?? 0)
+}
+
+// Whether `version`'s own macOS update exits before it installs (MAC_UPDATE_EXIT_RANGE).
+export function macUpdateExits(version: string): boolean {
+	const parts = versionParts(version)
+	const first = versionParts(MAC_UPDATE_EXIT_RANGE.first)
+	const last = versionParts(MAC_UPDATE_EXIT_RANGE.last)
+
+	return parts !== null && first !== null && last !== null && compareParts(parts, first) >= 0 && compareParts(parts, last) <= 0
 }
 
 // The update scenarios that start from an old release, by name (scripts/ci/e2e.ts --scenario).

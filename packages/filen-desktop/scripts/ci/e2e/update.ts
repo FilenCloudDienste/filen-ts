@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { hashFile, parseFeed } from "../../feed.ts"
 import { DESKTOP_FEED_URL } from "../../../../filen-releases/src/layout.ts"
 import { nativeArchOf } from "../../nativeArch.ts"
-import { LEGACY_E2E_BANNER, LEGACY_PIN, pinFor, type LegacyPin } from "../legacy.ts"
+import { LEGACY_E2E_BANNER, LEGACY_PIN, MAC_UPDATE_EXIT_ISSUE, macUpdateExits, pinFor, type LegacyPin } from "../legacy.ts"
 import {
 	downloadPinned,
 	errorMessage,
@@ -38,7 +38,9 @@ import { installerProcesses, logMark, logSince, runFaultLaunch } from "./updateF
 //   legacy     the installed app is the real 3.0.55 release, the version the whole fleet updates from
 //   older      the installed app is the real 3.0.47 release (scripts/ci/legacy.ts OLDER_PIN): no E2E hook, so its
 //              update launch is hooked through its inspector (scripts/ci/e2e/legacyHook.ts); on Linux it runs as
-//              /opt/Filen/@filendesktop, which its updater relaunches, so N must come back through 4.x's link there
+//              /opt/Filen/@filendesktop, which its updater relaunches, so N must come back through 4.x's link there;
+//              on macOS its update exits before it installs (scripts/ci/legacy.ts MAC_UPDATE_EXIT_ISSUE), which is
+//              asserted and recorded as known, and N is installed from its dmg instead
 //
 // The new app's side of the contract (src/main): FILEN_DESKTOP_TEST_UPDATE_FEED, honoured only as plain http on
 // 127.0.0.1, replaces the feed and installs a downloaded update at once, through the same path as the page's restart
@@ -240,6 +242,54 @@ export function relaunchIdle(
 	const since = idleSince ?? now
 
 	return { idleSince: since, endedMs: now - since >= GONE_GRACE_MS ? now - since : null }
+}
+
+// A release whose macOS update exits before it installs (MAC_UPDATE_EXIT_ISSUE): how long after "Installing update" it
+// may log that line and then be gone, and how long nothing may install after that.
+export const MAC_EXIT_LOG_MS = 60 * 1000
+export const MAC_EXIT_GONE_MS = 10 * 1000
+export const MAC_EXIT_WATCH_MS = 30 * 1000
+
+export interface MacExitLook {
+	// From "Installing update" seen to the old app gone (0 when it was gone by then); null: it still ran MAC_EXIT_GONE_MS on.
+	goneMs: number | null
+	// Every installer process (ShipIt) seen from then to the end of the watch.
+	installers: readonly string[]
+	// The installed app's version at the end of the watch; null where it could not be read.
+	installed: string | null
+	// N started after all.
+	nextStarted: boolean
+}
+
+// What a MAC_UPDATE_EXIT_ISSUE release's update did: exited as known (`detail`), updated after all (the issue did not
+// reproduce), or neither (`problem`, a failure of its own).
+export function macExitVerdict(
+	look: MacExitLook,
+	fromVersion: string,
+	nextVersion: string
+): { kind: "exited"; detail: string } | { kind: "updated"; detail: string } | { kind: "unexpected"; problem: string } {
+	if (look.nextStarted || (look.installed !== null && sameVersion(look.installed, nextVersion))) {
+		return { kind: "updated", detail: `${nextVersion} ${look.nextStarted ? "started" : "installed"}` }
+	}
+
+	const problems = [
+		...(look.goneMs === null ? [`${fromVersion} still ran ${seconds(0, MAC_EXIT_GONE_MS)} after logging "Installing update"`] : []),
+		...(look.installers.length > 0 ? [`an installer ran: ${look.installers.join("; ")}`] : []),
+		...(look.installed === null
+			? ["the installed version could not be read"]
+			: sameVersion(look.installed, fromVersion)
+				? []
+				: [`the installed app is ${look.installed}`])
+	]
+
+	if (problems.length > 0) {
+		return { kind: "unexpected", problem: problems.join("; ") }
+	}
+
+	return {
+		kind: "exited",
+		detail: `${fromVersion} gone ${seconds(0, look.goneMs ?? 0)} after "Installing update" was seen, no ShipIt for ${seconds(0, MAC_EXIT_WATCH_MS)} after, the installed app still ${fromVersion}`
+	}
 }
 
 // How a launched process ended: Windows' exit codes are NTSTATUS values (0xC0000005 an access violation), shown in hex.
@@ -747,6 +797,96 @@ export async function runUpdate({
 		}
 
 		console.log(`install started: ${signs.join("; ")}`)
+
+		// A release whose macOS update exits before it installs: that outcome asserted and recorded as known, then N
+		// installed from its dmg and started as such a user does; every check after the update runs on it.
+		if (platform === "mac" && pin !== null && macUpdateExits(pin.version)) {
+			const installing = INSTALL_SIGNS.legacy[1]
+			const seenAt = await waitFor(
+				`${fromVersion} to log "${installing}"`,
+				MAC_EXIT_LOG_MS,
+				() => (oldLog().includes(installing) ? Date.now() : null),
+				250
+			)
+			const goneAt = await waitFor(
+				`${fromVersion} to be gone`,
+				MAC_EXIT_GONE_MS,
+				() => (processesAt(from).length === 0 ? Date.now() : null),
+				250
+			).catch(() => null)
+			const installers = new Set<string>()
+			let nextStarted = false
+
+			if (goneAt !== null) {
+				const watchEnd = Date.now() + MAC_EXIT_WATCH_MS
+
+				while (Date.now() < watchEnd && !nextStarted) {
+					for (const line of await installerProcesses(from).catch((error: unknown) => [
+						`(listing failed: ${errorMessage(error)})`
+					])) {
+						installers.add(line)
+					}
+
+					nextStarted = startedVersions(target).some(version => sameVersion(version, nextVersion))
+					await sleep(2000)
+				}
+			}
+
+			let installed: string | null = null
+
+			try {
+				installed = from.installedVersion()
+			} catch (error) {
+				console.log(`reading the installed version: ${errorMessage(error)}`)
+			}
+
+			const exit = launchEnd.exit
+			const verdict = macExitVerdict(
+				{
+					goneMs: goneAt === null ? null : Math.max(0, (exit?.at ?? goneAt) - seenAt),
+					installers: [...installers],
+					installed,
+					nextStarted
+				},
+				fromVersion,
+				nextVersion
+			)
+			const check = `${fromVersion}'s own update installs ${nextVersion} on macOS`
+
+			console.log(`${fromVersion}'s macOS update: ${JSON.stringify(verdict)}; its update launch ${describeExit(exit)}`)
+
+			if (verdict.kind === "unexpected") {
+				fail(
+					`${fromVersion}'s macOS update neither exited as known (${MAC_UPDATE_EXIT_ISSUE}) nor installed ${nextVersion}: ${verdict.problem}`
+				)
+			}
+
+			const probe = (): string => (verdict.kind === "exited" ? fail(verdict.detail) : verdict.detail)
+
+			if (hooks?.findings === undefined) {
+				console.log(
+					verdict.kind === "exited"
+						? `KNOWN  ${check}: ${MAC_UPDATE_EXIT_ISSUE}: ${verdict.detail}`
+						: `${check}: ${verdict.detail}`
+				)
+			} else {
+				await hooks.findings.known(check, MAC_UPDATE_EXIT_ISSUE, probe)
+			}
+
+			if (verdict.kind === "exited") {
+				section(`install ${nextVersion} from its dmg, as a ${fromVersion} user on macOS does`)
+				await target.install(path.join(nextDir, target.installer))
+
+				const nextFd = openSync(output, "a", 0o600)
+
+				try {
+					// The loopback feed offers N itself: no update, and the live feed never reaches the run.
+					target.launch(updateLaunchEnv({ ...process.env, [TEST_FEED_ENV]: feed.url }, undefined), [], nextFd)
+				} finally {
+					closeSync(nextFd)
+				}
+			}
+		}
 
 		// An old release whose update ends on the installer's Finish page (LegacyPin.winUpdateWizard): Finish is clicked
 		// as its user clicks it, with "Run Filen" as the installer left it; N starts only then.

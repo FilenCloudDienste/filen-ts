@@ -422,12 +422,14 @@ function mac(arch: Arch): Target {
 		userData: path.join(support, "@filen", "desktop"),
 		updaterCache: path.join(caches, UPDATER_CACHE),
 		async install(artifact) {
-			// Mount, drag to Applications, eject: what a user does with the website's disk image.
+			// Mount, drag to Applications, eject: what a user does with the website's disk image. Over an installed app
+			// Finder's Replace swaps the bundle whole; ditto alone would merge the two.
 			const mountpoint = mkdtempSync(path.join(os.tmpdir(), "filen-dmg-"))
 
 			run("hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mountpoint, artifact])
 
 			try {
+				remove(app)
 				run("ditto", [path.join(mountpoint, "Filen.app"), app])
 			} finally {
 				// Spotlight indexing the fresh mount can hold it busy for a moment.

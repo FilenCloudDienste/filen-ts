@@ -5,7 +5,9 @@
 //                  and Linux deb (the deb proves the @filendesktop link: its relaunch runs that path). At release, and
 //                  on one night a week
 //   deep           chain L run from 3.0.47 (scripts/ci/e2e/chains/legacy.ts with the older pin): Windows NSIS, macOS
-//                  dmg and Linux deb, at release only (and by hand). One real 3.0.47 sign-in a run, the rest seeded
+//                  dmg and Linux deb, at release only (and by hand). One real 3.0.47 sign-in a run, the rest seeded.
+//                  On macOS 3.0.47's update exits before it installs (legacy.ts MAC_UPDATE_EXIT_ISSUE): recorded as
+//                  known, N comes from its dmg
 //
 // A deep entry runs the deep chain instead of the install-depth one, which the chain's update step includes (L1).
 // By hand, SCENARIOS names `older` to run it.
