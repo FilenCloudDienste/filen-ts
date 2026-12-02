@@ -29,7 +29,7 @@ import {
 import { createFindings } from "../../scripts/ci/e2e/findings.ts"
 import { LEGACY_PAIRS } from "../../scripts/ci/e2e/fixtures.ts"
 import { configureLegacy, type LegacySyncPair, quitExpression, requireLegacyPrefs } from "../../scripts/ci/e2e/legacyApp.ts"
-import { hookReady, hookScript, type HookState } from "../../scripts/ci/e2e/legacyHook.ts"
+import { evaluateInMain, hookReady, hookScript, type HookState } from "../../scripts/ci/e2e/legacyHook.ts"
 import { execFnAddress, installedBy, legacyLinkProblems, promptShim, updateEnvFor } from "../../scripts/ci/e2e/olderUpdate.ts"
 import { describeStored, LEGACY_SDK_CONFIG_SHAPE, legacySeed } from "../../scripts/ci/e2e/seed.ts"
 import { authVersionCheck, LEGACY_PIN, LEGACY_SHA512, OLDER_PIN, pinFor } from "../../scripts/ci/legacy.ts"
@@ -349,6 +349,64 @@ describe("3.0.47 update launch hook", () => {
 		expect(await worker.invoke("restartHTTP")).toBe("ran restartHTTP")
 		expect(context.__e2eHook).toMatchObject({ held: true, dropped: ["restartSync"], feed: false, updater: false })
 		expect(hookReady(context.__e2eHook ?? null, { holdSync: true, feed: null })).toBe(true)
+	})
+})
+
+describe("3.x main-process evaluate over plain --inspect", () => {
+	// The old main process as the inspector meets it: process.mainModule is unset until Electron has resolved the entry
+	// script (`loadsAfter` evaluates in), then requires resolve from the app.
+	const mainProcess = (loadsAfter: number) => {
+		const process: { mainModule?: { require(id: string): unknown } } = {}
+		const autoUpdater = { checkForUpdates: (): unknown => "production feed" }
+		const expressions: string[] = []
+		const cdp = {
+			evaluate: (expression: string, options?: { awaitPromise?: boolean }) => {
+				expressions.push(expression)
+				expect(options).toEqual({ awaitPromise: false })
+
+				if (expressions.length > loadsAfter) {
+					process.mainModule = {
+						require: (id: string) => {
+							if (id !== "electron-updater") {
+								throw new Error(`unexpected ${id}`)
+							}
+
+							return { autoUpdater }
+						}
+					}
+				}
+
+				// Runtime.evaluate by value: what crosses is JSON.
+				return Promise.resolve(JSON.parse(JSON.stringify(runInNewContext(expression, { process }) ?? null)) as unknown)
+			}
+		}
+
+		return { autoUpdater, cdp, expressions }
+	}
+
+	it("asks again until the main module is set, then runs the expression once", async () => {
+		const { autoUpdater, cdp, expressions } = mainProcess(3)
+		const result = await evaluateInMain(
+			cdp,
+			'(() => { main.require("electron-updater").autoUpdater.checkForUpdates = () => null; return "checkForUpdates replaced" })()'
+		)
+
+		expect(result).toBe("checkForUpdates replaced")
+		expect(expressions).toHaveLength(4)
+		expect(autoUpdater.checkForUpdates()).toBeNull()
+	})
+
+	it("returns a null value as an answer instead of waiting on", async () => {
+		const { cdp, expressions } = mainProcess(0)
+
+		expect(await evaluateInMain(cdp, "null")).toBeNull()
+		expect(expressions).toHaveLength(1)
+	})
+
+	it("fails on an exception in the old process", async () => {
+		const { cdp } = mainProcess(0)
+
+		await expect(evaluateInMain(cdp, 'main.require("electron")')).rejects.toThrow("unexpected electron")
 	})
 })
 

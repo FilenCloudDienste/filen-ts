@@ -215,18 +215,41 @@ export async function legacyUpdateHook(options: HookOptions): Promise<UpdateLaun
 	}
 }
 
+// How often a plain --inspect launch is asked whether its main module is set.
+const MAIN_MODULE_POLL_MS = 250
+
+// `expression` wrapped so it runs only once the old main process has its main module, which it reads as `main`: null
+// before then, else the expression's value in a one-element array (so a null value still counts as an answer).
+export function mainModuleScript(expression: string): string {
+	return `(main => main === undefined ? null : [${expression}])(process.mainModule)`
+}
+
+// Evaluates `expression` (see mainModuleScript) in an old main process started with plain --inspect. Its inspector answers
+// before Electron has resolved the app's entry script, and an evaluate interrupts whatever JS runs then, so it is asked
+// again until process.mainModule is set.
+export async function evaluateInMain(cdp: Pick<Cdp, "evaluate">, expression: string): Promise<unknown> {
+	const answer = await waitFor(
+		"the old main process's main module",
+		INSPECTOR_TIMEOUT_MS,
+		async () => (await cdp.evaluate(mainModuleScript(expression), { awaitPromise: false })) as unknown[] | null,
+		MAIN_MODULE_POLL_MS
+	)
+
+	return answer[0]
+}
+
 // The old app's setup launch (--inspect), which runs without the E2E hook's env: its updater checks the production feed 15
 // s after its window opens and, finding a newer 3.x there, downloads it and tells the page, which may then prompt over
 // the forms the chain fills. Its checks are switched off before that (no event follows); the update launch hooks its
-// own instance. Returns what it did.
+// own instance, and the require resolves to the copy the app loads. Returns what it did.
 export async function quietUpdater(port: number): Promise<string> {
 	const cdp = await inspector(port)
 
 	try {
 		return String(
-			await cdp.evaluate(
-				'(() => { const updater = process.mainModule.require("electron-updater").autoUpdater; updater.checkForUpdates = () => Promise.resolve(null); return "checkForUpdates replaced" })()',
-				{ awaitPromise: false }
+			await evaluateInMain(
+				cdp,
+				'(() => { const updater = main.require("electron-updater").autoUpdater; updater.checkForUpdates = () => Promise.resolve(null); return "checkForUpdates replaced" })()'
 			)
 		)
 	} finally {

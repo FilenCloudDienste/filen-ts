@@ -5,6 +5,7 @@ import type { Target } from "../../targets.ts"
 import { connectCdp, listTargets, type Cdp } from "../cdp/inspector.ts"
 import { connectRenderer } from "../cdp/renderer.ts"
 import { exitWithin, launchDebuggable, type Launched } from "../launch.ts"
+import { evaluateInMain } from "../legacyHook.ts"
 import { installFrom, legacyInstaller, legacyLogOf, START_TIMEOUT_MS, tail } from "../update.ts"
 import { createFindings, type Findings, type SpikeOptions } from "../findings.ts"
 
@@ -17,7 +18,7 @@ const EXIT_TIMEOUT_MS = 60_000
 const PAGE_FACTS =
 	"JSON.stringify({ origin: location.origin, readyState: document.readyState, crossOriginIsolated: globalThis.crossOriginIsolated, " +
 	"desktop: typeof globalThis.desktop, desktopAPI: typeof globalThis.desktopAPI })"
-const MAIN_FACTS = 'JSON.stringify({ electron: process.versions.electron, app: process.mainModule.require("electron").app.getVersion() })'
+const MAIN_FACTS = 'JSON.stringify({ electron: process.versions.electron, app: main.require("electron").app.getVersion() })'
 // A value nobody could mistake for a credential; typed and read back to prove the form is drivable.
 const PROBE_TEXT = "probe@example.invalid"
 
@@ -96,7 +97,7 @@ async function probeApp(findings: Findings, target: Target, app: App, artifacts:
 
 			inspector.cdp = await connectCdp(targets.find(entry => entry.webSocketDebuggerUrl !== undefined)?.webSocketDebuggerUrl ?? "")
 
-			const facts = String(await inspector.cdp.evaluate(MAIN_FACTS))
+			const facts = String(await evaluateInMain(inspector.cdp, MAIN_FACTS))
 			const version = (JSON.parse(facts) as { app?: unknown }).app
 
 			if (version !== LEGACY_VERSION) {
