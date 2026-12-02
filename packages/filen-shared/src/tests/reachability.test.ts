@@ -468,6 +468,7 @@ describe("reachability: socket reconnect", () => {
 
 		reachability.setInterface(true, "cellular")
 		expect(reconnect).toHaveBeenCalledTimes(2)
+		expect(reconnect).toHaveBeenLastCalledWith("interface")
 	})
 
 	it("asks on every return to the foreground", async () => {
@@ -487,6 +488,7 @@ describe("reachability: socket reconnect", () => {
 		setActive(false)
 		setActive(true)
 		expect(reconnect).toHaveBeenCalledTimes(2)
+		expect(reconnect).toHaveBeenLastCalledWith("active")
 	})
 
 	it("asks when Filen answers again after the probe found it unreachable", async () => {
@@ -503,6 +505,7 @@ describe("reachability: socket reconnect", () => {
 		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.unreachableIntervalMs)
 		expect(reachability.getReachable()).toBe(true)
 		expect(reconnect).toHaveBeenCalledTimes(1)
+		expect(reconnect).toHaveBeenLastCalledWith("reachable")
 	})
 
 	it("asks nothing while the socket is connected", async () => {

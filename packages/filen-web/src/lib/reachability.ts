@@ -1,6 +1,6 @@
 import { onlineManager } from "@tanstack/react-query"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared"
-import { Reachability } from "@filen/shared/reachability"
+import { Reachability, type SocketReconnectReason } from "@filen/shared/reachability"
 import { connectionTrust } from "@/lib/connectionTrust"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
@@ -39,8 +39,8 @@ export const reachability = new Reachability<AbortSignal>({
 })
 
 // The page's socket waiting out a backoff tries now; in the desktop app the native host's sync socket is told too.
-function networkMayBeBack(): void {
-	wakeSocket()
+function networkMayBeBack(reason: SocketReconnectReason): void {
+	wakeSocket(reason)
 	desktopBridge()?.networkOnline()
 }
 

@@ -52,6 +52,9 @@ export interface ReachabilityHost<Signal extends { readonly aborted: boolean }> 
  * active, Filen answering again) asks the SDK to cut its socket's reconnect backoff short, through the
  * hook auth registers, while no authenticated socket is up.
  */
+/** Why the socket is asked to reconnect: an interface came up or changed, the app became active, Filen answered again. */
+export type SocketReconnectReason = "interface" | "active" | "reachable"
+
 export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private interfaceConnected: boolean | null = null
 	private interfaceType: string | null = null
@@ -61,7 +64,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private socketConnected = false
 	private started = false
 	private probe: ReachabilityProbe<Signal> | null = null
-	private reconnectSocket: (() => void) | null = null
+	private reconnectSocket: ((reason: SocketReconnectReason) => void) | null = null
 	private probePending = false
 	private inFlight = false
 	// Bumped on every interface change; a probe started under an older one answers for a network that is gone.
@@ -117,7 +120,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		}
 	}
 
-	public setSocketReconnect(reconnect: () => void): void {
+	public setSocketReconnect(reconnect: (reason: SocketReconnectReason) => void): void {
 		this.reconnectSocket = reconnect
 	}
 
@@ -139,7 +142,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 			this.active = active
 
 			if (active) {
-				this.networkMayBeBack()
+				this.networkMayBeBack("active")
 
 				// A socket that survived inactivity (a web tab) is still the proof; nothing to ask.
 				if (!this.host.isSocketConnected()) {
@@ -221,7 +224,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		this.emit()
 
 		if (isConnected === true) {
-			this.networkMayBeBack()
+			this.networkMayBeBack("interface")
 		}
 
 		this.requestProbe()
@@ -327,7 +330,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 			// Back from unreachable or unverified; the first answer after launch is no return.
 			if (this.reachable && prevReachable === false) {
-				this.networkMayBeBack()
+				this.networkMayBeBack("reachable")
 			}
 		}
 
@@ -342,9 +345,9 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 	// A connected socket has nothing to cut short; otherwise the SDK ignores the call while it has no socket
 	// (signed out, or inactive with the socket closed) and coalesces a burst into one attempt.
-	private networkMayBeBack(): void {
+	private networkMayBeBack(reason: SocketReconnectReason): void {
 		if (this.reconnectSocket && !this.host.isSocketConnected()) {
-			this.reconnectSocket()
+			this.reconnectSocket(reason)
 		}
 	}
 

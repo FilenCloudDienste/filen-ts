@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { SocketEvent } from "@filen/sdk-rs"
 
 // The real sdk client imports a Vite `?worker` (unresolvable under node vitest) — mock it to the two
@@ -11,11 +11,16 @@ const { subscribeToSocket, unsubscribeFromSocket, reconnectSocket } = vi.hoisted
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { subscribeToSocket, unsubscribeFromSocket, reconnectSocket } }))
 
-const { logError, logWarn } = vi.hoisted(() => ({ logError: vi.fn(), logWarn: vi.fn() }))
+const { logError, logWarn, logInfo, logDebug } = vi.hoisted(() => ({
+	logError: vi.fn(),
+	logWarn: vi.fn(),
+	logInfo: vi.fn<(scope: string, msg: string, data: Record<string, unknown>) => void>(),
+	logDebug: vi.fn<(scope: string, msg: string, data: Record<string, unknown>) => void>()
+}))
 
-vi.mock("@/lib/log", () => ({ log: { error: logError, warn: logWarn, info: vi.fn(), debug: vi.fn() } }))
+vi.mock("@/lib/log", () => ({ log: { error: logError, warn: logWarn, info: logInfo, debug: logDebug } }))
 
-import { registerSocketHandler, decryptedOrSkip, socketBridge } from "@/lib/sdk/socket"
+import { registerSocketHandler, decryptedOrSkip, socketBridge, wakeSocket } from "@/lib/sdk/socket"
 import { currentSocketEpoch, socketLiveSince, subscribeSocketLive } from "@/lib/sdk/socketSession"
 
 // Grab the plain dispatch fn the bridge handed to subscribeToSocket (Comlink.proxy is a no-op marker in
@@ -37,6 +42,11 @@ function noteEvent(uuid: string): SocketEvent {
 		noteMessageId: 0n
 	}
 }
+
+// Node has no document; the transition and wake lines read only its visibility.
+beforeEach(() => {
+	vi.stubGlobal("document", { visibilityState: "hidden" })
+})
 
 afterEach(async () => {
 	await socketBridge.stop()
@@ -193,5 +203,54 @@ describe("socket bridge — socket session", () => {
 		expect(listener.mock.calls).toEqual([[true], [false]])
 
 		unsubscribe()
+	})
+})
+
+describe("socket bridge — transition log", () => {
+	it("logs one line per transition with its timing and the tab's visibility", async () => {
+		await socketBridge.start()
+
+		dispatchFn()({ type: "authSuccess" })
+		dispatchFn()({ type: "reconnecting" })
+		dispatchFn()({ type: "authSuccess" })
+		dispatchFn()(noteEvent("n1"))
+
+		expect(logInfo.mock.calls.map(([, msg, data]) => [msg, Object.keys(data).sort()])).toEqual([
+			["authSuccess", ["firstConnect", "visibility"]],
+			["reconnecting", ["liveFor", "visibility"]],
+			["authSuccess", ["downFor", "visibility"]]
+		])
+		expect(logInfo.mock.calls.every(([, , data]) => data["visibility"] === "hidden")).toBe(true)
+	})
+
+	it("starts the next sign-in with a first connect", async () => {
+		await socketBridge.start()
+		dispatchFn()({ type: "authSuccess" })
+		await socketBridge.stop()
+		logInfo.mockClear()
+
+		await socketBridge.start()
+		dispatchFn()({ type: "authSuccess" })
+
+		expect(logInfo).toHaveBeenCalledWith("socket", "authSuccess", { firstConnect: true, visibility: "hidden" })
+	})
+
+	it("logs each wake with its reason, and asks the SDK only while signed in and down", async () => {
+		wakeSocket("interface")
+		expect(reconnectSocket).not.toHaveBeenCalled()
+
+		await socketBridge.start()
+		wakeSocket("active")
+		expect(reconnectSocket).toHaveBeenCalledTimes(1)
+
+		dispatchFn()({ type: "authSuccess" })
+		wakeSocket("reachable")
+		expect(reconnectSocket).toHaveBeenCalledTimes(1)
+
+		expect(logDebug.mock.calls).toEqual([
+			["socket", "wake", { reason: "interface", asked: false, visibility: "hidden" }],
+			["socket", "wake", { reason: "active", asked: true, visibility: "hidden" }],
+			["socket", "wake", { reason: "reachable", asked: false, visibility: "hidden" }]
+		])
 	})
 })
