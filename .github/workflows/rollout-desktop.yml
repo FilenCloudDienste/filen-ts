@@ -4,7 +4,7 @@
 #   percentage  Offers the live version to the given share of installs (0-100).
 #   pause       Writes 0; new installs still get the live version.
 #   rollback    Points the feed at an older version stored on R2; installed clients never downgrade.
-#   promote     Points the feed at a newer version stored on R2; then `gh release edit filen-desktop@<version> --latest`.
+#   promote     Points the feed at a newer version stored on R2.
 #
 # Secrets: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID (R2 write).
 name: Rollout desktop

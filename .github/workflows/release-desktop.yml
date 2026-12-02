@@ -673,7 +673,7 @@ jobs:
         if: steps.release.outputs.published != 'true'
         run: |
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
           gh release upload "${GITHUB_REF_NAME}" release/* --clobber
       # Downloads what the release now holds: every file must match SHA256SUMS, and the release must hold exactly
       # the files SHA256SUMS names, before anything reaches the feed or the release is made public.
@@ -729,13 +729,6 @@ jobs:
           done < <(sed -E 's/^[0-9a-f]{64} [ *]//' release/SHA256SUMS)
           cd r2readback
           sha256sum --strict -c ../release/SHA256SUMS
-      # Marked Latest only when the feed's pointer names this version.
+      # No release in this repository takes GitHub's Latest badge.
       - name: Publish the GitHub release
-        env:
-          POINTER: ${{ steps.feed.outputs.pointer }}
-        run: |
-          if [ "${POINTER}" = "left" ]; then
-            gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false
-          else
-            gh release edit "${GITHUB_REF_NAME}" --draft=false --latest
-          fi
+        run: gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false

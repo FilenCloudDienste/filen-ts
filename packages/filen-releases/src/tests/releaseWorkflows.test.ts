@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { DESKTOP_FEED_URL, RELEASES_BUCKET } from "../layout.ts"
 
@@ -123,12 +123,10 @@ describe("release-desktop.yml", () => {
 		expect(verifySteps(text)[0]?.body).toContain('"${DESKTOP_FEED_URL}" --manifests-only')
 	})
 
-	it("marks the release Latest only when the pointer names it", () => {
+	it("never marks the release Latest", () => {
 		const { body } = step(text, "Publish the GitHub release")
 
-		expect(body).toContain('if [ "${POINTER}" = "left" ]; then')
 		expect(body).toContain("--draft=false --latest=false")
-		expect(body).toContain("--draft=false --latest\n")
 	})
 
 	it("records whether the release was published before touching it, and resumes only a draft", () => {
@@ -213,7 +211,7 @@ describe("rollout-desktop.yml", () => {
 		const { body } = step(text, "Download the version's manifests")
 
 		expect(body).toContain('run: node packages/filen-desktop/scripts/storedManifests.ts manifests "${DESKTOP_FEED_URL}" "${VERSION}"')
-		expect(text).not.toMatch(/\bgh release\b(?! edit filen-desktop@<version> --latest)/)
+		expect(text).not.toMatch(/\bgh release\b/)
 		expect(text).not.toContain("GH_TOKEN")
 	})
 
@@ -247,5 +245,23 @@ describe("uploadFeed.sh", () => {
 		expect(seam).not.toContain("DESKTOP_FEED_UPLOAD_URL")
 		expect(seam).not.toContain("DESKTOP_FEED_UPLOAD_TOKEN")
 		expect(seam).not.toContain("cdn.filen.io")
+	})
+})
+
+// No release this repository makes takes GitHub's Latest or Pre-release badge.
+describe("every workflow's GitHub releases", () => {
+	const dir = new URL("../../../../.github/workflows/", import.meta.url)
+	const files = readdirSync(dir).filter(name => name.endsWith(".yml"))
+
+	it("creates and edits releases with --latest=false and never as a prerelease", () => {
+		for (const name of files) {
+			const text = readFileSync(new URL(name, dir), "utf8")
+
+			// A command continued over lines with a trailing backslash is one command.
+			for (const [command] of text.replace(/\\\n\s*/g, " ").matchAll(/\bgh release (?:create|edit) [^\n]*/g)) {
+				expect(command, `${name}: ${command}`).toContain("--latest=false")
+				expect(command, `${name}: ${command}`).not.toMatch(/--prerelease(?!=false)/)
+			}
+		}
 	})
 })

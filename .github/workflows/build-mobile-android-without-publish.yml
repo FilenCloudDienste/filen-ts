@@ -138,7 +138,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Attach the signed release APK to a rolling prerelease so it can be tapped-to-install
+          # Attach the signed release APK to a rolling release so it can be tapped-to-install
           # directly on a phone. GitHub artifact downloads are always zipped; release assets are not.
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
           cp "$APK" "${RUNNER_TEMP}/Filen-android.apk"
@@ -148,11 +148,11 @@ jobs:
           NOTES="Rolling latest signed release APK for on-device testing. Build #${{ github.run_number }} · commit ${GITHUB_SHA}. On your phone, tap **Filen-android.apk** below to install (allow 'install unknown apps' if prompted)."
           if gh release view android-test-latest >/dev/null 2>&1; then
             gh release upload android-test-latest "${RUNNER_TEMP}/Filen-android.apk" --clobber
-            gh release edit android-test-latest --notes "$NOTES"
+            gh release edit android-test-latest --notes "$NOTES" --prerelease=false --latest=false
           else
             gh release create android-test-latest \
               "${RUNNER_TEMP}/Filen-android.apk" \
-              --prerelease \
+              --latest=false \
               --title "Android test build (latest)" \
               --notes "$NOTES"
           fi
