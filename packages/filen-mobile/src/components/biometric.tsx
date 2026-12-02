@@ -3,7 +3,12 @@ import i18n from "@/lib/i18n"
 import { useTranslation } from "react-i18next"
 import useAppStore from "@/stores/useApp.store"
 import { fetchData } from "@/queries/useLocalAuthentication.query"
-import { type Biometric as TBiometric, BIOMETRIC_SECURE_STORE_KEY, useBiometric } from "@/features/settings/biometric"
+import {
+	type Biometric as TBiometric,
+	BIOMETRIC_SECURE_STORE_KEY,
+	biometricErrorFallsBackToPin,
+	useBiometric
+} from "@/features/settings/biometric"
 import useEffectOnce from "@/hooks/useEffectOnce"
 import { Platform, AppState, type AppStateStatus } from "react-native"
 import { FullWindowOverlay } from "react-native-screens"
@@ -308,7 +313,8 @@ async function promptBiometric(): Promise<LocalAuthentication.LocalAuthenticatio
 	const { hasHardware, isEnrolled } = await fetchData()
 
 	if (!hasHardware || !isEnrolled) {
-		logger.warn("biometric", "Biometric hardware not available or not enrolled", { hasHardware, isEnrolled })
+		// Expected on devices without biometrics, where every unlock passes here: info, not a persisted warning.
+		logger.info("biometric", "Biometric hardware not available or not enrolled", { hasHardware, isEnrolled })
 
 		return {
 			success: false,
@@ -401,6 +407,44 @@ async function applyAuthSuccess(biometric: EnabledBiometric, onSuccess: () => vo
 
 	if (!result.success) {
 		logger.warn("biometric", "Failed to reset lock state after successful auth (best-effort)", { error: result.error })
+	}
+}
+
+// One unlock attempt: the biometric prompt first when preferred and allowed, else (or when biometrics cannot be
+// used on this device) the passcode prompt. onUnlocked runs once the user has proven themselves.
+export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => void): Promise<void> {
+	const biometric = await secureStore.get<TBiometric>(BIOMETRIC_SECURE_STORE_KEY)
+
+	if (!biometric?.enabled) {
+		return
+	}
+
+	if (preferBiometric && !biometric.pinOnly) {
+		const biometricResult = await promptBiometric()
+
+		if (biometricResult.success) {
+			await applyAuthSuccess(biometric, onUnlocked)
+
+			return
+		}
+
+		// Biometrics are unusable (none, unenrolled, locked out) or the user chose the prompt's passcode fallback:
+		// ask for the passcode now instead of waiting for the "Use passcode" button.
+		if (!biometricErrorFallsBackToPin(biometricResult.error)) {
+			return
+		}
+	}
+
+	const pinResult = await promptPin(biometric)
+
+	if (pinResult.success) {
+		await applyAuthSuccess(biometric, onUnlocked)
+
+		return
+	}
+
+	if (pinResult.error === "invalid_pin") {
+		await applyAuthFailure(biometric)
 	}
 }
 
@@ -545,39 +589,9 @@ function BiometricInner({ setAuthenticated }: { setAuthenticated: React.Dispatch
 				isPromptingRef.current = false
 			})
 
-			const biometric = await secureStore.get<TBiometric>(BIOMETRIC_SECURE_STORE_KEY)
-
-			if (!biometric?.enabled) {
-				return
-			}
-
-			if (preferBiometric && !biometric.pinOnly) {
-				const biometricResult = await promptBiometric()
-
-				if (!biometricResult.success) {
-					return
-				}
-
-				await applyAuthSuccess(biometric, () => {
-					setAuthenticated(true)
-				})
-
-				return
-			}
-
-			const pinResult = await promptPin(biometric)
-
-			if (pinResult.success) {
-				await applyAuthSuccess(biometric, () => {
-					setAuthenticated(true)
-				})
-
-				return
-			}
-
-			if (pinResult.error === "invalid_pin") {
-				await applyAuthFailure(biometric)
-			}
+			await attemptUnlock(preferBiometric, () => {
+				setAuthenticated(true)
+			})
 		})
 
 		if (!result.success) {

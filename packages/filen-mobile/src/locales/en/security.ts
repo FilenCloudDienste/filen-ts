@@ -103,8 +103,10 @@ export const security = {
 	/** Lock-after action-sheet option: lock after thirty minutes of inactivity */
 	thirty_minutes: "30 minutes",
 	// one_hour lives in common.ts.
-	/** Empty-state message shown when the device has no biometric hardware or is not enrolled */
-	biometric_not_supported: "Biometric authentication is not supported on this device or no biometric method is enrolled.",
+	/** Biometric authentication row — subtitle when the device has no biometrics (no hardware or none enrolled), so the app lock uses the passcode only */
+	app_lock_passcode_only_description: "Biometrics are not available on this device. Lock the app with a passcode instead.",
+	/** Biometric authentication row — subtitle when checking the device's biometrics failed, so it is unknown whether they are available */
+	app_lock_biometrics_unknown_description: "Unlock the app with biometrics where available, or with your passcode",
 
 	// ── Export master keys ─────────────────────────────────────────────────────
 	/** Export-master-keys row and dialog — title */
