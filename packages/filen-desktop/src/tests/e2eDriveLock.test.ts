@@ -18,6 +18,11 @@ import {
 	lockWaitNote,
 	orphanedLease,
 	outputMark,
+	PAGE_WRITE_PENDING_MS,
+	PAGE_WRITE_START_MS,
+	type PageToast,
+	type PageWriteState,
+	pageWriteWait,
 	outputSince,
 	PASS_LOCK_MAX_HOLD_MS,
 	releaseStopped,
@@ -569,5 +574,49 @@ describe("e2e drive-write grant window", () => {
 		)
 
 		expect(arrived.at).not.toBeNull()
+	})
+})
+
+describe("a page write waiting for drive-write", () => {
+	const NAME = "move-me.txt"
+	const running: PageToast = { type: null, text: `Moving ${NAME} to dest Moving…` }
+	const shown: PageWriteState = { seen: "running", text: running.text }
+
+	it("waits for the toast to show up, then fails without one", () => {
+		expect(pageWriteWait([], NAME, 5000, { seen: "nothing" })).toEqual({ state: { seen: "nothing" } })
+		expect(pageWriteWait([{ type: "success", text: "Uploaded other.txt" }], NAME, PAGE_WRITE_START_MS, { seen: "nothing" })).toEqual({
+			failure: `no toast for ${NAME} within 90 s`
+		})
+	})
+
+	it("keeps waiting while the move runs, past the start deadline, up to the lock's holds", () => {
+		expect(pageWriteWait([running], NAME, 5000, { seen: "nothing" })).toEqual({ state: shown })
+		expect(pageWriteWait([running], NAME, 3 * PAGE_WRITE_START_MS, shown)).toEqual({ state: shown })
+		expect(PAGE_WRITE_PENDING_MS).toBe(6 * 60 * 1000)
+		expect(pageWriteWait([running], NAME, PAGE_WRITE_PENDING_MS, shown)).toEqual({
+			failure: `still pending after 360 s ("${running.text}"), longer than the drive lock is held for`
+		})
+	})
+
+	it("fails at once on an error toast", () => {
+		expect(pageWriteWait([{ type: "error", text: `Couldn't move ${NAME} to dest Not found` }], NAME, 12_000, shown)).toEqual({
+			failure: `the page reported "Couldn't move ${NAME} to dest Not found" 12 s after the start`
+		})
+	})
+
+	it("fails at once when the running toast goes away without a result", () => {
+		expect(pageWriteWait([], NAME, 20_000, shown)).toEqual({
+			failure: `"${running.text}" went away without a result 20 s after the start, and the write did not land`
+		})
+	})
+
+	it("after a success toast, waits for the listing, even once the toast is gone", () => {
+		const done: PageWriteState = { seen: "succeeded", text: `Moved ${NAME} to dest` }
+
+		expect(pageWriteWait([{ type: "success", text: done.text }], NAME, 30_000, shown)).toEqual({ state: done })
+		expect(pageWriteWait([], NAME, 2 * PAGE_WRITE_START_MS, done)).toEqual({ state: done })
+		expect(pageWriteWait([], NAME, PAGE_WRITE_PENDING_MS, done)).toEqual({
+			failure: `"${done.text}", but the write had not landed 360 s after the start`
+		})
 	})
 })

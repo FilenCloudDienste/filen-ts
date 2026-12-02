@@ -476,3 +476,59 @@ export function outputSince(file: string, mark: number): string {
 		closeSync(fd)
 	}
 }
+
+// A write the page starts itself (an in-app move, say) runs in its own wasm SDK, which waits for drive-write without a
+// bound and logs nothing while it waits. Its activity toast is what shows it: untyped while running, then "success" or
+// "error" (sonner's data-type).
+export interface PageToast {
+	type: string | null
+	text: string
+}
+
+// How long the page has to show the write's toast at all.
+export const PAGE_WRITE_START_MS = 90_000
+// How long a write may stay visibly pending: three chained passes' holds, a lapsed lease, and the write itself.
+export const PAGE_WRITE_PENDING_MS = 3 * PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS + 30_000
+
+// What the page showed of the write so far.
+export type PageWriteState = { seen: "nothing" } | { seen: "running" | "succeeded"; text: string }
+
+export type PageWriteWait = { state: PageWriteState } | { failure: string }
+
+// One poll of a page write of `name` that has not landed yet, `elapsedMs` after it was started. Waits while the toast
+// runs (up to PAGE_WRITE_PENDING_MS); fails at once on an error toast or when a running toast went away without a result.
+export function pageWriteWait(toasts: readonly PageToast[], name: string, elapsedMs: number, state: PageWriteState): PageWriteWait {
+	const seconds = `${String(Math.round(elapsedMs / 1000))} s`
+	const own = toasts.filter(toast => toast.text.includes(name))
+	const error = own.find(toast => toast.type === "error")
+
+	if (error !== undefined) {
+		return { failure: `the page reported "${error.text}" ${seconds} after the start` }
+	}
+
+	const running = own.find(toast => toast.type === null)
+	const succeeded = own.find(toast => toast.type === "success")
+	const next: PageWriteState =
+		running !== undefined
+			? { seen: "running", text: running.text }
+			: succeeded !== undefined
+				? { seen: "succeeded", text: succeeded.text }
+				: state
+
+	if (running === undefined && succeeded === undefined && state.seen === "running") {
+		return { failure: `"${state.text}" went away without a result ${seconds} after the start, and the write did not land` }
+	}
+
+	if (elapsedMs < (next.seen === "nothing" ? PAGE_WRITE_START_MS : PAGE_WRITE_PENDING_MS)) {
+		return { state: next }
+	}
+
+	return {
+		failure:
+			next.seen === "nothing"
+				? `no toast for ${name} within ${seconds}`
+				: next.seen === "running"
+					? `still pending after ${seconds} ("${next.text}"), longer than the drive lock is held for`
+					: `"${next.text}", but the write had not landed ${seconds} after the start`
+	}
+}
