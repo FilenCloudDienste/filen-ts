@@ -1,10 +1,10 @@
 {
 	"generated": {
-		"sdkVersion": "0.5.41",
-		"filenRsRef": "filen-js@0.5.41",
+		"sdkVersion": "0.5.43",
+		"filenRsRef": "filen-js@0.5.43",
 		"web": {
-			"sdkVersion": "0.5.41",
-			"filenRsRef": "filen-js@0.5.41"
+			"sdkVersion": "0.5.43",
+			"filenRsRef": "filen-js@0.5.43"
 		},
 		"fileProviderFilenRs": "23b6b236e92c7a6aaf61314f476ce4b39449d0a7",
 		"cloudFilesHelper": {
@@ -2931,6 +2931,15 @@
 			"texts": [62]
 		},
 		{
+			"name": "pin-utils",
+			"version": "0.1.0",
+			"license": "MIT OR Apache-2.0",
+			"ecosystem": "rust",
+			"copyright": ["Copyright (c) 2018 The pin-utils authors"],
+			"repository": "https://github.com/rust-lang-nursery/pin-utils",
+			"texts": [62]
+		},
+		{
 			"name": "pretty-bytes",
 			"version": "6.1.1",
 			"license": "MIT",
@@ -3350,6 +3359,15 @@
 			"ecosystem": "rust",
 			"copyright": ["Copyright (c) 2014 Alex Crichton"],
 			"repository": "https://github.com/wasm-bindgen/wasm-bindgen",
+			"texts": [62]
+		},
+		{
+			"name": "wasmtimer",
+			"version": "0.4.3",
+			"license": "MIT",
+			"ecosystem": "rust",
+			"copyright": ["Copyright 2019 Pierre Krieger", "Copyright (c) 2019 Tokio Contributors", "Copyright 2023 Ramesh Kithsiri"],
+			"repository": "https://github.com/whizsid/wasmtimer-rs",
 			"texts": [62]
 		},
 		{
