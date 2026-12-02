@@ -10,6 +10,7 @@ All server communication, encryption and auth go through the Rust SDK (`@filen/s
 - `pnpm run start` (Metro, cache cleared), `pnpm run ios` / `pnpm run android` (plus `:device`, `:release` variants). No Expo Go, no EAS.
 - `pnpm run prebuild:clean` regenerates `ios/` and `android/` (builds the provider Rust crates; slow). `pnpm run clean` = `.expo/`; `pnpm run superclean` (`clean.ts --deep`) also wipes DerivedData and `~/.gradle/`.
 - Ask before running a native build or prebuild.
+- Releases: a `filen-mobile@<version>` tag matching `app.config.ts`'s `VERSION` runs `release-mobile.yml`, the only publishing workflow: Android and iOS build in parallel, and only when both pass does it upload to Play's internal track and TestFlight (each skipped when the store already holds that build), attach the APK to the GitHub release (never Latest) and store the APK on `releases.filen.io/android/` and the IPA in its unserved `archive/ios/` (`packages/filen-releases/scripts/uploadRelease.sh`). Recover with "Re-run failed jobs". The "Without Publish" workflows build on every change and publish nothing but the rolling `android-test-latest` APK.
 
 ## Build gotchas
 

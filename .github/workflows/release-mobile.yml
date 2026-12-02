@@ -1,0 +1,536 @@
+# Release of filen-mobile, started only by a tag `filen-mobile@<version>` matching app.config.ts's VERSION. Android and
+# iOS build in parallel; nothing is published unless both pass. Then: Google Play's internal track (AAB) and TestFlight
+# (IPA), a GitHub release with the APK, R2 (releases.filen.io: the APK under android/ with its pointer last, the IPA
+# under archive/ios/, which is never served), and the GitHub release made public. Promotion to production stays in the
+# Play Console and App Store Connect.
+#
+# Recover with "Re-run failed jobs": a store that already holds this build is skipped, R2 uploads nothing it already
+# stores (and refuses a rebuild), and a published GitHub release's APK is compared, never replaced.
+#
+# Secrets: the build secrets as before, GOOGLE_SERVICE_ACCOUNT_JSON (Play), APP_STORE_CONNECT_API_KEY* (TestFlight),
+# R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID (R2 write).
+name: Release mobile
+
+on:
+  push:
+    tags:
+      - 'filen-mobile@*'
+
+permissions:
+  contents: read
+
+env:
+  NODE_ENV: production
+  APP_ENV: production
+  # Inlined into the JS bundle by Metro (EXPO_PUBLIC_*); encrypts the secureStore MMKV fallback used
+  # when the OS keychain is unavailable. Missing it crashes the app at launch (SecureStore
+  # constructor throws). Set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret.
+  EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}
+  # The R2 bucket scripts/uploadRelease.sh writes.
+  RELEASES_BUCKET: filen-releases
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/filen-mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: packages/filen-mobile/app.config.ts
+      # The built version comes from app.config.ts, so a tag that disagrees with it never publishes. GITHUB_REF_NAME is
+      # read as an env var, never interpolated into the script. The feed has no channel: only a stable x.y.z ships.
+      - name: Verify tag matches app version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#filen-mobile@}"
+          APP_VERSION="$(grep -oE 'const VERSION: string = "[0-9]+\.[0-9]+\.[0-9]+"' app.config.ts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+          echo "Tag: ${GITHUB_REF_NAME} (version ${TAG_VERSION}) | app.config.ts VERSION: ${APP_VERSION:-<unparsed>}"
+          if [ -z "${APP_VERSION}" ]; then
+            echo "::error::Could not parse VERSION from app.config.ts"
+            exit 1
+          fi
+          if [ "${TAG_VERSION}" != "${APP_VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match app.config.ts VERSION (${APP_VERSION}). Bump VERSION to ${TAG_VERSION} (or retag) before releasing."
+            exit 1
+          fi
+      - name: Verify publish secrets are set
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=0
+          for name in GOOGLE_SERVICE_ACCOUNT_JSON APP_STORE_CONNECT_API_KEY APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_KEY_ISSUER_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::${name} is not set"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+  android:
+    needs: preflight
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: packages/filen-mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # Only the mobile submodules: the desktop's copies would only add clone time here.
+      - name: Check out the mobile submodules
+        working-directory: .
+        run: git submodule update --init --recursive -- packages/filen-mobile/filen-ios-file-provider packages/filen-mobile/filen-rs packages/filen-mobile/filen-android-documents-provider
+
+      - name: Write fallback encryption key to .env
+        run: |
+          if [ -z "${EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY}" ]; then
+            echo "::error::EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY is empty - set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret"
+            exit 1
+          fi
+          # @expo/env loads packages/filen-mobile/.env (the run working-directory) at Metro bundle time,
+          # so EXPO_PUBLIC_* is inlined reliably even if the env var doesn't propagate into the native
+          # build's bundling subprocess. .env is gitignored; the always() Cleanup step removes it.
+          printf 'EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY=%s\n' "${EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY}" > .env
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          # The action defaults to 'tools platform-tools', and the obsolete `tools` package is gone
+          # from Google's repository: sdkmanager exits 1 on it and takes the whole job with it.
+          # Nothing here needs it — Gradle resolves its own platform and build-tools, and the NDK
+          # cargo-ndk builds against comes from the runner image.
+          packages: 'platform-tools'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly-2026-02-20
+          components: rust-src
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      # filen-rs heif-decoder builds its vendored dav1d with meson + ninja; nasm
+      # assembles the x86_64 slice's SIMD (prebuild builds x86_64 + arm64-v8a).
+      - name: Install build tools for heif-decoder's vendored dav1d
+        run: brew install meson ninja nasm
+
+      - name: Install cargo-ndk
+        uses: taiki-e/cache-cargo-install-action@7447f04c51f2ba27ca35e7f1e28fab848c5b3ba7 # v2
+        with:
+          # cargo-ndk 4.x required: filen-rs heif-decoder/build.rs reads ANDROID_ABI (d454f4d); 3.5.4 set CARGO_NDK_ANDROID_TARGET (reverses bbqsrc/cargo-ndk#181)
+          tool: cargo-ndk@4.1.2
+
+      # The workflow-level NODE_ENV=production makes yarn skip the prepare script that builds the
+      # uniffi-bindgen-react-native git dependency; pnpm itself ignores NODE_ENV.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @filen/mobile...
+        env:
+          NODE_ENV: development
+
+      - name: Set up Expo credentials
+        run: echo "${{ secrets.EXPO_CREDENTIALS }}" | base64 --decode > credentials.json
+
+      - name: Prebuild
+        run: pnpm run prebuild:ci:android
+
+      - name: Build Android release APK & AAB
+        run: set -o pipefail && cd android && chmod +x ./gradlew && ./gradlew -I ../gradle/hermes-unzip.init.gradle.kts app:bundleRelease app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/gradle.log" && cd ..
+
+      - name: Build diagnostics
+        if: failure()
+        run: |
+          echo "::group::disk and memory"; df -h; vm_stat; echo "::endgroup::"
+          echo "::group::last errors"; grep -nE 'error:|FAILURE:|What went wrong|Execution failed|OutOfMemory|No space left' "$RUNNER_TEMP/gradle.log" | tail -40; echo "::endgroup::"
+          grep -E 'error:|FAILURE:|What went wrong|Execution failed|OutOfMemory|No space left' "$RUNNER_TEMP/gradle.log" | tail -8 | while IFS= read -r line; do echo "::error::${line}"; done
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Remove the .env holding the fallback encryption key
+          rm -f .env
+          rm -f android/app/release.keystore
+          rm -f credentials.json
+
+      # The pointer carries the APK's versionCode and its signing certificate (Play App Signing re-signs Play's builds,
+      # so stores comparing certificates need ours). Exactly one signer, and the APK must be this tag's version.
+      - name: Describe the APK
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#filen-mobile@}"
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          BT="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          badging="$("${BT}/aapt2" dump badging "${APK}" | head -1)"
+          code="$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" <<< "${badging}")"
+          name="$(sed -nE "s/.* versionName='([^']+)'.*/\1/p" <<< "${badging}")"
+          [ "${name}" = "${VERSION}" ] || { echo "::error::the APK's versionName is '${name}', not ${VERSION}"; exit 1; }
+          certs="$("${BT}/apksigner" verify --print-certs "${APK}" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p')"
+          [ "$(wc -l <<< "${certs}")" -eq 1 ] && [ -n "${certs}" ] || { echo "::error::the APK must have exactly one signer"; exit 1; }
+          mkdir -p "${RUNNER_TEMP}/release-android" "${RUNNER_TEMP}/android-store"
+          cp "${APK}" "${RUNNER_TEMP}/release-android/Filen.apk"
+          (cd "${RUNNER_TEMP}/release-android" && shasum -a 256 Filen.apk > SHA256SUMS)
+          cp android/app/build/outputs/bundle/release/app-release.aab "${RUNNER_TEMP}/android-store/"
+          printf '{"versionCode":%s,"certificateSha256":"%s"}' "${code}" "${certs}" > "${RUNNER_TEMP}/android-store/android.json"
+
+      - name: Upload the release APK
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/release-android
+          retention-days: 90
+
+      - name: Upload the AAB and the APK's description
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-store
+          path: ${{ runner.temp }}/android-store
+          retention-days: 90
+
+  ios:
+    needs: preflight
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: packages/filen-mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # Only the mobile submodules: the desktop's copies would only add clone time here.
+      - name: Check out the mobile submodules
+        working-directory: .
+        run: git submodule update --init --recursive -- packages/filen-mobile/filen-ios-file-provider packages/filen-mobile/filen-rs packages/filen-mobile/filen-android-documents-provider
+
+      - name: Write fallback encryption key to .env
+        run: |
+          if [ -z "${EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY}" ]; then
+            echo "::error::EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY is empty - set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret"
+            exit 1
+          fi
+          # @expo/env loads packages/filen-mobile/.env (the run working-directory) at Metro bundle time,
+          # so EXPO_PUBLIC_* is inlined reliably even if the env var doesn't propagate into the native
+          # build's bundling subprocess. .env is gitignored; the always() Cleanup step removes it.
+          printf 'EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY=%s\n' "${EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY}" > .env
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: '26.5'
+
+      - name: Set up distribution certificate
+        uses: apple-actions/import-codesign-certs@fe74d46e82474f87e1ba79832ad28a4013d0e33a # v6
+        with:
+          create-keychain: true
+          keychain-password: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+          p12-file-base64: ${{ secrets.APPLE_DISTRIBUTION_CERT_BASE64 }}
+          p12-password: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASS }}
+
+      - name: Set up development certificate
+        uses: apple-actions/import-codesign-certs@fe74d46e82474f87e1ba79832ad28a4013d0e33a # v6
+        with:
+          create-keychain: false
+          keychain-password: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+          p12-file-base64: ${{ secrets.APPLE_DEVELOPMENT_CERT_BASE64 }}
+          p12-password: ${{ secrets.APPLE_DEVELOPMENT_CERT_PASS }}
+
+      # Automatic signing archives with a development identity. Without a valid one in the keychain,
+      # -allowProvisioningUpdates mints a new development certificate through the API key on every
+      # run; its private key dies with the runner, so certificates pile up until the account limit.
+      - name: Verify development certificate
+        run: |
+          security find-identity -v -p codesigning
+          if ! security find-identity -v -p codesigning | grep -q '"Apple Development'; then
+            echo "::error::No valid Apple Development identity in the keychain. Renew APPLE_DEVELOPMENT_CERT_BASE64 / APPLE_DEVELOPMENT_CERT_PASS instead of letting Xcode create a certificate."
+            exit 1
+          fi
+          if ! security find-certificate -c "Apple Development" -p | openssl x509 -noout -checkend 2592000; then
+            echo "::warning::The Apple Development certificate expires within 30 days. Renew APPLE_DEVELOPMENT_CERT_BASE64."
+          fi
+
+      - name: Set up App Store Connect API key
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$APP_STORE_CONNECT_API_KEY_BASE64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_$APP_STORE_CONNECT_API_KEY_ID.p8
+          chmod 600 ~/.appstoreconnect/private_keys/AuthKey_$APP_STORE_CONNECT_API_KEY_ID.p8
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly-2026-02-20
+          components: rust-src
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      # filen-rs heif-decoder builds its vendored dav1d with meson + ninja.
+      - name: Install build tools for heif-decoder's vendored dav1d
+        run: brew install meson ninja
+
+      # The workflow-level NODE_ENV=production makes yarn skip the prepare script that builds the
+      # uniffi-bindgen-react-native git dependency; pnpm itself ignores NODE_ENV.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @filen/mobile...
+        env:
+          NODE_ENV: development
+
+      - name: Prebuild
+        run: pnpm run superclean && pnpm exec expo prebuild --clean --platform ios --no-install
+
+      - name: Install pods
+        run: pod install --repo-update
+        working-directory: packages/filen-mobile/ios
+
+      - name: Build and archive iOS app
+        run: |
+          set -o pipefail
+          cd ios
+          xcodebuild \
+            -workspace Filen.xcworkspace \
+            -scheme Filen \
+            -configuration Release \
+            -destination generic/platform=iOS \
+            -archivePath $RUNNER_TEMP/Filen.xcarchive \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8 \
+            -authenticationKeyID ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }} \
+            -authenticationKeyIssuerID ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }} \
+            -allowProvisioningUpdates \
+            -allowProvisioningDeviceRegistration \
+            CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM=${{ secrets.APPLE_TEAM_ID }} \
+            archive 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Build diagnostics
+        if: failure()
+        run: |
+          echo "::group::disk and memory"; df -h; vm_stat; sysctl -n hw.ncpu hw.memsize; echo "::endgroup::"
+          echo "::group::last errors"; grep -nE 'error:|\*\* BUILD FAILED|ld: |PhaseScriptExecution|fatal error' "$RUNNER_TEMP/xcodebuild.log" | tail -40; echo "::endgroup::"
+          grep -E 'error:|\*\* BUILD FAILED|ld: ' "$RUNNER_TEMP/xcodebuild.log" | tail -8 | while IFS= read -r line; do echo "::error::${line}"; done
+
+      - name: Export IPA
+        run: |
+          # Create export options plist for automatic signing
+          cat > $RUNNER_TEMP/ExportOptions.plist << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store</string>
+            <key>teamID</key>
+            <string>${{ secrets.APPLE_TEAM_ID }}</string>
+            <key>uploadBitcode</key>
+            <false/>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>compileBitcode</key>
+            <false/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+            <key>signingStyle</key>
+            <string>automatic</string>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath $RUNNER_TEMP/Filen.xcarchive \
+            -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist \
+            -exportPath $RUNNER_TEMP/ \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8 \
+            -authenticationKeyID ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }} \
+            -authenticationKeyIssuerID ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }} \
+            -allowProvisioningUpdates
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Remove the .env holding the fallback encryption key
+          rm -f .env
+
+          # Remove API key
+          rm -rf ~/.appstoreconnect
+
+          # Clear Xcode derived data and caches
+          rm -rf ~/Library/Developer/Xcode/DerivedData
+          rm -rf ~/Library/Caches/com.apple.dt.Xcode
+
+          # Clear provisioning profiles downloaded by the action
+          rm -rf ~/Library/MobileDevice/Provisioning\ Profiles
+
+          # Keychain deletion is intentionally NOT done here: import-codesign-certs
+          # (create-keychain: true) deletes its signing_temp keychain in its own post-job
+          # hook, which hard-fails the job with "keychain could not be found" (exit 50)
+          # if this step already deleted it.
+
+      # The archive's build number names the TestFlight build; the IPA must be this tag's version.
+      - name: Describe the IPA
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#filen-mobile@}"
+          plist="${RUNNER_TEMP}/Filen.xcarchive/Info.plist"
+          short="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "${plist}")"
+          build="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleVersion' "${plist}")"
+          [ "${short}" = "${VERSION}" ] || { echo "::error::the archive's version is '${short}', not ${VERSION}"; exit 1; }
+          [[ "${build}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "::error::unexpected build number '${build}'"; exit 1; }
+          mkdir -p "${RUNNER_TEMP}/release-ios" "${RUNNER_TEMP}/ios-store"
+          cp "${RUNNER_TEMP}/Filen.ipa" "${RUNNER_TEMP}/release-ios/Filen.ipa"
+          (cd "${RUNNER_TEMP}/release-ios" && shasum -a 256 Filen.ipa > SHA256SUMS)
+          printf '{"buildNumber":"%s"}' "${build}" > "${RUNNER_TEMP}/ios-store/ios.json"
+
+      - name: Upload the iOS archive
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ios-xcarchive
+          path: ${{ runner.temp }}/Filen.xcarchive
+          retention-days: 90
+
+      - name: Upload the release IPA
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-ios
+          path: ${{ runner.temp }}/release-ios
+          retention-days: 90
+
+      - name: Upload the IPA's description
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ios-store
+          path: ${{ runner.temp }}/ios-store
+          retention-days: 90
+
+  publish:
+    needs: [preflight, android, ios]
+    # macOS: TestFlight uploads through Xcode's altool.
+    runs-on: macos-26
+    # Never cancelled, one at a time: a store or R2 upload is not interrupted halfway.
+    concurrency:
+      group: release-mobile
+      cancel-in-progress: false
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: |
+            packages/filen-releases/scripts
+            packages/filen-releases/src
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Download the builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: ${{ runner.temp }}/release
+      - name: Check whether Google Play already holds this build
+        id: play
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          code="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).versionCode' "${RUNNER_TEMP}/release/android-store/android.json")"
+          echo "uploaded=$(node packages/filen-releases/scripts/storeHasBuild.ts play io.filen.app "${code}")" >> "${GITHUB_OUTPUT}"
+      - name: Upload to Google Play
+        if: steps.play.outputs.uploaded == 'false'
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          packageName: io.filen.app
+          releaseFiles: ${{ runner.temp }}/release/android-store/app-release.aab
+          tracks: internal
+      - name: Check whether TestFlight already holds this build
+        id: testflight
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          build="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).buildNumber' "${RUNNER_TEMP}/release/ios-store/ios.json")"
+          echo "uploaded=$(node packages/filen-releases/scripts/storeHasBuild.ts testflight io.filen.app "${GITHUB_REF_NAME#filen-mobile@}" "${build}")" >> "${GITHUB_OUTPUT}"
+      - name: Upload to TestFlight
+        if: steps.testflight.outputs.uploaded == 'false'
+        uses: apple-actions/upload-testflight-build@665328adbecbc3ad929d3da710696d928b8a7ba9 # v5
+        with:
+          app-path: ${{ runner.temp }}/release/release-ios/Filen.ipa
+          issuer-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-private-key: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          # The upload completes before the processing wait; the action's API token is minted once and expires during
+          # slow App Store processing, failing the job after a successful upload. Testers are assigned manually.
+          wait-for-processing: 'false'
+      # A draft until R2 holds the release; a published release's APK is compared with this run's, never replaced.
+      - name: Attach the APK to a draft GitHub release
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#filen-mobile@}"
+          apk="${RUNNER_TEMP}/Filen-${VERSION}.apk"
+          cp "${RUNNER_TEMP}/release/release-android/Filen.apk" "${apk}"
+          if ! gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --draft --latest=false --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
+          if [ "$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release upload "${GITHUB_REF_NAME}" "${apk}" --clobber
+          fi
+      - name: Check the GitHub release's APK against SHA256SUMS
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#filen-mobile@}"
+          mkdir "${RUNNER_TEMP}/readback"
+          gh release download "${GITHUB_REF_NAME}" --pattern "Filen-${VERSION}.apk" --dir "${RUNNER_TEMP}/readback"
+          expected="$(cut -d' ' -f1 "${RUNNER_TEMP}/release/release-android/SHA256SUMS")"
+          actual="$(shasum -a 256 "${RUNNER_TEMP}/readback/Filen-${VERSION}.apk" | cut -d' ' -f1)"
+          [ "${expected}" = "${actual}" ] || { echo "::error::the GitHub release's APK is not this run's build"; exit 1; }
+      - name: Upload the APK to R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash packages/filen-releases/scripts/uploadRelease.sh android "${RUNNER_TEMP}/release/release-android" "${GITHUB_REF_NAME#filen-mobile@}" --meta "${RUNNER_TEMP}/release/android-store/android.json"
+      - name: Archive the IPA on R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash packages/filen-releases/scripts/uploadRelease.sh ios-archive "${RUNNER_TEMP}/release/release-ios" "${GITHUB_REF_NAME#filen-mobile@}"
+      # No release in this repository takes GitHub's Latest badge.
+      - name: Publish the GitHub release
+        run: gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false

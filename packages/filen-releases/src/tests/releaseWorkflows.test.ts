@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { DESKTOP_FEED_URL, RELEASES_BUCKET } from "../layout.ts"
+import { step, steps } from "./workflowText.ts"
 
 // Text checks on the desktop release and rollout workflows and the upload seam they share: R2 is the feed's only
 // upload target, and every read-back targets the R2 feed.
@@ -15,26 +16,6 @@ const workflows = {
 }
 const seam = read("../../../filen-desktop/scripts/uploadFeed.sh")
 const r2Secrets = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID"]
-
-// Each step from its "- name:" line up to the next step's.
-function steps(text: string): { name: string; body: string; at: number }[] {
-	const pattern = /^ {6}- name: (.+)$/gm
-	const starts = [...text.matchAll(pattern)]
-
-	return starts.map((match, index) => ({
-		name: match[1] ?? "",
-		body: text.slice(match.index, starts[index + 1]?.index ?? text.length),
-		at: match.index
-	}))
-}
-
-function step(text: string, name: string): { body: string; at: number } {
-	const found = steps(text).filter(candidate => candidate.name === name)
-
-	expect(found, name).toHaveLength(1)
-
-	return found[0] ?? { body: "", at: -1 }
-}
 
 function seamStep(text: string): { body: string; at: number } {
 	const found = steps(text).filter(candidate => candidate.body.includes("bash packages/filen-desktop/scripts/uploadFeed.sh "))

@@ -115,11 +115,11 @@ const FULL_CHECKOUT_ONLY: Record<string, { guard: string; dirs: string[] }> = {
 }
 
 // What a shell script starts: `node <path>` relative to the step's directory, or `node "${var}/<file>"` where var is
-// `$(dirname "$0")/<dir>`.
+// `$(dirname "$0")` or `$(dirname "$0")/<dir>`.
 function shellStarts(file: string, cwd: string, text: string): string[] {
 	const dirs = new Map<string, string>()
 
-	for (const match of text.matchAll(/(\w+)="\$\(dirname "\$0"\)\/([^"]+)"/g)) {
+	for (const match of text.matchAll(/(\w+)="\$\(dirname "\$0"\)(?:\/([^"]+))?"/g)) {
 		dirs.set(match[1] ?? "", path.join(path.dirname(file), match[2] ?? ""))
 	}
 
