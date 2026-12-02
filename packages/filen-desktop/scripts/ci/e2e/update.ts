@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -275,6 +276,10 @@ export function textFrom(file: string, offset: number): string {
 export function tail(file: string, lines = 60): string {
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").slice(-lines).join("\n") : `(${file} does not exist)`
 }
+
+// Squirrel.Mac's installer (ShipIt) logs here, under the app's bundle id; the machine's reset removes it.
+export const SHIP_IT_DIR = path.join(os.homedir(), "Library", "Caches", "io.filen.desktop.ShipIt")
+export const SHIP_IT_LOGS = ["ShipIt_stderr.log", "ShipIt_stdout.log"] as const
 
 // 3.x logs to <appData>/@filen/logs, next to its userData.
 export function legacyLogOf(target: Target): string {
@@ -1017,6 +1022,30 @@ export async function runUpdate({
 			console.log(describeProcesses([...from.mainProcesses(), ...(from === target ? [] : target.mainProcesses())]))
 		} catch (listing) {
 			console.log(errorMessage(listing))
+		}
+
+		let installedNow: string
+
+		try {
+			installedNow = format === "AppImage" ? "not read (an AppImage is extracted to read it)" : from.installedVersion()
+		} catch (reading) {
+			installedNow = `unreadable: ${errorMessage(reading)}`
+		}
+
+		console.log(`--- installed version\n${installedNow}`)
+		hooks?.findings?.info("the installed app once the update failed", installedNow)
+
+		if (platform === "mac") {
+			for (const name of SHIP_IT_LOGS) {
+				const file = path.join(SHIP_IT_DIR, name)
+
+				console.log(`--- ${file}`)
+				console.log(tail(file, 200))
+
+				if (existsSync(file)) {
+					hooks?.findings?.attach(`${scenario}-update-${name}`, tail(file, 3000))
+				}
+			}
 		}
 
 		if (platform === "linux") {
