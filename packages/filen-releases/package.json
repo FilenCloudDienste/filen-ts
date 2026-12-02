@@ -1,6 +1,6 @@
 {
 	"name": "@filen/releases",
-	"version": "0.0.4",
+	"version": "0.0.5",
 	"description": "Filen release downloads served from Cloudflare R2",
 	"license": "AGPLv3",
 	"private": true,
