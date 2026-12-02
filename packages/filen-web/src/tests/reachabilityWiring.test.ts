@@ -425,6 +425,27 @@ describe("web reachability wiring", () => {
 		expect(networkOnline).toHaveBeenCalledTimes(1)
 	})
 
+	it("desktop: tells the native host when the page's socket coming up ends an unreachable answer", async () => {
+		const networkOnline = vi.fn()
+
+		desktop.bridge = { networkOnline }
+		health.mockRejectedValue(sdkError("Reqwest"))
+
+		const { socketBridge, socketAuthenticated, onlineManager } = await load()
+
+		await socketBridge.start()
+		await start()
+
+		expect(onlineManager.isOnline()).toBe(false)
+		expect(networkOnline).not.toHaveBeenCalled()
+
+		socketAuthenticated()
+
+		expect(onlineManager.isOnline()).toBe(true)
+		expect(networkOnline).toHaveBeenCalledTimes(1)
+		expect(reconnectSocket).not.toHaveBeenCalled()
+	})
+
 	it("registers no probe when the SDK boot failed", async () => {
 		boot.phase = "error"
 

@@ -1,6 +1,6 @@
 import { onlineManager } from "@tanstack/react-query"
 import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared"
-import { Reachability, type SocketReconnectReason } from "@filen/shared/reachability"
+import { Reachability } from "@filen/shared/reachability"
 import { connectionTrust } from "@/lib/connectionTrust"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
@@ -38,12 +38,6 @@ export const reachability = new Reachability<AbortSignal>({
 	recheckWhileInactive: () => false
 })
 
-// The page's socket waiting out a backoff tries now; in the desktop app the native host's sync socket is told too.
-function networkMayBeBack(reason: SocketReconnectReason): void {
-	wakeSocket(reason)
-	desktopBridge()?.networkOnline()
-}
-
 // A failed SDK call is evidence: a certificate rejection marks the connection unverified (the trust listener asks
 // for the confirming probe), a network failure while believed online asks for a probe. The probe's own health call
 // is excluded: a late failure of one that timed out would otherwise re-run the probe on that same rejected call.
@@ -75,18 +69,18 @@ export function startReachability(): void {
 
 	started = true
 
-	// Before the reconnect hook, so a page load sends no reconnect and no native-host nudge.
+	// Before the hooks, so a page load sends no reconnect and no native-host nudge. The page's socket waiting out a
+	// backoff tries now; the desktop app hears of the network whatever the page's socket did, as its own socket and
+	// waiting saves may still wait.
 	reachability.setInterface(navigator.onLine, null)
-	reachability.setSocketReconnect(networkMayBeBack)
+	reachability.setSocketReconnect(wakeSocket)
+	reachability.setNetworkBack(() => {
+		desktopBridge()?.networkOnline()
+	})
 	setSdkRejectionObserver(noteConnectivityRejection)
 
 	window.addEventListener("online", () => {
 		reachability.setInterface(true, null)
-
-		// The hook skips the native host while the page's socket is up; it still hears of the network coming back.
-		if (currentSocketEpoch() !== null) {
-			desktopBridge()?.networkOnline()
-		}
 	})
 	window.addEventListener("offline", () => {
 		reachability.setInterface(false, null)
