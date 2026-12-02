@@ -9,7 +9,7 @@
 #
 # A version whose artifact is already on R2 is a re-run: nothing is uploaded, and the stored SHA256SUMS must equal
 # <dir>'s, or the run is a rebuild and is refused (stored versions are immutable). Otherwise SHA256SUMS goes up first
-# and the artifact last, then both are read back and checked. android then writes android/current.json last, unless a
+# and the artifact last. Either way both are then read back and checked. android then writes android/current.json last, unless a
 # newer version is live (builds of two tags can overlap); a re-run of the live version keeps it.
 #
 # Environment: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUDFLARE_ACCOUNT_ID and RELEASES_BUCKET, all required; the
@@ -100,17 +100,18 @@ else
 	while IFS=$'\t' read -r -u 3 file key type; do
 		aws s3 cp --endpoint-url "${endpoint}" --only-show-errors --content-type "${type}" "${dir}/${file}" "s3://${RELEASES_BUCKET}/${key}"
 	done 3< "${tmp}/files"
-
-	# Every stored object as R2 now holds it, checked against this run's sums.
-	mkdir "${tmp}/readback"
-
-	while IFS=$'\t' read -r -u 3 file key type; do
-		aws s3 cp --endpoint-url "${endpoint}" --only-show-errors "s3://${RELEASES_BUCKET}/${key}" "${tmp}/readback/${file}"
-	done 3< "${tmp}/files"
-
-	cmp -s "${tmp}/readback/SHA256SUMS" "${dir}/SHA256SUMS" || fail "the SHA256SUMS read back from R2 differs from this run's"
-	(cd "${tmp}/readback" && sha256sum -c SHA256SUMS > /dev/null) || fail "an object read back from R2 does not match SHA256SUMS"
 fi
+
+# Every stored object as R2 holds it, checked against this run's sums, on a re-run too: a run that stopped after its
+# upload never verified it, and the pointer below must only ever name verified bytes.
+mkdir "${tmp}/readback"
+
+while IFS=$'\t' read -r -u 3 file key type; do
+	aws s3 cp --endpoint-url "${endpoint}" --only-show-errors "s3://${RELEASES_BUCKET}/${key}" "${tmp}/readback/${file}"
+done 3< "${tmp}/files"
+
+cmp -s "${tmp}/readback/SHA256SUMS" "${dir}/SHA256SUMS" || fail "the SHA256SUMS read back from R2 differs from this run's"
+(cd "${tmp}/readback" && sha256sum -c SHA256SUMS > /dev/null) || fail "an object read back from R2 does not match SHA256SUMS"
 
 [ "${product}" = "android" ] || exit 0
 

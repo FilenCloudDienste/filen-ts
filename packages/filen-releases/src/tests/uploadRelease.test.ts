@@ -138,6 +138,20 @@ describe("uploadRelease.sh", () => {
 		expect(calls().some(line => line.startsWith("s3 cp") && line.includes(`${dir}/`))).toBe(false)
 	})
 
+	it("reads back a stored version on a re-run and never points at bytes that do not match", () => {
+		const dir = release("r", "Filen.apk", "apk")
+
+		expect(run(["android", dir, "4.0.20", "--meta", meta()]).status).toBe(0)
+		rmSync(path.join(bucket, "android/current.json"))
+		writeFileSync(path.join(bucket, "android/releases/4.0.20/Filen.apk"), "corrupted")
+
+		const again = run(["android", dir, "4.0.20", "--meta", meta()])
+
+		expect(again.status).toBe(1)
+		expect(again.stderr).toContain("::error::")
+		expect(stored("android/current.json")).toBeNull()
+	})
+
 	it("refuses a rebuild with different bytes and keeps the stored version", () => {
 		expect(run(["ios-archive", release("a", "Filen.ipa", "ipa"), "4.0.20"]).status).toBe(0)
 
