@@ -100,7 +100,7 @@ jobs:
           path: |
             ${{ runner.temp }}/web-release/dist
             ${{ runner.temp }}/web-release/worker
-          retention-days: 7
+          retention-days: 90
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}

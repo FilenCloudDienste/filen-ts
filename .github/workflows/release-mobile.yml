@@ -22,10 +22,6 @@ permissions:
 env:
   NODE_ENV: production
   APP_ENV: production
-  # Inlined into the JS bundle by Metro (EXPO_PUBLIC_*); encrypts the secureStore MMKV fallback used
-  # when the OS keychain is unavailable. Missing it crashes the app at launch (SecureStore
-  # constructor throws). Set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret.
-  EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}
   # The R2 bucket scripts/uploadRelease.sh writes.
   RELEASES_BUCKET: filen-releases
 
@@ -77,6 +73,11 @@ jobs:
   android:
     needs: preflight
     runs-on: macos-26
+    env:
+      # Inlined into the JS bundle by Metro (EXPO_PUBLIC_*); encrypts the secureStore MMKV fallback used
+      # when the OS keychain is unavailable. Missing it crashes the app at launch (SecureStore
+      # constructor throws). Set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret.
+      EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}
     defaults:
       run:
         working-directory: packages/filen-mobile
@@ -181,9 +182,11 @@ jobs:
           VERSION="${GITHUB_REF_NAME#filen-mobile@}"
           APK=android/app/build/outputs/apk/release/app-release.apk
           BT="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          badging="$("${BT}/aapt2" dump badging "${APK}" | head -1)"
+          "${BT}/aapt2" dump badging "${APK}" > "${RUNNER_TEMP}/badging.txt"
+          badging="$(sed -n 1p "${RUNNER_TEMP}/badging.txt")"
           code="$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" <<< "${badging}")"
           name="$(sed -nE "s/.* versionName='([^']+)'.*/\1/p" <<< "${badging}")"
+          [ -n "${code}" ] || { echo "::error::no versionCode in the APK's badging"; exit 1; }
           [ "${name}" = "${VERSION}" ] || { echo "::error::the APK's versionName is '${name}', not ${VERSION}"; exit 1; }
           certs="$("${BT}/apksigner" verify --print-certs "${APK}" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p')"
           [ "$(wc -l <<< "${certs}")" -eq 1 ] && [ -n "${certs}" ] || { echo "::error::the APK must have exactly one signer"; exit 1; }
@@ -210,6 +213,11 @@ jobs:
   ios:
     needs: preflight
     runs-on: macos-26
+    env:
+      # Inlined into the JS bundle by Metro (EXPO_PUBLIC_*); encrypts the secureStore MMKV fallback used
+      # when the OS keychain is unavailable. Missing it crashes the app at launch (SecureStore
+      # constructor throws). Set the SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY org/repo secret.
+      EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}
     defaults:
       run:
         working-directory: packages/filen-mobile
@@ -441,9 +449,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -456,9 +461,12 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      # Not the xcarchive: publish never reads it.
       - name: Download the builds
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: '{release-android,android-store,release-ios,ios-store}'
+          merge-multiple: false
           path: ${{ runner.temp }}/release
       - name: Check whether Google Play already holds this build
         id: play
@@ -467,7 +475,11 @@ jobs:
         run: |
           set -euo pipefail
           code="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).versionCode' "${RUNNER_TEMP}/release/android-store/android.json")"
-          echo "uploaded=$(node packages/filen-releases/scripts/storeHasBuild.ts play io.filen.app "${code}")" >> "${GITHUB_OUTPUT}"
+          aab="$(shasum -a 256 "${RUNNER_TEMP}/release/android-store/app-release.aab" | cut -d' ' -f1)"
+          # Assigned on its own line, so a failed check fails the step instead of reading as "not uploaded".
+          uploaded="$(node packages/filen-releases/scripts/storeHasBuild.ts play io.filen.app "${code}" "${aab}")"
+          case "${uploaded}" in true | false) ;; *) echo "::error::unexpected answer '${uploaded}'"; exit 1 ;; esac
+          echo "uploaded=${uploaded}" >> "${GITHUB_OUTPUT}"
       - name: Upload to Google Play
         if: steps.play.outputs.uploaded == 'false'
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1
@@ -485,7 +497,10 @@ jobs:
         run: |
           set -euo pipefail
           build="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).buildNumber' "${RUNNER_TEMP}/release/ios-store/ios.json")"
-          echo "uploaded=$(node packages/filen-releases/scripts/storeHasBuild.ts testflight io.filen.app "${GITHUB_REF_NAME#filen-mobile@}" "${build}")" >> "${GITHUB_OUTPUT}"
+          # Assigned on its own line, so a failed check fails the step instead of reading as "not uploaded".
+          uploaded="$(node packages/filen-releases/scripts/storeHasBuild.ts testflight io.filen.app "${GITHUB_REF_NAME#filen-mobile@}" "${build}")"
+          case "${uploaded}" in true | false) ;; *) echo "::error::unexpected answer '${uploaded}'"; exit 1 ;; esac
+          echo "uploaded=${uploaded}" >> "${GITHUB_OUTPUT}"
       - name: Upload to TestFlight
         if: steps.testflight.outputs.uploaded == 'false'
         uses: apple-actions/upload-testflight-build@665328adbecbc3ad929d3da710696d928b8a7ba9 # v5
@@ -499,6 +514,9 @@ jobs:
           wait-for-processing: 'false'
       # A draft until R2 holds the release; a published release's APK is compared with this run's, never replaced.
       - name: Attach the APK to a draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#filen-mobile@}"
@@ -511,6 +529,9 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" "${apk}" --clobber
           fi
       - name: Check the GitHub release's APK against SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#filen-mobile@}"
@@ -533,4 +554,7 @@ jobs:
         run: bash packages/filen-releases/scripts/uploadRelease.sh ios-archive "${RUNNER_TEMP}/release/release-ios" "${GITHUB_REF_NAME#filen-mobile@}"
       # No release in this repository takes GitHub's Latest badge.
       - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release edit "${GITHUB_REF_NAME}" --draft=false --latest=false

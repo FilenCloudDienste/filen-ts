@@ -1,4 +1,7 @@
-import { existsSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { describe, expect, it } from "vitest"
 import { job, readWorkflow, step, steps } from "./workflowText.ts"
 
@@ -72,5 +75,92 @@ describe("release-mobile.yml", () => {
 	it("replaces the two old publishing workflows", () => {
 		expect(existsSync(new URL("../../../../.github/workflows/build-mobile-android.yml", import.meta.url))).toBe(false)
 		expect(existsSync(new URL("../../../../.github/workflows/build-mobile-ios.yml", import.meta.url))).toBe(false)
+	})
+
+	// A step's run script: the "run: |" block, dedented.
+	function script(name: string): string {
+		const { body } = step(text, name)
+		const block = body.slice(body.indexOf("run: |\n") + "run: |\n".length)
+
+		return block
+			.split("\n")
+			.filter(line => line.startsWith("          ") || line === "")
+			.map(line => line.slice(10))
+			.join("\n")
+	}
+
+	it.each([
+		["Check whether Google Play already holds this build", "android-store/android.json", '{"versionCode":420,"certificateSha256":"x"}'],
+		["Check whether TestFlight already holds this build", "ios-store/ios.json", '{"buildNumber":"88"}']
+	])("%s fails the job when the store check fails, never skipping the upload", (name, file, json) => {
+		const root = mkdtempSync(path.join(tmpdir(), "store-check-"))
+
+		try {
+			const bin = path.join(root, "bin")
+			const output = path.join(root, "output")
+
+			spawnSync("mkdir", ["-p", bin, path.join(root, "release", "android-store"), path.join(root, "release", "ios-store")])
+			writeFileSync(path.join(root, "release", file), json)
+			writeFileSync(path.join(root, "release", "android-store", "app-release.aab"), "aab")
+			// node: the real one for -p, a failing store check for storeHasBuild.ts.
+			writeFileSync(
+				path.join(bin, "node"),
+				`#!/usr/bin/env bash\ncase "$*" in *storeHasBuild.ts*) echo "::error::store said 401" >&2; exit 1 ;; esac\nexec "${process.execPath}" "$@"\n`
+			)
+			chmodSync(path.join(bin, "node"), 0o755)
+			writeFileSync(output, "")
+
+			const result = spawnSync("bash", ["-e", "-c", script(name)], {
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+					RUNNER_TEMP: root,
+					GITHUB_OUTPUT: output,
+					GITHUB_REF_NAME: "filen-mobile@4.0.20"
+				}
+			})
+
+			expect(result.status).not.toBe(0)
+			expect(readFileSync(output, "utf8")).not.toMatch(/uploaded=(?:false)?\n?$/)
+		} finally {
+			rmSync(root, { recursive: true, force: true })
+		}
+	})
+
+	it("passes Play the AAB's sha256 so only this exact build counts as uploaded", () => {
+		expect(script("Check whether Google Play already holds this build")).toContain("app-release.aab")
+		expect(script("Check whether Google Play already holds this build")).toMatch(
+			/storeHasBuild\.ts play io\.filen\.app "\$\{code\}" "\$\{aab\}"/
+		)
+	})
+
+	it("reads aapt2's badging without a pipe that can fail on SIGPIPE, and refuses an unparsed versionCode", () => {
+		const { body } = step(text, "Describe the APK")
+
+		expect(body).not.toContain("| head")
+		expect(body).toContain('[ -n "${code}" ]')
+	})
+
+	it("downloads only the artifacts publish needs", () => {
+		const { body } = step(text, "Download the builds")
+
+		expect(body).toContain("pattern: '{release-android,android-store,release-ios,ios-store}'")
+		expect(body).toContain("merge-multiple: false")
+	})
+
+	it("keeps the build-time key out of the publish job and the GitHub token out of third-party actions", () => {
+		expect(text.slice(0, text.indexOf("\njobs:\n"))).not.toContain("EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY")
+		expect(job(text, "android")).toContain(
+			"EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}"
+		)
+		expect(job(text, "ios")).toContain(
+			"EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY: ${{ secrets.SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY }}"
+		)
+		expect(job(text, "publish")).not.toContain("EXPO_PUBLIC_SECURE_STORE_UNSECURE_FALLBACK_ENCRYPTION_KEY")
+
+		for (const { name, body } of steps(job(text, "publish"))) {
+			expect(body.includes("GH_TOKEN"), name).toBe(/\bgh release\b/.test(body))
+		}
 	})
 })

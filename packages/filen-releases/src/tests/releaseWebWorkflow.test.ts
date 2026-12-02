@@ -32,4 +32,8 @@ describe("release-web.yml", () => {
 		expect(step(text, "Deploy").body).toContain("secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN")
 		expect(job(text, "archive")).not.toContain("CLOUDFLARE_WORKERS_DEPLOY_TOKEN")
 	})
+
+	it("keeps the deployed build as long as the mobile builds, so a failed archive can be re-run later", () => {
+		expect(step(text, "Upload the deployed build").body).toContain("retention-days: 90")
+	})
 })
