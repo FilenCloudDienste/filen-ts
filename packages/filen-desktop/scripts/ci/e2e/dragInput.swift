@@ -8,6 +8,9 @@
 //                           when it is smaller, for this login session; what it was, the modes, what it is
 //   dragInput run "<steps>" m X Y (a move; a drag while the button is down), d, h (the button is still held from the
 //                           last run), u, k esc, s MS; separated by ";"
+//   dragInput covers PID X Y the on-screen windows over global point X,Y in front of process PID's window there
+//                           (front to back), whether PID has a window there, and the running sudo-prompt applets
+//                           ("<name> Password Prompt"), which leave an administrator prompt behind
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -129,8 +132,35 @@ do {
 			ran["escapeTo"] = escapeTo
 		}
 		emit(ran)
+	case "covers":
+		guard argv.count == 4, let pid = Int(argv[1]), let x = Double(argv[2]), let y = Double(argv[3]) else { throw Failure(description: "covers PID X Y") }
+		let point = CGPoint(x: x, y: y)
+		let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+		var covers: [[String: Any]] = []
+		var app = false
+		for window in windows {
+			guard let raw = window[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: raw), bounds.contains(point) else { continue }
+			let owner = (window[kCGWindowOwnerPID as String] as? Int) ?? 0
+			if owner == pid {
+				app = true
+				break
+			}
+			if ((window[kCGWindowAlpha as String] as? Double) ?? 1) == 0 {
+				continue
+			}
+			covers.append([
+				"pid": owner,
+				"owner": (window[kCGWindowOwnerName as String] as? String) ?? "",
+				"layer": (window[kCGWindowLayer as String] as? Int) ?? 0,
+				"bounds": "\(Int(bounds.origin.x)),\(Int(bounds.origin.y)) \(Int(bounds.width))x\(Int(bounds.height))"
+			])
+		}
+		let prompts = NSWorkspace.shared.runningApplications
+			.filter { ($0.localizedName ?? "").hasSuffix(" Password Prompt") }
+			.map { ["pid": Int($0.processIdentifier), "name": $0.localizedName ?? ""] as [String: Any] }
+		emit(["app": app, "covers": covers, "prompts": prompts])
 	default:
-		throw Failure(description: "usage: dragInput access | screen | run \"<steps>\"")
+		throw Failure(description: "usage: dragInput access | screen | raise W H | run \"<steps>\" | covers PID X Y")
 	}
 } catch {
 	FileHandle.standardError.write("dragInput: \(error)\n".data(using: .utf8) ?? Data())

@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest"
-import { dropPoint, durationMs, encodeSteps, FRAME_MS, gesture, sideBySide, toScreen, xdotoolArgs } from "../../scripts/ci/e2e/dragInput.ts"
+import {
+	dropPoint,
+	durationMs,
+	encodeSteps,
+	FRAME_MS,
+	gesture,
+	macCovers,
+	promptPids,
+	sideBySide,
+	toScreen,
+	xdotoolArgs
+} from "../../scripts/ci/e2e/dragInput.ts"
 
 // Chain D's real input (scripts/ci/e2e/dragInput.ts): the gestures every OS helper replays, and where the windows go.
 describe("drag gestures", () => {
@@ -70,5 +81,39 @@ describe("drag window layout", () => {
 	it("keeps the app at its minimum width and refuses a screen too narrow for both", () => {
 		expect(sideBySide({ x: 0, y: 0, width: 1280, height: 1000 }, 800, { top: 0, bottom: 0 })?.app.width).toBe(800)
 		expect(sideBySide({ x: 0, y: 0, width: 1024, height: 768 }, 800, { top: 0, bottom: 0 })).toBeNull()
+	})
+})
+
+// macOS uncover (scripts/ci/e2e/dragDesktop.ts): what `dragInput covers` reads, and which processes it ends.
+describe("macOS covers", () => {
+	const read = (fields: object) => macCovers(JSON.stringify({ app: true, covers: [], prompts: [], ...fields }))
+
+	it("ignores the Dock's and the menu bar's full-screen windows", () => {
+		const covers = read({ covers: [{ pid: 682, owner: "Dock", layer: 20, bounds: "0,0 1920x1080" }] })
+
+		expect(covers.covers).toEqual([])
+		expect(promptPids(covers)).toEqual([])
+	})
+
+	it("ends sudo-prompt's applets first, then SecurityAgent over the app, each once", () => {
+		const covers = read({
+			covers: [
+				{ pid: 900, owner: "SecurityAgent", layer: 1000, bounds: "382,155 260x310" },
+				{ pid: 901, owner: "Finder", layer: 0, bounds: "1030,60 882x819" }
+			],
+			prompts: [
+				{ pid: 700, name: "Filen Password Prompt" },
+				{ pid: 701, name: "Filen Password Prompt" }
+			]
+		})
+
+		expect(promptPids(covers)).toEqual([700, 701, 900])
+	})
+
+	it("names but never ends another app's window", () => {
+		const covers = read({ covers: [{ pid: 901, owner: "Finder", layer: 0, bounds: "1030,60 882x819" }] })
+
+		expect(covers.covers).toHaveLength(1)
+		expect(promptPids(covers)).toEqual([])
 	})
 })

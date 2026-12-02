@@ -5,7 +5,17 @@ import { fileURLToPath } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type BoundedResult, errorMessage, fail, powershellBounded, psQuote, runBounded, waitFor } from "../support.ts"
 import type { Platform } from "../targets.ts"
-import { durationMs, encodeSteps, type Point, type Primitive, type Rect, xdotoolArgs } from "./dragInput.ts"
+import {
+	durationMs,
+	encodeSteps,
+	type MacCovers,
+	macCovers,
+	type Point,
+	type Primitive,
+	promptPids,
+	type Rect,
+	xdotoolArgs
+} from "./dragInput.ts"
 
 // Chain D's desktop on each OS (scripts/ci/e2e/chains/dragOut.ts): the file manager a drop lands in, both windows
 // placed side by side, the app brought to the front, and real pointer input (dragInput.ts plans it). Every tool runs
@@ -48,7 +58,8 @@ export interface DragDesktop {
 	// What is under the pointer now, for the findings (Windows: the root window's class and process).
 	underPointer(): Promise<string>
 	// Whatever covers the app's window (process `pid`) at `at` ended, so input there reaches the app: what it did; null
-	// where nothing is checked. Fails when the cover stays (Windows: a first-logon screen over the whole desktop).
+	// where nothing is checked. Fails when the cover stays (Windows: a first-logon screen over the whole desktop; macOS:
+	// an administrator prompt).
 	uncover(pid: number, at: Point): Promise<string | null>
 	stop(): Promise<void>
 }
@@ -552,9 +563,40 @@ function macDesktop(work: string): DragDesktop {
 			)
 		},
 		underPointer: async () => "not read on macOS",
-		uncover: async () => null,
+		// An administrator prompt over the app takes every press there: 3.0.47's network drive (chain older, earlier in
+		// the same job) leaves @vscode/sudo-prompt's applet waiting on one (scripts/ci/e2e/chains/older.ts
+		// FUSE_T_PROMPT_ISSUE). The applets and the prompt's SecurityAgent are ended; anything else over the app is
+		// named, not ended.
+		async uncover(pid, at) {
+			const read = async (): Promise<MacCovers> =>
+				macCovers(await helper("read what covers the app's window", ["covers", String(pid), String(at.x), String(at.y)]))
+			const before = await read()
+			const prompts = promptPids(before)
+
+			if (prompts.length === 0) {
+				return before.covers.length === 0 ? "nothing over the app" : `over the app: ${describeCovers(before.covers)}`
+			}
+
+			for (const prompt of prompts) {
+				await runBounded("kill", ["-9", String(prompt)], TOOL_TIMEOUT_MS)
+			}
+
+			const after = await waitFor("the administrator prompt to end", 15_000, async () => {
+				const now = await read()
+
+				return promptPids(now).length === 0 ? now : null
+			}).catch(async (error: unknown) => fail(`${errorMessage(error)}: ${describeCovers((await read()).covers)}`))
+
+			return `ended an administrator prompt over the app (${describeCovers(before.covers)}; applets ${before.prompts.map(prompt => `${prompt.name} ${String(prompt.pid)}`).join(", ") || "none"}); now ${after.covers.length === 0 ? "nothing over the app" : describeCovers(after.covers)}`
+		},
 		stop: closeTarget
 	}
+}
+
+function describeCovers(covers: MacCovers["covers"]): string {
+	return (
+		covers.map(cover => `${cover.owner} ${String(cover.pid)} layer ${String(cover.layer)} at ${cover.bounds}`).join(", ") || "no window"
+	)
 }
 
 // ---- Linux

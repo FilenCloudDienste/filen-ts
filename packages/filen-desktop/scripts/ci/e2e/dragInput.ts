@@ -217,3 +217,30 @@ export function sideBySide(screen: Rect, appMin: number, insets: { top: number; 
 export function dropPoint(target: Rect): Point {
 	return whole({ x: target.x + target.width * 0.68, y: target.y + target.height * 0.74 })
 }
+
+// What `dragInput covers` reads: the windows over a point in front of the app's, and sudo-prompt's applets.
+export interface MacCovers {
+	app: boolean
+	covers: { pid: number; owner: string; layer: number; bounds: string }[]
+	prompts: { pid: number; name: string }[]
+}
+
+// The Dock and the menu bar's owners keep full-screen windows that take no presses.
+const PASSIVE_OWNERS = new Set(["Dock", "Window Server", "SystemUIServer", "Control Center"])
+
+export function macCovers(text: string): MacCovers {
+	const parsed = JSON.parse(text) as Partial<MacCovers>
+
+	return {
+		app: parsed.app === true,
+		covers: (parsed.covers ?? []).filter(cover => !PASSIVE_OWNERS.has(cover.owner)),
+		prompts: parsed.prompts ?? []
+	}
+}
+
+// The processes to end: sudo-prompt's applets, and SecurityAgent where its prompt is over the app.
+export function promptPids(read: MacCovers): number[] {
+	const agents = read.covers.filter(cover => cover.owner === "SecurityAgent").map(cover => cover.pid)
+
+	return [...new Set([...read.prompts.map(prompt => prompt.pid), ...agents])]
+}
