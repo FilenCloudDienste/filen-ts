@@ -3,12 +3,15 @@ import { createSign } from "node:crypto"
 // Whether a store already holds a build, so a re-run of a release skips an upload the store would refuse as a duplicate
 // while any other store failure still fails the run. Plain Node, no node_modules.
 //
-//   node scripts/storeHasBuild.ts play <package> <versionCode>
+//   node scripts/storeHasBuild.ts play <package> <versionCode> <sha256 of the AAB>
 //     GOOGLE_SERVICE_ACCOUNT_JSON: the Play Developer API service account.
 //   node scripts/storeHasBuild.ts testflight <bundleId> <version> <buildNumber>
 //     APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_API_KEY_ISSUER_ID, APP_STORE_CONNECT_API_KEY (the .p8 text).
 //
-// Prints true or false; any API error exits 1 with an ::error:: line.
+// Prints true or false; any API error exits 1 with an ::error:: line. Play answers true only for this exact AAB (its
+// sha256) and refuses a different build under the same versionCode. App Store Connect exposes no build hash: a
+// TestFlight build with this version and build number counts as this build; a different one would already be refused
+// by the R2 and GitHub release checks that follow, which compare this run's bytes.
 
 interface Clock {
 	fetch?: typeof fetch
@@ -42,9 +45,14 @@ function field(value: unknown, key: string): unknown {
 }
 
 export async function playHasVersionCode(
-	options: { packageName: string; versionCode: number; serviceAccount: { client_email: string; private_key: string } } & Clock
+	options: {
+		packageName: string
+		versionCode: number
+		sha256: string
+		serviceAccount: { client_email: string; private_key: string }
+	} & Clock
 ): Promise<boolean> {
-	const { packageName, versionCode, serviceAccount, fetch: request = fetch, now = Date.now } = options
+	const { packageName, versionCode, sha256, serviceAccount, fetch: request = fetch, now = Date.now } = options
 	const iat = Math.floor(now() / 1000)
 	const assertion = jwt(
 		{ alg: "RS256", typ: "JWT" },
@@ -81,18 +89,34 @@ export async function playHasVersionCode(
 		throw new Error("Play edit: no id")
 	}
 
+	let bundles: unknown
+
 	try {
-		const bundles = field(await json(await request(`${edits}/${edit}/bundles`, { headers }), "Play bundles"), "bundles") ?? []
-
-		if (!Array.isArray(bundles)) {
-			throw new Error("Play bundles: not a list")
-		}
-
-		return bundles.some(bundle => field(bundle, "versionCode") === versionCode)
+		bundles = field(await json(await request(`${edits}/${edit}/bundles`, { headers }), "Play bundles"), "bundles") ?? []
 	} finally {
-		// The edit is only read; discarding it leaves the Console as it was.
-		await json(await request(`${edits}/${edit}`, { method: "DELETE", headers }), "Play edit delete")
+		// The edit is only read and expires on its own: a failed discard is reported, never the answer.
+		const discarded = await request(`${edits}/${edit}`, { method: "DELETE", headers }).catch((error: unknown) => error)
+
+		if (!(discarded instanceof Response) || !discarded.ok) {
+			process.stderr.write(`::warning::could not discard the read-only Play edit ${edit}\n`)
+		}
 	}
+
+	if (!Array.isArray(bundles)) {
+		throw new Error("Play bundles: not a list")
+	}
+
+	const same = bundles.filter(bundle => field(bundle, "versionCode") === versionCode)
+
+	if (same.length === 0) {
+		return false
+	}
+
+	if (same.some(bundle => field(bundle, "sha256") === sha256)) {
+		return true
+	}
+
+	throw new Error(`Play already holds versionCode ${versionCode} from a different build (sha256 ${String(field(same[0], "sha256"))})`)
 }
 
 export async function testFlightHasBuild(
@@ -100,18 +124,24 @@ export async function testFlightHasBuild(
 ): Promise<boolean> {
 	const { bundleId, version, buildNumber, keyId, issuerId, privateKey, fetch: request = fetch, now = Date.now } = options
 	const iat = Math.floor(now() / 1000)
-	const token = jwt({ alg: "ES256", kid: keyId, typ: "JWT" }, { iss: issuerId, iat, exp: iat + 1200, aud: "appstoreconnect-v1" }, data =>
+	const token = jwt({ alg: "ES256", kid: keyId, typ: "JWT" }, { iss: issuerId, iat, exp: iat + 600, aud: "appstoreconnect-v1" }, data =>
 		createSign("SHA256").update(data).sign({ key: privateKey, dsaEncoding: "ieee-p1363" })
 	)
 	const headers = { Authorization: `Bearer ${token}` }
+	// The filter is not documented as exact: the app is the one whose bundle ID is this one.
 	const apps = field(
 		await json(
-			await request(`${ASC_API}/apps?${new URLSearchParams({ "filter[bundleId]": bundleId, limit: "1" })}`, { headers }),
+			await request(`${ASC_API}/apps?${new URLSearchParams({ "filter[bundleId]": bundleId })}`, { headers }),
 			"App Store Connect apps"
 		),
 		"data"
 	)
-	const app = Array.isArray(apps) ? field(apps[0], "id") : undefined
+	const app = Array.isArray(apps)
+		? field(
+				apps.find(candidate => field(field(candidate, "attributes"), "bundleId") === bundleId),
+				"id"
+			)
+		: undefined
 
 	if (typeof app !== "string") {
 		throw new Error(`App Store Connect has no app ${bundleId}`)
@@ -141,8 +171,8 @@ function required(name: string): string {
 async function main(args: string[]): Promise<boolean> {
 	const [store, ...rest] = args
 
-	if (store === "play" && rest.length === 2) {
-		const [packageName = "", code = ""] = rest
+	if (store === "play" && rest.length === 3) {
+		const [packageName = "", code = "", sha256 = ""] = rest
 		const versionCode = Number(code)
 
 		if (!Number.isSafeInteger(versionCode) || versionCode < 1) {
@@ -157,7 +187,16 @@ async function main(args: string[]): Promise<boolean> {
 			throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON has no client_email and private_key")
 		}
 
-		return playHasVersionCode({ packageName, versionCode, serviceAccount: { client_email: clientEmail, private_key: privateKey } })
+		if (!/^[0-9a-f]{64}$/.test(sha256)) {
+			throw new Error(`invalid sha256 ${JSON.stringify(sha256)}`)
+		}
+
+		return playHasVersionCode({
+			packageName,
+			versionCode,
+			sha256,
+			serviceAccount: { client_email: clientEmail, private_key: privateKey }
+		})
 	}
 
 	if (store === "testflight" && rest.length === 3) {
@@ -173,7 +212,9 @@ async function main(args: string[]): Promise<boolean> {
 		})
 	}
 
-	throw new Error("usage: node scripts/storeHasBuild.ts play <package> <versionCode> | testflight <bundleId> <version> <buildNumber>")
+	throw new Error(
+		"usage: node scripts/storeHasBuild.ts play <package> <versionCode> <sha256> | testflight <bundleId> <version> <buildNumber>"
+	)
 }
 
 if (import.meta.main) {

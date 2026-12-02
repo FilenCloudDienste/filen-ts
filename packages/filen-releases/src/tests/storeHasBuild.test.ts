@@ -44,23 +44,45 @@ describe("playHasVersionCode", () => {
 		private_key: privateKey.export({ type: "pkcs8", format: "pem" }).toString()
 	}
 	const base = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/io.filen.app/edits"
+	const aab = "aa".repeat(32)
+	const other = "bb".repeat(32)
 
-	function play(bundles: unknown[]): { fetch: typeof fetch; calls: Call[] } {
+	function play(bundles: unknown[], discard = 204): { fetch: typeof fetch; calls: Call[] } {
 		return fakeFetch(call => {
 			if (call.url === "https://oauth2.googleapis.com/token") return { json: { access_token: "token" } }
 			if (call.url === base && call.method === "POST") return { json: { id: "edit1" } }
 			if (call.url === `${base}/edit1/bundles`) return { json: { bundles } }
-			if (call.url === `${base}/edit1` && call.method === "DELETE") return { status: 204, json: {} }
+			if (call.url === `${base}/edit1` && call.method === "DELETE") return { status: discard, json: {} }
 
 			return { status: 500 }
 		})
 	}
 
-	it("finds an uploaded versionCode and discards its edit", async () => {
-		const { fetch, calls } = play([{ versionCode: 419 }, { versionCode: 420 }])
+	function check(bundles: unknown[], versionCode = 420, discard = 204): Promise<boolean> {
+		return playHasVersionCode({
+			packageName: "io.filen.app",
+			versionCode,
+			sha256: aab,
+			serviceAccount,
+			fetch: play(bundles, discard).fetch
+		})
+	}
+
+	it("finds this exact build by versionCode and sha256, and discards its edit", async () => {
+		const { fetch, calls } = play([
+			{ versionCode: 419, sha256: other },
+			{ versionCode: 420, sha256: aab }
+		])
 
 		expect(
-			await playHasVersionCode({ packageName: "io.filen.app", versionCode: 420, serviceAccount, fetch, now: () => 1_000_000 })
+			await playHasVersionCode({
+				packageName: "io.filen.app",
+				versionCode: 420,
+				sha256: aab,
+				serviceAccount,
+				fetch,
+				now: () => 1_000_000
+			})
 		).toBe(true)
 		expect(calls.at(-1)?.method).toBe("DELETE")
 		expect(calls.slice(1).every(call => call.auth === "Bearer token")).toBe(true)
@@ -80,23 +102,24 @@ describe("playHasVersionCode", () => {
 	})
 
 	it("answers false when the versionCode is not uploaded, including no bundles at all", async () => {
-		expect(
-			await playHasVersionCode({
-				packageName: "io.filen.app",
-				versionCode: 421,
-				serviceAccount,
-				fetch: play([{ versionCode: 420 }]).fetch
-			})
-		).toBe(false)
-		expect(await playHasVersionCode({ packageName: "io.filen.app", versionCode: 421, serviceAccount, fetch: play([]).fetch })).toBe(
-			false
-		)
+		expect(await check([{ versionCode: 420, sha256: aab }], 421)).toBe(false)
+		expect(await check([], 421)).toBe(false)
+	})
+
+	it("refuses a different build under the same versionCode", async () => {
+		await expect(check([{ versionCode: 420, sha256: other }])).rejects.toThrow(/different build/)
+	})
+
+	it("keeps the answer when discarding the read-only edit fails", async () => {
+		expect(await check([{ versionCode: 420, sha256: aab }], 420, 500)).toBe(true)
 	})
 
 	it("throws on an API error instead of answering", async () => {
 		const { fetch } = fakeFetch(() => ({ status: 403, json: { error: "denied" } }))
 
-		await expect(playHasVersionCode({ packageName: "io.filen.app", versionCode: 420, serviceAccount, fetch })).rejects.toThrow(/403/)
+		await expect(
+			playHasVersionCode({ packageName: "io.filen.app", versionCode: 420, sha256: aab, serviceAccount, fetch })
+		).rejects.toThrow(/403/)
 	})
 })
 
@@ -107,7 +130,16 @@ describe("testFlightHasBuild", () => {
 
 	function asc(builds: unknown[]): { fetch: typeof fetch; calls: Call[] } {
 		return fakeFetch(call => {
-			if (call.url === `${api}/apps?filter%5BbundleId%5D=io.filen.app&limit=1`) return { json: { data: [{ id: "app1" }] } }
+			if (call.url === `${api}/apps?filter%5BbundleId%5D=io.filen.app`) {
+				return {
+					json: {
+						data: [
+							{ id: "widget", attributes: { bundleId: "io.filen.app.widget" } },
+							{ id: "app1", attributes: { bundleId: "io.filen.app" } }
+						]
+					}
+				}
+			}
 			if (
 				call.url ===
 				`${api}/builds?filter%5Bapp%5D=app1&filter%5Bversion%5D=88&filter%5BpreReleaseVersion.version%5D=4.0.20&limit=1`
@@ -136,7 +168,7 @@ describe("testFlightHasBuild", () => {
 		const { header, payload, signed, signature } = jwtParts((calls[0]?.auth ?? "").replace("Bearer ", ""))
 
 		expect(header).toEqual({ alg: "ES256", kid: "KEY123", typ: "JWT" })
-		expect(payload).toEqual({ iss: "issuer-uuid", iat: 1000, exp: 2200, aud: "appstoreconnect-v1" })
+		expect(payload).toEqual({ iss: "issuer-uuid", iat: 1000, exp: 1600, aud: "appstoreconnect-v1" })
 		expect(createVerify("SHA256").update(signed).verify({ key: publicKey, dsaEncoding: "ieee-p1363" }, signature)).toBe(true)
 	})
 
