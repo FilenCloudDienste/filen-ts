@@ -2147,7 +2147,18 @@ function applyBadge(): void {
 	mainWindow?.setOverlayIcon(badgeCount > 0 ? badgeDot : null, badgeCount > 0 ? shellPlural("shellBadgeUnread", badgeCount) : "")
 }
 
+// The main window as a log line says it: none, or visible, minimized or hidden.
+function windowState(window: BrowserWindow | null): string {
+	if (window === null) {
+		return "none"
+	}
+
+	return window.isMinimized() ? "minimized" : window.isVisible() ? "visible" : "hidden"
+}
+
 function createWindow(): void {
+	info("window: creating")
+
 	// From memory: a window recreated after the idle destroy reads no file.
 	const saved = windowStates?.current() ?? null
 	const placement = placeWindow(
@@ -2273,6 +2284,19 @@ function createWindow(): void {
 		recovering = false
 	})
 
+	// The page's own load failing, and the renderer hanging: no URL logged, as it can name a drive item.
+	window.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => {
+		if (isMainFrame) {
+			warn(`page load failed: ${String(code)} ${description}`)
+		}
+	})
+	window.on("unresponsive", () => {
+		warn("window: unresponsive")
+	})
+	window.on("responsive", () => {
+		info("window: responsive again")
+	})
+
 	window.webContents.on("render-process-gone", (_event, details) => {
 		resetPageState()
 		assistantService.pageGone(contentsId)
@@ -2280,12 +2304,16 @@ function createWindow(): void {
 		foregroundRendering.pageGone(contentsId)
 
 		const action = rendererGoneAction(details.reason, window.isVisible(), recovering)
+		const gone = `renderer gone: ${details.reason} (exit code ${String(details.exitCode)}); ${action}`
 
+		// A clean exit (the window closed) is no warning.
 		if (action === "ignore") {
+			info(gone)
+
 			return
 		}
 
-		warn(`renderer gone: ${details.reason}`)
+		warn(gone)
 
 		if (action === "reload") {
 			recovering = true
@@ -2865,7 +2893,12 @@ if (!instanceLock.held) {
 	// A quitting app opens no window: the updater's relaunch asks for the lock while this one stops its native host.
 	// Its argv may differ from what it was started with; a File Explorer command comes in its additional data.
 	app.on("second-instance", (_event, _argv, _workingDirectory, additionalData) => {
-		onSecondInstance({ platform: PLATFORM, quitting, additionalData, explorer: explorerCommands, showWindow })
+		// Read before the decision, which may create the window. Never the additional data: it carries a path.
+		const state = `started ${String(started)}, shutting down ${String(shuttingDown)}, window ${windowState(mainWindow)}`
+
+		info(
+			`second-instance: ${onSecondInstance({ platform: PLATFORM, quitting, additionalData, explorer: explorerCommands, showWindow })} (${state})`
+		)
 	})
 
 	if (launchCommand !== null) {

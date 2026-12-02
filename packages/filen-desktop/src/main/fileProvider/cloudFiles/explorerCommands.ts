@@ -84,6 +84,9 @@ export function explorerStartsHidden(command: ExplorerCommand | null): boolean {
 	return command?.action === "web"
 }
 
+// What a second instance led to, for the log.
+export type SecondInstanceDecision = "ignored (quitting)" | "explorer command" | "show"
+
 // Another instance was started: a quitting app does nothing; on Windows a File Explorer command it carried is run
 // instead of showing the window; otherwise the window shows. Its argv is not looked at.
 export function onSecondInstance(context: {
@@ -93,16 +96,18 @@ export function onSecondInstance(context: {
 	// null where the app offers no File Explorer commands.
 	explorer: { fromSecondInstance(additionalData: unknown): boolean } | null
 	showWindow(): void
-}): void {
+}): SecondInstanceDecision {
 	if (context.quitting) {
-		return
+		return "ignored (quitting)"
 	}
 
 	if (context.platform === "win32" && context.explorer?.fromSecondInstance(context.additionalData) === true) {
-		return
+		return "explorer command"
 	}
 
 	context.showWindow()
+
+	return "show"
 }
 
 // Whether `target` lies in `root` or is the root, as spelled: on a drive letter with backslashes, no `.` or `..`

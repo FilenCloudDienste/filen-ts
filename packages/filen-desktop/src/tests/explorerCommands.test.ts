@@ -224,7 +224,9 @@ describe("the single-instance lock and a second instance", () => {
 			explorer,
 			showWindow
 		})
-		onSecondInstance({ platform: "darwin", quitting: false, additionalData: undefined, explorer: null, showWindow })
+		expect(onSecondInstance({ platform: "darwin", quitting: false, additionalData: undefined, explorer: null, showWindow })).toBe(
+			"show"
+		)
 
 		expect(showWindow).toHaveBeenCalledTimes(2)
 		expect(explorer.fromSecondInstance).not.toHaveBeenCalled()
@@ -235,7 +237,7 @@ describe("the single-instance lock and a second instance", () => {
 		const showWindow = vi.fn()
 
 		for (const platform of ["darwin", "win32"] as const) {
-			onSecondInstance({ platform, quitting: true, additionalData: {}, explorer, showWindow })
+			expect(onSecondInstance({ platform, quitting: true, additionalData: {}, explorer, showWindow })).toBe("ignored (quitting)")
 		}
 
 		expect(showWindow).not.toHaveBeenCalled()
@@ -254,10 +256,12 @@ describe("the single-instance lock and a second instance", () => {
 		const showWindow = vi.fn()
 		const data = { explorerCommand: { action: "web", path: ROOT } }
 
-		onSecondInstance({ platform: "win32", quitting: false, additionalData: data, explorer, showWindow })
+		expect(onSecondInstance({ platform: "win32", quitting: false, additionalData: data, explorer, showWindow })).toBe(
+			"explorer command"
+		)
 		expect(showWindow).not.toHaveBeenCalled()
 
-		onSecondInstance({ platform: "win32", quitting: false, additionalData: {}, explorer, showWindow })
+		expect(onSecondInstance({ platform: "win32", quitting: false, additionalData: {}, explorer, showWindow })).toBe("show")
 		expect(showWindow).toHaveBeenCalledTimes(1)
 		expect(taken).toEqual([data, {}])
 	})
