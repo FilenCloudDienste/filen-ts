@@ -4,7 +4,17 @@ import { parseArgs } from "node:util"
 // Relative, not @filen/releases: the plain-Node CI jobs that run this script have no node_modules to resolve a package from.
 import { compareStableVersions, MANIFEST_TOP_LINE, manifestLines, unquoteManifestScalar } from "../src/releaseFiles.ts"
 import { canonicalStagingPercentage, parseStagingPercentage } from "../src/stagingPercentage.ts"
-import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "../src/layout.ts"
+import {
+	isManifestName,
+	isStableVersion,
+	PRODUCT_ARTIFACT,
+	productUploadOrder,
+	serializeAndroidPointer,
+	serializePointer,
+	SUMS_OBJECT,
+	uploadOrder,
+	type Product
+} from "../src/layout.ts"
 
 // Plans a desktop release's R2 upload from the local release directory, before anything goes up.
 //
@@ -23,10 +33,16 @@ import { isManifestName, isStableVersion, serializePointer, uploadOrder } from "
 //     A stored version with no live pointer, or with an older one and --resume, is pointed at (exit 0).
 //     --manifests-only needs <version> live; --rollback a newer live version; --promote an older one or none.
 //
+//   node scripts/uploadPlan.ts product-files <android|ios-archive|web-archive> <dir> <version>
+//     As files, for a release without manifests: <dir> holds exactly SHA256SUMS, listing only the product's artifact,
+//     and the artifact.
+//   node scripts/uploadPlan.ts android-pointer <version> --meta <file> --live <file>
+//     The Android pointer to write last, from <file>'s {"versionCode","certificateSha256"}; 10 and 11 as above.
+//
 // Every refusal exits 1 with an ::error:: line.
 
 const usage =
-	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored] [--resume] | pointer <dir> <version> --live <file> --manifests-only | --rollback | --promote"
+	"usage: node scripts/uploadPlan.ts files <dir> <version> | pointer <dir> <version> --live <file> [--stored] [--resume] | pointer <dir> <version> --live <file> --manifests-only | --rollback | --promote | product-files <product> <dir> <version> | android-pointer <version> --meta <file> --live <file>"
 const ALREADY_LIVE = 10
 const OLDER_THAN_LIVE = 11
 const STORED_BEHIND_LIVE = 12
@@ -153,10 +169,107 @@ const { values, positionals } = attempt(() =>
 			resume: { type: "boolean", default: false },
 			"manifests-only": { type: "boolean", default: false },
 			rollback: { type: "boolean", default: false },
-			promote: { type: "boolean", default: false }
+			promote: { type: "boolean", default: false },
+			meta: { type: "string" }
 		}
 	})
 )
+
+const PRODUCTS: readonly Product[] = ["android", "ios-archive", "web-archive"]
+const SUMS_LINE = /^([0-9a-f]{64}) [ *](.+)$/
+const META_KEYS = ["certificateSha256", "versionCode"]
+
+// The sha256sum listing must name exactly the artifact, so the stored sums describe the stored version and nothing else.
+function checkProductSums(dir: string, artifact: string): void {
+	const lines = attempt(() => readFileSync(path.join(dir, SUMS_OBJECT), "utf8"))
+		.split("\n")
+		.filter(line => line !== "")
+	const names = lines.map(line => SUMS_LINE.exec(line)?.[2])
+
+	if (names.length !== 1 || names[0] !== artifact) {
+		fail(`${SUMS_OBJECT} must list exactly ${artifact} with its sha256; got ${JSON.stringify(lines)}`)
+	}
+}
+
+function androidMeta(file: string): { versionCode: number; certificateSha256: string } {
+	let json: unknown
+
+	try {
+		json = JSON.parse(attempt(() => readFileSync(file, "utf8")))
+	} catch {
+		fail(`${file} is not JSON`)
+	}
+
+	if (
+		typeof json !== "object" ||
+		json === null ||
+		Object.keys(json).sort().join() !== META_KEYS.join() ||
+		!("versionCode" in json) ||
+		!("certificateSha256" in json) ||
+		typeof json.versionCode !== "number" ||
+		typeof json.certificateSha256 !== "string"
+	) {
+		fail(`${file} must hold exactly {"versionCode", "certificateSha256"}`)
+	}
+
+	return { versionCode: json.versionCode, certificateSha256: json.certificateSha256 }
+}
+
+if (positionals[0] === "product-files" || positionals[0] === "android-pointer") {
+	const productCommand = positionals[0]
+
+	if (values.stored || values.resume || values["manifests-only"] || values.rollback || values.promote) {
+		fail(usage)
+	}
+
+	if (productCommand === "product-files") {
+		const [, product, productDir, productVersion, ...rest] = positionals
+		const known = PRODUCTS.find(candidate => candidate === product)
+
+		if (
+			known === undefined ||
+			!productDir ||
+			!productVersion ||
+			rest.length > 0 ||
+			values.live !== undefined ||
+			values.meta !== undefined
+		) {
+			fail(usage)
+		}
+
+		const plan = attempt(() => productUploadOrder(known, releaseFiles(productDir), productVersion))
+
+		checkProductSums(productDir, PRODUCT_ARTIFACT[known])
+		process.stdout.write(plan.map(({ file, key, contentType }) => `${file}\t${key}\t${contentType}\n`).join(""))
+	} else {
+		const [, productVersion, ...rest] = positionals
+
+		if (!productVersion || rest.length > 0 || values.live === undefined || values.meta === undefined) {
+			fail(usage)
+		}
+
+		const next = attempt(() => serializeAndroidPointer({ version: productVersion, ...androidMeta(values.meta ?? "") }))
+		const current = liveVersion(values.live)
+
+		if (current === productVersion) {
+			process.exit(ALREADY_LIVE)
+		}
+
+		// Builds of two tags can overlap, so an older tag may publish after a newer one: it must not take the pointer back.
+		if (current !== null && compareStableVersions(current, productVersion) > 0) {
+			process.exit(OLDER_THAN_LIVE)
+		}
+
+		process.stdout.write(next)
+	}
+
+	process.exit(0)
+}
+
+if (values.meta !== undefined) {
+	fail(usage)
+}
+
 const [command, dir, version, ...extra] = positionals
 
 if (!dir || !version || extra.length > 0) {
