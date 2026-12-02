@@ -66,8 +66,9 @@ describe("e2ePlan", () => {
 		const result = plan({ ...dispatch, platforms: "", profile: "", eventName: "schedule", signed: true, scenarios: "", spike: "" })
 
 		expect(result.profile).toBe("nightly")
-		// Each entry's job, and the second jobs of win-x64 (chains D and O) and the deb (chains K and D).
-		expect(result.tests).toHaveLength(12)
+		// Each entry's job, and the second jobs of win-x64 (chains D and O), mac-arm64 (chains D and O) and the deb
+		// (chains K and D).
+		expect(result.tests).toHaveLength(13)
 		expect(Object.fromEntries(result.builds.map(entry => [entry.os, entry.sign]))).toEqual({ windows: false, mac: true, linux: false })
 		expect(result.tests.filter(entry => entry.lane === "").every(entry => entry.previous && entry.legacy)).toBe(true)
 	})
@@ -136,6 +137,7 @@ describe("e2ePlan depth", () => {
 			"linux-arm64-deb@0",
 			"linux-arm64-AppImage@0",
 			"win-x64-nsis@0",
+			"mac-arm64-dmg@0",
 			"linux-x64-deb@0"
 		])
 		expect(nightly.session).toBe(true)
@@ -469,7 +471,7 @@ describe("e2ePlan sign-ins", () => {
 describe("e2ePlan chain D (drag-out)", () => {
 	const DRAG_ENTRIES = ["win-x64-nsis", "win-arm64-nsis", "mac-arm64-dmg", "linux-x64-deb", "linux-arm64-deb"]
 	// Passed there: in nightly and release runs. The rest stay in trial until they pass.
-	const READY_ENTRIES = ["win-x64-nsis", "linux-x64-deb", "linux-arm64-deb"]
+	const READY_ENTRIES = ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb", "linux-arm64-deb"]
 	const TRIAL_ENTRIES = DRAG_ENTRIES.filter(id => !READY_ENTRIES.includes(id))
 	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
 	const promoted = {
@@ -783,7 +785,7 @@ describe("e2ePlan job timeouts", () => {
 		expect(lanes(release)).toEqual([
 			"win-x64-nsis older-dragout-openinapp-update-flow",
 			"win-arm64-nsis update-flow",
-			"mac-arm64-dmg older-openinapp-update-flow",
+			"mac-arm64-dmg older-dragout-openinapp-update-flow",
 			"linux-x64-deb older-keyring-dragout",
 			"linux-x64-AppImage update-flow",
 			"linux-arm64-deb dragout"
@@ -791,23 +793,29 @@ describe("e2ePlan job timeouts", () => {
 		// A Wednesday night: chain K and the install-depth 3.0.47 update beside P and L on the deb, update-flow on macOS.
 		expect(lanes({ ...nightly, day: 6 })).toEqual([
 			"win-x64-nsis older-dragout-openinapp",
-			"mac-arm64-dmg openinapp-update-flow",
+			"mac-arm64-dmg dragout-openinapp-update-flow",
 			"linux-x64-deb older-keyring-dragout"
 		])
-		expect(lanes({ ...nightly, day: 0 })).toEqual(["win-x64-nsis dragout-openinapp-update-flow", "linux-x64-deb keyring-dragout"])
+		expect(lanes({ ...nightly, day: 0 })).toEqual([
+			"win-x64-nsis dragout-openinapp-update-flow",
+			"mac-arm64-dmg dragout-openinapp",
+			"linux-x64-deb keyring-dragout"
+		])
 		// The nights update-flow runs on Windows on Arm, macOS and the AppImage: alone, beside chain O, and alone.
 		expect(lanes({ ...nightly, day: 1 })).toEqual([
 			"win-x64-nsis dragout-openinapp",
 			"win-arm64-nsis update-flow",
+			"mac-arm64-dmg dragout-openinapp",
 			"linux-x64-deb keyring-dragout"
 		])
 		expect(lanes({ ...nightly, day: 2 })).toEqual([
 			"win-x64-nsis dragout-openinapp",
-			"mac-arm64-dmg openinapp-update-flow",
+			"mac-arm64-dmg dragout-openinapp-update-flow",
 			"linux-x64-deb keyring-dragout"
 		])
 		expect(lanes({ ...nightly, day: 3 })).toEqual([
 			"win-x64-nsis dragout-openinapp",
+			"mac-arm64-dmg dragout-openinapp",
 			"linux-x64-deb keyring-dragout",
 			"linux-x64-AppImage update-flow"
 		])
