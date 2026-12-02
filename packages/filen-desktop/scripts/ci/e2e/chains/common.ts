@@ -19,7 +19,7 @@ import { ACTIVITY_PER_PAIR } from "../../../../src/main/sync/activity.ts"
 import type { Target } from "../../targets.ts"
 import { APP_ORIGIN, desktop, desktopCall, signOut, within } from "../app.ts"
 import { listTargets } from "../cdp/inspector.ts"
-import { connectRenderer, type Renderer } from "../cdp/renderer.ts"
+import { connectRenderer, type Renderer, targetsNote } from "../cdp/renderer.ts"
 import { openCloud, runDir, type Cloud } from "../cloud.ts"
 import { driveWriteWaiting, LOCK_SERVER_TTL_MS, outputMark, outputSince, PASS_LOCK_MAX_HOLD_MS } from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
@@ -509,7 +509,8 @@ export interface Chain {
 	syncOverview(): Promise<DesktopSyncOverview>
 	mountsOverview(): Promise<DesktopMountsOverview>
 	// Launches 4.x with its debugging port and connects to its page; a launch that shows no page (startMinimized) gets a
-	// second instance, which shows the window. Returns whether it started hidden. `extra` reaches this launch only.
+	// second instance, which shows the window, sent once more when no page follows. Returns whether it started hidden.
+	// `extra` reaches this launch only.
 	connect(extra?: LaunchExtra): Promise<boolean>
 	// Asks 4.x's main processes to quit gracefully, failing on an unclean exit or a crash report: as the OS does
 	// (DesktopOs.requestQuit: a SIGTERM ends the app without asking), or with `by` "user" as a user's quit does
@@ -610,12 +611,15 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 
 			chain.launched = launched
 
-			const shown = await waitFor(
-				"a page or a hidden start",
-				HIDDEN_PROBE_MS,
-				async () => ((await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true ? true : null),
-				1000
-			).catch(() => false)
+			const pageWithin = (ms: number, what: string) =>
+				waitFor(
+					what,
+					ms,
+					async () =>
+						(await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true ? true : null,
+					1000
+				).catch(() => false)
+			const shown = await pageWithin(HIDDEN_PROBE_MS, "a page or a hidden start")
 
 			if (!shown) {
 				const exit = await exitWithin(launched, 0)
@@ -628,11 +632,22 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 				// runtime would extract to the running one's $TMPDIR/appimage_extracted_<digest> (same file, same digest) and
 				// delete it once its app hands over and exits, taking the running app's files (rclone among them) with it: it
 				// gets a TMPDIR of its own. The lock is found through userData, never TMPDIR.
-				target.launch(
-					target.format === "AppImage"
-						? { ...process.env, TMPDIR: mkdtempSync(path.join(work, "second-instance-")) }
-						: { ...process.env }
-				)
+				const secondInstance = () =>
+					target.launch(
+						target.format === "AppImage"
+							? { ...process.env, TMPDIR: mkdtempSync(path.join(work, "second-instance-")) }
+							: { ...process.env }
+					)
+
+				secondInstance()
+
+				// Sent once more when no page follows: main.log then tells whether either reached the running instance.
+				if (!(await pageWithin(HIDDEN_PROBE_MS, "a page after the second instance"))) {
+					console.log(
+						`${name}: no page ${String(HIDDEN_PROBE_MS / 1000)} s after the second instance; sending it again (targets: ${await targetsNote(launched.debugPort)})`
+					)
+					secondInstance()
+				}
 			}
 
 			chain.renderer = await connectRenderer(launched.debugPort, APP_ORIGIN, START_TIMEOUT_MS)

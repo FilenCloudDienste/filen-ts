@@ -1,5 +1,5 @@
 import type { Browser, Page } from "playwright-core"
-import { errorMessage, waitFor } from "../../support.ts"
+import { errorMessage, waitFor, WaitTimeout } from "../../support.ts"
 import { listTargets } from "./inspector.ts"
 
 // The app's page through playwright-core over --remote-debugging-port: the only way into 4.x, whose fuses remove
@@ -11,6 +11,15 @@ export interface Renderer {
 }
 
 const FIRST_CONNECT_MS = 60_000
+
+// What the debugging port lists now (type and URL of each target), for a failure's message.
+export async function targetsNote(port: number): Promise<string> {
+	const targets = await listTargets(port)
+
+	return targets === null
+		? "the debugging port does not answer"
+		: targets.map(target => `${target.type} ${target.url}`).join(", ") || "none"
+}
 
 // The first page whose URL starts with `origin` (filendesktop://bundle for 3.x, filen://app for 4.x).
 // The port opens some time after the launch; connectOverCDP does not wait for it, so the endpoint is polled first.
@@ -28,12 +37,11 @@ export async function connectRenderer(port: number, origin: string, timeoutMs: n
 	// Connecting takes seconds; one that stalls with the socket open (a target never answering the attach) is dropped
 	// once and tried again, the targets it saw logged.
 	const browser = await chromium.connectOverCDP(endpoint, { timeout: FIRST_CONNECT_MS }).catch(async (error: unknown) => {
-		const targets = (await listTargets(port))?.map(target => `${target.type} ${target.url}`) ?? []
-
-		console.log(`connectOverCDP stalled (${errorMessage(error).split("\n")[0] ?? ""}); targets: ${targets.join(", ") || "none"}; again`)
+		console.log(`connectOverCDP stalled (${errorMessage(error).split("\n")[0] ?? ""}); targets: ${await targetsNote(port)}; again`)
 
 		return chromium.connectOverCDP(endpoint, { timeout: timeoutMs })
 	})
+	// A timeout names what the port lists then: no window created reads apart from a page whose renderer stalled.
 	const page = await waitFor(
 		`a page at ${origin}`,
 		timeoutMs,
@@ -44,7 +52,13 @@ export async function connectRenderer(port: number, origin: string, timeoutMs: n
 				// 3.x on macOS also lists its launcher page, which goes away once the app's page is up.
 				.find(candidate => candidate.url().startsWith(origin) && !candidate.url().includes("launcher")) ?? null,
 		1000
-	)
+	).catch(async (error: unknown) => {
+		if (error instanceof WaitTimeout) {
+			throw new WaitTimeout(`${error.message}; targets: ${await targetsNote(port)}`)
+		}
+
+		throw error
+	})
 
 	return { browser, page }
 }
