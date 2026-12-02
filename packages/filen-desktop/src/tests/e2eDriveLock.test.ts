@@ -8,6 +8,7 @@ import {
 	DRIVE_WRITE,
 	driveWriteGrants,
 	driveWriteWaiting,
+	grantWindow,
 	type LockAnswer,
 	lockAnswerOf,
 	type LockPost,
@@ -18,15 +19,21 @@ import {
 	orphanedLease,
 	outputMark,
 	outputSince,
+	PASS_LOCK_MAX_HOLD_MS,
 	releaseStopped,
-	residualBackoff
+	residualBackoff,
+	withinGrantWindow
 } from "../../scripts/ci/e2e/driveLock.ts"
 import { LIVE_TIMEOUT_MS, LIVE_UPLOAD_MS } from "../../scripts/ci/e2e/chains/common.ts"
 import {
 	allOffline,
 	allWaiting,
 	backOnline,
+	CONVERGE_AFTER_GRANT_MS,
+	CONVERGE_MS,
+	convergeTiming,
 	converged,
+	grantNote,
 	offlineFailure,
 	P11_TURN,
 	P11_TURN_TIMING
@@ -445,7 +452,122 @@ describe("e2e drive-write in N's log", () => {
 	})
 
 	it("gives a live upload one foreign batch and an orphaned lease on top of the live window", () => {
-		expect(LIVE_UPLOAD_MS).toBeGreaterThanOrEqual(LIVE_TIMEOUT_MS + 60_000 + LOCK_SERVER_TTL_MS)
+		expect(LIVE_UPLOAD_MS).toBeGreaterThanOrEqual(LIVE_TIMEOUT_MS + PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS)
 		expect(DRIVE_LOCK_TIMING.capMs).toBeGreaterThan(LOCK_SERVER_TTL_MS)
+	})
+})
+
+describe("e2e drive-write grant window", () => {
+	// N's log lines as the native host writes them, at `offset` ms from `base`.
+	const at = (base: number, offset: number) => new Date(base + offset).toISOString().replace("Z", "000Z")
+	const grant = (base: number, offset: number, idle: string) =>
+		`native: ${at(base, offset)}  INFO acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: close time.busy=25.0µs time.idle=${idle}`
+	const running = (base: number, offset: number, ms: number) =>
+		`native: ${at(base, offset)}  WARN filen_sdk_rs::obs: operation still running op_target=filen_sdk_rs::sync::lock op_name="acquire_lock" op_fields= elapsed_ms=${String(ms)}`
+	const upload = (written: number, timeoutMs: number) => ({
+		since: written,
+		untilGrantMs: DRIVE_LOCK_TIMING.capMs,
+		windowMs: timeoutMs,
+		capMs: DRIVE_LOCK_TIMING.capMs
+	})
+
+	it("times a P14 edit from the pass that carried it, not the launch's pass that took the lock first", () => {
+		const written = Date.parse("2026-12-02T02:41:18.180Z")
+		// The launch's own pass took the lock 0.2 s after the edit without it; the edit's pass waited 86 s on another
+		// entry's batch, the watchdog reporting it 43.6 s in, and uploaded 4 s after its grant.
+		const launchGrant = grant(written, 200, "3.91ms")
+		const report = running(written, 44_130, 43_634)
+		const editGrant = grant(written, 86_680, "86.2s")
+
+		expect(grantWindow(launchGrant, upload(written, 60_000))).toEqual({ end: written + 60_200, grant: written + 200, waiting: false })
+		// The acquire still running keeps the window open to the cap, past the launch grant's 60 s.
+		expect(grantWindow([launchGrant, report].join("\n"), upload(written, 60_000))).toEqual({
+			end: written + DRIVE_LOCK_TIMING.capMs,
+			grant: written + 200,
+			waiting: true
+		})
+		// The later grant opens it again: the upload at 90.8 s is inside.
+		const window = grantWindow([launchGrant, report, editGrant].join("\n"), upload(written, 60_000))
+
+		expect(window).toEqual({ end: written + 146_680, grant: written + 86_680, waiting: false })
+		expect(written + 90_800).toBeLessThan(window.end)
+	})
+
+	it("fails a P14 edit with no grant within the cap and no acquire running, and counts no grant past the cap", () => {
+		const written = Date.parse("2026-12-02T02:41:18.180Z")
+
+		expect(grantWindow("", upload(written, 60_000))).toEqual({ end: written + DRIVE_LOCK_TIMING.capMs, grant: null, waiting: false })
+		expect(grantWindow(grant(written, DRIVE_LOCK_TIMING.capMs + 1, "151s"), upload(written, 60_000)).grant).toBeNull()
+		// An F4-sized window from a grant: the upload's own window, not the cap.
+		expect(grantWindow(grant(written, 1000, "1.0s"), upload(written, 5 * 60 * 1000)).end).toBe(written + 1000 + 5 * 60 * 1000)
+	})
+
+	it("waits out two consecutive foreign holds of about 65 s after a P11 lift, then converges from N's grant", () => {
+		const lifted = Date.parse("2026-12-02T03:04:50.000Z")
+		const report = running(lifted, 35_000, 34_745)
+		const nGrant = grant(lifted, 131_000, "130s")
+
+		// Before any report the window is the lift's 120 s.
+		expect(grantWindow("", convergeTiming(lifted))).toEqual({ end: lifted + CONVERGE_MS, grant: null, waiting: false })
+		// N's acquire still running at 120 s: open to the lock's cap.
+		expect(grantWindow(report, convergeTiming(lifted))).toEqual({
+			end: lifted + DRIVE_LOCK_TIMING.capMs,
+			grant: null,
+			waiting: true
+		})
+		expect(lifted + DRIVE_LOCK_TIMING.capMs).toBeGreaterThan(lifted + 131_000)
+
+		// Granted at 131 s: 60 s from then.
+		const window = grantWindow([report, nGrant].join("\n"), convergeTiming(lifted))
+
+		expect(window).toEqual({ end: lifted + 131_000 + CONVERGE_AFTER_GRANT_MS, grant: lifted + 131_000, waiting: false })
+		expect(grantNote(window, lifted)).toBe("N's latest drive-write 131.0 s after it")
+	})
+
+	it("never closes a P11 window before 120 s of the lift, and fails three chained holds past the cap", () => {
+		const lifted = Date.parse("2026-12-02T03:04:50.000Z")
+
+		expect(grantWindow(grant(lifted, 5000, "4.0s"), convergeTiming(lifted)).end).toBe(lifted + CONVERGE_MS)
+
+		const capped = grantWindow(running(lifted, 35_000, 34_000), convergeTiming(lifted))
+
+		expect(capped.end).toBe(lifted + DRIVE_LOCK_TIMING.capMs)
+		expect(grantNote(capped, lifted)).toBe("no drive-write grant seen, an acquire still running at the lock's cap")
+		// A grant past the cap (three ~65 s holds) does not count: the window had closed at the cap.
+		expect(grantWindow([running(lifted, 35_000, 34_000), grant(lifted, 196_000, "195s")].join("\n"), convergeTiming(lifted))).toEqual({
+			end: lifted + CONVERGE_MS,
+			grant: null,
+			waiting: false
+		})
+	})
+
+	it("stops polling once the window closes, and reads the output only once it could have", async () => {
+		let reads = 0
+		const output = () => {
+			reads++
+
+			return ""
+		}
+		const since = Date.now()
+		const missed = await withinGrantWindow(
+			output,
+			{ since, untilGrantMs: 40, windowMs: 1000, capMs: 1000 },
+			() => Promise.resolve(false),
+			5
+		)
+
+		expect(missed.at).toBeNull()
+		expect(missed.window).toEqual({ end: since + 40, grant: null, waiting: false })
+		expect(Date.now()).toBeGreaterThanOrEqual(since + 40)
+		expect(reads).toBeLessThanOrEqual(3)
+
+		const arrived = await withinGrantWindow(
+			() => "",
+			{ since: Date.now(), untilGrantMs: 40, windowMs: 1000, capMs: 1000 },
+			() => Promise.resolve(true),
+			5
+		)
+
+		expect(arrived.at).not.toBeNull()
 	})
 })

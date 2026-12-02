@@ -7,15 +7,19 @@ import type { Findings } from "../findings.ts"
 import {
 	acquireDriveLock,
 	type DriveLock,
+	DRIVE_LOCK_TIMING,
 	type DriveLockTiming,
 	driveWriteGrants,
+	type GrantTiming,
+	type GrantWindow,
 	LEASE_MARGIN_MS,
 	lockPost,
 	lockWaitNote,
 	orphanedLease,
 	outputMark,
 	outputSince,
-	releaseStopped
+	releaseStopped,
+	withinGrantWindow
 } from "../driveLock.ts"
 import {
 	appPids,
@@ -34,7 +38,7 @@ import { type Chain, LIVE_UPLOAD_MS } from "./common.ts"
 // drive-write lock (driveLock.ts) and has written outside the pairs while N was quit, so N's launch must relist and
 // every pair waits for the cloud; the block then must take every pair offline (none in error) within 30 s, not leave
 // it waiting for a listing that cannot come. The lock is released before the lift; every pair is back online (none
-// offline or in error) within 60 s of it, and converged (none waiting, no lastError) within 120 s. Holding the lock
+// offline or in error) within 60 s of it, and converged (none waiting, no lastError; convergeTiming). Holding the lock
 // costs no sign-in: it is the harness session's API key.
 //
 // drive-write covers the whole account, and every deep entry of a run (and of an overlapping nightly or dispatch)
@@ -43,7 +47,7 @@ import { type Chain, LIVE_UPLOAD_MS } from "./common.ts"
 // windows are 30-60 s, ever overlap a listing drop or each other; a short live-upload check outside P11 (L14, P4) takes
 // the same turn, so it never runs during another entry's drop, whose lost network leaves its lease for the server's
 // 60 s TTL. Other checks can still wait for drive-write: the lock has no queue, so the wait is a chain of other
-// clients' holds (each up to 60 s a batch, PASS_LOCK_MAX_HOLD, a launch's up to the harness's 150 s cap), bounded by
+// clients' holds (each up to 90 s a batch, PASS_LOCK_MAX_HOLD, a launch's up to the harness's 150 s cap), bounded by
 // time, not by a number of holds. The hold's wall-clock window is reported (info) so a timed failure in another entry
 // can be matched against it.
 
@@ -51,11 +55,77 @@ import { type Chain, LIVE_UPLOAD_MS } from "./common.ts"
 // on reconnect. The same for P11's other two sub-steps.
 export const RECOVER_MS = 60_000
 // Converged after the lift: N's next pass must take drive-write again, and the lock has no queue. Another entry's N (or
-// its 3.x and rclone writers) can win it first, and again at every handoff, since N retries only every 5 s; each hold
-// is a batch of up to 60 s (sdk-rs PASS_LOCK_MAX_HOLD). The window covers one such hold, not a chain of them: inside the
-// P11 turn no other entry drops its network, which is what leaves the longest waits. The same for P11's other two
-// sub-steps.
+// its 3.x and rclone writers, or an overlapping run's bulk uploads) can win it first, and again at every handoff, since
+// N retries only every 5 s; each hold is a batch of up to 90 s (sdk-rs PASS_LOCK_MAX_HOLD). So the window is timed from
+// N's grant (driveLock.ts grantWindow): CONVERGE_AFTER_GRANT_MS from N's latest drive-write after the lift, at least
+// CONVERGE_MS from the lift, and open to the lock's cap from the lift while N's acquire still runs. The same for P11's
+// other two sub-steps.
 export const CONVERGE_MS = RECOVER_MS + 60_000
+export const CONVERGE_AFTER_GRANT_MS = 60_000
+
+export function convergeTiming(lifted: number): GrantTiming {
+	return {
+		since: lifted,
+		untilGrantMs: CONVERGE_MS,
+		windowMs: CONVERGE_AFTER_GRANT_MS,
+		capMs: DRIVE_LOCK_TIMING.capMs,
+		minMs: CONVERGE_MS
+	}
+}
+
+// What a closed grant window saw, for a failure: N's latest drive-write after `since`, or none, and a wait still running.
+export function grantNote(window: GrantWindow, since: number): string {
+	const grant = window.grant === null ? "no drive-write grant seen" : `N's latest drive-write ${seconds(since, window.grant)} after it`
+
+	return `${grant}${window.waiting ? ", an acquire still running at the lock's cap" : ""}`
+}
+
+// Back online within RECOVER_MS of `lifted`, then converged with `done` true (`what`, when named, says what it waits
+// for) within the convergence window (convergeTiming; `output`: the chain's app output since before the lift); returns
+// the time from the lift to converged. `stalled` explains a pair not converged.
+export async function recover(
+	sampler: Sampler,
+	lifted: number,
+	output: () => string,
+	what: string,
+	done: () => Promise<boolean>,
+	stalled: (sample: Sample) => string
+): Promise<string> {
+	const online = await sampler.watch(Math.max(0, lifted + RECOVER_MS - Date.now()), backOnline)
+
+	if (online.hit === null) {
+		fail(`not back online within ${seconds(0, RECOVER_MS)} of the lift: ${describeSample(online.last)}`)
+	}
+
+	let last = online.hit
+	let first = true
+	let finished = false
+	const { at, window } = await withinGrantWindow(
+		output,
+		convergeTiming(lifted),
+		async () => {
+			if (!first) {
+				last = await sampler.sample()
+			}
+
+			first = false
+			finished ||= await done()
+
+			return finished && converged(last)
+		},
+		POLL_MS
+	)
+
+	if (at === null) {
+		const state = what === "" ? "" : ` (${finished ? what : `not ${what}`})`
+
+		fail(
+			`not converged ${seconds(lifted, window.end)} after the lift (${grantNote(window, lifted)})${state}: ${describeSample(last)}; ${stalled(last)}`
+		)
+	}
+
+	return seconds(lifted, last.at)
+}
 // A launch's start and its first pass's wait for the cloud.
 const WAITING_MS = 60_000
 // Consecutive samples (POLL_MS apart) every pair stays waiting for the cloud before the block.
@@ -222,12 +292,14 @@ export async function runListingDrop(chain: Chain, block: OfflineBlock, sampler:
 	}
 
 	await findings.check(
-		"P11 a drop while the first cloud listing waits: every pair offline within 30 s, none in error; online within 60 s of the lift, converged within 120 s",
+		"P11 a drop while the first cloud listing waits: every pair offline within 30 s, none in error; online within 60 s of the lift, then converged",
 		async () => {
 			sampler.reset()
 			await chain.quit("N-before-listing-drop")
 			// A write N does not see while quit: its next launch lists the cloud again.
 			await chain.cloud.mkdir(`${chain.cloudDir}/relist-${randomBytes(4).toString("hex")}`)
+
+			const mark = outputMark(chain.appOutput)
 
 			try {
 				const lock = await acquireDriveLock(lockPost(chain.remote.apiKey))
@@ -280,20 +352,16 @@ export async function runListingDrop(chain: Chain, block: OfflineBlock, sampler:
 				await block.lift()
 			}
 
-			const lifted = Date.now()
-			const online = await sampler.watch(RECOVER_MS, backOnline)
+			const output = () => outputSince(chain.appOutput, mark)
 
-			if (online.hit === null) {
-				fail(`not back online within 60 s of the lift: ${describeSample(online.last)}`)
-			}
-
-			const settled = await sampler.watch(Math.max(0, lifted + CONVERGE_MS - Date.now()), converged)
-
-			if (settled.hit === null) {
-				fail(`not converged within 120 s of the lift: ${describeSample(settled.last)}`)
-			}
-
-			seen.toConverged = seconds(lifted, settled.hit.at)
+			seen.toConverged = await recover(
+				sampler,
+				Date.now(),
+				output,
+				"",
+				() => Promise.resolve(true),
+				() => lockWaitNote(output())
+			)
 
 			return `every pair waited for the cloud over ${String(DWELL_SAMPLES)} samples, went offline after the block, none in error; converged after the lift`
 		}

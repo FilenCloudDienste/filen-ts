@@ -2,15 +2,32 @@ import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { DesktopLockStatus } from "@filen/shared/desktop"
+import type { DesktopLockStatus, DesktopSyncPair } from "@filen/shared/desktop"
 import { errorMessage, fail, onTimeout, runBounded, waitFor } from "../../support.ts"
 import { desktop, unlockThroughScreen } from "../app.ts"
 import { type ConnectProxy, type Fault, startConnectProxy, type Tunnel } from "../connectProxy.ts"
-import { DRIVE_LOCK_TIMING, driveWriteGrants, lockWaitNote, outputMark, outputSince, residualBackoff } from "../driveLock.ts"
+import {
+	DRIVE_LOCK_TIMING,
+	driveWriteWaiting,
+	lockWaitNote,
+	outputMark,
+	outputSince,
+	residualBackoff,
+	withinGrantWindow
+} from "../driveLock.ts"
 import { nothingSeen, pairOf, sha256, sha256File, syncNow, waitPair, watchPairs, type PairWatch } from "../extraPair.ts"
 import { seededBytes } from "../fixtures.ts"
 import type { LaunchExtra } from "../launch.ts"
-import { createSampler, describeSample, offlineBlockFor, relaunchThrough, type Sample, type Sampler, seconds } from "../offlineBlock.ts"
+import {
+	createSampler,
+	describeSample,
+	offlineBlockFor,
+	POLL_MS,
+	relaunchThrough,
+	type Sample,
+	type Sampler,
+	seconds
+} from "../offlineBlock.ts"
 import { tail, START_TIMEOUT_MS } from "../update.ts"
 import { type LogMark, logMark, logSince } from "../updateFaults.ts"
 import type { Chain } from "./common.ts"
@@ -38,9 +55,11 @@ import type { Chain } from "./common.ts"
 //                      back online within 60 s of the end of the outage, N at drive-write again within its leftover
 //                      pass backoff plus the lock's cap, and the file uploaded within 60 s of that
 // Every upload's window starts when N gets the account's drive-write, not when the file is written: every deep entry of
-// a run shares the lock and it has no queue, so N's wait for it can be a chain of other entries' holds (each up to 60 s,
-// PASS_LOCK_MAX_HOLD, or a lease another entry's lost network left for its 60 s TTL), bounded by the lock's cap (150 s)
-// from the edit and reported. The upload itself must then complete within its own window.
+// a run (and of an overlapping one) shares the lock and it has no queue, so N's wait for it can be a chain of other
+// clients' holds (each up to 90 s, PASS_LOCK_MAX_HOLD, or a lease another entry's lost network left for its 60 s TTL),
+// bounded by the lock's cap (150 s) from the edit and reported. Each later grant opens the window again, as a pass
+// that did not carry the edit can take the lock first; the upload must complete within the window of the last one.
+// The first edit waits for the launch's own passes to settle.
 // Information: N's renderer started without --proxy-server (HTTPS_PROXY alone). N is started plainly again at the end.
 
 const MIB = 1024 * 1024
@@ -108,73 +127,57 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 	const { findings, target, cloud } = chain
 	const block = offlineBlockFor(target)
 	const pair = options.pairs.find(candidate => candidate.name === options.editPair) ?? fail(`no pair ${options.editPair}`)
-	const sampler = createSampler(chain, new Set(options.pairs.map(candidate => candidate.id)))
+	const pairIds: ReadonlySet<string> = new Set(options.pairs.map(candidate => candidate.id))
+	const sampler = createSampler(chain, pairIds)
 	const proxy = await startConnectProxy()
 	const inCloud = async (name: string) =>
 		(await cloud.list(options.editCloudDir, false))?.some(item => item.path === name && !item.isDir) === true
 
-	// A local file of `bytes` uploads byte for byte: N gets drive-write within the lock's cap of the edit, and the file
-	// is in the cloud within `timeoutMs` of that grant. A file already in the cloud before a grant is seen (uploaded under
-	// a hold N took before the edit) counts from when it was found. Its name, the
-	// lock wait and the time from grant to upload.
+	// A local file of `bytes` uploads byte for byte within `timeoutMs` of N's latest drive-write after the edit (each later
+	// grant opens the window again: a pass that did not carry the edit can take the lock first), or before any grant was
+	// seen (uploaded under a hold N took before the edit); no grant within the lock's cap of the edit, nor an acquire
+	// still running then, fails (driveLock.ts grantWindow). Its name, the lock wait and the time from grant to upload.
 	const upload = async (label: string, bytes: number, timeoutMs: number): Promise<string> => {
 		const name = `${label}-${randomBytes(4).toString("hex")}.bin`
 		const content = seededBytes(name, bytes)
 		const mark = outputMark(chain.appOutput)
 		const written = Date.now()
+		const output = () => outputSince(chain.appOutput, mark)
 
 		writeFileSync(path.join(pair.localRoot, name), content)
 
-		// The cloud is listed every UPLOAD_CLOUD_POLL_MS, the log on every probe.
+		// The cloud is listed every UPLOAD_CLOUD_POLL_MS, the log only once the window could have closed.
 		let listedAt = 0
-		const started = await waitFor(
-			`N's drive-write after ${name}`,
-			DRIVE_LOCK_TIMING.capMs,
+		const { at, window } = await withinGrantWindow(
+			output,
+			{ since: written, untilGrantMs: DRIVE_LOCK_TIMING.capMs, windowMs: timeoutMs, capMs: DRIVE_LOCK_TIMING.capMs },
 			async () => {
-				const grant = driveWriteGrants(outputSince(chain.appOutput, mark)).find(at => at >= written)
-
-				if (grant !== undefined) {
-					return { at: grant, grant: true }
-				}
-
 				if (Date.now() - listedAt < UPLOAD_CLOUD_POLL_MS) {
-					return null
+					return false
 				}
 
 				listedAt = Date.now()
 
-				return (await inCloud(name)) ? { at: listedAt, grant: false } : null
+				return inCloud(name)
 			},
 			500
-		).catch(onTimeout(null))
-
-		if (started === null) {
-			fail(`N never got drive-write within ${seconds(0, DRIVE_LOCK_TIMING.capMs)} of the edit, nor was ${name} in the cloud`)
-		}
-
-		const granted = started.at
-
-		if (!started.grant) {
-			if ((await cloud.sha256Of(`${options.editCloudDir}/${name}`)) !== sha256(content)) {
-				fail(`${name} in the cloud differs from the local file`)
-			}
-
-			return `${name} in the cloud ${seconds(written, granted)} after the edit, before any drive-write grant was seen`
-		}
-
-		await waitFor(`${name} in the cloud`, Math.max(0, granted + timeoutMs - Date.now()), async () =>
-			(await inCloud(name)) ? true : null
-		).catch((error: unknown) =>
-			fail(`${errorMessage(error)} (${seconds(0, timeoutMs)} from N's drive-write, ${seconds(written, granted)} after the edit)`)
 		)
 
-		const uploaded = Date.now()
+		if (at === null) {
+			fail(
+				window.grant === null
+					? `N never got drive-write within ${seconds(0, DRIVE_LOCK_TIMING.capMs)} of the edit, nor was ${name} in the cloud: ${lockWaitNote(output())}`
+					: `${name} not in the cloud ${seconds(0, timeoutMs)} after N's latest drive-write (${seconds(written, window.grant)} after the edit)${window.waiting ? "; an acquire still running at the lock's cap" : ""}`
+			)
+		}
 
 		if ((await cloud.sha256Of(`${options.editCloudDir}/${name}`)) !== sha256(content)) {
 			fail(`${name} in the cloud differs from the local file`)
 		}
 
-		return `${name} uploaded; drive-write ${seconds(written, granted)} after the edit, in the cloud ${seconds(granted, uploaded)} after it`
+		return window.grant === null
+			? `${name} in the cloud ${seconds(written, at)} after the edit, before any drive-write grant was seen`
+			: `${name} uploaded; N's latest drive-write ${seconds(written, window.grant)} after the edit, in the cloud ${seconds(window.grant, at)} after it`
 	}
 	// A cloud file of `bytes`, put there by the harness.
 	const inCloudOnly = async (label: string, bytes: number): Promise<CloudEdit> => {
@@ -212,6 +215,9 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 			await chain.quit("N-before-proxy")
 			await block.block(target, [])
 			launched = logMark(target)
+
+			const startedAt = Date.now()
+
 			await startWith(chain, block.via, options.pin, proxyLaunch(proxy))
 
 			const settled = await sampler.watch(START_MS, startedClean)
@@ -223,7 +229,25 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 				)
 			}
 
-			return `proxy ${proxy.url}; ${describeSample(settled.hit)}`
+			// The launch's own passes done before the first edit, so none of their drive-write grants reads as the edit's.
+			const passed = await waitFor(
+				"every pair's first pass of the launch, and no acquire of drive-write running",
+				Math.max(0, startedAt + START_MS - Date.now()),
+				async () =>
+					firstPassesDone((await chain.syncOverview()).pairs, pairIds, startedAt) &&
+					!driveWriteWaiting(outputSince(chain.appOutput, chain.launchMark))
+						? true
+						: null,
+				POLL_MS
+			).catch(onTimeout(false))
+
+			if (!passed) {
+				fail(
+					`the launch's first passes not done within ${seconds(0, START_MS)}: ${lockWaitNote(outputSince(chain.appOutput, chain.launchMark))}`
+				)
+			}
+
+			return `proxy ${proxy.url}; ${describeSample(settled.hit)}; first passes done ${seconds(startedAt, Date.now())} after the launch`
 		})
 
 		if (!started) {
@@ -493,23 +517,29 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 					// What the resets' pass backoff still had to run at the lift (the last one logged before it).
 					const backoff = residualBackoff(outputSince(chain.appOutput, mark), lifted, BACKOFF_CAP_MS)
 					const recovered = await sampler.watch(RECOVER_MS, sample => sample.offline === 0 && sample.errors === 0)
-					// N's next try after the lift: its next drive-write grant. The outage fails the pass, which ends it and lets the lock
+					// N's next try after the lift: a drive-write grant. The outage fails the pass, which ends it and lets the lock
 					// go, so the retry takes the lock again; a hold of another client (a lease its lost network left included)
-					// delays it up to the lock's cap. A new ingest tunnel does not show N took the lock again.
-					const retried = await waitFor(
-						"N's drive-write after the lift",
-						backoff + DRIVE_LOCK_TIMING.capMs,
-						() => nextTry(driveWriteGrants(outputSince(chain.appOutput, mark)), lifted),
+					// delays it up to the lock's cap. A new ingest tunnel does not show N took the lock again. The upload is timed
+					// from N's latest grant (driveLock.ts grantWindow).
+					const tryCapMs = backoff + DRIVE_LOCK_TIMING.capMs
+					let listedAt = 0
+					const { at: uploadedAt, window } = await withinGrantWindow(
+						() => outputSince(chain.appOutput, mark),
+						{ since: lifted, untilGrantMs: tryCapMs, windowMs: RECOVER_MS, capMs: tryCapMs },
+						async () => {
+							if (Date.now() - listedAt < UPLOAD_CLOUD_POLL_MS) {
+								return false
+							}
+
+							listedAt = Date.now()
+
+							return inCloud(name)
+						},
 						500
-					).catch(onTimeout(null))
-					const uploaded =
-						retried !== null &&
-						(await waitFor(`${name} in the cloud`, Math.max(0, retried + RECOVER_MS - Date.now()), async () =>
-							(await inCloud(name)) ? true : null
-						).catch(onTimeout(false)))
-					const uploadedAt = Date.now()
+					)
+					const retried = window.grant
 					const seen = await watching.stop()
-					const timing = `residual backoff ${seconds(0, backoff)}; from the lift to N's next drive-write ${retried === null ? "never" : seconds(lifted, retried)}`
+					const timing = `residual backoff ${seconds(0, backoff)}; from the lift to N's latest drive-write ${retried === null ? "never" : seconds(lifted, retried)}`
 
 					if (armed.fired === 0) {
 						fail("the fault never fired")
@@ -523,21 +553,21 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						fail(`not back online within 60 s of the lift: ${describeSample(recovered.last)}`)
 					}
 
-					if (retried === null) {
+					if (uploadedAt === null && retried === null) {
 						fail(
-							`N did not get drive-write within ${seconds(0, backoff + DRIVE_LOCK_TIMING.capMs)} of the lift (${timing}): ${lockWaitNote(outputSince(chain.appOutput, mark))}`
+							`N did not get drive-write within ${seconds(0, tryCapMs)} of the lift (${timing}): ${lockWaitNote(outputSince(chain.appOutput, mark))}`
 						)
 					}
 
-					if (!uploaded) {
-						fail(`${name} not uploaded within 60 s of N's next try (${timing}): ${describeSample(recovered.last)}`)
+					if (uploadedAt === null) {
+						fail(`${name} not uploaded within 60 s of N's latest try (${timing}): ${describeSample(recovered.last)}`)
 					}
 
 					if ((await cloud.sha256Of(`${options.editCloudDir}/${name}`)) !== sha256(content)) {
 						fail(`${name} in the cloud differs from the local file`)
 					}
 
-					return `fired ${String(armed.fired)}x; ${reached}; offline (${offline}); back online ${seconds(lifted, recovered.hit.at)} after the lift; ${timing}; uploaded ${seconds(retried, uploadedAt)} after it; ${nothingSeen(seen, ["attention"])}`
+					return `fired ${String(armed.fired)}x; ${reached}; offline (${offline}); back online ${seconds(lifted, recovered.hit.at)} after the lift; ${timing}; uploaded ${retried === null ? `${seconds(lifted, uploadedAt)} after the lift, before a grant was seen` : `${seconds(retried, uploadedAt)} after it`}; ${nothingSeen(seen, ["attention"])}`
 				} finally {
 					// Idempotent: also ends the loop when a wait or a cloud call above throws.
 					await watching.stop()
@@ -564,6 +594,17 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 // Every pair of the sample idle (a lastError aside) and none offline.
 export function allIdle(sample: Pick<Sample, "phases" | "offline">): boolean {
 	return sample.offline === 0 && sample.phases.split(", ").every(phase => /:idle(\(lastError\))?$/.test(phase))
+}
+
+// Every pair of `ids` idle with a pass completed at or after `since` (a launch: lastSyncedAt is the run's own).
+export function firstPassesDone(
+	pairs: readonly Pick<DesktopSyncPair, "id" | "phase" | "lastSyncedAt">[],
+	ids: ReadonlySet<string>,
+	since: number
+): boolean {
+	const mine = pairs.filter(pair => ids.has(pair.id))
+
+	return mine.length === ids.size && mine.every(pair => pair.phase === "idle" && pair.lastSyncedAt !== null && pair.lastSyncedAt >= since)
 }
 
 // P14's start: every pair idle and the sync status asking for no attention.
@@ -602,11 +643,6 @@ export function sdkSocket(log: string): SdkSocket {
 	}
 
 	return "silent"
-}
-
-// N's first try after `since`: its first drive-write grant (driveWriteGrants); null before one.
-export function nextTry(grants: readonly number[], since: number): number | null {
-	return grants.find(at => at >= since) ?? null
 }
 
 // Whether `reset`, an SDK tunnel (no User-Agent) reset in a reply, was followed within `withinMs` by the SDK's retry:

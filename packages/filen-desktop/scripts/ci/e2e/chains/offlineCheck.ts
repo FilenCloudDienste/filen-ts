@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { writeFileSync } from "node:fs"
 import path from "node:path"
-import { setTimeout as sleep } from "node:timers/promises"
 import { errorMessage, fail } from "../../support.ts"
 import { outputMark, outputSince } from "../driveLock.ts"
 import {
@@ -10,7 +9,6 @@ import {
 	describeSample,
 	LIVE_OFFLINE_MS,
 	offlineBlockFor,
-	POLL_MS,
 	relaunchThrough,
 	type Sample,
 	type Sampler,
@@ -18,20 +16,21 @@ import {
 	startThrough
 } from "../offlineBlock.ts"
 import type { Chain } from "./common.ts"
-import { allOffline, backOnline, CONVERGE_MS, converged, RECOVER_MS, releaseSentAgain, runListingDrop } from "./offlineListing.ts"
+import { allOffline, CONVERGE_MS, converged, recover, releaseSentAgain, runListingDrop } from "./offlineListing.ts"
 
 // P11: N offline and back, with its own processes cut off (offlineBlock.ts) and everything else on the runner online.
 //   live drop      with N running and every pair converged: an edit takes its pair offline within 30 s, stays out of
 //                  the cloud, the sync status never asks for attention; once the block is lifted every pair is back
-//                  online (none offline or in error) within 60 s, and the edit uploads and every pair converges (none waiting, no lastError) within 120 s
+//                  online (none offline or in error) within 60 s, and the edit uploads and every pair converges (none waiting, no lastError)
 //   offline start  N launched under the block: every pair offline (none in error), no attention; once lifted, every
 //                  pair is back online within 60 s (the engine wakes on reconnect instead of its next periodic pass)
-//                  and converged within 120 s
+//                  and converged
 //   listing drop   N launched to a relist while the harness holds drive-write: every pair waits for the cloud; the
 //                  block takes every pair offline (none in error, none still waiting) within 30 s; the lock released,
-//                  then the block lifted, every pair online within 60 s and converged within 120 s (offlineListing.ts)
-// N runs through the block's wrapper (Linux, macOS) for this check only and is started plainly again after it. The
-// convergence windows tolerate one foreign drive-write hold (offlineListing.ts, CONVERGE_MS); the time each sub-step
+//                  then the block lifted, every pair online within 60 s and converged (offlineListing.ts)
+// Converged means within 60 s of N's latest drive-write after the lift, 120 s of the lift at least: other clients'
+// holds of the lock can chain before N's grant, up to the lock's cap (offlineListing.ts convergeTiming). N runs through
+// the block's wrapper (Linux, macOS) for this check only and is started plainly again after it. The time each sub-step
 // took to converge is reported (info). When the live drop cut N off while it held drive-write and its release failed,
 // the release must be sent again once back online (offlineListing.ts releaseSentAgain).
 
@@ -78,42 +77,6 @@ export function stallNote(sample: Pick<Sample, "phases" | "at">, pairs: readonly
 				: `${name} (pair ${pair.id}): last engine line ${seconds(last.at, sample.at)} before: ${last.line}`
 		})
 		.join(" | ")
-}
-
-// Back online within RECOVER_MS of `lifted`, then converged with `done` true (`what`, when named, says what it waits
-// for) within CONVERGE_MS of it; returns the time from the lift to converged. `stalled` explains a pair not converged.
-async function recover(
-	sampler: Sampler,
-	lifted: number,
-	what: string,
-	done: () => Promise<boolean>,
-	stalled: (sample: Sample) => string
-): Promise<string> {
-	const online = await sampler.watch(Math.max(0, lifted + RECOVER_MS - Date.now()), backOnline)
-
-	if (online.hit === null) {
-		fail(`not back online within ${seconds(0, RECOVER_MS)} of the lift: ${describeSample(online.last)}`)
-	}
-
-	let last = online.hit
-	let finished = false
-
-	for (;;) {
-		finished ||= await done()
-
-		if (finished && converged(last)) {
-			return seconds(lifted, last.at)
-		}
-
-		if (Date.now() >= lifted + CONVERGE_MS) {
-			const state = what === "" ? "" : ` (${finished ? what : `not ${what}`})`
-
-			fail(`not converged within ${seconds(0, CONVERGE_MS)} of the lift${state}: ${describeSample(last)}; ${stalled(last)}`)
-		}
-
-		await sleep(POLL_MS)
-		last = await sampler.sample()
-	}
 }
 
 // Fails when the sync status asked for attention since the sampler's reset; mounts asking is information.
@@ -184,6 +147,7 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 			toConverged.live = await recover(
 				sampler,
 				lifted,
+				() => outputSince(chain.appOutput, mark),
 				`${name} uploaded`,
 				() => inCloud(name).catch(() => false),
 				stalledSince(mark)
@@ -194,7 +158,7 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 		})
 
 		await findings.check(
-			"P11 a launch while offline: every pair offline, none in error; online within 60 s of the lift, converged within 120 s",
+			"P11 a launch while offline: every pair offline, none in error; online within 60 s of the lift, then converged",
 			async () => {
 				sampler.reset()
 				await chain.quit("N-before-offline-start")
@@ -214,7 +178,14 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 					await block.lift()
 				}
 
-				toConverged.start = await recover(sampler, Date.now(), "", () => Promise.resolve(true), stalledSince(mark))
+				toConverged.start = await recover(
+					sampler,
+					Date.now(),
+					() => outputSince(chain.appOutput, mark),
+					"",
+					() => Promise.resolve(true),
+					stalledSince(mark)
+				)
 
 				return `every pair offline, none in error; back online and converged after the lift; ${noSyncAttention(sampler)}`
 			}

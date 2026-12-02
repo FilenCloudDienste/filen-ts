@@ -19,8 +19,8 @@ import {
 import {
 	allIdle,
 	firstNewTunnel,
+	firstPassesDone,
 	listingRetried,
-	nextTry,
 	proxyLaunch,
 	sdkSocket,
 	startedClean,
@@ -388,10 +388,17 @@ describe("e2e CONNECT proxy", () => {
 		expect(firstNewTunnel(tunnels, "egest.filen.io", 0)).toBeNull()
 	})
 
-	it("takes F6's next try at N's first drive-write grant after the lift, never at an ingest tunnel", () => {
-		expect(nextTry([800, 1200, 1500], 1000)).toBe(1200)
-		expect(nextTry([800], 1000)).toBeNull()
-		expect(nextTry([1000], 1000)).toBe(1000)
+	it("lets P14's first edit wait for every pair's first pass of the launch", () => {
+		const ids = new Set(["1", "2"])
+		const pair = (id: string, phase: "idle" | "syncing", lastSyncedAt: number | null) => ({ id, phase, lastSyncedAt })
+
+		expect(firstPassesDone([pair("1", "idle", 1200), pair("2", "idle", 1000), pair("9", "syncing", null)], ids, 1000)).toBe(true)
+		// Idle at the launch, before its first pass: the edit could meet that pass's grant.
+		expect(firstPassesDone([pair("1", "idle", 1200), pair("2", "idle", null)], ids, 1000)).toBe(false)
+		// A pass of an earlier run does not count.
+		expect(firstPassesDone([pair("1", "idle", 1200), pair("2", "idle", 900)], ids, 1000)).toBe(false)
+		expect(firstPassesDone([pair("1", "idle", 1200), pair("2", "syncing", 1300)], ids, 1000)).toBe(false)
+		expect(firstPassesDone([pair("1", "idle", 1200)], ids, 1000)).toBe(false)
 	})
 
 	it("finds the SDK's retry of F3's reset on another of its gateway tunnels", () => {

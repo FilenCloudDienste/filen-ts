@@ -31,6 +31,8 @@ export const DRIVE_LOCK_TIMING: DriveLockTiming = { pollMs: 2000, acquireMs: 120
 // How long the server keeps a lease nobody refreshes (sdk-rs LOCK_SERVER_TTL): a client that loses the network while it
 // holds drive-write cannot release it, so every other client waits that long.
 export const LOCK_SERVER_TTL_MS = 60_000
+// The longest batch another client's sync pass holds drive-write for before it yields (sdk-rs PASS_LOCK_MAX_HOLD).
+export const PASS_LOCK_MAX_HOLD_MS = 90_000
 
 export type LockType = "acquire" | "refresh" | "release"
 
@@ -319,6 +321,65 @@ export function driveWriteWaiting(output: string): boolean {
 			Date.parse(match[1] ?? "") >= reported &&
 			Number(match[2]) * (UNIT_MS[match[3] ?? ""] ?? 0) + Number(match[4]) * (UNIT_MS[match[5] ?? ""] ?? 0) >= ran
 	)
+}
+
+// A wait timed from N's drive-write after `since` (a lift, an edit). The lock has no queue, so N's grant can follow a
+// chain of other clients' holds (each a batch of up to 90 s, sdk-rs PASS_LOCK_MAX_HOLD), and a pass that does not carry
+// the work can take it first: the window is `windowMs` from N's latest grant within `capMs` of `since` (each later grant
+// opens it again), `untilGrantMs` from `since` before any, and never closes before `minMs` from `since`. An acquire still
+// running keeps it open to `capMs` from `since`.
+export interface GrantTiming {
+	since: number
+	untilGrantMs: number
+	windowMs: number
+	capMs: number
+	minMs?: number
+}
+
+export interface GrantWindow {
+	// When the window closes (epoch ms), N's latest grant it counts, and whether an acquire was still running.
+	end: number
+	grant: number | null
+	waiting: boolean
+}
+
+export function grantWindow(output: string, timing: GrantTiming): GrantWindow {
+	const { since, untilGrantMs, windowMs, capMs, minMs = 0 } = timing
+	const grant = driveWriteGrants(output).findLast(at => at >= since && at <= since + capMs) ?? null
+	const waiting = driveWriteWaiting(output)
+	const end = Math.max(since + minMs, grant === null ? since + untilGrantMs : grant + windowMs, waiting ? since + capMs : 0)
+
+	return { end, grant, waiting }
+}
+
+// Polls `arrived` every `pollMs` while N's grant window (`output`: N's app output since before `since`) is open: when it
+// arrived (null when the window closed first), and the window then. The output is read only once the window could
+// have closed, and on arrival.
+export async function withinGrantWindow(
+	output: () => string,
+	timing: GrantTiming,
+	arrived: () => Promise<boolean>,
+	pollMs: number
+): Promise<{ at: number | null; window: GrantWindow }> {
+	const earliest = timing.since + Math.max(timing.minMs ?? 0, Math.min(timing.untilGrantMs, timing.windowMs))
+
+	for (;;) {
+		if (await arrived()) {
+			return { at: Date.now(), window: grantWindow(output(), timing) }
+		}
+
+		const now = Date.now()
+
+		if (now >= earliest) {
+			const window = grantWindow(output(), timing)
+
+			if (now >= window.end) {
+				return { at: null, window }
+			}
+		}
+
+		await sleep(pollMs)
+	}
 }
 
 // How much of a pass backoff logged before `at` was still to run then (ms, 0 when none), at most `capMs`.

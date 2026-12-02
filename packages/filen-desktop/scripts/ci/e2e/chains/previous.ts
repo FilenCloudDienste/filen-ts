@@ -83,7 +83,7 @@ import {
 //                                lift; a launch under the block shows every pair offline, none in error; a drop while
 //                                the first cloud listing waits (the harness holding drive-write) takes every pair
 //                                offline within 30 s; after each lift every pair is back online within 60 s and
-//                                converged within 120 s (one foreign drive-write hold); sync never asks for attention
+//                                converged within 60 s of N's drive-write (120 s of the lift at least); sync never asks for attention
 //                                (chains/offlineCheck.ts); one entry's P11 at a time on the account
 //                                (chains/offlineListing.ts)
 //   P12 conflicts and held       in the two-way pair: a held batch approved while paused (applies on resume), conflicts
