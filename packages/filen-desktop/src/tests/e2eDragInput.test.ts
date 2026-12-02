@@ -9,6 +9,9 @@ import {
 	promptPids,
 	sideBySide,
 	toScreen,
+	wslPriors,
+	wslQuietScript,
+	wslRestoreScript,
 	xdotoolArgs
 } from "../../scripts/ci/e2e/dragInput.ts"
 
@@ -115,5 +118,41 @@ describe("macOS covers", () => {
 
 		expect(covers.covers).toHaveLength(1)
 		expect(promptPids(covers)).toEqual([])
+	})
+})
+
+// windows-11-arm's WSL update prompt: wsl.exe pointed at a stub for the chain, put back as it was.
+describe("the wsl.exe redirect", () => {
+	it("sets the Debugger in both registry views, keeping a key that is there", () => {
+		const script = wslQuietScript()
+
+		expect(script).toContain("HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wsl.exe")
+		expect(script).toContain(
+			"HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wsl.exe"
+		)
+		expect(script.match(/Set-ItemProperty -Path \$k -Name Debugger -Value \$stub/g)).toHaveLength(2)
+		expect(script).toContain("if (-not $e) { New-Item -Path $k | Out-Null }")
+		expect(script).not.toContain("-Force")
+	})
+
+	it("reads what each view held and ignores anything else", () => {
+		const priors = wslPriors("noise\r\nprior\tSOFTWARE\t0\t\r\nprior\tSOFTWARE\\WOW6432Node\t1\tC:\\x\\dbg.exe\r\nprior\tOTHER\t1\tz\n")
+
+		expect(priors).toEqual([
+			{ view: "SOFTWARE", existed: false, debugger: null },
+			{ view: "SOFTWARE\\WOW6432Node", existed: true, debugger: "C:\\x\\dbg.exe" }
+		])
+	})
+
+	it("removes only what it added and writes a prior Debugger back", () => {
+		const script = wslRestoreScript([
+			{ view: "SOFTWARE", existed: false, debugger: null },
+			{ view: "SOFTWARE\\WOW6432Node", existed: true, debugger: null },
+			{ view: "SOFTWARE", existed: true, debugger: "C:\\it's.exe" }
+		]).split("\n")
+
+		expect(script[0]).toMatch(/^Remove-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\.*wsl\.exe' -Recurse/)
+		expect(script[1]).toMatch(/^Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\.*wsl\.exe' -Name Debugger/)
+		expect(script[2]).toMatch(/Set-ItemProperty .* -Name Debugger -Value 'C:\\it''s\.exe'$/)
 	})
 })

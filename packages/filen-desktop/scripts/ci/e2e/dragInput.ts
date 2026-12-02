@@ -244,3 +244,68 @@ export function promptPids(read: MacCovers): number[] {
 
 	return [...new Set([...read.prompts.map(prompt => prompt.pid), ...agents])]
 }
+
+// windows-11-arm: the hosted runner's agent runs wsl.exe about every 30 s for the whole job, and on that image some of
+// those runs start `wsl.exe --update --confirm --prompt-before-exit` in a Windows Terminal that takes the foreground,
+// the mouse capture and the keys for about a minute (actions/runner-images#14264). An Image File Execution Options
+// Debugger points wsl.exe at systray.exe, a stub that exits at once, in both registry views (the agent's launches stop
+// only with WOW6432Node set too); put back as it was at the end.
+const IFEO = "Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\wsl.exe"
+const WSL_VIEWS = ["SOFTWARE", "SOFTWARE\\WOW6432Node"] as const
+
+// What a view held before: whether the key was there and its Debugger value.
+export interface WslPrior {
+	view: string
+	existed: boolean
+	debugger: string | null
+}
+
+function wslKey(view: string): string {
+	return `'HKLM:\\${view}\\${IFEO}'`
+}
+
+// Prints "prior<TAB>view<TAB>0|1<TAB>debugger" per view, then sets the Debugger; a key that is there is kept as it is.
+export function wslQuietScript(): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		"$stub = Join-Path $env:SystemRoot 'System32\\systray.exe'",
+		...WSL_VIEWS.map(view =>
+			[
+				`$k = ${wslKey(view)}; $e = Test-Path $k`,
+				"$d = if ($e) { (Get-ItemProperty -Path $k -Name Debugger -ErrorAction SilentlyContinue).Debugger } else { $null }",
+				`"prior\`t${view}\`t$([int]$e)\`t$d"`,
+				"if (-not $e) { New-Item -Path $k | Out-Null }",
+				"Set-ItemProperty -Path $k -Name Debugger -Value $stub"
+			].join("; ")
+		)
+	].join("\n")
+}
+
+export function wslPriors(text: string): WslPrior[] {
+	return text
+		.split(/\r?\n/)
+		.filter(line => line.startsWith("prior\t"))
+		.map(line => {
+			const [, view = "", existed = "0", value = ""] = line.split("\t")
+
+			return { view, existed: existed === "1", debugger: value === "" ? null : value }
+		})
+		.filter(prior => (WSL_VIEWS as readonly string[]).includes(prior.view))
+}
+
+// Each view as it was: a key we made goes, a Debugger we added goes, one that was there is written back.
+export function wslRestoreScript(priors: readonly WslPrior[]): string {
+	return priors
+		.map(prior => {
+			const key = wslKey(prior.view)
+
+			if (!prior.existed) {
+				return `Remove-Item -Path ${key} -Recurse -Force -ErrorAction SilentlyContinue`
+			}
+
+			return prior.debugger === null
+				? `Remove-ItemProperty -Path ${key} -Name Debugger -ErrorAction SilentlyContinue`
+				: `Set-ItemProperty -Path ${key} -Name Debugger -Value '${prior.debugger.replaceAll("'", "''")}'`
+		})
+		.join("\n")
+}

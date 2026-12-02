@@ -178,7 +178,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 	const { target, platform, work, artifacts } = options
 	const chain = await openChain(NAME, options, artifacts)
 	const { findings, cloud, os, cloudDir } = chain
-	const desktop: DragDesktop = dragDesktopFor(platform, work)
+	const desktop: DragDesktop = dragDesktopFor(platform, options.arch, work)
 	const page = () => chain.page()
 	const drops = path.join(work, "drops")
 	const seen = new Set<string>()

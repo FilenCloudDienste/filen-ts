@@ -4,7 +4,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type BoundedResult, errorMessage, fail, powershellBounded, psQuote, runBounded, waitFor } from "../support.ts"
-import type { Platform } from "../targets.ts"
+import type { Arch, Platform } from "../targets.ts"
 import {
 	durationMs,
 	encodeSteps,
@@ -14,6 +14,10 @@ import {
 	type Primitive,
 	promptPids,
 	type Rect,
+	type WslPrior,
+	wslPriors,
+	wslQuietScript,
+	wslRestoreScript,
 	xdotoolArgs
 } from "./dragInput.ts"
 
@@ -265,11 +269,43 @@ public static class FilenE2eDrag {
 
 // The helper is compiled once (prepare) into an assembly each later call loads, and a gesture's steps go through a
 // file: an encoded command line holding the C# or a long gesture would pass Windows' 32,767-character limit.
-function windowsDesktop(work: string): DragDesktop {
+function windowsDesktop(work: string, arch: Arch): DragDesktop {
 	const dir = path.join(work, "drag-input")
 	const assembly = path.join(dir, "FilenE2eDrag.dll")
 	let explorer: string | null = null
 	let gestures = 0
+	// windows-11-arm's WSL update prompt (dragInput.ts wslQuietScript): what the registry held before, null until set.
+	let wslPrior: WslPrior[] | null = null
+
+	// Bounded; a failure is told in D0 and fails nothing (the per-step uncover still ends a prompt that comes up).
+	const quietWsl = async (): Promise<string> => {
+		const result = await powershellBounded(wslQuietScript(), TOOL_TIMEOUT_MS)
+		const priors = wslPriors(result.stdout)
+
+		if (priors.length > 0) {
+			wslPrior = priors
+		}
+
+		return result.status === 0
+			? `wsl.exe pointed at systray.exe (Image File Execution Options, both views; before: ${priors.map(prior => `${prior.view} ${prior.existed ? (prior.debugger ?? "no Debugger") : "no key"}`).join(", ")})`
+			: `wsl.exe not redirected: ${described(result)}`
+	}
+
+	const restoreWsl = async (): Promise<void> => {
+		const priors = wslPrior
+
+		wslPrior = null
+
+		if (priors === null) {
+			return
+		}
+
+		const result = await powershellBounded(wslRestoreScript(priors), TOOL_TIMEOUT_MS)
+
+		if (result.status !== 0) {
+			console.log(`restore wsl.exe's Image File Execution Options: ${described(result)}`)
+		}
+	}
 
 	const winScript = async (what: string, body: string, timeoutMs = TOOL_TIMEOUT_MS): Promise<string> => {
 		const result = await powershellBounded(`Add-Type -Path ${psQuote(assembly)}\n[FilenE2eDrag]::Aware()\n${body}`, timeoutMs)
@@ -314,7 +350,12 @@ function windowsDesktop(work: string): DragDesktop {
 				fail(`compile the input helper: ${described(built)}`)
 			}
 
-			return `helper compiled; ${await winScript("raise the screen", "[FilenE2eDrag]::Raise(1920, 1080); Start-Sleep -Seconds 2; [FilenE2eDrag]::Screen()")}`
+			const raised = await winScript(
+				"raise the screen",
+				"[FilenE2eDrag]::Raise(1920, 1080); Start-Sleep -Seconds 2; [FilenE2eDrag]::Screen()"
+			)
+
+			return `helper compiled; ${raised}${arch === "arm64" ? `; ${await quietWsl()}` : ""}`
 		},
 		inputBlocked: async () => null,
 		screen: async () => rectOf(await winScript("read the screen", "[FilenE2eDrag]::Screen()"), "the screen"),
@@ -386,7 +427,14 @@ function windowsDesktop(work: string): DragDesktop {
 
 			return result
 		},
-		stop: closeTarget
+		// Side by side: each is a PowerShell start, which is slow on windows-11-arm, inside the wrap-up's bound.
+		async stop() {
+			const [closed] = await Promise.allSettled([closeTarget(), restoreWsl()])
+
+			if (closed.status === "rejected") {
+				throw closed.reason
+			}
+		}
 	}
 }
 
@@ -734,10 +782,10 @@ function linuxDesktop(work: string): DragDesktop {
 	}
 }
 
-export function dragDesktopFor(platform: Platform, work: string): DragDesktop {
+export function dragDesktopFor(platform: Platform, arch: Arch, work: string): DragDesktop {
 	switch (platform) {
 		case "win":
-			return windowsDesktop(work)
+			return windowsDesktop(work, arch)
 		case "mac":
 			return macDesktop(work)
 		case "linux":
