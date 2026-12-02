@@ -98,6 +98,11 @@ describe("desktop e2e workflow secrets", () => {
 		expect(text).toMatch(/Delete the sealed session[\s\S]*select\(\.name == "desktop-e2e-session"\)/)
 		expect(text).toMatch(/retention-days: 1\n\s+overwrite: true/)
 	})
+
+	it("keeps the sealed session when the sweep job failed before downloading it, so a re-run can sweep", () => {
+		expect(text).toMatch(/name: Download the sealed session\n\s+id: session\n/)
+		expect(text).toMatch(/name: Delete the sealed session\n\s+if: \$\{\{ always\(\) && steps\.session\.outcome == 'success' \}\}\n/)
+	})
 })
 
 describe("desktop e2e workflow chain K", () => {

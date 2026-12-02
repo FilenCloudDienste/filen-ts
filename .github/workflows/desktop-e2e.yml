@@ -1210,6 +1210,7 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
         run: pnpm install --frozen-lockfile --filter "@filen/desktop..." --ignore-scripts
       - name: Download the sealed session
+        id: session
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: desktop-e2e-session
@@ -1231,9 +1232,10 @@ jobs:
           FILEN_DESKTOP_E2E_SESSION_KEY: ${{ secrets.FILEN_DESKTOP_E2E_SESSION_KEY }}
           FILEN_DESKTOP_E2E_SESSION_DIR: ${{ runner.temp }}/e2e-session
         run: node scripts/ci/e2eCloud.ts fixtures
-      # The sealed session is not kept past the run.
+      # The sealed session is not kept past the run. A job that failed before downloading it leaves it (one day's
+      # retention) so that re-running the job can still sweep.
       - name: Delete the sealed session
-        if: always()
+        if: ${{ always() && steps.session.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
