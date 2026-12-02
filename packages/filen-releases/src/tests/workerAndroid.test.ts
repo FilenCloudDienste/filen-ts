@@ -137,4 +137,13 @@ describe("android routes", () => {
 			expect(await response.text(), path).not.toBe("ipa")
 		}
 	})
+
+	it("latest.json reads the immutable sums once per live version", async () => {
+		const { bucket, fetch } = setup()
+
+		await fetch("/android/latest.json")
+		await fetch("/android/latest.json")
+
+		expect(bucket.calls.filter(call => call === "get android/releases/4.0.20/SHA256SUMS")).toHaveLength(1)
+	})
 })

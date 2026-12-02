@@ -179,6 +179,24 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 		])
 	}
 
+	// A stored version's sums never change: remembered for the live version only, a missing or unlisted APK never.
+	let sumMemo: { version: string; sha256: string } | null = null
+
+	async function apkSum(env: Env, version: string): Promise<string | null> {
+		if (sumMemo?.version === version) {
+			return sumMemo.sha256
+		}
+
+		const object = await env.RELEASES.get(productReleaseKey("android", version, SUMS_OBJECT))
+		const sha256 = object === null || !("text" in object) ? null : sumOf(await object.text(), APK)
+
+		if (sha256 !== null) {
+			sumMemo = { version, sha256 }
+		}
+
+		return sha256
+	}
+
 	// Serves the APK's version, hash and signing certificate from the pointer and the version's stored sums; a pointer
 	// whose sums do not name the APK is unavailable, never a description without a hash.
 	async function androidLatestJson(env: Env): Promise<Response> {
@@ -188,8 +206,7 @@ export function createWorker(now: () => number = Date.now): { fetch(request: Req
 			return unavailable()
 		}
 
-		const object = await env.RELEASES.get(productReleaseKey("android", pointer.version, SUMS_OBJECT))
-		const sha256 = object === null || !("text" in object) ? null : sumOf(await object.text(), APK)
+		const sha256 = await apkSum(env, pointer.version)
 
 		if (sha256 === null) {
 			return unavailable()
