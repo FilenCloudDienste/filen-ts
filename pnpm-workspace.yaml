@@ -10,6 +10,8 @@ strictDepBuilds: true
 # @filen/sdk-rs depends on a git fork of uniffi-bindgen-react-native; pnpm 12 blocks
 # git-resolved subdependencies by default. Remove once the SDK depends on a registry release.
 blockExoticSubdeps: false
+# Heap ceiling for every script pnpm runs (NODE_OPTIONS), repo-wide for builds and tests.
+nodeOptions: --max-old-space-size=16384
 # filen-desktop packages a mac/linux build per CPU from one machine, so both CPUs' platform packages
 # (the @filen/sdk-rs napi addon among them) must install.
 supportedArchitectures:

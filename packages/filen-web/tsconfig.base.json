@@ -24,6 +24,9 @@
     // stripping types) needs; the tests that import vite/ type-check those files under the app project too.
     "allowImportingTsExtensions": true,
     "incremental": true,
+    // TypeScript 7 gives every checker its own types; one checker per project keeps a cold build under 10 GB
+    // (the default four peak above 20 GB and get OOM-killed on 16 GB CI runners) at about the same wall time.
+    "checkers": 1,
     "paths": { "@/*": ["./src/*"] }
   }
 }
