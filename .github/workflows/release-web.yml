@@ -1,7 +1,9 @@
 # Production deploy of filen-web to Cloudflare (the top-level Worker in packages/filen-web/wrangler.jsonc),
-# triggered by a version tag such as `filen-web@1.2.3`. The tag must match package.json's version.
+# triggered by a version tag such as `filen-web@1.2.3`. The tag must match package.json's version. After the deploy,
+# the deployed static assets and the server Worker's bundle are archived on R2 (archive/web/, never served); a failed
+# archive is recovered with "Re-run failed jobs", which redeploys nothing.
 # Secrets: CLOUDFLARE_WORKERS_DEPLOY_TOKEN (an account API token with only Workers Scripts: Edit; wrangler
-# reads it as CLOUDFLARE_API_TOKEN) and CLOUDFLARE_ACCOUNT_ID.
+# reads it as CLOUDFLARE_API_TOKEN), CLOUDFLARE_ACCOUNT_ID, and R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (R2 write).
 name: Release web
 
 on:
@@ -11,6 +13,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The R2 bucket scripts/uploadRelease.sh writes.
+  RELEASES_BUCKET: filen-releases
 
 concurrency:
   # Queue, never cancel: a deploy is not interrupted halfway.
@@ -77,9 +83,63 @@ jobs:
         env:
           VITE_BUILD_ID: ${{ github.sha }}
         run: pnpm run build
+      # The server Worker as wrangler bundles it for the deploy below, from the same sources and version. Always the same
+      # output path, which the source map records.
+      - name: Bundle the server Worker
+        run: pnpm exec wrangler deploy --dry-run --outdir "${RUNNER_TEMP}/web-release/bundle" --env=""
+      - name: Stage the deployed build
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/web-release/worker"
+          cp -R dist "${RUNNER_TEMP}/web-release/dist"
+          cp "${RUNNER_TEMP}/web-release/bundle/worker.js" "${RUNNER_TEMP}/web-release/bundle/worker.js.map" "${RUNNER_TEMP}/web-release/worker/"
+      - name: Upload the deployed build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: web-release
+          path: |
+            ${{ runner.temp }}/web-release/dist
+            ${{ runner.temp }}/web-release/worker
+          retention-days: 7
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         # --env="" names the top-level (production) Worker explicitly; staging is the `staging` environment.
         run: pnpm exec wrangler deploy --env="" --message "${GITHUB_REF_NAME} (${GITHUB_SHA})"
+
+  archive:
+    needs: release-web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: |
+            packages/filen-releases/scripts
+            packages/filen-releases/src
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Download the deployed build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: web-release
+          path: ${{ runner.temp }}/web-release
+      # Sorted entries, no times, owners or gzip name: the same deployed build always packs to the same bytes.
+      - name: Pack the archive
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/web-archive"
+          cd "${RUNNER_TEMP}/web-release"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - dist worker | gzip -n > "${RUNNER_TEMP}/web-archive/filen-web.tar.gz"
+          cd "${RUNNER_TEMP}/web-archive"
+          sha256sum filen-web.tar.gz > SHA256SUMS
+      - name: Archive on R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash packages/filen-releases/scripts/uploadRelease.sh web-archive "${RUNNER_TEMP}/web-archive" "${GITHUB_REF_NAME#filen-web@}"
