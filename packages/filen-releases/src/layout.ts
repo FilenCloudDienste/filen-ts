@@ -33,7 +33,10 @@ const CONTENT_TYPES: readonly (readonly [suffix: string, type: string])[] = [
 	[".zip", "application/zip"],
 	[".dmg", "application/x-apple-diskimage"],
 	[".deb", "application/vnd.debian.binary-package"],
-	[".rpm", "application/x-rpm"]
+	[".rpm", "application/x-rpm"],
+	[".apk", "application/vnd.android.package-archive"],
+	[".ipa", "application/octet-stream"],
+	[".tar.gz", "application/gzip"]
 ]
 
 export function objectContentType(name: string): string {
@@ -117,4 +120,78 @@ export function serializePointer(p: { version: string; stagingPercentage?: numbe
 	}
 
 	return `${JSON.stringify({ version: p.version, stagingPercentage: p.stagingPercentage })}\n`
+}
+
+// Releases without update manifests: Android's public APK, and archives of the iOS and web builds the Worker never serves.
+export type Product = "android" | "ios-archive" | "web-archive"
+
+// Each version holds SHA256SUMS and this one artifact, under the same name in every version.
+export const PRODUCT_ARTIFACT: Readonly<Record<Product, string>> = {
+	android: "Filen.apk",
+	"ios-archive": "Filen.ipa",
+	"web-archive": "filen-web.tar.gz"
+}
+
+const PRODUCT_PREFIX: Readonly<Record<Product, string>> = {
+	android: "android/releases/",
+	"ios-archive": "archive/ios/",
+	"web-archive": "archive/web/"
+}
+
+// Android's only mutable object, written last, after the version it names is stored and read back.
+export const ANDROID_POINTER_KEY = "android/current.json"
+
+export function productPrefix(product: Product): string {
+	return PRODUCT_PREFIX[product]
+}
+
+export function productReleaseKey(product: Product, version: string, name: string): string {
+	if (!isStableVersion(version)) {
+		throw new Error(`Invalid release version: ${JSON.stringify(version)}`)
+	}
+
+	if (!isObjectName(name)) {
+		throw new Error(`Invalid release object name: ${JSON.stringify(name)}`)
+	}
+
+	return `${PRODUCT_PREFIX[product]}${version}/${name}`
+}
+
+// SHA256SUMS first, so a stored version always comes with the sums a rebuild is compared with; the artifact last, so
+// its presence means the version is fully stored.
+export function productUploadOrder(
+	product: Product,
+	names: readonly string[],
+	version: string
+): { file: string; key: string; contentType: string }[] {
+	const artifact = PRODUCT_ARTIFACT[product]
+
+	if (names.length !== 2 || !names.includes(SUMS_OBJECT) || !names.includes(artifact)) {
+		throw new Error(`A ${product} release holds exactly ${SUMS_OBJECT} and ${artifact}, not ${JSON.stringify(names)}`)
+	}
+
+	return [SUMS_OBJECT, artifact].map(file => ({
+		file,
+		key: productReleaseKey(product, version, file),
+		contentType: objectContentType(file)
+	}))
+}
+
+const CERTIFICATE_SHA256 = /^[0-9a-f]{64}$/
+
+// Keys in a fixed order, so the same pointer always has the same bytes.
+export function serializeAndroidPointer(p: { version: string; versionCode: number; certificateSha256: string }): string {
+	if (!isStableVersion(p.version)) {
+		throw new Error(`Invalid release version: ${JSON.stringify(p.version)}`)
+	}
+
+	if (!Number.isSafeInteger(p.versionCode) || p.versionCode < 1) {
+		throw new Error(`Invalid versionCode: ${p.versionCode}`)
+	}
+
+	if (!CERTIFICATE_SHA256.test(p.certificateSha256)) {
+		throw new Error(`Invalid certificateSha256: ${JSON.stringify(p.certificateSha256)}`)
+	}
+
+	return `${JSON.stringify({ version: p.version, versionCode: p.versionCode, certificateSha256: p.certificateSha256 })}\n`
 }

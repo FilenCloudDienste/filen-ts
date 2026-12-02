@@ -10,7 +10,16 @@ const releasePointer = type({
 
 export type ReleasePointer = typeof releasePointer.infer
 
-export function parsePointer(text: string): ReleasePointer | null {
+const androidPointer = type({
+	version: STABLE_VERSION,
+	versionCode: "number.safe & number.integer >= 1",
+	certificateSha256: /^[0-9a-f]{64}$/,
+	"+": "reject"
+})
+
+export type AndroidPointer = typeof androidPointer.infer
+
+function parseWith<T>(validate: (json: unknown) => T | type.errors, text: string): T | null {
 	let json: unknown
 
 	try {
@@ -19,7 +28,15 @@ export function parsePointer(text: string): ReleasePointer | null {
 		return null
 	}
 
-	const pointer = releasePointer(json)
+	const pointer = validate(json)
 
 	return pointer instanceof type.errors ? null : pointer
+}
+
+export function parsePointer(text: string): ReleasePointer | null {
+	return parseWith(releasePointer, text)
+}
+
+export function parseAndroidPointer(text: string): AndroidPointer | null {
+	return parseWith(androidPointer, text)
 }

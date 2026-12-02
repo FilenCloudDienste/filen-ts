@@ -9,7 +9,13 @@ import {
 	isStableVersion,
 	serializePointer,
 	objectContentType,
-	uploadOrder
+	uploadOrder,
+	ANDROID_POINTER_KEY,
+	PRODUCT_ARTIFACT,
+	productPrefix,
+	productReleaseKey,
+	productUploadOrder,
+	serializeAndroidPointer
 } from "../layout.ts"
 
 describe("layout constants", () => {
@@ -162,5 +168,56 @@ describe("serializePointer", () => {
 		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: 1.5 })).toThrow(/stagingPercentage/)
 		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: -1 })).toThrow(/stagingPercentage/)
 		expect(() => serializePointer({ version: "4.0.1", stagingPercentage: Number.NaN })).toThrow(/stagingPercentage/)
+	})
+})
+
+describe("product layout", () => {
+	it("keys Android releases and the iOS and web archives", () => {
+		expect(ANDROID_POINTER_KEY).toBe("android/current.json")
+		expect(PRODUCT_ARTIFACT).toEqual({ android: "Filen.apk", "ios-archive": "Filen.ipa", "web-archive": "filen-web.tar.gz" })
+		expect(productReleaseKey("android", "4.0.20", "Filen.apk")).toBe("android/releases/4.0.20/Filen.apk")
+		expect(productReleaseKey("ios-archive", "4.0.20", "Filen.ipa")).toBe("archive/ios/4.0.20/Filen.ipa")
+		expect(productReleaseKey("web-archive", "1.2.3", "filen-web.tar.gz")).toBe("archive/web/1.2.3/filen-web.tar.gz")
+		expect(productPrefix("android")).toBe("android/releases/")
+		expect(productPrefix("ios-archive")).toBe("archive/ios/")
+		expect(productPrefix("web-archive")).toBe("archive/web/")
+	})
+
+	it("refuses a prerelease version or a name that leaves its directory", () => {
+		expect(() => productReleaseKey("android", "4.0.20-rc.1", "Filen.apk")).toThrow()
+		expect(() => productReleaseKey("android", "4.0.20", "../x")).toThrow()
+		expect(() => productReleaseKey("android", "4.0.20", "a/b")).toThrow()
+	})
+
+	it("uploads SHA256SUMS first and the artifact last, and nothing else", () => {
+		expect(productUploadOrder("android", ["Filen.apk", "SHA256SUMS"], "4.0.20")).toEqual([
+			{ file: "SHA256SUMS", key: "android/releases/4.0.20/SHA256SUMS", contentType: "text/plain; charset=utf-8" },
+			{ file: "Filen.apk", key: "android/releases/4.0.20/Filen.apk", contentType: "application/vnd.android.package-archive" }
+		])
+		expect(productUploadOrder("web-archive", ["SHA256SUMS", "filen-web.tar.gz"], "1.2.3").map(o => o.key)).toEqual([
+			"archive/web/1.2.3/SHA256SUMS",
+			"archive/web/1.2.3/filen-web.tar.gz"
+		])
+		expect(() => productUploadOrder("android", ["Filen.apk"], "4.0.20")).toThrow()
+		expect(() => productUploadOrder("android", ["SHA256SUMS", "Filen.apk", "extra"], "4.0.20")).toThrow()
+		expect(() => productUploadOrder("android", ["SHA256SUMS", "Filen.ipa"], "4.0.20")).toThrow()
+		expect(() => productUploadOrder("ios-archive", ["SHA256SUMS", "Filen.ipa"], "4.0.20-rc.1")).toThrow()
+	})
+
+	it("types the new artifacts", () => {
+		expect(objectContentType("Filen.apk")).toBe("application/vnd.android.package-archive")
+		expect(objectContentType("Filen.ipa")).toBe("application/octet-stream")
+		expect(objectContentType("filen-web.tar.gz")).toBe("application/gzip")
+	})
+
+	it("serializes the Android pointer with fixed keys and refuses bad values", () => {
+		const sha = "a".repeat(64)
+
+		expect(serializeAndroidPointer({ version: "4.0.20", versionCode: 420, certificateSha256: sha })).toBe(
+			`{"version":"4.0.20","versionCode":420,"certificateSha256":"${sha}"}\n`
+		)
+		expect(() => serializeAndroidPointer({ version: "4.0.20", versionCode: 0, certificateSha256: sha })).toThrow()
+		expect(() => serializeAndroidPointer({ version: "4.0.20", versionCode: 420, certificateSha256: "A".repeat(64) })).toThrow()
+		expect(() => serializeAndroidPointer({ version: "4.0.20-rc.1", versionCode: 420, certificateSha256: sha })).toThrow()
 	})
 })
