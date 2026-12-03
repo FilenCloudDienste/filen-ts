@@ -36,7 +36,8 @@ const sdk = vi.hoisted(() => ({
 	getDirectoryLinkStatus: vi.fn(),
 	getFileLinkStatus: vi.fn(),
 	getContacts: vi.fn(),
-	getBlockedContacts: vi.fn()
+	getBlockedContacts: vi.fn(),
+	getUserInfo: vi.fn()
 }))
 const audioEngine = vi.hoisted(() => ({
 	enqueueAndPlay: vi.fn(() => Promise.resolve()),
@@ -139,7 +140,7 @@ vi.mock("@/features/preview/lib/textFamilyClient", async importOriginal => {
 // First, so it binds to the mocked playlist fetch before anything loads the real module.
 import "@/features/audio/queries/playlists"
 import { queryClient } from "@/queries/client"
-import { ACCOUNT_QUERY_KEY } from "@/queries/account"
+import { ACCOUNT_QUERY_KEY, fetchAccount } from "@/queries/account"
 import { CONTACTS_QUERY_KEY } from "@/features/contacts/queries/contacts"
 import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { chatMessagesQueryKey } from "@/features/chats/queries/chatMessages"
@@ -394,6 +395,30 @@ describe("get_context", () => {
 		const { description } = await executor.context()
 
 		expect(description).toContain('current directory: "/Docs" (no handle; list it by this path)')
+	})
+
+	it("names the open chat once the account read in flight lands, never by its uuid", async () => {
+		queryClient.removeQueries({ queryKey: ACCOUNT_QUERY_KEY })
+		queryClient.setQueryData(CHATS_QUERY_KEY, [chat])
+		let answer: (info: Partial<UserInfo>) => void = () => undefined
+		sdk.getUserInfo.mockReturnValue(
+			new Promise<Partial<UserInfo>>(resolve => {
+				answer = resolve
+			})
+		)
+		at(`/chats/${chat.uuid}`)
+
+		// The shell's own read, which the turn shares rather than starting another.
+		const shellRead = queryClient.query({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount })
+		const context = executor.context()
+		answer({ id: ME, rootDirUuid: ROOT, subs: [], subsInvoices: [] })
+		await shellRead
+		const { description } = await context
+
+		expect(sdk.getUserInfo).toHaveBeenCalledTimes(1)
+
+		expect(description).toContain('open chat: "Team" (handle c1)')
+		expect(description).not.toContain(chat.uuid)
 	})
 
 	it("survives a malformed directory address", async () => {

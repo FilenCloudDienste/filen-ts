@@ -33,8 +33,7 @@ import { autoStartIntent, readDownloadIntent, writeDownloadIntent } from "@/feat
 import type { ModelDownloadProgress } from "@/features/assistant/runtime/download"
 import { ENGINE_CRASHED, type GenerationUpdate } from "@/features/assistant/runtime/engineMessages"
 import { buildDeployment, recoverIfNewerBuild, showUpdateReadyToast, updateToNewerBuild, type BuildDeployment } from "@/lib/appUpdate"
-import { ACCOUNT_QUERY_KEY, accountQueryGet, fetchAccount } from "@/queries/account"
-import { queryNow } from "@/queries/queryNow"
+import { accountQueryRead } from "@/queries/account"
 import { log } from "@/lib/log"
 import { settleGuard } from "@/lib/workers/settleGuard"
 
@@ -129,9 +128,7 @@ function stopWorker(handle: WorkerHandle): void {
 // The signed-in account the download's opt-in belongs to. The shell reads the account anyway, so this
 // shares its cached or in-flight read; offline with nothing held it is null at once.
 async function signedInAccount(): Promise<string | null> {
-	const account =
-		accountQueryGet() ??
-		(await queryNow({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: "static" }).catch(() => undefined))
+	const account = await accountQueryRead()
 
 	return account === undefined ? null : String(account.id)
 }

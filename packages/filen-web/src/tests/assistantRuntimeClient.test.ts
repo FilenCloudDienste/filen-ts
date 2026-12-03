@@ -96,9 +96,7 @@ vi.mock("@/lib/appUpdate", () => ({
 const account = vi.hoisted((): { id: bigint | undefined } => ({ id: 7n }))
 
 vi.mock("@/queries/account", () => ({
-	ACCOUNT_QUERY_KEY: ["account"],
-	accountQueryGet: () => (account.id === undefined ? undefined : { id: account.id }),
-	fetchAccount: () => Promise.reject(new Error("not signed in"))
+	accountQueryRead: () => Promise.resolve(account.id === undefined ? undefined : { id: account.id })
 }))
 
 vi.mock("@/queries/client", () => ({

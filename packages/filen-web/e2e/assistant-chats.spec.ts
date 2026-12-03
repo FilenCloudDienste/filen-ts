@@ -197,6 +197,9 @@ async function readOpenChat(page: Page, testInfo: TestInfo, seed: string): Promi
 
 	await seedMessage(page, uuid, seed)
 	await openThread(page, uuid)
+	// The thread's title is the chat's name once the account read landed, which naming it needs; until then
+	// it is the uuid.
+	await expect(page.getByRole("heading", { level: 1, name, exact: true })).toBeVisible({ timeout: 30_000 })
 	await scriptAssistant(page, {
 		route: "chats read",
 		steps: [[{ name: "read_chat", args: { handle: `{{handle:${name}}}` } }]],

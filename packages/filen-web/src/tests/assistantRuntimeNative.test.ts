@@ -65,11 +65,7 @@ vi.mock("@/lib/appUpdate", () => ({
 	updateToNewerBuild: vi.fn(),
 	buildDeployment: () => Promise.resolve("deployed")
 }))
-vi.mock("@/queries/account", () => ({
-	ACCOUNT_QUERY_KEY: ["account"],
-	accountQueryGet: () => ({ id: 7n }),
-	fetchAccount: () => Promise.reject(new Error("not signed in"))
-}))
+vi.mock("@/queries/account", () => ({ accountQueryRead: () => Promise.resolve({ id: 7n }) }))
 vi.mock("@/queries/client", () => ({ queryClient: { query: () => Promise.reject(new Error("unused")) } }))
 vi.mock("@/features/assistant/runtime/deviceCheck", () => ({
 	probeDevice: ({ gpu }: { gpu: boolean }) => Promise.resolve({ gpu }),

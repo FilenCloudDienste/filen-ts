@@ -18,6 +18,7 @@ import {
 import type { Note } from "@filen/sdk-rs"
 import type { RegisteredRouter } from "@tanstack/react-router"
 import { log } from "@/lib/log"
+import { accountQueryRead } from "@/queries/account"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { findCachedListingItem } from "@/features/drive/queries/drive"
 import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
@@ -322,8 +323,11 @@ const openRouteTool: ToolAdapter = async (input, scope) => {
 // Exactly the tools @filen/shared lists as the web app's (ASSISTANT_WEB_TOOLS, which the eval measures). Any
 // other is not offered: the loop tells the model it is not available in this app.
 const ADAPTERS: Record<AssistantWebToolName, ToolAdapter> = {
-	get_context: (_input, scope) =>
-		Promise.resolve({ value: { context: describeContext(scope, { withoutDocument: scope.withoutDocument === true }) } }),
+	get_context: async (_input, scope) => {
+		await accountQueryRead()
+
+		return { value: { context: describeContext(scope, { withoutDocument: scope.withoutDocument === true }) } }
+	},
 	search_items: searchItemsTool,
 	list_directory: listDirectoryTool,
 	get_item_info: getItemInfoTool,
@@ -565,11 +569,15 @@ export function createAssistantToolExecutor(): ToolExecutor {
 	}
 
 	return {
-		context: options => {
+		context: async options => {
+			// A chat is named for its viewer (sort.ts chatTitle), so a turn sent before the account read lands
+			// waits for it rather than naming the chat by its uuid.
+			await accountQueryRead()
+
 			const shown = new Map<string, AssistantHandleRef>()
 			const description = describeContext(scopeFor(undefined, shown), options)
 
-			return Promise.resolve({ description, handles: [ROOT_HANDLE, ...shown.keys()] })
+			return { description, handles: [ROOT_HANDLE, ...shown.keys()] }
 		},
 
 		supports: tool => runsHere(tool.name),

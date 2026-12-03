@@ -3,6 +3,7 @@ import type { UserAccountSubs, UserAccountSubsInvoices, UserInfo } from "@filen/
 import { compareIds } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
+import { queryNow } from "@/queries/queryNow"
 import { cachedQuery, cancelInFlightIfCached, patchQuery } from "@/queries/patch"
 import { desktopBridge } from "@/lib/desktop"
 import { noteAccountReadForLegacyImport } from "@/lib/legacyWebMigration.logic"
@@ -155,6 +156,15 @@ function accountQuery(): Query<UserInfo> | undefined {
 // miss degrades to undefined: owner gates treat it as "not the owner", the SDK being the final authority.
 export function accountQueryGet(): UserInfo | undefined {
 	return accountQuery()?.state.data
+}
+
+// The held account, else the read the shell starts anyway (shared while in flight), for code outside React that
+// must not act on a missing account; offline with nothing held, undefined at once.
+export async function accountQueryRead(): Promise<UserInfo | undefined> {
+	return (
+		accountQueryGet() ??
+		(await queryNow({ queryKey: ACCOUNT_QUERY_KEY, queryFn: fetchAccount, staleTime: "static" }).catch(() => undefined))
+	)
 }
 
 // For a write whose server-side effect is not known locally (storage used after an upload or a
