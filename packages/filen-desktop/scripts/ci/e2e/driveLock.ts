@@ -242,6 +242,20 @@ const PASS_BACKOFF = new RegExp(
 )
 // How close to an acquire's close a failed poll before it or its caller's failure after it lands.
 const FAILURE_WINDOW_MS = 50
+// main.log's own timestamp on each line it writes (fileLog.ts formatLogLine).
+const MAIN_TIME = String.raw`^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] `
+// The native host opened the engine and started every pair's watch (supervisor.ts).
+const HOST_READY = new RegExp(String.raw`${MAIN_TIME}INFO native: ready \(`)
+// An error N logged: main's, sdk-rs's, or a pair's pass that failed or had actions fail.
+const MAIN_ERROR = new RegExp(String.raw`${MAIN_TIME}ERROR (.*)`)
+const NATIVE_ERROR = new RegExp(
+	String.raw`${NATIVE_TIME}(ERROR .*|WARN \S+: sync pair \S+ failed: .*|WARN \S+: sync pair \S+: \d+ action error.*)`
+)
+// How long after it started an acquire of drive-write still running is in the log at the latest: sdk-rs's watchdog
+// reports an operation running 30 s, scanning every 15 s (obs WATCHDOG_WARN_AFTER, WATCHDOG_CHECK_INTERVAL), and a margin.
+export const ACQUIRE_REPORTED_MS = 30_000 + 15_000 + 5000
+// How much of an error line a failure quotes.
+const ERROR_CHARS = 300
 
 function matches(output: string, pattern: RegExp): RegExpExecArray[] {
 	return output.split("\n").flatMap(line => {
@@ -289,6 +303,8 @@ export class LockParser {
 	// Every acquire's close with how long it ran (busy and idle), and every watchdog report of one still running.
 	private readonly closes: { at: number; ms: number }[] = []
 	private readonly running: { at: number; ms: number; stamp: string }[] = []
+	private readonly ready: number[] = []
+	private readonly errors: { at: number; text: string }[] = []
 	private previous = ""
 	private stopping = false
 	private pending: { at: number; rejected: boolean } | null = null
@@ -361,6 +377,18 @@ export class LockParser {
 			this.running.push({ at: Date.parse(report[1] ?? ""), ms: Number(report[2]), stamp: report[1] ?? "" })
 		}
 
+		const ready = HOST_READY.exec(line)
+
+		if (ready !== null) {
+			this.ready.push(Date.parse(ready[1] ?? ""))
+		}
+
+		const error = NATIVE_ERROR.exec(line) ?? MAIN_ERROR.exec(line)
+
+		if (error !== null) {
+			this.errors.push({ at: Date.parse(error[1] ?? ""), text: (error[2] ?? "").slice(0, ERROR_CHARS) })
+		}
+
 		this.previous = line
 	}
 
@@ -381,6 +409,16 @@ export class LockParser {
 		const last = this.running.at(-1)
 
 		return last !== undefined && !this.closes.some(close => close.at >= last.at && close.ms >= last.ms)
+	}
+
+	// When N's native host was ready (main.log), in the order logged.
+	readies(): number[] {
+		return [...this.ready]
+	}
+
+	// The first error N logged at or after `since`, or null.
+	errorSince(since: number): string | null {
+		return this.errors.find(error => error.at >= since)?.text ?? null
 	}
 
 	// Whether N asked for drive-write at or after `since` and had to wait (the watchdog reported an acquire running).
@@ -632,7 +670,8 @@ export const PAGE_WRITE_START_MS = 90_000
 // What the page showed of the write so far.
 export type PageWriteState = { seen: "nothing" } | { seen: "running" | "succeeded"; text: string }
 
-export type PageWriteWait = { state: PageWriteState } | { failure: string }
+// `error`: the error the page showed, null when it showed none.
+export type PageWriteWait = { state: PageWriteState } | { failure: string; error: string | null }
 
 // One poll of a page write of `name` that has not landed yet, `elapsedMs` after it was started. Waits while the toast
 // runs (up to HEAVY_WAIT_MS); fails at once on an error toast or when a running toast went away without a result.
@@ -642,7 +681,7 @@ export function pageWriteWait(toasts: readonly PageToast[], name: string, elapse
 	const error = own.find(toast => toast.type === "error")
 
 	if (error !== undefined) {
-		return { failure: `the page reported "${error.text}" ${seconds} after the start` }
+		return { failure: `the page reported "${error.text}" ${seconds} after the start`, error: error.text }
 	}
 
 	const running = own.find(toast => toast.type === null)
@@ -655,7 +694,7 @@ export function pageWriteWait(toasts: readonly PageToast[], name: string, elapse
 				: state
 
 	if (running === undefined && succeeded === undefined && state.seen === "running") {
-		return { failure: `"${state.text}" went away without a result ${seconds} after the start, and the write did not land` }
+		return { failure: `"${state.text}" went away without a result ${seconds} after the start, and the write did not land`, error: null }
 	}
 
 	if (elapsedMs < (next.seen === "nothing" ? PAGE_WRITE_START_MS : HEAVY_WAIT_MS)) {
@@ -663,6 +702,7 @@ export function pageWriteWait(toasts: readonly PageToast[], name: string, elapse
 	}
 
 	return {
+		error: null,
 		failure:
 			next.seen === "nothing"
 				? `no toast for ${name} within ${seconds}`

@@ -69,7 +69,7 @@ import {
 	awaitN,
 	inventory,
 	json,
-	launchListedCloud,
+	launchPassesRan,
 	LIVE_TIMEOUT_MS,
 	moment,
 	ok,
@@ -785,9 +785,9 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					5000
 				)
 
-				// Quiet counts only once N's launch listed the cloud (main.log): a pass behind another client's drive-write
-				// writes nothing either.
-				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), engine()], () => launchListedCloud(target, relaunchedAt))
+				// Quiet counts only once N's launch ran its passes (main.log, launchEvidence): a pass behind another
+				// client's drive-write writes nothing either.
+				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), engine()], () => launchPassesRan(target, relaunchedAt))
 
 				const problems: string[] = []
 

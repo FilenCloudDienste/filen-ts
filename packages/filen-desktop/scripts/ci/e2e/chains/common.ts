@@ -25,7 +25,17 @@ import { listTargets } from "../cdp/inspector.ts"
 import { connectRenderer, type Renderer, targetsNote } from "../cdp/renderer.ts"
 import { openCloud, runDir, type Cloud } from "../cloud.ts"
 import { awaitCloud, type CloudWait, hostWindow } from "../awaitCloud.ts"
-import { editTiming, fileLockLog, HEAVY_WAIT_MS, type LockLog, outputMark, planTiming, textLockLog } from "../driveLock.ts"
+import {
+	ACQUIRE_REPORTED_MS,
+	editTiming,
+	fileLockLog,
+	HEAVY_WAIT_MS,
+	type LockLog,
+	type LockParser,
+	outputMark,
+	planTiming,
+	textLockLog
+} from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
 import { type Exit, exitWithin, launchDebuggable, type LaunchExtra, type Launched } from "../launch.ts"
 import { type DesktopOs, type MessageBoxButton, osFor } from "../os.ts"
@@ -264,23 +274,41 @@ export async function passesAfter(chain: Chain, ids: ReadonlySet<string>, from: 
 	return last
 }
 
-// N's launch listed the cloud, read from main.log when N runs without a debugging port (the updater's relaunch): a
-// drive-write grant at or after `since` (the cache's relist of a launch takes it) and no acquire still running.
-export async function launchListedCloud(target: Pick<Target, "userData">, since: number): Promise<string> {
+// What shows N's launch ran its passes, read from main.log (N as the updater relaunched it runs without a debugging
+// port): no acquire of drive-write still running, and either a grant at or after `since` (the cache relisted the cloud
+// under it, or a pass wrote) or the host ready at or after `since` with ACQUIRE_REPORTED_MS gone by since. A launch
+// whose cache is current (the drive's event id unchanged since the last app's cache saw it: sdk-rs gap-check) lists
+// nothing and a pass with nothing to write takes no lock, so it logs no grant; an acquire it started and still waited
+// on would be reported by then. Null until then.
+export function launchEvidence(read: LockParser, since: number, now: number): string | null {
+	if (read.waiting()) {
+		return null
+	}
+
+	const grant = read.grants().find(at => at >= since)
+
+	if (grant !== undefined) {
+		return `N took drive-write ${String(Math.round((grant - since) / 1000))} s after its start`
+	}
+
+	const ready = read.readies().find(at => at >= since)
+
+	return ready !== undefined && now - ready >= ACQUIRE_REPORTED_MS
+		? `N's host ready ${String(Math.round((ready - since) / 1000))} s after its start and no acquire of drive-write reported running within ${String(ACQUIRE_REPORTED_MS / 1000)} s after (nothing to list)`
+		: null
+}
+
+// N's launch ran its passes (launchEvidence), from main.log since N's start `since`.
+export async function launchPassesRan(target: Pick<Target, "userData">, since: number): Promise<string> {
 	const log = textLockLog(() => logSince(target, { size: 0 }))
 	const arrived = await awaitCloud({
-		what: "N's launch to take drive-write for its listing (main.log)",
+		what: "N's launch to run its passes (main.log: a drive-write grant, or the host ready with no acquire left running)",
 		via: { host: log, timing: editTiming(since, SETUP_TIMEOUT_MS) },
-		probe: () => {
-			const read = log.read()
-			const grant = read.grants().find(at => at >= since)
-
-			return grant !== undefined && !read.waiting() ? grant : null
-		},
+		probe: () => launchEvidence(log.read(), since, Date.now()),
 		pollMs: 5000
 	})
 
-	return `N took drive-write ${String(Math.round((arrived.value - since) / 1000))} s after its start`
+	return arrived.value
 }
 // The pids of process lines ("pid path", DesktopOs.appProcesses).
 export function pidsOf(lines: readonly string[]): number[] {

@@ -49,7 +49,7 @@ import {
 	awaitN,
 	inventory,
 	json,
-	launchListedCloud,
+	launchPassesRan,
 	LIVE_TIMEOUT_MS,
 	moment,
 	ok,
@@ -499,10 +499,10 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 
 		// N as the updater relaunched it, without a debugging port: observed from outside only.
 		await findings.check("P4 N's first launch neither transfers nor rewrites anything (disk and cloud)", async () => {
-			// Quiet counts only once N's launch listed the cloud (a drive-write grant in main.log after its start): a pass
-			// waiting for another client's hold writes nothing either.
+			// Quiet counts only once N's launch ran its passes (main.log, launchEvidence): a pass waiting for another
+			// client's hold writes nothing either.
 			await quiet([...PREVIOUS_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")], () =>
-				launchListedCloud(target, relaunchedAt)
+				launchPassesRan(target, relaunchedAt)
 			)
 
 			const differences: string[] = []
@@ -533,7 +533,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 			return "every file's bytes and identity unchanged on both sides"
 		})
 
-		await realWorld.afterUpdate(() => launchListedCloud(target, relaunchedAt))
+		await realWorld.afterUpdate(() => launchPassesRan(target, relaunchedAt))
 
 		await findings.check("P2 session vault kept, in secure storage", () => {
 			const vault = userData("session.vault")
