@@ -28,7 +28,14 @@ import {
 } from "../../scripts/ci/e2e/chains/older.ts"
 import { createFindings } from "../../scripts/ci/e2e/findings.ts"
 import { LEGACY_PAIRS } from "../../scripts/ci/e2e/fixtures.ts"
-import { configureLegacy, type LegacySyncPair, quitExpression, requireLegacyPrefs } from "../../scripts/ci/e2e/legacyApp.ts"
+import {
+	configureLegacy,
+	type LegacySyncCounts,
+	type LegacySyncPair,
+	quitExpression,
+	requireLegacyPrefs,
+	WATCH_LEGACY_SYNC
+} from "../../scripts/ci/e2e/legacyApp.ts"
 import { evaluateInMain, hookReady, hookScript, type HookState } from "../../scripts/ci/e2e/legacyHook.ts"
 import { execFnAddress, installedBy, legacyLinkProblems, promptShim, updateEnvFor } from "../../scripts/ci/e2e/olderUpdate.ts"
 import { describeStored, LEGACY_SDK_CONFIG_SHAPE, legacySeed } from "../../scripts/ci/e2e/seed.ts"
@@ -529,6 +536,70 @@ describe("3.0.47 on Linux", () => {
 		expect(execFnAddress(auxv([33n, 0x7ffd1000n], [6n, 4096n], [31n, 0x7ffdeff0n], [0n, 0n]))).toBe(0x7ffdeff0n)
 		expect(execFnAddress(auxv([6n, 4096n], [0n, 0n], [31n, 1n]))).toBeNull()
 		expect(execFnAddress(Buffer.alloc(0))).toBeNull()
+	})
+})
+
+describe("3.x sync passes counted quiet", () => {
+	// One pass of 3.x's @filen/sync as main posts it to the page (run 47149319537): with other clients writing to the
+	// account, /v3/dir/tree hands the whole tree again, so the pass computes deltas, finds none, and never posts
+	// cycleNoChanges.
+	const pass = (uuid: string, deltas: number) =>
+		[
+			"cycleStarted",
+			"cycleAcquiringLockDone",
+			"cycleWaitingForLocalDirectoryChangesDone",
+			"cycleGettingTreesDone",
+			["localTreeErrors", { errors: [] }],
+			["localTreeIgnored", { ignored: [] }],
+			["remoteTreeIgnored", { ignored: [] }],
+			"cycleProcessingDeltasStarted",
+			["deltasCount", { count: deltas }],
+			["deltasSize", { size: 0 }],
+			"cycleProcessingDeltasDone",
+			"cycleProcessingTasksStarted",
+			"cycleProcessingTasksDone",
+			["taskErrors", { errors: [] }],
+			"cycleSavingStateStarted",
+			"cycleSavingStateDone",
+			"cycleSuccess",
+			"cycleReleasingLockStarted",
+			"cycleReleasingLockDone",
+			"cycleRestarting"
+		].map(step => {
+			const [type, data] = typeof step === "string" ? [step, undefined] : step
+
+			return { type: "sync", message: { type, syncPair: { uuid }, ...(data === undefined ? {} : { data }) } }
+		})
+
+	const watched = () => {
+		let post: (message: unknown) => void = () => undefined
+		const context: Record<string, unknown> = {
+			window: { desktopAPI: { onMainToWindowMessage: (listener: (message: unknown) => void) => (post = listener) } }
+		}
+
+		runInNewContext(WATCH_LEGACY_SYNC, context)
+
+		return {
+			post: (messages: unknown[]) => messages.forEach(message => post(message)),
+			counts: () => JSON.parse(JSON.stringify(context["__e2eSync"])) as LegacySyncCounts
+		}
+	}
+
+	it("counts a pass that re-read a tree and found nothing to do", () => {
+		const sync = watched()
+
+		sync.post([...pass("a", 3), ...pass("a", 0), ...pass("a", 0), ...pass("b", 0)])
+
+		expect(sync.counts().quiet).toEqual({ a: 2, b: 1 })
+	})
+
+	it("counts cycleNoChanges, and starts over after a pass with deltas", () => {
+		const sync = watched()
+		const noChanges = { type: "sync", message: { type: "cycleNoChanges", syncPair: { uuid: "a" } } }
+
+		sync.post([noChanges, noChanges, ...pass("a", 1), noChanges])
+
+		expect(sync.counts().quiet).toEqual({ a: 1 })
 	})
 })
 

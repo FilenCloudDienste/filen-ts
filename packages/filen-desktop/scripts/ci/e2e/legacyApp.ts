@@ -78,28 +78,35 @@ export async function legacySignIn(
 	})
 }
 
-// Counts the old engine's per-pair messages as main posts them to the page (cycleNoChanges: a pass found nothing to
-// do), keyed by the pair's uuid, and every message type; keeps each pair's last non-empty error and ignore lists
-// (localTreeErrors, taskErrors, localTreeIgnored, remoteTreeIgnored: paths and reasons) for the evidence.
+// Counts the old engine's per-pair messages as main posts them to the page, keyed by the pair's uuid, and every message
+// type; keeps each pair's last non-empty error and ignore lists (localTreeErrors, taskErrors, localTreeIgnored,
+// remoteTreeIgnored: paths and reasons) for the evidence. `quiet` is a pair's passes in a row that found nothing to do:
+// cycleNoChanges (neither tree read as changed) or deltasCount 0 (a tree re-read, nothing to apply). The second is
+// how a converged pair passes while anyone writes to the account: /v3/dir/tree hands a device the whole tree again
+// once the account's last event moved, for any directory, so 3.x then never posts cycleNoChanges. A pass with deltas
+// starts the count over.
+export const WATCH_LEGACY_SYNC = `(() => {
+	if (globalThis.__e2eSync) return
+	const state = (globalThis.__e2eSync = { quiet: {}, types: {}, details: {} })
+	const kept = ["localTreeErrors", "taskErrors", "localTreeIgnored", "remoteTreeIgnored"]
+	window.desktopAPI.onMainToWindowMessage(message => {
+		if (!message || message.type !== "sync" || !message.message) return
+		const type = String(message.message.type)
+		state.types[type] = (state.types[type] ?? 0) + 1
+		const uuid = message.message.syncPair && message.message.syncPair.uuid
+		if (typeof uuid !== "string") return
+		const data = message.message.data
+		if (type === "cycleNoChanges" || (type === "deltasCount" && data && data.count === 0)) state.quiet[uuid] = (state.quiet[uuid] ?? 0) + 1
+		else if (type === "deltasCount") state.quiet[uuid] = 0
+		const list = data && (data.errors ?? data.ignored)
+		if (kept.includes(type) && Array.isArray(list) && list.length > 0) {
+			state.details[uuid + " " + type] = JSON.stringify(list).slice(0, 4000)
+		}
+	})
+})()`
+
 export async function watchLegacySync(page: Page): Promise<void> {
-	await page.evaluate(`(() => {
-		if (globalThis.__e2eSync) return
-		const state = (globalThis.__e2eSync = { quiet: {}, types: {}, details: {} })
-		const kept = ["localTreeErrors", "taskErrors", "localTreeIgnored", "remoteTreeIgnored"]
-		window.desktopAPI.onMainToWindowMessage(message => {
-			if (!message || message.type !== "sync" || !message.message) return
-			const type = String(message.message.type)
-			state.types[type] = (state.types[type] ?? 0) + 1
-			const uuid = message.message.syncPair && message.message.syncPair.uuid
-			if (typeof uuid !== "string") return
-			if (type === "cycleNoChanges") state.quiet[uuid] = (state.quiet[uuid] ?? 0) + 1
-			const data = message.message.data
-			const list = data && (data.errors ?? data.ignored)
-			if (kept.includes(type) && Array.isArray(list) && list.length > 0) {
-				state.details[uuid + " " + type] = JSON.stringify(list).slice(0, 4000)
-			}
-		})
-	})()`)
+	await page.evaluate(WATCH_LEGACY_SYNC)
 }
 
 export interface LegacySyncCounts {
