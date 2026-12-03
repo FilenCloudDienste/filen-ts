@@ -113,7 +113,13 @@ test.describe("uploads", () => {
 				const pendingRow = pending.getByRole("listitem", { name: fileName })
 
 				await expect(pendingRow).toBeVisible({ timeout: LIVE_WRITE_TIMEOUT_MS })
-				await expect(pendingRow.getByRole("progressbar", { name: fileName })).toBeVisible()
+				// Attached, not visible: the fill is a scaleX of the progress, so at 0 % its box is empty.
+				const progressbar = pendingRow.getByRole("progressbar", { name: fileName })
+				await expect(progressbar).toHaveCount(1)
+				await expect(progressbar).toHaveAttribute("aria-valuenow", /^\d+(\.\d+)?$/)
+				const valueNow = Number(await progressbar.getAttribute("aria-valuenow"))
+				expect(valueNow).toBeGreaterThanOrEqual(0)
+				expect(valueNow).toBeLessThanOrEqual(100)
 				// A pending row is no item: never an option of the listbox, and the listing's first row.
 				await expect(listbox.getByRole("option", { name: fileName })).toHaveCount(0)
 				await expect(async () => {
