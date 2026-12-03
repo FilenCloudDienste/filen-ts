@@ -43,8 +43,14 @@ import { OLDER_SCENARIO, olderFor, runsOlder } from "./olderPlan.ts"
 // whose SDK must take the account's auth version (checked by job `session`).
 //
 // Each entry gets one test job, whose `timeout` is its setup plus every step it can run at that step's timeout
-// (jobMinutes). Where that overruns the six hours a hosted runner allows (JOB_MAX_MINUTES), the entry's 3.0.47 chain,
-// chain K, chain D and chain O run in a second job (`lane`), listed after every entry's first.
+// (jobMinutes). On an entry whose chain P runs deep, chain P has that job to itself (it is the longest chain); chain L,
+// update-kill and the rest run in a second job (`lane`), and where that overruns the six hours a hosted runner allows
+// (JOB_MAX_MINUTES), the 3.0.47 chain, chains K, D and O and update-flow in a third. Elsewhere those go to a second
+// job only where one job would overrun. Lanes are listed after every entry's first job.
+//
+// The update fault launch (scripts/ci/e2e/updateFaults.ts, before N-1 -> N) runs where `updateFaults` says: on one
+// deep chain P per OS (UPDATE_FAULT_ENTRIES, else that OS's first) and on every install-depth N-1 -> N, the only place
+// its last step ends N-1 with a hard kill rather than a graceful quit.
 //
 //   node scripts/ci/e2ePlan.ts
 
@@ -92,8 +98,10 @@ export interface TestEntry extends Entry {
 	updateFlow: boolean
 	// Chain P also runs the cloud-storage-full check, which signs in once through the form on the quota account.
 	quota: boolean
-	// "" for the entry's job; else the second job of an entry whose chains do not fit one (jobMinutes), named by what
-	// it runs ("older", "keyring", "dragout", "openinapp", "update-flow" or a combination such as "older-keyring").
+	// N-1 -> N runs the update fault launch first (scripts/ci/e2e/updateFaults.ts); E2E_UPDATE_FAULTS=0 skips it.
+	updateFaults: boolean
+	// "" for the entry's job; else a further job (splitJob), named by what it runs ("legacy", "update-kill", "older",
+	// "keyring", "dragout", "openinapp", "update-flow" or a combination such as "legacy-update-kill-dragout").
 	lane: string
 	// The job's timeout-minutes (jobMinutes).
 	timeout: number
@@ -245,6 +253,14 @@ export const SESSION_SLOTS = 2
 // The entry whose chain P checks the cloud storage full (the quota account), when the run's logins leave room for its
 // sign-in.
 export const QUOTA_ENTRY = "linux-x64-deb"
+// Per OS, the deep chain P that runs the update fault launch: each OS's main format on its fastest runner. The fault
+// steps are electron-updater's download, verify and staging logic, the same per OS whatever the arch or package; what
+// differs per OS (the NSIS per-arch staging, Squirrel.Mac refusing the truncated zip) is each OS's own entry here.
+export const UPDATE_FAULT_ENTRIES: Readonly<Record<Os, string>> = {
+	windows: "win-x64-nsis",
+	mac: "mac-arm64-dmg",
+	linux: "linux-x64-deb"
+}
 // A run's worst case, whatever is asked: with MAX_OTHER_RUNS others (desktop-e2e.yml) the account stays well inside
 // its 90 logins an hour even if every runner shared one IP.
 export const MAX_LOGINS_PER_RUN = 10
@@ -303,28 +319,38 @@ export function jobMinutes(parts: JobParts): number {
 	return Math.max(JOB_MIN_MINUTES, SETUP_MINUTES + steps.reduce((sum, minutes) => sum + minutes, 0))
 }
 
-// An entry's jobs: one, or where its chains overrun JOB_MAX_MINUTES, the 3.0.47 chain, chains K, D and O and scenario
-// update-flow in a second job on a runner of their own (they share nothing with chains P and L but the build).
+// An entry's jobs, each on a runner of its own (they share nothing but the build). Where chain P runs deep it has the
+// first job to itself, so the longest chain is not lengthened by the others; chain L, update-kill and the rest take a
+// second, and where that overruns JOB_MAX_MINUTES, the 3.0.47 chain, chains K, D and O and update-flow a third.
+// Elsewhere one job, or where it overruns JOB_MAX_MINUTES, those in a second.
 export function splitJob(parts: JobParts): JobParts[] {
-	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !(parts.older || parts.keyring || parts.dragout || parts.openinapp || parts.updateFlow)) {
+	const noSide = { older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false, updateFlow: false }
+	const noUpdate = { previous: false, legacy: false, deepPrevious: false, deepLegacy: false, updateKill: false }
+	const side = parts.older || parts.keyring || parts.dragout || parts.openinapp || parts.updateFlow
+
+	if (parts.deepPrevious && (parts.legacy || parts.updateKill || side)) {
+		const chainP = { ...parts, ...noSide, legacy: false, deepLegacy: false, updateKill: false }
+		const rest = { ...parts, previous: false, deepPrevious: false, spike: "" as const }
+
+		return jobMinutes(rest) <= JOB_MAX_MINUTES || !side || !(parts.legacy || parts.updateKill)
+			? [chainP, rest]
+			: [chainP, { ...rest, ...noSide }, { ...rest, ...noUpdate }]
+	}
+
+	if (jobMinutes(parts) <= JOB_MAX_MINUTES || !side) {
 		return [parts]
 	}
 
 	return [
-		{ ...parts, older: false, deepOlder: false, keyring: false, dragout: false, openinapp: false, updateFlow: false },
-		{
-			...parts,
-			previous: false,
-			legacy: false,
-			deepPrevious: false,
-			deepLegacy: false,
-			updateKill: false
-		}
+		{ ...parts, ...noSide },
+		{ ...parts, ...noUpdate }
 	]
 }
 
 function laneOf(parts: JobParts): string {
 	return [
+		parts.legacy ? "legacy" : "",
+		parts.updateKill ? "update-kill" : "",
 		parts.older ? "older" : "",
 		parts.keyring ? "keyring" : "",
 		parts.dragout ? "dragout" : "",
@@ -616,7 +642,7 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 		}
 		return splitJob(parts).map((job, index) => ({ entry, job, lane: index === 0 ? "" : laneOf(job) }))
 	})
-	// Every entry's job, then the second jobs, so the first ones' sign-ins keep their spacing.
+	// Every entry's job, then the further jobs, so the first ones' sign-ins keep their spacing.
 	const jobs = [...perEntry.map(([first]) => first), ...perEntry.flatMap(([, ...rest]) => rest)].filter(job => job !== undefined)
 
 	let realCount = 0
@@ -641,10 +667,22 @@ export function plan(input: PlanInput, readiness: DeepReadiness = { ready: DEEP_
 			// Only the form sign-ins are spaced, per job; a seeded chain makes no login.
 			stagger: signInPrevious === "real" || signInLegacy === "real" || signInOlder === "real" ? STAGGER_SECONDS * realCount++ : 0,
 			quota: false,
+			// Every install-depth N-1 -> N; the deep ones per OS below.
+			updateFaults: job.previous && !job.deepPrevious,
 			lane,
 			timeout
 		}
 	})
+	// The update faults on one deep chain P per OS: its main format where the run has it, else the OS's first.
+	for (const os of oses) {
+		const chainP = tests.filter(entry => entry.os === os && entry.deepPrevious)
+		const faulted = chainP.find(entry => idOf(entry) === UPDATE_FAULT_ENTRIES[os]) ?? chainP[0]
+
+		if (faulted !== undefined) {
+			faulted.updateFaults = true
+		}
+	}
+
 	const builds = (Object.keys(builders) as Os[])
 		.filter(os => tests.some(entry => entry.os === os))
 		.map((os): BuildEntry => ({ os, runner: builders[os], sign: sign[os] }))

@@ -24,15 +24,15 @@ const killed = (input: PlanInput) =>
 
 describe("e2ePlan update-kill", () => {
 	it("runs in every release run on every entry but rpm", () => {
-		expect(killed({ ...dispatch, profile: "release", eventName: "workflow_call" })).toEqual([
-			"win-x64-nsis",
-			"win-arm64-nsis",
+		expect(killed({ ...dispatch, profile: "release", eventName: "workflow_call" }).sort()).toEqual([
+			"linux-arm64-AppImage",
+			"linux-arm64-deb",
+			"linux-x64-AppImage",
+			"linux-x64-deb",
 			"mac-arm64-dmg",
 			"mac-x64-dmg",
-			"linux-x64-deb",
-			"linux-x64-AppImage",
-			"linux-arm64-deb",
-			"linux-arm64-AppImage"
+			"win-arm64-nsis",
+			"win-x64-nsis"
 		])
 	})
 

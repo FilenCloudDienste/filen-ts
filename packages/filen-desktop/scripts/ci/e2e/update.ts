@@ -600,8 +600,22 @@ export async function runUpdate({
 
 		await hooks?.beforeUpdate()
 
-		// N-1 against a feed that fails in every way first; what follows reads main.log only past it.
-		const settleFaults = legacy
+		// N-1 against a feed that fails in every way first; what follows reads main.log only past it. The run's plan
+		// (scripts/ci/e2ePlan.ts updateFaults) runs it on one deep chain P per OS and every install-depth N-1 -> N;
+		// E2E_UPDATE_FAULTS=0 marks the other entries, unset runs it.
+		const faults = !legacy && process.env["E2E_UPDATE_FAULTS"] !== "0"
+
+		if (!legacy && !faults) {
+			const detail = "not on this entry: the run's plan has them on one entry of this OS (E2E_UPDATE_FAULTS=0)"
+
+			if (hooks?.findings === undefined) {
+				console.log(`update faults: ${detail}`)
+			} else {
+				hooks.findings.info("update faults", detail)
+			}
+		}
+
+		const settleFaults = !faults
 			? () => undefined
 			: await runFaultLaunch({
 					target,

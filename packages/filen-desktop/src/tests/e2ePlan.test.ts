@@ -48,17 +48,20 @@ describe("e2ePlan", () => {
 
 		expect(result.builds.map(entry => entry.os)).toEqual(["windows", "linux"])
 		expect(result.builds.every(entry => !entry.sign)).toBe(true)
-		expect(result.tests).toHaveLength(8)
-		expect(result.tests.every(entry => entry.previous && entry.legacy && !entry.signed && entry.spike === "")).toBe(true)
+		// Each entry's job, and chain L's own on the two deep entries (win-x64-nsis, linux-x64-deb).
+		expect(result.tests).toHaveLength(10)
+		expect(result.tests.every(entry => !entry.signed && entry.spike === "")).toBe(true)
+		expect(result.tests.filter(entry => entry.lane === "").every(entry => entry.previous)).toBe(true)
+		expect(result.tests.filter(entry => entry.legacy)).toHaveLength(8)
 		expect(result.notices.filter(notice => notice.startsWith("macOS is not tested unsigned"))).toHaveLength(1)
 	})
 
 	it("tests every entry signed at release", () => {
 		const result = plan({ ...dispatch, profile: "release", eventName: "push", signed: true })
 
-		// Each entry's job, and the second jobs of the entries whose chains overrun one (jobMinutes).
+		// Each entry's job, chain L's on the seven deep entries, and a third job on the three whose chains overrun two.
 		expect(result.tests.filter(entry => entry.lane === "")).toHaveLength(10)
-		expect(result.tests.filter(entry => entry.lane !== "")).toHaveLength(6)
+		expect(result.tests.filter(entry => entry.lane !== "")).toHaveLength(10)
 		expect(result.builds.every(entry => entry.sign)).toBe(true)
 	})
 
@@ -66,15 +69,15 @@ describe("e2ePlan", () => {
 		const result = plan({ ...dispatch, platforms: "", profile: "", eventName: "schedule", signed: true, scenarios: "", spike: "" })
 
 		expect(result.profile).toBe("nightly")
-		// Each entry's job, and the second jobs of win-x64 and win-arm64 (chains D and O), mac-arm64 (chains D and O)
-		// and the deb (chains K and D).
-		expect(result.tests).toHaveLength(14)
+		// Each entry's job, and chain L's (with chains K, D and O where listed) on the seven deep entries.
+		expect(result.tests).toHaveLength(17)
 		expect(Object.fromEntries(result.builds.map(entry => [entry.os, entry.sign]))).toEqual({ windows: false, mac: true, linux: false })
-		expect(result.tests.filter(entry => entry.lane === "").every(entry => entry.previous && entry.legacy)).toBe(true)
+		expect(result.tests.filter(entry => entry.lane === "").every(entry => entry.previous)).toBe(true)
+		expect(result.tests.filter(entry => entry.legacy)).toHaveLength(10)
 	})
 
 	it("narrows scenarios and formats, and validates both", () => {
-		expect(ids({ ...dispatch, formats: "win-x64-nsis,linux-x64-deb" })).toEqual(["win-x64-nsis", "linux-x64-deb"])
+		expect([...new Set(ids({ ...dispatch, formats: "win-x64-nsis,linux-x64-deb" }))]).toEqual(["win-x64-nsis", "linux-x64-deb"])
 		expect(plan({ ...dispatch, scenarios: "previous" }).tests.every(entry => entry.previous && !entry.legacy)).toBe(true)
 		expect(plan({ ...dispatch, legacy: false }).tests.every(entry => !entry.legacy)).toBe(true)
 		expect(() => plan({ ...dispatch, formats: "win-x64-dmg" })).toThrow()
@@ -124,34 +127,40 @@ describe("e2ePlan depth", () => {
 
 	it("makes the built deep entries deep, staggers them and asks for the harness sign-in", () => {
 		const nightly = plan({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" })
-		const windows = nightly.tests.find(entry => entry.platform === "win" && entry.arch === "x64")
+		// Both chains of an entry, wherever its jobs run them.
+		const chains = (os: string, arch: string, format?: string) => {
+			const of = nightly.tests.filter(
+				entry => entry.os === os && entry.arch === arch && (format === undefined || entry.format === format)
+			)
 
+			return [of.some(entry => entry.deepPrevious), of.some(entry => entry.deepLegacy)]
+		}
 		const mac = nightly.tests.find(entry => entry.platform === "mac")
 
+		// Chain P's jobs (the 4.x form sign-ins spaced), then chain L's (the 3.0.55 ones after them).
 		expect(deep({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" })).toEqual([
 			"win-x64-nsis@0",
-			"win-arm64-nsis@20",
-			"mac-arm64-dmg@40",
-			"linux-x64-deb@60",
-			"linux-x64-AppImage@80",
+			"win-arm64-nsis@0",
+			"mac-arm64-dmg@20",
+			"linux-x64-deb@40",
+			"linux-x64-AppImage@0",
 			"linux-arm64-deb@0",
 			"linux-arm64-AppImage@0",
 			"win-x64-nsis@0",
-			"win-arm64-nsis@0",
-			"mac-arm64-dmg@0",
-			"linux-x64-deb@0"
+			"win-arm64-nsis@60",
+			"mac-arm64-dmg@80",
+			"linux-x64-deb@0",
+			"linux-x64-AppImage@100",
+			"linux-arm64-deb@0",
+			"linux-arm64-AppImage@0"
 		])
 		expect(nightly.session).toBe(true)
-		expect([windows?.deepPrevious, windows?.deepLegacy]).toEqual([true, true])
-		expect([mac?.deepPrevious, mac?.deepLegacy]).toEqual([true, true])
-		expect(nightly.tests.find(entry => entry.format === "deb" && entry.arch === "x64")?.deepLegacy).toBe(true)
+		expect(chains("windows", "x64")).toEqual([true, true])
+		expect(chains("mac", "arm64")).toEqual([true, true])
+		expect(chains("linux", "x64", "deb")).toEqual([true, true])
 		// Both AppImages run both chains every night too.
-		expect(
-			nightly.tests.filter(entry => entry.format === "AppImage").map(entry => [entry.runner, entry.deepPrevious, entry.deepLegacy])
-		).toEqual([
-			["ubuntu-24.04", true, true],
-			["ubuntu-24.04-arm", true, true]
-		])
+		expect(chains("linux", "x64", "AppImage")).toEqual([true, true])
+		expect(chains("linux", "arm64", "AppImage")).toEqual([true, true])
 		// rpm and macOS x64 stay at install depth.
 		expect(
 			nightly.tests
@@ -185,20 +194,25 @@ describe("e2ePlan depth", () => {
 		// The nightly macOS builds are Developer-ID signed (Squirrel.Mac needs it), Windows and Linux are not.
 		expect(Object.fromEntries(nightly.builds.map(build => [build.os, build.sign]))).toEqual({ windows: false, mac: true, linux: false })
 		expect(mac?.signed).toBe(true)
-		// Then the second jobs (3.0.47, chains K, D and O): the real 3.0.47 sign-in spaced after the others.
+		// Then the further jobs (chain L and update-kill; 3.0.47, chains K, D and O): every real sign-in spaced.
 		expect(deep({ ...dispatch, profile: "release", signed: true })).toEqual([
 			"win-x64-nsis@0",
-			"win-arm64-nsis@20",
-			"mac-arm64-dmg@40",
-			"linux-x64-deb@60",
-			"linux-x64-AppImage@80",
+			"win-arm64-nsis@0",
+			"mac-arm64-dmg@20",
+			"linux-x64-deb@40",
+			"linux-x64-AppImage@0",
 			"linux-arm64-deb@0",
 			"linux-arm64-AppImage@0",
-			"win-x64-nsis@100",
-			"win-arm64-nsis@0",
+			"win-x64-nsis@0",
+			"win-x64-nsis@60",
+			"win-arm64-nsis@80",
+			"mac-arm64-dmg@100",
 			"mac-arm64-dmg@0",
 			"linux-x64-deb@0",
-			"linux-arm64-deb@0"
+			"linux-x64-deb@0",
+			"linux-x64-AppImage@120",
+			"linux-arm64-deb@0",
+			"linux-arm64-AppImage@0"
 		])
 		// A custom deep run without FORMATS takes the release's deep entries, with the same form sign-ins.
 		expect(plan({ ...dispatch, signed: true, depth: "deep" }).logins).toBe(SESSION_SLOTS + 6 + 1)
@@ -214,13 +228,18 @@ describe("e2ePlan depth", () => {
 		const windows = named.tests.find(entry => entry.platform === "win")
 
 		expect([windows?.deepPrevious, windows?.deepLegacy]).toEqual([true, false])
+		// Windows' chain L stays at install depth, in a job of its own beside the deep chain P.
 		expect(deepWith({ ...dispatch, depth: "deep", formats: "win-x64-nsis,linux-x64-deb" })).toEqual([
 			"win-x64-nsis@0",
+			"linux-x64-deb@20",
+			"linux-x64-deb@40"
+		])
+		expect(deepWith({ ...dispatch, depth: "deep" })).toEqual(["linux-x64-deb@0", "linux-x64-deb@20"])
+		expect(deepWith({ ...dispatch, formats: "win-x64-nsis" })).toEqual([])
+		expect(deepWith({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" })).toEqual([
+			"linux-x64-deb@0",
 			"linux-x64-deb@20"
 		])
-		expect(deepWith({ ...dispatch, depth: "deep" })).toEqual(["linux-x64-deb@0"])
-		expect(deepWith({ ...dispatch, formats: "win-x64-nsis" })).toEqual([])
-		expect(deepWith({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" })).toEqual(["linux-x64-deb@0"])
 		// Chains D and O are the only chains being brought up.
 		expect(
 			Object.values(DEEP_TRIAL)
@@ -231,7 +250,10 @@ describe("e2ePlan depth", () => {
 		// The real tables: a custom deep run naming Windows arm64 runs both chains on its own runner.
 		const arm = plan({ ...dispatch, platforms: "windows", depth: "deep", formats: "win-arm64-nsis" })
 
-		expect(arm.tests.map(entry => [entry.runner, entry.deepPrevious, entry.deepLegacy])).toEqual([["windows-11-arm", true, true]])
+		expect(arm.tests.map(entry => [entry.runner, entry.deepPrevious, entry.deepLegacy])).toEqual([
+			["windows-11-arm", true, false],
+			["windows-11-arm", false, true]
+		])
 		expect(arm.logins).toBe(SESSION_SLOTS + 2)
 
 		// macOS chain P alone, named: one form sign-in.
@@ -244,7 +266,8 @@ describe("e2ePlan depth", () => {
 		const appImage = plan({ ...dispatch, platforms: "linux", depth: "deep", formats: "linux-arm64-AppImage" })
 
 		expect(appImage.tests.map(entry => [entry.runner, entry.deepPrevious, entry.deepLegacy])).toEqual([
-			["ubuntu-24.04-arm", true, true]
+			["ubuntu-24.04-arm", true, false],
+			["ubuntu-24.04-arm", false, true]
 		])
 	})
 
@@ -262,7 +285,10 @@ describe("e2ePlan depth", () => {
 		])
 		// Named but not deep, or deep but not named: install depth.
 		expect(deepWith({ ...dispatch, platforms: "linux", formats: "linux-x64-rpm" })).toEqual([])
-		expect(deepWith({ ...dispatch, platforms: "linux", depth: "deep", formats: "linux-x64-deb" })).toEqual(["linux-x64-deb:true:true"])
+		expect(deepWith({ ...dispatch, platforms: "linux", depth: "deep", formats: "linux-x64-deb" })).toEqual([
+			"linux-x64-deb:true:false",
+			"linux-x64-deb:false:true"
+		])
 		expect(deepWith({ ...dispatch, platforms: "linux", depth: "deep" }).some(entry => entry.includes("rpm"))).toBe(false)
 		expect(
 			deepWith({ ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" }).some(entry => entry.includes("rpm"))
@@ -277,7 +303,10 @@ describe("e2ePlan depth", () => {
 		expect(plan({ ...dispatch, scenarios: "legacy" }).tests.find(entry => entry.deep)?.previous).toBe(false)
 		expect(plan({ ...dispatch, scenarios: "legacy" }).logins).toBe(SESSION_SLOTS + 2)
 		expect(deep({ ...dispatch, spike: "s1" })).toEqual([])
-		expect(deep({ ...dispatch, depth: "deep", formats: "linux-arm64-deb,linux-x64-rpm" })).toEqual(["linux-arm64-deb@0"])
+		expect(deep({ ...dispatch, depth: "deep", formats: "linux-arm64-deb,linux-x64-rpm" })).toEqual([
+			"linux-arm64-deb@0",
+			"linux-arm64-deb@20"
+		])
 		expect(() => plan({ ...dispatch, depth: "deepest" })).toThrow()
 	})
 
@@ -298,9 +327,11 @@ describe("e2ePlan depth", () => {
 describe("e2ePlan sign-ins", () => {
 	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", spike: "" }
 	const release = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
+	const idOf = (entry: { platform: string; arch: string; format: string }) => `${entry.platform}-${entry.arch}-${entry.format}`
+	// Every job with a deep chain P or L (chain P's jobs first, then chain L's), how each signs in and its spacing.
 	const signIns = (input: PlanInput) =>
 		plan(input)
-			.tests.filter(entry => entry.deep && entry.lane === "")
+			.tests.filter(entry => entry.deepPrevious || entry.deepLegacy)
 			.map(
 				entry =>
 					`${entry.platform}-${entry.arch}-${entry.format} ${entry.signInPrevious}/${entry.signInLegacy}@${String(entry.stagger)}`
@@ -308,22 +339,36 @@ describe("e2ePlan sign-ins", () => {
 
 	it("signs in through a form once per OS and chain, on different entries, rotated by the day at night", () => {
 		expect(signIns({ ...nightly, day: 0 })).toEqual([
-			"win-x64-nsis real/seeded@0",
-			"win-arm64-nsis seeded/real@20",
-			"mac-arm64-dmg real/real@40",
-			"linux-x64-deb real/seeded@60",
-			"linux-x64-AppImage seeded/real@80",
-			"linux-arm64-deb seeded/seeded@0",
-			"linux-arm64-AppImage seeded/seeded@0"
+			"win-x64-nsis real/@0",
+			"win-arm64-nsis seeded/@0",
+			"mac-arm64-dmg real/@20",
+			"linux-x64-deb real/@40",
+			"linux-x64-AppImage seeded/@0",
+			"linux-arm64-deb seeded/@0",
+			"linux-arm64-AppImage seeded/@0",
+			"win-x64-nsis /seeded@0",
+			"win-arm64-nsis /real@60",
+			"mac-arm64-dmg /real@80",
+			"linux-x64-deb /seeded@0",
+			"linux-x64-AppImage /real@100",
+			"linux-arm64-deb /seeded@0",
+			"linux-arm64-AppImage /seeded@0"
 		])
 		expect(signIns({ ...nightly, day: 1 })).toEqual([
-			"win-x64-nsis seeded/real@0",
-			"win-arm64-nsis real/seeded@20",
-			"mac-arm64-dmg real/real@40",
-			"linux-x64-deb seeded/seeded@0",
-			"linux-x64-AppImage real/seeded@60",
-			"linux-arm64-deb seeded/real@80",
-			"linux-arm64-AppImage seeded/seeded@0"
+			"win-x64-nsis seeded/@0",
+			"win-arm64-nsis real/@0",
+			"mac-arm64-dmg real/@20",
+			"linux-x64-deb seeded/@0",
+			"linux-x64-AppImage real/@40",
+			"linux-arm64-deb seeded/@0",
+			"linux-arm64-AppImage seeded/@0",
+			"win-x64-nsis /real@60",
+			"win-arm64-nsis /seeded@0",
+			"mac-arm64-dmg /real@80",
+			"linux-x64-deb /seeded@0",
+			"linux-x64-AppImage /seeded@0",
+			"linux-arm64-deb /real@100",
+			"linux-arm64-AppImage /seeded@0"
 		])
 		// Linux's four entries take four nights to come round, Windows' two; macOS's one entry signs both chains in every night.
 		expect(signIns({ ...nightly, day: 4 })).toEqual(signIns({ ...nightly, day: 0 }))
@@ -341,27 +386,29 @@ describe("e2ePlan sign-ins", () => {
 		] as const) {
 			for (const day of days) {
 				const result = plan({ ...input, day })
-				// Each entry's own job (a second job runs 3.0.47 and chain K only).
-				const deep = result.tests.filter(entry => entry.deep && entry.lane === "")
+				// Chain P's jobs and chain L's, on the same entries.
+				const chainP = result.tests.filter(entry => entry.deepPrevious)
+				const chainL = result.tests.filter(entry => entry.deepLegacy)
 
-				expect(deep.length).toBe(input === nightly || input === release || input.depth === "deep" ? 7 : 3)
-				expect(deep.every(entry => entry.deepPrevious && entry.deepLegacy)).toBe(true)
+				expect(chainP.length).toBe(input === nightly || input === release || input.depth === "deep" ? 7 : 3)
+				expect(chainL.map(idOf)).toEqual(chainP.map(idOf))
 
 				for (const os of ["windows", "mac", "linux"] as const) {
-					const ofOs = deep.filter(entry => entry.os === os)
-					const realPrevious = ofOs.filter(entry => entry.signInPrevious === "real")
-					const realLegacy = ofOs.filter(entry => entry.signInLegacy === "real")
+					const previousOfOs = chainP.filter(entry => entry.os === os)
+					const legacyOfOs = chainL.filter(entry => entry.os === os)
+					const realPrevious = previousOfOs.filter(entry => entry.signInPrevious === "real").map(idOf)
+					const realLegacy = legacyOfOs.filter(entry => entry.signInLegacy === "real").map(idOf)
 
 					expect(realPrevious).toHaveLength(1)
 					expect(realLegacy).toHaveLength(1)
 
-					if (ofOs.length > 1) {
+					if (previousOfOs.length > 1) {
 						expect(realPrevious[0]).not.toBe(realLegacy[0])
 					}
 
 					// Every other chain is seeded.
-					expect(ofOs.filter(entry => entry.signInPrevious === "seeded")).toHaveLength(ofOs.length - 1)
-					expect(ofOs.filter(entry => entry.signInLegacy === "seeded")).toHaveLength(ofOs.length - 1)
+					expect(previousOfOs.filter(entry => entry.signInPrevious === "seeded")).toHaveLength(previousOfOs.length - 1)
+					expect(legacyOfOs.filter(entry => entry.signInLegacy === "seeded")).toHaveLength(legacyOfOs.length - 1)
 				}
 
 				// A release also signs 3.0.47 in once (scripts/ci/olderPlan.ts); the quota account's sign-in on linux-x64-deb on top.
@@ -369,7 +416,7 @@ describe("e2ePlan sign-ins", () => {
 				expect(result.logins).toBeLessThanOrEqual(MAX_LOGINS_PER_RUN)
 
 				if (input === nightly) {
-					for (const entry of deep) {
+					for (const entry of [...chainP, ...chainL]) {
 						const id = `${entry.platform}-${entry.arch}-${entry.format}`
 
 						if (entry.signInPrevious === "real") {
@@ -389,9 +436,17 @@ describe("e2ePlan sign-ins", () => {
 	})
 
 	it("keeps release and custom runs on one choice whatever the day", () => {
+		// Which chain signs in where (a release's spacing also counts its real 3.0.47 sign-in).
+		const choice = (input: PlanInput) => signIns(input).map(line => line.replace(/@\d+$/, ""))
+
 		expect(signIns({ ...release, day: 1 })).toEqual(signIns({ ...release, day: 0 }))
-		expect(signIns({ ...nightly, day: 0 })).toEqual(signIns({ ...release, day: 7 }))
-		expect(signIns({ ...dispatch, day: 3 })).toEqual(["win-x64-nsis real/real@0", "linux-x64-deb real/real@20"])
+		expect(choice({ ...nightly, day: 0 })).toEqual(choice({ ...release, day: 7 }))
+		expect(signIns({ ...dispatch, day: 3 })).toEqual([
+			"win-x64-nsis real/@0",
+			"linux-x64-deb real/@20",
+			"win-x64-nsis /real@40",
+			"linux-x64-deb /real@60"
+		])
 	})
 
 	it("spaces only the entries that sign in through a form", () => {
@@ -409,7 +464,14 @@ describe("e2ePlan sign-ins", () => {
 	it("signs every deep chain in through its form only when a custom run asks, within the run's login cap", () => {
 		const custom = { ...dispatch, platforms: "windows,mac", signed: true, depth: "deep", signin: "real" }
 
-		expect(signIns(custom)).toEqual(["win-x64-nsis real/real@0", "win-arm64-nsis real/real@20", "mac-arm64-dmg real/real@40"])
+		expect(signIns(custom)).toEqual([
+			"win-x64-nsis real/@0",
+			"win-arm64-nsis real/@20",
+			"mac-arm64-dmg real/@40",
+			"win-x64-nsis /real@60",
+			"win-arm64-nsis /real@80",
+			"mac-arm64-dmg /real@100"
+		])
 		// Both slots, then six form sign-ins: Windows' two entries both chains, macOS's one both chains.
 		expect(plan(custom).logins).toBe(SESSION_SLOTS + 6)
 		expect(plan(custom).logins).toBeLessThanOrEqual(MAX_LOGINS_PER_RUN)
@@ -515,14 +577,17 @@ describe("e2ePlan chain D (drag-out)", () => {
 
 		const beside = plan({ ...dispatch, scenarios: "previous,dragout", depth: "deep", formats: "win-x64-nsis,linux-x64-deb" })
 
-		expect(beside.tests.map(entry => [entry.format, entry.deepPrevious, entry.dragout])).toEqual([
-			["nsis", true, true],
-			["deb", true, true]
+		// Beside chain P, in a job of its own (chain P's is the longest).
+		expect(beside.tests.map(entry => [entry.format, entry.deepPrevious, entry.dragout, entry.lane])).toEqual([
+			["nsis", true, false, ""],
+			["deb", true, false, ""],
+			["nsis", false, true, "dragout"],
+			["deb", false, true, "dragout"]
 		])
 
 		const unnamed = plan({ ...dispatch, scenarios: "previous,dragout", depth: "deep", formats: "linux-x64-deb", platforms: "linux" })
 
-		expect(unnamed.tests.map(entry => entry.dragout)).toEqual([true])
+		expect(unnamed.tests.map(entry => entry.dragout)).toEqual([false, true])
 		expect(plan({ ...dispatch, scenarios: "previous,dragout" }).notices.some(notice => notice.startsWith("Chain D is in trial"))).toBe(
 			false
 		)
@@ -555,17 +620,17 @@ describe("e2ePlan chain D (drag-out)", () => {
 		expect(dragIds(dispatch, promoted)).toEqual([])
 	})
 
-	it("moves to the second job where an entry's chains overrun six hours", () => {
+	it("runs beside chain L where that fits six hours, else in a third job", () => {
 		const release = plan({ ...dispatch, profile: "release", eventName: "workflow_call", signed: true }, promoted)
-		const second = release.tests.filter(entry => entry.lane !== "")
+		const further = release.tests.filter(entry => entry.lane !== "")
 
-		expect(second.every(entry => !entry.deepPrevious && !entry.deepLegacy)).toBe(true)
-		expect(second.filter(entry => entry.dragout).map(entry => `${entry.platform}-${entry.arch} ${entry.lane}`)).toEqual([
+		expect(further.every(entry => !entry.deepPrevious)).toBe(true)
+		expect(further.filter(entry => entry.dragout).map(entry => `${entry.platform}-${entry.arch} ${entry.lane}`)).toEqual([
 			"win-x64 older-dragout-openinapp-update-flow",
-			"win-arm64 dragout-openinapp-update-flow",
+			"win-arm64 legacy-update-kill-dragout-openinapp-update-flow",
 			"mac-arm64 older-dragout-openinapp-update-flow",
 			"linux-x64 older-keyring-dragout",
-			"linux-arm64 dragout"
+			"linux-arm64 legacy-update-kill-dragout"
 		])
 	})
 })
@@ -614,8 +679,9 @@ describe("e2ePlan chain O (open in default app)", () => {
 		const linux = plan({ ...dispatch, scenarios: "previous,openinapp", depth: "deep", formats: "win-x64-nsis,linux-x64-deb" })
 
 		expect(linux.tests.map(entry => [entry.format, entry.openinapp])).toEqual([
-			["nsis", true],
-			["deb", false]
+			["nsis", false],
+			["deb", false],
+			["nsis", true]
 		])
 		expect(linux.notices).toContain("Chain O skips Linux: the runners have no default app for xdg-open to open a file with.")
 		// Unsigned, macOS drops out as for every scenario.
@@ -673,7 +739,7 @@ describe("e2ePlan update-flow", () => {
 		expect(flows({ ...dispatch, signed: true })).toEqual([])
 		expect(flows({ ...dispatch, signed: true, scenarios: "update-kill" })).toEqual([])
 		expect(ids({ ...dispatch, signed: true, scenarios: "update-flow" })).toEqual(UPDATE_FLOW_FORMATS)
-		expect(flows({ ...dispatch, signed: true, scenarios: "previous,update-flow" })).toEqual(UPDATE_FLOW_FORMATS)
+		expect(flows({ ...dispatch, signed: true, scenarios: "previous,update-flow" }).sort()).toEqual([...UPDATE_FLOW_FORMATS].sort())
 		// Unsigned: macOS is left out.
 		expect(ids({ ...dispatch, scenarios: "update-flow" })).toEqual(["win-x64-nsis", "win-arm64-nsis", "linux-x64-AppImage"])
 		expect(ids({ ...dispatch, signed: true, scenarios: "update-flow", formats: "linux-x64-AppImage,linux-x64-deb" })).toEqual([
@@ -772,53 +838,42 @@ describe("e2ePlan job timeouts", () => {
 		}
 	})
 
-	it("runs 3.0.47, chains K, D and O in a second job where an entry's chains overrun six hours", () => {
+	it("runs chain P alone on a deep entry, and 3.0.47, chains K, D and O in a further job where they overrun six hours", () => {
 		const lanes = (input: PlanInput) =>
 			plan(input)
 				.tests.filter(entry => entry.lane !== "")
 				.map(entry => `${idOf(entry)} ${entry.lane}`)
 
+		// Chain P alone on every deep entry; chain L and update-kill with what else fits six hours, the rest in a third.
 		expect(lanes(release)).toEqual([
+			"win-x64-nsis legacy-update-kill",
 			"win-x64-nsis older-dragout-openinapp-update-flow",
-			"win-arm64-nsis dragout-openinapp-update-flow",
+			"win-arm64-nsis legacy-update-kill-dragout-openinapp-update-flow",
+			"mac-arm64-dmg legacy-update-kill",
 			"mac-arm64-dmg older-dragout-openinapp-update-flow",
+			"linux-x64-deb legacy-update-kill",
 			"linux-x64-deb older-keyring-dragout",
-			"linux-x64-AppImage update-flow",
-			"linux-arm64-deb dragout"
+			"linux-x64-AppImage legacy-update-kill-update-flow",
+			"linux-arm64-deb legacy-update-kill-dragout",
+			"linux-arm64-AppImage legacy-update-kill"
 		])
-		// A Wednesday night: chain K and the install-depth 3.0.47 update beside P and L on the deb, update-flow on macOS.
-		expect(lanes({ ...nightly, day: 6 })).toEqual([
-			"win-x64-nsis older-dragout-openinapp",
-			"win-arm64-nsis dragout-openinapp",
-			"mac-arm64-dmg dragout-openinapp-update-flow",
-			"linux-x64-deb older-keyring-dragout"
-		])
-		expect(lanes({ ...nightly, day: 0 })).toEqual([
-			"win-x64-nsis dragout-openinapp-update-flow",
-			"win-arm64-nsis dragout-openinapp",
-			"mac-arm64-dmg dragout-openinapp",
-			"linux-x64-deb keyring-dragout"
-		])
-		// The nights update-flow runs on Windows on Arm (beside chains D and O), macOS (beside chain O) and the AppImage (alone).
-		expect(lanes({ ...nightly, day: 1 })).toEqual([
-			"win-x64-nsis dragout-openinapp",
-			"win-arm64-nsis dragout-openinapp-update-flow",
-			"mac-arm64-dmg dragout-openinapp",
-			"linux-x64-deb keyring-dragout"
-		])
-		expect(lanes({ ...nightly, day: 2 })).toEqual([
-			"win-x64-nsis dragout-openinapp",
-			"win-arm64-nsis dragout-openinapp",
-			"mac-arm64-dmg dragout-openinapp-update-flow",
-			"linux-x64-deb keyring-dragout"
-		])
-		expect(lanes({ ...nightly, day: 3 })).toEqual([
-			"win-x64-nsis dragout-openinapp",
-			"win-arm64-nsis dragout-openinapp",
-			"mac-arm64-dmg dragout-openinapp",
-			"linux-x64-deb keyring-dragout",
-			"linux-x64-AppImage update-flow"
-		])
+		// At night (no update-kill) chain L takes the side chains along: two jobs per deep entry.
+		const night = (flow: string, older: boolean) => [
+			`win-x64-nsis legacy${older ? "-older" : ""}-dragout-openinapp${flow === "win-x64-nsis" ? "-update-flow" : ""}`,
+			`win-arm64-nsis legacy-dragout-openinapp${flow === "win-arm64-nsis" ? "-update-flow" : ""}`,
+			`mac-arm64-dmg legacy-dragout-openinapp${flow === "mac-arm64-dmg" ? "-update-flow" : ""}`,
+			`linux-x64-deb legacy${older ? "-older" : ""}-keyring-dragout`,
+			`linux-x64-AppImage legacy${flow === "linux-x64-AppImage" ? "-update-flow" : ""}`,
+			"linux-arm64-deb legacy-dragout",
+			"linux-arm64-AppImage legacy"
+		]
+
+		// A Wednesday night: the install-depth 3.0.47 update beside chain L on Windows x64 and the deb.
+		expect(lanes({ ...nightly, day: 6 })).toEqual(night("mac-arm64-dmg", true))
+		expect(lanes({ ...nightly, day: 0 })).toEqual(night("win-x64-nsis", false))
+		expect(lanes({ ...nightly, day: 1 })).toEqual(night("win-arm64-nsis", false))
+		expect(lanes({ ...nightly, day: 2 })).toEqual(night("mac-arm64-dmg", false))
+		expect(lanes({ ...nightly, day: 3 })).toEqual(night("linux-x64-AppImage", false))
 
 		const second = plan(release).tests.find(entry => entry.lane === "older-keyring-dragout")
 
@@ -836,6 +891,105 @@ describe("e2ePlan job timeouts", () => {
 			keyring: true,
 			dragout: true
 		})
+	})
+})
+
+describe("e2ePlan deep lanes and update faults", () => {
+	const release: PlanInput = { ...dispatch, profile: "release", eventName: "workflow_call", signed: true }
+	const nightly: PlanInput = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
+	const idOf = (entry: { platform: string; arch: string; format: string }) => `${entry.platform}-${entry.arch}-${entry.format}`
+
+	it("gives chain P a job of its own on every deep entry, chain L and update-kill a second", () => {
+		for (const input of [release, ...[0, 1, 2, 3, 4, 5, 6].map(day => ({ ...nightly, day })), { ...dispatch, signed: true }]) {
+			const result = plan(input)
+			const chainP = result.tests.filter(entry => entry.deepPrevious)
+
+			expect(chainP.length).toBeGreaterThan(0)
+
+			for (const entry of chainP) {
+				expect(entry).toMatchObject({
+					lane: "",
+					legacy: false,
+					deepLegacy: false,
+					older: false,
+					keyring: false,
+					dragout: false,
+					openinapp: false,
+					updateKill: false,
+					updateFlow: false
+				})
+
+				const second = result.tests.filter(other => idOf(other) === idOf(entry) && other.lane !== "")
+
+				expect(second.find(other => other.deepLegacy)?.lane).toMatch(/^legacy/)
+				expect(second.every(other => !other.previous && !other.deepPrevious && !other.quota)).toBe(true)
+
+				if (input === release && entry.format !== "rpm") {
+					expect(second.find(other => other.updateKill)?.deepLegacy).toBe(true)
+				}
+			}
+		}
+	})
+
+	it("keeps a release at four macOS jobs at once", () => {
+		expect(
+			plan(release)
+				.tests.filter(entry => entry.os === "mac")
+				.map(entry => `${idOf(entry)} ${entry.lane}`.trim())
+		).toEqual(["mac-arm64-dmg", "mac-x64-dmg", "mac-arm64-dmg legacy-update-kill", "mac-arm64-dmg older-dragout-openinapp-update-flow"])
+
+		for (const day of [0, 1, 2, 3, 4, 5, 6]) {
+			expect(plan({ ...nightly, day }).tests.filter(entry => entry.os === "mac").length).toBeLessThanOrEqual(4)
+		}
+	})
+
+	it("runs the update faults on one deep chain P per OS's main format and on every install-depth N-1 -> N", () => {
+		const faults = (input: PlanInput) =>
+			plan(input)
+				.tests.filter(entry => entry.updateFaults)
+				.map(entry => `${idOf(entry)}${entry.deepPrevious ? " deep" : ""}`)
+
+		// Install depth is the only place step 7 ends N-1 with a hard kill (a deep chain quits it gracefully).
+		expect(faults(release)).toEqual([
+			"win-x64-nsis deep",
+			"mac-arm64-dmg deep",
+			"mac-x64-dmg",
+			"linux-x64-deb deep",
+			"linux-x64-rpm",
+			"linux-arm64-rpm"
+		])
+
+		for (const day of [0, 1, 2, 3]) {
+			expect(faults({ ...nightly, day })).toEqual(faults(release))
+		}
+
+		// Every job that holds them runs N-1 -> N; none holds them twice.
+		for (const input of [release, nightly, dispatch, { ...release, depth: "install" }]) {
+			const result = plan(input)
+
+			expect(result.tests.filter(entry => entry.updateFaults).every(entry => entry.previous || entry.deepPrevious)).toBe(true)
+			expect(result.tests.filter(entry => entry.previous && !entry.deepPrevious).every(entry => entry.updateFaults)).toBe(true)
+
+			for (const os of ["windows", "mac", "linux"] as const) {
+				const deep = result.tests.filter(entry => entry.os === os && entry.deepPrevious)
+
+				expect(deep.filter(entry => entry.updateFaults)).toHaveLength(deep.length > 0 ? 1 : 0)
+			}
+		}
+
+		// Where the OS's main format is not in the run, its first deep chain P takes them.
+		expect(faults({ ...dispatch, signed: true, depth: "deep", formats: "win-arm64-nsis,linux-arm64-AppImage" })).toEqual([
+			"win-arm64-nsis deep",
+			"linux-arm64-AppImage deep"
+		])
+		// The offline spike's chain P on each OS; none without an N-1 -> N.
+		expect(faults({ ...dispatch, signed: true, spike: "offline" })).toEqual([
+			"win-x64-nsis deep",
+			"mac-arm64-dmg deep",
+			"linux-x64-deb deep"
+		])
+		expect(faults({ ...dispatch, scenarios: "legacy" })).toEqual([])
+		expect(faults({ ...dispatch, signed: true, scenarios: "update-flow" })).toEqual([])
 	})
 })
 
