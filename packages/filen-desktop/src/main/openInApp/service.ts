@@ -1363,10 +1363,28 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 
 	// Evidence the network or the host works: every waiting save of the signed-in user is checked once. Nothing is read
 	// while nothing of theirs waits (another account's copies wait for that account, never uploaded meanwhile).
-	function retryWaiting(): void {
-		if (waiting(signedIn ?? undefined) === 0) {
+	// A save in flight may still be asking the network that was gone: it is checked once more after it ends.
+	function savingNow(userId: string | null): number {
+		let count = 0
+
+		for (const live of lives.values()) {
+			if (live.saving && (userId === null || live.userId === userId)) {
+				count++
+			}
+		}
+
+		return count
+	}
+
+	function retryWaiting(reason: "network" | "host" | "activated"): void {
+		const waits = waiting(signedIn ?? undefined)
+		const saves = savingNow(signedIn)
+
+		if (waits === 0 && saves === 0) {
 			return
 		}
+
+		log.info(`open-in-app: ${reason}; ${waits} waiting, ${saves} saving`)
 
 		void currentUser().then(userId => {
 			if (userId === null) {
@@ -1374,7 +1392,7 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			}
 
 			for (const entry of journal.entries(userId)) {
-				if (entry.state === "waiting") {
+				if (entry.state === "waiting" || lives.get(entry.id)?.saving === true) {
 					void check(liveOf(entry))
 				}
 			}
@@ -1485,9 +1503,15 @@ export function createOpenInAppService(deps: OpenInAppDeps): OpenInAppService {
 			resuming.set(userId, run)
 			await run
 		},
-		networkBack: retryWaiting,
-		hostRunning: retryWaiting,
-		activated: retryWaiting,
+		networkBack: () => {
+			retryWaiting("network")
+		},
+		hostRunning: () => {
+			retryWaiting("host")
+		},
+		activated: () => {
+			retryWaiting("activated")
+		},
 		waiting,
 		saving: userId => [...lives.values()].filter(live => live.saving && (userId === undefined || live.userId === userId)).length,
 		unsynced: () => {

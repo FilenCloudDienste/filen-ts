@@ -940,6 +940,31 @@ describe("open in app: saving copies back", () => {
 		expect(context.startUpload).toHaveBeenCalledTimes(2)
 	})
 
+	test("network evidence during a save that then fails offline tries it once more after it ends", async () => {
+		const context = await resumed(setup({ entries: [entryOf()] }))
+		const file = copyPath("s-abc000")
+		let answer: ((result: Awaited<ReturnType<OpenInAppDeps["resolve"]>>) => void) | undefined
+
+		context.resolve.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					answer = resolve
+				})
+		)
+		context.write(file, V1)
+		await context.advance(SAVE_DEBOUNCE_MS)
+		expect(context.resolve).toHaveBeenCalledTimes(1)
+
+		// The network came back while the save still asked the network that was gone.
+		context.service.networkBack()
+		await context.flush()
+		answer?.({ ok: false, error: { code: "unknown", kind: "Reqwest" } })
+		await context.flush()
+
+		expect(context.resolve).toHaveBeenCalledTimes(2)
+		expect(context.startUpload).toHaveBeenCalledTimes(1)
+	})
+
 	test("a save waiting on the host retries once the host runs, at no cost while nothing waits", async () => {
 		const context = await resumed(setup({ entries: [entryOf()] }))
 		const file = copyPath("s-abc000")
