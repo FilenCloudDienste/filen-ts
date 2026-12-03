@@ -417,6 +417,58 @@ describe("e2e quit of the launched instance", () => {
 		await expect(quitInstance(quitting(app), app, child.launched, "N", attach, output, 50, 1)).resolves.toBeUndefined()
 	})
 
+	it("answers the busy quit prompt that holds a window close (Windows) and notes it", async () => {
+		const app = target([4242])
+		const child = launched(4242, { code: 0, signal: null })
+		const notes: string[] = []
+		// The close is asked; main blocks on its prompt until Quit is pressed.
+		const os = { crashReport: () => Promise.resolve(null), requestQuit: () => Promise.resolve() }
+		const prompt = {
+			probeMs: 5,
+			answer: (pids: readonly number[]) => {
+				app.gone()
+				child.exit()
+
+				return Promise.resolve(`clicked 'Quit' on ${pids.join(", ")}`)
+			},
+			note: (text: string) => notes.push(text)
+		}
+
+		await expect(quitInstance(os, app, child.launched, "N", attach, output, 50, 1, prompt)).resolves.toBeUndefined()
+		expect(notes).toEqual(["clicked 'Quit' on 4242"])
+	})
+
+	it("looks for no prompt when the quit ends within the probe", async () => {
+		const app = target([4242])
+		const child = launched(4242, { code: 0, signal: null })
+		const answer = vi.fn(() => Promise.resolve(""))
+
+		await expect(
+			quitInstance(quitting(app, child.exit), app, child.launched, "N", attach, output, 50, 1, {
+				probeMs: 1000,
+				answer,
+				note: () => undefined
+			})
+		).resolves.toBeUndefined()
+		expect(answer).not.toHaveBeenCalled()
+	})
+
+	it("still fails a quit no prompt held, saying no prompt was found", async () => {
+		const app = target([4242])
+		const child = launched(4242, { code: 0, signal: null })
+		const notes: string[] = []
+		const os = { crashReport: () => Promise.resolve(null), requestQuit: () => Promise.resolve() }
+
+		await expect(
+			quitInstance(os, app, child.launched, "N", attach, output, 20, 1, {
+				probeMs: 5,
+				answer: () => Promise.reject(new Error("no message box")),
+				note: (text: string) => notes.push(text)
+			})
+		).rejects.toThrow(/N did not quit gracefully: null/)
+		expect(notes).toEqual(["no quit prompt answered: no message box"])
+	})
+
 	it("passes with nothing running and a child that exited cleanly", async () => {
 		const app = target([])
 		const child = launched(4242, { code: 0, signal: null }, true)

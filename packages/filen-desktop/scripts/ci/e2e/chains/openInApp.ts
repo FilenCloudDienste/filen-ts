@@ -18,6 +18,7 @@ import { awaitCloud } from "../awaitCloud.ts"
 import {
 	awaitN,
 	budgetWatchdog,
+	BUSY_QUIT_BUTTON,
 	inventory,
 	json,
 	LIVE_TIMEOUT_MS,
@@ -75,7 +76,7 @@ const NEEDS_ATTENTION = "needs-attention"
 // Main's message boxes and the directory a sign-out moves unsaved edits to.
 // Main's boxes, each button with its index in the box's `buttons`: the quit prompt is [Quit, Cancel] (confirmUnload),
 // the sign-out confirm [Wait, Sign out anyway].
-const QUIT: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellBusyQuit, index: 0 }
+const QUIT = BUSY_QUIT_BUTTON
 const SIGN_OUT_ANYWAY: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellOpenInAppSignOutAnyway, index: 1 }
 const UNSAVED_DIR = DESKTOP_SHELL_STRINGS.shellOpenInAppUnsavedDirectory
 // How long an open (download, then the default app) and a save's journal state may take.

@@ -13,8 +13,10 @@ import type {
 	DesktopSyncResult
 } from "@filen/shared/desktop"
 import type { StringifiedClient } from "@filen/sdk-rs"
+import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
 import type { Page } from "playwright-core"
 import { errorMessage, fail, onTimeout, processTable, waitFor } from "../../support.ts"
+import { BUSY_CONFIRM_PROCEED } from "../../../../src/main/confirmDialogs.ts"
 import { PROFILE_ENTRIES } from "../../../../src/main/signOut.ts"
 import { ACTIVITY_PER_PAIR } from "../../../../src/main/sync/activity.ts"
 import type { Target } from "../../targets.ts"
@@ -26,7 +28,7 @@ import { awaitCloud, type CloudWait, hostWindow } from "../awaitCloud.ts"
 import { editTiming, fileLockLog, HEAVY_WAIT_MS, type LockLog, outputMark, planTiming, textLockLog } from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
 import { type Exit, exitWithin, launchDebuggable, type LaunchExtra, type Launched } from "../launch.ts"
-import { type DesktopOs, osFor } from "../os.ts"
+import { type DesktopOs, type MessageBoxButton, osFor } from "../os.ts"
 import { redactor } from "../redact.ts"
 import { type SignIn, signInMode } from "../seed.ts"
 import { type Credentials, harnessSession, type HarnessRemote, mask, secretsOf, takeCredentials } from "../session.ts"
@@ -447,11 +449,26 @@ export async function activityTrail(
 	}
 }
 
+// The quit prompt main shows while busy (confirmUnload: [Quit, Cancel]).
+export const BUSY_QUIT_BUTTON: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellBusyQuit, index: BUSY_CONFIRM_PROCEED }
+// How long a quit may take before quitInstance looks for that prompt, and how long it then looks.
+const QUIT_PROMPT_PROBE_MS = 15_000
+const QUIT_PROMPT_TIMEOUT_MS = 20_000
+
+export interface QuitPrompt {
+	probeMs: number
+	// Presses Quit on the prompt of a window of `pids`; says what it pressed, or rejects when there was none.
+	answer(pids: readonly number[]): Promise<string>
+	note(text: string): void
+}
+
 // Quits the instance a chain started: asks its main processes to quit gracefully (DesktopOs.requestQuit) and fails on
 // an unclean exit or a crash report. The launched child (the app, its AppImage runtime or the wrapper it was started
 // through) must exit with 0 and no signal when it still runs at the quit; when it has already exited and no main process
 // is left, an exit other than that fails too. A child that exited cleanly long ago (an update or relaunch started the
-// running app) is not this instance's.
+// running app) is not this instance's. Where the quit closes the window (Windows), main asks first while it is busy (a
+// sync pass running, say: quitConfirm.ts) and blocks on that prompt: `prompt` answers it Quit, as a user does, once the
+// app has not gone within its probe, and notes what it did.
 export async function quitInstance(
 	os: Pick<DesktopOs, "crashReport" | "requestQuit">,
 	target: Pick<Target, "executable" | "mainProcesses">,
@@ -460,7 +477,8 @@ export async function quitInstance(
 	attach: (file: string, text: string) => void,
 	output: () => string,
 	timeoutMs = EXIT_TIMEOUT_MS,
-	pollMs = 1000
+	pollMs = 1000,
+	prompt: QuitPrompt | null = null
 ): Promise<void> {
 	const pids = (await target.mainProcesses()).map(item => item.pid)
 	const running = launched !== null && (await exitWithin(launched, 0)) === null
@@ -498,6 +516,22 @@ export async function quitInstance(
 	}
 
 	await os.requestQuit(pids)
+
+	if (prompt !== null && pids.length > 0) {
+		const gone =
+			launched !== null && running
+				? (await exitWithin(launched, prompt.probeMs)) !== null
+				: await waitFor(
+						`${what} to exit`,
+						prompt.probeMs,
+						async () => ((await target.mainProcesses()).length === 0 ? true : null),
+						pollMs
+					).catch(onTimeout(false))
+
+		if (!gone) {
+			prompt.note(await prompt.answer(pids).catch((error: unknown) => `no quit prompt answered: ${errorMessage(error)}`))
+		}
+	}
 
 	if (launched !== null && running) {
 		const exit = await exitWithin(launched, timeoutMs)
@@ -835,13 +869,34 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 				await renderer?.browser.close().catch(() => undefined)
 			}
 
+			// Only the window's close can meet the busy prompt: a SIGTERM ends the app without asking, and a page quit's
+			// caller answers it itself.
+			const answerBox = by === "os" && target.platform === "win" ? os.answerMessageBox : undefined
+			const prompt: QuitPrompt | null =
+				answerBox === undefined
+					? null
+					: {
+							probeMs: QUIT_PROMPT_PROBE_MS,
+							answer: pids =>
+								answerBox(
+									BUSY_QUIT_BUTTON,
+									pids,
+									QUIT_PROMPT_TIMEOUT_MS,
+									path.join(artifacts, `${name}-${what}-quit-prompt`)
+								),
+							note: text => findings.info(`${what} quit prompt`, text)
+						}
+
 			await quitInstance(
 				asked,
 				target,
 				chain.launched,
 				what,
 				(file, text) => findings.attach(`${name}-${what}-${file}`, text),
-				() => tail(appOutput, 3000)
+				() => tail(appOutput, 3000),
+				EXIT_TIMEOUT_MS,
+				1000,
+				prompt
 			)
 			chain.launched = null
 		},
