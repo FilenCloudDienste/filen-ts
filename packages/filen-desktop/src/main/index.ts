@@ -3582,11 +3582,15 @@ if (!instanceLock.held) {
 
 			const openedAtLogin = PLATFORM === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin
 
+			// Logged either way: what a launch decided is read from main.log, not guessed from the window's absence.
 			if (
 				showRequested ||
 				!(startsHidden(process.argv, prefs.get().startMinimized, openedAtLogin) || explorerStartsHidden(launchCommand))
 			) {
+				info("window: shown at start")
 				showWindow()
+			} else {
+				info("window: started hidden")
 			}
 		})
 		.catch((error: unknown) => {
