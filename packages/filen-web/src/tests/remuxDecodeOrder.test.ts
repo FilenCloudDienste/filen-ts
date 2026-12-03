@@ -42,8 +42,8 @@ async function sourceTimes(bytes: Buffer, format: (typeof FILES)[number][1]): Pr
 	return times
 }
 
-// The video a start at `time` is remuxed to, every fragment of it.
-async function remuxVideo(bytes: Buffer, time: number): Promise<{ keyTime: number; bytes: Uint8Array }> {
+// The track of `kind` a start at `time` is remuxed to, every fragment of it (audio: the first track, copied).
+async function remux(bytes: Buffer, time: number, kind: "video" | "audio" = "video"): Promise<{ keyTime: number; bytes: Uint8Array }> {
 	const { port1, port2 } = new MessageChannel()
 	const params = {
 		port: port2,
@@ -57,9 +57,9 @@ async function remuxVideo(bytes: Buffer, time: number): Promise<{ keyTime: numbe
 	exposeRangePort(port1, (start, end) => Promise.resolve(new Uint8Array(bytes.subarray(start, end))), new AbortController())
 
 	const engine = new RemuxEngine(params, (event: RemuxEvent) => {
-		if (event.type === "segment" && event.kind === "video") {
+		if (event.type === "segment" && event.kind === kind) {
 			segments.push(event.bytes)
-		} else if (event.type === "ended" && event.kind === "video") {
+		} else if (event.type === "ended" && event.kind === kind) {
 			ended.resolve(undefined)
 		} else if (event.type === "error") {
 			ended.reject(new Error(event.message))
@@ -69,7 +69,13 @@ async function remuxVideo(bytes: Buffer, time: number): Promise<{ keyTime: numbe
 	try {
 		await engine.open(params)
 
-		const { video } = await engine.seek({ generation: 1, time, horizon: Number.POSITIVE_INFINITY, video: true, audio: null })
+		const { video } = await engine.seek({
+			generation: 1,
+			time,
+			horizon: Number.POSITIVE_INFINITY,
+			video: true,
+			audio: kind === "audio" ? { trackId: 1, mode: "copy", copyCodec: null } : null
+		})
 
 		await ended.promise
 
@@ -92,7 +98,7 @@ describe("legacy B-frame streams remuxed to fragmented MP4", () => {
 				name
 			).toBe(true)
 
-			const output = await remuxVideo(bytes, 0)
+			const output = await remux(bytes, 0)
 			const { timescale, editMediaTime, samples } = fmp4Samples(output.bytes, Number.POSITIVE_INFINITY)
 
 			expect(timescale, name).not.toBeNull()
@@ -127,7 +133,7 @@ describe("legacy B-frame streams remuxed to fragmented MP4", () => {
 		for (const [name, format] of FILES) {
 			const bytes = read(name)
 			const source = await sourceTimes(bytes, format)
-			const output = await remuxVideo(bytes, source.at(-1) ?? 0)
+			const output = await remux(bytes, source.at(-1) ?? 0)
 			const { timescale, editMediaTime, samples } = fmp4Samples(output.bytes, Number.POSITIVE_INFINITY)
 			const tick = 1 / (timescale ?? 1)
 			const from = source.indexOf(output.keyTime)
@@ -141,6 +147,23 @@ describe("legacy B-frame streams remuxed to fragmented MP4", () => {
 				expect(sample.trunVersion, `${name} #${String(index)}`).toBe(0)
 				expect(Math.abs(sample.pts - (source[from + index] ?? Number.NaN)), `${name} #${String(index)}`).toBeLessThanOrEqual(tick)
 			}
+		}
+	})
+
+	// The ASF's MP3 frames (26.12 ms) carry millisecond-rounded times, so their steps alternate between 26 and 27 ms:
+	// the audio must keep decode time equal to presentation time, never drift its decode times ahead.
+	it("keep copied audio decoded no later than it is presented, decode times increasing", async () => {
+		const output = await remux(read("h264-mp3.asf"), 0, "audio")
+		const { timescale, samples } = fmp4Samples(output.bytes, Number.POSITIVE_INFINITY)
+		const tick = 1 / (timescale ?? 1)
+
+		expect(samples.length).toBeGreaterThan(40)
+
+		for (const [index, sample] of samples.entries()) {
+			expect(sample.pts, `#${String(index)}`).toBeGreaterThanOrEqual(sample.dts)
+			expect(sample.pts - sample.dts, `#${String(index)}`).toBeLessThanOrEqual(tick)
+			expect(sample.trunVersion, `#${String(index)}`).toBe(0)
+			expect(sample.dts, `#${String(index)}`).toBeGreaterThan(samples[index - 1]?.dts ?? -1)
 		}
 	})
 })

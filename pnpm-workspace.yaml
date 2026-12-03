@@ -134,7 +134,9 @@ patchedDependencies:
   # downloads them; the fragmented MP4 muxer takes an expectedDuration it writes as mvex/mehd, so a streamed
   # (append-only) export carries its duration, and lags decode times behind presentation by the reorder delay
   # (the video track's reorderFrames, at least the first window's), so B-frames get no negative composition
-  # offsets and trun stays version 0. Re-author on every bump; drop each hunk once upstream has it.
+  # offsets and trun stays version 0; audio decode steps follow the packets' own times (no carried-over rounding
+  # jitter) and composition offsets round each time on its own, so audio never presents before it decodes.
+  # Re-author on every bump; drop each hunk once upstream has it.
   mediabunny@1.66.5: patches/mediabunny@1.66.5.patch
   # RNGH 3 dropped the v2 button callbacks pressto's feedback and haptics run on; moved onto LegacyBaseButton.
   # Drop once pressto supports RNGH 3 (enzomanuelmangano/pressto#37).

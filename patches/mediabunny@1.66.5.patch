@@ -79,7 +79,7 @@ index 8966d2a6db735c2085b0ff75a56b084ed798a321..23395cf17d7b0929c4a14a873150e6ab
  export declare const trex: (trackData: IsobmffTrackData) => Box;
  /**
 diff --git a/dist/modules/src/isobmff/isobmff-boxes.js b/dist/modules/src/isobmff/isobmff-boxes.js
-index 7200ad89cde14185e47928417526635419d28f55..3b395af02906557217fab25111a7117f7f63d93c 100644
+index 7200ad89cde14185e47928417526635419d28f55..ae26cbb775f0dc94bdfcdb60d0729b4be6ad5792 100644
 --- a/dist/modules/src/isobmff/isobmff-boxes.js
 +++ b/dist/modules/src/isobmff/isobmff-boxes.js
 @@ -286,7 +286,7 @@ export const moov = (muxer) => {
@@ -113,7 +113,18 @@ index 7200ad89cde14185e47928417526635419d28f55..3b395af02906557217fab25111a7117f
  };
  /** Track Extends Box: Contains the default values used by the movie fragments. */
  export const trex = (trackData) => {
-@@ -1336,7 +1347,9 @@ export const trun = (trackData) => {
+@@ -1318,7 +1329,9 @@ export const trun = (trackData) => {
+     const allSampleSizes = trackData.currentChunk.samples.map(x => x.size);
+     const allSampleFlags = trackData.currentChunk.samples.map(fragmentSampleFlags);
+     const allSampleCompositionTimeOffsets = trackData.currentChunk.samples
+-        .map(x => intoTimescale(x.timestamp - x.decodeTimestamp, trackData.timescale));
++        // Each time rounded on its own, as the decode times are: rounding the difference can tip an offset of 0 to -1
++        // where a presentation time lies half a unit past a grid point.
++        .map(x => intoTimescale(x.timestamp, trackData.timescale) - intoTimescale(x.decodeTimestamp, trackData.timescale));
+     const uniqueSampleDurations = new Set(allSampleDurations);
+     const uniqueSampleSizes = new Set(allSampleSizes);
+     const uniqueSampleFlags = new Set(allSampleFlags);
+@@ -1336,7 +1349,9 @@ export const trun = (trackData) => {
      flags |= 0x0200 * +sampleSizePresent; // Sample size present
      flags |= 0x0400 * +sampleFlagsPresent; // Sample flags present
      flags |= 0x0800 * +sampleCompositionTimeOffsetsPresent; // Sample composition time offsets present
@@ -124,7 +135,7 @@ index 7200ad89cde14185e47928417526635419d28f55..3b395af02906557217fab25111a7117f
          u32(trackData.currentChunk.samples.length), // Sample count
          i32(dataOffset), // Data offset
          firstSampleFlagsPresent ? u32(allSampleFlags[0]) : [],
-@@ -1345,7 +1358,9 @@ export const trun = (trackData) => {
+@@ -1345,7 +1360,9 @@ export const trun = (trackData) => {
              sampleSizePresent ? u32(allSampleSizes[i]) : [], // Sample size
              sampleFlagsPresent ? u32(allSampleFlags[i]) : [], // Sample flags
              // Sample composition time offsets
@@ -149,7 +160,7 @@ index f33d4ce356c716fe798b67a1e4865077f76cfffb..6322f9e536bc84de0dc4a3db558306e9
      currentChunk: Chunk | null;
      tfraEntries: {
 diff --git a/dist/modules/src/isobmff/isobmff-muxer.js b/dist/modules/src/isobmff/isobmff-muxer.js
-index f44f24cab54fc92b7a98fa131a5f560357054f13..c3584e1d8b8341f47dd23529dd5f780825e89fe7 100644
+index f44f24cab54fc92b7a98fa131a5f560357054f13..7187b26d73fa6624fa24fab8adf880a4fae6d0ca 100644
 --- a/dist/modules/src/isobmff/isobmff-muxer.js
 +++ b/dist/modules/src/isobmff/isobmff-muxer.js
 @@ -302,6 +302,7 @@ export class IsobmffMuxer extends Muxer {
@@ -214,15 +225,30 @@ index f44f24cab54fc92b7a98fa131a5f560357054f13..c3584e1d8b8341f47dd23529dd5f7808
          const firstTimestampInTimescale = intoTimescale(sortedTimestamps[0], trackData.timescale);
          if (this.isFragmented) {
              trackData.startTimestampOffset ??= Math.min(sortedTimestamps[0], 0);
-@@ -836,7 +870,7 @@ export class IsobmffMuxer extends Muxer {
+@@ -836,12 +870,17 @@ export class IsobmffMuxer extends Muxer {
          if (nextSample) {
              // The last sample fills the time until the next key frame, where the next group starts. The next sample
              // will also set the last sample's duration, but the last sample may get written before that.
 -            const nextTimestampInTimescale = intoTimescale(nextSample.timestamp, trackData.timescale);
+-            trackData.lastSample.timescaleUnitsToNextSample = Math.max(nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits), 
+-            // With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
+-            // still gets a regular decode step to keep decode timestamps strictly increasing, and the next group
+-            // starts later. If we didn't do this, we'd get duplicate DTSs.
+-            lastDecodeStep);
 +            const nextTimestampInTimescale = intoTimescale(nextSample.timestamp - (trackData.decodeDelay ?? 0), trackData.timescale);
-             trackData.lastSample.timescaleUnitsToNextSample = Math.max(nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits), 
-             // With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
-             // still gets a regular decode step to keep decode timestamps strictly increasing, and the next group
++            const gap = nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits);
++            // Audio is never reordered: each packet is its own group, so the step before is only the last packet's
++            // (rounding) jitter, and taking it over a shorter gap would drift decode times past presentation.
++            trackData.lastSample.timescaleUnitsToNextSample = trackData.type === 'audio' && gap > 0
++                ? gap
++                : Math.max(gap, 
++                // With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
++                // still gets a regular decode step to keep decode timestamps strictly increasing, and the next group
++                // starts later. If we didn't do this, we'd get duplicate DTSs.
++                lastDecodeStep);
+         }
+     }
+     async registerSample(trackData, sample) {
 diff --git a/dist/modules/src/matroska/matroska-demuxer.js b/dist/modules/src/matroska/matroska-demuxer.js
 index 631a80d5e6a18b48d1b4d463efa122c25be3f60a..099ba934e152b942954fe57361309e0dd6fa25ad 100644
 --- a/dist/modules/src/matroska/matroska-demuxer.js
@@ -320,7 +346,7 @@ index 62f44132178eff1a12a666ab83cd51720b60dd8a..b8a8f280079065ad39e1eb91e9e505df
              && (!Number.isFinite(metadata.frameRate) || metadata.frameRate <= 0)) {
              throw new TypeError(`Invalid video frame rate: ${metadata.frameRate}. Must be a positive number.`);
 diff --git a/src/isobmff/isobmff-boxes.ts b/src/isobmff/isobmff-boxes.ts
-index 8a3c1e7e9f0dea226996caf4b4794a91058cfc9e..792d81c105888e00d1d36bfc252380c622b040f9 100644
+index 8a3c1e7e9f0dea226996caf4b4794a91058cfc9e..6484525b7f5be4c25de275225912cf9c6476844d 100644
 --- a/src/isobmff/isobmff-boxes.ts
 +++ b/src/isobmff/isobmff-boxes.ts
 @@ -397,7 +397,7 @@ export const moov = (muxer: IsobmffMuxer) => {
@@ -356,7 +382,18 @@ index 8a3c1e7e9f0dea226996caf4b4794a91058cfc9e..792d81c105888e00d1d36bfc252380c6
  };
  
  /** Track Extends Box: Contains the default values used by the movie fragments. */
-@@ -1680,7 +1693,10 @@ export const trun = (trackData: IsobmffTrackData) => {
+@@ -1657,7 +1670,9 @@ export const trun = (trackData: IsobmffTrackData) => {
+ 	const allSampleSizes = trackData.currentChunk.samples.map(x => x.size);
+ 	const allSampleFlags = trackData.currentChunk.samples.map(fragmentSampleFlags);
+ 	const allSampleCompositionTimeOffsets = trackData.currentChunk.samples
+-		.map(x => intoTimescale(x.timestamp - x.decodeTimestamp, trackData.timescale));
++		// Each time rounded on its own, as the decode times are: rounding the difference can tip an offset of 0 to -1
++		// where a presentation time lies half a unit past a grid point.
++		.map(x => intoTimescale(x.timestamp, trackData.timescale) - intoTimescale(x.decodeTimestamp, trackData.timescale));
+ 
+ 	const uniqueSampleDurations = new Set(allSampleDurations);
+ 	const uniqueSampleSizes = new Set(allSampleSizes);
+@@ -1680,7 +1695,10 @@ export const trun = (trackData: IsobmffTrackData) => {
  	flags |= 0x0400 * +sampleFlagsPresent; // Sample flags present
  	flags |= 0x0800 * +sampleCompositionTimeOffsetsPresent; // Sample composition time offsets present
  
@@ -368,7 +405,7 @@ index 8a3c1e7e9f0dea226996caf4b4794a91058cfc9e..792d81c105888e00d1d36bfc252380c6
  		u32(trackData.currentChunk.samples.length), // Sample count
  		i32(dataOffset), // Data offset
  		firstSampleFlagsPresent ? u32(allSampleFlags[0]!) : [],
-@@ -1689,7 +1705,9 @@ export const trun = (trackData: IsobmffTrackData) => {
+@@ -1689,7 +1707,9 @@ export const trun = (trackData: IsobmffTrackData) => {
  			sampleSizePresent ? u32(allSampleSizes[i]!) : [], // Sample size
  			sampleFlagsPresent ? u32(allSampleFlags[i]!) : [], // Sample flags
  			// Sample composition time offsets
@@ -380,7 +417,7 @@ index 8a3c1e7e9f0dea226996caf4b4794a91058cfc9e..792d81c105888e00d1d36bfc252380c6
  	]);
  };
 diff --git a/src/isobmff/isobmff-muxer.ts b/src/isobmff/isobmff-muxer.ts
-index 20c8cb9fa99e2b7a09af712a266f223f65530f1e..dd30408deb26f8d0b1a840c0cdf8c48db7e96def 100644
+index 20c8cb9fa99e2b7a09af712a266f223f65530f1e..3d95f8b535ffdfad8687e776ab318b04b349f963 100644
 --- a/src/isobmff/isobmff-muxer.ts
 +++ b/src/isobmff/isobmff-muxer.ts
 @@ -22,7 +22,15 @@ import {
@@ -484,18 +521,36 @@ index 20c8cb9fa99e2b7a09af712a266f223f65530f1e..dd30408deb26f8d0b1a840c0cdf8c48d
  		const firstTimestampInTimescale = intoTimescale(sortedTimestamps[0]!, trackData.timescale);
  
  		if (this.isFragmented) {
-@@ -1254,7 +1311,10 @@ export class IsobmffMuxer extends Muxer {
+@@ -1254,14 +1311,22 @@ export class IsobmffMuxer extends Muxer {
  		if (nextSample) {
  			// The last sample fills the time until the next key frame, where the next group starts. The next sample
  			// will also set the last sample's duration, but the last sample may get written before that.
 -			const nextTimestampInTimescale = intoTimescale(nextSample.timestamp, trackData.timescale);
+-			trackData.lastSample.timescaleUnitsToNextSample = Math.max(
+-				nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits),
+-				// With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
+-				// still gets a regular decode step to keep decode timestamps strictly increasing, and the next group
+-				// starts later. If we didn't do this, we'd get duplicate DTSs.
+-				lastDecodeStep,
 +			const nextTimestampInTimescale = intoTimescale(
 +				nextSample.timestamp - (trackData.decodeDelay ?? 0),
 +				trackData.timescale,
-+			);
- 			trackData.lastSample.timescaleUnitsToNextSample = Math.max(
- 				nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits),
- 				// With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
+ 			);
++			const gap = nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits);
++			// Audio is never reordered: each packet is its own group, so the step before is only the last packet's
++			// (rounding) jitter, and taking it over a shorter gap would drift decode times past presentation.
++			trackData.lastSample.timescaleUnitsToNextSample = trackData.type === 'audio' && gap > 0
++				? gap
++				: Math.max(
++					gap,
++					// With open GOPs, the last sample's decode timestamp may already lie past the next key frame.
++					// Then, it still gets a regular decode step to keep decode timestamps strictly increasing, and the
++					// next group starts later. If we didn't do this, we'd get duplicate DTSs.
++					lastDecodeStep,
++				);
+ 		}
+ 	}
+ 
 diff --git a/src/matroska/matroska-demuxer.ts b/src/matroska/matroska-demuxer.ts
 index 932df9d2ad72f3cf50c948041082d5298145bfcc..6bf6b162b2b9d5474a685aa303120263baba9233 100644
 --- a/src/matroska/matroska-demuxer.ts

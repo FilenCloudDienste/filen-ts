@@ -193,7 +193,7 @@ patchedDependencies:
   expo-sharing@58.0.24: c3af24e8185ddf3c7f10d37b582dab04685603226366680070e888d2100c230d
   expo-video@58.0.14: 6fb16ecb6426e070bb4b38279c307b8071dfffbb28255fafba66c69a9476b7fe
   hucre@1.3.0: a6db2b32183464772c66717bacea6767479af8821c965fa7963d3dc3ab505410
-  mediabunny@1.66.5: 07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98
+  mediabunny@1.66.5: f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4
   pressto@0.7.0: ce80592e446002864888a4f51e2ceaf385c24a3f4c95a1266d5ff268deea4f4e
   react-native-ios-utilities@5.2.0: 5153d1d449fd7e01ce55ed1774332b5029f0065a7e968abc597635cade9b7954
   react-native-nitro-modules@0.37.2: 4ee9d2416d1731b990d4a46bd89221132c05640e2283515900d22a7edfb464df
@@ -1224,7 +1224,7 @@ importers:
         version: 1.2.5
       '@mediabunny/aac-encoder':
         specifier: 1.66.5
-        version: 1.66.5(mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98))
+        version: 1.66.5(mediabunny@1.66.5(patch_hash=f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4))
       '@noble/hashes':
         specifier: 2.4.0
         version: 2.4.0
@@ -1311,7 +1311,7 @@ importers:
         version: 1.84.0(@types/react@19.3.3)(react@19.3.1)
       mediabunny:
         specifier: 1.66.5
-        version: 1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98)
+        version: 1.66.5(patch_hash=f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4)
       mermaid:
         specifier: 12.4.0
         version: 12.4.0
@@ -13933,9 +13933,9 @@ snapshots:
 
   '@marijn/find-cluster-break@1.0.4': {}
 
-  '@mediabunny/aac-encoder@1.66.5(mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98))':
+  '@mediabunny/aac-encoder@1.66.5(mediabunny@1.66.5(patch_hash=f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4))':
     dependencies:
-      mediabunny: 1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98)
+      mediabunny: 1.66.5(patch_hash=f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4)
 
   '@mermaid-js/parser@2.0.1':
     dependencies:
@@ -19665,7 +19665,7 @@ snapshots:
 
   media-typer@2.0.0: {}
 
-  mediabunny@1.66.5(patch_hash=07ec6c22f46696bd79fcca8e9539d314c753d84d81c95239940b111576bfdf98):
+  mediabunny@1.66.5(patch_hash=f1c436386f0ca4cb15ba55a0b4b326bfbcd276cd71a698749e72c92400f406d4):
     dependencies:
       '@types/dom-mediacapture-transform': 0.1.12
       '@types/dom-webcodecs': 0.1.13
