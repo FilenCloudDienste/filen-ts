@@ -194,6 +194,7 @@ describe("e2ePlan depth", () => {
 			"linux-arm64-deb@0",
 			"linux-arm64-AppImage@0",
 			"win-x64-nsis@100",
+			"win-arm64-nsis@0",
 			"mac-arm64-dmg@0",
 			"linux-x64-deb@0",
 			"linux-arm64-deb@0"
@@ -471,8 +472,8 @@ describe("e2ePlan sign-ins", () => {
 describe("e2ePlan chain D (drag-out)", () => {
 	const DRAG_ENTRIES = ["win-x64-nsis", "win-arm64-nsis", "mac-arm64-dmg", "linux-x64-deb", "linux-arm64-deb"]
 	// Passed there: in nightly and release runs. The rest stay in trial until they pass.
-	const READY_ENTRIES = ["win-x64-nsis", "mac-arm64-dmg", "linux-x64-deb", "linux-arm64-deb"]
-	const TRIAL_ENTRIES = DRAG_ENTRIES.filter(id => !READY_ENTRIES.includes(id))
+	const READY_ENTRIES = DRAG_ENTRIES
+	const TRIAL_ENTRIES: string[] = []
 	const nightly = { ...dispatch, platforms: "", profile: "", eventName: "schedule", scenarios: "", spike: "" }
 	const promoted = {
 		ready: Object.fromEntries(
@@ -488,7 +489,7 @@ describe("e2ePlan chain D (drag-out)", () => {
 			.tests.filter(entry => entry.dragout)
 			.map(entry => `${entry.platform}-${entry.arch}-${entry.format}`)
 
-	it("is ready where it passed, in trial on the other main formats, and runs there only in a custom deep run naming them", () => {
+	it("is ready on every main format it passed on, with no entry left in trial", () => {
 		expect(Object.keys(DEEP_READY).filter(id => DEEP_READY[id]?.includes("dragout") === true)).toEqual(READY_ENTRIES)
 		expect(Object.keys(DEEP_TRIAL).filter(id => DEEP_TRIAL[id]?.includes("dragout") === true)).toEqual(TRIAL_ENTRIES)
 
@@ -507,10 +508,8 @@ describe("e2ePlan chain D (drag-out)", () => {
 		expect(named.tests.every(entry => entry.timeout === jobMinutes(entry))).toBe(true)
 		expect(named.notices).toEqual([])
 
-		// Not deep, or the entry not named: it waits, with a notice; alone that is nothing to test.
-		expect(() => plan({ ...dispatch, signed: true, scenarios: "dragout", formats: "win-arm64-nsis" })).toThrow(
-			/dragout runs where DEEP_READY/
-		)
+		// Ready: named, it runs without depth deep; at install depth, alone, that is nothing to test.
+		expect(dragIds({ ...dispatch, signed: true, scenarios: "dragout", formats: "win-arm64-nsis" })).toEqual(["win-arm64-nsis"])
 		expect(() => plan({ ...dispatch, scenarios: "dragout", depth: "install" })).toThrow(/nothing to test/)
 
 		const beside = plan({ ...dispatch, scenarios: "previous,dragout", depth: "deep", formats: "win-x64-nsis,linux-x64-deb" })
@@ -523,8 +522,8 @@ describe("e2ePlan chain D (drag-out)", () => {
 		const unnamed = plan({ ...dispatch, scenarios: "previous,dragout", depth: "deep", formats: "linux-x64-deb", platforms: "linux" })
 
 		expect(unnamed.tests.map(entry => entry.dragout)).toEqual([true])
-		expect(plan({ ...dispatch, scenarios: "previous,dragout" }).notices).toContain(
-			"Chain D is in trial on win-arm64-nsis: it runs there only with depth deep and the entry named in formats."
+		expect(plan({ ...dispatch, scenarios: "previous,dragout" }).notices.some(notice => notice.startsWith("Chain D is in trial"))).toBe(
+			false
 		)
 		// Unsigned, macOS drops out as for every scenario.
 		expect(dragIds({ ...dispatch, scenarios: "dragout", depth: "deep", formats: DRAG_ENTRIES.join(",") })).toEqual(
@@ -784,7 +783,7 @@ describe("e2ePlan job timeouts", () => {
 
 		expect(lanes(release)).toEqual([
 			"win-x64-nsis older-dragout-openinapp-update-flow",
-			"win-arm64-nsis update-flow",
+			"win-arm64-nsis dragout-update-flow",
 			"mac-arm64-dmg older-dragout-openinapp-update-flow",
 			"linux-x64-deb older-keyring-dragout",
 			"linux-x64-AppImage update-flow",
@@ -804,7 +803,7 @@ describe("e2ePlan job timeouts", () => {
 		// The nights update-flow runs on Windows on Arm, macOS and the AppImage: alone, beside chain O, and alone.
 		expect(lanes({ ...nightly, day: 1 })).toEqual([
 			"win-x64-nsis dragout-openinapp",
-			"win-arm64-nsis update-flow",
+			"win-arm64-nsis dragout-update-flow",
 			"mac-arm64-dmg dragout-openinapp",
 			"linux-x64-deb keyring-dragout"
 		])
