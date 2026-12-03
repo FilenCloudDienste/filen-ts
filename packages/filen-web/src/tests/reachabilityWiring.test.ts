@@ -391,6 +391,7 @@ describe("web reachability wiring", () => {
 		await start()
 
 		socketAuthenticated()
+		networkOnline.mockClear()
 
 		fire("offline")
 		fire("online")
@@ -405,6 +406,7 @@ describe("web reachability wiring", () => {
 		desktop.bridge = { networkOnline }
 
 		await start()
+		networkOnline.mockClear()
 
 		fire("offline")
 		fire("online")
@@ -418,9 +420,29 @@ describe("web reachability wiring", () => {
 		desktop.bridge = { networkOnline }
 
 		await start()
+		networkOnline.mockClear()
 
 		setVisibility("hidden")
 		setVisibility("visible")
+
+		expect(networkOnline).toHaveBeenCalledTimes(1)
+	})
+
+	it("desktop: tells the native host once on the page's first reachable answer, as a save may have waited since before launch", async () => {
+		const networkOnline = vi.fn()
+
+		desktop.bridge = { networkOnline }
+
+		const { socketBridge, socketAuthenticated } = await load()
+
+		await socketBridge.start()
+		await start()
+
+		expect(networkOnline).toHaveBeenCalledTimes(1)
+		expect(reconnectSocket).not.toHaveBeenCalled()
+
+		socketAuthenticated()
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 3)
 
 		expect(networkOnline).toHaveBeenCalledTimes(1)
 	})

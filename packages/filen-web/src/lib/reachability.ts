@@ -70,12 +70,17 @@ export function startReachability(): void {
 	started = true
 
 	// Before the hooks, so a page load sends no reconnect and no native-host nudge. The page's socket waiting out a
-	// backoff tries now; the desktop app hears of the network whatever the page's socket did, as its own socket and
-	// waiting saves may still wait.
+	// backoff tries now; the desktop app hears of the network whatever the page's socket did, and of the page's first
+	// reachable answer, as its own socket and saves that waited since before the page may still wait.
 	reachability.setInterface(navigator.onLine, null)
 	reachability.setSocketReconnect(wakeSocket)
-	reachability.setNetworkBack(() => {
-		desktopBridge()?.networkOnline()
+	reachability.setNetworkBack(reason => {
+		const bridge = desktopBridge()
+
+		if (bridge) {
+			log.info("reachability", `network back (${reason}); told the desktop app`)
+			bridge.networkOnline()
+		}
 	})
 	setSdkRejectionObserver(noteConnectivityRejection)
 

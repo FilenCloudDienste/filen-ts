@@ -554,17 +554,52 @@ describe("reachability: network back", () => {
 		expect(reconnect).not.toHaveBeenCalled()
 	})
 
-	it("tells nothing on the first answer after launch or on re-checks that stay reachable", async () => {
+	it("tells the app on a reachable first answer after launch, without asking the socket, and nothing on re-checks that stay reachable", async () => {
 		const { reachability, probe } = setup()
+		const reconnect = vi.fn()
 		const networkBack = vi.fn()
 
+		reachability.setProbe(probe)
+		reachability.setSocketReconnect(reconnect)
+		reachability.setNetworkBack(networkBack)
+		reachability.start()
+		await settle()
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		expect(networkBack).toHaveBeenLastCalledWith("reachable")
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 5)
+
+		expect(probe.mock.calls.length).toBeGreaterThan(1)
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		expect(reconnect).not.toHaveBeenCalled()
+	})
+
+	it("tells the app when the socket is the first answer after launch", () => {
+		const { reachability, setSocket } = setup()
+		const reconnect = vi.fn()
+		const networkBack = vi.fn()
+
+		reachability.setSocketReconnect(reconnect)
+		reachability.setNetworkBack(networkBack)
+		reachability.start()
+		setSocket(true)
+
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		expect(networkBack).toHaveBeenLastCalledWith("reachable")
+		expect(reconnect).not.toHaveBeenCalled()
+	})
+
+	it("tells nothing on an unreachable first answer after launch", async () => {
+		const { reachability, probe, outcomes } = setup()
+		const networkBack = vi.fn()
+
+		outcomes.push("unreachable")
 		reachability.setProbe(probe)
 		reachability.setNetworkBack(networkBack)
 		reachability.start()
 		await settle()
-		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.reachableIntervalMs * 5)
 
-		expect(probe.mock.calls.length).toBeGreaterThan(1)
+		expect(reachability.getReachable()).toBe(false)
 		expect(networkBack).not.toHaveBeenCalled()
 	})
 
@@ -577,6 +612,9 @@ describe("reachability: network back", () => {
 		reachability.start()
 		await settle()
 		setSocket(true)
+		// The first answer after launch.
+		expect(networkBack).toHaveBeenCalledTimes(1)
+		networkBack.mockClear()
 
 		reachability.setInterface(true, "wifi")
 		reachability.setInterface(true, "wifi")
