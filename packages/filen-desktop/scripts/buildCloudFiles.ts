@@ -27,7 +27,8 @@ import { nativeArchOf, type NativeArch } from "./nativeArch.ts"
 // FILEN_DESKTOP_CLOUD_FILES_EXE_<X64|ARM64> names a built helper is copied from there instead of built. The stamp of
 // the build that made it goes with it, as `<exe>.stamp`: it must name the features this script builds, the exe's own
 // SHA-256 for that target and, while the checkout here holds the crate and is clean, its commit, or the helper is
-// refused.
+// refused. FILEN_DESKTOP_CLOUD_FILES_COMMIT names the commit it must be built from where no checkout is (CI restoring a
+// cached helper takes it from the superproject's pin).
 //
 // `--dev` builds this machine's architecture only, `--arch=<x64|arm64>` that one. `--check=<exe>` runs a helper built
 // for this machine with no arguments and fails unless it refuses with its one usage line and exit code 2 (which touches
@@ -42,6 +43,9 @@ const ARCHS: NativeArch[] = ["x64", "arm64"]
 export const CLOUD_FILES_HELPER_FILE = "filen-cloud-files.exe"
 
 export const CLOUD_FILES_SOURCE_ENV = "FILEN_DESKTOP_CLOUD_FILES_RS"
+
+// The filen-rs commit a prebuilt helper must be stamped with, checkout or not.
+export const CLOUD_FILES_COMMIT_ENV = "FILEN_DESKTOP_CLOUD_FILES_COMMIT"
 
 // The variable naming a helper already built for `arch`, which is copied instead of built.
 export function cloudFilesPrebuiltEnv(arch: NativeArch): string {
@@ -185,6 +189,12 @@ function copyPrebuilt(arch: NativeArch, file: string, env: CloudFilesHost): void
 
 	if (head !== null && commit !== head) {
 		throw new Error(`${variable}: ${file} was built from ${commit}, not from ${head}, where ${source} is`)
+	}
+
+	const pinned = env.env[CLOUD_FILES_COMMIT_ENV]
+
+	if (pinned !== undefined && pinned.length > 0 && commit !== pinned) {
+		throw new Error(`${variable}: ${file} was built from ${commit}, not from ${pinned}, which ${CLOUD_FILES_COMMIT_ENV} names`)
 	}
 
 	const output = cloudFilesOutput(arch)

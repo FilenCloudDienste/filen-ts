@@ -2,6 +2,7 @@ import path from "node:path"
 import { describe, expect, it } from "vitest"
 import {
 	buildCloudFiles,
+	CLOUD_FILES_COMMIT_ENV,
 	cloudFilesArtifact,
 	cloudFilesOutput,
 	cloudFilesPrebuiltEnv,
@@ -202,6 +203,25 @@ describe("buildCloudFiles", () => {
 		expect(attempt("abc123 features=heif-decoder x86_64-pc-windows-msvc=same")).toThrow("aarch64-pc-windows-msvc")
 		expect(attempt("abc123 features=heif-decoder aarch64-pc-windows-msvc=same", "other")).toThrow("aarch64-pc-windows-msvc")
 		expect(attempt("abc123 features=heif-decoder aarch64-pc-windows-msvc=same")).not.toThrow()
+	})
+
+	// CI restores a cached helper without checking filen-rs out: the pin (git rev-parse HEAD:filen-rs) stands in for it.
+	it("refuses a prebuilt helper of another commit than FILEN_DESKTOP_CLOUD_FILES_COMMIT names, without a checkout", () => {
+		const prebuilt = path.resolve("/cache/x64/filen-cloud-files.exe")
+		const attempt = (pin: string) => () => {
+			const { env } = fakeHost({
+				env: { [cloudFilesPrebuiltEnv("x64")]: prebuilt, [CLOUD_FILES_COMMIT_ENV]: pin },
+				files: new Set([prebuilt]),
+				texts: new Map([[`${prebuilt}.stamp`, `abc123 features=heif-decoder x86_64-pc-windows-msvc=${hashOf(prebuilt)}`]]),
+				cleanHead: () => null
+			})
+
+			buildCloudFiles({ dev: false, arch: "x64" }, env)
+		}
+
+		expect(CLOUD_FILES_COMMIT_ENV).toBe("FILEN_DESKTOP_CLOUD_FILES_COMMIT")
+		expect(attempt("def456")).toThrow("abc123, not from def456")
+		expect(attempt("abc123")).not.toThrow()
 	})
 
 	it("builds again when an artifact is not the one it stamped, as another cargo build may have replaced it", () => {
