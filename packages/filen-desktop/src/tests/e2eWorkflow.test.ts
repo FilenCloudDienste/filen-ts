@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
@@ -21,8 +23,15 @@ describe("desktop e2e workflow secrets", () => {
 		// The session job's step outputs: whether each slot minted, which gates saving it to the cache; nothing else.
 		expect(
 			[...new Set([...text.matchAll(/steps\.([\w-]+)\.outputs\.([\w-]+)/g)].map(match => `${match[1] ?? ""}.${match[2] ?? ""}`))]
-				// The submodule steps' outputs are the filen-rs commit, for the Cargo caches' keys.
-				.filter(output => !output.startsWith("plan.") && !output.startsWith("submodules.") && !output.startsWith("cloudfiles."))
+				// The submodule steps' outputs are the filen-rs commit, for the Cargo caches' keys; the candidate's, the ids of the
+				// release run's artifacts.
+				.filter(
+					output =>
+						!output.startsWith("plan.") &&
+						!output.startsWith("submodules.") &&
+						!output.startsWith("cloudfiles.") &&
+						output !== "candidate.artifacts"
+				)
 				.sort()
 		).toEqual(["pins.older", "quota.minted", "test.minted"])
 	})
@@ -93,15 +102,182 @@ describe("desktop e2e workflow secrets", () => {
 		expect(text).toMatch(/name: The scale fixture tree\n\s+continue-on-error: true\n/)
 	})
 
-	it("deletes the sealed session's artifact when the run is swept", () => {
-		expect(text).toContain("name: desktop-e2e-session")
-		expect(text).toMatch(/Delete the sealed session[\s\S]*select\(\.name == "desktop-e2e-session"\)/)
-		expect(text).toMatch(/retention-days: 1\n\s+overwrite: true/)
+	it("keeps the sealed session for the run's re-run window and never deletes it, so a re-run test job finds it", () => {
+		expect(text).toMatch(
+			/name: desktop-e2e-session\n\s+path: \$\{\{ runner\.temp \}\}\/e2e-session\n\s+if-no-files-found: error\n\s+retention-days: \$\{\{ inputs\.candidate-from-run && 7 \|\| 3 \}\}\n\s+overwrite: true\n/
+		)
+		expect(text).not.toContain("Delete the sealed session")
+		expect(text).not.toMatch(/actions\/artifacts\/\$\{id\}|--method DELETE/)
+		// Nothing here writes to Actions: no job is granted more than reading.
+		expect(text).not.toContain("actions: write")
+	})
+})
+
+// "Re-run failed jobs" re-runs a test job days later: everything it (or a re-run build) downloads from its own run lives
+// as long as the window, a release's (7 days, its signed artifacts' retention) or another run's (3).
+describe("desktop e2e workflow re-runs", () => {
+	const text = workflow("desktop-e2e.yml")
+	const upload = (name: string) => {
+		const start = text.indexOf(`          name: ${name}\n`)
+
+		return start === -1
+			? ""
+			: text.slice(start, text.indexOf("\n      - name:", start) === -1 ? undefined : text.indexOf("\n      - name:", start))
+	}
+
+	it("uploads every artifact a job of the run downloads for the re-run window", () => {
+		for (const name of [
+			"desktop-e2e-session",
+			"desktop-e2e-releases-worker",
+			"web-dist",
+			"cloud-files-arm64",
+			"desktop-${{ matrix.os }}",
+			"e2e-prev-${{ matrix.os }}"
+		]) {
+			expect(upload(name), name).toContain("retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}\n")
+		}
+	})
+})
+
+// A release's signed artifacts tested by main's harness without a rebuild (input candidate-run-id), and the record a
+// green run of the release's whole plan leaves for release-desktop.yml's publish.
+describe("desktop e2e workflow candidate runs", () => {
+	const text = workflow("desktop-e2e.yml")
+	const job = (name: string) => {
+		const jobs = text.slice(text.indexOf("\njobs:\n"))
+		const start = jobs.search(new RegExp(`^ {2}${name}:$`, "m"))
+		const rest = jobs.slice(start + 1)
+		const next = rest.search(/^ {2}[\w-]+:$/m)
+
+		return start === -1 ? "" : next === -1 ? jobs.slice(start) : jobs.slice(start, start + 1 + next)
+	}
+	const step = (name: string) => {
+		const start = text.indexOf(`- name: ${name}\n`)
+
+		return start === -1 ? "" : text.slice(start, text.indexOf("\n      - name:", start + 1))
+	}
+
+	it("takes a release run's id by hand only", () => {
+		expect(text).toMatch(/ {6}candidate-run-id:\n {8}description: .+\n {8}type: string\n {8}default: ''\n/)
+		expect(text.indexOf("      candidate-run-id:")).toBeGreaterThan(text.indexOf("  workflow_dispatch:"))
 	})
 
-	it("keeps the sealed session when the sweep job failed before downloading it, so a re-run can sweep", () => {
-		expect(text).toMatch(/name: Download the sealed session\n\s+id: session\n/)
-		expect(text).toMatch(/name: Delete the sealed session\n\s+if: \$\{\{ always\(\) && steps\.session\.outcome == 'success' \}\}\n/)
+	it("plans N at the release's version and records the release run's artifact ids before any test", () => {
+		const resolve = step("Take the candidate's version and artifacts")
+
+		expect(resolve).toContain("id: candidate")
+		expect(resolve).toContain("if: inputs.candidate-run-id != ''")
+		expect(resolve).toContain("CANDIDATE: ${{ inputs.candidate-run-id }}")
+		expect(resolve).toContain('[[ "${CANDIDATE}" =~ ^[0-9]+$ ]]')
+		expect(resolve).toContain('"${path}" != .github/workflows/release-desktop.yml')
+		expect(resolve).toContain('"${event}" != push')
+		expect(resolve).toContain("^filen-desktop@([0-9]+\\.[0-9]+\\.[0-9]+)$")
+		expect(resolve).toContain('bash scripts/candidateArtifacts.sh "${CANDIDATE}"')
+		expect(text.indexOf("- name: Take the candidate's version and artifacts")).toBeLessThan(text.indexOf("- name: Plan\n"))
+		expect(job("plan")).toContain("      candidate: ${{ steps.candidate.outputs.artifacts || '{}' }}\n")
+	})
+
+	it("builds nothing for a candidate run", () => {
+		for (const name of ["web", "cloud-files-arm64", "build"]) {
+			expect(/^ {4}if: \$\{\{ (.+) \}\}$/m.exec(job(name))?.[1], name).toContain("!inputs.candidate-run-id")
+		}
+
+		expect(job("test")).toContain(
+			"if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.candidate-run-id != '' && needs.build.result == 'skipped')) &&"
+		)
+	})
+
+	it("downloads N and N-1 by the recorded ids from the release run, reading that run's artifacts only", () => {
+		for (const [name, artifact] of [
+			["Download N", "desktop"],
+			["Download N-1", "e2e-prev"]
+		] as const) {
+			const download = step(name)
+
+			expect(download, name).toContain(`name: \${{ !inputs.candidate-run-id && format('${artifact}-{0}', matrix.os) || '' }}`)
+			expect(download, name).toContain(
+				`artifact-ids: \${{ inputs.candidate-run-id && fromJSON(needs.plan.outputs.candidate)[format('${artifact}-{0}', matrix.os)].id || '' }}`
+			)
+			expect(download, name).toContain("run-id: ${{ inputs.candidate-run-id || github.run_id }}")
+			expect(download, name).toContain("github-token: ${{ inputs.candidate-run-id && github.token || '' }}")
+		}
+
+		expect(job("test")).toContain("    permissions:\n      contents: read\n      actions: read\n")
+	})
+
+	it("records what a green run of the release's whole plan tested, for the release's publish", () => {
+		const verdict = job("verdict")
+
+		expect(verdict).toContain("needs: [plan, test]")
+
+		for (const condition of [
+			"inputs.candidate-run-id != ''",
+			"needs.test.result == 'success'",
+			"inputs.profile == 'release'",
+			"inputs.signed",
+			"inputs.platforms == 'windows,mac,linux'",
+			"inputs.legacy",
+			"inputs.scenarios == 'previous,legacy'",
+			"inputs.formats == ''",
+			"inputs.depth == 'auto'",
+			"inputs.spike == 'none'",
+			"inputs.signin == 'auto'",
+			"inputs.names_check",
+			"!inputs.scale_reseed"
+		]) {
+			expect(verdict, condition).toContain(condition)
+		}
+
+		expect(verdict).toContain("ARTIFACTS: ${{ needs.plan.outputs.candidate }}")
+		expect(verdict).toContain("name: desktop-e2e-candidate-${{ inputs.candidate-run-id }}")
+		expect(verdict).not.toContain("secrets.")
+	})
+})
+
+// The record both workflows compare: the newest unexpired artifact of each name with its id and digest.
+describe("candidateArtifacts.sh", () => {
+	const script = fileURLToPath(new URL("../../scripts/candidateArtifacts.sh", import.meta.url))
+	const run = (artifacts: object[]) => {
+		const bin = mkdtempSync(path.join(os.tmpdir(), "candidate-"))
+
+		writeFileSync(path.join(bin, "artifacts.json"), artifacts.map(artifact => JSON.stringify(artifact)).join("\n"))
+		writeFileSync(path.join(bin, "gh"), `#!/bin/sh\ncat "${path.join(bin, "artifacts.json")}"\n`, { mode: 0o755 })
+
+		return spawnSync("bash", [script, "42"], {
+			encoding: "utf8",
+			env: { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}`, GITHUB_REPOSITORY: "o/r" }
+		})
+	}
+	const names = ["desktop-linux", "desktop-mac", "desktop-windows", "e2e-prev-linux", "e2e-prev-mac", "e2e-prev-windows"]
+	const artifact = (name: string, id: number, extra: object = {}) => ({
+		name,
+		id,
+		digest: `sha256:${String(id)}`,
+		expired: false,
+		created_at: `2026-12-0${String(id % 10)}T00:00:00Z`,
+		...extra
+	})
+
+	it.runIf(process.platform !== "win32")("prints the newest of each name, sorted, and nothing else", () => {
+		const result = run([
+			...names.map((name, index) => artifact(name, index + 1)),
+			artifact("desktop-mac", 9),
+			artifact("desktop-linux", 7, { expired: true }),
+			artifact("desktop-e2e-session", 8)
+		])
+
+		expect(result.status).toBe(0)
+		expect(result.stdout).toBe(
+			'{"desktop-linux":{"digest":"sha256:1","id":1},"desktop-mac":{"digest":"sha256:9","id":9},"desktop-windows":{"digest":"sha256:3","id":3},"e2e-prev-linux":{"digest":"sha256:4","id":4},"e2e-prev-mac":{"digest":"sha256:5","id":5},"e2e-prev-windows":{"digest":"sha256:6","id":6}}\n'
+		)
+	})
+
+	it.runIf(process.platform !== "win32")("fails when one is missing or expired", () => {
+		const result = run(names.map((name, index) => artifact(name, index + 1, name === "e2e-prev-mac" ? { expired: true } : {})))
+
+		expect(result.status).not.toBe(0)
+		expect(result.stdout).toBe("")
+		expect(result.stderr).toContain("e2e-prev-mac")
 	})
 })
 

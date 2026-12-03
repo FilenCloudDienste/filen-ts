@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { DESKTOP_FEED_URL, RELEASES_BUCKET } from "../layout.ts"
-import { step, steps } from "./workflowText.ts"
+import { job, step, steps } from "./workflowText.ts"
 
 // Text checks on the desktop release and rollout workflows and the upload seam they share: R2 is the feed's only
 // upload target, and every read-back targets the R2 feed.
@@ -145,6 +145,52 @@ describe("release-desktop.yml", () => {
 		expect(body).toContain('if [ "${PUBLISHED}" = "true" ]; then')
 		expect(body).toContain('if ! cmp -s "${RUNNER_TEMP}/published-SHA256SUMS" release/SHA256SUMS; then')
 		expect(body.match(/exit 1/g)).toHaveLength(3)
+	})
+
+	it("publishes the three signed builds only, never the e2e's artifacts of the same run", () => {
+		const { body } = step(text, "Download artifacts")
+
+		expect(body).toContain("pattern: desktop-{mac,windows,linux}\n")
+		expect(body).not.toMatch(/pattern: desktop-\*/)
+	})
+
+	// The invariant: publish only after a green e2e of exactly the artifacts being published.
+	it("publishes after its own e2e passed, or a green candidate run of exactly these artifacts", () => {
+		const publish = job(text, "publish")
+		const gate = step(text, "Require a green e2e of these artifacts")
+
+		expect(publish).toContain(
+			"if: ${{ !cancelled() && needs.mac.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && (needs.e2e.result == 'success' || needs.e2e.result == 'failure') }}"
+		)
+		expect(publish).toMatch(/ {4}permissions:\n {6}contents: write\n {6}actions: read\n/)
+		expect(gate.at).toBeLessThan(step(text, "Download artifacts").at)
+		expect(gate.at).toBeLessThan(step(text, "Attach artifacts to a draft GitHub release").at)
+		expect(gate.body).toContain("E2E_RESULT: ${{ needs.e2e.result }}")
+		expect(gate.body).toContain('if [ "${E2E_RESULT}" = success ]; then')
+		expect(gate.body).toContain('bash packages/filen-desktop/scripts/candidateArtifacts.sh "${GITHUB_RUN_ID}"')
+		expect(gate.body).toContain('name="desktop-e2e-candidate-${GITHUB_RUN_ID}"')
+		// Only a green dispatch of desktop-e2e.yml on this repository's main, whose record equals this run's.
+		expect(gate.body).toContain("[.path, .event, .head_branch, .head_repository.full_name, .conclusion] | @tsv")
+		expect(gate.body).toContain(
+			'"$(printf \'%s\\t%s\\t%s\\t%s\\t%s\' .github/workflows/desktop-e2e.yml workflow_dispatch main "${GITHUB_REPOSITORY}" success)"'
+		)
+		expect(gate.body).toContain('if cmp -s "${RUNNER_TEMP}/tested.json" "${RUNNER_TEMP}/held.json"; then')
+		expect(gate.body.match(/exit 0/g)).toHaveLength(2)
+		// Fails closed: the last command.
+		expect(gate.body).toMatch(/\n {10}exit 1\n(?: {6}#.*\n)*$/)
+	})
+
+	it("grants its e2e reading Actions only", () => {
+		expect(job(text, "e2e")).toMatch(/ {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}uses: /)
+		expect(text).not.toContain("actions: write")
+	})
+
+	// "Re-run failed jobs" days later still finds what a re-run job downloads, and a candidate run the signed builds.
+	it("keeps every artifact for the re-run window", () => {
+		const retention = [...text.matchAll(/retention-days: (\S+)/g)].map(match => match[1])
+
+		expect(retention.length).toBeGreaterThan(4)
+		expect(retention.every(days => days === "7")).toBe(true)
 	})
 
 	it("never replaces a published release's assets", () => {

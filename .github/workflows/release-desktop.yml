@@ -1,7 +1,11 @@
 # Signed release of filen-desktop, triggered by a tag `filen-desktop@<version>` matching package.json's version.
 # Builds, tests and publishes to a draft GitHub release, then to R2 through scripts/uploadFeed.sh (pointer last, at
 # 100 %), reads releases.filen.io back and makes the GitHub release public. A failure leaves the feed untouched.
-# Recover with "Re-run failed jobs", never a rebuild: a re-run of a version already on R2 uploads nothing.
+# Recover with "Re-run failed jobs", never a rebuild: a re-run of a version already on R2 uploads nothing, and every
+# artifact a re-run job reads is kept 7 days. A failure the tag's own harness cannot pass (a harness bug fixed on main
+# since): dispatch desktop-e2e.yml on main with candidate-run-id set to this run, profile release, signed and every
+# other input at its default; once that run is green, re-run this run's publish job alone. Publish ships only what a
+# green e2e tested: this run's, or that run's of exactly the artifacts this run holds.
 #
 # Secrets: CSC_LINK, CSC_KEY_PASSWORD (Developer ID certificate of Team 7YTW5D2K7P), APPLE_ID,
 # APPLE_APP_SPECIFIC_PASSWORD (notarization), AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET (Trusted Signing),
@@ -127,7 +131,8 @@ jobs:
           name: web-dist
           path: packages/filen-web/dist
           if-no-files-found: error
-          retention-days: 1
+          # As long as the builds', so a re-run build still finds it.
+          retention-days: 7
 
   mac:
     needs: web
@@ -553,10 +558,10 @@ jobs:
   # apps' own updaters, before any of it is published.
   e2e:
     needs: [mac, windows, linux]
-    # The e2e sweep deletes the run's sealed-session artifact.
+    # The e2e plan reads this workflow's runs and the test jobs this run's artifacts.
     permissions:
       contents: read
-      actions: write
+      actions: read
     uses: ./.github/workflows/desktop-e2e.yml
     with:
       candidate-from-run: true
@@ -564,8 +569,10 @@ jobs:
       profile: release
     secrets: inherit
 
+  # Also after a failed e2e, whose place a green candidate run of exactly these artifacts may take (the first step).
   publish:
     needs: [mac, windows, linux, e2e]
+    if: ${{ !cancelled() && needs.mac.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && (needs.e2e.result == 'success' || needs.e2e.result == 'failure') }}
     runs-on: ubuntu-latest
     # Shared with rollout-desktop.yml and never cancelled: one run at a time touches the GitHub release and R2, and an
     # upload is not interrupted halfway. Only this job is in the group, so a rollout never waits behind a release's
@@ -577,8 +584,10 @@ jobs:
     # Two uploads and two read-backs of every artifact, plus verifyFeed.ts's manifest retries (at most about 52
     # minutes for a feed that never matches).
     timeout-minutes: 120
+    # actions: the candidate runs' verdicts and this run's artifacts.
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -619,10 +628,43 @@ jobs:
           node-version: 24
           # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
           package-manager-cache: false
+      # Publish only after a green e2e of exactly the artifacts it publishes: this run's own, or else a desktop-e2e.yml
+      # run dispatched on main with candidate-run-id set to this run that ended green and whose verdict (the ids and
+      # digests it downloaded, scripts/candidateArtifacts.sh) equals what this run holds now. A rebuilt artifact has a
+      # new id, so no verdict covers it. Only users who can write to the repository dispatch; its own main's runs
+      # count, never another repository's branch of that name.
+      - name: Require a green e2e of these artifacts
+        env:
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          set -euo pipefail
+          if [ "${E2E_RESULT}" = success ]; then
+            echo "this run's e2e passed"
+            exit 0
+          fi
+          bash packages/filen-desktop/scripts/candidateArtifacts.sh "${GITHUB_RUN_ID}" > "${RUNNER_TEMP}/held.json"
+          name="desktop-e2e-candidate-${GITHUB_RUN_ID}"
+          while IFS=$'\t' read -r id run; do
+            meta="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}" --jq '[.path, .event, .head_branch, .head_repository.full_name, .conclusion] | @tsv')"
+            if [ "${meta}" != "$(printf '%s\t%s\t%s\t%s\t%s' .github/workflows/desktop-e2e.yml workflow_dispatch main "${GITHUB_REPOSITORY}" success)" ]; then
+              echo "run ${run}: not a green desktop-e2e.yml dispatch on main"
+              continue
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}/zip" > "${RUNNER_TEMP}/verdict.zip"
+            unzip -p "${RUNNER_TEMP}/verdict.zip" artifacts.json > "${RUNNER_TEMP}/tested.json"
+            if cmp -s "${RUNNER_TEMP}/tested.json" "${RUNNER_TEMP}/held.json"; then
+              echo "desktop-e2e run ${run} tested exactly these artifacts"
+              exit 0
+            fi
+            echo "run ${run}: tested other artifacts"
+          done < <(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=100" --jq '.artifacts[] | select(.expired | not) | [.id, .workflow_run.id] | @tsv')
+          echo "::error::This run's e2e failed and no green candidate run tested exactly its artifacts. Re-run failed jobs for a flake; for a harness fix, dispatch desktop-e2e.yml on main with candidate-run-id ${GITHUB_RUN_ID}, profile release and signed, then re-run this job."
+          exit 1
+      # The three signed builds only: the e2e's artifacts of this run (sessions, evidence, N-1) are never published.
       - name: Download artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: desktop-*
+          pattern: desktop-{mac,windows,linux}
           path: release
           merge-multiple: true
       - name: Check every manifest against the artifacts
