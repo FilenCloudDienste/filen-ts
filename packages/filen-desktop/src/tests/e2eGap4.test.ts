@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import vm from "node:vm"
+import type { DesktopSyncPlanSummary } from "@filen/shared/desktop"
 import type { Page } from "playwright-core"
 import { afterEach, describe, expect, it } from "vitest"
 import {
@@ -14,6 +15,7 @@ import {
 	expectedSides,
 	GAP4_DIR,
 	HELD,
+	heldDryRun,
 	keptAside,
 	localEdit,
 	RESTORE,
@@ -419,5 +421,69 @@ describe("L16 and L17 first-run table", () => {
 			mode: "localBackup",
 			paused: true
 		})
+	})
+})
+
+describe("e2e P12 dry run while paused", () => {
+	const summary = (overrides: Partial<DesktopSyncPlanSummary> = {}): DesktopSyncPlanSummary => ({
+		actions: 0,
+		uploadBytes: 0,
+		downloadBytes: 0,
+		heldDeletions: HELD.length,
+		heldReason: "exceededThreshold",
+		conflicts: 5,
+		unsyncable: 0,
+		skippedSymlinks: 0,
+		ignored: 0,
+		refused: null,
+		...overrides
+	})
+	const nativeAt = () => new Date().toISOString()
+	const grantLine = (idle: string) =>
+		`native: ${nativeAt()}  INFO acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: close time.busy=25.0µs time.idle=${idle}`
+	const runningLine = (ms: number) =>
+		`native: ${nativeAt()}  WARN filen_sdk_rs::obs: operation still running op_target=filen_sdk_rs::sync::lock op_name="acquire_lock" op_fields= elapsed_ms=${String(ms)}`
+	const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+	it("times the dry run from N's drive-write grant that landed during a blocked read, past the first deadline", async () => {
+		const output: string[] = []
+		const reads: (() => Promise<DesktopSyncPlanSummary | null>)[] = [
+			async () => {
+				await delay(60)
+				output.push(runningLine(43_000))
+
+				return summary({ conflicts: 0, heldDeletions: 0, heldReason: null })
+			},
+			async () => {
+				await delay(110)
+				output.push(grantLine("119s"))
+				await delay(10)
+
+				return null
+			},
+			() => Promise.resolve(summary())
+		]
+
+		await expect(
+			heldDryRun(
+				() => (reads.shift() ?? (() => Promise.resolve(null)))(),
+				() => output.join("\n"),
+				100,
+				1,
+				1000
+			)
+		).resolves.toEqual(summary())
+	})
+
+	it("fails a dry run that never shows the conflicts and the hold, naming the last one", async () => {
+		await expect(
+			heldDryRun(
+				() => Promise.resolve(summary({ conflicts: 4 })),
+				() => "",
+				20,
+				1,
+				1000
+			)
+		).rejects.toThrow(/^no dry run with the five conflicts and the held deletions within 0 s \(last: .*"conflicts":4/)
 	})
 })

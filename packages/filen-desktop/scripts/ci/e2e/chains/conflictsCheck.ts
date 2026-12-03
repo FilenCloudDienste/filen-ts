@@ -22,7 +22,18 @@ import {
 	syncCount,
 	syncText
 } from "../syncUi.ts"
-import { activityTrail, BIN_DIR, json, LIVE_TIMEOUT_MS, ok, SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
+import { outputSince } from "../driveLock.ts"
+import {
+	activityTrail,
+	BIN_DIR,
+	json,
+	LIVE_TIMEOUT_MS,
+	ok,
+	PLAN_LOCK_WAIT_MAX_MS,
+	planWithinGrantWindow,
+	SETUP_TIMEOUT_MS,
+	type Chain
+} from "./common.ts"
 
 // P12: conflicts and held deletions through the Issues tab, on N, in the two-way pair (proving C3 and C5).
 //   seed        gap4/ (two keep files, three bulk files, thirty held files) is part of the pair's tree on N-1, so it
@@ -58,6 +69,43 @@ const HOLD_TIMEOUT_MS = 3 * 60 * 1000
 const BARRIER_TIMEOUT_MS = 3 * 60 * 1000
 const RESUME_TIMEOUT_MS = 3 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
+
+// The paused pair's dry run showing the five conflicts and the held deletions, read until it does within N's grant
+// window (common.ts planWithinGrantWindow: the cloud edits reach the dry run only once N's cache lists the cloud, after
+// N gets drive-write); fails naming the last summary read.
+export async function heldDryRun(
+	readSummary: () => Promise<DesktopSyncPlanSummary | null>,
+	lockOutput: () => string,
+	timeoutMs = BARRIER_TIMEOUT_MS,
+	pollMs = 10_000,
+	lockCapMs = PLAN_LOCK_WAIT_MAX_MS
+): Promise<DesktopSyncPlanSummary> {
+	let last: DesktopSyncPlanSummary | null = null
+	const read = await planWithinGrantWindow(
+		async () => {
+			last = await readSummary()
+
+			return last !== null &&
+				last.conflicts === CONFLICTS.length &&
+				last.heldDeletions >= HELD.length &&
+				last.heldReason === "exceededThreshold"
+				? last
+				: null
+		},
+		lockOutput,
+		timeoutMs,
+		pollMs,
+		lockCapMs
+	)
+
+	if ("value" in read) {
+		return read.value
+	}
+
+	return fail(
+		`no dry run with the five conflicts and the held deletions within ${String(Math.round(read.waitedMs / 1000))} s (last: ${json(last)}${read.note === "" ? "" : `; ${read.note}`})`
+	)
+}
 
 function seedBytes(relPath: string): Buffer {
 	return seededBytes(`gap4/seed/${relPath}`, 700)
@@ -243,21 +291,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 					})
 				)
 
-				const summary = await waitFor(
-					"a dry run with the five conflicts and the held deletions",
-					BARRIER_TIMEOUT_MS,
-					async () => {
-						const current = await planSummary()
-
-						return current !== null &&
-							current.conflicts === CONFLICTS.length &&
-							current.heldDeletions >= HELD.length &&
-							current.heldReason === "exceededThreshold"
-							? current
-							: null
-					},
-					10_000
-				)
+				const summary = await heldDryRun(planSummary, () => outputSince(chain.appOutput, chain.launchMark))
 				const paused = await read()
 
 				if (!paused.paused || paused.issues.heldDeletions < HELD.length) {
