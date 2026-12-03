@@ -133,11 +133,15 @@ async function closeDocument(page: Page): Promise<void> {
 	await expect(page.getByRole("toolbar", { name: preview.previewOfficeRibbonCommands })).toHaveCount(0)
 }
 
+// Saved, and the save settled: the Save button goes once the edits are committed, before the save ends, while the
+// header's More actions stays disabled until it does.
 async function save(page: Page): Promise<void> {
-	const button = page.getByRole("dialog").getByRole("button", { name: preview.previewSaveAction, exact: true })
+	const dialog = page.getByRole("dialog")
+	const button = dialog.getByRole("button", { name: preview.previewSaveAction, exact: true })
 
 	await button.click()
 	await expect(button).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
+	await expect(dialog.getByRole("button", { name: "More actions", exact: true })).toBeEnabled({ timeout: LIVE_WRITE_TIMEOUT_MS })
 }
 
 // The file as stored, downloaded from its row's menu.

@@ -319,11 +319,16 @@ export function PreviewOverlay({
 	// not `editable && dirty`: a failed save can lock the buffer read-only (setLockedReadOnly above)
 	// without ever clearing `dirty` — the user's unsaved edits are still sitting there, about to be lost,
 	// so the prompt must still fire even though no further edit (or save) is possible anymore. An
-	// in-flight save blocks the intent outright (mirrors the pager buttons' own disabled state):
-	// prompting "discard?" mid-save would let the user discard while the un-cancellable upload still
-	// lands and patches the listing — a silent contradiction of the choice they just made.
+	// in-flight save holds the intent (mirrors the pager buttons' own disabled state): prompting
+	// "discard?" mid-save would let the user discard while the un-cancellable upload still lands and
+	// patches the listing — a silent contradiction of the choice they just made. A close waits for the
+	// save to settle (queuedCloseRef); a step is dropped, as its disabled button is.
 	function requestOrRun(intent: PreviewDismissIntent, run: () => void): void {
 		if (saving) {
+			if (intent === "close") {
+				queuedCloseRef.current = run
+			}
+
 			return
 		}
 
@@ -334,6 +339,26 @@ export function PreviewOverlay({
 
 		run()
 	}
+
+	// A close asked for during a save, run once the save settled with nothing left unsaved. A failed save (or edits
+	// made during it) keeps the preview open, the edits and the failure on screen as without the close. Read from
+	// the store, not this render's `dirty`: a remounted editor reports itself clean in its own effect, which runs
+	// before this one.
+	const queuedCloseRef = useRef<(() => void) | null>(null)
+
+	useEffect(() => {
+		const close = queuedCloseRef.current
+
+		if (saving || close === null) {
+			return
+		}
+
+		queuedCloseRef.current = null
+
+		if (!usePreviewUnsavedGuardStore.getState().dirty) {
+			close()
+		}
+	}, [saving])
 
 	// What a "replace" intent runs once the edits are discarded; kept through the prompt's close (WebKit can report
 	// it before the confirm), cleared by the confirm and replaced by the next request.

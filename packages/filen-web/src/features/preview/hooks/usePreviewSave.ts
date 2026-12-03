@@ -93,6 +93,20 @@ export function usePreviewSave({
 	// A save asked for while one was in flight (a second Mod+S, an autosave meeting one), and whether only autosaves
 	// asked: run once that one settles and the file is still dirty, so no request is dropped with the deck left dirty.
 	const saveAgainRef = useRef<boolean | null>(null)
+	// When the save in flight started (performance.now()), for its phase logs: durations and outcomes only, never a
+	// name, path or key.
+	const startedAtRef = useRef<number | null>(null)
+
+	function phase(name: string, detail?: Record<string, unknown>): void {
+		const startedAt = startedAtRef.current
+
+		log.info("preview", `save ${name}`, { ms: startedAt === null ? null : Math.round(performance.now() - startedAt), ...detail })
+	}
+
+	function started(kind: string): void {
+		startedAtRef.current = performance.now()
+		phase("started", { kind })
+	}
 
 	// A save that failed says why; one whose parent can never resolve (isUnresolvableParentError) leaves the slot
 	// (frozen uuid) read-only, as retrying can never succeed.
@@ -158,6 +172,7 @@ export function usePreviewSave({
 		}
 
 		setSaving(true)
+		started(auto ? "auto" : "document")
 		remote.saveStarted()
 		void saveNow(targetItem, targetRawItem, auto)
 
@@ -200,6 +215,8 @@ export function usePreviewSave({
 		}
 
 		const content = edits.bytes
+
+		phase("written", { bytes: content.byteLength })
 		// The upload hands the buffer to the SDK worker; the copy seeds the saved version's preview, so the
 		// editor reopens on it without downloading what it just sent.
 		const saved = content.slice()
@@ -213,6 +230,7 @@ export function usePreviewSave({
 			{ item: targetItem, content }
 		)
 
+		phase("uploaded", { status: outcome.status })
 		setSaving(false)
 
 		if (outcome.status === "error") {
@@ -273,6 +291,7 @@ export function usePreviewSave({
 		}
 
 		setSaving(true)
+		started(target.kind === "inPlace" ? "image" : "imageCopy")
 		remote.saveStarted()
 
 		if (target.kind === "inPlace") {
@@ -430,6 +449,8 @@ export function usePreviewSave({
 			return { kind: "refused" as const, reason: "failed" as const }
 		})
 
+		phase("written", { result: result.kind })
+
 		// A refusal is told at once and the upload behind the port ended (no new version), never waited for: an upload
 		// whose reader missed the abort would never settle. One the quota pre-flight refused (it aborted the port, so the
 		// writer's refusal follows) is told as the storage refusal it is.
@@ -447,6 +468,8 @@ export function usePreviewSave({
 		}
 
 		const outcome = await upload
+
+		phase("uploaded", { status: outcome.status })
 
 		// Nothing to save (every edit undone): the upload was ended without a file.
 		if (result.kind === "unchanged") {
@@ -482,6 +505,18 @@ export function usePreviewSave({
 			commitSaved(frozenUuid, copy)
 		}
 	})
+
+	// Every save's end, however it ended (each path clears `saving` itself).
+	useEffect(() => {
+		const startedAt = startedAtRef.current
+
+		if (saving || startedAt === null) {
+			return
+		}
+
+		startedAtRef.current = null
+		log.info("preview", "save settled", { ms: Math.round(performance.now() - startedAt) })
+	}, [saving])
 
 	useEffect(() => {
 		const auto = saveAgainRef.current
