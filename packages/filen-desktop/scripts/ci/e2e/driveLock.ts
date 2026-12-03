@@ -352,6 +352,12 @@ export function grantWindow(output: string, timing: GrantTiming): GrantWindow {
 	return { end, grant, waiting }
 }
 
+// An edit N syncs (a local file to upload, a cloud file to download): the pass that carries it takes drive-write
+// first, so `windowMs` from N's latest grant within the lock's cap of `since`, up to the cap before any.
+export function editTiming(since: number, windowMs: number): GrantTiming {
+	return { since, untilGrantMs: DRIVE_LOCK_TIMING.capMs, windowMs, capMs: DRIVE_LOCK_TIMING.capMs }
+}
+
 // Polls `arrived` every `pollMs` while N's grant window (`output`: N's app output since before `since`) is open: when it
 // arrived (null when the window closed first), and the window then. The output is read only once the window could
 // have closed, and on arrival.

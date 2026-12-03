@@ -8,6 +8,7 @@ import {
 	DRIVE_WRITE,
 	driveWriteGrants,
 	driveWriteWaiting,
+	editTiming,
 	grantWindow,
 	type LockAnswer,
 	lockAnswerOf,
@@ -469,12 +470,7 @@ describe("e2e drive-write grant window", () => {
 		`native: ${at(base, offset)}  INFO acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: close time.busy=25.0µs time.idle=${idle}`
 	const running = (base: number, offset: number, ms: number) =>
 		`native: ${at(base, offset)}  WARN filen_sdk_rs::obs: operation still running op_target=filen_sdk_rs::sync::lock op_name="acquire_lock" op_fields= elapsed_ms=${String(ms)}`
-	const upload = (written: number, timeoutMs: number) => ({
-		since: written,
-		untilGrantMs: DRIVE_LOCK_TIMING.capMs,
-		windowMs: timeoutMs,
-		capMs: DRIVE_LOCK_TIMING.capMs
-	})
+	const upload = editTiming
 
 	it("times a P14 edit from the pass that carried it, not the launch's pass that took the lock first", () => {
 		const written = Date.parse("2026-12-02T02:41:18.180Z")
@@ -496,6 +492,27 @@ describe("e2e drive-write grant window", () => {
 
 		expect(window).toEqual({ end: written + 146_680, grant: written + 86_680, waiting: false })
 		expect(written + 90_800).toBeLessThan(window.end)
+	})
+
+	it("times a P14 cloud edit found by syncNow from the grant of the pass syncNow asked for", () => {
+		const asked = Date.parse("2026-12-03T14:53:35.000Z")
+		// The requested pass started at once and waited 62.4 s on another entry's hold, the watchdog reporting it 33.4 s
+		// in; it listed and downloaded the edit 2.3 s after its grant, 65 s after syncNow.
+		const report = running(asked, 33_663, 33_445)
+		const passGrant = grant(asked, 62_616, "62.4s")
+		const downloaded = asked + 64_964
+
+		expect(grantWindow(report, editTiming(asked, 60_000))).toEqual({
+			end: asked + DRIVE_LOCK_TIMING.capMs,
+			grant: null,
+			waiting: true
+		})
+
+		const window = grantWindow([report, passGrant].join("\n"), editTiming(asked, 60_000))
+
+		expect(window).toEqual({ end: asked + 122_616, grant: asked + 62_616, waiting: false })
+		expect(downloaded).toBeGreaterThan(asked + 60_000)
+		expect(downloaded).toBeLessThan(window.end)
 	})
 
 	it("fails a P14 edit with no grant within the cap and no acquire running, and counts no grant past the cap", () => {

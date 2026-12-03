@@ -9,6 +9,7 @@ import { type ConnectProxy, type Fault, startConnectProxy, type Tunnel } from ".
 import {
 	DRIVE_LOCK_TIMING,
 	driveWriteWaiting,
+	editTiming,
 	lockWaitNote,
 	outputMark,
 	outputSince,
@@ -37,11 +38,11 @@ import type { Chain } from "./common.ts"
 // and Chromium's --proxy-server, all pointing at a CONNECT proxy on 127.0.0.1 (connectProxy.ts), which only relays.
 //   P14 proxy only     N starts with every pair idle and no attention (none inherited from an earlier check); the proxy
 //                      carried gateway, ingest and egest; a local edit uploads within 60 s of N's drive-write and a
-//                      cloud edit downloads within 60 s, heard through the SDK's websocket, which connects through
+//                      cloud edit downloads within 60 s of it, heard through the SDK's websocket, which connects through
 //                      the proxy (read from main.log: the renderer's own socket, which honours --proxy-server, makes a
 //                      tunnel to the socket's host either way); with every tunnel to the socket's host reset, the pair
-//                      reports remote events degraded, a cloud edit downloads within 60 s of a syncNow (the cache
-//                      catches up over HTTP), and once tunnels go through again the socket is back within its proxy
+//                      reports remote events degraded, a cloud edit downloads within 60 s of the drive-write of the
+//                      pass a syncNow asked for (the cache catches up over HTTP), and once tunnels go through again the socket is back within its proxy
 //                      backoff (60 s at most) and the report clears; the drive reads a file; never offline, no attention
 //   P15 faults         through the same proxy, one at a time, each must fire:
 //                      F1 the first 2 ingest tunnels reset after 512 KiB up; F2 the same on egest, down (sdk-rs speaks
@@ -150,7 +151,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 		let listedAt = 0
 		const { at, window } = await withinGrantWindow(
 			output,
-			{ since: written, untilGrantMs: DRIVE_LOCK_TIMING.capMs, windowMs: timeoutMs, capMs: DRIVE_LOCK_TIMING.capMs },
+			editTiming(written, timeoutMs),
 			async () => {
 				if (Date.now() - listedAt < UPLOAD_CLOUD_POLL_MS) {
 					return false
@@ -190,13 +191,27 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 		return { name, content }
 	}
-	// The cloud file downloaded byte for byte within `timeoutMs`.
-	const onDisk = async (edit: CloudEdit, timeoutMs: number): Promise<void> => {
+	// Where N's app output and the clock stand before a cloud edit is asked for (its upload, a syncNow).
+	const here = (): Asked => ({ mark: outputMark(chain.appOutput), at: Date.now() })
+	// The cloud file downloaded byte for byte within `timeoutMs` of N's latest drive-write after `asked`: the pass that
+	// lists the cloud takes the lock first, behind any other client's hold (driveLock.ts grantWindow).
+	const onDisk = async (edit: CloudEdit, timeoutMs: number, asked: Asked): Promise<void> => {
 		const local = path.join(pair.localRoot, edit.name)
-
-		await waitFor(`${edit.name} on disk`, timeoutMs, () =>
-			existsSync(local) && sha256File(local) === sha256(edit.content) ? true : null
+		const output = () => outputSince(chain.appOutput, asked.mark)
+		const { at, window } = await withinGrantWindow(
+			output,
+			editTiming(asked.at, timeoutMs),
+			() => Promise.resolve(existsSync(local) && sha256File(local) === sha256(edit.content)),
+			500
 		)
+
+		if (at === null) {
+			fail(
+				window.grant === null
+					? `${edit.name} not on disk and N never got drive-write within ${seconds(0, DRIVE_LOCK_TIMING.capMs)}: ${lockWaitNote(output())}`
+					: `${edit.name} not on disk ${seconds(0, timeoutMs)} after N's latest drive-write (${seconds(asked.at, window.grant)} after it was asked for)${window.waiting ? "; an acquire still running at the lock's cap" : ""}`
+			)
+		}
 	}
 	// Where main.log stood at N's launch under the proxy.
 	let launched: LogMark | null = null
@@ -279,8 +294,9 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 		})
 
 		// Heard (the cache's websocket) or not: what the SDK's websocket did is read from main.log, since the launch.
+		const put = here()
 		const edit = await inCloudOnly("proxy-down", 64 * KIB)
-		const heard = await onDisk(edit, EDIT_MS).then(
+		const heard = await onDisk(edit, EDIT_MS, put).then(
 			() => null,
 			(error: unknown) => errorMessage(error)
 		)
@@ -321,11 +337,11 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 					// Not heard while the socket is down: the requested pass catches the cache up over HTTP.
 					const unheard = await inCloudOnly("proxy-nosocket", 64 * KIB)
-					const asked = Date.now()
+					const asked = here()
 
 					await syncNow(chain, pair.id)
-					await onDisk(unheard, EDIT_MS)
-					found = `${unheard.name} downloaded ${seconds(asked, Date.now())} after syncNow`
+					await onDisk(unheard, EDIT_MS, asked)
+					found = `${unheard.name} downloaded ${seconds(asked.at, Date.now())} after syncNow`
 				} finally {
 					armed.disarm()
 				}
@@ -392,9 +408,10 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 			{ kind: "resetAfter", host: EGEST, direction: "down", bytes: RESET_BYTES, tunnels: 2 },
 			async () => {
 				const file = await inCloudOnly("f2", 6 * MIB)
+				const asked = here()
 
 				await syncNow(chain, pair.id)
-				await onDisk(file, FAULT_MS)
+				await onDisk(file, FAULT_MS, asked)
 
 				return `${file.name} downloaded on syncNow`
 			}
@@ -610,6 +627,12 @@ export function firstPassesDone(
 // P14's start: every pair idle and the sync status asking for no attention.
 export function startedClean(sample: Pick<Sample, "phases" | "offline" | "syncAttention">): boolean {
 	return allIdle(sample) && !sample.syncAttention
+}
+
+// Where N's app output and the clock stood when a cloud edit was asked for.
+interface Asked {
+	mark: number
+	at: number
 }
 
 interface CloudEdit {
