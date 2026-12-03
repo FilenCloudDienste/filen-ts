@@ -42,9 +42,10 @@ export function SearchInput({ action, label, value, onChange, onClear, onFocusLi
 	return (
 		// min-w-0: the input's own intrinsic width is this wrapper's flex floor otherwise, and the controls
 		// row beside it cannot shrink at all — on a narrow card the box would be pushed past the content
-		// card's edge instead of narrowing.
+		// card's edge instead of narrowing. A container: below 12rem the shortcut hint drops and its padding
+		// with it, or the two chips' padding alone outgrows the width a phone-width row gives the box.
 		<div
-			className="relative w-full max-w-xs min-w-0"
+			className="@container/search relative w-full max-w-xs min-w-0"
 			{...KEEP_SELECTION_PROPS}
 		>
 			<SearchIcon
@@ -85,10 +86,18 @@ export function SearchInput({ action, label, value, onChange, onClear, onFocusLi
 				// The engine's own cancel glyph would sit beside the clear button below. The right padding clears
 				// whichever sits at the end: the shortcut hint while empty (two key chips), else that button. The
 				// placeholder names the directory and can be long, so it ellipsizes before the hint.
-				className={cn("pl-8 text-ellipsis [&::-webkit-search-cancel-button]:appearance-none", value.length > 0 ? "pr-8" : "pr-16")}
+				className={cn(
+					"pl-8 text-ellipsis [&::-webkit-search-cancel-button]:appearance-none",
+					value.length > 0 ? "pr-8" : "pr-8 @[12rem]/search:pr-16"
+				)}
 			/>
 			{/* Flex, not a block: a block would seat the Kbd badge on a text line's baseline, off-center. */}
-			<div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center">
+			<div
+				className={cn(
+					"absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center",
+					value.length === 0 && "hidden @[12rem]/search:flex"
+				)}
+			>
 				{value.length > 0 ? (
 					<TooltipIconButton
 						size="icon-xs"
