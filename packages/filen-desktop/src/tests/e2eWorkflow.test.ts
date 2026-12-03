@@ -139,6 +139,28 @@ describe("desktop e2e workflow re-runs", () => {
 	})
 })
 
+// Each test job runs what its plan entry names (scripts/ci/e2ePlan.ts): the update faults where `updateFaults` says, and
+// N-1 only where a step installs it.
+describe("desktop e2e workflow test jobs", () => {
+	const text = workflow("desktop-e2e.yml")
+	const step = (name: string) => {
+		const start = text.indexOf(`- name: ${name}\n`)
+
+		return start === -1 ? "" : text.slice(start, text.indexOf("\n      - name:", start + 1))
+	}
+
+	it("tells N-1 -> N whether it runs the update faults, in the Fedora container too", () => {
+		expect(text).toContain("      E2E_UPDATE_FAULTS: ${{ matrix.updateFaults && '1' || '0' }}\n")
+		expect(text.indexOf("E2E_UPDATE_FAULTS: ${{")).toBeGreaterThan(text.indexOf("\n  test:\n"))
+		expect(text.indexOf("E2E_UPDATE_FAULTS: ${{")).toBeLessThan(text.indexOf("\n    steps:\n", text.indexOf("\n  test:\n")))
+		expect(step("N-1 -> N (Fedora container)")).toContain(" -e E2E_UPDATE_FAULTS\n")
+	})
+
+	it("downloads N-1 only for a job that installs it", () => {
+		expect(step("Download N-1")).toContain("if: matrix.previous || matrix.deepPrevious || matrix.updateKill || matrix.updateFlow\n")
+	})
+})
+
 // A release's signed artifacts tested by main's harness without a rebuild (input candidate-run-id), and the record a
 // green run of the release's whole plan leaves for release-desktop.yml's publish.
 describe("desktop e2e workflow candidate runs", () => {

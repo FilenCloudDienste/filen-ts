@@ -958,9 +958,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.test-matrix) }}
     runs-on: ${{ matrix.runner }}
-    # Setup and every step the job can run at its timeout (scripts/ci/e2ePlan.ts jobMinutes, STEP_MINUTES). Where an
-    # entry's chains overrun the six hours a hosted runner allows, its 3.0.47 chain and chain K run in a second job
-    # (matrix.lane).
+    # Setup and every step the job can run at its timeout (scripts/ci/e2ePlan.ts jobMinutes, STEP_MINUTES). A deep
+    # chain P has its job to itself, the entry's other chains run in a second (matrix.lane), and where that overruns
+    # the six hours a hosted runner allows, the 3.0.47 chain, chains K, D and O and update-flow in a third (splitJob).
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
       run:
@@ -971,6 +971,8 @@ jobs:
         --next release --next-version ${{ needs.plan.outputs.next-version }}
         --prev release-prev --prev-version ${{ needs.plan.outputs.prev-version }}
         ${{ matrix.signed && '--signed' || '' }}
+      # N-1 -> N runs the update fault launch first only where the plan puts it (scripts/ci/e2e/updateFaults.ts).
+      E2E_UPDATE_FAULTS: ${{ matrix.updateFaults && '1' || '0' }}
       FEDORA_IMAGE: registry.fedoraproject.org/fedora:42
     steps:
       # The update scenarios at install depth need Node built-ins only, plus the import-free modules the harness loads by
@@ -1018,8 +1020,9 @@ jobs:
       - name: Point the harness at the release Worker
         shell: bash
         run: echo "FILEN_E2E_RELEASES_WORKER=${RUNNER_TEMP}/releases-worker/worker.js" >> "${GITHUB_ENV}"
+      # Only for a job whose steps install it: N-1 -> N, update-kill and update-flow.
       - name: Download N-1
-        if: ${{ !matrix.spike || matrix.deepPrevious }}
+        if: matrix.previous || matrix.deepPrevious || matrix.updateKill || matrix.updateFlow
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ${{ !inputs.candidate-run-id && format('e2e-prev-{0}', matrix.os) || '' }}
@@ -1096,7 +1099,7 @@ jobs:
       - name: N-1 -> N (Fedora container)
         if: matrix.previous && matrix.format == 'rpm'
         run: >-
-          docker run --rm --shm-size=2g -e GITHUB_ACTIONS
+          docker run --rm --shm-size=2g -e GITHUB_ACTIONS -e E2E_UPDATE_FAULTS
           -v "${GITHUB_WORKSPACE}:/work" -v "$(dirname "$(command -v node)"):/opt/host-node:ro"
           -v "$(dirname "${FILEN_E2E_RELEASES_WORKER}"):/opt/releases-worker:ro"
           -e FILEN_E2E_RELEASES_WORKER=/opt/releases-worker/worker.js
@@ -1166,7 +1169,8 @@ jobs:
         timeout-minutes: 75
         run: node scripts/ci/e2e.ts --scenario update-flow ${{ env.TEST_ARGS }} --artifacts e2e-artifacts
       # Chain K starts its own D-Bus sessions and talks to them with dbus-send. After chain L, whose 3.0.55 download it
-      # reuses where the two share a job (matrix.lane); it signs nothing in, so it gets no secret.
+      # reuses where the two share a lane (unless that lane overran and chain K went to a third job, splitJob); it signs
+      # nothing in, so it gets no secret.
       - name: Prepare the keyring chain
         timeout-minutes: 10
         if: ${{ !cancelled() && matrix.keyring }}
