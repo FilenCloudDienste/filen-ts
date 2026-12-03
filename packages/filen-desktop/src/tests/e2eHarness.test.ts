@@ -816,30 +816,6 @@ describe("e2e findings", () => {
 		expect(annotations).toEqual(["::error title=chain P%2C x%3A y::P4 the file uploads: 50%25 of the *** done%0Athen stalled"])
 		expect(readFileSync(summary, "utf8")).toBe("- **FAIL** chain P, x: y: P4 the file uploads: 50% of the *** done then stalled\n")
 	})
-
-	it("annotates a failing check and adds it to the job summary when it fails, not at the end", async () => {
-		const artifacts = tempDir()
-		const summary = path.join(artifacts, "summary.md")
-		const log = vi.spyOn(console, "log").mockImplementation(() => undefined)
-
-		writeFileSync(summary, "")
-		vi.stubEnv("GITHUB_STEP_SUMMARY", summary)
-
-		const findings = createFindings("chain P, x: y", artifacts, text => text.replace("secret", "***"))
-
-		await findings.check("P4 the file uploads", () => {
-			throw new Error("50% of the secret done\nthen stalled")
-		})
-		await findings.check("P5 it stays", () => "kept")
-		findings.info("P6 note", "information")
-
-		const annotations = log.mock.calls.map(call => String(call[0])).filter(line => line.startsWith("::"))
-
-		log.mockRestore()
-
-		expect(annotations).toEqual(["::error title=chain P%2C x%3A y::P4 the file uploads: 50%25 of the *** done%0Athen stalled"])
-		expect(readFileSync(summary, "utf8")).toBe("- **FAIL** chain P, x: y: P4 the file uploads: 50% of the *** done then stalled\n")
-	})
 })
 
 describe("e2e cloud usage", () => {
