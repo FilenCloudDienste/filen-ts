@@ -460,10 +460,17 @@ describe("e2e plan of a quiet pair", () => {
 		expect(release).toHaveBeenCalledExactlyOnceWith("plan-1")
 	})
 
-	it("keeps waiting for a plan while N waits for drive-write, then gives it the timeout, within a cap", async () => {
+	// N's log lines as the native host writes them, stamped now.
+	const nativeAt = () => new Date().toISOString()
+	const grantLine = (idle: string) =>
+		`native: ${nativeAt()}  INFO acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: close time.busy=25.0µs time.idle=${idle}`
+	const runningLine = (ms: number) =>
+		`native: ${nativeAt()}  WARN filen_sdk_rs::obs: operation still running op_target=filen_sdk_rs::sync::lock op_name="acquire_lock" op_fields= elapsed_ms=${String(ms)}`
+
+	it("keeps waiting for a plan while N waits for drive-write, within a cap", async () => {
 		const answers = [null, null, null, plan()]
-		const waiting = [true, true, false]
 		const release = vi.fn(() => Promise.resolve())
+		const report = runningLine(43_000)
 
 		await expect(
 			planProblem(
@@ -471,9 +478,9 @@ describe("e2e plan of a quiet pair", () => {
 				() => Promise.resolve(answers.shift() ?? null),
 				release,
 				0,
-				50,
-				1,
-				() => waiting.shift() ?? false,
+				5,
+				10,
+				() => report,
 				1000
 			)
 		).resolves.toBeNull()
@@ -486,10 +493,66 @@ describe("e2e plan of a quiet pair", () => {
 				0,
 				5,
 				1,
-				() => true,
+				() => report,
 				20
 			)
 		).resolves.toMatch(/^two-way: no plan \(the cloud side not read; N still waiting for drive-write after \d+ s\)$/)
+	})
+
+	it("times the plan from N's drive-write grant that landed during a blocked read, past the first deadline", async () => {
+		// The host blocks each read until the cloud listing converges; N got the lock near the end of the second read,
+		// which returned past the timeout with N no longer waiting.
+		const output: string[] = []
+		const reads: (() => Promise<DesktopSyncPlan | null>)[] = [
+			async () => {
+				await new Promise(resolve => setTimeout(resolve, 60))
+				output.push(runningLine(43_000))
+
+				return null
+			},
+			async () => {
+				await new Promise(resolve => setTimeout(resolve, 110))
+				output.push(grantLine("119s"))
+				await new Promise(resolve => setTimeout(resolve, 10))
+
+				return null
+			},
+			() => Promise.resolve(plan())
+		]
+		const release = vi.fn(() => Promise.resolve())
+
+		await expect(
+			planProblem(
+				"two-way",
+				() => (reads.shift() ?? (() => Promise.resolve(null)))(),
+				release,
+				0,
+				100,
+				1,
+				() => output.join("\n"),
+				1000
+			)
+		).resolves.toBeNull()
+		expect(release).toHaveBeenCalledExactlyOnceWith("plan-1")
+	})
+
+	it("gives a plan only the timeout when N's log shows no wait and no grant since the first read", async () => {
+		// A grant before the first read (the launch's pass) times nothing.
+		const before = grantLine("2.0s")
+
+		await new Promise(resolve => setTimeout(resolve, 5))
+		await expect(
+			planProblem(
+				"two-way",
+				() => Promise.resolve(null),
+				vi.fn(),
+				0,
+				20,
+				1,
+				() => before,
+				1000
+			)
+		).resolves.toBe("two-way: no plan (the cloud side not read)")
 	})
 
 	it("names a plan with work left or other conflicts than held", async () => {

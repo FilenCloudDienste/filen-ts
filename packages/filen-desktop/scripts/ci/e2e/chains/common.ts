@@ -21,7 +21,7 @@ import { APP_ORIGIN, desktop, desktopCall, signOut, within } from "../app.ts"
 import { listTargets } from "../cdp/inspector.ts"
 import { connectRenderer, type Renderer, targetsNote } from "../cdp/renderer.ts"
 import { openCloud, runDir, type Cloud } from "../cloud.ts"
-import { driveWriteWaiting, LOCK_SERVER_TTL_MS, outputMark, outputSince, PASS_LOCK_MAX_HOLD_MS } from "../driveLock.ts"
+import { grantWindow, LOCK_SERVER_TTL_MS, outputMark, outputSince, PASS_LOCK_MAX_HOLD_MS } from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
 import { type Exit, exitWithin, launchDebuggable, type LaunchExtra, type Launched } from "../launch.ts"
 import { type DesktopOs, osFor } from "../os.ts"
@@ -212,13 +212,16 @@ export async function endLeftovers(
 // right after the pair went idle can be a resync in flight.
 export const PLAN_TIMEOUT_MS = 60_000
 // The cache lists the cloud only once N holds the account's drive-write, which another client (another entry on the
-// same account) can hold for minutes: while N waits for it, the plan's timeout runs from the last time N was seen
-// waiting, for up to this long after the first read.
+// same account) can hold for minutes: the plan's timeout then runs from N's latest grant (driveLock.ts grantWindow), and
+// an acquire still running keeps it open, up to this long after the first read.
 export const PLAN_LOCK_WAIT_MAX_MS = 300_000
 
 // The problem with a pair's plan, null for none: a plan with an action, a held deletion, a refusal or other than
-// `conflicts` conflicts, or none at all within `timeoutMs` (of the last time `lockWaiting` said N waits for drive-write,
-// up to `lockCapMs`). Every plan read is released.
+// `conflicts` conflicts, or none at all within `timeoutMs` of the first read or of N's latest drive-write grant after it
+// (`lockOutput`: N's app output since its launch), open while N's acquire still runs, up to `lockCapMs`. Each read
+// blocks until the cloud listing converges (up to the host's own 60 s), so a grant can land inside a read that returns
+// past the first deadline: the window is read from N's log after every read, not from whether N waits at that moment.
+// Every plan read is released.
 export async function planProblem(
 	pair: string,
 	readPlan: () => Promise<DesktopSyncPlan | null>,
@@ -226,25 +229,21 @@ export async function planProblem(
 	conflicts: number,
 	timeoutMs = PLAN_TIMEOUT_MS,
 	pollMs = 2000,
-	lockWaiting: () => boolean = () => false,
+	lockOutput: () => string = () => "",
 	lockCapMs = PLAN_LOCK_WAIT_MAX_MS
 ): Promise<string | null> {
-	const started = Date.now()
-	let deadline = started + timeoutMs
+	const since = Date.now()
+	const timing = { since, untilGrantMs: timeoutMs, windowMs: timeoutMs, capMs: lockCapMs, minMs: timeoutMs }
 	let plan = await readPlan()
 
 	while (plan === null) {
 		const now = Date.now()
-		const waiting = lockWaiting()
+		const window = grantWindow(lockOutput(), timing)
 
-		if (waiting && now - started < lockCapMs) {
-			deadline = Math.max(deadline, now + timeoutMs)
-		}
-
-		if (now >= deadline) {
-			return waiting
-				? `${pair}: no plan (the cloud side not read; N still waiting for drive-write after ${String(Math.round((now - started) / 1000))} s)`
-				: `${pair}: no plan (the cloud side not read)`
+		if (now >= window.end) {
+			return window.waiting
+				? `${pair}: no plan (the cloud side not read; N still waiting for drive-write after ${String(Math.round((now - since) / 1000))} s)`
+				: `${pair}: no plan (the cloud side not read${window.grant === null ? "" : `; N's latest drive-write ${String(Math.round((window.grant - since) / 1000))} s after the first read`})`
 		}
 
 		await sleep(pollMs)
@@ -848,7 +847,7 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 					conflicts[pair.name] ?? 0,
 					PLAN_TIMEOUT_MS,
 					2000,
-					() => driveWriteWaiting(outputSince(appOutput, chain.launchMark))
+					() => outputSince(appOutput, chain.launchMark)
 				)
 
 				if (problem !== null) {
