@@ -1,14 +1,20 @@
 import { randomBytes } from "node:crypto"
-import type { Readable, Writable } from "node:stream"
+import { PassThrough, type Duplex, type Readable, type Writable } from "node:stream"
 
 // Long-lived Windows PowerShell hosts for the e2e harness. Starting powershell.exe takes 10-20 s on windows-11-arm
 // (about 1 s on x64), so a call goes to a host that is already running instead: the script travels base64-encoded on
-// one stdin line, runs as a .ps1 file in the host's console session (so `exit` ends the script, not the host, and a
+// one line of a named pipe the host connects to (its stdin is NUL, so a native command that reads stdin gets an end at
+// once, never the requests), runs as a .ps1 file in the host's console session (so `exit` ends the script, not the host, and a
 // native command's stderr reaches the host's stderr as it did a powershell.exe of its own), and its result comes back
 // as one stdout line behind the host's random token. Add-Type types stay loaded between calls.
 //
 // One call per host at a time: a call while every host is busy (a dialog wait beside a process poll) starts another.
-// A call that outlives its timeout ends the host's whole tree, and a host that exits is replaced on the next call.
+// A host that exits is replaced on the next call.
+//
+// Timeouts: a call that outlives its timeout ends the host's whole process tree (taskkill /T), as a powershell.exe of
+// its own was ended. That tree holds everything the host started and is still running, children of earlier calls on
+// the same host included, not only the timed-out script's: a script that starts something meant to outlive its call
+// (Start-Process without -Wait) loses it at another call's timeout. The harness's scripts start nothing like that.
 
 export interface PsResult {
 	status: number | null
@@ -17,10 +23,11 @@ export interface PsResult {
 	timedOut: boolean
 }
 
-// What the pool needs of a powershell.exe child (ChildProcess fits; the tests pass a fake).
+// What the pool needs of a powershell.exe child (pipeHost builds one; the tests pass a fake).
 export interface HostProcess {
 	readonly pid?: number | undefined
-	readonly stdin: Writable
+	// The request channel: never the host's stdin, which its children inherit.
+	readonly requests: Writable
 	readonly stdout: Readable
 	readonly stderr: Readable
 	once(event: "exit", listener: (code: number | null) => void): unknown
@@ -29,7 +36,7 @@ export interface HostProcess {
 }
 
 export interface PsHostOptions {
-	// Starts a host running hostScript(token).
+	// Starts a host whose frames carry `token` (pipeHost).
 	spawn: (token: string) => HostProcess
 	// Ends the host and everything it started (a call's timeout).
 	killTree: (host: HostProcess) => void
@@ -79,18 +86,21 @@ const decoder = (text: string): string => Buffer.from(text, "base64").toString("
  * "<token> done <id> <status> <base64 stdout> <base64 error>"; "<token> ready" once at the start. The script's status is
  * its `exit` code (callers' scripts end in `exit 0`), or 1 for an error that stopped it, with the error's text.
  */
-export function hostScript(token: string): string {
+export function hostScript(token: string, pipe: string): string {
 	return `$ProgressPreference = 'SilentlyContinue'
 $token = '${token}'
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', '${pipe}', [System.IO.Pipes.PipeDirection]::In)
+$pipe.Connect(60000)
 $file = Join-Path ([IO.Path]::GetTempPath()) "filen-e2e-ps-$PID.ps1"
 $bom = New-Object System.Text.UTF8Encoding $true
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $out = [Console]::Out
+$requests = New-Object System.IO.StreamReader($pipe, $utf8)
 function Frame([string]$text) { $out.WriteLine("$token $text"); $out.Flush() }
 function Encode([string]$text) { [Convert]::ToBase64String($utf8.GetBytes($text)) }
 Frame 'ready'
 for (;;) {
-	$line = [Console]::In.ReadLine()
+	$line = $requests.ReadLine()
 	if ($null -eq $line) { break }
 	$id, $body = $line.Split(' ', 2)
 	$status = 0
@@ -110,6 +120,54 @@ for (;;) {
 }
 Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 `
+}
+
+// The child pipeHost starts: a powershell.exe running `script` with stdin NUL and stdout and stderr piped.
+export type HostChild = Omit<HostProcess, "requests">
+
+// What pipeHost needs of a net.Server listening on the request pipe (net.createServer fits).
+export interface PipeServer {
+	listen(path: string): unknown
+	close(): unknown
+	unref(): unknown
+	on(event: "error", listener: (error: Error) => void): unknown
+}
+
+/**
+ * A host whose requests go over the named pipe `name` (at `path`, \\.\pipe\<name> on Windows): the server takes the
+ * host's one connection, and what is written before it connects waits in `requests`.
+ */
+export function pipeHost(
+	token: string,
+	name: string,
+	path: string,
+	start: (script: string) => HostChild,
+	createServer: (onConnection: (socket: Duplex) => void) => PipeServer
+): HostProcess {
+	const requests = new PassThrough()
+	const server = createServer(socket => {
+		server.close()
+		socket.on("error", () => {
+			// The host is gone; its exit settles the call.
+		})
+		;(socket as { unref?: () => void }).unref?.()
+		requests.pipe(socket)
+	})
+
+	server.on("error", () => {
+		// The host then cannot connect and exits; its exit settles the call.
+	})
+	server.unref()
+	server.listen(path)
+
+	const child = start(hostScript(token, name))
+
+	child.once("exit", () => {
+		server.close()
+		requests.destroy()
+	})
+
+	return Object.assign(child, { requests })
 }
 
 export class PsHosts {
@@ -156,7 +214,7 @@ export class PsHosts {
 
 			host.call = call
 			call.timer = setTimeout(() => this.timeout(host, call), timeoutMs)
-			host.process.stdin.write(`${String(call.id)} ${Buffer.from(script, "utf8").toString("base64")}\n`)
+			host.process.requests.write(`${String(call.id)} ${Buffer.from(script, "utf8").toString("base64")}\n`)
 		})
 	}
 
@@ -209,10 +267,10 @@ export class PsHosts {
 
 		this.hosts.add(host)
 		// The harness may exit with a host idle: nothing here keeps its event loop alive (a call's timer does).
-		for (const handle of [child, child.stdin, child.stdout, child.stderr] as unknown[]) {
+		for (const handle of [child, child.stdout, child.stderr] as unknown[]) {
 			;(handle as { unref?: () => void }).unref?.()
 		}
-		child.stdin.on("error", () => {
+		child.requests.on("error", () => {
 			// The host is gone; its exit settles the call.
 		})
 		child.stdout.setEncoding("utf8")
@@ -333,7 +391,7 @@ export class PsHosts {
 	private retire(host: Host): void {
 		host.alive = false
 		this.hosts.delete(host)
-		host.process.stdin.end()
+		host.process.requests.end()
 
 		try {
 			host.process.kill()

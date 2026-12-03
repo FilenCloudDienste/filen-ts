@@ -2,14 +2,14 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readSync, statSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
-import type { AddressInfo } from "node:net"
+import { createServer as createNetServer, type AddressInfo } from "node:net"
 import path from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
 import { hashFile } from "../feed.ts"
-import { hostScript, PsHosts } from "./psHost.ts"
+import { pipeHost, PsHosts } from "./psHost.ts"
 
 // Shared plumbing for the desktop e2e scripts (scripts/ci/e2e.ts): commands, bounded waits, the loopback feed and
 // reading versions out of installed apps. Node built-ins only, so a bare runner (or container) needs nothing else.
@@ -616,18 +616,27 @@ function psHosts(): PsHosts {
 	if (hosts === null) {
 		const pool = new PsHosts({
 			spawn: token =>
-				spawn(
-					"powershell.exe",
-					[
-						"-NoLogo",
-						"-NoProfile",
-						"-NonInteractive",
-						"-ExecutionPolicy",
-						"Bypass",
-						"-EncodedCommand",
-						Buffer.from(hostScript(token), "utf16le").toString("base64")
-					],
-					{ stdio: "pipe", env: powershellEnv(), windowsHide: true }
+				pipeHost(
+					token,
+					`filen-e2e-ps-${token}`,
+					`\\\\.\\pipe\\filen-e2e-ps-${token}`,
+					script =>
+						spawn(
+							"powershell.exe",
+							[
+								"-NoLogo",
+								"-NoProfile",
+								"-NonInteractive",
+								"-ExecutionPolicy",
+								"Bypass",
+								"-EncodedCommand",
+								Buffer.from(script, "utf16le").toString("base64")
+							],
+							// stdin NUL: what the host's scripts run inherits it, and requests come over the pipe.
+							{ stdio: ["ignore", "pipe", "pipe"], env: powershellEnv(), windowsHide: true }
+						),
+					// Half-open: a read-only client may end its own side at once (.NET does on Unix).
+					onConnection => createNetServer({ allowHalfOpen: true }, onConnection)
 				),
 			killTree: host => {
 				if (host.pid !== undefined) {

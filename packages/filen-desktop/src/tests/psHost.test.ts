@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events"
-import { PassThrough } from "node:stream"
+import { type Duplex, PassThrough } from "node:stream"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { hostScript, type HostProcess, PsHosts } from "../../scripts/ci/psHost.ts"
+import { type HostChild, hostScript, type HostProcess, pipeHost, PsHosts } from "../../scripts/ci/psHost.ts"
 
-// A powershell.exe host that answers each request line with `respond`'s frame (or nothing, to hang).
+// A powershell.exe host that answers each request line with `respond`'s frame (or nothing, to hang). Its stdin is
+// NUL, as pipeHost starts it: at its end at once.
 class FakeHost extends EventEmitter implements HostProcess {
+	readonly requests = new PassThrough()
 	readonly stdin = new PassThrough()
 	readonly stdout = new PassThrough()
 	readonly stderr = new PassThrough()
@@ -19,7 +21,8 @@ class FakeHost extends EventEmitter implements HostProcess {
 
 		let buffer = ""
 
-		this.stdin.setEncoding("utf8").on("data", (chunk: string) => {
+		this.stdin.end()
+		this.requests.setEncoding("utf8").on("data", (chunk: string) => {
 			buffer += chunk
 
 			for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
@@ -108,6 +111,33 @@ describe("PsHosts", () => {
 		expect(result.status).toBe(1)
 		expect(result.stdout).toBe("Write-Host line\nno newline then \npartial\r\n")
 		expect(result.stderr).toBe("native stderr\nboom\r\nAt line:3 char:1")
+	})
+
+	it("gives a native command that reads stdin an immediate end, never the request channel", async () => {
+		const { ps } = pool((host, id, script) => {
+			if (script !== "more < CON") {
+				setImmediate(() => host.done(id, 0, "next"))
+
+				return
+			}
+
+			// What the native command reads: the host process's own stdin, to its end.
+			let read = ""
+
+			host.stdin.setEncoding("utf8").on("data", (chunk: string) => {
+				read += chunk
+			})
+			host.stdin.once("end", () => host.done(id, 0, `read ${JSON.stringify(read)}`))
+			host.stdin.resume()
+		})
+
+		await expect(ps.run("more < CON", 2000, "reads stdin")).resolves.toEqual({
+			status: 0,
+			stdout: 'read ""',
+			stderr: "",
+			timedOut: false
+		})
+		await expect(ps.run("after", 2000, "after")).resolves.toMatchObject({ status: 0, stdout: "next" })
 	})
 
 	it("ignores a frame with another token", async () => {
@@ -241,10 +271,59 @@ describe("PsHosts", () => {
 
 describe("hostScript", () => {
 	it("embeds the token and runs each request as a .ps1 file in the host's session", () => {
-		const script = hostScript("abc123")
+		const script = hostScript("abc123", "filen-e2e-ps-abc123")
 
 		expect(script).toContain("$token = 'abc123'")
+		expect(script).toContain("NamedPipeClientStream('.', 'filen-e2e-ps-abc123'")
+		expect(script).toContain("$requests.ReadLine()")
+		expect(script).not.toContain("[Console]::In")
 		expect(script).toContain("& $file | ForEach-Object")
-		expect(script).toContain("[Console]::In.ReadLine()")
+	})
+})
+
+describe("pipeHost", () => {
+	it("sends requests over the pipe, those written before the host connects too, and closes the server", async () => {
+		let connect: ((socket: Duplex) => void) | undefined
+		const server = { listen: vi.fn(), close: vi.fn(), unref: vi.fn(), on: vi.fn() }
+		const child = Object.assign(new EventEmitter(), {
+			pid: 1,
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+			kill: () => true
+		}) as unknown as HostChild
+		let started = ""
+		const host = pipeHost(
+			"t0k",
+			"filen-e2e-ps-t0k",
+			"\\\\.\\pipe\\filen-e2e-ps-t0k",
+			script => {
+				started = script
+				return child
+			},
+			onConnection => {
+				connect = onConnection
+				return server
+			}
+		)
+
+		expect(server.listen).toHaveBeenCalledWith("\\\\.\\pipe\\filen-e2e-ps-t0k")
+		expect(started).toContain("'filen-e2e-ps-t0k'")
+		host.requests.write("1 early\n")
+
+		const socket = new PassThrough()
+		let received = ""
+
+		socket.setEncoding("utf8").on("data", (chunk: string) => {
+			received += chunk
+		})
+		connect?.(socket)
+		host.requests.write("2 late\n")
+		await new Promise(resolve => setImmediate(resolve))
+
+		expect(received).toBe("1 early\n2 late\n")
+		expect(server.close).toHaveBeenCalledTimes(1)
+		;(child as unknown as EventEmitter).emit("exit", 0)
+		expect(server.close).toHaveBeenCalledTimes(2)
+		expect(host.requests.destroyed).toBe(true)
 	})
 })
