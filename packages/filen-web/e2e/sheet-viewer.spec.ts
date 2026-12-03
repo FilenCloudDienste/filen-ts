@@ -4,7 +4,14 @@ import type { Locator, Page } from "@playwright/test"
 import { writeXlsx } from "hucre/xlsx"
 import { test, expect } from "./fixtures"
 import { boxOf } from "./helpers/geometry"
-import { withScratchDirectory, LAZY_VIEWER_TIMEOUT_MS, LIVE_WRITE_TIMEOUT_MS, uploadFiles, reloadAfterWrite } from "./helpers/listing"
+import {
+	withScratchDirectory,
+	LAZY_VIEWER_TIMEOUT_MS,
+	LIVE_WRITE_TIMEOUT_MS,
+	uploadFiles,
+	reloadAfterWrite,
+	setDesktopViewport
+} from "./helpers/listing"
 import { resolveModKey } from "./helpers/modkey"
 import { trackCspViolations } from "./helpers/csp"
 import { storedPassword, trackPasswordCanary } from "./helpers/passwordCanary"
@@ -81,6 +88,9 @@ async function columnEdges(page: Page, dialog: Locator, span = 400, from?: numbe
 async function edgePast(page: Page, dialog: Locator, from: number): Promise<number> {
 	return (await columnEdges(page, dialog, 120, from))[0] ?? 0
 }
+
+// A poll of edgePast: one scan is 60 hovers, each a few hundred ms on a CI WebKit, so every attempt gets to finish.
+const EDGE_POLL = { timeout: 60_000 }
 
 // The second header edge's position: column A's right edge.
 async function columnAEdge(page: Page, dialog: Locator): Promise<number> {
@@ -234,6 +244,10 @@ test("a dragged column width: an xlsx keeps it in the file once saved, a csv bes
 			listbox
 		)
 
+		// A desktop window for the sheet: in the listing's tall one WebKit paints the dialog in software, and each hover
+		// of the edge scans below takes several times as long.
+		await setDesktopViewport(page)
+
 		// XLSX: once editable, a drag is an edit; saved, the width is the file's.
 		const xlsxRow = listbox.getByRole("option", { name: nameXlsx })
 
@@ -244,7 +258,7 @@ test("a dragged column width: an xlsx keeps it in the file once saved, a csv bes
 		const before = await columnAEdge(page, dialog)
 
 		await dragColumnEdge(page, dialog, before, 80)
-		await expect.poll(async () => Math.abs((await edgePast(page, dialog, before + 40)) - (before + 80))).toBeLessThan(6)
+		await expect.poll(async () => Math.abs((await edgePast(page, dialog, before + 40)) - (before + 80)), EDGE_POLL).toBeLessThan(6)
 		await expect(saveButton).toBeEnabled()
 		await saveButton.click()
 		await expect(saveButton).toHaveCount(0, { timeout: LIVE_WRITE_TIMEOUT_MS })
@@ -255,7 +269,7 @@ test("a dragged column width: an xlsx keeps it in the file once saved, a csv bes
 		await expect(xlsxRow).toBeVisible({ timeout: LIVE_WRITE_TIMEOUT_MS })
 		await xlsxRow.dblclick()
 		await expectCell(dialog, "A1", "Item", LAZY_VIEWER_TIMEOUT_MS)
-		await expect.poll(async () => Math.abs((await edgePast(page, dialog, before + 40)) - (before + 80))).toBeLessThan(6)
+		await expect.poll(async () => Math.abs((await edgePast(page, dialog, before + 40)) - (before + 80)), EDGE_POLL).toBeLessThan(6)
 		await page.keyboard.press("Escape")
 		await expect(dialog).toHaveCount(0)
 
@@ -268,14 +282,18 @@ test("a dragged column width: an xlsx keeps it in the file once saved, a csv bes
 		const csvBefore = await columnAEdge(page, dialog)
 
 		await dragColumnEdge(page, dialog, csvBefore, 60)
-		await expect.poll(async () => Math.abs((await edgePast(page, dialog, csvBefore + 30)) - (csvBefore + 60))).toBeLessThan(6)
+		await expect
+			.poll(async () => Math.abs((await edgePast(page, dialog, csvBefore + 30)) - (csvBefore + 60)), EDGE_POLL)
+			.toBeLessThan(6)
 		await expect(saveButton).toHaveCount(0)
 		await page.keyboard.press("Escape")
 		await expect(dialog).toHaveCount(0)
 
 		await csvRow.dblclick()
 		await expectCell(dialog, "A2", "Apples", LAZY_VIEWER_TIMEOUT_MS)
-		await expect.poll(async () => Math.abs((await edgePast(page, dialog, csvBefore + 30)) - (csvBefore + 60))).toBeLessThan(6)
+		await expect
+			.poll(async () => Math.abs((await edgePast(page, dialog, csvBefore + 30)) - (csvBefore + 60)), EDGE_POLL)
+			.toBeLessThan(6)
 		await page.keyboard.press("Escape")
 		await expect(dialog).toHaveCount(0)
 	})
