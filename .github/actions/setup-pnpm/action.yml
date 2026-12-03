@@ -1,0 +1,70 @@
+# The one way a workflow installs pnpm: the exact version package.json's packageManager names, as the standalone
+# executable from pnpm's GitHub release, checked against the SHA-256 pinned below. The installed version is the wanted
+# one, so pnpm never switches versions or verifies a registry signature at runtime, and setup never reaches the npm
+# registry. Bumping packageManager needs this version's digests: gh api repos/pnpm/pnpm/releases/tags/v<version>
+# --jq '.assets[] | .name + " " + .digest'. Run after checkout and before setup-node (its `cache: pnpm` runs pnpm).
+name: Set up pnpm
+description: Installs the pnpm version package.json's packageManager names from its checksum-pinned GitHub release
+runs:
+  using: composite
+  steps:
+    - name: Install pnpm
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        version=$(sed -nE 's/^[[:space:]]*"packageManager":[[:space:]]*"pnpm@([0-9][^"+]*)(\+[^"]*)?".*$/\1/p' package.json)
+
+        case "${version} ${RUNNER_OS}-${RUNNER_ARCH}" in
+          "12.4.2 Linux-X64") asset=linux-x64.tar.gz sha256=ce1ed690fe9c2f091d7267e1afbe9380abb08bb577e95348fda194a41147d2ec ;;
+          "12.4.2 Linux-ARM64") asset=linux-arm64.tar.gz sha256=dc4a29d9848ef005bec3d36d49aae84b115ec3b18c110a3a7f33c37f7fd520bf ;;
+          "12.4.2 macOS-ARM64") asset=darwin-arm64.tar.gz sha256=5aae95a95f0a98f9372dee7d1797386011fa6571b06b82554c7c7847d201308e ;;
+          "12.4.2 Windows-X64") asset=win32-x64.zip sha256=da35e3f401674646968243b0aa1984e910d94de735e04936db22e7554791518d ;;
+          "12.4.2 Windows-ARM64") asset=win32-arm64.zip sha256=96a45a9c700bbfd80ea73566718f84ce5e6413cf3a21a327c6b1feff74d2546b ;;
+          *)
+            echo "::error::No pinned pnpm checksum for packageManager pnpm@${version} on ${RUNNER_OS}-${RUNNER_ARCH} (.github/actions/setup-pnpm/action.yml)"
+            exit 1
+            ;;
+        esac
+
+        temp="${RUNNER_TEMP}"
+        [ "${RUNNER_OS}" = Windows ] && temp=$(cygpath -u "${RUNNER_TEMP}")
+        dir="${temp}/setup-pnpm/${version}"
+        archive="${temp}/setup-pnpm/pnpm-${asset}"
+        rm -rf "${temp}/setup-pnpm"
+        mkdir -p "${dir}"
+
+        # Bounded: a transient failure (timeout, reset, 5xx) is retried up to 4 times, each attempt capped at 2 minutes.
+        curl --fail --silent --show-error --location --retry 4 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+          --max-time 120 --output "${archive}" "https://github.com/pnpm/pnpm/releases/download/v${version}/pnpm-${asset}"
+
+        if command -v sha256sum >/dev/null; then
+          actual=$(sha256sum "${archive}" | cut -d ' ' -f 1)
+        else
+          actual=$(shasum -a 256 "${archive}" | cut -d ' ' -f 1)
+        fi
+
+        if [ "${actual}" != "${sha256}" ]; then
+          echo "::error::pnpm-${asset} has SHA-256 ${actual}, expected ${sha256}"
+          exit 1
+        fi
+
+        if [ "${RUNNER_OS}" = Windows ]; then
+          # Windows' own bsdtar reads zip archives; Git Bash's tar does not.
+          "$(cygpath -u "${SYSTEMROOT}")/System32/tar.exe" -xf "$(cygpath -w "${archive}")" -C "$(cygpath -w "${dir}")"
+          cygpath -w "${dir}" >>"${GITHUB_PATH}"
+        else
+          tar -xzf "${archive}" -C "${dir}"
+          echo "${dir}" >>"${GITHUB_PATH}"
+        fi
+
+        rm -f "${archive}"
+
+        installed=$("${dir}/pnpm" --version)
+
+        if [ "${installed}" != "${version}" ]; then
+          echo "::error::Installed pnpm reports ${installed}, expected ${version}"
+          exit 1
+        fi
+
+        echo "pnpm ${installed} from pnpm-${asset}"
