@@ -485,10 +485,10 @@ export function writeMarker(target: Target): string {
 	return token
 }
 
-export function processesAt(target: Target): AppProcess[] {
+export async function processesAt(target: Target): Promise<AppProcess[]> {
 	const samePath = (a: string, b: string) => (target.platform === "win" ? a.toLowerCase() === b.toLowerCase() : a === b)
 
-	const all = target.mainProcesses()
+	const all = await target.mainProcesses()
 	const unnamed = all.filter(entry => entry.path === "")
 
 	if (unnamed.length > 0) {
@@ -502,7 +502,7 @@ export async function installFrom(target: Target, artifact: string, version: str
 	section(`install ${path.basename(artifact)} (${version})`)
 	await target.reset()
 	await target.install(artifact)
-	target.verifyInstall(payloadSigned)
+	await target.verifyInstall(payloadSigned)
 
 	const installed = target.installedVersion()
 
@@ -510,7 +510,7 @@ export async function installFrom(target: Target, artifact: string, version: str
 		fail(`the installed app is ${installed}, expected ${version}`)
 	}
 
-	const registered = target.registeredVersion()
+	const registered = await target.registeredVersion()
 
 	if (registered !== null && !sameVersion(registered, version)) {
 		fail(`the package database / uninstall entry records ${registered}, expected ${version}`)
@@ -702,17 +702,17 @@ export async function runUpdate({
 		const sentBytes = () =>
 			served.server.requests.filter(request => request.path === served.updatePath).reduce((sum, request) => sum + request.bytes, 0)
 		let seen = "nothing looked at yet"
-		const look = (): string => {
-			seen = describeProcesses([...from.mainProcesses(), ...(from === target ? [] : target.mainProcesses())])
+		const look = async (): Promise<string> => {
+			seen = describeProcesses([...(await from.mainProcesses()), ...(from === target ? [] : await target.mainProcesses())])
 			console.log(`main processes: ${seen}`)
 
 			return seen
 		}
 		const oldProcesses = () =>
-			waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, () => {
-				look()
+			waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, async () => {
+				await look()
 
-				const found = processesAt(from)
+				const found = await processesAt(from)
 
 				return found.length > 0 ? found : fetched() ? [] : null
 			}).catch((error: unknown) => fail(`${errorMessage(error)}; last seen: ${seen}`))
@@ -774,10 +774,10 @@ export async function runUpdate({
 			signs = await installSigns(probe, fromVersion, nextVersion)
 
 			const now = Date.now()
-			const running = processesAt(from).length > 0
+			const running = (await processesAt(from)).length > 0
 
 			console.log(
-				`install signs: ${signs.join("; ") || "none"}; main processes: ${look()}; update bytes sent ${String(sentBytes())} of ${String(served.size)}`
+				`install signs: ${signs.join("; ") || "none"}; main processes: ${await look()}; update bytes sent ${String(sentBytes())} of ${String(served.size)}`
 			)
 
 			if (signs.length > 0) {
@@ -825,7 +825,7 @@ export async function runUpdate({
 			const goneAt = await waitFor(
 				`${fromVersion} to be gone`,
 				MAC_EXIT_GONE_MS,
-				() => (processesAt(from).length === 0 ? Date.now() : null),
+				async () => ((await processesAt(from)).length === 0 ? Date.now() : null),
 				250
 			).catch(() => null)
 			const installers = new Set<string>()
@@ -931,7 +931,7 @@ export async function runUpdate({
 
 		// The cheap looks first: the process list, then the installed version, then the installers.
 		const relaunchLook = async (): Promise<RelaunchLook> => {
-			if (processesAt(from).length > 0 || (from !== target && processesAt(target).length > 0)) {
+			if ((await processesAt(from)).length > 0 || (from !== target && (await processesAt(target)).length > 0)) {
 				return { running: true, installers: null, installed: null }
 			}
 
@@ -961,7 +961,7 @@ export async function runUpdate({
 			`the relaunched app to log "Filen ${nextVersion} starting"`,
 			UPDATE_TIMEOUT_MS,
 			async () => {
-				look()
+				await look()
 
 				if (startedVersions(target).some(version => sameVersion(version, nextVersion))) {
 					return true
@@ -996,26 +996,26 @@ export async function runUpdate({
 
 		const oldPids = new Set(before.map(entry => entry.pid))
 
-		await waitFor(`${fromVersion}'s process to exit`, EXIT_TIMEOUT_MS, () =>
-			from.mainProcesses().some(entry => oldPids.has(entry.pid)) ? null : true
+		await waitFor(`${fromVersion}'s process to exit`, EXIT_TIMEOUT_MS, async () =>
+			(await from.mainProcesses()).some(entry => oldPids.has(entry.pid)) ? null : true
 		)
 
-		const after = await waitFor(`${nextVersion}'s main process at ${target.executable}`, EXIT_TIMEOUT_MS, () => {
-			look()
+		const after = await waitFor(`${nextVersion}'s main process at ${target.executable}`, EXIT_TIMEOUT_MS, async () => {
+			await look()
 
-			const found = processesAt(target).filter(entry => !oldPids.has(entry.pid))
+			const found = (await processesAt(target)).filter(entry => !oldPids.has(entry.pid))
 
 			return found.length > 0 ? found : null
 		}).catch((error: unknown) => fail(`${errorMessage(error)}; last seen: ${seen}`))
 		const pids = new Set(after.map(entry => entry.pid))
 
 		console.log(`relaunched: pid ${[...pids].join(", ")}`)
-		await holds(`${nextVersion} running from ${target.executable}`, ALIVE_MS, () =>
-			processesAt(target).some(entry => pids.has(entry.pid))
+		await holds(`${nextVersion} running from ${target.executable}`, ALIVE_MS, async () =>
+			(await processesAt(target)).some(entry => pids.has(entry.pid))
 		)
 
 		section("verify")
-		target.verifyInstall(signed)
+		await target.verifyInstall(signed)
 		verifyRclone(target, arch)
 
 		const installed = target.installedVersion()
@@ -1024,7 +1024,7 @@ export async function runUpdate({
 			fail(`the installed app is ${installed} after the update, expected ${nextVersion}`)
 		}
 
-		const registered = target.registeredVersion()
+		const registered = await target.registeredVersion()
 
 		if (registered !== null && !sameVersion(registered, nextVersion)) {
 			fail(`the package database / uninstall entry records ${registered} after the update, expected ${nextVersion}`)
@@ -1173,7 +1173,7 @@ export async function runUpdate({
 		console.log("--- main processes")
 
 		try {
-			console.log(describeProcesses([...from.mainProcesses(), ...(from === target ? [] : target.mainProcesses())]))
+			console.log(describeProcesses([...(await from.mainProcesses()), ...(from === target ? [] : await target.mainProcesses())]))
 		} catch (listing) {
 			console.log(errorMessage(listing))
 		}

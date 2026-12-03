@@ -194,7 +194,7 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 		await launch.renderer.browser.close().catch(() => undefined)
 		state.current = null
 		findings.attach(`keyring-${launch.label}-main.log`, launch.log())
-		await os.requestQuit(target.mainProcesses().map(item => item.pid))
+		await os.requestQuit((await target.mainProcesses()).map(item => item.pid))
 
 		const gone = async () => ((await os.appProcesses(target)).length === 0 ? true : null)
 
@@ -341,7 +341,7 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 
 		await findings.must("N installed over it as a package upgrade (no updater), the profile kept aside", async () => {
 			await target.install(path.join(nextDir, target.installer))
-			target.verifyInstall(false)
+			await target.verifyInstall(false)
 
 			const installed = target.installedVersion()
 

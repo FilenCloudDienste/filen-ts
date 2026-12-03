@@ -33,7 +33,7 @@ export function installedBy(target: Target, pin: LegacyPin): Target {
 		executable,
 		launch: (env, args = [], output) => detached(executable, args, env, output),
 		launchEnv: env => env,
-		mainProcesses,
+		mainProcesses: async () => mainProcesses(),
 		async reset() {
 			for (const { pid } of mainProcesses()) {
 				try {
@@ -45,12 +45,12 @@ export function installedBy(target: Target, pin: LegacyPin): Target {
 
 			await target.reset()
 		},
-		verifyInstall() {
+		async verifyInstall() {
 			if (!existsSync(executable)) {
 				fail(`${executable} is missing: ${pin.version} put its executable somewhere else`)
 			}
 
-			if (target.registeredVersion() === null) {
+			if ((await target.registeredVersion()) === null) {
 				fail("the package manager does not list Filen as installed")
 			}
 		}

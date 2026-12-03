@@ -435,8 +435,8 @@ describe("3.0.47 on Linux", () => {
 		platform: "linux",
 		format: "deb",
 		executable: "/opt/Filen/Filen",
-		registeredVersion: () => "3.0.47",
-		mainProcesses: () => []
+		registeredVersion: async () => "3.0.47",
+		mainProcesses: async () => []
 	} as unknown as Target
 
 	it("installs and runs as /opt/Filen/@filendesktop on the deb, as 4.x's target elsewhere", () => {

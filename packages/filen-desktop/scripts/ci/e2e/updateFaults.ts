@@ -341,8 +341,8 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 			return text.includes(` INFO Filen ${fromVersion} starting (`) && text.includes(TEST_FEED_LOG) ? true : null
 		})
 		pids = (
-			await waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, () => {
-				const found = processesAt(target)
+			await waitFor(`${fromVersion}'s main process`, START_TIMEOUT_MS, async () => {
+				const found = await processesAt(target)
 
 				return found.length > 0 ? found : null
 			})
@@ -375,8 +375,8 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 						await stop(pids)
 					}
 
-					await waitFor(`${fromVersion} to end (${how})`, EXIT_TIMEOUT_MS, () =>
-						processesAt(target).some(found => pids.includes(found.pid)) ? null : true
+					await waitFor(`${fromVersion} to end (${how})`, EXIT_TIMEOUT_MS, async () =>
+						(await processesAt(target)).some(found => pids.includes(found.pid)) ? null : true
 					)
 
 					const segment = logSince(target, mark)
@@ -413,7 +413,7 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 					250
 				).catch(() => logSince(target, mark))
 				const failures = count(segment, CHECK_FAILED_LOG)
-				const running = new Set(processesAt(target).map(found => found.pid))
+				const running = new Set((await processesAt(target)).map(found => found.pid))
 
 				goOn = pids.every(pid => running.has(pid))
 
@@ -442,8 +442,8 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 		server.release()
 
 		// Whatever runs from the install now is the fault launch's (the real launch needs the single-instance lock).
-		let left = processesAt(target).map(found => found.pid)
-		const ended = (pids: readonly number[]) => (processesAt(target).some(found => pids.includes(found.pid)) ? null : true)
+		let left = (await processesAt(target)).map(found => found.pid)
+		const ended = async (pids: readonly number[]) => ((await processesAt(target)).some(found => pids.includes(found.pid)) ? null : true)
 
 		// A deep chain's N-1 runs signed in with its drive and serve up: quit it gracefully first, so it unmounts and
 		// stops them itself. A main pid killed outright orphans rclone with the mount point still busy.
@@ -453,7 +453,7 @@ export async function runFaultLaunch(options: FaultLaunchOptions): Promise<() =>
 			await stop(quitting)
 				.then(() => waitFor(`${fromVersion} to end (quit)`, EXIT_TIMEOUT_MS, () => ended(quitting)))
 				.catch((error: unknown) => console.log(`fault launch cleanup: ${errorMessage(error)}`))
-			left = processesAt(target).map(found => found.pid)
+			left = (await processesAt(target)).map(found => found.pid)
 		}
 
 		if (left.length > 0) {

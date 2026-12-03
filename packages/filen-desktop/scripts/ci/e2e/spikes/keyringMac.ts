@@ -129,16 +129,16 @@ export async function runKeyringMac({ target, nextDir, nextVersion, signed, work
 	}
 
 	const quitN = async (): Promise<void> => {
-		await macOs.requestQuit(target.mainProcesses().map(item => item.pid))
+		await macOs.requestQuit((await target.mainProcesses()).map(item => item.pid))
 
 		const deadline = Date.now() + QUIT_TIMEOUT_MS
 
-		while (target.mainProcesses().length > 0 && Date.now() < deadline) {
+		while ((await target.mainProcesses()).length > 0 && Date.now() < deadline) {
 			await sleep(1000)
 		}
 
-		if (target.mainProcesses().length > 0) {
-			await macOs.forceKill(target.mainProcesses().map(item => item.pid))
+		if ((await target.mainProcesses()).length > 0) {
+			await macOs.forceKill((await target.mainProcesses()).map(item => item.pid))
 			findings.info("N quit", "still running a minute after SIGTERM: killed")
 		}
 
@@ -183,7 +183,7 @@ export async function runKeyringMac({ target, nextDir, nextVersion, signed, work
 				}
 			} finally {
 				await quitLegacy(launched, QUIT_TIMEOUT_MS).catch(async (error: unknown) => {
-					await macOs.forceKill(target.mainProcesses().map(item => item.pid))
+					await macOs.forceKill((await target.mainProcesses()).map(item => item.pid))
 
 					throw error
 				})
@@ -200,7 +200,7 @@ export async function runKeyringMac({ target, nextDir, nextVersion, signed, work
 			// The disk image is copied over the old bundle as a whole, as a user replacing the app does.
 			rmSync(path.resolve(target.executable, "..", "..", ".."), { recursive: true, force: true })
 			await target.install(path.join(nextDir, target.installer))
-			target.verifyInstall(true)
+			await target.verifyInstall(true)
 
 			return `${target.installedVersion()} (expected ${nextVersion})`
 		})
@@ -226,7 +226,7 @@ export async function runKeyringMac({ target, nextDir, nextVersion, signed, work
 		await findings.must("the keychain unlocked from outside, N still running", async () => {
 			await mustSecurity(["unlock-keychain", "-p", password, keychain], `unlock-keychain -p <redacted> ${keychain}`)
 
-			return `${String(target.mainProcesses().length)} main process(es) running`
+			return `${String((await target.mainProcesses()).length)} main process(es) running`
 		})
 		await observe("unlocked-while-running", first, OBSERVE_MS / 2)
 		await quitN()

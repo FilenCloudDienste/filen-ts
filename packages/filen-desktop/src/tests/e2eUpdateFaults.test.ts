@@ -445,7 +445,7 @@ describe("e2e update install start", () => {
 		await expect(installSigns(probe({ installedVersion: null }), "3.0.55", "4.0.1")).resolves.toEqual([])
 	})
 
-	it("lists every main process, those without a readable path too, and counts only those at the executable", () => {
+	it("lists every main process, those without a readable path too, and counts only those at the executable", async () => {
 		const entries = [
 			{ pid: 1, path: "C:\\Program Files\\Filen\\Filen.exe" },
 			{ pid: 2, path: "" }
@@ -457,10 +457,10 @@ describe("e2e update install start", () => {
 		const target = {
 			platform: "win",
 			executable: "c:\\program files\\filen\\filen.exe",
-			mainProcesses: () => entries
+			mainProcesses: async () => entries
 		} as unknown as Target
 
-		expect(processesAt(target)).toEqual([entries[0]])
+		await expect(processesAt(target)).resolves.toEqual([entries[0]])
 	})
 
 	it("reads a log past an offset, all of it once it shrank", () => {

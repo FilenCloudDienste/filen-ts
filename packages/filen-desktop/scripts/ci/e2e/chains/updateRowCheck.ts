@@ -98,7 +98,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 	const { findings, target, os, artifacts } = chain
 	const page = () => chain.page()
 	const restartNow = () => page().getByRole("button", { name: DESKTOP_TEXT.settingsUpdatesRestartNow, exact: true })
-	const mainPids = () => target.mainProcesses().map(entry => entry.pid)
+	const mainPids = async () => (await target.mainProcesses()).map(entry => entry.pid)
 	const phases = async () => (await chain.syncOverview()).pairs.map(pair => pair.phase)
 	const allIdle = () =>
 		waitFor("every pair idle", PASS_TIMEOUT_MS, async () => ((await phases()).every(phase => phase === "idle") ? true : null), 2000)
@@ -157,7 +157,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 			return
 		}
 
-		const pids = mainPids()
+		const pids = await mainPids()
 		const pullMark = logMark(target)
 		let busySince: number | null = null
 		const busy = await findings.check("P18 Restart now while a pass syncs asks first; Cancel keeps N-1 running", async () => {
@@ -200,7 +200,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 				fail(`the click did not settle once the box was answered: ${clicked}`)
 			}
 
-			const now = mainPids()
+			const now = await mainPids()
 
 			if (now.length !== pids.length || now.some(pid => !pids.includes(pid))) {
 				fail(`N-1's main process changed: ${pids.join(", ")} before, ${now.join(", ") || "none"} now`)
@@ -237,7 +237,12 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 			const outcome = await waitFor(
 				"N-1 to quit for its install",
 				RESTART_TIMEOUT_MS,
-				() => (logSince(target, mark).includes(ASKED_LOG) ? "asked" : mainPids().some(pid => pids.includes(pid)) ? null : "gone"),
+				async () =>
+					logSince(target, mark).includes(ASKED_LOG)
+						? "asked"
+						: (await mainPids()).some(pid => pids.includes(pid))
+							? null
+							: "gone",
 				500
 			).catch(() => "running")
 

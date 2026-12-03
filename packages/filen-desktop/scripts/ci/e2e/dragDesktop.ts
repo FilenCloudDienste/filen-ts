@@ -308,7 +308,11 @@ function windowsDesktop(work: string, arch: Arch): DragDesktop {
 	}
 
 	const winScript = async (what: string, body: string, timeoutMs = TOOL_TIMEOUT_MS): Promise<string> => {
-		const result = await powershellBounded(`Add-Type -Path ${psQuote(assembly)}\n[FilenE2eDrag]::Aware()\n${body}`, timeoutMs)
+		const result = await powershellBounded(
+			`Add-Type -Path ${psQuote(assembly)}\n[FilenE2eDrag]::Aware()\n${body}`,
+			timeoutMs,
+			`drag: ${what}`
+		)
 
 		if (result.status !== 0) {
 			fail(`${what}: ${described(result)}`)

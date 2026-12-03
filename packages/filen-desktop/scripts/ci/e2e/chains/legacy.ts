@@ -662,8 +662,13 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				await chain.renderer?.browser.close().catch(() => undefined)
 				chain.renderer = null
 				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")])
-				await chain.os.forceKill(target.mainProcesses().map(item => item.pid))
-				await waitFor(`${what} to end`, EXIT_TIMEOUT_MS, () => (target.mainProcesses().length === 0 ? true : null), 1000)
+				await chain.os.forceKill((await target.mainProcesses()).map(item => item.pid))
+				await waitFor(
+					`${what} to end`,
+					EXIT_TIMEOUT_MS,
+					async () => ((await target.mainProcesses()).length === 0 ? true : null),
+					1000
+				)
 				chain.launched = null
 				findings.info(`${what} quit`, "hard-killed after 30 s without writes: a tray-only app with no window to close")
 
@@ -709,7 +714,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 		let stageAtSignOut: string | undefined
 		const signedOutWith = () => witness ?? fail("no sign-out witness")
 
-		const relaunchedAt = Math.min(...(await Promise.all(target.mainProcesses().map(item => chain.os.processStartMs(item.pid)))))
+		const relaunchedAt = Math.min(...(await Promise.all((await target.mainProcesses()).map(item => chain.os.processStartMs(item.pid)))))
 		const engine = () => {
 			const userId = marker() as { userId?: number } | null
 

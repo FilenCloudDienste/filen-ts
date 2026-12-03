@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import os from "node:os"
 import path from "node:path"
 import { assertDisposableMachine } from "./e2e/context.ts"
-import { asarVersion, fail, powershell, processTable, psQuote, run, runBounded } from "./support.ts"
+import { asarVersion, fail, powershellText, processTable, psQuote, run, runBounded } from "./support.ts"
 
 // One install format on the runner it is tested on: how a user installs it, where its files and userData land, how
 // it is launched and how its running main process is found. Names and locations are the frozen 3.x ones,
@@ -41,16 +41,16 @@ export interface Target {
 	// command (sudo -g, which keeps the environment with -E) that starts the executable itself.
 	launchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	// Main (browser) processes of the installed app; helpers and renderers are not listed.
-	mainProcesses(): AppProcess[]
+	mainProcesses(): Promise<AppProcess[]>
 	// Ends processes at once, with their children on Windows; root's (an updater's package manager) through sudo.
 	kill(pids: readonly number[]): void
 	// The version packed into the installed app.
 	installedVersion(): string
 	// The version the OS's package database or uninstall entry records, null where there is none.
-	registeredVersion(): string | null
+	registeredVersion(): Promise<string | null>
 	// Checks run after every install: location, registration and the payload's signature when signed; on Windows also
 	// WinFsp, which every installer (3.0.55's and the new one) installs.
-	verifyInstall(signed: boolean): void
+	verifyInstall(signed: boolean): Promise<void>
 	// Hands `use` a file of the installed app's resources directory (an AppImage's is extracted for the call).
 	resource<T>(relative: string, use: (file: string) => T): T
 }
@@ -215,10 +215,6 @@ export function detached(executable: string, args: readonly string[], env: NodeJ
 	return child
 }
 
-function powershellText(script: string): string {
-	return powershell(script).stdout.trim()
-}
-
 // Windows installs and resets wait on installers, uninstallers and Windows Installer, any of which can hang (a file in
 // use, a busy installer service): each such command is bounded, its whole tree ended at the timeout, and the run fails
 // by name with the machine's process table as it was then, well inside a chain's budget.
@@ -263,13 +259,15 @@ function windows(arch: Arch): Target {
 	// The per-machine uninstall entry; a per-user one would mean the installer ignored perMachine.
 	const uninstallEntry = (root: "HKLM" | "HKCU") =>
 		powershellText(
+			`the ${root} uninstall entry`,
 			`$roots = @('${root}:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall', '${root}:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'); ` +
 				`foreach ($r in $roots) { Get-ChildItem $r -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; ` +
 				`if ($p.DisplayName -eq 'Filen' -or $p.DisplayName -like 'Filen [0-9]*') { "$($p.DisplayVersion)|$($p.InstallLocation)" } } }`
 		)
 	// WinFsp registers under the 32-bit view only; its DLL for this CPU must be there too.
-	const winFspDll = (): string | null => {
-		const installDir = powershellText(
+	const winFspDll = async (): Promise<string | null> => {
+		const installDir = await powershellText(
+			"WinFsp's InstallDir",
 			"(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\WinFsp' -Name InstallDir -ErrorAction SilentlyContinue).InstallDir"
 		)
 		const dll =
@@ -278,9 +276,12 @@ function windows(arch: Arch): Target {
 		return dll !== null && existsSync(dll) ? dll : null
 	}
 	// Anything still running from the install (the drive's rclone.exe among it) holds its files and WinFsp's.
-	const installProcesses = (): number[] =>
-		powershellText(
-			`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith(${psQuote(path.join(installDir, path.sep))}, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`
+	const installProcesses = async (): Promise<number[]> =>
+		(
+			await powershellText(
+				"processes running from the install",
+				`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith(${psQuote(path.join(installDir, path.sep))}, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`
+			)
 		)
 			.split(/\r?\n/)
 			.filter(line => line.trim() !== "")
@@ -289,7 +290,8 @@ function windows(arch: Arch): Target {
 
 				return Number(line.split(" ")[0])
 			})
-	const mainProcesses = (): AppProcess[] => windowsMainProcesses(powershellText(WINDOWS_MAIN_PROCESS_QUERY))
+	const mainProcesses = async (): Promise<AppProcess[]> =>
+		windowsMainProcesses(await powershellText("Filen.exe processes", WINDOWS_MAIN_PROCESS_QUERY))
 
 	return {
 		platform: "win",
@@ -314,7 +316,7 @@ function windows(arch: Arch): Target {
 			// The rclone 3.0.47's network drive leaves running from <appData>/@filen/network-drive, which N keeps.
 			await bounded("taskkill rclone", "taskkill.exe", ["/F", "/T", "/IM", "filen_rclone_win32_*"], TASKKILL_TIMEOUT_MS)
 
-			for (const pid of installProcesses()) {
+			for (const pid of await installProcesses()) {
 				await bounded(`taskkill ${String(pid)}`, "taskkill.exe", ["/F", "/T", "/PID", String(pid)], TASKKILL_TIMEOUT_MS)
 			}
 
@@ -332,7 +334,8 @@ function windows(arch: Arch): Target {
 			}
 
 			// WinFsp outlives the app's uninstaller; removed so that every install has to bring it.
-			const winFsp = powershellText(
+			const winFsp = await powershellText(
+				"WinFsp's uninstall entries",
 				"$roots = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'); " +
 					"foreach ($r in $roots) { Get-ChildItem $r -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; " +
 					"if ($p.DisplayName -like 'WinFsp*' -and $_.PSChildName -match '^\\{[0-9A-Fa-f-]+\\}$') { $_.PSChildName } } }"
@@ -364,12 +367,12 @@ function windows(arch: Arch): Target {
 		mainProcesses,
 		kill: killPids,
 		installedVersion: () => asarVersion(path.join(installDir, "resources", "app.asar")),
-		registeredVersion() {
-			const entry = uninstallEntry("HKLM")
+		async registeredVersion() {
+			const entry = await uninstallEntry("HKLM")
 
 			return entry === "" ? null : (entry.split(/\r?\n/)[0]?.split("|")[0] ?? null)
 		},
-		verifyInstall(signed) {
+		async verifyInstall(signed) {
 			if (!existsSync(executable)) {
 				fail(`${executable} is missing: the installer put the app somewhere else`)
 			}
@@ -382,20 +385,23 @@ function windows(arch: Arch): Target {
 				fail("resources\\elevate.exe is missing: a per-machine install could not update itself")
 			}
 
-			if (uninstallEntry("HKLM") === "") {
+			if ((await uninstallEntry("HKLM")) === "") {
 				fail("no per-machine (HKLM) uninstall entry for Filen")
 			}
 
-			if (uninstallEntry("HKCU") !== "") {
+			if ((await uninstallEntry("HKCU")) !== "") {
 				fail("a per-user (HKCU) uninstall entry for Filen exists: the install was not per-machine")
 			}
 
-			if (winFspDll() === null) {
+			if ((await winFspDll()) === null) {
 				fail("WinFsp is not installed (no InstallDir under HKLM\\SOFTWARE\\WinFsp, or no DLL for this CPU)")
 			}
 
 			if (signed) {
-				const status = powershellText(`(Get-AuthenticodeSignature -FilePath '${executable}').Status`)
+				const status = await powershellText(
+					"the Authenticode signature",
+					`(Get-AuthenticodeSignature -FilePath '${executable}').Status`
+				)
 
 				if (status !== "Valid") {
 					fail(`${executable}: Authenticode status ${status}`)
@@ -454,7 +460,7 @@ function mac(arch: Arch): Target {
 			return detached(executable, args, env, output)
 		},
 		launchEnv: env => env,
-		mainProcesses: () =>
+		mainProcesses: async () =>
 			run("ps", ["-axo", "pid=,comm="])
 				.stdout.split("\n")
 				.map(line => /^\s*(\d+)\s+(.+?)\s*$/.exec(line))
@@ -462,13 +468,13 @@ function mac(arch: Arch): Target {
 				.map(match => ({ pid: Number(match?.[1]), path: match?.[2] ?? "" })),
 		kill: killPids,
 		installedVersion: () => asarVersion(path.join(app, "Contents", "Resources", "app.asar")),
-		registeredVersion: () =>
+		registeredVersion: async () =>
 			run("/usr/libexec/PlistBuddy", [
 				"-c",
 				"Print :CFBundleShortVersionString",
 				path.join(app, "Contents", "Info.plist")
 			]).stdout.trim(),
-		verifyInstall(signed) {
+		async verifyInstall(signed) {
 			const lipo = run("lipo", ["-archs", executable]).stdout.trim()
 
 			if (lipo !== (arch === "x64" ? "x86_64" : "arm64")) {
@@ -550,7 +556,7 @@ function linux(arch: Arch, format: "deb" | "rpm" | "AppImage"): Target {
 				return detached(executable, args, launchEnv(env), output)
 			},
 			launchEnv,
-			mainProcesses,
+			mainProcesses: async () => mainProcesses(),
 			kill: killPids,
 			installedVersion() {
 				const work = mkdtempSync(path.join(os.tmpdir(), "filen-appimage-"))
@@ -563,8 +569,8 @@ function linux(arch: Arch, format: "deb" | "rpm" | "AppImage"): Target {
 					remove(work)
 				}
 			},
-			registeredVersion: () => null,
-			verifyInstall() {
+			registeredVersion: async () => null,
+			async verifyInstall() {
 				if (!existsSync(executable)) {
 					fail(`${executable} is missing`)
 				}
@@ -634,11 +640,11 @@ function linux(arch: Arch, format: "deb" | "rpm" | "AppImage"): Target {
 			return detached(executable, root ? ["--no-sandbox", ...args] : args, env, output)
 		},
 		launchEnv: env => env,
-		mainProcesses,
+		mainProcesses: async () => mainProcesses(),
 		kill: killPids,
 		installedVersion: () => asarVersion("/opt/Filen/resources/app.asar"),
-		registeredVersion: packageVersion,
-		verifyInstall() {
+		registeredVersion: async () => packageVersion(),
+		async verifyInstall() {
 			if (!existsSync(executable)) {
 				fail(`${executable} is missing`)
 			}

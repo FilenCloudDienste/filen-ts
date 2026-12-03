@@ -203,7 +203,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 			)
 		) as Recorded | null) ?? fail("the page has no recorder")
 
-	const appPid = () => target.mainProcesses()[0]?.pid ?? fail("no main process of the app")
+	const appPid = async () => (await target.mainProcesses())[0]?.pid ?? fail("no main process of the app")
 
 	const row = (name: string): Locator =>
 		page()
@@ -259,7 +259,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 		const rect = await desktop.openTarget(dir, (layout ?? fail("no layout")).target)
 
-		await desktop.focusApp(appPid())
+		await desktop.focusApp(await appPid())
 
 		return { dir, rect }
 	}
@@ -313,7 +313,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 	// and its end as main told the page (another id's end is never this drag's), the hand-off, and on Windows what was
 	// under the pointer before the release.
 	const dragOut = async (from: string, into: Rect, ending: Ending, label: string) => {
-		const pid = appPid()
+		const pid = await appPid()
 
 		await settlePrevious(label.toUpperCase())
 		await clearDialogs(page(), findings, seen)
@@ -588,7 +588,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 		await findings.must(placed, async () => {
 			const fits = planned ?? fail(`the screen ${json(screen)} is too narrow`)
-			const app = await desktop.placeApp(appPid(), fits.app)
+			const app = await desktop.placeApp(await appPid(), fits.app)
 
 			layout = { app, target: fits.target }
 
@@ -602,11 +602,11 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 			const app = (layout ?? fail("no layout")).app
 			const centre = { x: app.x + Math.round(app.width / 2), y: app.y + Math.round(app.height / 2) }
 			const sent = { x: centre.x + 6, y: centre.y + 4 }
-			const uncovered = await desktop.uncover(appPid(), centre)
+			const uncovered = await desktop.uncover(await appPid(), centre)
 			// `wake`: Escape and a click on the window first, which close a shell surface left open over the session (the
 			// Start menu, a console's prompt) and give the window the foreground.
 			const move = async (wake: boolean) => {
-				await desktop.focusApp(appPid())
+				await desktop.focusApp(await appPid())
 				await page().evaluate("globalThis.__filenE2eDrag.pointer = null")
 
 				const steps = gesture(centre).at(centre)
@@ -624,7 +624,7 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 			if (pointer === null && platform === "win") {
 				const before = await desktop.underPointer().catch(errorMessage)
-				const again = await desktop.uncover(appPid(), centre)
+				const again = await desktop.uncover(await appPid(), centre)
 
 				pointer = await move(true)
 				retried = `; the first move reached nothing (under the pointer: ${before}; then ${again ?? "not checked"}), the second came after Escape and a click`
@@ -878,14 +878,14 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 
 			// Windows: what covers the rows (windows-11-arm's console prompts come back) is ended first.
 			for (const point of [from, onto]) {
-				const uncovered = await desktop.uncover(appPid(), point)
+				const uncovered = await desktop.uncover(await appPid(), point)
 
 				if (uncovered !== null && uncovered !== "nothing over the app") {
 					console.log(`D4: ${uncovered}`)
 				}
 			}
 
-			await desktop.focusApp(appPid())
+			await desktop.focusApp(await appPid())
 
 			const since = Date.now()
 

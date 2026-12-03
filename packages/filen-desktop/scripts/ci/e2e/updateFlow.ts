@@ -221,8 +221,8 @@ function record(flow: Flow, running: readonly AppProcess[], at: number, when: st
 	}
 }
 
-function observe(flow: Flow, step: string): void {
-	record(flow, processesAt(flow.target), Date.now(), `after ${step}`)
+async function observe(flow: Flow, step: string): Promise<void> {
+	record(flow, await processesAt(flow.target), Date.now(), `after ${step}`)
 }
 
 const SAMPLE_END = "--sample--"
@@ -239,11 +239,9 @@ function startSampler(flow: Flow): () => void {
 		const timer = setInterval(() => {
 			const at = Date.now()
 
-			try {
-				record(flow, processesAt(target), at, `at ${new Date(at).toISOString()}`)
-			} catch (error) {
-				console.log(`sampling main processes: ${errorMessage(error)}`)
-			}
+			processesAt(target)
+				.then(found => record(flow, found, at, `at ${new Date(at).toISOString()}`))
+				.catch((error: unknown) => console.log(`sampling main processes: ${errorMessage(error)}`))
 		}, SAMPLE_MS)
 
 		return () => {
@@ -339,7 +337,7 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 
 	live(flow)
 	const mark = logMark(target)
-	const before = processesAt(target)
+	const before = await processesAt(target)
 
 	// Whatever runs now started without the harness.
 	record(flow, before, Date.now(), `before launching ${version}`)
@@ -368,10 +366,10 @@ async function launchApp(flow: Flow, version: string): Promise<number[]> {
 	})
 
 	const pids = (
-		await waitFor(`${version}'s main process`, START_TIMEOUT_MS, () => {
+		await waitFor(`${version}'s main process`, START_TIMEOUT_MS, async () => {
 			live(flow)
 
-			const found = processesAt(target)
+			const found = await processesAt(target)
 
 			return found.length > 0 ? found : null
 		})
@@ -391,7 +389,7 @@ async function launchPrevious(flow: Flow): Promise<number[]> {
 
 	flow.instance = pids
 	flow.instanceSince = Date.now()
-	observe(flow, `launch ${String(flow.launchCount)}`)
+	await observe(flow, `launch ${String(flow.launchCount)}`)
 
 	return pids
 }
@@ -432,8 +430,8 @@ async function quitGracefully(flow: Flow, what: string): Promise<void> {
 	// Asked to go: no longer held to running.
 	flow.instance = []
 	await osFor(flow.target).requestQuit(pids)
-	await waitFor(`${what} to quit`, EXIT_TIMEOUT_MS, () =>
-		processesAt(flow.target).some(entry => pids.includes(entry.pid)) ? null : true
+	await waitFor(`${what} to quit`, EXIT_TIMEOUT_MS, async () =>
+		(await processesAt(flow.target)).some(entry => pids.includes(entry.pid)) ? null : true
 	)
 }
 
@@ -582,7 +580,7 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 			installers.add(line)
 		}
 
-		for (const entry of processesAt(target)) {
+		for (const entry of await processesAt(target)) {
 			relaunched.add(entry.pid)
 		}
 
@@ -620,8 +618,8 @@ async function quitAndInstall(flow: Flow, offered: string, installed: string): P
 		},
 		5000
 	)
-	await holds("no relaunch after the install", ALIVE_MS, () => {
-		for (const entry of processesAt(target)) {
+	await holds("no relaunch after the install", ALIVE_MS, async () => {
+		for (const entry of await processesAt(target)) {
 			relaunched.add(entry.pid)
 		}
 
@@ -670,7 +668,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		return `${describeRequests(requests)}; ${stagingLine(logSince(target, u0))}`
 	})
-	observe(flow, "U1")
+	await observe(flow, "U1")
 
 	await findings.check("U2: at 50 % two checks fetch nothing of the update (the seeded id is at 75 %)", async () => {
 		const mark = logMark(target)
@@ -692,7 +690,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		return `${describeRequests(requests)}; ${staging}`
 	})
-	observe(flow, "U2")
+	await observe(flow, "U2")
 
 	await findings.must("U3: at 100 % the update downloads, is ready and the tray offers the restart", async () => {
 		const mark = logMark(target)
@@ -706,7 +704,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		return `"${readyLog(next)}" and "${trayLog(next)}" logged; ${String(artifactBytes(requests, updateFile))} bytes of ${updateFile} sent`
 	})
-	observe(flow, "U3")
+	await observe(flow, "U3")
 
 	await findings.check("U4: the window shown by a second launch reminds, and a second show within the day does not", async () => {
 		const mark = logMark(target)
@@ -752,7 +750,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		return `"${reminderLog(next)}" logged once (${how}); a second show logged none`
 	})
-	observe(flow, "U4")
+	await observe(flow, "U4")
 
 	await findings.check("U5: a check while the update waits fetches manifests only", async () => {
 		const mark = logMark(target)
@@ -769,7 +767,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 		return describeRequests(requests)
 	})
-	observe(flow, "U5")
+	await observe(flow, "U5")
 
 	if (platform === "mac") {
 		// Squirrel.Mac staged the update when it became ready, and installs it on quit whatever the feed says since.
@@ -784,7 +782,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 			feed.setPointer({ version: next, stagingPercentage: 0 })
 			await waitForLog(flow, mark, withdrawnLog(next), CHECKS_MS)
-			observe(flow, "U6's withdrawal")
+			await observe(flow, "U6's withdrawal")
 			await quitGracefully(flow, `${prevVersion} after the withdrawal`)
 			await sleep(SETTLE_MS)
 
@@ -810,7 +808,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 			return `withdrawn; quit with nothing installed (${text.includes(NOT_ON_QUIT_LOG) ? `electron-updater: "${NOT_ON_QUIT_LOG}"` : "no install line"}); relaunched ${prevVersion} as pid ${flow.instance.join(", ")}; previous download ${previousDownload ? "kept" : "not kept"} in pending/`
 		})
-		observe(flow, "U6")
+		await observe(flow, "U6")
 
 		await findings.check("U7: back to 100 % the update is ready again, in single ranges or one full download", async () => {
 			const mark = logMark(target)
@@ -849,7 +847,7 @@ async function scenario(flow: Flow, u0: LogMark): Promise<void> {
 
 			return how
 		})
-		observe(flow, "U7")
+		await observe(flow, "U7")
 	}
 
 	await findings.must("U9: a quit installs N, nothing relaunches, and the harness's launch runs N", () =>
@@ -1016,8 +1014,8 @@ export async function runUpdateFlow(options: UpdateFlowOptions): Promise<void> {
 		const ran = held.flow
 
 		if (ran !== null) {
-			await findings.check("U8: the app never started itself over the whole run", () => {
-				observe(ran, "the run")
+			await findings.check("U8: the app never started itself over the whole run", async () => {
+				await observe(ran, "the run")
 
 				const unexplained = unexplainedPids(ran.seen, new Set(ran.instances.keys()), ran.launches)
 				const problems = [

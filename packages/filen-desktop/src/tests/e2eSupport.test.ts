@@ -29,6 +29,8 @@ describe("powershellErrorText", () => {
 
 		expect(powershellErrorText(clixml)).toBe("no dialog titled 'x'\r\nAt line:3 char:1 <here>")
 		expect(powershellErrorText("plain text\n")).toBe("plain text")
+		// A resident host's stderr: the header, then a native command's own text.
+		expect(powershellErrorText('#< CLIXML\r\nERROR: The process "42" not found.\r\n')).toBe('ERROR: The process "42" not found.')
 	})
 })
 

@@ -21,7 +21,7 @@ function output(result: BoundedResult, what: string): string {
 }
 
 async function ps(what: string, script: string, timeoutMs = TOOL_TIMEOUT_MS): Promise<string> {
-	return output(await powershellBounded(script, timeoutMs), what)
+	return output(await powershellBounded(script, timeoutMs, what), what)
 }
 
 // The dialog, driven through Win32 messages, which need neither focus nor the foreground (UI Automation's view of this
@@ -390,7 +390,7 @@ Set-ItemProperty -Path $key -Name DumpCount -Value 10 -Type DWord
 	},
 
 	async chooseDirectory(title, dir, evidence) {
-		const result = await powershellBounded(chooserScript(title, dir), CHOOSER_TIMEOUT_MS)
+		const result = await powershellBounded(chooserScript(title, dir), CHOOSER_TIMEOUT_MS, "the folder chooser")
 
 		console.log(result.stdout.trim())
 
@@ -401,7 +401,11 @@ Set-ItemProperty -Path $key -Name DumpCount -Value 10 -Type DWord
 	},
 
 	async answerMessageBox(button, pids, timeoutMs, evidence) {
-		const result = await powershellBounded(messageBoxScript(button, pids, Math.ceil(timeoutMs / 1000)), timeoutMs + TOOL_TIMEOUT_MS)
+		const result = await powershellBounded(
+			messageBoxScript(button, pids, Math.ceil(timeoutMs / 1000)),
+			timeoutMs + TOOL_TIMEOUT_MS,
+			"a message box"
+		)
 
 		console.log(result.stdout.trim())
 
@@ -495,7 +499,7 @@ $bitmap.Save(${psQuote(file)}, [System.Drawing.Imaging.ImageFormat]::Png)
 
 		const left = [
 			...(existsSync(target.executable) ? [target.executable] : []),
-			...(target.registeredVersion() === null ? [] : ["the uninstall entry"]),
+			...((await target.registeredVersion()) === null ? [] : ["the uninstall entry"]),
 			...(existsSync(target.userData) ? [target.userData] : []),
 			...(existsSync(installDir) ? readdirSync(installDir).filter(name => name !== "Uninstall Filen.exe") : [])
 		]
@@ -511,7 +515,7 @@ $bitmap.Save(${psQuote(file)}, [System.Drawing.Imaging.ImageFormat]::Png)
 
 	async forceKill(pids) {
 		for (const pid of pids) {
-			await powershellBounded(`taskkill.exe /F /T /PID ${String(pid)} | Out-Null`, TOOL_TIMEOUT_MS)
+			await powershellBounded(`taskkill.exe /F /T /PID ${String(pid)} | Out-Null`, TOOL_TIMEOUT_MS, "taskkill")
 		}
 	},
 

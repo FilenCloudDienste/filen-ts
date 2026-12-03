@@ -361,7 +361,7 @@ export async function quitInstance(
 	timeoutMs = EXIT_TIMEOUT_MS,
 	pollMs = 1000
 ): Promise<void> {
-	const pids = target.mainProcesses().map(item => item.pid)
+	const pids = (await target.mainProcesses()).map(item => item.pid)
 	const running = launched !== null && (await exitWithin(launched, 0)) === null
 
 	if (pids.length === 0 && running) {
@@ -408,7 +408,7 @@ export async function quitInstance(
 		}
 	}
 
-	await waitFor(`${what} to exit`, timeoutMs, () => (target.mainProcesses().length === 0 ? true : null), pollMs)
+	await waitFor(`${what} to exit`, timeoutMs, async () => ((await target.mainProcesses()).length === 0 ? true : null), pollMs)
 
 	const cores = await evidence()
 

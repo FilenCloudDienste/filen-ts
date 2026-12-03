@@ -101,8 +101,8 @@ async function launchesAs(target: Target, version: string, work: string): Promis
 		)
 
 		const pids = (
-			await waitFor(`${version}'s main process`, START_TIMEOUT_MS, () => {
-				const found = processesAt(target)
+			await waitFor(`${version}'s main process`, START_TIMEOUT_MS, async () => {
+				const found = await processesAt(target)
 
 				return found.length > 0 ? found : null
 			})
@@ -129,16 +129,16 @@ async function killWindowsInstaller({ target, findings, options, token }: Runnin
 			fail(`taskkill ${installerImage}: ${`${killed.stdout}${killed.stderr}`.trim() || String(killed.status)}`)
 		}
 
-		return `killed ${installerImage}; Filen.exe ${existsSync(target.executable) ? "back already" : "still missing"}, uninstall entry ${target.registeredVersion() ?? "gone"}`
+		return `killed ${installerImage}; Filen.exe ${existsSync(target.executable) ? "back already" : "still missing"}, uninstall entry ${(await target.registeredVersion()) ?? "gone"}`
 	})
 	await findings.check("update-kill: a manual reinstall of N recovers the install and keeps the app data", async () => {
-		target.kill(target.mainProcesses().map(found => found.pid))
+		target.kill((await target.mainProcesses()).map(found => found.pid))
 		// Over what the killed installer left (installFrom would reset the machine first).
 		await target.install(path.join(options.nextDir, target.installer))
-		target.verifyInstall(options.signed)
+		await target.verifyInstall(options.signed)
 
 		const installed = target.installedVersion()
-		const registered = target.registeredVersion()
+		const registered = await target.registeredVersion()
 
 		if (!sameVersion(installed, options.nextVersion) || registered === null || !sameVersion(registered, options.nextVersion)) {
 			fail(
@@ -213,7 +213,7 @@ async function killShipIt({ target, findings, options, pids, token }: Running): 
 		}
 
 		// A ShipIt that launchd restarted may have finished and relaunched the app.
-		target.kill(target.mainProcesses().map(found => found.pid))
+		target.kill((await target.mainProcesses()).map(found => found.pid))
 		markerKept(target, token)
 
 		return `${version}, codesign valid, marker intact; ${await launchesAs(target, version, options.work)}`
@@ -289,8 +289,8 @@ async function killDpkg({ target, findings, options, pids, token }: Running): Pr
 		// The updater runs dpkg -i on the app's way out.
 		await waitFor(`${options.prevVersion} to quit`, DPKG_WAIT_MS, () => (gone(pids) ? true : null))
 
-		const registered = await waitFor("dpkg to record N installed", DPKG_WAIT_MS, () => {
-			const version = target.registeredVersion()
+		const registered = await waitFor("dpkg to record N installed", DPKG_WAIT_MS, async () => {
+			const version = await target.registeredVersion()
 
 			return version !== null && sameVersion(version, options.nextVersion) ? version : null
 		})
@@ -394,8 +394,8 @@ export async function runUpdateKill(options: UpdateKillOptions): Promise<void> {
 		})
 
 		const pids = (
-			await waitFor(`${prevVersion}'s main process`, START_TIMEOUT_MS, () => {
-				const found = processesAt(target)
+			await waitFor(`${prevVersion}'s main process`, START_TIMEOUT_MS, async () => {
+				const found = await processesAt(target)
 
 				return found.length > 0 ? found : null
 			})

@@ -481,7 +481,9 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 		let witness: SignOutWitness | undefined
 		const signedOutWith = () => witness ?? fail("no sign-out witness")
 
-		const relaunchedAt = Math.min(...(await Promise.all(target.mainProcesses().map(entry => chain.os.processStartMs(entry.pid)))))
+		const relaunchedAt = Math.min(
+			...(await Promise.all((await target.mainProcesses()).map(entry => chain.os.processStartMs(entry.pid))))
+		)
 		const pairs = state.pairs ?? fail("no pairs were set up")
 
 		// N as the updater relaunched it, without a debugging port: observed from outside only.

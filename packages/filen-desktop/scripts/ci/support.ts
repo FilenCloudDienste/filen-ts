@@ -9,6 +9,7 @@ import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
 import { hashFile } from "../feed.ts"
+import { hostScript, PsHosts } from "./psHost.ts"
 
 // Shared plumbing for the desktop e2e scripts (scripts/ci/e2e.ts): commands, bounded waits, the loopback feed and
 // reading versions out of installed apps. Node built-ins only, so a bare runner (or container) needs nothing else.
@@ -236,11 +237,11 @@ export async function runBounded(
 }
 
 // Liveness over a window: the probe must hold on every check for the whole duration.
-export async function holds(what: string, durationMs: number, probe: () => boolean): Promise<void> {
+export async function holds(what: string, durationMs: number, probe: () => boolean | Promise<boolean>): Promise<void> {
 	const until = Date.now() + durationMs
 
 	while (Date.now() < until) {
-		if (!probe()) {
+		if (!(await probe())) {
 			fail(`${what} stopped holding`)
 		}
 
@@ -589,10 +590,12 @@ export async function downloadPinned(url: string, destination: string, sha512: s
  *   Microsoft.PowerShell.Security (Get-AuthenticodeSignature), an error that otherwise leaves stdout empty.
  */
 export function encodePowerShell(script: string): string {
-	return Buffer.from(
-		`$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n${script}\nexit 0\n`,
-		"utf16le"
-	).toString("base64")
+	return Buffer.from(wrapPowerShell(script), "utf16le").toString("base64")
+}
+
+// The preamble and ending every harness script runs with (encodePowerShell), in its own process or a host's.
+export function wrapPowerShell(script: string): string {
+	return `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n${script}\nexit 0\n`
 }
 
 export function powershellArgs(script: string): string[] {
@@ -603,22 +606,68 @@ export function powershellEnv(): NodeJS.ProcessEnv {
 	return Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"))
 }
 
-// Bounded: a sync query that never returns would stop the harness's timers (a chain's budget among them) with it.
+// A query's bound: one that never returns would otherwise hold up its chain until the chain's own budget.
 const POWERSHELL_TIMEOUT_MS = 2 * 60 * 1000
 
-export function powershell(script: string, options: Pick<RunOptions, "allowFailure"> = {}): RunResult {
-	const result = run("powershell.exe", powershellArgs(script), {
-		...options,
-		env: powershellEnv(),
-		display: `powershell.exe ${script}`,
-		timeoutMs: POWERSHELL_TIMEOUT_MS
-	})
+let hosts: PsHosts | null = null
 
-	if (result.stderr.trim() !== "") {
-		console.log(`powershell.exe stderr: ${powershellErrorText(result.stderr).slice(-2000)}`)
+// The harness's PowerShell hosts (psHost.ts), started on first use; at exit they end and their timings are logged.
+function psHosts(): PsHosts {
+	if (hosts === null) {
+		const pool = new PsHosts({
+			spawn: token =>
+				spawn(
+					"powershell.exe",
+					[
+						"-NoLogo",
+						"-NoProfile",
+						"-NonInteractive",
+						"-ExecutionPolicy",
+						"Bypass",
+						"-EncodedCommand",
+						Buffer.from(hostScript(token), "utf16le").toString("base64")
+					],
+					{ stdio: "pipe", env: powershellEnv(), windowsHide: true }
+				),
+			killTree: host => {
+				if (host.pid !== undefined) {
+					const killed = spawnSync("taskkill.exe", ["/T", "/F", "/PID", String(host.pid)], { encoding: "utf8", timeout: 30_000 })
+
+					console.log(`taskkill /T /F /PID ${String(host.pid)}: ${killed.error?.message ?? `exit ${String(killed.status)}`}`)
+				}
+
+				host.kill()
+			}
+		})
+
+		process.once("exit", () => {
+			const summary = pool.summary()
+
+			if (summary !== null) {
+				console.log(`\n${summary}`)
+			}
+
+			pool.close()
+		})
+		hosts = pool
 	}
 
-	return result
+	return hosts
+}
+
+// A query's stdout, trimmed; fails by `what` on an error or the timeout. Its stderr, if any, is logged.
+export async function powershellText(what: string, script: string, timeoutMs = POWERSHELL_TIMEOUT_MS): Promise<string> {
+	const result = await powershellBounded(script, timeoutMs, what)
+
+	if (result.timedOut || result.status !== 0) {
+		fail(`${what}: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-2000)}`)
+	}
+
+	if (result.stderr !== "") {
+		console.log(`${what}: PowerShell stderr: ${result.stderr.slice(-2000)}`)
+	}
+
+	return result.stdout.trim()
 }
 
 // A virtual X display for the Electron window on a headless Linux runner; it outlives the app's relaunch.
@@ -660,13 +709,15 @@ export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error)
 }
 
-// powershell(), bounded (runBounded): for scripts that wait on the desktop (a dialog, a window) or a slow device. Its
-// stderr comes back as readable text (powershellErrorText).
-export async function powershellBounded(script: string, timeoutMs: number): Promise<BoundedResult> {
-	const result = await runBounded("powershell.exe", powershellArgs(script), timeoutMs, {
-		env: powershellEnv(),
-		display: `powershell.exe ${script.trim().split("\n")[0] ?? ""} …`
-	})
+// A PowerShell script on one of the harness's resident hosts (psHost.ts), bounded: at `timeoutMs` the host's whole
+// tree ends (a dialog it waits on among it) and the result says it timed out. Its stderr comes back as readable text
+// (powershellErrorText). `label` names the call in the timing summary (default: the script's first line).
+export async function powershellBounded(script: string, timeoutMs: number, label?: string): Promise<BoundedResult> {
+	const first = script.trim().split("\n")[0] ?? ""
+
+	console.log(`$ powershell (host) ${label === undefined ? "" : `[${label}] `}${first.slice(0, 200)} …`)
+
+	const result = await psHosts().run(wrapPowerShell(script), timeoutMs, label ?? first.slice(0, 60))
 
 	return { ...result, stderr: powershellErrorText(result.stderr) }
 }
@@ -696,6 +747,10 @@ export function powershellErrorText(stderr: string): string {
 	}
 
 	const entities: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" }
+	if (!stderr.includes('<S S="Error">')) {
+		// A host's stderr: the header, then a native command's own text.
+		return stderr.trimStart().slice("#< CLIXML".length).trim()
+	}
 
 	return [...stderr.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g)]
 		.map(match =>

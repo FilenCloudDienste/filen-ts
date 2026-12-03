@@ -207,12 +207,12 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 		return names
 	}
 
-	const mainPids = () => target.mainProcesses().map(item => item.pid)
+	const mainPids = async () => (await target.mainProcesses()).map(item => item.pid)
 
 	const answer = async (button: MessageBoxButton, label: string, timeoutMs = BOX_TIMEOUT_MS): Promise<string> => {
 		const answerBox = os.answerMessageBox ?? fail(`no message box driver on ${target.platform}`)
 
-		return answerBox(button, mainPids(), timeoutMs, path.join(artifacts, `${NAME}-${label}`))
+		return answerBox(button, await mainPids(), timeoutMs, path.join(artifacts, `${NAME}-${label}`))
 	}
 
 	// The account menu's sign-out; main's confirm for unsaved edits answered Sign out anyway. `required`: the confirm must
