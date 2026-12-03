@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { pinnedRclone } from "../../stageRclone.ts"
 import { fail, runBounded, type BoundedResult } from "../support.ts"
+import { infraFail } from "./awaitCloud.ts"
 import { mask, runId, type HarnessRemote } from "./session.ts"
 
 // The harness's view of the account's drive: the pinned rclone (the release the app ships) with the account as its
@@ -23,6 +24,17 @@ export function runDir(): string {
 const REMOTE = "FILEN"
 const CALL_TIMEOUT_MS = 5 * 60 * 1000
 const QUICK_TIMEOUT_MS = 60_000
+// A cloud file's bytes are fetched into a local file (`rclone copyto`), never through rclone's stdout: on Windows the
+// child's stdout pipe libuv makes is non-blocking, so once the harness reads a beat late and the pipe's buffer is full,
+// Go's WriteFile writes nothing and rclone ends with "write /dev/stdout: unexpected EOF" (internal/poll
+// fd_windows.go), a file of a few MiB enough for it.
+export function fetchArgs(file: string, local: string, probe: readonly string[]): string[] {
+	return [...probe, "copyto", remotePath(file), local]
+}
+
+// A probe's rclone: one retry of the call and three of a request, not rclone's 3 and 10, so a poll's call stays inside
+// the wait's time left.
+const PROBE_RETRIES = ["--retries", "1", "--low-level-retries", "3"]
 
 export interface CloudEntry {
 	path: string
@@ -54,8 +66,8 @@ export interface Cloud {
 	upload(localDir: string, dir: string, big?: BigCopy): Promise<void>
 	uploadFile(localFile: string, file: string): Promise<void>
 	// Every entry below `dir` (only its children without `recursive`), paths relative to it; null when `dir` does not
-	// exist.
-	list(dir: string, recursive?: boolean): Promise<CloudEntry[] | null>
+	// exist. `probeMs`: a wait's probe, bounded by the time the wait has left and with few of rclone's own retries.
+	list(dir: string, recursive?: boolean, probeMs?: number): Promise<CloudEntry[] | null>
 	// The uuid of directory `dir`.
 	dirId(dir: string): Promise<string>
 	// `exclude`: paths relative to `dir` left out, with everything below them.
@@ -67,9 +79,9 @@ export interface Cloud {
 	emptyTrash(): Promise<void>
 	about(): Promise<CloudUsage>
 	// A file's content as the cloud serves it (decrypted), whole in memory: for small files.
-	cat(file: string): Promise<Buffer>
-	// sha256 (hex) of a file's content, hashed as it streams.
-	sha256Of(file: string): Promise<string>
+	cat(file: string, probeMs?: number): Promise<Buffer>
+	// sha256 (hex) of a file's content.
+	sha256Of(file: string, probeMs?: number): Promise<string>
 	// Moves or renames one file or directory; the destination's parent is created when missing.
 	moveto(from: string, to: string): Promise<void>
 }
@@ -122,7 +134,7 @@ export async function openCloud(remote: HarnessRemote, work: string): Promise<Cl
 		const obscured = result.stdout.trim()
 
 		if (result.status !== 0 || obscured === "") {
-			fail(`infra: rclone obscure: ${describe(result)}`)
+			infraFail(`rclone obscure: ${describe(result)}`)
 		}
 
 		mask([obscured])
@@ -147,34 +159,47 @@ export async function openCloud(remote: HarnessRemote, work: string): Promise<Cl
 		...process.env,
 		...Object.fromEntries(Object.entries(options).map(([key, value]) => [`RCLONE_CONFIG_${REMOTE}_${key}`, value]))
 	}
-	const rclone = (args: string[], timeoutMs = CALL_TIMEOUT_MS, onStdout?: (chunk: Buffer) => void) =>
-		runBounded(binary, ["--config", "", ...args], timeoutMs, onStdout === undefined ? { env } : { env, onStdout })
+	const rclone = (args: string[], timeoutMs = CALL_TIMEOUT_MS) => runBounded(binary, ["--config", "", ...args], timeoutMs, { env })
 	const must = async (what: string, args: string[], timeoutMs = CALL_TIMEOUT_MS): Promise<void> => {
 		const result = await rclone(args, timeoutMs)
 
 		if (result.status !== 0) {
-			fail(`rclone ${what}: ${describe(result)}`)
+			infraFail(`rclone ${what}: ${describe(result)}`)
 		}
 	}
 
-	// The file's bytes to `onChunk`; a failure fails by name.
-	const stream = async (file: string, onChunk: (chunk: Buffer) => void): Promise<void> => {
-		const result = await rclone(["cat", remotePath(file)], CALL_TIMEOUT_MS, onChunk)
+	const probe = (probeMs: number | undefined) => (probeMs === undefined ? [] : PROBE_RETRIES)
 
-		if (result.status !== 0) {
-			fail(`rclone cat ${file}: ${describe(result)}`)
+	// The file's bytes (fetchArgs); a failure fails by name.
+	const fetched = async (file: string, probeMs?: number): Promise<Buffer> => {
+		const dir = mkdtempSync(path.join(work, "cloud-read-"))
+		const local = path.join(dir, "file")
+
+		try {
+			const result = await rclone(fetchArgs(file, local, probe(probeMs)), probeMs ?? CALL_TIMEOUT_MS)
+
+			if (result.status !== 0) {
+				infraFail(`rclone copyto ${file}: ${describe(result)}`)
+			}
+
+			return readFileSync(local)
+		} finally {
+			rmSync(dir, { recursive: true, force: true })
 		}
 	}
 
-	const list = async (dir: string, recursive = true): Promise<CloudEntry[] | null> => {
-		const result = await rclone(["lsjson", ...(recursive ? ["--recursive"] : []), "--no-mimetype", remotePath(dir)])
+	const list = async (dir: string, recursive = true, probeMs?: number): Promise<CloudEntry[] | null> => {
+		const result = await rclone(
+			[...probe(probeMs), "lsjson", ...(recursive ? ["--recursive"] : []), "--no-mimetype", remotePath(dir)],
+			probeMs ?? CALL_TIMEOUT_MS
+		)
 
 		if (result.status === NOT_FOUND) {
 			return null
 		}
 
 		if (result.status !== 0) {
-			fail(`rclone lsjson ${dir}: ${describe(result)}`)
+			infraFail(`rclone lsjson ${dir}: ${describe(result)}`)
 		}
 
 		const entries = JSON.parse(result.stdout) as { Path: string; IsDir: boolean; Size: number; ModTime: string; ID?: string }[]
@@ -215,7 +240,7 @@ export async function openCloud(remote: HarnessRemote, work: string): Promise<Cl
 			const result = await rclone(["purge", remotePath(dir)])
 
 			if (result.status !== 0 && result.status !== NOT_FOUND) {
-				fail(`rclone purge ${dir}: ${describe(result)}`)
+				infraFail(`rclone purge ${dir}: ${describe(result)}`)
 			}
 		},
 		purgeFiles: async (dir, prefix) => {
@@ -228,25 +253,16 @@ export async function openCloud(remote: HarnessRemote, work: string): Promise<Cl
 			const result = await rclone(["about", "--json", remotePath("")], QUICK_TIMEOUT_MS)
 
 			if (result.status !== 0) {
-				fail(`rclone about: ${describe(result)}`)
+				infraFail(`rclone about: ${describe(result)}`)
 			}
 
 			return parseAbout(result.stdout)
 		},
-		cat: async file => {
-			const chunks: Buffer[] = []
-
-			await stream(file, chunk => chunks.push(chunk))
-
-			return Buffer.concat(chunks)
-		},
-		sha256Of: async file => {
-			const hash = createHash("sha256")
-
-			await stream(file, chunk => hash.update(chunk))
-
-			return hash.digest("hex")
-		},
+		cat: (file, probeMs) => fetched(file, probeMs),
+		sha256Of: async (file, probeMs) =>
+			createHash("sha256")
+				.update(await fetched(file, probeMs))
+				.digest("hex"),
 		moveto: async (from, to) => {
 			await must(`moveto ${from} ${to}`, ["moveto", remotePath(from), remotePath(to)])
 		}

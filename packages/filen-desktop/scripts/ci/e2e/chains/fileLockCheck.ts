@@ -2,13 +2,13 @@ import { randomBytes } from "node:crypto"
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type { DesktopSyncPlan, DesktopSyncPlanPage, DesktopSyncResult, DesktopSyncUnsyncable } from "@filen/shared/desktop"
-import { errorMessage, fail, waitFor } from "../../support.ts"
+import { errorMessage, fail } from "../../support.ts"
 import { desktop, desktopCall } from "../app.ts"
-import { describePair, pairOf, sha256, sha256File, syncNow, waitPair, watchPairs } from "../extraPair.ts"
+import { awaitPair, describePair, pairOf, sha256, sha256File, syncNow, watchPairs } from "../extraPair.ts"
 import { type FileLock, lockFile } from "../fileLock.ts"
 import { seededBytes } from "../fixtures.ts"
 import { createSampler } from "../offlineBlock.ts"
-import { json, ok, type Chain } from "./common.ts"
+import { awaitN, json, type Moment, moment, ok, type Chain } from "./common.ts"
 
 // P16 (Windows): files another program holds open without sharing (fileLock.ts), in the chain's twoWay pair:
 //   new file     a locked new file does not upload while locked; the pair's other files still sync, nothing halts;
@@ -75,7 +75,11 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 	const { pair, cloudDir } = options
 	const sampler = createSampler(chain, new Set([pair.id]))
 	const local = (name: string) => path.join(pair.localRoot, name)
-	const inCloud = async (name: string) => (await cloud.list(cloudDir, false))?.find(item => item.path === name && !item.isDir) ?? null
+	const inCloud = async (name: string, probeMs?: number) =>
+		(await cloud.list(cloudDir, false, probeMs))?.find(item => item.path === name && !item.isDir) ?? null
+	// `name` in the cloud after `from`: SYNC_MS from N's latest drive-write after it (awaitN).
+	const uploaded = (from: Moment, name: string) =>
+		awaitN(chain, from, `${name} in the cloud`, SYNC_MS, remainingMs => inCloud(name, remainingMs), { pollMs: 5000 })
 	const unique = (label: string) => `${label}-${randomBytes(4).toString("hex")}.bin`
 	const locks: FileLock[] = []
 	const lock = async (file: string, fill: string | null = null) => {
@@ -89,9 +93,10 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 	const synced = async (label: string): Promise<{ name: string; bytes: Buffer }> => {
 		const name = unique(label)
 		const bytes = seededBytes(name, 32 * KIB)
+		const written = moment(chain)
 
 		writeFileSync(local(name), bytes)
-		await waitFor(`${name} in the cloud`, SYNC_MS, async () => ((await inCloud(name)) === null ? null : true))
+		await uploaded(written, name)
 
 		return { name, bytes }
 	}
@@ -101,16 +106,15 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 			await desktop<DesktopSyncResult<null>>(chain.page(), `window.desktop.sync.retryPath(${json(pair.id)}, ${json(relPath)})`)
 		)
 	}
+	// A completed pass after `from` (lastSyncedAt at or after it).
+	const passedSince = (from: Moment, what: string) =>
+		awaitPair(chain, pair.id, from, what, SYNC_MS, read => read.phase !== "syncing" && (read.lastSyncedAt ?? 0) >= from.at)
 	// The engine had its go at the pair: a syncNow and a completed pass after it.
 	const passed = async (): Promise<void> => {
-		const since = Date.now()
+		const asked = moment(chain)
 
 		await syncNow(chain, pair.id)
-		await waitFor("a completed pass", SYNC_MS, async () => {
-			const read = await pairOf(chain, pair.id)
-
-			return read.phase !== "syncing" && (read.lastSyncedAt ?? 0) >= since ? true : null
-		})
+		await passedSince(asked, "a completed pass")
 	}
 
 	sampler.reset()
@@ -127,9 +131,10 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 
 			const held = await lock(local(name), staged)
 			const other = unique("unlocked")
+			const written = moment(chain)
 
 			writeFileSync(local(other), seededBytes(other, 16 * KIB))
-			await waitFor(`${other} in the cloud`, SYNC_MS, async () => ((await inCloud(other)) === null ? null : true))
+			await uploaded(written, other)
 			await passed()
 
 			const whileLocked = await pairOf(chain, pair.id)
@@ -146,13 +151,15 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 				"P16 the engine on a locked new file",
 				`${describePair(whileLocked)}; unsyncable: ${describeUnsyncable(await unsyncable(chain, pair.id))}`
 			)
+			const released = moment(chain)
+
 			await held.release()
 			await passed()
 
-			const uploaded = await waitFor(`${name} in the cloud`, SYNC_MS, () => inCloud(name))
+			const landed = await uploaded(released, name)
 
 			if ((await cloud.sha256Of(`${cloudDir}/${name}`)) !== sha256(bytes)) {
-				fail(`${name} in the cloud differs (${String(uploaded.size)} bytes)`)
+				fail(`${name} in the cloud differs (${String(landed.size)} bytes)`)
 			}
 
 			return `${other} synced and nothing halted while ${name} was locked; it uploaded byte for byte after the unlock`
@@ -200,15 +207,13 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 
 				// What a user does from the Issues tab once the other program let go: Retry, which asks for a pass itself
 				// (no syncNow here, so a Retry that runs none fails: the safety net's pass comes later than SYNC_MS).
-				const retried = Date.now()
+				const retried = moment(chain)
 
 				await retryPath(name)
-				await waitFor("a completed pass after Retry", SYNC_MS, async () => {
-					const read = await pairOf(chain, pair.id)
-
-					return read.phase !== "syncing" && (read.lastSyncedAt ?? 0) >= retried ? true : null
-				})
-				await waitFor(`${name} replaced by the cloud's`, SYNC_MS, () => (sha256File(local(name)) === sha256(newer) ? true : null))
+				await passedSince(retried, "a completed pass after Retry")
+				await awaitN(chain, retried, `${name} replaced by the cloud's`, SYNC_MS, () =>
+					sha256File(local(name)) === sha256(newer) ? true : null
+				)
 
 				const after = await pairOf(chain, pair.id)
 
@@ -233,9 +238,11 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 			}
 
 			findings.info("P16 the engine on a locked file deleted in the cloud", describePair(await pairOf(chain, pair.id)))
+			const released = moment(chain)
+
 			await held.release()
 			await passed()
-			await waitFor(`${name} deleted on disk`, SYNC_MS, () => (existsSync(local(name)) ? null : true))
+			await awaitN(chain, released, `${name} deleted on disk`, SYNC_MS, () => (existsSync(local(name)) ? null : true))
 
 			return `${name} kept while locked, deleted after the unlock`
 		})
@@ -268,11 +275,14 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 				rmSync(local(name), { force: true })
 			}
 
+			const cleaned = moment(chain)
+
 			await passed()
 
-			const clean = await waitPair(
+			const clean = await awaitPair(
 				chain,
 				pair.id,
+				cleaned,
 				`${pair.name} without issues`,
 				SYNC_MS,
 				found => found.phase === "idle" && found.issues.unsyncable === 0 && found.issues.failed === 0

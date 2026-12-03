@@ -9,7 +9,7 @@ import type {
 	DesktopSyncResolvedConflicts,
 	DesktopSyncResult
 } from "@filen/shared/desktop"
-import { errorMessage, fail, waitFor } from "../../support.ts"
+import { errorMessage, fail } from "../../support.ts"
 import { desktop, desktopCall, underReminder } from "../app.ts"
 import { seededBytes, type Tree, treeSnapshot } from "../fixtures.ts"
 import { cloudSnapshot, diffSnapshots, localSnapshot, type Snapshot } from "../snapshot.ts"
@@ -22,14 +22,16 @@ import {
 	syncCount,
 	syncText
 } from "../syncUi.ts"
-import { outputSince } from "../driveLock.ts"
+import { fileLockLog, HEAVY_WAIT_MS, type LockLog } from "../driveLock.ts"
 import {
 	activityTrail,
+	awaitN,
 	BIN_DIR,
 	json,
 	LIVE_TIMEOUT_MS,
+	type Moment,
+	moment,
 	ok,
-	PLAN_LOCK_WAIT_MAX_MS,
 	planWithinGrantWindow,
 	SETUP_TIMEOUT_MS,
 	type Chain
@@ -75,10 +77,10 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // N gets drive-write); fails naming the last summary read.
 export async function heldDryRun(
 	readSummary: () => Promise<DesktopSyncPlanSummary | null>,
-	lockOutput: () => string,
+	lock: LockLog | (() => string),
 	timeoutMs = BARRIER_TIMEOUT_MS,
 	pollMs = 10_000,
-	lockCapMs = PLAN_LOCK_WAIT_MAX_MS
+	capMs = HEAVY_WAIT_MS
 ): Promise<DesktopSyncPlanSummary> {
 	let last: DesktopSyncPlanSummary | null = null
 	const read = await planWithinGrantWindow(
@@ -92,10 +94,10 @@ export async function heldDryRun(
 				? last
 				: null
 		},
-		lockOutput,
+		lock,
 		timeoutMs,
 		pollMs,
-		lockCapMs
+		capMs
 	)
 
 	if ("value" in read) {
@@ -236,6 +238,28 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 		return plan.summary
 	}
 	const local = (relPath: string) => path.join(pair.localRoot, ...relPath.split("/"))
+	// What a pass of N's must bring about after `from`, the pair's last state named on a timeout (awaitN).
+	const pairAfter = <T>(
+		from: Moment,
+		what: string,
+		windowMs: number,
+		probe: (current: DesktopSyncPair) => T | null | Promise<T | null>
+	) => {
+		let last: DesktopSyncPair | null = null
+
+		return awaitN(
+			chain,
+			from,
+			what,
+			windowMs,
+			async () => {
+				last = await read()
+
+				return probe(last)
+			},
+			{ pollMs: 5000, describe: () => (last === null ? "" : `${last.phase}, issues ${json(last.issues)}`) }
+		)
+	}
 	const putOff: number[] = []
 	// The window to prove quiet is longer than the app's activity ring: the activity is gathered after every step.
 	const trail = await activityTrail(limit =>
@@ -260,17 +284,12 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 		const held = await check(
 			"P12 a pass holds the deletions of the purged gap4/held (over the guard); paused, both sides edited, a dry run shows five conflicts and the hold",
 			async () => {
+				const purged = moment(chain)
+
 				await cloud.purge(`${options.cloudDir}/${HELD_DIR}`)
 
-				const holding = await waitFor(
-					"the pass to hold the deletions",
-					HOLD_TIMEOUT_MS,
-					async () => {
-						const current = await read()
-
-						return current.phase === "idle" && current.issues.heldDeletions >= HELD.length ? current : null
-					},
-					5000
+				const holding = await pairAfter(purged, "the pass to hold the deletions", HOLD_TIMEOUT_MS, current =>
+					current.phase === "idle" && current.issues.heldDeletions >= HELD.length ? current : null
 				)
 
 				ok("pausePair", await desktop<DesktopSyncResult<null>>(page(), `window.desktop.sync.pausePair(${json(pair.id)})`))
@@ -291,7 +310,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 					})
 				)
 
-				const summary = await heldDryRun(planSummary, () => outputSince(chain.appOutput, chain.launchMark))
+				const summary = await heldDryRun(planSummary, fileLockLog(chain.appOutput, chain.launchMark))
 				const paused = await read()
 
 				if (!paused.paused || paused.issues.heldDeletions < HELD.length) {
@@ -336,23 +355,18 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 				)
 			}
 
+			const resuming = moment(chain)
+
 			ok("resumePair", await desktop<DesktopSyncResult<null>>(page(), `window.desktop.sync.resumePair(${json(pair.id)})`))
 
-			const resumed = await waitFor(
-				"the batch applied and the conflicts held",
-				RESUME_TIMEOUT_MS,
-				async () => {
-					const current = await read()
-
-					return !current.paused &&
-						current.issues.conflicts === CONFLICTS.length &&
-						current.issues.heldDeletions === 0 &&
-						!existsSync(local(HELD_DIR))
-						? current
-						: null
-				},
-				5000
-			).catch(async (error: unknown) => fail(`${errorMessage(error)}: ${json((await read()).issues)}`))
+			const resumed = await pairAfter(resuming, "the batch applied and the conflicts held", RESUME_TIMEOUT_MS, current =>
+				!current.paused &&
+				current.issues.conflicts === CONFLICTS.length &&
+				current.issues.heldDeletions === 0 &&
+				!existsSync(local(HELD_DIR))
+					? current
+					: null
+			)
 
 			if (!approved) {
 				fail(`applied, but with the contract's approval (the page's failed); issues ${json(resumed.issues)}`)
@@ -398,36 +412,35 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 			return `toast "${toast}"`
 		})
 
-		const cloudRestored = async (): Promise<number> =>
-			((await cloud.list(`${options.cloudDir}/${RESTORE_DIR}`)) ?? []).filter(entry => !entry.isDir).length
+		const cloudRestored = async (probeMs?: number): Promise<number> =>
+			((await cloud.list(`${options.cloudDir}/${RESTORE_DIR}`, true, probeMs)) ?? []).filter(entry => !entry.isDir).length
 
 		const restoreHeld = await check(
 			`P12 a second batch (${RESTORE_DIR}, written on this device) uploads; its cloud purge is held over the guard`,
 			async () => {
+				const written = moment(chain)
+
 				mkdirSync(local(RESTORE_DIR), { recursive: true })
 
 				for (const relPath of RESTORE) {
 					writeFileSync(local(relPath), restoreBytes(relPath))
 				}
 
-				await waitFor(
-					`${RESTORE_DIR} uploaded`,
-					RESUME_TIMEOUT_MS,
-					async () => ((await read()).phase === "idle" && (await cloudRestored()) === RESTORE.length ? true : null),
-					5000
-				).catch(async (error: unknown) => fail(`${errorMessage(error)}: ${String(await cloudRestored())} in the cloud`))
+				let inCloud = 0
+
+				await pairAfter(written, `${RESTORE_DIR} uploaded (${String(RESTORE.length)} files)`, RESUME_TIMEOUT_MS, async current => {
+					inCloud = current.phase === "idle" ? await cloudRestored() : inCloud
+
+					return current.phase === "idle" && inCloud === RESTORE.length ? true : null
+				})
+
+				const purged = moment(chain)
+
 				await cloud.purge(`${options.cloudDir}/${RESTORE_DIR}`)
 
-				const holding = await waitFor(
-					"the pass to hold the second batch",
-					HOLD_TIMEOUT_MS,
-					async () => {
-						const current = await read()
-
-						return current.phase === "idle" && current.issues.heldDeletions >= RESTORE.length ? current : null
-					},
-					5000
-				).catch(async (error: unknown) => fail(`${errorMessage(error)}: ${json((await read()).issues)}`))
+				const holding = await pairAfter(purged, "the pass to hold the second batch", HOLD_TIMEOUT_MS, current =>
+					current.phase === "idle" && current.issues.heldDeletions >= RESTORE.length ? current : null
+				)
 				const list = ok(
 					"heldDeletions",
 					await desktop<DesktopSyncResult<DesktopSyncHeldDeletions>>(
@@ -452,6 +465,8 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 			})
 
 			await check(`P12 the restoring pass puts ${RESTORE_DIR} back in the cloud and the hold clears`, async () => {
+				const restoring = moment(chain)
+
 				// Without the page's restoration, the contract's, so the end state still holds; this check then fails.
 				if (!restored) {
 					const list = ok(
@@ -471,23 +486,21 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 					)
 				}
 
-				const back = await waitFor(
+				let inCloud = 0
+				const back = await pairAfter(
+					restoring,
 					`${RESTORE_DIR} back in the cloud, nothing held`,
 					RESUME_TIMEOUT_MS,
-					async () => {
-						const current = await read()
+					async current => {
+						if (current.phase !== "idle" || current.issues.heldDeletions !== 0) {
+							return null
+						}
 
-						return current.phase === "idle" &&
-							current.issues.heldDeletions === 0 &&
-							(await cloudRestored()) === RESTORE.length &&
-							RESTORE.every(relPath => existsSync(local(relPath)))
-							? current
-							: null
-					},
-					5000
-				).catch(async (error: unknown) =>
-					fail(`${errorMessage(error)}: ${String(await cloudRestored())} in the cloud; ${json((await read()).issues)}`)
-				)
+						inCloud = await cloudRestored()
+
+						return inCloud === RESTORE.length && RESTORE.every(relPath => existsSync(local(relPath))) ? current : null
+					}
+				).catch((error: unknown) => fail(`${errorMessage(error)}; ${String(inCloud)} in the cloud`))
 
 				if (!restored) {
 					fail(`restored, but with the contract's restoration (the page's failed); issues ${json(back.issues)}`)
@@ -498,6 +511,7 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 		}
 
 		await findings.check("P12 disk, cloud and bin byte for byte; no issue left; only these steps in the activity", async () => {
+			const settledFrom = moment(chain)
 			const want = expectedSides()
 			const sides = async (): Promise<string[]> => {
 				const remote = await cloudSnapshot(cloud, options.cloudDir, work)
@@ -512,12 +526,20 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 				]
 			}
 
-			await waitFor(
+			let differing: string[] = []
+
+			await awaitN(
+				chain,
+				settledFrom,
 				"both sides as resolved",
 				LIVE_TIMEOUT_MS,
-				async () => ((await sides()).length === 0 ? true : null),
-				15_000
-			).catch(async (error: unknown) => fail(`${errorMessage(error)}; ${(await sides()).join("; ")}`))
+				async () => {
+					differing = await sides()
+
+					return differing.length === 0 ? true : null
+				},
+				{ pollMs: 15_000, describe: () => differing.join("; ") }
+			)
 
 			const bin = under(await localSnapshot(path.join(pair.localRoot, BIN_DIR)), GAP4_DIR, true)
 			const days = binDays(Date.now())
@@ -536,11 +558,9 @@ export async function runConflictsCheck(chain: Chain, options: ConflictsCheckOpt
 				fail(`bin: ${binned.join("; ")}`)
 			}
 
-			const issues = await waitFor("every issue count at 0", SETUP_TIMEOUT_MS, async () => {
-				const current = await read()
-
-				return Object.values(current.issues).every(count => count === 0) ? current.issues : null
-			})
+			const issues = await pairAfter(settledFrom, "every issue count at 0", SETUP_TIMEOUT_MS, current =>
+				Object.values(current.issues).every(count => count === 0) ? current.issues : null
+			)
 
 			return `${json(issues)}; ${await chain.quietActivity([pair], conflictsAllowed(pair.name), {}, since, new Map([[pair.id, trail]]))}`
 		})
@@ -562,27 +582,36 @@ async function settle(chain: Chain, pairId: string): Promise<string> {
 	const read = async (): Promise<DesktopSyncPair> =>
 		(await chain.syncOverview()).pairs.find(candidate => candidate.id === pairId) ?? fail("the pair is gone")
 	const done: string[] = []
-	const resumedAt = Date.now()
+	const resumed = moment(chain)
+	const resumedAt = resumed.at
+	let last: DesktopSyncPair | null = null
+	const after = <T>(from: Moment, what: string, probe: (current: DesktopSyncPair) => T | null) =>
+		awaitN(
+			chain,
+			from,
+			what,
+			SETUP_TIMEOUT_MS,
+			async () => {
+				last = await read()
+
+				return probe(last)
+			},
+			{ pollMs: 5000, describe: () => (last === null ? "" : `${last.phase}, issues ${json(last.issues)}`) }
+		)
 
 	if ((await read()).paused) {
 		ok("resumePair", await desktop<DesktopSyncResult<null>>(page, `window.desktop.sync.resumePair(${json(pairId)})`))
 		done.push("resumed")
 	}
 
-	const passed = await waitFor(
-		"a pass to finish",
-		SETUP_TIMEOUT_MS,
-		async () => {
-			const current = await read()
-
-			return !current.paused &&
-				current.phase === "idle" &&
-				(done.length === 0 || (current.lastSyncedAt !== null && current.lastSyncedAt >= resumedAt))
-				? current
-				: null
-		},
-		5000
+	const passed = await after(resumed, "a pass to finish", current =>
+		!current.paused &&
+		current.phase === "idle" &&
+		(done.length === 0 || (current.lastSyncedAt !== null && current.lastSyncedAt >= resumedAt))
+			? current
+			: null
 	)
+	const undoing = moment(chain)
 
 	if (passed.issues.heldDeletions > 0) {
 		const list = ok(
@@ -611,16 +640,9 @@ async function settle(chain: Chain, pairId: string): Promise<string> {
 		done.push(`${String(passed.issues.conflicts)} conflict(s) resolved keeping this device's`)
 	}
 
-	const settled = await waitFor(
-		"no conflict and no held deletion",
-		SETUP_TIMEOUT_MS,
-		async () => {
-			const current = await read()
-
-			return current.phase === "idle" && current.issues.conflicts === 0 && current.issues.heldDeletions === 0 ? current : null
-		},
-		5000
-	).catch(async (error: unknown) => fail(`${[...done, errorMessage(error)].join("; ")}: ${json((await read()).issues)}`))
+	const settled = await after(undoing, "no conflict and no held deletion", current =>
+		current.phase === "idle" && current.issues.conflicts === 0 && current.issues.heldDeletions === 0 ? current : null
+	).catch((error: unknown) => fail(`${[...done, errorMessage(error)].join("; ")}`))
 
 	return `${done.join("; ") || "nothing to undo"}; issues ${json(settled.issues)}`
 }

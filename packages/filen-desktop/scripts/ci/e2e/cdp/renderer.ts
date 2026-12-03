@@ -23,7 +23,13 @@ export async function targetsNote(port: number): Promise<string> {
 
 // The first page whose URL starts with `origin` (filendesktop://bundle for 3.x, filen://app for 4.x).
 // The port opens some time after the launch; connectOverCDP does not wait for it, so the endpoint is polled first.
-export async function connectRenderer(port: number, origin: string, timeoutMs: number): Promise<Renderer> {
+// `retried` hears of a connect tried again (for the findings), with what the port listed then.
+export async function connectRenderer(
+	port: number,
+	origin: string,
+	timeoutMs: number,
+	retried: (note: string) => void = note => console.log(note)
+): Promise<Renderer> {
 	const { chromium } = await import("playwright-core")
 
 	await waitFor(
@@ -35,9 +41,9 @@ export async function connectRenderer(port: number, origin: string, timeoutMs: n
 
 	const endpoint = `http://127.0.0.1:${String(port)}`
 	// Connecting takes seconds; one that stalls with the socket open (a target never answering the attach) is dropped
-	// once and tried again, the targets it saw logged.
+	// once and tried again, the targets it saw reported.
 	const browser = await chromium.connectOverCDP(endpoint, { timeout: FIRST_CONNECT_MS }).catch(async (error: unknown) => {
-		console.log(`connectOverCDP stalled (${errorMessage(error).split("\n")[0] ?? ""}); targets: ${await targetsNote(port)}; again`)
+		retried(`connectOverCDP stalled (${errorMessage(error).split("\n")[0] ?? ""}); targets: ${await targetsNote(port)}; tried again`)
 
 		return chromium.connectOverCDP(endpoint, { timeout: timeoutMs })
 	})

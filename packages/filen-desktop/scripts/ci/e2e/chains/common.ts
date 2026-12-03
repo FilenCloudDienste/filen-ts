@@ -8,12 +8,13 @@ import type {
 	DesktopMountsResult,
 	DesktopSyncActivity,
 	DesktopSyncOverview,
+	DesktopSyncPair,
 	DesktopSyncPlan,
 	DesktopSyncResult
 } from "@filen/shared/desktop"
 import type { StringifiedClient } from "@filen/sdk-rs"
 import type { Page } from "playwright-core"
-import { errorMessage, fail, processTable, waitFor } from "../../support.ts"
+import { errorMessage, fail, onTimeout, processTable, waitFor } from "../../support.ts"
 import { PROFILE_ENTRIES } from "../../../../src/main/signOut.ts"
 import { ACTIVITY_PER_PAIR } from "../../../../src/main/sync/activity.ts"
 import type { Target } from "../../targets.ts"
@@ -21,7 +22,8 @@ import { APP_ORIGIN, desktop, desktopCall, signOut, within } from "../app.ts"
 import { listTargets } from "../cdp/inspector.ts"
 import { connectRenderer, type Renderer, targetsNote } from "../cdp/renderer.ts"
 import { openCloud, runDir, type Cloud } from "../cloud.ts"
-import { LOCK_SERVER_TTL_MS, outputMark, outputSince, PASS_LOCK_MAX_HOLD_MS, withinGrantWindow } from "../driveLock.ts"
+import { awaitCloud, type CloudWait, hostWindow } from "../awaitCloud.ts"
+import { editTiming, fileLockLog, HEAVY_WAIT_MS, type LockLog, outputMark, planTiming, textLockLog } from "../driveLock.ts"
 import { createFindings, type Findings } from "../findings.ts"
 import { type Exit, exitWithin, launchDebuggable, type LaunchExtra, type Launched } from "../launch.ts"
 import { type DesktopOs, osFor } from "../os.ts"
@@ -30,6 +32,7 @@ import { type SignIn, signInMode } from "../seed.ts"
 import { type Credentials, harnessSession, type HarnessRemote, mask, secretsOf, takeCredentials } from "../session.ts"
 import { filesHolding, localSnapshot, type Snapshot } from "../snapshot.ts"
 import { noUpdateFeed, runUpdate, START_TIMEOUT_MS, tail, TEST_FEED_ENV, type UpdateHooks, type UpdateOptions } from "../update.ts"
+import { logMark, logSince } from "../updateFaults.ts"
 
 // What the deep chains share: the account (credentials, the handed session, the redacted findings), the run's local and
 // cloud directories, launching and quitting 4.x with its debugging port, reading the window.desktop contract, and the
@@ -39,9 +42,6 @@ export const SETUP_TIMEOUT_MS = 2 * 60 * 1000
 export const QUIET_MS = 30_000
 export const QUIET_MAX_MS = 3 * 60 * 1000
 export const LIVE_TIMEOUT_MS = 2 * 60 * 1000
-// A live edit's upload, which waits for the account's drive-write first: the live window, plus one ordinary batch of
-// another client (PASS_LOCK_MAX_HOLD_MS) and a lease another entry's lost network left for the server's TTL.
-export const LIVE_UPLOAD_MS = LIVE_TIMEOUT_MS + PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS
 export const EXIT_TIMEOUT_MS = 60_000
 const STAGGER_MAX_S = 300
 // What a sign-out deletes and logs (src/main/signOut.ts), the drive idle and the native host running.
@@ -60,8 +60,16 @@ function identity(file: string): { ino: number; birthtimeMs: number } | null {
 
 	return stat === undefined ? null : { ino: stat.ino, birthtimeMs: stat.birthtimeMs }
 }
-// How long a launch may show no page before it counts as started hidden (startMinimized) and a second instance shows it.
+// What a launch decided about its window (main.log, src/main/index.ts), and how long a launch may log neither nor show a
+// page before it counts as started hidden: a build from before the line (an older N-1) is still told by its page.
+export const STARTED_HIDDEN_LOG = "window: started hidden"
+export const SHOWN_AT_START_LOG = "window: shown at start"
 const HIDDEN_PROBE_MS = 30_000
+
+// What a launch's page and main.log show of its window: the page up, a decision logged, or neither yet.
+export function startDecision(pageUp: boolean, log: string): "page" | "hidden" | "shown" | null {
+	return pageUp ? "page" : log.includes(STARTED_HIDDEN_LOG) ? "hidden" : log.includes(SHOWN_AT_START_LOG) ? "shown" : null
+}
 
 // Activity that means the engine moved, created or removed something.
 export const TRANSFER_KINDS = new Set<DesktopSyncActivity["kind"]>([
@@ -142,23 +150,32 @@ export function newestWrite(dir: string): number {
 	return newest
 }
 
-// Until nothing under `dirs` changed for QUIET_MS, at most QUIET_MAX_MS; a failure names what kept changing.
-export async function quiet(dirs: readonly string[]): Promise<void> {
-	const deadline = Date.now() + QUIET_MAX_MS
+export interface QuietTiming {
+	quietMs: number
+	maxMs: number
+	pollMs: number
+}
+
+const QUIET_TIMING: QuietTiming = { quietMs: QUIET_MS, maxMs: QUIET_MAX_MS, pollMs: 5000 }
+
+// Until nothing under `dirs` changed for QUIET_MS, at most QUIET_MAX_MS; a failure names what kept changing. Says
+// nothing of whether a pass ran: a settle before a hard kill. A check of what passes did uses quiet().
+export async function writesSettled(dirs: readonly string[], timing: QuietTiming = QUIET_TIMING): Promise<void> {
+	const deadline = Date.now() + timing.maxMs
 	const writes = new Map<string, number>()
 	let last = fingerprint(dirs)
 	let since = Date.now()
 
-	while (Date.now() - since < QUIET_MS) {
+	while (Date.now() - since < timing.quietMs) {
 		if (Date.now() > deadline) {
 			const named = [...writes].sort((a, b) => b[1] - a[1]).map(([file, polls]) => `${file} (${String(polls)})`)
 
 			fail(
-				`still writing after ${String(QUIET_MAX_MS / 1000)} s; changed in how many 5 s polls: ${named.slice(0, 20).join(", ")}${named.length > 20 ? ` and ${String(named.length - 20)} more` : ""}`
+				`still writing after ${String(timing.maxMs / 1000)} s; changed in how many ${String(timing.pollMs / 1000)} s polls: ${named.slice(0, 20).join(", ")}${named.length > 20 ? ` and ${String(named.length - 20)} more` : ""}`
 			)
 		}
 
-		await sleep(5000)
+		await sleep(timing.pollMs)
 
 		const now = fingerprint(dirs)
 		const changed = changedFiles(last, now)
@@ -174,6 +191,95 @@ export async function quiet(dirs: readonly string[]): Promise<void> {
 	}
 }
 
+// What passes did, settled: first the evidence that N's passes ran (`passesRan`, which fails when they did not), then
+// nothing written under `dirs` for QUIET_MS. Quiet alone passes while a pass still waits for the account's drive-write.
+export async function quiet(dirs: readonly string[], passesRan: () => Promise<unknown>, timing: QuietTiming = QUIET_TIMING): Promise<void> {
+	await passesRan()
+	await writesSettled(dirs, timing)
+}
+
+// Where the chain's app output and the clock stand: a wait on what N does after an action is timed from here.
+export interface Moment {
+	at: number
+	mark: number
+}
+
+export function moment(chain: Pick<Chain, "appOutput">): Moment {
+	return { mark: outputMark(chain.appOutput), at: Date.now() }
+}
+
+// What a pass of N's must bring about after `from` (an edit, a syncNow, an approval): `probe` until it gives a value,
+// `windowMs` from N's latest drive-write grant after `from`, up to the lock's HEAVY_WAIT_MS before any (awaitCloud).
+export async function awaitN<T>(
+	chain: Pick<Chain, "appOutput">,
+	from: Moment,
+	what: string,
+	windowMs: number,
+	probe: CloudWait<T>["probe"],
+	options: { pollMs?: number; describe?: CloudWait<T>["describe"] } = {}
+): Promise<T> {
+	const arrived = await awaitCloud({
+		what,
+		via: { host: fileLockLog(chain.appOutput, from.mark), timing: editTiming(from.at, windowMs) },
+		probe,
+		...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+		...(options.describe === undefined ? {} : { describe: options.describe })
+	})
+
+	return arrived.value
+}
+
+// Every pair of `ids` idle with a pass completed at or after `since` (a launch: lastSyncedAt is the run's own).
+export function firstPassesDone(
+	pairs: readonly Pick<DesktopSyncPair, "id" | "phase" | "lastSyncedAt">[],
+	ids: ReadonlySet<string>,
+	since: number
+): boolean {
+	const mine = pairs.filter(pair => ids.has(pair.id))
+
+	return mine.length === ids.size && mine.every(pair => pair.phase === "idle" && pair.lastSyncedAt !== null && pair.lastSyncedAt >= since)
+}
+
+// N's passes over `ids` after `from` done, read from the contract: every pair idle with a pass completed since then.
+export async function passesAfter(chain: Chain, ids: ReadonlySet<string>, from: Moment, windowMs = SETUP_TIMEOUT_MS): Promise<string> {
+	let last = ""
+
+	await awaitN(
+		chain,
+		from,
+		`every pair's pass after ${new Date(from.at).toISOString()}`,
+		windowMs,
+		async () => {
+			const pairs = (await chain.syncOverview()).pairs.filter(pair => ids.has(pair.id))
+
+			last = pairs.map(pair => `${pair.name}:${pair.phase}@${String(pair.lastSyncedAt)}`).join(", ")
+
+			return firstPassesDone(pairs, ids, from.at) ? true : null
+		},
+		{ describe: () => last }
+	)
+
+	return last
+}
+
+// N's launch listed the cloud, read from main.log when N runs without a debugging port (the updater's relaunch): a
+// drive-write grant at or after `since` (the cache's relist of a launch takes it) and no acquire still running.
+export async function launchListedCloud(target: Pick<Target, "userData">, since: number): Promise<string> {
+	const log = textLockLog(() => logSince(target, { size: 0 }))
+	const arrived = await awaitCloud({
+		what: "N's launch to take drive-write for its listing (main.log)",
+		via: { host: log, timing: editTiming(since, SETUP_TIMEOUT_MS) },
+		probe: () => {
+			const read = log.read()
+			const grant = read.grants().find(at => at >= since)
+
+			return grant !== undefined && !read.waiting() ? grant : null
+		},
+		pollMs: 5000
+	})
+
+	return `N took drive-write ${String(Math.round((arrived.value - since) / 1000))} s after its start`
+}
 // The pids of process lines ("pid path", DesktopOs.appProcesses).
 export function pidsOf(lines: readonly string[]): number[] {
 	return lines.map(line => Number.parseInt(line, 10)).filter(pid => Number.isSafeInteger(pid))
@@ -211,39 +317,34 @@ export async function endLeftovers(
 // How long a pair's plan may answer null (its cloud listing not converged) before that counts as a problem: an answer
 // right after the pair went idle can be a resync in flight.
 export const PLAN_TIMEOUT_MS = 60_000
-// The cache lists the cloud only once N holds the account's drive-write, which another client (another entry on the
-// same account) can hold for minutes: the plan's timeout then runs from N's latest grant (driveLock.ts grantWindow), and
-// an acquire still running keeps it open, up to this long after the first read.
-export const PLAN_LOCK_WAIT_MAX_MS = 300_000
-
 // Reads a pair's plan (`read` gives null until the plan is the one wanted) for `timeoutMs` from the first read or from
-// N's latest drive-write grant after it (`lockOutput`: N's app output since its launch), open while N's acquire still
-// runs, up to `lockCapMs` (driveLock.ts grantWindow). The cache lists the cloud only once N holds drive-write, and each
-// read blocks until that listing converges (up to the host's own 60 s), so a grant can land inside a read that returns
-// past the first deadline: the window is read from N's log after every read, not from whether N waits at that moment.
+// N's latest drive-write grant after it (`lock`: N's lock lines since its launch), open while N's acquire still runs, up
+// to HEAVY_WAIT_MS (driveLock.ts planTiming). The cache lists the cloud only once N holds drive-write, and each read
+// blocks until that listing converges (up to the host's own 60 s), so a grant can land inside a read that returns past
+// the first deadline: the window is read from N's log after every read, not from whether N waits at that moment.
 // The plan, or what N's log says of the lock when the window closed ("" for nothing) and how long it ran.
+// `capMs` is HEAVY_WAIT_MS but in the harness's own tests.
 export async function planWithinGrantWindow<T>(
 	read: () => Promise<T | null>,
-	lockOutput: () => string,
+	lock: LockLog | (() => string),
 	timeoutMs: number,
 	pollMs: number,
-	lockCapMs: number
+	capMs = HEAVY_WAIT_MS
 ): Promise<{ value: T } | { note: string; waitedMs: number }> {
 	const since = Date.now()
-	const got: { value: T | null } = { value: null }
-	const { window } = await withinGrantWindow(
-		lockOutput,
-		{ since, untilGrantMs: timeoutMs, windowMs: timeoutMs, capMs: lockCapMs, minMs: timeoutMs },
-		async () => {
-			got.value = await read()
+	// Output given whole (the harness's own tests): complete, its last line counts.
+	const log =
+		typeof lock === "function"
+			? textLockLog(() => {
+					const text = lock()
 
-			return got.value !== null
-		},
-		pollMs
-	)
+					return text === "" || text.endsWith("\n") ? text : `${text}\n`
+				})
+			: lock
+	const { value, window } = await hostWindow(log, { ...planTiming(since, timeoutMs), capMs }, read, pollMs)
 
-	if (got.value !== null) {
-		return { value: got.value }
+	if (value !== null) {
+		return { value }
 	}
 
 	const waitedMs = Date.now() - since
@@ -268,10 +369,10 @@ export async function planProblem(
 	conflicts: number,
 	timeoutMs = PLAN_TIMEOUT_MS,
 	pollMs = 2000,
-	lockOutput: () => string = () => "",
-	lockCapMs = PLAN_LOCK_WAIT_MAX_MS
+	lock: LockLog | (() => string) = () => "",
+	capMs = HEAVY_WAIT_MS
 ): Promise<string | null> {
-	const read = await planWithinGrantWindow(readPlan, lockOutput, timeoutMs, pollMs, lockCapMs)
+	const read = await planWithinGrantWindow(readPlan, lock, timeoutMs, pollMs, capMs)
 
 	if (!("value" in read)) {
 		return `${pair}: no plan (the cloud side not read${read.note === "" ? "" : `; ${read.note}`})`
@@ -522,8 +623,9 @@ export interface Chain {
 	readonly localDir: string
 	// Chromium's logging and the app's stdout and stderr of every launch.
 	readonly appOutput: string
-	// appOutput's size when the last connect() launched.
+	// appOutput's size and the clock when the last connect() launched.
 	launchMark: number
+	launchedAt: number
 	launched: Launched | null
 	// A command 4.x is started through on the next connect() (the offline spike's group), null for none.
 	launchVia: readonly string[] | null
@@ -614,6 +716,7 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 		localDir,
 		appOutput,
 		launchMark: 0,
+		launchedAt: 0,
 		launched: null,
 		launchVia: null,
 		renderer: null,
@@ -633,7 +736,9 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 			mkdirSync(work, { recursive: true })
 
 			chain.launchMark = outputMark(appOutput)
+			chain.launchedAt = Date.now()
 
+			const startLog = logMark(target)
 			const feed = await noUpdateFeed(target, work)
 			const launched = await launchDebuggable(target, false, appOutput, chain.launchVia ?? undefined, {
 				...extra,
@@ -642,15 +747,26 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 
 			chain.launched = launched
 
-			const pageWithin = (ms: number, what: string) =>
-				waitFor(
-					what,
-					ms,
-					async () =>
-						(await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true ? true : null,
-					1000
-				).catch(() => false)
-			const shown = await pageWithin(HIDDEN_PROBE_MS, "a page or a hidden start")
+			const pageUp = async () => (await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true
+			const decided = await waitFor(
+				"a page or main.log's start decision",
+				HIDDEN_PROBE_MS,
+				async () => {
+					const decision = startDecision(await pageUp(), logSince(target, startLog))
+
+					// Shown at start: its page follows (connectRenderer waits for it), no second instance.
+					return decision === "shown" ? "page" : decision
+				},
+				1000
+			).catch(onTimeout(null))
+			const shown = decided === "page"
+
+			if (decided === null) {
+				findings.info(
+					`${name} launch's window`,
+					`no page and no start decision in main.log within ${String(HIDDEN_PROBE_MS / 1000)} s (a build without the line): counted as started hidden (targets: ${await targetsNote(launched.debugPort)})`
+				)
+			}
 
 			if (!shown) {
 				const exit = await exitWithin(launched, 0)
@@ -673,15 +789,25 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 				secondInstance()
 
 				// Sent once more when no page follows: main.log then tells whether either reached the running instance.
-				if (!(await pageWithin(HIDDEN_PROBE_MS, "a page after the second instance"))) {
-					console.log(
-						`${name}: no page ${String(HIDDEN_PROBE_MS / 1000)} s after the second instance; sending it again (targets: ${await targetsNote(launched.debugPort)})`
+				const paged = await waitFor(
+					"a page after the second instance",
+					HIDDEN_PROBE_MS,
+					async () => ((await pageUp()) ? true : null),
+					1000
+				).catch(onTimeout(false))
+
+				if (!paged) {
+					findings.info(
+						`${name} second instance sent again`,
+						`no page ${String(HIDDEN_PROBE_MS / 1000)} s after the second instance (targets: ${await targetsNote(launched.debugPort)})`
 					)
 					secondInstance()
 				}
 			}
 
-			chain.renderer = await connectRenderer(launched.debugPort, APP_ORIGIN, START_TIMEOUT_MS)
+			chain.renderer = await connectRenderer(launched.debugPort, APP_ORIGIN, START_TIMEOUT_MS, note =>
+				findings.info(`${name} the page connected on a second try`, note)
+			)
 
 			return !shown
 		},
@@ -836,6 +962,7 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 
 		async quietActivity(pairs, allowed, conflicts = {}, since = 0, trails) {
 			const problems: string[] = []
+			const lock = fileLockLog(appOutput, chain.launchMark)
 
 			for (const pair of pairs) {
 				const trail = trails?.get(pair.id)
@@ -875,7 +1002,7 @@ export async function openChain(name: string, options: Pick<UpdateOptions, "targ
 					conflicts[pair.name] ?? 0,
 					PLAN_TIMEOUT_MS,
 					2000,
-					() => outputSince(appOutput, chain.launchMark)
+					lock
 				)
 
 				if (problem !== null) {

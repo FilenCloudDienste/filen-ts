@@ -28,7 +28,7 @@ import {
 import { addPairThroughChooser, pairOf, removePair as removeExtraPair, sha256, syncNow } from "../extraPair.ts"
 import { currentScale, scaleLayout, scaleTree, SCALE_UNSEEDED } from "../scaleTree.ts"
 import { diffSnapshots, localSnapshot, type Snapshot, underAny } from "../snapshot.ts"
-import { BIN_DIR, json, LIVE_TIMEOUT_MS, ok, quiet, type Chain } from "./common.ts"
+import { awaitN, BIN_DIR, json, LIVE_TIMEOUT_MS, type Moment, moment, ok, quiet, type Chain } from "./common.ts"
 
 // Chain P's real-world pairs (plan gap 6), on linux-x64-deb, win-x64-nsis and mac-arm64-dmg only, added on N-1 once the
 // chain's own three pairs converged and removed on N before P11, so the chain's other checks see its three pairs alone.
@@ -70,7 +70,8 @@ export interface RealWorld {
 	// On N-1, signed in, after the chain's own pairs converged and before its baseline.
 	setUp(): Promise<void>
 	// Right after P4's quiet on N's first launch (no debugging port).
-	afterUpdate(): Promise<void>
+	// `passesRan`: the evidence that N's launch ran its passes (common.ts quiet).
+	afterUpdate(passesRan: () => Promise<unknown>): Promise<void>
 	// On N, unlocked, before P11: the timings and the renames, then both pairs removed.
 	onN(): Promise<void>
 	// Cloud paths below the chain's directory that belong to these pairs, for its own snapshots to leave out.
@@ -170,23 +171,27 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 
 	const overviewOf = async (pair: Added): Promise<DesktopSyncPair> => pairOf(chain, pair.id)
 
-	// Until the pair is idle after a pass completed later than `after`, at most `timeoutMs`; null when it was not.
-	const settled = async (pair: Added, after: number, timeoutMs: number): Promise<DesktopSyncPair | null> => {
-		const deadline = Date.now() + timeoutMs
+	// The pair idle after a pass completed later than `after`, `windowMs` from N's latest drive-write after `from`
+	// (awaitN); a timeout names the pair's last state.
+	const settled = async (pair: Added, from: Moment, after: number, windowMs: number): Promise<DesktopSyncPair> => {
+		let last: DesktopSyncPair | null = null
 
-		for (;;) {
-			const found = await overviewOf(pair)
+		return awaitN(
+			chain,
+			from,
+			`${pair.name} idle after a pass completed after ${new Date(after).toISOString()}`,
+			windowMs,
+			async () => {
+				const found = await overviewOf(pair)
 
-			if (found.phase === "idle" && found.lastSyncedAt !== null && found.lastSyncedAt > after && found.review === null) {
-				return found
-			}
+				last = found
 
-			if (Date.now() >= deadline) {
-				return null
-			}
-
-			await new Promise(resolve => setTimeout(resolve, 3000))
-		}
+				return found.phase === "idle" && found.lastSyncedAt !== null && found.lastSyncedAt > after && found.review === null
+					? found
+					: null
+			},
+			{ pollMs: 3000, describe: () => (last === null ? "" : describePair(last)) }
+		)
 	}
 
 	const describePair = (found: DesktopSyncPair) =>
@@ -235,15 +240,13 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 		const pulled = await findings.check(
 			`PS1 ${SCALE_PAIR} (remoteToLocal) pulls the permanent tree and goes idle within 8 min`,
 			async () => {
+				const adding = moment(chain)
 				const pair = await addPair(SCALE_PAIR, "remoteToLocal", await cloud.dirId(dir), added => {
 					state.scale = added
 				})
 				const started = Date.now()
-				const idle = await settled(pair, 0, SCALE_IDLE_MS)
 
-				if (idle === null) {
-					fail(`not idle within 8 min: ${describePair(await overviewOf(pair))}`)
-				}
+				await settled(pair, adding, 0, SCALE_IDLE_MS)
 
 				findings.info("PS1 the scale pull's time to idle on N-1", seconds(Date.now() - started))
 
@@ -380,26 +383,22 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 		}
 
 		await findings.check(`PN1 ${NAMES_PAIR} (twoWay): the first pass, then two more on request (syncNow)`, async () => {
+			const adding = moment(chain)
 			const pair = await addPair(NAMES_PAIR, "twoWay", await cloud.dirId(cloudNames), added => {
 				state.names = added
 			})
 
-			const first = await settled(pair, 0, NAMES_FIRST_PASS_MS)
-
-			if (first === null) {
-				fail(`no first pass within 8 min: ${describePair(await overviewOf(pair))}`)
-			}
-
-			let last = first
+			let last = await settled(pair, adding, 0, NAMES_FIRST_PASS_MS)
 
 			for (const round of [1, 2]) {
 				const before = last.lastSyncedAt ?? 0
+				const asked = moment(chain)
 
 				await syncNow(chain, pair.id)
 
-				last =
-					(await settled(pair, before, LIVE_TIMEOUT_MS)) ??
-					fail(`syncNow ${String(round)} completed no pass within 2 min: ${describePair(await overviewOf(pair))}`)
+				last = await settled(pair, asked, before, LIVE_TIMEOUT_MS).catch((error: unknown) =>
+					fail(`syncNow ${String(round)}: ${errorMessage(error)}`)
+				)
 			}
 
 			return `three passes; issues ${json(last.issues)}`
@@ -608,6 +607,7 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 					before.find(item => !item.isDir && item.path === spelled)?.id ??
 					fail(`${json(spelled)} is not in the cloud before its rename`)
 				const ids = { local: idOf(localRename.from), cloud: idOf(cloudRename.from) }
+				const renamed = moment(chain)
 
 				renameSync(path.join(root, localRename.from), path.join(root, localRename.to))
 				await cloud.moveto(`${cloudNames}/${cloudRename.from}`, `${cloudNames}/${cloudRename.to}`)
@@ -620,16 +620,20 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 				await syncNow(chain, pair.id)
 
 				const started = Date.now()
-				let pending = await renamesPending(root, ids)
+				let pending: string | null = null
 
-				while (pending !== null && Date.now() - started < RENAMES_MS) {
-					await new Promise(resolve => setTimeout(resolve, 5000))
-					pending = await renamesPending(root, ids)
-				}
+				await awaitN(
+					chain,
+					renamed,
+					"the renames and the edit applied on both sides",
+					RENAMES_MS,
+					async () => {
+						pending = await renamesPending(root, ids)
 
-				if (pending !== null) {
-					fail(`after 3 min: ${pending}; the pair: ${describePair(await overviewOf(pair))}`)
-				}
+						return pending === null ? true : null
+					},
+					{ pollMs: 5000, describe: async () => `${pending ?? ""}; the pair: ${describePair(await overviewOf(pair))}` }
+				)
 
 				return `report.txt and notes.md once each, as renamed, with their uuids; the NFD file's edit in its one cloud item, spelled ${editedSpelling} (${seconds(Date.now() - started)})`
 			}
@@ -640,17 +644,16 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 		const before = await overviewOf(pair)
 		// The second file: the first is one of the empty ones.
 		const file = scaleLayout().files[1]?.path ?? fail("the scale tree has no files")
-		const edited = Date.now()
+		const written = moment(chain)
+		const edited = written.at
 
 		writeFileSync(path.join(pair.localRoot, ...file.split("/")), `edited ${String(edited)}\n`)
 
-		const advanced = await settled(pair, Math.max(edited, before.lastSyncedAt ?? 0), EDIT_BOUND_MS)
+		const advanced = await settled(pair, written, Math.max(edited, before.lastSyncedAt ?? 0), EDIT_BOUND_MS).catch(errorMessage)
 
 		findings.info(
 			"PS4 one local edit in the scale tree to an advanced lastSyncedAt",
-			advanced === null
-				? `not within 2 min: ${describePair(await overviewOf(pair))}`
-				: `${seconds((advanced.lastSyncedAt ?? edited) - edited)} (${file})`
+			typeof advanced === "string" ? advanced : `${seconds((advanced.lastSyncedAt ?? edited) - edited)} (${file})`
 		)
 	}
 
@@ -685,7 +688,7 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 			}
 		},
 
-		async afterUpdate() {
+		async afterUpdate(passesRan) {
 			const pair = state.scale
 			const baseline = state.scaleBaseline
 
@@ -694,7 +697,7 @@ export function realWorldFor(chain: Chain, arch: string): RealWorld {
 			}
 
 			await findings.check("PS3 (P4) N's first launch rewrites nothing of the scale tree (identities unchanged)", async () => {
-				await quiet([chain.rootOf(SCALE_PAIR)])
+				await quiet([chain.rootOf(SCALE_PAIR)], passesRan)
 
 				const differences = diffSnapshots(baseline, await chain.snapshotOf(SCALE_PAIR), { identity: true })
 

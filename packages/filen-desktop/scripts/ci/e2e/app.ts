@@ -2,6 +2,7 @@ import path from "node:path"
 import type { DesktopFileProviderResult, DesktopFileProviderState } from "@filen/shared/desktop"
 import type { Page } from "playwright-core"
 import { errorMessage, fail, waitFor } from "../support.ts"
+import type { PageToast } from "./driveLock.ts"
 import type { Findings } from "./findings.ts"
 import { resolveThroughIssues } from "./syncUi.ts"
 
@@ -103,9 +104,12 @@ export async function putOffKeysReminder(page: Page, timeoutMs: number): Promise
 const DISMISS = /^(Remind me later|OK|Not now|Later|Skip|Close|Dismiss|Got it|Cancel)$/i
 const DIALOGS = '[role="dialog"], [role="alertdialog"]'
 
-// Closes every open dialog, recording each distinct one's text as information.
+const CLEAR_ROUNDS = 6
+
+// Closes every open dialog, recording each distinct one's text as information, and so a dismiss that failed (closed
+// with Escape instead) and a dialog still open after every round.
 export async function clearDialogs(page: Page, findings: Findings, seen: Set<string>): Promise<void> {
-	for (let round = 0; round < 6; round++) {
+	for (let round = 0; round < CLEAR_ROUNDS; round++) {
 		const dialog = page.locator(DIALOGS).filter({ visible: true }).last()
 
 		if ((await dialog.count()) === 0) {
@@ -122,12 +126,27 @@ export async function clearDialogs(page: Page, findings: Findings, seen: Set<str
 		const dismiss = dialog.getByRole("button", { name: DISMISS }).first()
 
 		if ((await dismiss.count()) > 0) {
-			await dismiss.click({ timeout: 10_000 }).catch(() => page.keyboard.press("Escape"))
+			await dismiss.click({ timeout: 10_000 }).catch(async (error: unknown) => {
+				findings.info(
+					"dialog over the shell: its dismiss failed, Escape instead",
+					`${text}: ${errorMessage(error).split("\n")[0] ?? ""}`
+				)
+				await page.keyboard.press("Escape")
+			})
 		} else {
 			await page.keyboard.press("Escape")
 		}
 
 		await page.waitForTimeout(500)
+	}
+
+	const left = page.locator(DIALOGS).filter({ visible: true })
+
+	if ((await left.count().catch(() => 0)) > 0) {
+		findings.info(
+			"dialog over the shell still open",
+			`after ${String(CLEAR_ROUNDS)} rounds: ${(await left.last().innerText().catch(errorMessage)).replace(/\s+/g, " ").slice(0, 300)}`
+		)
 	}
 }
 
@@ -237,4 +256,19 @@ export async function unlockThroughScreen(page: Page, pin: string, timeoutMs: nu
 	await field.waitFor({ state: "visible", timeout: timeoutMs })
 	await field.fill(pin)
 	await page.getByRole("button", { name: "Unlock", exact: true }).click({ timeout: 30_000 })
+}
+
+// The page's activity toasts as they stand (sonner's data-type: null while running, then "success" or "error").
+export async function pageToasts(page: Page, timeoutMs: number): Promise<PageToast[]> {
+	return JSON.parse(
+		String(
+			await within(
+				"read the toasts",
+				timeoutMs,
+				page.evaluate(
+					`JSON.stringify([...document.querySelectorAll("[data-sonner-toast]")].map(node => ({ type: node.getAttribute("data-type"), text: node.innerText.replace(/\\s+/g, " ").trim() })))`
+				)
+			)
+		)
+	) as PageToast[]
 }

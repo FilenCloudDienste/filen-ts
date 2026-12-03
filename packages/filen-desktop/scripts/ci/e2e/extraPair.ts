@@ -12,7 +12,7 @@ import type {
 import type { Page } from "playwright-core"
 import { errorMessage, fail, waitFor } from "../support.ts"
 import { desktop, desktopCall, putOffKeysReminder, underReminder } from "./app.ts"
-import { json, ok, type Chain } from "./chains/common.ts"
+import { awaitN, json, type Moment, ok, type Chain } from "./chains/common.ts"
 import { POLL_MS, type Sampler } from "./offlineBlock.ts"
 import { CHOOSER_BUDGET_MS } from "./os.ts"
 
@@ -34,7 +34,7 @@ export interface ExtraPair {
 // failed) while the driver still waits for a dialog fails at once, since no dialog is coming. An ok answer can come
 // before the driver saw its dialog close; the driver's own outcome then decides.
 export async function chooseThrough(
-	chain: Pick<Chain, "page" | "os">,
+	chain: Pick<Chain, "page" | "os"> & Partial<Pick<Chain, "findings">>,
 	dir: string,
 	evidence: string
 ): Promise<Extract<DesktopSyncLocalRootChoice, { status: "ok" }>> {
@@ -43,7 +43,11 @@ export async function chooseThrough(
 		chosen => ({ chosen }),
 		(error: unknown) => ({ error })
 	)
-	const driven = chain.os.chooseDirectory(CHOOSER_TITLE, dir, evidence).then(() => null)
+	const driven = chain.os
+		.chooseDirectory(CHOOSER_TITLE, dir, evidence, text =>
+			chain.findings === undefined ? console.log(text) : chain.findings.info(`the folder chooser for ${path.basename(dir)}`, text)
+		)
+		.then(() => null)
 
 	void driven.catch(() => undefined)
 
@@ -113,7 +117,34 @@ export async function pairOf(chain: Chain, id: string): Promise<DesktopSyncPair>
 	return (await chain.syncOverview()).pairs.find(pair => pair.id === id) ?? fail(`pair ${id} is gone`)
 }
 
-// The pair once `done` holds for it, within `timeoutMs`; a failure names its last state.
+// The pair once `done` holds for it after `from` (an edit, a syncNow, a fault lifted): a pass must bring it about, so
+// `windowMs` from N's latest drive-write grant after `from` (awaitN); a failure names its last state and the lock's.
+export async function awaitPair(
+	chain: Chain,
+	id: string,
+	from: Moment,
+	what: string,
+	windowMs: number,
+	done: (pair: DesktopSyncPair) => boolean
+): Promise<DesktopSyncPair> {
+	let last: DesktopSyncPair | null = null
+
+	return awaitN(
+		chain,
+		from,
+		what,
+		windowMs,
+		async () => {
+			last = await pairOf(chain, id)
+
+			return done(last) ? last : null
+		},
+		{ describe: () => (last === null ? "" : describePair(last)) }
+	)
+}
+
+// The pair once `done` holds for it, within `timeoutMs`; a failure names its last state. For a state no pass of N's
+// waits on (remote events degraded, a halt); what a pass brings about goes through awaitPair.
 export async function waitPair(
 	chain: Chain,
 	id: string,

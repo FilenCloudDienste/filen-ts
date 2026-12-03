@@ -6,9 +6,10 @@ import type { DesktopDragState } from "@filen/shared/desktop"
 import type { Locator } from "playwright-core"
 import { errorMessage, fail, powershellBounded, psQuote, runBounded, startXvfb, waitFor } from "../../support.ts"
 import type { Arch, Platform, Target } from "../../targets.ts"
-import { APP_ORIGIN, clearDialogs, putOffKeysReminder, signOut, within } from "../app.ts"
+import { APP_ORIGIN, clearDialogs, pageToasts, putOffKeysReminder, signOut, within } from "../app.ts"
 import { dragDesktopFor, type DragDesktop } from "../dragDesktop.ts"
-import { PAGE_WRITE_PENDING_MS, type PageToast, pageWriteWait, type PageWriteState } from "../driveLock.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import type { PageToast } from "../driveLock.ts"
 import { type Calibration, dropPoint, gesture, type Point, type Rect, sideBySide, toScreen } from "../dragInput.ts"
 import { seedSession } from "../seed.ts"
 import { diffSnapshots, localSnapshot, type Snapshot, snapshotText } from "../snapshot.ts"
@@ -232,22 +233,11 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 			height: number
 		}
 
-	const pageToasts = async (): Promise<PageToast[]> =>
-		JSON.parse(
-			String(
-				await within(
-					"read the toasts",
-					PAGE_CALL_TIMEOUT_MS,
-					page().evaluate(
-						`JSON.stringify([...document.querySelectorAll("[data-sonner-toast]")].map(node => ({ type: node.getAttribute("data-type"), text: node.innerText.replace(/\\s+/g, " ").trim() })))`
-					)
-				)
-			)
-		) as PageToast[]
+	const toasts = (): Promise<PageToast[]> => pageToasts(page(), PAGE_CALL_TIMEOUT_MS)
 
 	const toastText = async (): Promise<string> =>
-		pageToasts().then(
-			toasts => toasts.map(toast => toast.text).join(" | "),
+		toasts().then(
+			read => read.map(toast => toast.text).join(" | "),
 			(error: unknown) => errorMessage(error)
 		)
 
@@ -909,31 +899,19 @@ export async function runDragOut(options: DragOutOptions): Promise<void> {
 			}
 
 			// The page's SDK takes drive-write for the move, which other clients on the account may hold for minutes: the
-			// wait goes on while the page's toast still shows the move running. Toasts are read before the listing, so a
-			// toast gone by then means the listing already holds whatever the move did.
-			let shown: PageWriteState = { seen: "nothing" }
+			// wait goes on while the page's toast still shows the move running (awaitCloud's page timing).
+			await awaitCloud({
+				what: `${MOVED} in ${DEST} in the cloud`,
+				via: { page: { name: MOVED, since, toasts } },
+				probe: async remainingMs => {
+					const listed = (await cloud.list(cloudDir, true, remainingMs)) ?? []
 
-			await waitFor(
-				`${MOVED} in ${DEST} in the cloud`,
-				PAGE_WRITE_PENDING_MS + CLOUD_POLL_MS,
-				async () => {
-					const toasts = await pageToasts().catch(() => null)
-					const listed = (await cloud.list(cloudDir)) ?? []
-
-					if (listed.some(entry => entry.path === `${DEST}/${MOVED}`) && !listed.some(entry => entry.path === MOVED)) {
-						return true
-					}
-
-					if (toasts !== null) {
-						const wait = pageWriteWait(toasts, MOVED, Date.now() - since, shown)
-
-						shown = "failure" in wait ? fail(wait.failure) : wait.state
-					}
-
-					return null
+					return listed.some(entry => entry.path === `${DEST}/${MOVED}`) && !listed.some(entry => entry.path === MOVED)
+						? true
+						: null
 				},
-				CLOUD_POLL_MS
-			).catch(async (error: unknown) => {
+				pollMs: CLOUD_POLL_MS
+			}).catch(async (error: unknown) => {
 				const record = await recorded().catch(() => null)
 
 				fail(

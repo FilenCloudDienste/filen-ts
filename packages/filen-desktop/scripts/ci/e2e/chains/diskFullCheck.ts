@@ -3,14 +3,14 @@ import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { DesktopSyncActivity, DesktopSyncPair } from "@filen/shared/desktop"
 import { errorCode } from "../../../../src/main/atomicFile.ts"
-import { errorMessage, fail, onTimeout, waitFor } from "../../support.ts"
+import { errorMessage, fail } from "../../support.ts"
 import { desktop } from "../app.ts"
-import { addPairThroughChooser, describePair, pairOf, removePair, sha256, sha256File, type ExtraPair, waitPair } from "../extraPair.ts"
+import { addPairThroughChooser, awaitPair, describePair, pairOf, removePair, sha256, sha256File, type ExtraPair } from "../extraPair.ts"
 import { fixtureTree, seededBytes, treeSnapshot, writeTree } from "../fixtures.ts"
 import { createSampler } from "../offlineBlock.ts"
 import { createSmallVolume, SMALL_VOLUME_MIB, type SmallVolume } from "../smallVolume.ts"
 import { diffSnapshots, localSnapshot } from "../snapshot.ts"
-import type { Chain } from "./common.ts"
+import { awaitN, type Chain, moment } from "./common.ts"
 
 // P13: the local disk full. A remoteToLocal pair in a directory of a small volume of its own (smallVolume.ts), a filler
 // beside the pair that leaves less room than a new cloud file needs, then that file in the cloud:
@@ -178,6 +178,8 @@ export async function runDiskFullCheck(chain: Chain): Promise<void> {
 			writeTree(seed, tree)
 			await cloud.upload(seed, cloudDir)
 			mkdirSync(root, { recursive: true })
+
+			const adding = moment(chain)
 			const { id } = (made.pair = await addPairThroughChooser(chain, {
 				name: PAIR,
 				mode: "remoteToLocal",
@@ -185,8 +187,15 @@ export async function runDiskFullCheck(chain: Chain): Promise<void> {
 				remoteRoot: await cloud.dirId(cloudDir)
 			}))
 
-			await waitPair(chain, id, `${PAIR} to converge`, CONVERGE_MS, found => found.phase === "idle" && found.lastSyncedAt !== null)
-			await waitFor(`${PAIR} to hold the tree`, CONVERGE_MS, async () =>
+			await awaitPair(
+				chain,
+				id,
+				adding,
+				`${PAIR} to converge`,
+				CONVERGE_MS,
+				found => found.phase === "idle" && found.lastSyncedAt !== null
+			)
+			await awaitN(chain, adding, `${PAIR} to hold the tree`, CONVERGE_MS, async () =>
 				diffSnapshots(treeSnapshot(tree), await localSnapshot(root), { identity: false }).length === 0 ? true : null
 			)
 
@@ -221,14 +230,17 @@ export async function runDiskFullCheck(chain: Chain): Promise<void> {
 
 			writeFileSync(local, big)
 
-			const uploaded = Date.now()
+			const asked = moment(chain)
+			const uploaded = asked.at
 
 			await cloud.uploadFile(local, `${cloudDir}/${BIG}`)
 			sampler.reset()
 
-			const halted = await waitPair(
+			// The pass that downloads it lists the cloud first, behind any other client's drive-write.
+			const halted = await awaitPair(
 				chain,
 				extra.id,
+				asked,
 				`${PAIR} to halt on the full disk`,
 				HALT_MS,
 				found => found.halted === "localStorageFull" && found.phase === "error"
@@ -265,19 +277,33 @@ export async function runDiskFullCheck(chain: Chain): Promise<void> {
 		})
 
 		await findings.check("P13 the filler deleted: the file lands byte for byte within 3 min, no syncNow", async () => {
+			const freedAt = moment(chain)
+			const freed = freedAt.at
+
 			rmSync(filler, { force: true })
+			await awaitPair(
+				chain,
+				extra.id,
+				freedAt,
+				`${PAIR} to recover`,
+				RECOVER_MS,
+				found => found.halted === null && found.phase === "idle"
+			)
 
-			const freed = Date.now()
+			let last = ""
 
-			await waitPair(chain, extra.id, `${PAIR} to recover`, RECOVER_MS, found => found.halted === null && found.phase === "idle")
+			await awaitN(
+				chain,
+				freedAt,
+				`${BIG} on disk`,
+				RECOVER_MS,
+				async () => {
+					last = describePair(await pairOf(chain, extra.id))
 
-			const landed = await waitFor(`${BIG} on disk`, Math.max(5000, freed + RECOVER_MS - Date.now()), () =>
-				existsSync(path.join(root, BIG)) && tempFiles(small.root).length === 0 ? true : null
-			).catch(onTimeout(false))
-
-			if (!landed) {
-				fail(`${BIG} not on disk: ${describePair(await pairOf(chain, extra.id))}`)
-			}
+					return existsSync(path.join(root, BIG)) && tempFiles(small.root).length === 0 ? true : null
+				},
+				{ describe: () => last }
+			)
 
 			if (sha256File(path.join(root, BIG)) !== sha256(big)) {
 				fail(`${BIG} differs from the cloud's`)

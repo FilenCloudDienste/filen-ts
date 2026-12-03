@@ -10,6 +10,7 @@ import {
 	driveWriteWaiting,
 	editTiming,
 	grantWindow,
+	HEAVY_WAIT_MS,
 	type LockAnswer,
 	lockAnswerOf,
 	type LockPost,
@@ -19,18 +20,16 @@ import {
 	lockWaitNote,
 	orphanedLease,
 	outputMark,
-	PAGE_WRITE_PENDING_MS,
 	PAGE_WRITE_START_MS,
 	type PageToast,
 	type PageWriteState,
 	pageWriteWait,
 	outputSince,
-	PASS_LOCK_MAX_HOLD_MS,
 	releaseStopped,
 	residualBackoff,
-	withinGrantWindow
+	textLockLog
 } from "../../scripts/ci/e2e/driveLock.ts"
-import { LIVE_TIMEOUT_MS, LIVE_UPLOAD_MS } from "../../scripts/ci/e2e/chains/common.ts"
+import { hostWindow } from "../../scripts/ci/e2e/awaitCloud.ts"
 import {
 	allOffline,
 	allWaiting,
@@ -457,8 +456,7 @@ describe("e2e drive-write in N's log", () => {
 		}
 	})
 
-	it("gives a live upload one foreign batch and an orphaned lease on top of the live window", () => {
-		expect(LIVE_UPLOAD_MS).toBeGreaterThanOrEqual(LIVE_TIMEOUT_MS + PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS)
+	it("caps the harness's own hold past a lapsed lease", () => {
 		expect(DRIVE_LOCK_TIMING.capMs).toBeGreaterThan(LOCK_SERVER_TTL_MS)
 	})
 })
@@ -483,7 +481,7 @@ describe("e2e drive-write grant window", () => {
 		expect(grantWindow(launchGrant, upload(written, 60_000))).toEqual({ end: written + 60_200, grant: written + 200, waiting: false })
 		// The acquire still running keeps the window open to the cap, past the launch grant's 60 s.
 		expect(grantWindow([launchGrant, report].join("\n"), upload(written, 60_000))).toEqual({
-			end: written + DRIVE_LOCK_TIMING.capMs,
+			end: written + HEAVY_WAIT_MS,
 			grant: written + 200,
 			waiting: true
 		})
@@ -503,7 +501,7 @@ describe("e2e drive-write grant window", () => {
 		const downloaded = asked + 64_964
 
 		expect(grantWindow(report, editTiming(asked, 60_000))).toEqual({
-			end: asked + DRIVE_LOCK_TIMING.capMs,
+			end: asked + HEAVY_WAIT_MS,
 			grant: null,
 			waiting: true
 		})
@@ -518,8 +516,8 @@ describe("e2e drive-write grant window", () => {
 	it("fails a P14 edit with no grant within the cap and no acquire running, and counts no grant past the cap", () => {
 		const written = Date.parse("2026-12-02T02:41:18.180Z")
 
-		expect(grantWindow("", upload(written, 60_000))).toEqual({ end: written + DRIVE_LOCK_TIMING.capMs, grant: null, waiting: false })
-		expect(grantWindow(grant(written, DRIVE_LOCK_TIMING.capMs + 1, "151s"), upload(written, 60_000)).grant).toBeNull()
+		expect(grantWindow("", upload(written, 60_000))).toEqual({ end: written + HEAVY_WAIT_MS, grant: null, waiting: false })
+		expect(grantWindow(grant(written, HEAVY_WAIT_MS + 1, "361s"), upload(written, 60_000)).grant).toBeNull()
 		// An F4-sized window from a grant: the upload's own window, not the cap.
 		expect(grantWindow(grant(written, 1000, "1.0s"), upload(written, 5 * 60 * 1000)).end).toBe(written + 1000 + 5 * 60 * 1000)
 	})
@@ -533,11 +531,11 @@ describe("e2e drive-write grant window", () => {
 		expect(grantWindow("", convergeTiming(lifted))).toEqual({ end: lifted + CONVERGE_MS, grant: null, waiting: false })
 		// N's acquire still running at 120 s: open to the lock's cap.
 		expect(grantWindow(report, convergeTiming(lifted))).toEqual({
-			end: lifted + DRIVE_LOCK_TIMING.capMs,
+			end: lifted + HEAVY_WAIT_MS,
 			grant: null,
 			waiting: true
 		})
-		expect(lifted + DRIVE_LOCK_TIMING.capMs).toBeGreaterThan(lifted + 131_000)
+		expect(lifted + HEAVY_WAIT_MS).toBeGreaterThan(lifted + 131_000)
 
 		// Granted at 131 s: 60 s from then.
 		const window = grantWindow([report, nGrant].join("\n"), convergeTiming(lifted))
@@ -553,17 +551,17 @@ describe("e2e drive-write grant window", () => {
 
 		const capped = grantWindow(running(lifted, 35_000, 34_000), convergeTiming(lifted))
 
-		expect(capped.end).toBe(lifted + DRIVE_LOCK_TIMING.capMs)
+		expect(capped.end).toBe(lifted + HEAVY_WAIT_MS)
 		expect(grantNote(capped, lifted)).toBe("no drive-write grant seen, an acquire still running at the lock's cap")
-		// A grant past the cap (three ~65 s holds) does not count: the window had closed at the cap.
-		expect(grantWindow([running(lifted, 35_000, 34_000), grant(lifted, 196_000, "195s")].join("\n"), convergeTiming(lifted))).toEqual({
+		// A grant past the cap does not count: the window had closed at the cap.
+		expect(grantWindow([running(lifted, 35_000, 34_000), grant(lifted, 361_000, "360s")].join("\n"), convergeTiming(lifted))).toEqual({
 			end: lifted + CONVERGE_MS,
 			grant: null,
 			waiting: false
 		})
 	})
 
-	it("stops polling once the window closes, and reads the output only once it could have", async () => {
+	it("stops polling once the window closes, and parses only what the output appended", async () => {
 		let reads = 0
 		const output = () => {
 			reads++
@@ -571,26 +569,21 @@ describe("e2e drive-write grant window", () => {
 			return ""
 		}
 		const since = Date.now()
-		const missed = await withinGrantWindow(
-			output,
-			{ since, untilGrantMs: 40, windowMs: 1000, capMs: 1000 },
-			() => Promise.resolve(false),
-			5
-		)
+		const missed = await hostWindow(textLockLog(output), { since, untilGrantMs: 40, windowMs: 1000, capMs: 1000 }, () => null, 5)
 
-		expect(missed.at).toBeNull()
+		expect(missed.value).toBeNull()
 		expect(missed.window).toEqual({ end: since + 40, grant: null, waiting: false })
 		expect(Date.now()).toBeGreaterThanOrEqual(since + 40)
-		expect(reads).toBeLessThanOrEqual(3)
+		expect(reads).toBeGreaterThan(0)
 
-		const arrived = await withinGrantWindow(
-			() => "",
+		const arrived = await hostWindow(
+			textLockLog(() => ""),
 			{ since: Date.now(), untilGrantMs: 40, windowMs: 1000, capMs: 1000 },
-			() => Promise.resolve(true),
+			() => true,
 			5
 		)
 
-		expect(arrived.at).not.toBeNull()
+		expect(arrived.value).toBe(true)
 	})
 })
 
@@ -609,8 +602,8 @@ describe("a page write waiting for drive-write", () => {
 	it("keeps waiting while the move runs, past the start deadline, up to the lock's holds", () => {
 		expect(pageWriteWait([running], NAME, 5000, { seen: "nothing" })).toEqual({ state: shown })
 		expect(pageWriteWait([running], NAME, 3 * PAGE_WRITE_START_MS, shown)).toEqual({ state: shown })
-		expect(PAGE_WRITE_PENDING_MS).toBe(6 * 60 * 1000)
-		expect(pageWriteWait([running], NAME, PAGE_WRITE_PENDING_MS, shown)).toEqual({
+		expect(HEAVY_WAIT_MS).toBe(6 * 60 * 1000)
+		expect(pageWriteWait([running], NAME, HEAVY_WAIT_MS, shown)).toEqual({
 			failure: `still pending after 360 s ("${running.text}"), longer than the drive lock is held for`
 		})
 	})
@@ -632,7 +625,7 @@ describe("a page write waiting for drive-write", () => {
 
 		expect(pageWriteWait([{ type: "success", text: done.text }], NAME, 30_000, shown)).toEqual({ state: done })
 		expect(pageWriteWait([], NAME, 2 * PAGE_WRITE_START_MS, done)).toEqual({ state: done })
-		expect(pageWriteWait([], NAME, PAGE_WRITE_PENDING_MS, done)).toEqual({
+		expect(pageWriteWait([], NAME, HEAVY_WAIT_MS, done)).toEqual({
 			failure: `"${done.text}", but the write had not landed 360 s after the start`
 		})
 	})

@@ -21,7 +21,7 @@ import { addLegacyPair } from "../legacyApp.ts"
 import type { Findings } from "../findings.ts"
 import { diffSnapshots, localSnapshot, type Snapshot } from "../snapshot.ts"
 import { approveHeldThroughIssues, findingText, removeThroughNotice, startReviewThroughCard, syncText } from "../syncUi.ts"
-import { json, LIVE_TIMEOUT_MS, ok, SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
+import { awaitN, json, LIVE_TIMEOUT_MS, moment, ok, SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
 
 // Chain L's pairs that N's first run does not start on its own (proving C2 and C4):
 //   L16  review card         a file uploaded into e2e-l2c's cloud directory while 3.x is closed: a local-to-cloud pair
@@ -331,6 +331,7 @@ export function legacyHolds(chain: Chain, findings: Findings = chain.findings) {
 				const started = await findings.check(
 					`L16 ${name}'s review card: title, finding, its changes in one Show changes click; Start syncing (C4)`,
 					async () => {
+						const asked = moment(chain)
 						const { value, putOff } = await underReminder(page(), () =>
 							startReviewThroughCard(
 								page(),
@@ -343,18 +344,23 @@ export function legacyHolds(chain: Chain, findings: Findings = chain.findings) {
 								SETUP_TIMEOUT_MS
 							)
 						)
-						const running = await waitFor(
+						let last = ""
+						const running = await awaitN(
+							chain,
+							asked,
 							"the pair to run and its pass to hold the deletion",
 							SETUP_TIMEOUT_MS,
 							async () => {
 								const current = await read()
 
+								last = json(current)
+
 								return !current.paused && current.review === null && current.issues.heldDeletions === want.heldDeletions
 									? current
 									: null
 							},
-							5000
-						).catch(async (error: unknown) => fail(`${errorMessage(error)}: ${json(await read())}`))
+							{ pollMs: 5000, describe: () => last }
+						)
 
 						return `${value}; running, issues ${json(running.issues)}${putOff > 0 ? `; the reminder put off ${String(putOff)} time(s)` : ""}`
 					}
@@ -364,13 +370,23 @@ export function legacyHolds(chain: Chain, findings: Findings = chain.findings) {
 					await findings.check(
 						`L16 the held deletion approved through the Issues tab: gone from the cloud, the disk as it was`,
 						async () => {
+							const approving = moment(chain)
+
 							await underReminder(page(), () => approveHeldThroughIssues(page(), name, false, SETUP_TIMEOUT_MS))
-							await waitFor("the file to leave the cloud", LIVE_TIMEOUT_MS, async () =>
-								(await cloud.list(`${cloudDir}/${name}`, false))?.some(entry => entry.path === CLOSED_UPLOAD.path) === false
-									? true
-									: null
+							await awaitN(
+								chain,
+								approving,
+								"the file to leave the cloud",
+								LIVE_TIMEOUT_MS,
+								async remainingMs =>
+									(await cloud.list(`${cloudDir}/${name}`, false, remainingMs))?.some(
+										entry => entry.path === CLOSED_UPLOAD.path
+									) === false
+										? true
+										: null,
+								{ pollMs: 5000 }
 							)
-							await waitFor("no held deletion counted", SETUP_TIMEOUT_MS, async () =>
+							await awaitN(chain, approving, "no held deletion counted", SETUP_TIMEOUT_MS, async () =>
 								(await read()).issues.heldDeletions === 0 ? true : null
 							)
 

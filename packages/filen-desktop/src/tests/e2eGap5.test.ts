@@ -19,7 +19,6 @@ import {
 import {
 	allIdle,
 	firstNewTunnel,
-	firstPassesDone,
 	listingRetried,
 	proxyLaunch,
 	sdkSocket,
@@ -28,6 +27,7 @@ import {
 } from "../../scripts/ci/e2e/chains/proxyCheck.ts"
 import { noTempBetweenPasses, type QuietProbe, tempFiles } from "../../scripts/ci/e2e/chains/diskFullCheck.ts"
 import { gap5Checks } from "../../scripts/ci/e2e/chains/previous.ts"
+import { firstPassesDone } from "../../scripts/ci/e2e/chains/common.ts"
 import { MAX_LOGINS_PER_RUN, plan, type PlanInput, QUOTA_ENTRY, SESSION_SLOTS, STEP_MINUTES } from "../../scripts/ci/e2ePlan.ts"
 import { LEASE_MS, leaseName, leaseStart, leaseState } from "../../scripts/ci/e2e/quotaLease.ts"
 

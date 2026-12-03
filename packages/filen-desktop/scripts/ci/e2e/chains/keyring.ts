@@ -4,11 +4,11 @@ import path from "node:path"
 import type { DesktopLockStatus, DesktopPrefs } from "@filen/shared/desktop"
 import { LEGACY_KEYS } from "../../../../src/main/legacyData.ts"
 import { LEGACY_VERSION } from "../../legacy.ts"
-import { errorMessage, fail, startXvfb, waitFor } from "../../support.ts"
+import { errorMessage, fail, onTimeout, startXvfb, waitFor } from "../../support.ts"
 import { detached, type Target } from "../../targets.ts"
 import { APP_ORIGIN, desktop, sessionStatus, unlockThroughScreen } from "../app.ts"
 import { listTargets } from "../cdp/inspector.ts"
-import { connectRenderer, type Renderer } from "../cdp/renderer.ts"
+import { connectRenderer, type Renderer, targetsNote } from "../cdp/renderer.ts"
 import { createFindings } from "../findings.ts"
 import {
 	backdateImport,
@@ -34,7 +34,18 @@ import { redactor } from "../redact.ts"
 import { mask } from "../session.ts"
 import { filesHolding } from "../snapshot.ts"
 import { installFrom, legacyInstaller, sameVersion, START_TIMEOUT_MS, tail } from "../update.ts"
-import { budgetWatchdog, endLeftovers, EXIT_TIMEOUT_MS, inventory, json, pidsOf, quiet, readJson, SETUP_TIMEOUT_MS } from "./common.ts"
+import {
+	budgetWatchdog,
+	endLeftovers,
+	EXIT_TIMEOUT_MS,
+	inventory,
+	json,
+	pidsOf,
+	readJson,
+	SETUP_TIMEOUT_MS,
+	startDecision,
+	writesSettled
+} from "./common.ts"
 
 // Chain K (gap 2, proving fix B1 in src/main/migration.ts, sessionVault.ts and appLock.ts): the 3.x import when the
 // keyring is missing, locked or comes back, on Linux deb with no sign-in at all. 3.0.55 is installed and given a
@@ -146,12 +157,28 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 		const offset = logSize()
 		const extra = { env: active.env }
 		const launched = await launchDebuggable(target, false, appOutput, block.via ?? undefined, extra)
-		const shown = await waitFor(
-			"a page or a hidden start",
+		const sinceLaunch = () => (existsSync(mainLog) ? readFileSync(mainLog).subarray(offset).toString("utf8") : "")
+		const decided = await waitFor(
+			"a page or main.log's start decision",
 			HIDDEN_PROBE_MS,
-			async () => ((await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true ? true : null),
+			async () => {
+				const decision = startDecision(
+					(await listTargets(launched.debugPort))?.some(item => item.url.startsWith(APP_ORIGIN)) === true,
+					sinceLaunch()
+				)
+
+				return decision === "shown" ? "page" : decision
+			},
 			1000
-		).catch(() => false)
+		).catch(onTimeout(null))
+		const shown = decided === "page"
+
+		if (decided === null) {
+			findings.info(
+				`keyring ${label}'s window`,
+				`no page and no start decision in main.log within ${String(HIDDEN_PROBE_MS / 1000)} s: counted as started hidden (targets: ${await targetsNote(launched.debugPort)})`
+			)
+		}
 
 		if (!shown) {
 			const exit = await exitWithin(launched, 0)
@@ -178,7 +205,9 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 		const launch: Launch = {
 			label,
 			launched,
-			renderer: await connectRenderer(launched.debugPort, APP_ORIGIN, START_TIMEOUT_MS),
+			renderer: await connectRenderer(launched.debugPort, APP_ORIGIN, START_TIMEOUT_MS, note =>
+				findings.info(`keyring ${label}: the page connected on a second try`, note)
+			),
 			hidden: !shown,
 			log,
 			seen: () => cipherSeen(log())
@@ -305,7 +334,9 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 			let written: string[]
 
 			try {
-				const renderer = await connectRenderer(launched.debugPort, LEGACY_ORIGIN, START_TIMEOUT_MS)
+				const renderer = await connectRenderer(launched.debugPort, LEGACY_ORIGIN, START_TIMEOUT_MS, note =>
+					findings.info("keyring 3.0.55: the page connected on a second try", note)
+				)
 
 				try {
 					written = await seedKeyringLegacy(renderer.page, seed, START_TIMEOUT_MS)
@@ -326,7 +357,7 @@ export async function runKeyring({ target, nextDir, nextVersion, work, artifacts
 			const lingering = await endLeftovers(
 				os,
 				target,
-				() => quiet([userData("Local Storage"), userData("IndexedDB")]),
+				() => writesSettled([userData("Local Storage"), userData("IndexedDB")]),
 				EXIT_TIMEOUT_MS
 			)
 

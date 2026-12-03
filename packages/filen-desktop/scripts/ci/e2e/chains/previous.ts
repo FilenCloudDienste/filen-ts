@@ -42,16 +42,19 @@ import { fixtureTree, PREVIOUS_DELTAS, PREVIOUS_PAIRS, treeSnapshot, writeTree }
 import { chooseThrough } from "../extraPair.ts"
 import { cloudSnapshot, diffSnapshots, localSnapshot, snapshotText, type Snapshot } from "../snapshot.ts"
 import { START_TIMEOUT_MS, tail, TEST_UPDATE_INSTALL_ENV, type UpdateOptions } from "../update.ts"
-import { logMark } from "../updateFaults.ts"
+import { logMark, logSince } from "../updateFaults.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import { editTiming, textLockLog } from "../driveLock.ts"
 import {
+	awaitN,
 	inventory,
 	json,
+	launchListedCloud,
 	LIVE_TIMEOUT_MS,
-	newestWrite,
+	moment,
 	ok,
 	openChain,
 	quiet,
-	QUIET_MAX_MS,
 	readJson,
 	SETUP_TIMEOUT_MS,
 	type SignOutWitness
@@ -337,6 +340,8 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 			}
 
 			const pairs: PairState[] = []
+			// Before the first pair: the convergence below is timed from N-1's drive-write grants after it.
+			const pairsAdded = moment(chain)
 
 			for (const pair of PREVIOUS_PAIRS) {
 				await findings.must(`add pair ${pair.name} (${pair.mode}) through the native folder chooser`, async () => {
@@ -366,11 +371,17 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 			state.pairs = pairs
 
 			await findings.must("every pair finished its first pass and both sides hold the tree", async () => {
-				await waitFor(
+				let last = ""
+
+				await awaitN(
+					chain,
+					pairsAdded,
 					"the pairs to converge",
 					CONVERGE_TIMEOUT_MS,
 					async () => {
 						const overview = await syncOverview()
+
+						last = overview.pairs.map(found => `${found.name}:${found.phase}@${String(found.lastSyncedAt)}`).join(", ")
 						const settled = pairs.every(pair => {
 							const found = overview.pairs.find(candidate => candidate.id === pair.id)
 
@@ -397,7 +408,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 
 						return true
 					},
-					15_000
+					{ pollMs: 15_000, describe: () => last }
 				)
 
 				return "converged"
@@ -488,11 +499,11 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 
 		// N as the updater relaunched it, without a debugging port: observed from outside only.
 		await findings.check("P4 N's first launch neither transfers nor rewrites anything (disk and cloud)", async () => {
-			// N's engine has opened its baseline (it writes on open) before its quiet counts as passes having run.
-			await waitFor("N's sync engine to open its baseline", QUIET_MAX_MS, () =>
-				newestWrite(userData("sync-engine")) > relaunchedAt ? true : null
+			// Quiet counts only once N's launch listed the cloud (a drive-write grant in main.log after its start): a pass
+			// waiting for another client's hold writes nothing either.
+			await quiet([...PREVIOUS_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")], () =>
+				launchListedCloud(target, relaunchedAt)
 			)
-			await quiet([...PREVIOUS_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")])
 
 			const differences: string[] = []
 
@@ -522,7 +533,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 			return "every file's bytes and identity unchanged on both sides"
 		})
 
-		await realWorld.afterUpdate()
+		await realWorld.afterUpdate(() => launchListedCloud(target, relaunchedAt))
 
 		await findings.check("P2 session vault kept, in secure storage", () => {
 			const vault = userData("session.vault")
@@ -600,11 +611,22 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 			})
 
 			await findings.check("P4 the same pairs, idle, nothing held or in review", async () => {
-				const overview = await waitFor("the pairs to be idle", SETUP_TIMEOUT_MS, async () => {
-					const read = await syncOverview()
+				let last = ""
+				// From N's relaunch with its debugging port: a pair waiting for the cloud is not idle yet.
+				const overview = await awaitN(
+					chain,
+					{ at: chain.launchedAt, mark: chain.launchMark },
+					"the pairs to be idle",
+					SETUP_TIMEOUT_MS,
+					async () => {
+						const read = await syncOverview()
 
-					return pairs.every(pair => read.pairs.find(candidate => candidate.id === pair.id)?.phase === "idle") ? read : null
-				})
+						last = read.pairs.map(found => `${found.name}:${found.phase}`).join(", ")
+
+						return pairs.every(pair => read.pairs.find(candidate => candidate.id === pair.id)?.phase === "idle") ? read : null
+					},
+					{ describe: () => last }
+				)
 				const problems = pairs.flatMap(pair => {
 					const found = overview.pairs.find(candidate => candidate.id === pair.id)
 
@@ -859,19 +881,25 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 						const expected = busyStaged ?? fail("P18's busy files were not staged")
 						const waitStarted = Date.now()
 						let missingFirst: number | null = null
-						const local = await waitFor(
-							`${P18_BUSY_PAIR} to hold P18's busy files`,
-							BUSY_PULLED_TIMEOUT_MS,
-							async () => {
-								const snapshot = await snapshotOf(P18_BUSY_PAIR)
-								const missing = busyMissing(expected, snapshot).length
-
-								missingFirst ??= missing
-
-								return missing === 0 ? snapshot : null
+						let missingLast = 0
+						// N-1 runs from its update launch: its lock lines are in main.log since the launch.
+						const { value: local } = await awaitCloud({
+							what: `${P18_BUSY_PAIR} to hold P18's busy files`,
+							via: {
+								host: textLockLog(() => logSince(target, mark)),
+								timing: editTiming(waitStarted, BUSY_PULLED_TIMEOUT_MS)
 							},
-							5000
-						)
+							probe: async () => {
+								const snapshot = await snapshotOf(P18_BUSY_PAIR)
+
+								missingLast = busyMissing(expected, snapshot).length
+								missingFirst ??= missingLast
+
+								return missingLast === 0 ? snapshot : null
+							},
+							pollMs: 5000,
+							describe: () => `${String(missingLast)} busy files missing`
+						})
 
 						// Whether the engine reports the pair idle before its last download lands.
 						findings.info(

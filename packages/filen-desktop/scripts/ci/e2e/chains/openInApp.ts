@@ -8,13 +8,26 @@ import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
 import { JOURNAL_FILE, openCopiesRoot, TEMP_SESSION_NAME } from "../../../../src/shared/tempLayout.ts"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import type { Arch, Target } from "../../targets.ts"
-import { APP_ORIGIN, clearDialogs, desktop, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
+import { APP_ORIGIN, clearDialogs, desktop, pageToasts, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
 import type { CloudEntry } from "../cloud.ts"
 import type { MessageBoxButton } from "../os.ts"
 import { appPids, offlineBlockFor, relaunchThrough, startThrough } from "../offlineBlock.ts"
 import { seedSession } from "../seed.ts"
 import { installFrom, START_TIMEOUT_MS, tail } from "../update.ts"
-import { budgetWatchdog, inventory, json, LIVE_UPLOAD_MS, openChain, pidsOf, readJson, SETUP_TIMEOUT_MS } from "./common.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import {
+	awaitN,
+	budgetWatchdog,
+	inventory,
+	json,
+	LIVE_TIMEOUT_MS,
+	type Moment,
+	moment,
+	openChain,
+	pidsOf,
+	readJson,
+	SETUP_TIMEOUT_MS
+} from "./common.ts"
 
 // Chain O: a drive file opened in its default app from the packaged app N, its saves followed back to Filen. N is
 // installed on its own (no update) and seeded with the run's handed session (no login); the file is seeded in the cloud
@@ -153,9 +166,12 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 	const entry = (): JournalEntry | null => journal().find(item => item.id === entryId) ?? null
 
-	// Until the copy's entry is in `state` (and, for an ask, of `kind`); fails with the entry as it was.
+	// Until the copy's entry is in `state` (and, for an ask, of `kind`), STATE_TIMEOUT_MS from N's latest drive-write
+	// after the call (a state a cloud read or write follows); fails with the entry as it was.
 	const entryIn = async (state: string, kind?: DesktopOpenAttention["kind"]): Promise<JournalEntry> =>
-		waitFor(
+		awaitN(
+			chain,
+			moment(chain),
 			`the copy's journal entry to be ${state}${kind === undefined ? "" : ` (${kind})`}`,
 			STATE_TIMEOUT_MS,
 			() => {
@@ -163,8 +179,8 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 				return current?.state === state && (kind === undefined || current.attention?.kind === kind) ? current : null
 			},
-			POLL_MS
-		).catch((error: unknown) => fail(`${errorMessage(error)}; it is ${json(entry())}`))
+			{ pollMs: POLL_MS, describe: () => `the entry: ${json(entry())}` }
+		)
 
 	// The way an app saves safely: the new bytes beside the copy, renamed over it.
 	const save = (text: string) => {
@@ -174,20 +190,37 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 		renameSync(temp, copy)
 	}
 
-	const listed = async (): Promise<CloudEntry[]> => (await cloud.list(cloudDir, false)) ?? fail(`${cloudDir} is not in the cloud`)
+	const listed = async (probeMs?: number): Promise<CloudEntry[]> =>
+		(await cloud.list(cloudDir, false, probeMs)) ?? fail(`${cloudDir} is not in the cloud`)
 
-	const read = async (name: string): Promise<string | null> =>
-		(await cloud.cat(`${cloudDir}/${name}`).catch(() => null))?.toString("utf8") ?? null
+	// The cloud file's text, null while it is not listed; an rclone failure throws (awaitCloud records it).
+	const read = async (name: string, probeMs?: number): Promise<string | null> =>
+		(await listed(probeMs)).some(item => item.path === name && !item.isDir)
+			? (await cloud.cat(`${cloudDir}/${name}`, probeMs)).toString("utf8")
+			: null
 
-	// Until the cloud file `name` holds `text`.
-	const lands = async (name: string, text: string, timeoutMs = LIVE_UPLOAD_MS): Promise<void> => {
-		await waitFor(
+	// What open-in-app logged in main.log lately, for a failure.
+	const openLog = () =>
+		tail(chain.userData("logs", "main.log"), 20_000)
+			.split("\n")
+			.filter(line => line.includes("open-in-app:"))
+			.slice(-5)
+			.join(" | ")
+
+	// Until the cloud file `name` holds `text`: the host's upload of a save, LIVE_TIMEOUT_MS from N's latest drive-write
+	// after `from` (awaitN).
+	const lands = async (name: string, text: string, from: Moment = moment(chain)): Promise<void> => {
+		await awaitN(
+			chain,
+			from,
 			`${name} in the cloud to hold the save`,
-			timeoutMs,
-			async () => ((await read(name)) === text ? true : null),
-			3000
-		).catch(async (error: unknown) =>
-			fail(`${errorMessage(error)}; the directory: ${(await listed().catch(() => [])).map(item => item.path).join(", ")}`)
+			LIVE_TIMEOUT_MS,
+			async remainingMs => ((await read(name, remainingMs)) === text ? true : null),
+			{
+				pollMs: 3000,
+				describe: async () =>
+					`the directory: ${(await listed().catch(() => [])).map(item => item.path).join(", ")}; the entry: ${json(entry())}; main.log: ${openLog() || "no open-in-app line"}`
+			}
 		)
 	}
 
@@ -199,7 +232,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 		const names: string[] = []
 
 		for (const item of await listed()) {
-			if (!item.isDir && (await read(item.path)) === text) {
+			if (!item.isDir && (await cloud.cat(`${cloudDir}/${item.path}`)).toString("utf8") === text) {
 				names.push(item.path)
 			}
 		}
@@ -583,21 +616,23 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 					.waitFor({ state: "visible", timeout: 60_000 })
 			}
 
+			const since = Date.now()
+
 			await picker.getByRole("button", { name: UPLOAD_HERE, exact: true }).click({ timeout: 30_000 })
 
+			// The page's own upload (its wasm SDK): timed by its toast, which runs while it waits for drive-write.
 			const names = new Set(before.map(item => item.path))
-			const added = await waitFor(
-				"the uploaded file",
-				LIVE_UPLOAD_MS,
-				async () => {
+			const { value: added } = await awaitCloud({
+				what: "the uploaded file",
+				via: { page: { name: attentionName, since, toasts: () => pageToasts(page(), PAGE_CALL_TIMEOUT_MS) } },
+				probe: async () => {
 					const fresh = (await holding(text)).filter(name => !names.has(name))
 
 					return fresh.length > 0 ? fresh : null
 				},
-				3000
-			).catch(async (error: unknown) =>
-				fail(`${errorMessage(error)}; the directory: ${(await listed()).map(item => item.path).join(", ")}`)
-			)
+				pollMs: 3000,
+				describe: async () => `the directory: ${(await listed().catch(() => [])).map(item => item.path).join(", ")}`
+			})
 
 			if (added.length !== 1 || added[0] !== attentionName) {
 				fail(`uploaded as ${added.join(", ")}, not ${attentionName}`)

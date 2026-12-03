@@ -355,6 +355,7 @@ describe("e2e scale pair", () => {
 			cloudDir: "run/entry/previous",
 			work,
 			artifacts,
+			appOutput: path.join(work, "app-output.log"),
 			page: () => page,
 			os: { chooseDirectory: () => Promise.resolve(), screenDump: () => Promise.resolve() },
 			rootOf: (name: string) => path.join(work, name),
@@ -404,7 +405,7 @@ describe("e2e scale pair", () => {
 		expect(removals()).toHaveLength(1)
 		expect(calls.some(call => call.includes('"remoteRoot":"generation-uuid"'))).toBe(true)
 
-		await realWorld.afterUpdate()
+		await realWorld.afterUpdate(() => Promise.resolve())
 		await realWorld.onN()
 
 		expect(() => {

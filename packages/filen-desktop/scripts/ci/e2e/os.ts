@@ -43,8 +43,9 @@ export interface DesktopOs {
 	readonly legacyDriveLive: boolean
 	// Once per chain, before anything launches (crash dump registration, say).
 	prepare(): Promise<void>
-	// Answers the app's open-directory dialog titled `title` with `dir`; evidence files start with `evidence`.
-	chooseDirectory(title: string, dir: string, evidence: string): Promise<void>
+	// Answers the app's open-directory dialog titled `title` with `dir`; evidence files start with `evidence`. `note`
+	// hears what the driver did besides (a prompt it ended, a retry), for the findings.
+	chooseDirectory(title: string, dir: string, evidence: string, note?: (text: string) => void): Promise<void>
 	// Where a configured drive is reached: its mount point, or the root of its letter.
 	driveRoot(drive: DriveLocation): string | null
 	// What is mounted at a drive root (a file system name), or null.

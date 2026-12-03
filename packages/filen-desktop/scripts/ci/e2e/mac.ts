@@ -20,6 +20,10 @@ export const PANEL_WAIT_S = 30
 export const MAC_CHOOSER_TIMEOUT_MS = (PANEL_WAIT_S + 60) * 1000
 // The chooser's error when no panel came up on the app's windows (the script names the wait after it).
 const NO_PANEL = "no open panel on Filen's windows within"
+// An administrator prompt takes the keys the chooser types: 3.0.47's network drive (chain older, earlier in the same
+// job) leaves @vscode/sudo-prompt's applet ("<name> Password Prompt") waiting on SecurityAgent's dialog
+// (chains/older.ts FUSE_T_PROMPT_ISSUE). Both are ended, as chain D's uncover does.
+const PROMPT_APPLETS = `tell application "System Events" to get unix id of every process whose name ends with " Password Prompt"`
 const REPORTS = path.join(os.homedir(), "Library", "Logs", "DiagnosticReports")
 
 // Answers the open panel of process "Filen" (a sheet on its window, or a window of its own): Go to Folder
@@ -241,7 +245,13 @@ export const macOs: DesktopOs = {
 		)
 	},
 
-	async chooseDirectory(_title, dir, evidence) {
+	async chooseDirectory(_title, dir, evidence, note = text => console.log(text)) {
+		const cleared = await endAdminPrompts()
+
+		if (cleared !== null) {
+			note(cleared)
+		}
+
 		for (let attempt = 1; ; attempt++) {
 			const result = await runBounded("osascript", ["-", dir, String(PANEL_WAIT_S)], MAC_CHOOSER_TIMEOUT_MS, { input: CHOOSER })
 
@@ -264,7 +274,7 @@ export const macOs: DesktopOs = {
 			}
 
 			if (chooserRetries(attempt, result.timedOut, why)) {
-				console.log(`the open panel: ${why}; waiting for it once more (see ${path.basename(shot)})`)
+				note(`the open panel: ${why}; waited for it once more (see ${path.basename(shot)})`)
 
 				continue
 			}
@@ -384,4 +394,26 @@ export const macOs: DesktopOs = {
 	forceKill: posixForceKill,
 
 	legacyDrive: posixLegacyDrive
+}
+
+// Ends a pending administrator prompt (PROMPT_APPLETS): what it ended, or null when none was there.
+async function endAdminPrompts(): Promise<string | null> {
+	const pidsIn = (text: string) =>
+		text
+			.split(/[,\n]/)
+			.map(pid => Number.parseInt(pid.trim(), 10))
+			.filter(pid => Number.isSafeInteger(pid) && pid > 0)
+	const applets = pidsIn((await runBounded("osascript", ["-e", PROMPT_APPLETS], TOOL_TIMEOUT_MS)).stdout)
+
+	if (applets.length === 0) {
+		return null
+	}
+
+	const ended = [...applets, ...pidsIn((await runBounded("pgrep", ["-x", "SecurityAgent"], TOOL_TIMEOUT_MS)).stdout)]
+
+	for (const pid of ended) {
+		await runBounded("kill", ["-9", String(pid)], TOOL_TIMEOUT_MS)
+	}
+
+	return `ended an administrator prompt before the chooser (pids ${ended.join(", ")})`
 }

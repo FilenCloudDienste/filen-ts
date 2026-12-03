@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { closeSync, openSync, readSync, statSync } from "node:fs"
+import { StringDecoder } from "node:string_decoder"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type } from "arktype"
 import { errorMessage, fail } from "../support.ts"
@@ -33,6 +34,10 @@ export const DRIVE_LOCK_TIMING: DriveLockTiming = { pollMs: 2000, acquireMs: 120
 export const LOCK_SERVER_TTL_MS = 60_000
 // The longest batch another client's sync pass holds drive-write for before it yields (sdk-rs PASS_LOCK_MAX_HOLD).
 export const PASS_LOCK_MAX_HOLD_MS = 90_000
+// The one bound on waiting for another client's drive-write, for every lock-aware wait: three chained passes' holds,
+// a lease a lost network left for the server's TTL, and a margin. The lock has no queue, so a wait is a chain of
+// holds bounded by time, not by a number of holders.
+export const HEAVY_WAIT_MS = 3 * PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS + 30_000
 
 export type LockType = "acquire" | "refresh" | "release"
 
@@ -187,6 +192,26 @@ export async function acquireDriveLock(
 	}
 }
 
+// Who holds drive-write now, for a timeout on a client that logs no lock lines (3.x): one acquire, released at once
+// when it got it. Never throws.
+export async function driveWriteProbe(post: LockPost): Promise<string> {
+	const uuid = randomUUID()
+
+	try {
+		const answer = await post({ uuid, type: "acquire", resource: DRIVE_WRITE })
+
+		if (!answer.acquired) {
+			return "drive-write held by another client"
+		}
+
+		await post({ uuid, type: "release", resource: DRIVE_WRITE }).catch(() => undefined)
+
+		return "drive-write free (taken by the probe and released at once)"
+	} catch (error) {
+		return `drive-write not probed: ${errorMessage(error)}`
+	}
+}
+
 // What N's native host logged about drive-write (its lines in the chain's app output, or in main.log). Each line
 // carries the host's own UTC timestamp, from the same clock as the harness's. A wait's polls go over the socket once
 // sdk-rs has one for lock requests, which logs no request, so a grant is read from the acquire_lock span's close alone:
@@ -255,72 +280,204 @@ const ACQUIRE_FAILED = new RegExp(String.raw`${NATIVE_TIME}WARN .*(?:lock acquis
 const HOST_STARTING = "native: starting"
 const HOST_SHUTTING_DOWN = "native: shutting down"
 
-// When N got drive-write, in the order logged (epoch ms).
-export function driveWriteGrants(output: string): number[] {
-	const failed = matches(output, LOCK_REQUEST_FAILED).map(match => Date.parse(match[1] ?? ""))
-	const lines = output.split("\n")
-	const grants: number[] = []
-	let stopping = false
+// What N's log says of drive-write so far, parsed line by line as the log grows: a wait polls it every few hundred ms
+// while a bulk pass makes the output large, so nothing is read or split twice.
+export class LockParser {
+	// An acquire's close that counts as a grant unless a failure next to it marks it.
+	private readonly candidates: { at: number; rejected: boolean }[] = []
+	private readonly failedPolls: number[] = []
+	// Every acquire's close with how long it ran (busy and idle), and every watchdog report of one still running.
+	private readonly closes: { at: number; ms: number }[] = []
+	private readonly running: { at: number; ms: number; stamp: string }[] = []
+	private previous = ""
+	private stopping = false
+	private pending: { at: number; rejected: boolean } | null = null
+	private partial = ""
 
-	for (const [index, line] of lines.entries()) {
-		if (line.includes(HOST_STARTING)) {
-			stopping = false
-		} else if (line.includes(HOST_SHUTTING_DOWN)) {
-			stopping = true
-		}
+	// Appends output; a line is read once it is complete.
+	push(chunk: string): void {
+		const lines = (this.partial + chunk).split("\n")
 
-		const match = ACQUIRE_TIMES.exec(line)
+		this.partial = lines.pop() ?? ""
 
-		if (match === null || stopping || (match[5] !== "ms" && match[5] !== "s")) {
-			continue
-		}
-
-		const at = Date.parse(match[1] ?? "")
-		const next = ACQUIRE_FAILED.exec(lines[index + 1] ?? "")
-
-		if ((lines[index - 1] ?? "").includes(RELEASE_UNSEEN) || (next !== null && Date.parse(next[1] ?? "") - at <= FAILURE_WINDOW_MS)) {
-			continue
-		}
-
-		const failedPoll = failed.some(failure => failure <= at && at - failure <= FAILURE_WINDOW_MS)
-
-		if (!failedPoll) {
-			grants.push(at)
+		for (const line of lines) {
+			this.line(line)
 		}
 	}
 
-	return grants
+	// The output is complete: its last line, unterminated, counts too.
+	end(): void {
+		if (this.partial !== "") {
+			this.line(this.partial)
+			this.partial = ""
+		}
+	}
+
+	private line(line: string): void {
+		if (this.pending !== null) {
+			const next = ACQUIRE_FAILED.exec(line)
+
+			if (next !== null && Date.parse(next[1] ?? "") - this.pending.at <= FAILURE_WINDOW_MS) {
+				this.pending.rejected = true
+			}
+
+			this.pending = null
+		}
+
+		if (line.includes(HOST_STARTING)) {
+			this.stopping = false
+		} else if (line.includes(HOST_SHUTTING_DOWN)) {
+			this.stopping = true
+		}
+
+		const failed = LOCK_REQUEST_FAILED.exec(line)
+
+		if (failed !== null) {
+			this.failedPolls.push(Date.parse(failed[1] ?? ""))
+		}
+
+		const times = ACQUIRE_TIMES.exec(line)
+
+		if (times !== null) {
+			const at = Date.parse(times[1] ?? "")
+
+			this.closes.push({
+				at,
+				ms: Number(times[2]) * (UNIT_MS[times[3] ?? ""] ?? 0) + Number(times[4]) * (UNIT_MS[times[5] ?? ""] ?? 0)
+			})
+
+			// One that waited on the network (idle in ms or s), not one cancelled by a shutdown.
+			if (!this.stopping && (times[5] === "ms" || times[5] === "s")) {
+				const candidate = { at, rejected: this.previous.includes(RELEASE_UNSEEN) }
+
+				this.candidates.push(candidate)
+				this.pending = candidate
+			}
+		}
+
+		const report = ACQUIRE_RUNNING.exec(line)
+
+		if (report !== null) {
+			this.running.push({ at: Date.parse(report[1] ?? ""), ms: Number(report[2]), stamp: report[1] ?? "" })
+		}
+
+		this.previous = line
+	}
+
+	// When N got drive-write, in the order logged (epoch ms).
+	grants(): number[] {
+		return this.candidates
+			.filter(
+				candidate =>
+					!candidate.rejected && !this.failedPolls.some(at => at <= candidate.at && candidate.at - at <= FAILURE_WINDOW_MS)
+			)
+			.map(candidate => candidate.at)
+	}
+
+	// Whether the last acquire the watchdog reported still running has not returned: no acquire closed after the report
+	// that took at least as long as the report says it had run. A wait's polls can go over the socket, which logs no lock
+	// request, so this reads the acquire's own span, not the grants.
+	waiting(): boolean {
+		const last = this.running.at(-1)
+
+		return last !== undefined && !this.closes.some(close => close.at >= last.at && close.ms >= last.ms)
+	}
+
+	// Whether N asked for drive-write at or after `since` and had to wait (the watchdog reported an acquire running).
+	waitedSince(since: number): boolean {
+		return this.running.some(report => report.at >= since)
+	}
+
+	// Why N has no drive-write yet: its acquire still running after its last grant, or nothing.
+	note(): string {
+		const lastGrant = Math.max(0, ...this.grants())
+		const last = this.running.filter(report => report.at > lastGrant).at(-1)
+
+		return last === undefined
+			? "N's log shows no acquire of drive-write still running"
+			: `N still waiting for drive-write (acquire_lock running ${String(Math.round(last.ms / 1000))} s at ${last.stamp}): another client holds it`
+	}
+}
+
+function parsed(output: string): LockParser {
+	const parser = new LockParser()
+
+	parser.push(output)
+	parser.end()
+
+	return parser
+}
+
+// N's lock lines, read incrementally from where they stood.
+export interface LockLog {
+	read(): LockParser
+}
+
+// The chain's app output from `mark` on: only the bytes appended since the last read are decoded and parsed.
+export function fileLockLog(file: string, mark: number): LockLog {
+	const parser = new LockParser()
+	const decoder = new StringDecoder("utf8")
+	let offset = mark
+
+	return {
+		read() {
+			const size = outputMark(file)
+
+			if (size > offset) {
+				const fd = openSync(file, "r")
+
+				try {
+					const buffer = Buffer.alloc(size - offset)
+					const read = readSync(fd, buffer, 0, buffer.length, offset)
+
+					offset += read
+					parser.push(decoder.write(buffer.subarray(0, read)))
+				} finally {
+					closeSync(fd)
+				}
+			}
+
+			return parser
+		}
+	}
+}
+
+// Output `text` gives whole each time (main.log since a mark): only what grew since the last read is parsed; output
+// that shrank (a rotation) is parsed again from its start.
+export function textLockLog(text: () => string): LockLog {
+	let parser = new LockParser()
+	let consumed = 0
+
+	return {
+		read() {
+			const now = text()
+
+			if (now.length < consumed) {
+				parser = new LockParser()
+				consumed = 0
+			}
+
+			parser.push(now.slice(consumed))
+			consumed = now.length
+
+			return parser
+		}
+	}
+}
+
+// When N got drive-write, in the order logged (epoch ms).
+export function driveWriteGrants(output: string): number[] {
+	return parsed(output).grants()
 }
 
 // Why N has no drive-write yet: its acquire still running after its last grant (the watchdog's report), or nothing.
 export function lockWaitNote(output: string): string {
-	const lastGrant = Math.max(0, ...driveWriteGrants(output))
-	const waiting = matches(output, ACQUIRE_RUNNING).filter(match => Date.parse(match[1] ?? "") > lastGrant)
-	const last = waiting.at(-1)
-
-	return last === undefined
-		? "N's log shows no acquire of drive-write still running"
-		: `N still waiting for drive-write (acquire_lock running ${String(Math.round(Number(last[2]) / 1000))} s at ${last[1] ?? ""}): another client holds it`
+	return parsed(output).note()
 }
 
-// Whether the last acquire of drive-write the watchdog reported still running has not returned: no acquire closed
-// after the report that took at least as long as the report says it had run. A wait's polls can go over the socket,
-// which logs no lock request, so this reads the acquire's own span, not driveWriteGrants.
+// Whether the last acquire of drive-write the watchdog reported still running has not returned (LockParser.waiting).
 export function driveWriteWaiting(output: string): boolean {
-	const last = matches(output, ACQUIRE_RUNNING).at(-1)
-
-	if (last === undefined) {
-		return false
-	}
-
-	const reported = Date.parse(last[1] ?? "")
-	const ran = Number(last[2])
-
-	return !matches(output, ACQUIRE_TIMES).some(
-		match =>
-			Date.parse(match[1] ?? "") >= reported &&
-			Number(match[2]) * (UNIT_MS[match[3] ?? ""] ?? 0) + Number(match[4]) * (UNIT_MS[match[5] ?? ""] ?? 0) >= ran
-	)
+	return parsed(output).waiting()
 }
 
 // A wait timed from N's drive-write after `since` (a lift, an edit). The lock has no queue, so N's grant can follow a
@@ -343,49 +500,27 @@ export interface GrantWindow {
 	waiting: boolean
 }
 
-export function grantWindow(output: string, timing: GrantTiming): GrantWindow {
+export function grantWindow(output: string | LockParser, timing: GrantTiming): GrantWindow {
 	const { since, untilGrantMs, windowMs, capMs, minMs = 0 } = timing
-	const grant = driveWriteGrants(output).findLast(at => at >= since && at <= since + capMs) ?? null
-	const waiting = driveWriteWaiting(output)
+	const log = typeof output === "string" ? parsed(output) : output
+	const grant = log.grants().findLast(at => at >= since && at <= since + capMs) ?? null
+	const waiting = log.waiting()
 	const end = Math.max(since + minMs, grant === null ? since + untilGrantMs : grant + windowMs, waiting ? since + capMs : 0)
 
 	return { end, grant, waiting }
 }
 
-// An edit N syncs (a local file to upload, a cloud file to download): the pass that carries it takes drive-write
-// first, so `windowMs` from N's latest grant within the lock's cap of `since`, up to the cap before any.
+// An edit N syncs (a local file to upload, a cloud file to download), or anything a pass of N's must do after `since`:
+// the pass that carries it takes drive-write first, so `windowMs` from N's latest grant within HEAVY_WAIT_MS of
+// `since`, up to HEAVY_WAIT_MS before any.
 export function editTiming(since: number, windowMs: number): GrantTiming {
-	return { since, untilGrantMs: DRIVE_LOCK_TIMING.capMs, windowMs, capMs: DRIVE_LOCK_TIMING.capMs }
+	return { since, untilGrantMs: HEAVY_WAIT_MS, windowMs, capMs: HEAVY_WAIT_MS }
 }
 
-// Polls `arrived` every `pollMs` while N's grant window (`output`: N's app output since before `since`) is open: when it
-// arrived (null when the window closed first), and the window then. The output is read only once the window could
-// have closed, and on arrival.
-export async function withinGrantWindow(
-	output: () => string,
-	timing: GrantTiming,
-	arrived: () => Promise<boolean>,
-	pollMs: number
-): Promise<{ at: number | null; window: GrantWindow }> {
-	const earliest = timing.since + Math.max(timing.minMs ?? 0, Math.min(timing.untilGrantMs, timing.windowMs))
-
-	for (;;) {
-		if (await arrived()) {
-			return { at: Date.now(), window: grantWindow(output(), timing) }
-		}
-
-		const now = Date.now()
-
-		if (now >= earliest) {
-			const window = grantWindow(output(), timing)
-
-			if (now >= window.end) {
-				return { at: null, window }
-			}
-		}
-
-		await sleep(pollMs)
-	}
+// A plan read until it is the one wanted: `timeoutMs` from the first read, or from N's latest grant after it (the
+// cache lists the cloud only once N holds drive-write), never less than `timeoutMs`, up to HEAVY_WAIT_MS.
+export function planTiming(since: number, timeoutMs: number): GrantTiming {
+	return { since, untilGrantMs: timeoutMs, windowMs: timeoutMs, capMs: HEAVY_WAIT_MS, minMs: timeoutMs }
 }
 
 // How much of a pass backoff logged before `at` was still to run then (ms, 0 when none), at most `capMs`.
@@ -493,8 +628,6 @@ export interface PageToast {
 
 // How long the page has to show the write's toast at all.
 export const PAGE_WRITE_START_MS = 90_000
-// How long a write may stay visibly pending: three chained passes' holds, a lapsed lease, and the write itself.
-export const PAGE_WRITE_PENDING_MS = 3 * PASS_LOCK_MAX_HOLD_MS + LOCK_SERVER_TTL_MS + 30_000
 
 // What the page showed of the write so far.
 export type PageWriteState = { seen: "nothing" } | { seen: "running" | "succeeded"; text: string }
@@ -502,7 +635,7 @@ export type PageWriteState = { seen: "nothing" } | { seen: "running" | "succeede
 export type PageWriteWait = { state: PageWriteState } | { failure: string }
 
 // One poll of a page write of `name` that has not landed yet, `elapsedMs` after it was started. Waits while the toast
-// runs (up to PAGE_WRITE_PENDING_MS); fails at once on an error toast or when a running toast went away without a result.
+// runs (up to HEAVY_WAIT_MS); fails at once on an error toast or when a running toast went away without a result.
 export function pageWriteWait(toasts: readonly PageToast[], name: string, elapsedMs: number, state: PageWriteState): PageWriteWait {
 	const seconds = `${String(Math.round(elapsedMs / 1000))} s`
 	const own = toasts.filter(toast => toast.text.includes(name))
@@ -525,7 +658,7 @@ export function pageWriteWait(toasts: readonly PageToast[], name: string, elapse
 		return { failure: `"${state.text}" went away without a result ${seconds} after the start, and the write did not land` }
 	}
 
-	if (elapsedMs < (next.seen === "nothing" ? PAGE_WRITE_START_MS : PAGE_WRITE_PENDING_MS)) {
+	if (elapsedMs < (next.seen === "nothing" ? PAGE_WRITE_START_MS : HEAVY_WAIT_MS)) {
 		return { state: next }
 	}
 

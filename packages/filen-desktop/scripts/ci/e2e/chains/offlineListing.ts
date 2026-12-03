@@ -3,23 +3,25 @@ import { writeFileSync } from "node:fs"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { errorMessage, fail, onTimeout, waitFor } from "../../support.ts"
+import { hostWindow } from "../awaitCloud.ts"
 import type { Findings } from "../findings.ts"
 import {
 	acquireDriveLock,
 	type DriveLock,
 	DRIVE_LOCK_TIMING,
 	type DriveLockTiming,
-	driveWriteGrants,
+	fileLockLog,
 	type GrantTiming,
 	type GrantWindow,
+	HEAVY_WAIT_MS,
 	LEASE_MARGIN_MS,
+	type LockLog,
 	lockPost,
 	lockWaitNote,
 	orphanedLease,
 	outputMark,
 	outputSince,
-	releaseStopped,
-	withinGrantWindow
+	releaseStopped
 } from "../driveLock.ts"
 import {
 	appPids,
@@ -32,7 +34,7 @@ import {
 	seconds,
 	startThrough
 } from "../offlineBlock.ts"
-import { type Chain, LIVE_UPLOAD_MS } from "./common.ts"
+import { awaitN, type Chain, LIVE_TIMEOUT_MS, moment } from "./common.ts"
 
 // P11's third sub-step: the network lost while a launch's first cloud listing waits. The harness holds the account's
 // drive-write lock (driveLock.ts) and has written outside the pairs while N was quit, so N's launch must relist and
@@ -47,8 +49,8 @@ import { type Chain, LIVE_UPLOAD_MS } from "./common.ts"
 // windows are 30-60 s, ever overlap a listing drop or each other; a short live-upload check outside P11 (L14, P4) takes
 // the same turn, so it never runs during another entry's drop, whose lost network leaves its lease for the server's
 // 60 s TTL. Other checks can still wait for drive-write: the lock has no queue, so the wait is a chain of other
-// clients' holds (each up to 90 s a batch, PASS_LOCK_MAX_HOLD, a launch's up to the harness's 150 s cap), bounded by
-// time, not by a number of holds. The hold's wall-clock window is reported (info) so a timed failure in another entry
+// clients' holds (each up to 90 s a batch, PASS_LOCK_MAX_HOLD), bounded by time (HEAVY_WAIT_MS), not by a number of
+// holds. The hold's wall-clock window is reported (info) so a timed failure in another entry
 // can be matched against it.
 
 // Back online after the lift (none offline, none in error; a pair waiting for the cloud is online): the engine wakes
@@ -58,7 +60,7 @@ export const RECOVER_MS = 60_000
 // its 3.x and rclone writers, or an overlapping run's bulk uploads) can win it first, and again at every handoff, since
 // N retries only every 5 s; each hold is a batch of up to 90 s (sdk-rs PASS_LOCK_MAX_HOLD). So the window is timed from
 // N's grant (driveLock.ts grantWindow): CONVERGE_AFTER_GRANT_MS from N's latest drive-write after the lift, at least
-// CONVERGE_MS from the lift, and open to the lock's cap from the lift while N's acquire still runs. The same for P11's
+// CONVERGE_MS from the lift, and open to HEAVY_WAIT_MS from the lift while N's acquire still runs. The same for P11's
 // other two sub-steps.
 export const CONVERGE_MS = RECOVER_MS + 60_000
 export const CONVERGE_AFTER_GRANT_MS = 60_000
@@ -68,7 +70,7 @@ export function convergeTiming(lifted: number): GrantTiming {
 		since: lifted,
 		untilGrantMs: CONVERGE_MS,
 		windowMs: CONVERGE_AFTER_GRANT_MS,
-		capMs: DRIVE_LOCK_TIMING.capMs,
+		capMs: HEAVY_WAIT_MS,
 		minMs: CONVERGE_MS
 	}
 }
@@ -81,12 +83,12 @@ export function grantNote(window: GrantWindow, since: number): string {
 }
 
 // Back online within RECOVER_MS of `lifted`, then converged with `done` true (`what`, when named, says what it waits
-// for) within the convergence window (convergeTiming; `output`: the chain's app output since before the lift); returns
+// for) within the convergence window (convergeTiming; `log`: N's lock lines since before the lift); returns
 // the time from the lift to converged. `stalled` explains a pair not converged.
 export async function recover(
 	sampler: Sampler,
 	lifted: number,
-	output: () => string,
+	log: LockLog,
 	what: string,
 	done: () => Promise<boolean>,
 	stalled: (sample: Sample) => string
@@ -100,8 +102,8 @@ export async function recover(
 	let last = online.hit
 	let first = true
 	let finished = false
-	const { at, window } = await withinGrantWindow(
-		output,
+	const { value, window, infra } = await hostWindow(
+		log,
 		convergeTiming(lifted),
 		async () => {
 			if (!first) {
@@ -111,16 +113,16 @@ export async function recover(
 			first = false
 			finished ||= await done()
 
-			return finished && converged(last)
+			return finished && converged(last) ? true : null
 		},
 		POLL_MS
 	)
 
-	if (at === null) {
+	if (value === null) {
 		const state = what === "" ? "" : ` (${finished ? what : `not ${what}`})`
 
 		fail(
-			`not converged ${seconds(lifted, window.end)} after the lift (${grantNote(window, lifted)})${state}: ${describeSample(last)}; ${stalled(last)}`
+			`not converged ${seconds(lifted, window.end)} after the lift (${grantNote(window, lifted)})${state}: ${describeSample(last)}; ${stalled(last)}${infra === null ? "" : `; last infra error: ${infra}`}`
 		)
 	}
 
@@ -169,9 +171,9 @@ export async function inP11Turn(
 	}
 }
 
-// The check `name` (its first word the step): a new file `file` in `localRoot` is in `cloudDir` within LIVE_UPLOAD_MS,
-// inside the account's P11 turn, so it never runs during another entry's network drop. On a timeout it says whether N
-// was still waiting for drive-write, so a lock wait reads as one and not as a sync bug.
+// The check `name` (its first word the step): a new file `file` in `localRoot` is in `cloudDir` within LIVE_TIMEOUT_MS
+// of N's latest drive-write after the write (awaitN), inside the account's P11 turn, so it never runs during another
+// entry's network drop. A timeout names the lock state and its kind, so a lock wait reads as one and not as a sync bug.
 export async function liveEditUploads(
 	chain: Chain,
 	{ name, file, localRoot, cloudDir, findings = chain.findings }: LiveEdit
@@ -180,14 +182,20 @@ export async function liveEditUploads(
 		chain,
 		() =>
 			findings.check(name, async () => {
-				const mark = outputMark(chain.appOutput)
+				const written = moment(chain)
 
 				writeFileSync(path.join(localRoot, file), `${file}\n`)
-				await waitFor("the live file in the cloud", LIVE_UPLOAD_MS, async () =>
-					(await chain.cloud.list(cloudDir, false))?.some(item => item.path === file) === true ? true : null
-				).catch((error: unknown) => fail(`${errorMessage(error)}; ${lockWaitNote(outputSince(chain.appOutput, mark))}`))
+				await awaitN(
+					chain,
+					written,
+					"the live file in the cloud",
+					LIVE_TIMEOUT_MS,
+					async remainingMs =>
+						(await chain.cloud.list(cloudDir, false, remainingMs))?.some(item => item.path === file) === true ? true : null,
+					{ pollMs: 5000 }
+				)
 
-				return `${file} uploaded`
+				return `${file} uploaded ${seconds(written.at, Date.now())} after the write`
 			}),
 		{ step: name.split(" ")[0] ?? name, findings }
 	)
@@ -220,10 +228,15 @@ export async function releaseSentAgain(chain: Chain, step: string, mark: number,
 	}
 
 	await chain.findings.check(`${step}: a drive-write release that failed offline is sent again once back online`, async () => {
+		const log = fileLockLog(chain.appOutput, mark)
 		const grant = await waitFor(
 			"N's drive-write before the lease could lapse",
 			Math.max(0, lease.lapsesAt - Date.now()),
-			() => driveWriteGrants(outputSince(chain.appOutput, mark)).find(at => at >= lifted && at < lease.lapsesAt),
+			() =>
+				log
+					.read()
+					.grants()
+					.find(at => at >= lifted && at < lease.lapsesAt),
 			500
 		).catch(onTimeout(null))
 		const times = `the release failed ${seconds(lease.failedAt, lifted)} before the lift; the lease, last confirmed ${seconds(lease.confirmedAt, lifted)} before it, could lapse ${seconds(lifted, lease.lapsesAt)} after it`
@@ -302,7 +315,11 @@ export async function runListingDrop(chain: Chain, block: OfflineBlock, sampler:
 			const mark = outputMark(chain.appOutput)
 
 			try {
-				const lock = await acquireDriveLock(lockPost(chain.remote.apiKey))
+				// The harness competes for drive-write like any client: behind other holds for up to HEAVY_WAIT_MS.
+				const lock = await acquireDriveLock(lockPost(chain.remote.apiKey), {
+					...DRIVE_LOCK_TIMING,
+					acquireMs: HEAVY_WAIT_MS
+				}).catch((error: unknown) => fail(`staging: ${errorMessage(error)}`))
 
 				seen.lock = lock
 				seen.from = new Date().toISOString()
@@ -352,15 +369,13 @@ export async function runListingDrop(chain: Chain, block: OfflineBlock, sampler:
 				await block.lift()
 			}
 
-			const output = () => outputSince(chain.appOutput, mark)
-
 			seen.toConverged = await recover(
 				sampler,
 				Date.now(),
-				output,
+				fileLockLog(chain.appOutput, mark),
 				"",
 				() => Promise.resolve(true),
-				() => lockWaitNote(output())
+				() => lockWaitNote(outputSince(chain.appOutput, mark))
 			)
 
 			return `every pair waited for the cloud over ${String(DWELL_SAMPLES)} samples, went offline after the block, none in error; converged after the lift`

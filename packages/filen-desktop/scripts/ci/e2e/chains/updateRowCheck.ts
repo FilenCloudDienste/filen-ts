@@ -8,7 +8,8 @@ import { BUSY_CONFIRM_CANCEL } from "../../../../src/main/confirmDialogs.ts"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import { APP_ORIGIN, desktop, desktopCall, putOffKeysReminder, underReminder, unlockThroughScreen } from "../app.ts"
 import { connectRenderer } from "../cdp/renderer.ts"
-import { driveWriteGrants } from "../driveLock.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import { driveWriteGrants, editTiming, HEAVY_WAIT_MS, textLockLog } from "../driveLock.ts"
 import { cancelMessageBox, visibleWindowsOf } from "../linux.ts"
 import type { MessageBoxButton } from "../os.ts"
 import type { Snapshot } from "../snapshot.ts"
@@ -100,8 +101,27 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 	const restartNow = () => page().getByRole("button", { name: DESKTOP_TEXT.settingsUpdatesRestartNow, exact: true })
 	const mainPids = async () => (await target.mainProcesses()).map(entry => entry.pid)
 	const phases = async () => (await chain.syncOverview()).pairs.map(pair => pair.phase)
-	const allIdle = () =>
-		waitFor("every pair idle", PASS_TIMEOUT_MS, async () => ((await phases()).every(phase => phase === "idle") ? true : null), 2000)
+	// N-1 runs from its update launch: its lock lines are in main.log from the check's mark on.
+	const lockLog = () => textLockLog(() => logSince(target, check.mark))
+	// Every pair idle: PASS_TIMEOUT_MS from `since` or from N-1's latest drive-write after it, open while it waits for
+	// the lock.
+	const allIdle = async (since = Date.now()) => {
+		let last: string[] = []
+
+		await awaitCloud({
+			what: "every pair idle",
+			via: {
+				host: lockLog(),
+				timing: { since, untilGrantMs: PASS_TIMEOUT_MS, windowMs: PASS_TIMEOUT_MS, capMs: PASS_TIMEOUT_MS + HEAVY_WAIT_MS }
+			},
+			probe: async () => {
+				last = await phases()
+
+				return last.every(phase => phase === "idle") ? true : null
+			},
+			describe: () => last.join(", ")
+		})
+	}
 	// The windows a Linux box is told apart from (no message box driver there), null elsewhere.
 	const windowsBefore = async (pids: readonly number[]) =>
 		target.platform === "linux" ? new Set((await Promise.all(pids.map(visibleWindowsOf))).flat()) : null
@@ -121,7 +141,9 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 
 	try {
 		const ready = await findings.check("P18 N is ready to install, N-1's page connected and unlocked", async () => {
-			chain.renderer = await connectRenderer(check.debugPort, APP_ORIGIN, START_TIMEOUT_MS)
+			chain.renderer = await connectRenderer(check.debugPort, APP_ORIGIN, START_TIMEOUT_MS, note =>
+				findings.info("P18 the page connected on a second try", note)
+			)
 			await waitFor(`N-1 to log "${READY_LOG}"`, READY_TIMEOUT_MS, () =>
 				logSince(target, check.mark).includes(READY_LOG) ? true : null
 			)
@@ -161,11 +183,24 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 		const pullMark = logMark(target)
 		let busySince: number | null = null
 		const busy = await findings.check("P18 Restart now while a pass syncs asks first; Cancel keeps N-1 running", async () => {
+			const movedAt = Date.now()
+
 			await check.startBusy()
 			moved = true
 
 			// The pull's pass waits for the cache to list the moved-in directory, then downloads; Restart asks in both.
-			const phase = await waitFor("a sync pass", SETUP_TIMEOUT_MS, async () => busyPhaseOf(await phases()), 250)
+			let seen: string[] = []
+			const { value: phase } = await awaitCloud({
+				what: "a sync pass",
+				via: { host: lockLog(), timing: editTiming(movedAt, SETUP_TIMEOUT_MS) },
+				probe: async () => {
+					seen = await phases()
+
+					return busyPhaseOf(seen) ?? null
+				},
+				pollMs: 250,
+				describe: () => seen.join(", ")
+			})
 
 			busySince = Date.now()
 
@@ -214,7 +249,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 		}
 
 		await findings.check("P18 once the pass is done, Restart now asks nothing and starts the install", async () => {
-			await allIdle()
+			await allIdle(busySince ?? Date.now())
 			// How long the pull kept a pair busy past the first look (the margin over the click and the box), and the
 			// drive-write grants N-1 logged meanwhile: a pull takes none (the cache's relist of the moved-in directory
 			// may take one, briefly).

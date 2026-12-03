@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto"
 import { writeFileSync } from "node:fs"
 import path from "node:path"
 import { errorMessage, fail } from "../../support.ts"
-import { outputMark, outputSince } from "../driveLock.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import { fileLockLog, outputMark, outputSince } from "../driveLock.ts"
 import {
 	appPids,
 	createSampler,
@@ -16,7 +17,7 @@ import {
 	startThrough
 } from "../offlineBlock.ts"
 import type { Chain } from "./common.ts"
-import { allOffline, CONVERGE_MS, converged, recover, releaseSentAgain, runListingDrop } from "./offlineListing.ts"
+import { allOffline, converged, convergeTiming, recover, releaseSentAgain, runListingDrop } from "./offlineListing.ts"
 
 // P11: N offline and back, with its own processes cut off (offlineBlock.ts) and everything else on the runner online.
 //   live drop      with N running and every pair converged: an edit takes its pair offline within 30 s, stays out of
@@ -114,11 +115,19 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 			sampler.reset()
 
 			// From settled pairs, so the drop meets no launch's first cloud listing (the listing drop's own sub-step).
-			const settled = await sampler.watch(CONVERGE_MS, converged)
+			const before = outputMark(chain.appOutput)
+			let last: Sample | null = null
 
-			if (settled.hit === null) {
-				fail(`not converged before the drop: ${describeSample(settled.last)}`)
-			}
+			await awaitCloud({
+				what: "every pair converged before the drop",
+				via: { host: fileLockLog(chain.appOutput, before), timing: convergeTiming(Date.now()) },
+				probe: async () => {
+					last = await sampler.sample()
+
+					return converged(last) ? last : null
+				},
+				describe: () => (last === null ? "" : `${describeSample(last)}; ${stalledSince(before)(last)}`)
+			}).catch((error: unknown) => fail(`staging: ${errorMessage(error)}`))
 
 			const mark = outputMark(chain.appOutput)
 			let blockedAt: number
@@ -147,9 +156,9 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 			toConverged.live = await recover(
 				sampler,
 				lifted,
-				() => outputSince(chain.appOutput, mark),
+				fileLockLog(chain.appOutput, mark),
 				`${name} uploaded`,
-				() => inCloud(name).catch(() => false),
+				() => inCloud(name),
 				stalledSince(mark)
 			)
 			await releaseSentAgain(chain, "P11 a live drop", mark, blockedAt, lifted)
@@ -181,7 +190,7 @@ export async function runOfflineCheck(chain: Chain, options: OfflineCheckOptions
 				toConverged.start = await recover(
 					sampler,
 					Date.now(),
-					() => outputSince(chain.appOutput, mark),
+					fileLockLog(chain.appOutput, mark),
 					"",
 					() => Promise.resolve(true),
 					stalledSince(mark)

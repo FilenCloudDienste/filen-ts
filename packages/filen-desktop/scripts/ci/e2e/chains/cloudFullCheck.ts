@@ -3,13 +3,13 @@ import path from "node:path"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import { pageText, putOffKeysReminder, sessionStatus, signIn, signOut } from "../app.ts"
 import { CLOUD_ROOT, type Cloud, type CloudUsage, openCloud } from "../cloud.ts"
-import { addPairThroughChooser, describePair, issuesShow, removePair, sha256, sha256File, type ExtraPair, waitPair } from "../extraPair.ts"
+import { addPairThroughChooser, awaitPair, describePair, issuesShow, removePair, sha256, sha256File, type ExtraPair } from "../extraPair.ts"
 import { seededBytes } from "../fixtures.ts"
 import { createSampler } from "../offlineBlock.ts"
 import { takeQuotaLease } from "../quotaLease.ts"
 import { type Credentials, harnessSession, secretsOf, slotCredentials } from "../session.ts"
 import { START_TIMEOUT_MS } from "../update.ts"
-import type { Chain } from "./common.ts"
+import { awaitN, type Chain, moment } from "./common.ts"
 
 // P17: the cloud storage full, on the quota account (session slot `quota`: 20.5 MiB of storage, kept nearly full by a
 // permanent filler outside the e2e directory). Linux x64 deb only (the plan's `quota`), after P8's sign-out and before
@@ -184,6 +184,7 @@ export async function runCloudFullCheck(chain: Chain, credentials: Credentials |
 			writeFileSync(path.join(root, "small.txt"), small)
 			await cloud.mkdir(cloudDir)
 
+			const adding = moment(chain)
 			const { id } = (state.pair = await addPairThroughChooser(chain, {
 				name: PAIR,
 				mode: "twoWay",
@@ -191,9 +192,22 @@ export async function runCloudFullCheck(chain: Chain, credentials: Credentials |
 				remoteRoot: await cloud.dirId(cloudDir)
 			}))
 
-			await waitPair(chain, id, `${PAIR} to converge`, CONVERGE_MS, found => found.phase === "idle" && found.lastSyncedAt !== null)
-			await waitFor("small.txt in the cloud", CONVERGE_MS, async () =>
-				(await cloud.list(cloudDir, false))?.some(entry => entry.path === "small.txt") === true ? true : null
+			await awaitPair(
+				chain,
+				id,
+				adding,
+				`${PAIR} to converge`,
+				CONVERGE_MS,
+				found => found.phase === "idle" && found.lastSyncedAt !== null
+			)
+			await awaitN(
+				chain,
+				adding,
+				"small.txt in the cloud",
+				CONVERGE_MS,
+				async remainingMs =>
+					(await cloud.list(cloudDir, false, remainingMs))?.some(entry => entry.path === "small.txt") === true ? true : null,
+				{ pollMs: 5000 }
 			)
 
 			return `pair ${id} at ${root}`
@@ -213,11 +227,15 @@ export async function runCloudFullCheck(chain: Chain, credentials: Credentials |
 
 				big.bytes = seededBytes(`quota/${BIG}`, Math.max(0, free) + OVER_BYTES)
 				sampler.reset()
+
+				const written = moment(chain)
+
 				writeFileSync(path.join(root, BIG), big.bytes)
 
-				const halted = await waitPair(
+				const halted = await awaitPair(
 					chain,
 					pair.id,
+					written,
 					`${PAIR} to halt on the full storage`,
 					HALT_MS,
 					found => found.halted === "remoteStorageFull" && found.phase === "error"
@@ -248,8 +266,11 @@ export async function runCloudFullCheck(chain: Chain, credentials: Credentials |
 			const staged = path.join(work, name)
 
 			writeFileSync(staged, bytes)
+
+			const asked = moment(chain)
+
 			await cloud.uploadFile(staged, `${cloudDir}/${name}`)
-			await waitFor(`${name} on disk`, HALT_MS, () => {
+			await awaitN(chain, asked, `${name} on disk`, HALT_MS, () => {
 				try {
 					return sha256File(path.join(root, name)) === sha256(bytes) ? true : null
 				} catch {
@@ -269,17 +290,22 @@ export async function runCloudFullCheck(chain: Chain, credentials: Credentials |
 			await waitFor("the account's usage to drop", USAGE_MS, async () =>
 				freeOf(await cloud.about()) > big.bytes.length + MIB ? true : null
 			)
-			await waitPair(
+			// Timed from the usage drop: the engine's retry follows it, behind any other client's drive-write.
+			const dropped = moment(chain)
+
+			await awaitPair(chain, pair.id, dropped, `${PAIR} to recover`, RECOVER_MS, found => found.halted === null)
+			await awaitN(
 				chain,
-				pair.id,
-				`${PAIR} to recover`,
-				Math.max(5000, freed + RECOVER_MS - Date.now()),
-				found => found.halted === null
-			)
-			await waitFor(`${BIG} in the cloud`, Math.max(5000, freed + RECOVER_MS - Date.now()), async () =>
-				(await cloud.list(cloudDir, false))?.some(entry => entry.path === BIG && entry.size === big.bytes.length) === true
-					? true
-					: null
+				dropped,
+				`${BIG} in the cloud`,
+				RECOVER_MS,
+				async remainingMs =>
+					(await cloud.list(cloudDir, false, remainingMs))?.some(
+						entry => entry.path === BIG && entry.size === big.bytes.length
+					) === true
+						? true
+						: null,
+				{ pollMs: 5000 }
 			)
 
 			if ((await cloud.sha256Of(`${cloudDir}/${BIG}`)) !== sha256(big.bytes)) {

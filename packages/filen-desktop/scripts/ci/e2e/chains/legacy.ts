@@ -41,6 +41,7 @@ import {
 	treeSnapshot,
 	writeTree
 } from "../fixtures.ts"
+import { driveWriteProbe, lockPost } from "../driveLock.ts"
 import { keyringEncrypted } from "../keyringData.ts"
 import { launchDebuggable, type Launched } from "../launch.ts"
 import {
@@ -65,16 +66,20 @@ import {
 	BIN_DIR,
 	endLeftovers,
 	EXIT_TIMEOUT_MS,
+	awaitN,
 	inventory,
 	json,
+	launchListedCloud,
 	LIVE_TIMEOUT_MS,
+	moment,
 	ok,
 	openChain,
 	pidsOf,
 	quiet,
 	readJson,
 	SETUP_TIMEOUT_MS,
-	type SignOutWitness
+	type SignOutWitness,
+	writesSettled
 } from "./common.ts"
 import { firstRunProblems, legacyHolds } from "./legacyHolds.ts"
 import { liveEditUploads } from "./offlineListing.ts"
@@ -248,7 +253,12 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 			quietUpdater(launched.inspectPort ?? fail("the old app runs without its inspector"))
 		)
 
-		state.legacy = { launched, renderer: await connectRenderer(launched.debugPort, LEGACY_ORIGIN, START_TIMEOUT_MS) }
+		state.legacy = {
+			launched,
+			renderer: await connectRenderer(launched.debugPort, LEGACY_ORIGIN, START_TIMEOUT_MS, note =>
+				chain.findings.info("3.0.55: the page connected on a second try", note)
+			)
+		}
 
 		await findings.must(`${LEGACY_VERSION} can sign in to the account`, () => {
 			if (!release.authVersions.includes(chain.client.authVersion)) {
@@ -409,7 +419,11 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					})
 				)
 
-				throw new Error(`${errorMessage(error)}; still differing: ${mismatch.split("\n").slice(0, 6).join("; ")}`, {
+				// 3.x logs no lock lines: who holds the account's drive-write now tells a wait behind another client from a
+				// sync that does not converge.
+				const lock = await driveWriteProbe(lockPost(chain.remote.apiKey))
+
+				throw new Error(`${errorMessage(error)}; ${lock}; still differing: ${mismatch.split("\n").slice(0, 6).join("; ")}`, {
 					cause: error
 				})
 			}
@@ -488,7 +502,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 			// process, or a helper or watchdog it left) is hard-killed once nothing has been written for 30 s, and named.
 			const settled = [...LEGACY_PAIRS.map(pair => rootOf(pair.name)), userData("sync")]
 			const hardKill = async (left: readonly string[], why: string): Promise<void> => {
-				await quiet(settled)
+				await writesSettled(settled)
 				await chain.os.forceKill(pidsOf(left))
 				findings.info(
 					`${LEGACY_VERSION}'s processes left after ${release.quit}`,
@@ -502,7 +516,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					return "hard-killed"
 				}
 			)
-			const lingering = await endLeftovers(chain.os, target, () => quiet(settled), EXIT_TIMEOUT_MS)
+			const lingering = await endLeftovers(chain.os, target, () => writesSettled(settled), EXIT_TIMEOUT_MS)
 
 			if (lingering.length > 0) {
 				findings.info(
@@ -661,7 +675,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 			if (!turnedOff) {
 				await chain.renderer?.browser.close().catch(() => undefined)
 				chain.renderer = null
-				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")])
+				await writesSettled([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), userData("sync-engine")])
 				await chain.os.forceKill((await target.mainProcesses()).map(item => item.pid))
 				await waitFor(
 					`${what} to end`,
@@ -771,7 +785,9 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					5000
 				)
 
-				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), engine()])
+				// Quiet counts only once N's launch listed the cloud (main.log): a pass behind another client's drive-write
+				// writes nothing either.
+				await quiet([...LEGACY_PAIRS.map(pair => rootOf(pair.name)), engine()], () => launchListedCloud(target, relaunchedAt))
 
 				const problems: string[] = []
 
@@ -1087,13 +1103,28 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				return `${serve.url}: PROPFIND 207 with the 3.x credentials`
 			})
 
-			const overview = await waitFor("the pairs to be idle", SETUP_TIMEOUT_MS, async () => {
-				const read = await chain.syncOverview()
+			let phases = ""
+			// From N's launch with its debugging port; a timeout is recorded, and L8 then names what differs.
+			const overview = await awaitN(
+				chain,
+				{ at: chain.launchedAt, mark: chain.launchMark },
+				"the pairs to be idle",
+				SETUP_TIMEOUT_MS,
+				async () => {
+					const read = await chain.syncOverview()
 
-				return findPairs(read).every(({ fixture, found }) => found?.phase === (holds.hold(fixture.name)?.phase ?? "idle"))
-					? read
-					: null
-			}).catch(() => chain.syncOverview())
+					phases = read.pairs.map(found => `${found.name}:${found.phase}`).join(", ")
+
+					return findPairs(read).every(({ fixture, found }) => found?.phase === (holds.hold(fixture.name)?.phase ?? "idle"))
+						? read
+						: null
+				},
+				{ describe: () => phases }
+			).catch(async (error: unknown) => {
+				findings.info("L8 the pairs idle before the check", errorMessage(error))
+
+				return chain.syncOverview()
+			})
 
 			await findings.check("L8 every pair present with its mode, roots and running", () => {
 				const problems = findPairs(overview).flatMap(({ fixture, found }) => {
@@ -1247,6 +1278,8 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				return `held: ${conflictActivity.join(", ")}; the disk keeps the edit, the cloud the old bytes`
 			})
 
+			const heldRun = moment(chain)
+
 			await holds.run(pairIds)
 
 			// Where a pair waited in review (L16), N's first pass on it ran only now.
@@ -1254,7 +1287,9 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				await findings.check(`L10 N carries the 0-byte files ${LEGACY_VERSION} left out, every pair`, async () => {
 					let problems: string[] = []
 
-					return waitFor(
+					return awaitN(
+						chain,
+						heldRun,
 						"every left-out empty file on its other side",
 						SETUP_TIMEOUT_MS,
 						async () => {
@@ -1275,8 +1310,8 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 
 							return problems.length === 0 ? fills.map(fill => `${fill.pair} ${fill.side} ${fill.path}`).join(", ") : null
 						},
-						15_000
-					).catch((error: unknown) => fail(`${errorMessage(error)}; ${problems.join("; ")}`))
+						{ pollMs: 15_000, describe: () => problems.join("; ") }
+					)
 				})
 			}
 
@@ -1330,6 +1365,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				const id = pairIds.find(pair => pair.name === conflict.pair)?.id ?? fail(`no pair ${conflict.pair}`)
 				const cloudBytes =
 					state.cloud?.get(`${conflict.pair}/${conflict.path}`)?.sha256 ?? fail("no cloud baseline for the conflict")
+				const resolving = moment(chain)
 
 				const { putOff, toast } = await keepBothThroughIssues(page(), conflict.pair, conflict.path, SETUP_TIMEOUT_MS).catch(
 					async (error: unknown) => {
@@ -1344,7 +1380,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					"L11 the master-key reminder over the Issues path",
 					putOff === 0 ? "not shown" : `put off ${String(putOff)} time(s)`
 				)
-				await waitFor("the overview to count no conflict", SETUP_TIMEOUT_MS, async () =>
+				await awaitN(chain, resolving, "the overview to count no conflict", SETUP_TIMEOUT_MS, async () =>
 					(await chain.syncOverview()).pairs.find(pair => pair.id === id)?.issues.conflicts === 0 ? true : null
 				)
 
@@ -1354,7 +1390,7 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 				// `<stem>.old<ext>` or `<stem>.old.<N><ext>`.
 				const aside = (name: string) =>
 					name.startsWith(stem) && name.endsWith(ext) && /^(\.\d+)?$/.test(name.slice(stem.length, name.length - ext.length))
-				const copy = await waitFor("this device's copy kept aside", SETUP_TIMEOUT_MS, () =>
+				const copy = await awaitN(chain, resolving, "this device's copy kept aside", SETUP_TIMEOUT_MS, () =>
 					readdirSync(path.join(rootOf(conflict.pair), ...dir.split("/"))).find(aside)
 				)
 
@@ -1380,12 +1416,20 @@ export async function runLegacyDeep(options: Omit<UpdateOptions, "hooks">, artif
 					])
 				}
 
-				await waitFor(
+				let differing: string[] = []
+
+				await awaitN(
+					chain,
+					resolving,
 					"both versions on disk and in the cloud",
 					LIVE_TIMEOUT_MS,
-					async () => ((await sides()).length === 0 ? true : null),
-					15_000
-				).catch(async (error: unknown) => fail(`${errorMessage(error)}; not as expected: ${(await sides()).join(", ")}`))
+					async () => {
+						differing = await sides()
+
+						return differing.length === 0 ? true : null
+					},
+					{ pollMs: 15_000, describe: () => `not as expected: ${differing.join(", ")}` }
+				)
 
 				return `toast "${toast}"; no conflict counted; ${conflict.path} holds the cloud's bytes and ${kept} the edit, on disk and in the cloud`
 			})
