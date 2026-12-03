@@ -9,7 +9,8 @@ import { describe, expect, it } from "vitest"
 const ROOT = path.resolve(import.meta.dirname, "../../../..")
 const ACTION = ".github/actions/setup-pnpm"
 const USES = `uses: ./${ACTION}`
-const RUNNERS = ["Linux-X64", "Linux-ARM64", "macOS-ARM64", "Windows-X64", "Windows-ARM64"]
+// Where runner labels are named: workflow runs-on and matrix runner lines, and the desktop e2e plan's entries.
+const E2E_PLAN = "packages/filen-desktop/scripts/ci/e2ePlan.ts"
 
 function read(file: string): string {
 	return readFileSync(path.join(ROOT, file), "utf8")
@@ -23,6 +24,34 @@ const actions = readdirSync(path.join(ROOT, ".github/actions"))
 	.map(name => ({ name, text: read(`.github/actions/${name}/action.yml`) }))
 const action = read(`${ACTION}/action.yml`)
 const packageManager = (JSON.parse(read("package.json")) as { packageManager: string }).packageManager
+
+// A GitHub-hosted runner label as the RUNNER_OS-RUNNER_ARCH the action keys its table by.
+function platform(label: string): string {
+	const rules: [RegExp, string][] = [
+		[/^ubuntu-(?:latest|\d+\.\d+)$/, "Linux-X64"],
+		[/^ubuntu-\d+\.\d+-arm$/, "Linux-ARM64"],
+		[/^windows-(?:latest|\d+)$/, "Windows-X64"],
+		[/^windows-11-arm$/, "Windows-ARM64"],
+		[/^macos-(?:latest|1[4-9]|[2-9]\d)$/, "macOS-ARM64"],
+		[/^macos-\d+-intel$/, "macOS-X64"]
+	]
+	const found = rules.find(([pattern]) => pattern.test(label))?.[1]
+
+	if (found === undefined) {
+		throw new Error(`Unknown runner label ${label}: add its platform here and its digest to ${ACTION}/action.yml`)
+	}
+
+	return found
+}
+
+const LABEL = /\b(?:ubuntu|windows|macos)-[\w.-]*\w/g
+const labels = new Set([
+	...workflows.flatMap(({ text }) =>
+		[...text.matchAll(/^\s*(?:- )?(?:runs-on|runner): (.+)$/gm)].flatMap(line => line[1]?.match(LABEL) ?? [])
+	),
+	...[...read(E2E_PLAN).matchAll(/["']((?:ubuntu|windows|macos)-[\w.-]*\w)["']/g)].map(match => match[1] ?? "")
+])
+const runners = [...new Set([...labels].map(platform))].sort()
 
 // Each job with steps, split into its steps (from one "- " at step indentation to the next).
 const jobs = workflows.flatMap(({ name, text }) => {
@@ -81,8 +110,13 @@ describe("pnpm setup", () => {
 		const pinned = [...action.matchAll(/^ {10}"(\S+) (\S+)"\) asset=(\S+) sha256=([0-9a-f]{64}) ;;$/gm)]
 
 		expect(version).toBeDefined()
-		expect(pinned.map(match => `${match[1] ?? ""} ${match[2] ?? ""}`)).toEqual(RUNNERS.map(runner => `${version ?? ""} ${runner}`))
-		expect(new Set(pinned.map(match => match[4])).size).toBe(RUNNERS.length)
+		expect(labels).toContain("macos-26-intel")
+		expect(labels).toContain("windows-11-arm")
+		expect(labels).toContain("ubuntu-24.04-arm")
+		expect(pinned.map(match => `${match[1] ?? ""} ${match[2] ?? ""}`).sort()).toEqual(
+			runners.map(runner => `${version ?? ""} ${runner}`)
+		)
+		expect(new Set(pinned.map(match => match[4])).size).toBe(runners.length)
 	})
 
 	it("reads the version from package.json's packageManager", () => {
