@@ -1271,7 +1271,8 @@ export type FromNative =
 	| { t: "reply"; id: number; ok: true; value: unknown }
 	| { t: "reply"; id: number; ok: false; error: NativeError | NativeMountsError | DesktopTransferError }
 	| { t: "overview"; pairs: NativePairRuntime[] }
-	// `syncing`: a pass runs in any pair, also while `state` says attention or offline.
+	// `syncing`: a pass runs in any pair, or waits to (for the cloud listing, reading the local tree), also while `state`
+	// says attention, offline or idle. Quit and restart ask while it is true.
 	| { t: "aggregate"; state: NativeAggregate; syncing: boolean }
 	| { t: "activity"; entries: NativeActivity[] }
 	| { t: "passEnded"; pairId: string }

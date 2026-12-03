@@ -333,7 +333,7 @@ describe("reduceEvents", () => {
 		expect(runtime.stage).toBeNull()
 	})
 
-	it("waiting for the cloud listing is neither attention nor syncing", async () => {
+	it("waiting for the cloud listing is neither attention nor syncing, but quit and restart ask", async () => {
 		const { runtime, of } = feed()
 
 		runtime.setPairs([pairInfo()])
@@ -346,6 +346,36 @@ describe("reduceEvents", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ stage: { kind: "waitingForCloud" }, lastError: null, syncing: false }] })
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "idle", syncing: true }])
+	})
+
+	it("a pass waiting for the cloud or reading the local tree before it starts counts for quit and restart", async () => {
+		const { runtime, of } = feed()
+		const progress = { entries: 10n, filesToHash: 4n, bytesToHash: 400n, filesHashed: 1n, bytesHashed: 100n }
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([passEvent({ tag: "AwaitingRemote" })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: true })
+
+		runtime.events([passEvent({ tag: "Scanning", inner: { progress } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: true })
+
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "PassCompleted", inner: { report: report() } })
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
+	})
+
+	it("a paused pair's leftover stage does not count for quit and restart", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo({ paused: true })])
+		runtime.events([passEvent({ tag: "AwaitingRemote" })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("aggregate")).toEqual([])
 	})
 
@@ -692,9 +722,10 @@ describe("offline aggregate", () => {
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
+		// The pass still waits for the cloud listing, now as one that reached the server: quit and restart ask.
 		runtime.watchStatus(1n, { consecutiveFailures: 0, state: 0 })
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: false })
+		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "idle", syncing: true })
 	})
 })
 

@@ -528,7 +528,7 @@ export function createRuntimeFeed(
 	const state = new Map<string, PairRuntime>()
 	let activity: NativeActivity[] = []
 	let aggregate: NativeAggregate = "idle"
-	let aggregateSyncing = false
+	let aggregateBusy = false
 	let subscribed = false
 	let dirty = false
 	let stopped = false
@@ -668,9 +668,12 @@ export function createRuntimeFeed(
 		let running = 0
 		let offline = 0
 		let syncing = false
+		// Every pair is read, past one that needs attention too: `busy` says whether any pass runs, or waits to before it
+		// starts (for the cloud listing, which can wait on another device's drive-write lock, or reading the local tree),
+		// which the precedence-ordered state hides. Quit and restart ask while one does; a retry during an outage does not
+		// count.
+		let busy = false
 
-		// Every pair is read, past one that needs attention too: `syncing` says whether any pass runs, which the
-		// precedence-ordered state hides (quit and restart ask while one does).
 		for (const [pairId, info] of infos) {
 			const runtime = runtimeFor(pairId)
 
@@ -685,6 +688,7 @@ export function createRuntimeFeed(
 			}
 
 			syncing ||= runtime.syncing && !runtime.retryingOffline
+			busy ||= (runtime.syncing || (runtime.stage !== null && !info.paused)) && !runtime.retryingOffline
 		}
 
 		const next: NativeAggregate = attention
@@ -695,10 +699,10 @@ export function createRuntimeFeed(
 					? "syncing"
 					: "idle"
 
-		if (next !== aggregate || syncing !== aggregateSyncing) {
+		if (next !== aggregate || busy !== aggregateBusy) {
 			aggregate = next
-			aggregateSyncing = syncing
-			deps.post({ t: "aggregate", state: next, syncing })
+			aggregateBusy = busy
+			deps.post({ t: "aggregate", state: next, syncing: busy })
 		}
 
 		if (subscribed && dirty) {

@@ -2505,7 +2505,7 @@ const trayDirectory = app.isPackaged ? path.join(process.resourcesPath, "tray") 
 // What the tray shows: sync's last aggregate while the host runs (or attention while a pair waits for the user), and
 // what the mounts report.
 let syncAggregate: NativeAggregate = "idle"
-// A pass runs in any pair, which the aggregate hides behind attention or offline.
+// A pass runs or waits to in any pair, which the aggregate hides behind attention, offline or idle.
 let syncRunning = false
 let syncHeld = false
 let trayView: TrayView = INITIAL_TRAY_VIEW

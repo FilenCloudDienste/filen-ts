@@ -1,6 +1,7 @@
 // What counts as work a quit or a restart would interrupt: the page's unload holds, native transfers, edits of files
-// open in another app not saved to Filen yet (`openCopies`: they go up at the next start), a sync pass running
-// (`syncing`: in any pair, also while another needs attention; offline and attention alone do not count), uploads the
+// open in another app not saved to Filen yet (`openCopies`: they go up at the next start), a sync pass running or
+// waiting to (`syncing`: for the cloud listing, which can wait on another device's drive-write lock, or reading the
+// local tree; in any pair, also while another needs attention; offline and attention alone do not count), uploads the
 // network drive's cache still holds (`mountUploads`) and, on Windows, changes in the Filen in File Explorer root not
 // uploaded yet (`cloudFilesUploads`, as the helper's events last counted them). Sync, the drive and the root pick up
 // where they stopped at the next start.
