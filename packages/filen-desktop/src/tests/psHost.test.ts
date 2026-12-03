@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { type HostChild, hostScript, type HostProcess, pipeHost, PsHosts } from "../../scripts/ci/psHost.ts"
 
 // A powershell.exe host that answers each request line with `respond`'s frame (or nothing, to hang). Its stdin is
-// NUL, as pipeHost starts it: at its end at once.
+// NUL, as pipeHost starts it: at its end at once. It says `ready` at once, after `readyAfterMs`, or never (null), and
+// reads no request before (the real host connects its pipe first).
 class FakeHost extends EventEmitter implements HostProcess {
 	readonly requests = new PassThrough()
 	readonly stdin = new PassThrough()
@@ -15,14 +16,31 @@ class FakeHost extends EventEmitter implements HostProcess {
 	pid = 4242
 	readonly token: string
 
-	constructor(token: string, respond: (host: FakeHost, id: string, script: string) => void) {
+	constructor(token: string, respond: (host: FakeHost, id: string, script: string) => void, readyAfterMs: number | null = 0) {
 		super()
 		this.token = token
 
 		let buffer = ""
 
 		this.stdin.end()
-		this.requests.setEncoding("utf8").on("data", (chunk: string) => {
+		this.requests.setEncoding("utf8").pause()
+
+		if (readyAfterMs === null) {
+			return
+		}
+
+		const ready = () => {
+			this.stdout.write(`${token} ready\r\n`)
+			this.requests.resume()
+		}
+
+		if (readyAfterMs === 0) {
+			ready()
+		} else {
+			setTimeout(ready, readyAfterMs)
+		}
+
+		this.requests.on("data", (chunk: string) => {
 			buffer += chunk
 
 			for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
@@ -36,7 +54,6 @@ class FakeHost extends EventEmitter implements HostProcess {
 				respond(this, id, script)
 			}
 		})
-		this.stdout.write(`${token} ready\r\n`)
 	}
 
 	done(id: string, status: number, stdout: string, error = ""): void {
@@ -57,7 +74,11 @@ class FakeHost extends EventEmitter implements HostProcess {
 	}
 }
 
-function pool(respond: (host: FakeHost, id: string, script: string) => void, maxIdle = 2) {
+function pool(
+	respond: (host: FakeHost, id: string, script: string) => void,
+	maxIdle = 2,
+	start: { readyAfterMs?: number | null; startMs?: number } = {}
+) {
 	const hosts: FakeHost[] = []
 	const killTree = vi.fn((host: HostProcess) => {
 		host.kill()
@@ -65,7 +86,7 @@ function pool(respond: (host: FakeHost, id: string, script: string) => void, max
 	const log = vi.fn()
 	const ps = new PsHosts({
 		spawn: token => {
-			const host = new FakeHost(token, respond)
+			const host = new FakeHost(token, respond, start.readyAfterMs)
 
 			hosts.push(host)
 
@@ -74,7 +95,8 @@ function pool(respond: (host: FakeHost, id: string, script: string) => void, max
 		killTree,
 		log,
 		maxIdle,
-		killGraceMs: 50
+		killGraceMs: 50,
+		...(start.startMs === undefined ? {} : { startMs: start.startMs })
 	})
 
 	return { ps, hosts, killTree, log }
@@ -188,6 +210,63 @@ describe("PsHosts", () => {
 
 		expect(next).toEqual({ status: 0, stdout: "after", stderr: "", timedOut: false })
 		expect(hosts).toHaveLength(2)
+	})
+
+	it("starts a call's timeout only once its host is ready, the start having its own budget", async () => {
+		// The host takes longer to start than the call may run, but less than its start budget.
+		const { ps, hosts, killTree } = pool(echo, 2, { readyAfterMs: 150, startMs: 2000 })
+
+		const result = await ps.run("first", 50, "first")
+
+		expect(result).toEqual({ status: 0, stdout: "ran first\r\n", stderr: "", timedOut: false })
+		expect(killTree).not.toHaveBeenCalled()
+		expect(hosts).toHaveLength(1)
+		expect(ps.summary()).toMatch(/1 host start\(s\) \(0\.[1-9] s\)/)
+	})
+
+	it("fails a call whose host never becomes ready with the start error, not as timed out", async () => {
+		const { ps, hosts, killTree, log } = pool(echo, 2, { readyAfterMs: null, startMs: 60 })
+
+		const result = await ps.run("never", 5000, "never")
+
+		expect(result.status).toBeNull()
+		expect(result.timedOut).toBe(false)
+		expect(result.stderr).toMatch(/^PowerShell host did not start within 0\.1 s/)
+		expect(killTree).toHaveBeenCalledWith(hosts[0])
+		expect(log).toHaveBeenCalledWith(expect.stringMatching(/^PowerShell host did not start within/))
+		expect(hosts[0]?.scripts).toEqual([])
+	})
+
+	it("prestart starts a host the first call then uses", async () => {
+		const { ps, hosts } = pool(echo, 2, { readyAfterMs: 30 })
+
+		ps.prestart()
+		ps.prestart()
+		expect(hosts).toHaveLength(1)
+
+		await expect(ps.run("one", 5000, "one")).resolves.toMatchObject({ status: 0, stdout: "ran one\r\n" })
+		expect(hosts).toHaveLength(1)
+	})
+
+	it("ends a prestarted host that never becomes ready, and the next call starts another", async () => {
+		let spawned = 0
+		const killTree = vi.fn((host: HostProcess) => {
+			host.kill()
+		})
+		const log = vi.fn()
+		const ps = new PsHosts({
+			spawn: token => new FakeHost(token, echo, spawned++ === 0 ? null : 0),
+			killTree,
+			log,
+			killGraceMs: 10,
+			startMs: 20
+		})
+
+		ps.prestart()
+		await new Promise(resolve => setTimeout(resolve, 60))
+		expect(killTree).toHaveBeenCalledTimes(1)
+		await expect(ps.run("two", 5000, "two")).resolves.toMatchObject({ status: 0, stdout: "ran two\r\n" })
+		expect(spawned).toBe(2)
 	})
 
 	it("returns at the grace period when the killed host never exits", async () => {

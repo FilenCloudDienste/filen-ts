@@ -609,6 +609,9 @@ export function powershellEnv(): NodeJS.ProcessEnv {
 // A query's bound: one that never returns would otherwise hold up its chain until the chain's own budget.
 const POWERSHELL_TIMEOUT_MS = 2 * 60 * 1000
 
+// A host's start (spawn to `ready`), apart from every call's timeout: 25-45 s cold on windows-11-arm, under 1 s on x64.
+const POWERSHELL_HOST_START_MS = process.arch === "arm64" ? 3 * 60 * 1000 : 90 * 1000
+
 let hosts: PsHosts | null = null
 
 // The harness's PowerShell hosts (psHost.ts), started on first use; at exit they end and their timings are logged.
@@ -646,7 +649,8 @@ function psHosts(): PsHosts {
 				}
 
 				host.kill()
-			}
+			},
+			startMs: POWERSHELL_HOST_START_MS
 		})
 
 		process.once("exit", () => {
@@ -664,12 +668,22 @@ function psHosts(): PsHosts {
 	return hosts
 }
 
+// On Windows, starts the first PowerShell host now, so its cold start overlaps the harness's setup.
+export function prestartPowerShell(): void {
+	if (process.platform === "win32") {
+		psHosts().prestart()
+	}
+}
+
 // A query's stdout, trimmed; fails by `what` on an error or the timeout. Its stderr, if any, is logged.
 export async function powershellText(what: string, script: string, timeoutMs = POWERSHELL_TIMEOUT_MS): Promise<string> {
 	const result = await powershellBounded(script, timeoutMs, what)
 
 	if (result.timedOut || result.status !== 0) {
-		fail(`${what}: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-2000)}`)
+		// A null status without a timeout: the host never ran it (its stderr says why).
+		fail(
+			`${what}: ${result.timedOut ? "timed out " : result.status === null ? "" : `exit ${String(result.status)} `}${result.stderr.trim().slice(-2000)}`
+		)
 	}
 
 	if (result.stderr !== "") {

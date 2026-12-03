@@ -2,7 +2,7 @@ import os from "node:os"
 import path from "node:path"
 import { parseArgs } from "node:util"
 import { runUpdate } from "./e2e/update.ts"
-import { errorMessage, TestFailure } from "./support.ts"
+import { errorMessage, prestartPowerShell, TestFailure } from "./support.ts"
 import { targetFor, type Arch, type Format, type Platform } from "./targets.ts"
 
 // Desktop e2e on a runner of one platform and architecture, for one install format (see
@@ -239,6 +239,8 @@ async function main(): Promise<void> {
 // Every wait is bounded, but the apps are unref'd children: this keeps the event loop alive until main() settles, so a
 // scenario can only end by finishing or failing, never by Node finding nothing left to run (exit 13).
 const keepAlive = setInterval(() => undefined, 60_000)
+
+prestartPowerShell()
 
 try {
 	await main()

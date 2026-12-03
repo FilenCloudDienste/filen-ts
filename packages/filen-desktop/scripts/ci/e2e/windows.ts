@@ -14,7 +14,10 @@ export const DUMP_DIR = "C:\\filen-e2e-dumps"
 
 function output(result: BoundedResult, what: string): string {
 	if (result.status !== 0) {
-		fail(`${what}: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-1000)}`)
+		// A null status without a timeout: the host never ran it (its stderr says why).
+		fail(
+			`${what}: ${result.timedOut ? "timed out " : result.status === null ? "" : `exit ${String(result.status)} `}${result.stderr.trim().slice(-1000)}`
+		)
 	}
 
 	return result.stdout.trim()

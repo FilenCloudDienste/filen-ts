@@ -11,6 +11,12 @@ import { PassThrough, type Duplex, type Readable, type Writable } from "node:str
 // One call per host at a time: a call while every host is busy (a dialog wait beside a process poll) starts another.
 // A host that exits is replaced on the next call.
 //
+// Start: a host has its own budget (startMs) from its spawn to its `ready` line, which takes 25-45 s cold on
+// windows-11-arm. A call that finds every host busy waits for a new one; its request is sent, and its timeout starts,
+// only once that host is ready, so the start never eats a call's timeout. A host not ready within the budget is ended
+// as a timed-out call's is, and a call waiting on it fails with "PowerShell host did not start within …". prestart()
+// starts one host ahead of the first call.
+//
 // Timeouts: a call that outlives its timeout ends the host's whole process tree (taskkill /T), as a powershell.exe of
 // its own was ended. That tree holds everything the host started and is still running, children of earlier calls on
 // the same host included, not only the timed-out script's: a script that starts something meant to outlive its call
@@ -46,12 +52,17 @@ export interface PsHostOptions {
 	maxIdle?: number
 	// After a timeout's kill, how long the call waits for the host's exit before it returns anyway.
 	killGraceMs?: number
+	// From spawn to the host's `ready` line, apart from any call's timeout.
+	startMs?: number
 }
 
 interface Call {
 	readonly id: number
 	readonly label: string
-	readonly started: number
+	readonly script: string
+	readonly timeoutMs: number
+	// When the request went to a ready host (until then, when the call was made).
+	started: number
 	readonly resolve: (result: PsResult) => void
 	timer: NodeJS.Timeout | undefined
 	stray: string
@@ -66,6 +77,11 @@ interface Host {
 	buffer: string
 	call: Call | null
 	alive: boolean
+	ready: boolean
+	// Set while the host has not said `ready`; at its end the host is ended.
+	startTimer: NodeJS.Timeout | undefined
+	// Why the host was ended before it was ready, for the call waiting on it.
+	startFailure: string | null
 }
 
 interface Stat {
@@ -179,6 +195,7 @@ export class PsHosts {
 	private readonly now: () => number
 	private readonly maxIdle: number
 	private readonly killGraceMs: number
+	private readonly startMs: number
 	private readonly options: PsHostOptions
 
 	constructor(options: PsHostOptions) {
@@ -187,6 +204,7 @@ export class PsHosts {
 		this.now = options.now ?? Date.now
 		this.maxIdle = options.maxIdle ?? 2
 		this.killGraceMs = options.killGraceMs ?? 2000
+		this.startMs = options.startMs ?? 3 * 60 * 1000
 	}
 
 	// Runs `script` (already wrapped: wrapPowerShell) on an idle host, or a new one; never rejects.
@@ -195,6 +213,8 @@ export class PsHosts {
 			const call: Call = {
 				id: ++this.nextId,
 				label,
+				script,
+				timeoutMs,
 				started: this.now(),
 				resolve,
 				timer: undefined,
@@ -213,9 +233,27 @@ export class PsHosts {
 			}
 
 			host.call = call
-			call.timer = setTimeout(() => this.timeout(host, call), timeoutMs)
-			host.process.requests.write(`${String(call.id)} ${Buffer.from(script, "utf8").toString("base64")}\n`)
+
+			if (host.ready) {
+				this.send(host, call)
+			} else {
+				// The start budget now holds up a call: it keeps the event loop alive as the call's timer will.
+				;(host.startTimer as { ref?: () => void } | undefined)?.ref?.()
+			}
 		})
+	}
+
+	// Starts a host for the first call unless one is already running or starting; a failed spawn is logged.
+	prestart(): void {
+		if (this.idle() !== null) {
+			return
+		}
+
+		try {
+			this.start()
+		} catch (error) {
+			this.log(`PowerShell host could not start: ${error instanceof Error ? error.message : String(error)}`)
+		}
 	}
 
 	// Ends every host (the harness is exiting).
@@ -260,11 +298,31 @@ export class PsHosts {
 		return null
 	}
 
+	// The request goes out, and the call's timeout starts, only on a ready host.
+	private send(host: Host, call: Call): void {
+		call.started = this.now()
+		call.timer = setTimeout(() => this.timeout(host, call), call.timeoutMs)
+		host.process.requests.write(`${String(call.id)} ${Buffer.from(call.script, "utf8").toString("base64")}\n`)
+	}
+
 	private start(): Host {
 		const token = randomBytes(12).toString("hex")
 		const child = this.options.spawn(token)
-		const host: Host = { process: child, token, spawned: this.now(), buffer: "", call: null, alive: true }
+		const host: Host = {
+			process: child,
+			token,
+			spawned: this.now(),
+			buffer: "",
+			call: null,
+			alive: true,
+			ready: false,
+			startTimer: undefined,
+			startFailure: null
+		}
 
+		host.startTimer = setTimeout(() => this.startTimeout(host), this.startMs)
+		// Ref'd only while a call waits on the start (run).
+		;(host.startTimer as { unref?: () => void }).unref?.()
 		this.hosts.add(host)
 		// The harness may exit with a host idle: nothing here keeps its event loop alive (a call's timer does).
 		for (const handle of [child, child.stdout, child.stderr] as unknown[]) {
@@ -320,7 +378,18 @@ export class PsHosts {
 		const [kind, id, status, stdout, error] = line.slice(at + host.token.length + 1).split(" ")
 
 		if (kind === "ready") {
+			if (host.ready || !host.alive) {
+				return
+			}
+
+			clearTimeout(host.startTimer)
+			host.startTimer = undefined
+			host.ready = true
 			this.startups.push(this.now() - host.spawned)
+
+			if (host.call !== null) {
+				this.send(host, host.call)
+			}
 
 			return
 		}
@@ -352,6 +421,29 @@ export class PsHosts {
 	private timeout(host: Host, call: Call): void {
 		call.timedOut = true
 		call.timer = undefined
+		this.kill(host, call, () => ({ status: null, stdout: call.stray, stderr: call.stderr }))
+	}
+
+	// A host not ready within the start budget: ended, and a call waiting on it fails with that, not as timed out.
+	private startTimeout(host: Host): void {
+		host.startTimer = undefined
+
+		if (host.ready || !host.alive) {
+			return
+		}
+
+		const failure = `PowerShell host did not start within ${secondsOf(this.startMs)} (no ready line; pid ${String(host.process.pid ?? "unknown")})`
+
+		host.startFailure = failure
+		this.log(failure)
+
+		const call = host.call
+
+		this.kill(host, call, () => ({ status: null, stdout: call?.stray ?? "", stderr: `${call?.stderr ?? ""}\n${failure}`.trim() }))
+	}
+
+	// Ends the host's tree; `call`, if any, returns at the host's exit or shortly after regardless.
+	private kill(host: Host, call: Call | null, result: () => Omit<PsResult, "timedOut">): void {
 		host.alive = false
 
 		try {
@@ -360,18 +452,26 @@ export class PsHosts {
 			this.log(`PowerShell host kill: ${error instanceof Error ? error.message : String(error)}`)
 		}
 
-		// A process the kill missed can keep the pipes open; the call returns shortly after the timeout regardless.
+		if (call === null) {
+			this.hosts.delete(host)
+
+			return
+		}
+
+		// A process the kill missed can keep the pipes open; the call returns shortly after the kill regardless.
 		setTimeout(() => {
 			if (host.call === call) {
 				host.call = null
 				this.hosts.delete(host)
-				this.finish(host, call, { status: null, stdout: call.stray, stderr: call.stderr })
+				this.finish(host, call, result())
 			}
 		}, this.killGraceMs)
 	}
 
 	private ended(host: Host, code: number | null, error: string | null): void {
 		host.alive = false
+		clearTimeout(host.startTimer)
+		host.startTimer = undefined
 		this.hosts.delete(host)
 
 		const call = host.call
@@ -381,14 +481,27 @@ export class PsHosts {
 		}
 
 		host.call = null
+
+		const why = error ?? `exit ${String(code)}`
+		const note =
+			host.startFailure !== null
+				? `\n${host.startFailure}`
+				: call.timedOut
+					? ""
+					: host.ready
+						? `\nthe PowerShell host ended during the call (${why})`
+						: `\nthe PowerShell host ended before it was ready (${why})`
+
 		this.finish(host, call, {
-			status: call.timedOut ? null : code,
+			status: call.timedOut || host.startFailure !== null ? null : code,
 			stdout: call.stray,
-			stderr: `${call.stderr}${call.timedOut ? "" : `\nthe PowerShell host ended during the call (${error ?? `exit ${String(code)}`})`}`.trim()
+			stderr: `${call.stderr}${note}`.trim()
 		})
 	}
 
 	private retire(host: Host): void {
+		clearTimeout(host.startTimer)
+		host.startTimer = undefined
 		host.alive = false
 		this.hosts.delete(host)
 		host.process.requests.end()
