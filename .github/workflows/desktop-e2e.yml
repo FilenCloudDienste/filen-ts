@@ -23,7 +23,8 @@
 #                 relaunches as /opt/Filen/@filendesktop, so N must come back through 4.x's link), at release and on
 #                 Wednesday nights; at release deep (chain L from 3.0.47) on Windows NSIS, macOS dmg and Linux deb.
 #
-# Called by release-desktop.yml before anything is published, on the signed artifacts it built (candidate-from-run).
+# Called by release-desktop.yml before anything is published, on the signed artifacts it built (candidate-from-run),
+# twice: stage prepare builds N-1 alongside the release's N builds, stage test tests once both are built.
 # Nightly (schedule) and by hand it builds N itself, or (input candidate-run-id, by hand) takes a release run's signed
 # desktop-* and the e2e-prev-* its e2e built, by the ids the plan job records, and tests them with this commit's harness:
 # a harness fix checked against a release without a rebuild. Such a run of the release's whole plan (every other input
@@ -145,6 +146,10 @@ on:
         description: auto (the profile's deep entries), install or deep
         type: string
         default: auto
+      stage:
+        description: prepare builds N-1 only, test tests only (N-1 built by a prepare call of the same run); both when empty
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       candidate-run-id:
@@ -224,9 +229,10 @@ permissions:
 # nightly has its own (one a day), every dispatch its own run's, and a release (called from another workflow, whose
 # name github.workflow then is) its own. Runs may overlap; the login budget (90 an hour per IP, a run costing at most
 # MAX_LOGINS_PER_RUN, 10) is kept by the plan job, which refuses a dispatch while MAX_OTHER_RUNS others are active
-# (never the nightly).
+# (never the nightly). A release's prepare stage signs nothing in and has its run's own group, so it never waits behind
+# another release's tests.
 concurrency:
-  group: desktop-e2e-${{ github.workflow != 'Desktop E2E' && 'release' || github.event_name == 'schedule' && 'nightly' || format('dispatch-{0}', github.run_id) }}
+  group: desktop-e2e-${{ github.workflow != 'Desktop E2E' && (inputs.stage == 'prepare' && format('release-prepare-{0}', github.run_id) || 'release') || github.event_name == 'schedule' && 'nightly' || format('dispatch-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -342,7 +348,7 @@ jobs:
   session:
     needs: plan
     # A reseed runs here too, so a scale_reseed dispatch at install depth still brings the job up.
-    if: needs.plan.outputs.session == 'true' || inputs.scale_reseed
+    if: inputs.stage != 'prepare' && (needs.plan.outputs.session == 'true' || inputs.scale_reseed)
     runs-on: ubuntu-latest
     # `dropped` when the account's auth version is one 3.0.47 cannot sign in to: its signed-in chain gives way to its
     # install-only update. Nothing else leaves this job.
@@ -555,7 +561,7 @@ jobs:
   # patches/ comes along because pnpm reads the workspace's patched dependencies on any install.
   releases-worker:
     needs: plan
-    if: ${{ needs.plan.outputs.spike != 'cloud' }}
+    if: ${{ inputs.stage != 'prepare' && needs.plan.outputs.spike != 'cloud' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -588,13 +594,14 @@ jobs:
           retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}
 
   # Filen in File Explorer's helper for arm64, built natively as the release's job of the same name builds it (its
-  # heif-decoder feature does not cross-build), for the Windows build below. A release builds it before calling this
-  # workflow, and that run's artifact of the same name is the one the Windows build downloads.
+  # heif-decoder feature does not cross-build) or restored from main's cache, for the Windows build below. A release
+  # builds it before calling this workflow, and that run's artifact of the same name is the one the Windows build
+  # downloads.
   cloud-files-arm64:
     needs: plan
     if: ${{ !inputs.candidate-from-run && !inputs.candidate-run-id && needs.plan.outputs.spike != 'cloud' && contains(fromJSON(needs.plan.outputs.build-matrix).include.*.os, 'windows') }}
     runs-on: windows-11-arm
-    # A cold build of the helper (the SDK and its cache) after every filen-rs bump.
+    # A cold build of the helper (the SDK and its cache) after every filen-rs bump that no main run built yet.
     timeout-minutes: 90
     defaults:
       run:
@@ -603,53 +610,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # The filen-rs submodule with its own heif-decoder/deps submodules.
-      - name: Check out filen-rs for Filen in File Explorer
-        id: cloudfiles
-        working-directory: .
-        run: |
-          git submodule update --init --depth 1 -- packages/filen-desktop/filen-rs
-          git -C packages/filen-desktop/filen-rs submodule update --init --depth 1 -- heif-decoder/deps
-          echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
-      # The toolchain filen-rs's rust-toolchain.toml pins, for the runner's own target. heif-decoder builds
-      # aarch64-pc-windows-msvc only from an aarch64 host toolchain, so the host is set, not left to rustup's default.
-      - name: Set up Rust for Filen in File Explorer
-        working-directory: packages/filen-desktop/filen-rs
-        run: |
-          rustup set default-host aarch64-pc-windows-msvc
-          rustup toolchain install
-          rustup target add aarch64-pc-windows-msvc
-      # cmake, LLVM and Visual Studio's arm64 tools come with the runner; meson and ninja from pip. dav1d needs no nasm
-      # on arm64: heif-decoder builds it with clang-cl, which its build script looks up on PATH (lld-link, which meson's
-      # link probes take, is beside it), so LLVM's bin directory goes on PATH when the image left it off.
-      - name: Install build tools for heif-decoder's vendored dav1d
-        run: |
-          python -m pip install meson ninja
-          if ! command -v clang-cl > /dev/null; then
-            cygpath -w "/c/Program Files/LLVM/bin" >> "${GITHUB_PATH}"
-          fi
-      # Stops here rather than an hour into the build when clang-cl, lld-link, meson (0.58 or newer for clang-cl) or
-      # ninja is missing, or the toolchain's host is not aarch64.
-      - name: Check the Cloud Files helper's build tools
-        working-directory: packages/filen-desktop/filen-rs
-        run: |
-          clang-cl --version
-          lld-link --version
-          meson --version
-          ninja --version
-          rustc -vV | grep -x 'host: aarch64-pc-windows-msvc'
-      # Same key as the release's job, so either reuses the other's build.
-      - name: Cache the Cloud Files helper's Cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            packages/filen-desktop/filen-rs/target
-            !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
-          key: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-${{ steps.cloudfiles.outputs.filen-rs }}
-          restore-keys: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-
       # The script needs Node only, no dependencies.
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -657,41 +617,34 @@ jobs:
           node-version: 24
           # No pnpm in this job; the root packageManager field would otherwise turn on a pnpm cache.
           package-manager-cache: false
+      # The same action and cache as the release's job; the nightly on main saves what it builds.
       - name: Build the Cloud Files helper
-        env:
-          CARGO_INCREMENTAL: 0
-        run: node scripts/buildCloudFiles.ts --arch=arm64
-      # Nothing else runs the arm64 helper before it ships (the packaging job is x64): it must start and refuse an empty
-      # command line with its usage line and exit code 2, so a helper that links but cannot start fails here.
-      - name: Check the Cloud Files helper starts
-        run: node scripts/buildCloudFiles.ts --check=build/native/win-arm64/filen-cloud-files.exe
-      # The stamp of its build goes with it: the packaging job's buildCloudFiles.ts checks the features, the exe's hash
-      # and the commit against it.
-      - name: Stage the Cloud Files helper with its stamp
-        run: |
-          mkdir -p "${RUNNER_TEMP}/cloud-files-arm64-upload"
-          cp build/native/win-arm64/filen-cloud-files.exe "${RUNNER_TEMP}/cloud-files-arm64-upload/"
-          cp build/cloudFiles/stamp "${RUNNER_TEMP}/cloud-files-arm64-upload/filen-cloud-files.exe.stamp"
+        id: helper
+        uses: ./.github/actions/cloud-files-helper
+        with:
+          arch: arm64
       - name: Upload the Cloud Files helper
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: cloud-files-arm64
-          path: ${{ runner.temp }}/cloud-files-arm64-upload
+          path: ${{ steps.helper.outputs.dir }}
           if-no-files-found: error
           # As long as the artifacts of the job that downloads it, so a re-run of that job still finds it.
           retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}
 
   # N-1 (not for spikes but offline); N too unless the caller built it. One job per OS builds both architectures, as the release
   # does (Windows with the arm64 Cloud Files helper from cloud-files-arm64: without it only the Windows build fails, at its
-  # download). Whether an OS's builds are signed comes from the plan. None for a candidate run: its N-1 is the release's.
+  # download). Whether an OS's builds are signed comes from the plan. None for a candidate run (its N-1 is the release's)
+  # nor in a release's test stage (its prepare stage built N-1).
   build:
     needs: [plan, web, cloud-files-arm64]
-    if: ${{ !cancelled() && !inputs.candidate-run-id && needs.plan.result == 'success' && needs.plan.outputs.spike != 'cloud' && (needs.web.result == 'success' || needs.web.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.stage != 'test' && !inputs.candidate-run-id && needs.plan.result == 'success' && needs.plan.outputs.spike != 'cloud' && (needs.web.result == 'success' || needs.web.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.build-matrix) }}
     runs-on: ${{ matrix.runner }}
-    # Windows builds the x64 Cloud Files helper on top, cold after every filen-rs bump, as the release job does.
+    # Windows builds the x64 Cloud Files helper on top on a cache miss, cold after every filen-rs bump, as the release job
+    # does.
     timeout-minutes: ${{ matrix.os == 'windows' && 150 || 120 }}
     defaults:
       run:
@@ -708,42 +661,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # The File Provider extension's sources: only the desktop's two submodules, not the mobile ones.
-      - name: Check out the File Provider submodules
-        if: matrix.os == 'mac'
-        id: submodules
-        working-directory: .
-        run: |
-          git submodule update --init --depth 1 -- packages/filen-desktop/filen-ios-file-provider packages/filen-desktop/filen-rs
-          echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
       - name: Set up Xcode
         if: matrix.os == 'mac'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: '26.5'
-      # The toolchain filen-rs pins in rust-toolchain.toml, plus both macOS targets of the universal extension.
-      - name: Set up Rust
-        if: matrix.os == 'mac'
-        working-directory: packages/filen-desktop/filen-rs
-        run: |
-          rustup toolchain install
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      # Same key as the release's mac job, so a release's e2e run reuses its build.
-      - name: Cache Cargo
-        if: matrix.os == 'mac'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          # Third-party crates only: filen-rs's own crates rebuild anyway (a fresh checkout is newer than their
-          # fingerprints), and target/macos is regenerated on every build.
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            packages/filen-desktop/filen-rs/target
-            !packages/filen-desktop/filen-rs/target/macos
-            !packages/filen-desktop/filen-rs/target/**/libfilen_*
-          key: fp-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml') }}-${{ steps.submodules.outputs.filen-rs }}
-          restore-keys: fp-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml') }}-
       # The drag-out addon (native/dragOut/win): the toolchain its rust-toolchain.toml pins, with both Windows
       # targets, since every package run builds x64 and arm64.
       - name: Set up Rust for the drag-out addon
@@ -763,44 +685,6 @@ jobs:
             packages/filen-desktop/native/dragOut/win/target
           key: drag-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/native/dragOut/win/rust-toolchain.toml', 'packages/filen-desktop/native/dragOut/win/Cargo.lock') }}
           restore-keys: drag-cargo-${{ runner.os }}-${{ runner.arch }}-
-      # Filen in File Explorer's helper (filen-rs's crate filen-cloud-files, scripts/buildCloudFiles.ts) for x64: the
-      # filen-rs submodule with its own heif-decoder/deps submodules and the toolchain its rust-toolchain.toml pins. The
-      # helper's heif-decoder feature (HEIC, HEIF and AVIF thumbnails) builds the vendored libheif and libde265 with
-      # cmake and clang, which the runner has, and dav1d with meson, ninja and nasm. The arm64 helper comes built from
-      # the cloud-files-arm64 job.
-      - name: Check out filen-rs for Filen in File Explorer
-        if: matrix.os == 'windows'
-        id: cloudfiles
-        working-directory: .
-        run: |
-          git submodule update --init --depth 1 -- packages/filen-desktop/filen-rs
-          git -C packages/filen-desktop/filen-rs submodule update --init --depth 1 -- heif-decoder/deps
-          echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
-      - name: Set up Rust for Filen in File Explorer
-        if: matrix.os == 'windows'
-        working-directory: packages/filen-desktop/filen-rs
-        run: |
-          rustup toolchain install
-          rustup target add x86_64-pc-windows-msvc
-      # meson and ninja from pip (choco's meson is an MSI that does not reach PATH), nasm from choco.
-      - name: Install build tools for heif-decoder's vendored dav1d
-        if: matrix.os == 'windows'
-        run: |
-          python -m pip install meson ninja
-          for attempt in 1 2 3; do choco install nasm --yes --no-progress && break; [ "${attempt}" = 3 ] && exit 1; sleep 15; done
-          echo "C:\Program Files\NASM" >> "${GITHUB_PATH}"
-      - name: Cache the Cloud Files helper's Cargo
-        if: matrix.os == 'windows'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            packages/filen-desktop/filen-rs/target
-            !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
-          key: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-${{ steps.cloudfiles.outputs.filen-rs }}
-          restore-keys: cf-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/filen-desktop/filen-rs/rust-toolchain.toml', 'packages/filen-desktop/filen-rs/Cargo.lock') }}-
       - name: Install rpm
         timeout-minutes: 10
         if: matrix.os == 'linux'
@@ -822,14 +706,13 @@ jobs:
         with:
           name: web-dist
           path: packages/filen-web/dist
-      # Once for both N and N-1: sets FILEN_DESKTOP_FP_APPEX, which every dist below packages.
+      # Once for both N and N-1, built or restored from main's cache (.github/actions/file-provider; the nightly saves
+      # what it builds): sets FILEN_DESKTOP_FP_APPEX, which every dist below packages.
       - name: Build the File Provider extension
         if: matrix.os == 'mac'
-        env:
-          CARGO_INCREMENTAL: 0
-        run: node scripts/buildFileProvider.ts
+        uses: ./.github/actions/file-provider
       # Named by FILEN_DESKTOP_CLOUD_FILES_EXE_ARM64, which every build of the helper below copies instead of building, once
-      # the stamp beside it (filen-cloud-files.exe.stamp) matches it and this checkout.
+      # the stamp beside it (filen-cloud-files.exe.stamp) matches it and the filen-rs pin.
       - name: Download the arm64 Cloud Files helper
         if: matrix.os == 'windows'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -839,13 +722,14 @@ jobs:
       - name: Hand the arm64 Cloud Files helper to the packaging steps
         if: matrix.os == 'windows'
         run: echo "FILEN_DESKTOP_CLOUD_FILES_EXE_ARM64=${RUNNER_TEMP}/cloud-files-arm64/filen-cloud-files.exe" >> "${GITHUB_ENV}"
-      # Once for both N and N-1, as the File Provider extension on macOS: the helper for x64, which every dist below
-      # copies from cargo's output (the stamp skips the build there), with the arm64 one downloaded above.
+      # Once for both N and N-1, as the File Provider extension on macOS: the helper for x64, built or restored from
+      # main's cache (.github/actions/cloud-files-helper), which every dist below copies with the arm64 one downloaded
+      # above.
       - name: Build the Cloud Files helper
         if: matrix.os == 'windows'
-        env:
-          CARGO_INCREMENTAL: 0
-        run: node scripts/buildCloudFiles.ts
+        uses: ./.github/actions/cloud-files-helper
+        with:
+          arch: x64
       - name: Verify signing secrets are set
         if: matrix.sign
         env:
@@ -911,42 +795,29 @@ jobs:
         run: |
           read -ra targets <<< "${PREV_TARGETS}"
           pnpm run dist -- "${targets[@]}" "-c.extraMetadata.version=${PREV_VERSION}" -c.directories.output=release-prev
+      # As the release uploads its builds: per e2e entry (scripts/releaseArtifacts.ts), so each test job downloads its own.
       - name: Upload N
         if: ${{ !inputs.candidate-from-run }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: ./.github/actions/release-artifacts
         with:
-          name: desktop-${{ matrix.os }}
-          path: |
-            packages/filen-desktop/release/*.exe
-            packages/filen-desktop/release/*.dmg
-            packages/filen-desktop/release/*.zip
-            packages/filen-desktop/release/*.deb
-            packages/filen-desktop/release/*.rpm
-            packages/filen-desktop/release/*.AppImage
-            packages/filen-desktop/release/latest*.yml
-          if-no-files-found: error
+          kind: desktop
+          os: ${{ matrix.os }}
+          dir: packages/filen-desktop/release
           retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}
-          compression-level: 0
+      # A release's as long as its signed artifacts: a candidate run takes both from its run.
       - name: Upload N-1
         if: needs.plan.outputs.spike == '' || needs.plan.outputs.spike == 'offline'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: ./.github/actions/release-artifacts
         with:
-          name: e2e-prev-${{ matrix.os }}
-          path: |
-            packages/filen-desktop/release-prev/*.exe
-            packages/filen-desktop/release-prev/*.dmg
-            packages/filen-desktop/release-prev/*.deb
-            packages/filen-desktop/release-prev/*.rpm
-            packages/filen-desktop/release-prev/*.AppImage
-          if-no-files-found: error
-          # A release's as long as its signed artifacts: a candidate run takes both from its run.
+          kind: e2e-prev
+          os: ${{ matrix.os }}
+          dir: packages/filen-desktop/release-prev
           retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}
-          compression-level: 0
 
   test:
     name: ${{ matrix.spike && format('{0} ', matrix.spike) || '' }}${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.format }}${{ matrix.deep && ' deep' || '' }}${{ matrix.lane && format(' {0}', matrix.lane) || '' }}
     needs: [plan, build, session, releases-worker]
-    if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.candidate-run-id != '' && needs.build.result == 'skipped')) && needs.releases-worker.result == 'success' && (needs.session.result == 'success' || needs.session.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.stage != 'prepare' && (needs.build.result == 'success' || ((inputs.candidate-run-id != '' || inputs.stage == 'test') && needs.build.result == 'skipped')) && needs.releases-worker.result == 'success' && (needs.session.result == 'success' || needs.session.result == 'skipped') }}
     # A candidate run's N and N-1 are another run's artifacts.
     permissions:
       contents: read
@@ -1002,12 +873,15 @@ jobs:
         with:
           name: desktop-e2e-session
           path: ${{ runner.temp }}/e2e-session
-      # A candidate run's by the ids its plan recorded, from the release run (artifact-ids and name exclude each other).
+      # The entry's own artifact and its OS's rest (scripts/releaseArtifacts.ts), merged: the pattern takes whichever of
+      # the two exist. A candidate run's by the ids its plan recorded, from the release run (an id missing for the kind is
+      # left out).
       - name: Download N
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: ${{ !inputs.candidate-run-id && format('desktop-{0}', matrix.os) || '' }}
-          artifact-ids: ${{ inputs.candidate-run-id && fromJSON(needs.plan.outputs.candidate)[format('desktop-{0}', matrix.os)].id || '' }}
+          pattern: ${{ !inputs.candidate-run-id && format('desktop-{{{0},{0}-{1}-{2}}}', matrix.os, matrix.arch, matrix.format) || '' }}
+          artifact-ids: ${{ inputs.candidate-run-id && format('{0},{1}', fromJSON(needs.plan.outputs.candidate)[format('desktop-{0}', matrix.os)].id, fromJSON(needs.plan.outputs.candidate)[format('desktop-{0}-{1}-{2}', matrix.os, matrix.arch, matrix.format)].id) || '' }}
+          merge-multiple: true
           run-id: ${{ inputs.candidate-run-id || github.run_id }}
           github-token: ${{ inputs.candidate-run-id && github.token || '' }}
           path: packages/filen-desktop/release
@@ -1025,8 +899,9 @@ jobs:
         if: matrix.previous || matrix.deepPrevious || matrix.updateKill || matrix.updateFlow
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: ${{ !inputs.candidate-run-id && format('e2e-prev-{0}', matrix.os) || '' }}
-          artifact-ids: ${{ inputs.candidate-run-id && fromJSON(needs.plan.outputs.candidate)[format('e2e-prev-{0}', matrix.os)].id || '' }}
+          pattern: ${{ !inputs.candidate-run-id && format('e2e-prev-{{{0},{0}-{1}-{2}}}', matrix.os, matrix.arch, matrix.format) || '' }}
+          artifact-ids: ${{ inputs.candidate-run-id && format('{0},{1}', fromJSON(needs.plan.outputs.candidate)[format('e2e-prev-{0}', matrix.os)].id, fromJSON(needs.plan.outputs.candidate)[format('e2e-prev-{0}-{1}-{2}', matrix.os, matrix.arch, matrix.format)].id) || '' }}
+          merge-multiple: true
           run-id: ${{ inputs.candidate-run-id || github.run_id }}
           github-token: ${{ inputs.candidate-run-id && github.token || '' }}
           path: packages/filen-desktop/release-prev

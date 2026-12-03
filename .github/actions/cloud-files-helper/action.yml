@@ -1,0 +1,167 @@
+# Filen in File Explorer's helper (filen-rs's crate filen-cloud-files, packages/filen-desktop/scripts/buildCloudFiles.ts)
+# for one architecture, on a runner of that architecture: its heif-decoder feature compiles the vendored libheif,
+# libde265 and dav1d, which cmake and meson only build for the machine they run on. Built once per filen-rs pin and
+# build inputs: the exe and the stamp of its build are cached under a key of both, saved from main only (a tag's cache
+# is visible to that tag alone, main's to every ref), and a miss builds it. Either way buildCloudFiles.ts then takes it
+# as the prebuilt helper (FILEN_DESKTOP_CLOUD_FILES_EXE_<ARCH>) only once its stamp names the pinned commit
+# (FILEN_DESKTOP_CLOUD_FILES_COMMIT, from the superproject's tree, so a hit needs no filen-rs checkout), the features it
+# builds and the exe's own SHA-256. Unsigned: the packaging job signs it with the app. Needs Node.
+name: Filen in File Explorer helper
+description: Builds or restores filen-cloud-files.exe for one architecture and hands it to the packaging steps
+inputs:
+  arch:
+    description: x64 or arm64, the runner's own
+    required: true
+outputs:
+  dir:
+    description: The directory holding filen-cloud-files.exe and filen-cloud-files.exe.stamp
+    value: ${{ github.workspace }}/packages/filen-desktop/build/cloudFiles/cache/${{ inputs.arch }}
+runs:
+  using: composite
+  steps:
+    # Blob ids, so a Windows checkout's line endings play no part.
+    - name: Key the Cloud Files helper by the filen-rs pin and what builds it
+      id: key
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        pin="$(git rev-parse HEAD:packages/filen-desktop/filen-rs)"
+        inputs="$(git rev-parse HEAD:.github/actions/cloud-files-helper/action.yml HEAD:packages/filen-desktop/scripts/buildCloudFiles.ts HEAD:packages/filen-desktop/scripts/buildDragAddon.ts HEAD:packages/filen-desktop/scripts/nativeArch.ts | git hash-object --stdin)"
+        echo "FILEN_DESKTOP_CLOUD_FILES_COMMIT=${pin}" >> "${GITHUB_ENV}"
+        echo "filen-rs=${pin}" >> "${GITHUB_OUTPUT}"
+        echo "key=cloud-files-helper-v1-${ARCH}-${pin}-${inputs}" >> "${GITHUB_OUTPUT}"
+    - name: Restore the Cloud Files helper
+      id: helper
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: packages/filen-desktop/build/cloudFiles/cache/${{ inputs.arch }}
+        key: ${{ steps.key.outputs.key }}
+    # A miss from here on: the filen-rs submodule with its own heif-decoder/deps submodules.
+    # The Cargo cache's key part: filen-rs's toolchain pin and lock file.
+    - name: Check out filen-rs for Filen in File Explorer
+      id: checkout
+      if: steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        git submodule update --init --depth 1 -- packages/filen-desktop/filen-rs
+        git -C packages/filen-desktop/filen-rs submodule update --init --depth 1 -- heif-decoder/deps
+        echo "toolchain=$(git -C packages/filen-desktop/filen-rs rev-parse HEAD:rust-toolchain.toml HEAD:Cargo.lock | git hash-object --stdin)" >> "${GITHUB_OUTPUT}"
+    # The toolchain filen-rs's rust-toolchain.toml pins. heif-decoder builds aarch64-pc-windows-msvc only from an aarch64
+    # host toolchain, so there the host is set, not left to rustup's default.
+    - name: Set up Rust for Filen in File Explorer
+      if: steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: packages/filen-desktop/filen-rs
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        if [ "${ARCH}" = arm64 ]; then
+          rustup set default-host aarch64-pc-windows-msvc
+          rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+        else
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
+        fi
+    # meson and ninja from pip (choco's meson is an MSI that does not reach PATH). x64: nasm from choco. arm64: dav1d
+    # needs no nasm, heif-decoder builds it with clang-cl, which its build script looks up on PATH (lld-link, which
+    # meson's link probes take, is beside it), so LLVM's bin directory goes on PATH when the image left it off.
+    - name: Install build tools for heif-decoder's vendored dav1d
+      if: steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        python -m pip install meson ninja
+        if [ "${ARCH}" = arm64 ]; then
+          if ! command -v clang-cl > /dev/null; then
+            cygpath -w "/c/Program Files/LLVM/bin" >> "${GITHUB_PATH}"
+          fi
+        else
+          for attempt in 1 2 3; do choco install nasm --yes --no-progress && break; [ "${attempt}" = 3 ] && exit 1; sleep 15; done
+          echo "C:\Program Files\NASM" >> "${GITHUB_PATH}"
+        fi
+    # Stops here rather than an hour into the build when clang-cl, lld-link, meson (0.58 or newer for clang-cl) or ninja
+    # is missing, or the toolchain's host is not aarch64.
+    - name: Check the Cloud Files helper's build tools
+      if: steps.helper.outputs.cache-hit != 'true' && inputs.arch == 'arm64'
+      shell: bash
+      working-directory: packages/filen-desktop/filen-rs
+      run: |
+        clang-cl --version
+        lld-link --version
+        meson --version
+        ninja --version
+        rustc -vV | grep -x 'host: aarch64-pc-windows-msvc'
+    # Third-party crates and the SDK's build, which filen-rs's own crates rebuild on top of after a fresh checkout.
+    - name: Restore the Cloud Files helper's Cargo
+      id: cargo
+      if: steps.helper.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          packages/filen-desktop/filen-rs/target
+          !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
+        key: cf-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.checkout.outputs.toolchain }}-${{ steps.key.outputs.filen-rs }}
+        restore-keys: cf-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.checkout.outputs.toolchain }}-
+    - name: Build the Cloud Files helper
+      if: steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: packages/filen-desktop
+      env:
+        ARCH: ${{ inputs.arch }}
+        CARGO_INCREMENTAL: 0
+      run: node scripts/buildCloudFiles.ts "--arch=${ARCH}"
+    # The stamp of its build goes with it: every later buildCloudFiles.ts checks the commit, the features and the exe's
+    # hash against it.
+    - name: Stage the Cloud Files helper with its stamp
+      if: steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: packages/filen-desktop
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        mkdir -p "build/cloudFiles/cache/${ARCH}"
+        cp "build/native/win-${ARCH}/filen-cloud-files.exe" "build/cloudFiles/cache/${ARCH}/"
+        cp build/cloudFiles/stamp "build/cloudFiles/cache/${ARCH}/filen-cloud-files.exe.stamp"
+    - name: Save the Cloud Files helper
+      if: steps.helper.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: packages/filen-desktop/build/cloudFiles/cache/${{ inputs.arch }}
+        key: ${{ steps.key.outputs.key }}
+    - name: Save the Cloud Files helper's Cargo
+      if: steps.helper.outputs.cache-hit != 'true' && steps.cargo.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          packages/filen-desktop/filen-rs/target
+          !packages/filen-desktop/filen-rs/target/**/filen-cloud-files.exe
+        key: ${{ steps.cargo.outputs.cache-primary-key }}
+    # Built or restored: it must start and refuse an empty command line with its usage line and exit code 2, so a helper
+    # that links but cannot start fails here. Then the packaging steps copy it, once its stamp matches the pin.
+    - name: Hand the Cloud Files helper to the packaging steps
+      shell: bash
+      working-directory: packages/filen-desktop
+      env:
+        ARCH: ${{ inputs.arch }}
+        CACHE_HIT: ${{ steps.helper.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        exe="$(cygpath -m "${PWD}")/build/cloudFiles/cache/${ARCH}/filen-cloud-files.exe"
+        echo "Cloud Files helper ${ARCH}: $([ "${CACHE_HIT}" = true ] && echo "cache hit" || echo "built") at ${FILEN_DESKTOP_CLOUD_FILES_COMMIT}"
+        node scripts/buildCloudFiles.ts "--check=${exe}"
+        variable="FILEN_DESKTOP_CLOUD_FILES_EXE_${ARCH^^}"
+        export "${variable}=${exe}"
+        node scripts/buildCloudFiles.ts "--arch=${ARCH}"
+        echo "${variable}=${exe}" >> "${GITHUB_ENV}"

@@ -1,0 +1,85 @@
+# Filen in Finder's File Provider extension (packages/filen-desktop/scripts/buildFileProvider.ts), universal and unsigned,
+# for the macOS packaging steps (FILEN_DESKTOP_FP_APPEX). The script builds nothing while both submodules are clean at
+# the commits its stamp names; the appex and that stamp are cached under a key of both pins, the script, this action and
+# Xcode, saved from main only (a tag's cache is visible to that tag alone, main's to every ref). A hit skips Rust and
+# the Cargo cache; the script still checks the stamp against the checked-out submodules. Signing happens on the copy
+# the packaging step makes. Needs Xcode, Node and the package's dependencies.
+name: Filen in Finder extension
+description: Builds or restores the File Provider extension and hands it to the packaging steps
+runs:
+  using: composite
+  steps:
+    # Only the desktop's two submodules, not the mobile ones. Blob ids, so the key does not depend on the checkout.
+    - name: Check out the File Provider submodules
+      id: key
+      shell: bash
+      run: |
+        set -euo pipefail
+        git submodule update --init --depth 1 -- packages/filen-desktop/filen-ios-file-provider packages/filen-desktop/filen-rs
+        pins="$(git rev-parse HEAD:packages/filen-desktop/filen-ios-file-provider HEAD:packages/filen-desktop/filen-rs | git hash-object --stdin)"
+        inputs="$( (git rev-parse HEAD:.github/actions/file-provider/action.yml HEAD:packages/filen-desktop/scripts/buildFileProvider.ts; xcodebuild -version) | git hash-object --stdin)"
+        echo "filen-rs=$(git rev-parse HEAD:packages/filen-desktop/filen-rs)" >> "${GITHUB_OUTPUT}"
+        echo "toolchain=$(git -C packages/filen-desktop/filen-rs rev-parse HEAD:rust-toolchain.toml)" >> "${GITHUB_OUTPUT}"
+        echo "key=file-provider-v1-${pins}-${inputs}" >> "${GITHUB_OUTPUT}"
+    - name: Restore the File Provider extension
+      id: appex
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          packages/filen-desktop/build/fileProvider/Products/Release/FilenFileProvider.appex
+          packages/filen-desktop/build/fileProvider/stamp
+        key: ${{ steps.key.outputs.key }}
+    # The toolchain filen-rs pins in rust-toolchain.toml, plus both macOS targets of the universal extension.
+    - name: Set up Rust
+      if: steps.appex.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: packages/filen-desktop/filen-rs
+      run: |
+        rustup toolchain install
+        rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    # Third-party crates only: filen-rs's own crates rebuild anyway (a fresh checkout is newer than their fingerprints),
+    # and target/macos is regenerated on every build.
+    - name: Restore Cargo
+      id: cargo
+      if: steps.appex.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          packages/filen-desktop/filen-rs/target
+          !packages/filen-desktop/filen-rs/target/macos
+          !packages/filen-desktop/filen-rs/target/**/libfilen_*
+        key: fp-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.filen-rs }}
+        restore-keys: fp-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.toolchain }}-
+    # Up to date on a hit; sets FILEN_DESKTOP_FP_APPEX for the packaging steps, which thin and sign a copy per arch.
+    - name: Build the File Provider extension
+      shell: bash
+      working-directory: packages/filen-desktop
+      env:
+        CARGO_INCREMENTAL: 0
+        CACHE_HIT: ${{ steps.appex.outputs.cache-hit }}
+      run: |
+        echo "File Provider extension: $([ "${CACHE_HIT}" = true ] && echo "cache hit" || echo "cache miss")"
+        node scripts/buildFileProvider.ts
+    - name: Save the File Provider extension
+      if: steps.appex.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          packages/filen-desktop/build/fileProvider/Products/Release/FilenFileProvider.appex
+          packages/filen-desktop/build/fileProvider/stamp
+        key: ${{ steps.key.outputs.key }}
+    - name: Save Cargo
+      if: steps.appex.outputs.cache-hit != 'true' && steps.cargo.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          packages/filen-desktop/filen-rs/target
+          !packages/filen-desktop/filen-rs/target/macos
+          !packages/filen-desktop/filen-rs/target/**/libfilen_*
+        key: ${{ steps.cargo.outputs.cache-primary-key }}

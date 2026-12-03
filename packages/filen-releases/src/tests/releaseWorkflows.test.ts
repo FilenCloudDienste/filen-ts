@@ -147,11 +147,23 @@ describe("release-desktop.yml", () => {
 		expect(body.match(/exit 1/g)).toHaveLength(3)
 	})
 
+	// Each build uploads its files split per e2e entry (packages/filen-desktop/scripts/releaseArtifacts.ts), every file in
+	// exactly one artifact: merged, they are the build's whole output.
 	it("publishes the three signed builds only, never the e2e's artifacts of the same run", () => {
 		const { body } = step(text, "Download artifacts")
 
-		expect(body).toContain("pattern: desktop-{mac,windows,linux}\n")
+		expect(body).toContain("pattern: desktop-{mac,windows,linux}*\n")
+		expect(body).toContain("merge-multiple: true\n")
 		expect(body).not.toMatch(/pattern: desktop-\*/)
+
+		for (const os of ["mac", "windows", "linux"]) {
+			const build = job(text, os)
+
+			expect(build, os).toContain(
+				`uses: ./.github/actions/release-artifacts\n        with:\n          kind: desktop\n          os: ${os}\n          dir: packages/filen-desktop/release\n          retention-days: 7\n`
+			)
+			expect(build, os).not.toContain("uses: actions/upload-artifact@")
+		}
 	})
 
 	// The invariant: publish only after a green e2e of exactly the artifacts being published.

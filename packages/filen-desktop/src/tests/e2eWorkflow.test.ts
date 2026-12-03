@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
+import { releaseArtifactNames } from "../../scripts/releaseArtifacts.ts"
 
 // What the e2e workflows may never do with the accounts: print them. GitHub prints a step's environment and a job's
 // outputs with the step, so the sealed sessions travel as files only (cache and artifact), and the credentials and the
@@ -23,15 +24,8 @@ describe("desktop e2e workflow secrets", () => {
 		// The session job's step outputs: whether each slot minted, which gates saving it to the cache; nothing else.
 		expect(
 			[...new Set([...text.matchAll(/steps\.([\w-]+)\.outputs\.([\w-]+)/g)].map(match => `${match[1] ?? ""}.${match[2] ?? ""}`))]
-				// The submodule steps' outputs are the filen-rs commit, for the Cargo caches' keys; the candidate's, the ids of the
-				// release run's artifacts.
-				.filter(
-					output =>
-						!output.startsWith("plan.") &&
-						!output.startsWith("submodules.") &&
-						!output.startsWith("cloudfiles.") &&
-						output !== "candidate.artifacts"
-				)
+				// The candidate's are the ids of the release run's artifacts; the Cloud Files helper action's, its directory.
+				.filter(output => !output.startsWith("plan.") && output !== "candidate.artifacts" && output !== "helper.dir")
 				.sort()
 		).toEqual(["pins.older", "quota.minted", "test.minted"])
 	})
@@ -126,16 +120,20 @@ describe("desktop e2e workflow re-runs", () => {
 	}
 
 	it("uploads every artifact a job of the run downloads for the re-run window", () => {
-		for (const name of [
-			"desktop-e2e-session",
-			"desktop-e2e-releases-worker",
-			"web-dist",
-			"cloud-files-arm64",
-			"desktop-${{ matrix.os }}",
-			"e2e-prev-${{ matrix.os }}"
-		]) {
+		for (const name of ["desktop-e2e-session", "desktop-e2e-releases-worker", "web-dist", "cloud-files-arm64"]) {
 			expect(upload(name), name).toContain("retention-days: ${{ inputs.candidate-from-run && 7 || 3 }}\n")
 		}
+
+		// N and N-1, split per entry (scripts/releaseArtifacts.ts).
+		for (const kind of ["desktop", "e2e-prev"]) {
+			expect(text).toMatch(
+				new RegExp(
+					`uses: \\./\\.github/actions/release-artifacts\\n\\s+with:\\n\\s+kind: ${kind}\\n\\s+os: \\$\\{\\{ matrix\\.os \\}\\}\\n\\s+dir: packages/filen-desktop/release${kind === "desktop" ? "" : "-prev"}\\n\\s+retention-days: \\$\\{\\{ inputs\\.candidate-from-run && 7 \\|\\| 3 \\}\\}\\n`
+				)
+			)
+		}
+
+		expect(text).not.toMatch(/name: (desktop|e2e-prev)-\$\{\{ matrix\.os \}\}\n/)
 	})
 })
 
@@ -205,21 +203,26 @@ describe("desktop e2e workflow candidate runs", () => {
 		}
 
 		expect(job("test")).toContain(
-			"if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.candidate-run-id != '' && needs.build.result == 'skipped')) &&"
+			"if: ${{ !cancelled() && inputs.stage != 'prepare' && (needs.build.result == 'success' || ((inputs.candidate-run-id != '' || inputs.stage == 'test') && needs.build.result == 'skipped')) &&"
 		)
 	})
 
-	it("downloads N and N-1 by the recorded ids from the release run, reading that run's artifacts only", () => {
+	it("downloads only its entry's N and N-1, by the recorded ids from the release run, reading that run's artifacts only", () => {
 		for (const [name, artifact] of [
 			["Download N", "desktop"],
 			["Download N-1", "e2e-prev"]
 		] as const) {
 			const download = step(name)
 
-			expect(download, name).toContain(`name: \${{ !inputs.candidate-run-id && format('${artifact}-{0}', matrix.os) || '' }}`)
+			// The OS's rest and the entry's own (scripts/releaseArtifacts.ts), whichever of the two the kind has.
 			expect(download, name).toContain(
-				`artifact-ids: \${{ inputs.candidate-run-id && fromJSON(needs.plan.outputs.candidate)[format('${artifact}-{0}', matrix.os)].id || '' }}`
+				`pattern: \${{ !inputs.candidate-run-id && format('${artifact}-{{{0},{0}-{1}-{2}}}', matrix.os, matrix.arch, matrix.format) || '' }}`
 			)
+			expect(download, name).toContain(
+				`artifact-ids: \${{ inputs.candidate-run-id && format('{0},{1}', fromJSON(needs.plan.outputs.candidate)[format('${artifact}-{0}', matrix.os)].id, fromJSON(needs.plan.outputs.candidate)[format('${artifact}-{0}-{1}-{2}', matrix.os, matrix.arch, matrix.format)].id) || '' }}`
+			)
+			expect(download, name).toContain("merge-multiple: true")
+			expect(download, name).not.toMatch(/^ +name: /m)
 			expect(download, name).toContain("run-id: ${{ inputs.candidate-run-id || github.run_id }}")
 			expect(download, name).toContain("github-token: ${{ inputs.candidate-run-id && github.token || '' }}")
 		}
@@ -270,7 +273,7 @@ describe("candidateArtifacts.sh", () => {
 			env: { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}`, GITHUB_REPOSITORY: "o/r" }
 		})
 	}
-	const names = ["desktop-linux", "desktop-mac", "desktop-windows", "e2e-prev-linux", "e2e-prev-mac", "e2e-prev-windows"]
+	const names = releaseArtifactNames()
 	const artifact = (name: string, id: number, extra: object = {}) => ({
 		name,
 		id,
@@ -288,18 +291,23 @@ describe("candidateArtifacts.sh", () => {
 			artifact("desktop-e2e-session", 8)
 		])
 
-		expect(result.status).toBe(0)
-		expect(result.stdout).toBe(
-			'{"desktop-linux":{"digest":"sha256:1","id":1},"desktop-mac":{"digest":"sha256:9","id":9},"desktop-windows":{"digest":"sha256:3","id":3},"e2e-prev-linux":{"digest":"sha256:4","id":4},"e2e-prev-mac":{"digest":"sha256:5","id":5},"e2e-prev-windows":{"digest":"sha256:6","id":6}}\n'
-		)
+		expect(result.status, result.stderr).toBe(0)
+
+		const held = JSON.parse(result.stdout) as Record<string, { id: number; digest: string }>
+
+		expect(result.stdout).toBe(`${JSON.stringify(held)}\n`)
+		expect(Object.keys(held)).toEqual(names)
+		expect(held["desktop-mac"]).toEqual({ digest: "sha256:9", id: 9 })
+		expect(held["desktop-linux"]).toEqual({ digest: "sha256:1", id: 1 })
+		expect(held["e2e-prev-windows"]?.id).toBe(names.indexOf("e2e-prev-windows") + 1)
 	})
 
 	it.runIf(process.platform !== "win32")("fails when one is missing or expired", () => {
-		const result = run(names.map((name, index) => artifact(name, index + 1, name === "e2e-prev-mac" ? { expired: true } : {})))
+		const result = run(names.map((name, index) => artifact(name, index + 1, name === "e2e-prev-mac-x64-dmg" ? { expired: true } : {})))
 
 		expect(result.status).not.toBe(0)
 		expect(result.stdout).toBe("")
-		expect(result.stderr).toContain("e2e-prev-mac")
+		expect(result.stderr).toContain("e2e-prev-mac-x64-dmg")
 	})
 })
 
@@ -398,6 +406,64 @@ describe("the deep chains' desktop session", () => {
 		]) {
 			expect(inner.indexOf(step)).toBeGreaterThan(-1)
 			expect(inner.indexOf(step)).toBeLessThan(start)
+		}
+	})
+})
+
+// A release builds N-1 (stage prepare) alongside N and tests (stage test) once both are built; a scheduled or
+// dispatched run does both in one call.
+describe("desktop e2e workflow stages", () => {
+	const text = workflow("desktop-e2e.yml")
+	const release = workflow("release-desktop.yml")
+	const job = (source: string, name: string) => {
+		const jobs = source.slice(source.indexOf("\njobs:\n"))
+		const start = jobs.search(new RegExp(`^ {2}${name}:$`, "m"))
+		const rest = jobs.slice(start + 1)
+		const next = rest.search(/^ {2}[\w-]+:$/m)
+
+		return start === -1 ? "" : next === -1 ? jobs.slice(start) : jobs.slice(start, start + 1 + next)
+	}
+	const condition = (name: string) => /^ {4}if: (.+)$/m.exec(job(text, name))?.[1] ?? ""
+
+	it("takes the stage from a caller only, both by default", () => {
+		expect(text).toMatch(/ {6}stage:\n {8}description: .+\n {8}type: string\n {8}default: ''\n/)
+		expect(text.indexOf("      stage:")).toBeLessThan(text.indexOf("  workflow_dispatch:"))
+	})
+
+	it("builds N-1 in stage prepare only, and tests in stage test only", () => {
+		expect(condition("build")).toContain("inputs.stage != 'test'")
+
+		for (const name of ["session", "releases-worker", "test"]) {
+			expect(condition(name), name).toContain("inputs.stage != 'prepare'")
+		}
+
+		// The sweep and the verdict follow the session and the tests.
+		expect(condition("sweep")).toContain("needs.session.result == 'success'")
+		expect(job(text, "verdict")).toContain("needs: [plan, test]")
+	})
+
+	it("runs a release's prepare stage in a group of its own run, never behind another release's tests", () => {
+		expect(text).toContain(
+			"group: desktop-e2e-${{ github.workflow != 'Desktop E2E' && (inputs.stage == 'prepare' && format('release-prepare-{0}', github.run_id) || 'release') || github.event_name == 'schedule' && 'nightly' || format('dispatch-{0}', github.run_id) }}"
+		)
+	})
+
+	it("starts the release's N-1 builds with its N builds, and its tests once both are done", () => {
+		const prepare = job(release, "e2e-prev")
+		const tests = job(release, "e2e")
+
+		expect(prepare).toContain("    needs: [web, cloud-files-arm64]\n")
+		expect(tests).toContain("    needs: [mac, windows, linux, e2e-prev]\n")
+
+		for (const [stage, body] of [
+			["prepare", prepare],
+			["test", tests]
+		] as const) {
+			expect(body, stage).toContain("    uses: ./.github/workflows/desktop-e2e.yml\n")
+			expect(body, stage).toContain(
+				`    with:\n      candidate-from-run: true\n      signed: true\n      profile: release\n      stage: ${stage}\n    secrets: inherit\n`
+			)
+			expect(body, stage).toMatch(/ {4}permissions:\n {6}contents: read\n {6}actions: read\n/)
 		}
 	})
 })

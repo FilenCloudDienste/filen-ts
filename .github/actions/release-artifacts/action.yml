@@ -1,0 +1,92 @@
+# A package's output directory as its e2e entries' artifacts (packages/filen-desktop/scripts/releaseArtifacts.ts): one
+# per entry and the OS's rest, so a test job downloads its own entry's only. A composite action cannot loop, so each
+# artifact has a slot step; the script refuses a split that needs more.
+name: Upload release artifacts
+description: Uploads a desktop build's output split into per-entry artifacts
+inputs:
+  kind:
+    description: desktop (N) or e2e-prev (N-1)
+    required: true
+  os:
+    description: mac, windows or linux
+    required: true
+  dir:
+    description: The build's output directory, relative to the workspace
+    required: true
+  retention-days:
+    description: Days the artifacts are kept
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Split the build into per-entry artifacts
+      id: split
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        OS: ${{ inputs.os }}
+        DIR: ${{ inputs.dir }}
+      run: node packages/filen-desktop/scripts/releaseArtifacts.ts split "${KIND}" "${OS}" "${DIR}" "${RUNNER_TEMP}/release-artifacts/${KIND}"
+    - name: Upload artifact 1
+      if: fromJSON(steps.split.outputs.count) > 0
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[0] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[0] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 2
+      if: fromJSON(steps.split.outputs.count) > 1
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[1] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[1] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 3
+      if: fromJSON(steps.split.outputs.count) > 2
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[2] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[2] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 4
+      if: fromJSON(steps.split.outputs.count) > 3
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[3] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[3] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 5
+      if: fromJSON(steps.split.outputs.count) > 4
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[4] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[4] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 6
+      if: fromJSON(steps.split.outputs.count) > 5
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[5] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[5] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
+    - name: Upload artifact 7
+      if: fromJSON(steps.split.outputs.count) > 6
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      with:
+        name: ${{ fromJSON(steps.split.outputs.names)[6] }}
+        path: ${{ runner.temp }}/release-artifacts/${{ inputs.kind }}/${{ fromJSON(steps.split.outputs.names)[6] }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        compression-level: 0
