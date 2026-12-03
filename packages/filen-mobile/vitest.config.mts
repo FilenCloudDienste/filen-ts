@@ -40,6 +40,8 @@ export default defineConfig({
 			"@/modules/filen-exif": path.resolve(import.meta.dirname, "./src/tests/mocks/filenExif.ts"),
 			// Same for filen-net (expo-modules-core at import); auth.ts reaches it from most tests.
 			"@/modules/filen-net": path.resolve(import.meta.dirname, "./src/tests/mocks/filenNet.ts"),
+			// Same for filen-media-trigger; the background task reaches it.
+			"@/modules/filen-media-trigger": path.resolve(import.meta.dirname, "./src/tests/mocks/filenMediaTrigger.ts"),
 			// Local Expo modules live under ./modules (not ./src). Must precede the "@" alias so
 			// "@/modules/*" resolves there rather than "./src/modules/*". Mirrors the app's babel/metro
 			// "@/modules/" → "modules/" alias.

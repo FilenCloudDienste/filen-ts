@@ -26,7 +26,7 @@ const { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlin
 	const debouncedHandles: Handle[] = []
 
 	const mockBackgroundTask = {
-		registerBackgroundSync: vi.fn<() => Promise<void>>(async () => {}),
+		registerBackgroundSync: vi.fn<(params: { mediaTrigger: unknown }) => Promise<void>>(async () => {}),
 		unregisterBackgroundSync: vi.fn<() => Promise<void>>(async () => {})
 	}
 
@@ -106,6 +106,7 @@ vi.mock("@/features/offline/offlineHelpers", () => ({
 import CameraUploadSync from "@/features/cameraUpload/sync"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { AppState } from "react-native"
+import { requestMediaFollowUp } from "@/modules/filen-media-trigger"
 import { render } from "@testing-library/react"
 import React from "react"
 
@@ -146,6 +147,34 @@ beforeEach(() => {
 	const appStateMock = AppState as unknown as { currentState: string }
 
 	appStateMock.currentState = "active"
+})
+
+describe("CameraUploadSync host — media follow-up on backgrounding", () => {
+	it("asks for no follow-up when leaving the app while the media trigger is off", async () => {
+		const handlers: ((state: string) => void)[] = []
+		const spy = vi.spyOn(AppState, "addEventListener").mockImplementation(((_type: string, handler: (state: string) => void) => {
+			handlers.push(handler)
+
+			return { remove: () => {} }
+		}) as never)
+
+		try {
+			render(React.createElement(CameraUploadSync))
+
+			updateBackgroundTaskHandle().body()
+			await flushMicrotasks()
+
+			expect(handlers.length).toBeGreaterThan(0)
+
+			for (const handler of handlers) {
+				handler("background")
+			}
+
+			expect(requestMediaFollowUp).not.toHaveBeenCalled()
+		} finally {
+			spy.mockRestore()
+		}
+	})
 })
 
 describe("CameraUploadSync host — scheduler hygiene", () => {
@@ -221,6 +250,8 @@ describe("CameraUploadSync host — scheduler hygiene", () => {
 		await flushMicrotasks()
 
 		expect(mockBackgroundTask.registerBackgroundSync).toHaveBeenCalledOnce()
+		// The media trigger is camera upload's alone; marked notes keep the scheduled cadence.
+		expect(mockBackgroundTask.registerBackgroundSync).toHaveBeenCalledWith({ mediaTrigger: null })
 		expect(mockBackgroundTask.unregisterBackgroundSync).not.toHaveBeenCalled()
 	})
 

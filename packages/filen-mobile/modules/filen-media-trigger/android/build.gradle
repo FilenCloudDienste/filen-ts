@@ -1,0 +1,23 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'io.filen.mediatrigger'
+version = '0.1.0'
+
+android {
+  namespace "io.filen.mediatrigger"
+  defaultConfig {
+    versionCode 1
+    versionName '0.1.0'
+  }
+}
+
+dependencies {
+  // The worker runs the JS task through expo-background-task's own consumer, so a media-triggered
+  // run goes through exactly the headless path the scheduled run uses.
+  implementation project(':expo-background-task')
+  // Same version expo-background-task pins, so both resolve one WorkManager.
+  implementation 'androidx.work:work-runtime-ktx:2.10.5'
+}

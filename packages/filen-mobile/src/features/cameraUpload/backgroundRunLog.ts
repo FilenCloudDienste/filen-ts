@@ -27,6 +27,8 @@ export type BackgroundRunLogEntry = {
 	 */
 	cameraUploaded?: number
 	cameraSkipReason?: CameraUploadSkipReason
+	/** "media" when an Android media change started the run; absent for the scheduled run. */
+	trigger?: "media"
 }
 
 // Field diagnosability for background runs (audit B6, 2026-06-11): release builds strip

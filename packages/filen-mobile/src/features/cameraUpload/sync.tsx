@@ -10,6 +10,8 @@ import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import auth from "@/lib/auth"
 import { Semaphore } from "@filen/shared"
 import useForegroundTrigger from "@/hooks/useForegroundTrigger"
+import { requestMediaFollowUp, type MediaTriggerSettings } from "@/modules/filen-media-trigger"
+import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfig"
 
 function mountSync(): void {
 	cameraUpload.sync().catch(err => logger.warn("cameraUpload", "Mount sync failed", { error: err }))
@@ -30,6 +32,8 @@ const syncDebounced = debounce(
 )
 
 let lastShouldRegisterBackground = false
+// Camera upload's media trigger (Android), or null; see registerBackgroundSync.
+let lastMediaTrigger: MediaTriggerSettings | null = null
 
 // register/unregister both mutate the SAME OS task name and are async. Serialize them so the
 // LAST requested state always wins: the 1s debounce only coalesces toggles inside one quiet
@@ -58,7 +62,9 @@ async function applyBackgroundTaskRegistration(): Promise<void> {
 				return
 			}
 
-			await registerBackgroundSync()
+			await registerBackgroundSync({
+				mediaTrigger: lastMediaTrigger
+			})
 		} else {
 			await unregisterBackgroundSync()
 		}
@@ -79,6 +85,21 @@ const updateBackgroundTask = debounce(
 	}
 )
 
+// A photo saved while the app was open (split screen, or a camera opened from within the app) gets no
+// foreground edge, and the trigger defers to the open app, which syncs only on those edges. Leaving the app
+// asks the trigger for one filtered follow-up, which uploads it in the background if nothing else has.
+function onAppStateChange(nextAppState: string): void {
+	if (nextAppState !== "background" || lastMediaTrigger === null) {
+		return
+	}
+
+	try {
+		requestMediaFollowUp()
+	} catch (e) {
+		logger.warn("cameraUpload", "Requesting a media follow-up on backgrounding failed", { error: e })
+	}
+}
+
 const CameraUploadSync = () => {
 	const { config } = useCameraUploadConfig()
 	// The single OS background task serves EVERY background producer (camera upload, the budgeted
@@ -93,11 +114,22 @@ const CameraUploadSync = () => {
 	const hasOfflineNotes = useNotesOfflineStore(state => Object.keys(state.marked).length > 0)
 
 	const shouldSync = config.enabled && config.remoteDir !== null && config.albumIds.length > 0
-	const shouldRegisterBackground = (shouldSync && config.background) || offlineBackgroundSync === true || hasOfflineNotes
+	const shouldTriggerOnMedia = shouldSync && config.background
+	const mediaTriggerAvoidCellular = !config.cellular
+	const mediaTriggerConfig = mediaTriggerConfigKey(config)
+	const shouldRegisterBackground = shouldTriggerOnMedia || offlineBackgroundSync === true || hasOfflineNotes
 	const albumIdsKey = config.albumIds.join(",")
 	const remoteDirUuid = config.remoteDir?.inner[0].uuid
 
 	useForegroundTrigger(mountSync, foregroundSync)
+
+	useEffect(() => {
+		const subscription = AppState.addEventListener("change", onAppStateChange)
+
+		return () => {
+			subscription.remove()
+		}
+	}, [])
 
 	useEffect(() => {
 		return () => {
@@ -122,6 +154,17 @@ const CameraUploadSync = () => {
 
 	useEffect(() => {
 		lastShouldRegisterBackground = shouldRegisterBackground
+		lastMediaTrigger = shouldTriggerOnMedia
+			? {
+					avoidCellular: mediaTriggerAvoidCellular,
+					pauseOnPowerSave: config.lowBattery,
+					// From albumIdsKey, so this effect follows the selected albums' contents rather than the
+					// config array's identity, which is new whenever any camera-upload setting changes. Album
+					// ids are MediaStore bucket ids on Android, which never contain a comma.
+					albumIds: albumIdsKey === "" ? [] : albumIdsKey.split(","),
+					configKey: mediaTriggerConfig
+				}
+			: null
 
 		updateBackgroundTask()
 
@@ -132,7 +175,7 @@ const CameraUploadSync = () => {
 			// logged-out app.
 			updateBackgroundTask.cancel()
 		}
-	}, [shouldRegisterBackground])
+	}, [shouldRegisterBackground, shouldTriggerOnMedia, mediaTriggerAvoidCellular, config.lowBattery, albumIdsKey, mediaTriggerConfig])
 
 	return null
 }

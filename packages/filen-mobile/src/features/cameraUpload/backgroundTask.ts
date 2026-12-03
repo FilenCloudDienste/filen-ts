@@ -12,6 +12,15 @@ import secureStore from "@/lib/secureStore"
 import { OFFLINE_BACKGROUND_SYNC_SECURE_STORE_KEY } from "@/features/offline/offlineHelpers"
 import { queryClientPersisterKv } from "@/queries/client"
 import backgroundRunLog, { type BackgroundRunPhase } from "@/features/cameraUpload/backgroundRunLog"
+import {
+	consumeMediaTrigger,
+	disableMediaTrigger,
+	enableMediaTrigger,
+	recordMediaRunOutcome,
+	requestBacklogFollowUp,
+	requestMediaFollowUp,
+	type MediaTriggerSettings
+} from "@/modules/filen-media-trigger"
 
 const TASK_NAME = "filen-camera-upload-sync"
 
@@ -54,6 +63,15 @@ export const NOTES_OFFLINE_BACKGROUND_MIN_REMAINING_MS = 5_000
 // short against the time a pass the user started (which is not aborted) can take.
 export const CANCEL_GRACE_MS = 2_000
 
+// Camera-phase skips that pass on their own, which therefore say nothing about whether a media-triggered
+// run makes progress (see the back-off report after the camera phase).
+const TRANSIENT_CAMERA_SKIPS: ReadonlySet<CameraUploadSkipReason> = new Set<CameraUploadSkipReason>([
+	"alreadySyncing",
+	"offline",
+	"cellularBlocked",
+	"lowPower"
+])
+
 // Stops the work THIS run is doing, and nothing else. By the time the deadline or an iOS expiration
 // (which fires when the user starts using the device) lands, the user may have opened the app and
 // started foreground passes on the same engine singletons; cancelling every engine killed those.
@@ -93,7 +111,116 @@ function cancelBackgroundWork(phase: BackgroundRunPhase): void {
 	}
 }
 
+// Two native schedulers start this task on Android: expo-background-task's 3-hourly run and the
+// media-change trigger (modules/filen-media-trigger). They must not overlap: both drive the same engine
+// singletons as background passes, so a second run's deadline would abort the FIRST run's background pass.
+//
+// A media run that finds another run active returns at once: that run uploads the camera roll too.
+// A scheduled run waits instead, because it carries the offline phases a media run skips, and
+// dropping it would put them off by another 3 hours.
+//
+// A run older than RUN_STALE_MS no longer counts as active. Every phase is bounded by the run
+// budget, so such a run is stuck on a promise that ignored its abort, and honouring it would keep
+// every later run out for the life of the process.
+const RUN_STALE_MS = 2 * BACKGROUND_RUN_BUDGET_MS
+
+type ActiveRun = {
+	startedAt: number
+	settled: Promise<void>
+}
+
+let activeRun: ActiveRun | null = null
+
+function isFresh(active: ActiveRun | null): active is ActiveRun {
+	return active !== null && Date.now() - active.startedAt < RUN_STALE_MS
+}
+
+function waitForRun(active: ActiveRun): Promise<void> {
+	return new Promise(resolve => {
+		const timer = setTimeout(resolve, Math.max(0, RUN_STALE_MS - (Date.now() - active.startedAt)))
+
+		void active.settled.then(() => {
+			clearTimeout(timer)
+			resolve()
+		})
+	})
+}
+
+function readMediaTrigger(): boolean {
+	// Runs first in every background run, the scheduled one included, so a native failure here must
+	// degrade to "scheduled", never fail the run.
+	try {
+		return consumeMediaTrigger()
+	} catch (e) {
+		logger.warn("cameraUpload", "Reading the media trigger mark failed", { error: e })
+
+		return false
+	}
+}
+
+// For the trigger's re-arm back-off (no-op where the trigger does not exist). Never throws into the run.
+function reportRunOutcome(uploaded: boolean, mediaTriggered: boolean): void {
+	try {
+		recordMediaRunOutcome({
+			uploaded,
+			mediaTriggered
+		})
+	} catch (e) {
+		logger.warn("cameraUpload", "Recording the run outcome failed", { error: e })
+	}
+}
+
 TaskManager.defineTask(TASK_NAME, async () => {
+	// Read (and clear) before waiting or dropping, so a dropped media run can't leave its mark behind
+	// for a later scheduled run to misread.
+	const mediaTriggered = readMediaTrigger()
+
+	for (let active = activeRun; isFresh(active); active = activeRun) {
+		if (mediaTriggered) {
+			logger.debug("cameraUpload", "Media-triggered run dropped: another run is active")
+
+			// The active run's listing may predate the change that fired this one. A filtered follow-up
+			// looks again later and costs nothing if the active run covered it (Android; no-op elsewhere).
+			try {
+				requestMediaFollowUp()
+			} catch (e) {
+				logger.warn("cameraUpload", "Requesting a media follow-up failed", { error: e })
+			}
+
+			return BackgroundTaskResult.Success
+		}
+
+		await waitForRun(active)
+	}
+
+	if (activeRun) {
+		logger.warn("cameraUpload", "Previous background run never settled; starting anyway", {
+			activeForMs: Date.now() - activeRun.startedAt
+		})
+	}
+
+	// No await between the check above and claiming the slot, so two waiting runs can't both start.
+	const result = runBackgroundSync(mediaTriggered)
+	const thisRun: ActiveRun = {
+		startedAt: Date.now(),
+		settled: result.then(
+			() => undefined,
+			() => undefined
+		)
+	}
+
+	activeRun = thisRun
+
+	try {
+		return await result
+	} finally {
+		if (activeRun === thisRun) {
+			activeRun = null
+		}
+	}
+})
+
+async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTaskResult> {
 	const startedAt = Date.now()
 
 	// Run-log state, written as ONE breadcrumb after the run settles (audit B6). Neither OS scheduler
@@ -190,7 +317,18 @@ TaskManager.defineTask(TASK_NAME, async () => {
 			background: true
 		})
 
-		if (!isAuthed || cancelled) {
+		if (!isAuthed) {
+			// Nothing to upload for a logged-out app. Counted as an idle media run rather than switching
+			// the trigger off: auth is read from secure storage, where a failed read also comes back empty,
+			// and disabling on that would leave a logged-in user without the trigger until they open the
+			// app. A trigger left on after logout (a debounced registration can re-enable it inside the
+			// logout window) thereby backs off to a wake every 15 minutes at most.
+			reportRunOutcome(false, mediaTriggered)
+
+			return
+		}
+
+		if (cancelled) {
 			return
 		}
 
@@ -204,11 +342,32 @@ TaskManager.defineTask(TASK_NAME, async () => {
 			// real work. Staging stays bounded by the engine's Semaphore(4) regardless of how many
 			// deltas the pass picks up, so draining longer costs window, not memory or disk.
 			deadlineAt: startedAt + BACKGROUND_RUN_BUDGET_MS - CAMERA_PHASE_RESERVE_MS,
-			background: true
+			background: true,
+			// A media change is evidence of new work, so it skips the coalescing window (manual's only
+			// effect): a pass that completed seconds ago, before the photo existed, could not have seen it.
+			manual: mediaTriggered
 		})
 
 		cameraUploaded = cameraResult.uploaded
 		cameraSkipReason = cameraResult.skipped
+
+		// For the trigger's re-arm back-off: a media run that boots the app and uploads nothing extends it.
+		// Not for a skip that passes on its own (connectivity, power saving, a foreground pass already
+		// uploading): the next run may well upload, and counting those would delay a real photo by up to
+		// the back-off's cap for a user who is often offline or in the app.
+		if (cameraResult.skipped === undefined || !TRANSIENT_CAMERA_SKIPS.has(cameraResult.skipped)) {
+			reportRunOutcome((cameraResult.uploaded ?? 0) > 0, mediaTriggered)
+		}
+
+		// Uploads left over after the time budget would otherwise wait for the next photo or the next
+		// scheduled run (Android: a delayed one-off run; no-op elsewhere and when the trigger is off).
+		if (cameraResult.incomplete) {
+			try {
+				requestBacklogFollowUp()
+			} catch (e) {
+				logger.warn("cameraUpload", "Requesting a backlog follow-up failed", { error: e })
+			}
+		}
 
 		if (!cameraResult.success) {
 			cameraFailed = true
@@ -216,6 +375,15 @@ TaskManager.defineTask(TASK_NAME, async () => {
 		}
 
 		if (cancelled) {
+			return
+		}
+
+		// A media-triggered run exists to upload the new photo. The offline phases stay on the
+		// scheduled run: these runs can come every few minutes and each one draws on the same
+		// Android duration quota, which the camera phase needs.
+		if (mediaTriggered) {
+			phase = "done"
+
 			return
 		}
 
@@ -288,7 +456,8 @@ TaskManager.defineTask(TASK_NAME, async () => {
 			result: runFailed ? "failed" : "success",
 			errorMessage: runFailed ? errorMessage(runError) : undefined,
 			cameraUploaded,
-			cameraSkipReason
+			cameraSkipReason,
+			trigger: mediaTriggered ? "media" : undefined
 		})
 		.catch(err => {
 			logger.warn("cameraUpload", "Failed to write background run log entry", { error: err })
@@ -308,9 +477,16 @@ TaskManager.defineTask(TASK_NAME, async () => {
 	}
 
 	return BackgroundTaskResult.Success
-})
+}
 
-export async function registerBackgroundSync(): Promise<void> {
+/**
+ * Registers the background task. `mediaTrigger` also runs it when a photo is saved (Android only), carrying
+ * the camera-upload settings its worker checks before booting the app; null keeps the scheduled cadence
+ * alone, which is all the offline producers need.
+ */
+export async function registerBackgroundSync({ mediaTrigger }: { mediaTrigger: MediaTriggerSettings | null }): Promise<void> {
+	let registered = false
+
 	try {
 		const status = await BackgroundTask.getStatusAsync()
 
@@ -335,13 +511,34 @@ export async function registerBackgroundSync(): Promise<void> {
 			minimumInterval: 180
 		})
 
+		registered = true
+
 		logger.debug("cameraUpload", "Registered background sync")
 	} catch (e) {
 		logger.error("cameraUpload", "Background task registration failed", { error: e })
+	} finally {
+		// Applied on every outcome: a trigger armed by an earlier launch must not keep waking the app
+		// once the task it runs is unavailable or registration failed.
+		setMediaTrigger(registered ? mediaTrigger : null)
+	}
+}
+
+function setMediaTrigger(mediaTrigger: MediaTriggerSettings | null): void {
+	try {
+		if (mediaTrigger) {
+			enableMediaTrigger(mediaTrigger)
+		} else {
+			disableMediaTrigger()
+		}
+	} catch (e) {
+		logger.warn("cameraUpload", "Media trigger update failed", { mediaTrigger, error: e })
 	}
 }
 
 export async function unregisterBackgroundSync(): Promise<void> {
+	// First and unconditional: the trigger only runs the task, so it must not outlive it.
+	setMediaTrigger(null)
+
 	try {
 		const isRegistered = await TaskManager.isTaskRegisteredAsync(TASK_NAME)
 

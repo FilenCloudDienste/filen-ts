@@ -48,7 +48,11 @@ const {
 	const mockCameraUpload = {
 		cancel: vi.fn(),
 		cancelBackground: vi.fn(),
-		sync: vi.fn(async (): Promise<{ success: boolean; error?: unknown }> => ({ success: true }))
+		sync: vi.fn(
+			async (): Promise<{ success: boolean; error?: unknown; uploaded?: number; incomplete?: boolean; skipped?: string }> => ({
+				success: true
+			})
+		)
 	}
 
 	const mockOfflineSync = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn(async () => undefined) }
@@ -115,6 +119,13 @@ vi.mock("@/features/cameraUpload/backgroundRunLog", () => ({
 import "@/features/cameraUpload/backgroundTask"
 import { BACKGROUND_RUN_BUDGET_MS, CANCEL_GRACE_MS } from "@/features/cameraUpload/backgroundTask"
 import { Platform } from "react-native"
+import {
+	consumeMediaTrigger,
+	disableMediaTrigger,
+	recordMediaRunOutcome,
+	requestBacklogFollowUp,
+	requestMediaFollowUp
+} from "@/modules/filen-media-trigger"
 
 async function runTask(): Promise<unknown> {
 	if (!capturedTaskCallback.fn) {
@@ -406,84 +417,6 @@ describe("hardening — budgeted offline phase wiring", () => {
 			releaseSync()
 
 			await taskPromise
-		} finally {
-			vi.useRealTimers()
-		}
-	})
-
-	it("an offline phase that rejects before any cancel still fails the run", async () => {
-		mockSetup.setup.mockResolvedValue({ isAuthed: true })
-		mockSecureStoreGet.mockResolvedValue(true)
-		mockOfflineSync.sync.mockRejectedValueOnce(new Error("offline pass broke"))
-
-		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Failed)
-	})
-
-	it("the deadline gives an aborted pass of the run's own a grace period to unwind", async () => {
-		vi.useFakeTimers()
-
-		try {
-			mockSetup.setup.mockResolvedValue({ isAuthed: true })
-			mockSecureStoreGet.mockResolvedValue(true)
-
-			// The run's own background offline pass: aborted at the deadline, it needs a moment to unwind.
-			let unwound = false
-
-			mockOfflineSync.sync.mockImplementationOnce(
-				() =>
-					new Promise<undefined>(resolve => {
-						mockOfflineSync.cancelBackground.mockImplementationOnce(() => {
-							setTimeout(() => {
-								unwound = true
-								resolve(undefined)
-							}, 1_000)
-						})
-					})
-			)
-
-			let unwoundAtFlush: boolean | null = null
-
-			mockKvFlushNow.mockImplementationOnce(async () => {
-				unwoundAtFlush = unwound
-			})
-
-			const task = runTask()
-
-			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
-			await task
-
-			// The flush ran after the pass had unwound, not while it was still writing.
-			expect(unwoundAtFlush).toBe(true)
-		} finally {
-			vi.useRealTimers()
-		}
-	})
-
-	it("the deadline stops the run waiting on an offline pass the user started (which it must not abort)", async () => {
-		vi.useFakeTimers()
-
-		try {
-			mockSetup.setup.mockResolvedValue({ isAuthed: true })
-			mockSecureStoreGet.mockResolvedValue(true)
-			// The phase joined the user's pass, which outlasts the run budget by far.
-			mockOfflineSync.sync.mockImplementationOnce(() => new Promise<undefined>(() => {}))
-
-			let settled = false
-			const task = runTask().then(result => {
-				settled = true
-
-				return result
-			})
-
-			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
-
-			expect(settled).toBe(true)
-			// It stopped waiting; the user's pass was left alone (cancelBackground only aborts background passes).
-			expect(mockOfflineSync.cancelBackground).toHaveBeenCalledTimes(1)
-			expect(mockOfflineSync.cancel).not.toHaveBeenCalled()
-			expect(mockNotesOffline.sync).not.toHaveBeenCalled()
-
-			await task
 		} finally {
 			vi.useRealTimers()
 		}
@@ -835,5 +768,305 @@ describe("hardening — persist-before-suspend flushes", () => {
 
 		expect(settled).toBe(true)
 		expect(result).toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+	})
+})
+
+describe("hardening — media-triggered runs and overlap", () => {
+	it("a media-triggered run uploads the camera roll and skips the offline phases", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockSecureStoreGet.mockResolvedValue(true)
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+
+		expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1)
+		// Bypasses the coalescing window: the pass that just completed could not have seen the new photo.
+		expect(mockCameraUpload.sync).toHaveBeenCalledWith(expect.objectContaining({ background: true, manual: true }))
+		expect(mockOfflineSync.sync).not.toHaveBeenCalled()
+		expect(mockNotesOffline.sync).not.toHaveBeenCalled()
+		expect(mockRunLogAppend).toHaveBeenCalledWith(expect.objectContaining({ phase: "done", result: "success", trigger: "media" }))
+	})
+
+	it("a scheduled run records no trigger", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		await runTask()
+
+		expect(mockCameraUpload.sync).toHaveBeenCalledWith(expect.objectContaining({ manual: false }))
+
+		expect(mockRunLogAppend).toHaveBeenCalledWith(expect.objectContaining({ trigger: undefined }))
+	})
+
+	it("a run started while another is active returns at once without touching the engines", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		let releaseCamera: () => void = () => {}
+
+		mockCameraUpload.sync.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					releaseCamera = () => resolve({ success: true })
+				})
+		)
+
+		const first = runTask()
+
+		await vi.waitFor(() => expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1))
+
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+
+		// The overlapping run neither started a second sync nor cancelled the first run's engines...
+		expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1)
+		// ...and asked for a filtered follow-up, since the active run's listing may predate its change.
+		expect(requestMediaFollowUp).toHaveBeenCalledTimes(1)
+		expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
+		expect(consumeMediaTrigger).toHaveBeenCalledTimes(2)
+
+		releaseCamera()
+
+		await expect(first).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+		expect(mockRunLogAppend).toHaveBeenCalledTimes(1)
+	})
+
+	it("a scheduled run arriving during a media run waits for it, then runs every phase", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockSecureStoreGet.mockResolvedValue(true)
+
+		let releaseCamera: () => void = () => {}
+
+		mockCameraUpload.sync.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					releaseCamera = () => resolve({ success: true })
+				})
+		)
+
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		const media = runTask()
+
+		await vi.waitFor(() => expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1))
+
+		const scheduled = runTask()
+
+		// Waiting, not running: no second camera pass, and nothing cancelled the media run.
+		await Promise.resolve()
+		expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1)
+		expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
+
+		releaseCamera()
+
+		await expect(media).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+		await expect(scheduled).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+
+		expect(mockCameraUpload.sync).toHaveBeenCalledTimes(2)
+		expect(mockOfflineSync.sync).toHaveBeenCalledTimes(1)
+		expect(mockNotesOffline.sync).toHaveBeenCalledTimes(1)
+
+		const mediaLogOrder = mockRunLogAppend.mock.invocationCallOrder[0] as number
+		const offlineOrder = mockOfflineSync.sync.mock.invocationCallOrder[0] as number
+
+		expect(mediaLogOrder).toBeLessThan(offlineOrder)
+	})
+
+	it("a run that never settles stops blocking later runs once it is stale", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		const realNow = Date.now()
+		const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow)
+
+		// The first run hangs on a camera pass that ignores its abort.
+		mockCameraUpload.sync.mockImplementationOnce(() => new Promise(() => {}))
+
+		void runTask()
+
+		await vi.waitFor(() => expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1))
+
+		// Well past twice the run budget: the hung run no longer counts as active.
+		nowSpy.mockReturnValue(realNow + 3 * BACKGROUND_RUN_BUDGET_MS)
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		const next = runTask()
+
+		await vi.waitFor(() => expect(mockCameraUpload.sync).toHaveBeenCalledTimes(2))
+
+		nowSpy.mockRestore()
+
+		await expect(next).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+	})
+
+	it("asks for a follow-up run when the camera phase stopped with uploads left", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 40, incomplete: true })
+
+		await runTask()
+
+		expect(requestBacklogFollowUp).toHaveBeenCalledTimes(1)
+	})
+
+	it("asks for no follow-up when the camera phase finished its work", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 3, incomplete: false })
+
+		await runTask()
+
+		expect(requestBacklogFollowUp).not.toHaveBeenCalled()
+	})
+
+	it("a run that finds the app logged out counts as idle for the back-off, without disabling the trigger", async () => {
+		// Auth comes from secure storage, where a failed read also reads as logged out: disabling the trigger
+		// on that would leave a logged-in user without it until they open the app.
+		mockSetup.setup.mockResolvedValue({ isAuthed: false })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		await runTask()
+
+		expect(disableMediaTrigger).not.toHaveBeenCalled()
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: false, mediaTriggered: true })
+		expect(mockCameraUpload.sync).not.toHaveBeenCalled()
+	})
+
+	it("a camera skip that passes on its own does not count toward the back-off", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		for (const skipped of ["alreadySyncing", "offline", "cellularBlocked", "lowPower"] as const) {
+			vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+			mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, skipped })
+
+			await runTask()
+		}
+
+		expect(recordMediaRunOutcome).not.toHaveBeenCalled()
+	})
+
+	it("a persistent camera skip counts as an idle media run", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, skipped: "noPermissions" })
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: false, mediaTriggered: true })
+	})
+
+	it("reports the camera phase's outcome for the trigger's back-off", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0 })
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: false, mediaTriggered: true })
+
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 2 })
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenLastCalledWith({ uploaded: true, mediaTriggered: false })
+	})
+
+	it("an offline phase that rejects before any cancel still fails the run", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockSecureStoreGet.mockResolvedValue(true)
+		mockOfflineSync.sync.mockRejectedValueOnce(new Error("offline pass broke"))
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Failed)
+	})
+
+	it("the deadline gives an aborted pass of the run's own a grace period to unwind", async () => {
+		vi.useFakeTimers()
+
+		try {
+			mockSetup.setup.mockResolvedValue({ isAuthed: true })
+			mockSecureStoreGet.mockResolvedValue(true)
+
+			// The run's own background offline pass: aborted at the deadline, it needs a moment to unwind.
+			let unwound = false
+
+			mockOfflineSync.sync.mockImplementationOnce(
+				() =>
+					new Promise<undefined>(resolve => {
+						mockOfflineSync.cancelBackground.mockImplementationOnce(() => {
+							setTimeout(() => {
+								unwound = true
+								resolve(undefined)
+							}, 1_000)
+						})
+					})
+			)
+
+			let unwoundAtFlush: boolean | null = null
+
+			mockKvFlushNow.mockImplementationOnce(async () => {
+				unwoundAtFlush = unwound
+			})
+
+			const task = runTask()
+
+			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
+			await task
+
+			// The flush ran after the pass had unwound, not while it was still writing.
+			expect(unwoundAtFlush).toBe(true)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("the deadline stops the run waiting on an offline pass the user started (which it must not abort)", async () => {
+		vi.useFakeTimers()
+
+		try {
+			mockSetup.setup.mockResolvedValue({ isAuthed: true })
+			mockSecureStoreGet.mockResolvedValue(true)
+			// The phase joined the user's pass, which outlasts the run budget by far.
+			mockOfflineSync.sync.mockImplementationOnce(() => new Promise<undefined>(() => {}))
+
+			let settled = false
+			const task = runTask().then(result => {
+				settled = true
+
+				return result
+			})
+
+			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
+
+			expect(settled).toBe(true)
+			// It stopped waiting; the user's pass was left alone (cancelBackground only aborts background passes).
+			expect(mockOfflineSync.cancelBackground).toHaveBeenCalledTimes(1)
+			expect(mockOfflineSync.cancel).not.toHaveBeenCalled()
+			expect(mockNotesOffline.sync).not.toHaveBeenCalled()
+
+			await task
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("a failing media-trigger read degrades to a scheduled run instead of failing it", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockSecureStoreGet.mockResolvedValue(true)
+		vi.mocked(consumeMediaTrigger).mockImplementationOnce(() => {
+			throw new Error("react context lost")
+		})
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
+
+		expect(mockCameraUpload.sync).toHaveBeenCalledWith(expect.objectContaining({ manual: false }))
+		expect(mockOfflineSync.sync).toHaveBeenCalledTimes(1)
+	})
+
+	it("releases the guard after a failed run so the next run executes", async () => {
+		mockSetup.setup.mockRejectedValueOnce(new Error("setup broke"))
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Failed)
+
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		await runTask()
+
+		expect(mockCameraUpload.sync).toHaveBeenCalledTimes(1)
 	})
 })

@@ -107,7 +107,12 @@ vi.mock("@/lib/paths", async () => ({
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 
 import cameraUploadState from "@/features/cameraUpload/cameraUploadState"
-import cameraUpload, { type Config, canonicalRemoteName, MAX_BACKGROUND_UPLOAD_ABORTS } from "@/features/cameraUpload/cameraUpload"
+import cameraUpload, {
+	type Config,
+	canonicalRemoteName,
+	MAX_BACKGROUND_UPLOAD_ABORTS,
+	MAX_UPLOAD_FAILURES
+} from "@/features/cameraUpload/cameraUpload"
 import { listCameraUploadRemote, remoteListingPosition } from "@/features/cameraUpload/remoteListing"
 import { InFlight } from "@filen/shared"
 import { AppState } from "react-native"
@@ -132,6 +137,7 @@ import {
 	mockClearSkippedAssets
 } from "@/tests/mocks/useCameraUploadStore"
 import { fs, File } from "@/tests/mocks/expoFileSystem"
+import { currentMediaGeneration, commitMediaWatermark } from "@/modules/filen-media-trigger"
 import { mockFileHash, blake3BytesForContent, blake3HexForContent, fileHashImplementation } from "@/tests/mocks/reactNativeFileHash"
 import * as FileSystem from "expo-file-system"
 
@@ -557,20 +563,200 @@ describe("background run window", () => {
 
 		expect(transfers.upload).not.toHaveBeenCalled()
 		expect(result.uploaded).toBe(0)
-		// A spent window is not a failure, and must not be recorded as one.
+		// A spent window is not a failure, and must not be recorded as one...
 		expect(result.success).toBe(true)
+		// ...but it is unfinished work, which the background task turns into a follow-up run.
+		expect(result.incomplete).toBe(true)
 		// And nothing EXPENSIVE ran either. Hashing is a full-file read per asset, so a gate placed
 		// after it would still burn the disk (and the battery) for every queued delta once the window
 		// had already closed. Pins the checkpoint ahead of the hash, not merely ahead of the upload.
 		expect(mockFileHash).not.toHaveBeenCalled()
 	})
 
+	// The Android media trigger skips wakes for photos at or below the watermark, so a pass may only
+	// commit one when it truly covered everything it listed. Committing too eagerly would hide photos from
+	// the trigger; the cost of not committing is one extra wake.
+	describe("media-trigger watermark", () => {
+		beforeEach(() => {
+			vi.mocked(currentMediaGeneration).mockReturnValue(42)
+			vi.mocked(commitMediaWatermark).mockClear()
+		})
+
+		afterEach(() => {
+			vi.mocked(currentMediaGeneration).mockReturnValue(null)
+		})
+
+		it("a pass that works through its whole listing commits the generation it started at", async () => {
+			seedAssets(3)
+
+			await cameraUpload.sync({ background: true, deadlineAt: Date.now() + 60_000 })
+
+			expect(commitMediaWatermark).toHaveBeenCalledTimes(1)
+			expect(commitMediaWatermark).toHaveBeenCalledWith(42, expect.any(String))
+		})
+
+		it("reads the generation before listing, so photos saved during the listing are not covered", async () => {
+			seedAssets(1)
+
+			const order: string[] = []
+
+			vi.mocked(currentMediaGeneration).mockImplementation(() => {
+				order.push("generation")
+
+				return 42
+			})
+
+			const engine = cameraUpload as unknown as { deltas: (...args: unknown[]) => Promise<unknown> }
+			const originalDeltas = engine.deltas.bind(cameraUpload)
+			const deltasSpy = vi.spyOn(engine, "deltas").mockImplementation(async (...args: unknown[]) => {
+				order.push("listing")
+
+				return await originalDeltas(...args)
+			})
+
+			try {
+				await cameraUpload.sync({ background: true })
+			} finally {
+				deltasSpy.mockRestore()
+			}
+
+			expect(order.slice(0, 2)).toEqual(["generation", "listing"])
+		})
+
+		it("a pass stopped at its deadline commits nothing", async () => {
+			seedAssets(3)
+
+			await cameraUpload.sync({ background: true, deadlineAt: Date.now() - 1 })
+
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+
+		it("a pass capped by maxUploads commits nothing", async () => {
+			seedAssets(3)
+
+			await cameraUpload.sync({ background: true, maxUploads: 1 })
+
+			expect(transfers.upload).toHaveBeenCalledTimes(1)
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+
+		it("a pass built on a degraded remote listing commits nothing", async () => {
+			seedAssets(1)
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(async (_dir: any, _progress: any, errorCallback: any) => {
+						errorCallback.onErrors([new Error("subtree failed")])
+
+						return { files: [] }
+					}),
+					createDir: vi.fn(async () => ({ uuid: "dir" }))
+				}
+			} as any)
+
+			await cameraUpload.sync({ background: true })
+
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+
+		it("a pass with a failed upload commits nothing, so the trigger keeps waking for that photo", async () => {
+			seedAssets(2)
+
+			vi.mocked(transfers.upload).mockRejectedValueOnce(new Error("upload failed"))
+
+			await cameraUpload.sync({ background: true })
+
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+
+		it("a pass with a cancelled transfer (null upload) commits nothing", async () => {
+			seedAssets(2)
+
+			vi.mocked(transfers.upload).mockResolvedValueOnce(null as any)
+
+			await cameraUpload.sync({ background: true })
+
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+
+		it("an asset given up on after MAX_UPLOAD_FAILURES does not hold the watermark back", async () => {
+			seedAssets(3)
+			;(cameraUpload as any).uploadFailures.set("bg-0", MAX_UPLOAD_FAILURES)
+
+			await cameraUpload.sync({ background: true })
+
+			// The given-up asset was skipped, the others uploaded, and the pass still vouches for the set:
+			// the foreground pass, which ignores the watermark, is what retries a given-up asset.
+			expect(transfers.upload).toHaveBeenCalledTimes(2)
+			expect(commitMediaWatermark).toHaveBeenCalledTimes(1)
+		})
+
+		it("commits nothing when the generation is unavailable (iOS, or no native module)", async () => {
+			vi.mocked(currentMediaGeneration).mockReturnValue(null)
+			seedAssets(2)
+
+			await cameraUpload.sync({ background: true })
+
+			expect(commitMediaWatermark).not.toHaveBeenCalled()
+		})
+	})
+
+	it("a cancel that lands after the last upload does not report the pass incomplete", async () => {
+		seedAssets(2)
+
+		let calls = 0
+
+		vi.mocked(transfers.upload).mockImplementation(async () => {
+			calls++
+
+			if (calls === 2) {
+				// The deadline fires just as the last transfer lands: nothing is left behind.
+				cameraUpload.cancelBackground()
+			}
+
+			return { files: [] } as any
+		})
+
+		const result = await cameraUpload.sync({ background: true })
+
+		expect(result.uploaded).toBe(2)
+		expect(result.incomplete).toBe(false)
+	})
+
+	it("a cancel during an early skip does not report the pass incomplete", async () => {
+		const spy = vi.spyOn(cameraUpload as unknown as { getConfig: () => Promise<Config> }, "getConfig").mockImplementation(async () => {
+			// A config change cancels the engine while this pass is still at its gates.
+			cameraUpload.cancel()
+
+			return { enabled: false } as unknown as Config
+		})
+
+		try {
+			const result = await cameraUpload.sync({ background: true })
+
+			expect(result.skipped).toBe("notConfigured")
+			expect(result.incomplete).toBe(false)
+		} finally {
+			spy.mockRestore()
+		}
+	})
+
 	it("does not apply a deadline to a foreground pass that was given none", async () => {
 		seedAssets(4)
 
-		await cameraUpload.sync()
+		const result = await cameraUpload.sync()
 
 		expect(transfers.upload).toHaveBeenCalledTimes(4)
+		expect(result.incomplete).toBe(false)
+	})
+
+	it("a background pass that drains its whole set inside the window is not incomplete", async () => {
+		seedAssets(3)
+
+		const result = await cameraUpload.sync({ background: true, deadlineAt: Date.now() + 60_000 })
+
+		expect(result.uploaded).toBe(3)
+		expect(result.incomplete).toBe(false)
 	})
 
 	it("re-fires the dropped foreground pass — uncapped and undeadlined — when the app is actually active", async () => {
@@ -748,6 +934,9 @@ describe("background run window", () => {
 
 		expect(result.success).toBe(true)
 		expect(result.uploaded).toBe(0)
+		// Work was left behind: the background task turns this into a follow-up run. The workers leave at
+		// the loop top on abort, never reaching a soft-stop checkpoint, so this must not hinge on one.
+		expect(result.incomplete).toBe(true)
 
 		// By identity and by value, not just "something was written": the counter is what
 		// MAX_BACKGROUND_UPLOAD_ABORTS counts against, so an off-by-one or a write against the wrong
@@ -789,6 +978,7 @@ describe("background run window", () => {
 			// A spent window is an ordinary outcome, not a failure, and nothing was aborted — so no asset
 			// earns a persisted background-abort from it.
 			expect(result.success).toBe(true)
+			expect(result.incomplete).toBe(true)
 			expect(cameraUploadState.aborts.size).toBe(0)
 		} finally {
 			nowSpy.mockRestore()

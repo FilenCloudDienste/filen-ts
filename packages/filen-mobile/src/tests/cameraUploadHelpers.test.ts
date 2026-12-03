@@ -54,6 +54,7 @@ import {
 	mergedHashEntryPaths,
 	HASH_ENTRY_MAX_PATHS
 } from "@/features/cameraUpload/cameraUploadHelpers"
+import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfig"
 
 // The PREVIOUS dedup-key pipeline (normalizeFilePathForSdk ∘ Paths.join), replicated
 // verbatim so compatibility tests can prove the raw composition produces byte-identical
@@ -1262,5 +1263,36 @@ describe("parentTreePath", () => {
 
 		expect(parentTreePath("/photo.jpg")).toBe("/")
 		expect(parentTreePath("photo.jpg")).toBe("/")
+	})
+})
+
+describe("mediaTriggerConfigKey", () => {
+	const base = {
+		albumIds: ["b", "a"],
+		afterActivation: false,
+		activationTimestamp: 1000,
+		compress: false,
+		remoteDir: { inner: [{ uuid: "dir-1" }] }
+	}
+
+	it("does not depend on the order albums were selected in", () => {
+		expect(mediaTriggerConfigKey({ ...base, albumIds: ["a", "b"] })).toBe(mediaTriggerConfigKey(base))
+	})
+
+	it("changes with every setting that decides which photos a pass uploads", () => {
+		const key = mediaTriggerConfigKey(base)
+
+		expect(mediaTriggerConfigKey({ ...base, albumIds: ["a"] })).not.toBe(key)
+		expect(mediaTriggerConfigKey({ ...base, afterActivation: true })).not.toBe(key)
+		expect(mediaTriggerConfigKey({ ...base, compress: true })).not.toBe(key)
+		expect(mediaTriggerConfigKey({ ...base, remoteDir: { inner: [{ uuid: "dir-2" }] } })).not.toBe(key)
+		expect(mediaTriggerConfigKey({ ...base, remoteDir: null })).not.toBe(key)
+	})
+
+	it("ignores the activation timestamp while the activation cut-off is off", () => {
+		expect(mediaTriggerConfigKey({ ...base, activationTimestamp: 5000 })).toBe(mediaTriggerConfigKey(base))
+		expect(mediaTriggerConfigKey({ ...base, afterActivation: true, activationTimestamp: 5000 })).not.toBe(
+			mediaTriggerConfigKey({ ...base, afterActivation: true })
+		)
 	})
 })

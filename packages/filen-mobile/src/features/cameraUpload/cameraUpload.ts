@@ -9,6 +9,8 @@ import { type UnwrapFileMetaResult, unwrapFileMeta, unwrapDirMeta, unwrappedDirI
 import { normalizeFilePathForExpo, stripUriFragmentAndQuery } from "@/lib/paths"
 import { isConvertHeicToJpgEnabled, convertHeicToJpg } from "@/lib/imageConversion"
 import { transplantMetadata } from "@/modules/filen-exif"
+import { commitMediaWatermark, currentMediaGeneration } from "@/modules/filen-media-trigger"
+import { mediaTriggerConfigKey } from "@/features/cameraUpload/mediaTriggerConfig"
 import transfers from "@/features/transfers/transfers"
 import * as FileSystem from "expo-file-system"
 import { extnameOf } from "@/lib/previewType"
@@ -1244,7 +1246,18 @@ class CameraUpload {
 		 * would really start. That leaves the hard abort as the backstop it was meant to be.
 		 */
 		deadlineAt?: number
-	}): Promise<{ success: boolean; error?: unknown; skipped?: CameraUploadSkipReason; uploaded?: number }> {
+	}): Promise<{
+		success: boolean
+		error?: unknown
+		skipped?: CameraUploadSkipReason
+		uploaded?: number
+		/**
+		 * The pass stopped before finishing its delta set: its deadlineAt window ran out, or it was
+		 * aborted. Tells the background task that work remains, so it can ask for a follow-up run instead
+		 * of leaving the rest to the next photo or the next scheduled run.
+		 */
+		incomplete?: boolean
+	}> {
 		const remoteListingSince = params?.remoteListingSince ?? remoteListingPosition()
 		// Capture the controller once so that cancel() — which aborts it and creates a
 		// fresh one for future syncs — reliably stops every operation in this sync via
@@ -1252,6 +1265,16 @@ class CameraUpload {
 		const abortController = this.globalAbortController
 		let skipped: CameraUploadSkipReason | undefined = undefined
 		let uploaded = 0
+		// Set when a soft-stop checkpoint ends the pass (see windowSpent below). Every checkpoint sits where a
+		// delta is about to be worked on, so a stop there always leaves that delta (and any after it) undone.
+		let stoppedAtDeadline = false
+		// Deltas this pass neither uploaded nor gave up on: a failed or aborted upload. Holds back the
+		// media-trigger watermark, so the trigger keeps waking for them. Assets given up on (past
+		// MAX_UPLOAD_FAILURES, surfaced for a manual retry) or exiled from background runs (past
+		// MAX_BACKGROUND_UPLOAD_ABORTS) are not counted: the foreground pass is what retries those.
+		let unresolved = 0
+		// Whether an abort left deltas the upload pipeline never picked up.
+		let deltasLeft = false
 
 		const result = await run(async defer => {
 			if (this.syncing) {
@@ -1459,6 +1482,11 @@ class CameraUpload {
 				})
 			}
 
+			// Android media trigger (modules/filen-media-trigger): where MediaStore stood before this pass
+			// listed it. Read BEFORE listing, so a photo saved while the listing runs is never counted as
+			// covered by this pass. Committed at the end only if the pass finished everything it found.
+			const generationAtListing = currentMediaGeneration()
+
 			const {
 				deltas: allDeltas,
 				localListing,
@@ -1579,7 +1607,7 @@ class CameraUpload {
 			// Explicit rather than truthiness: `maxUploads: 0` is a real (if unused) ceiling meaning
 			// "upload nothing", and a truthy test would silently widen it to the whole set.
 			const prioritised = params?.background === true || params?.maxUploads !== undefined
-			const deltas = prioritised
+			const eligibleDeltas = prioritised
 				? allDeltas
 						.filter(
 							localFile =>
@@ -1590,8 +1618,8 @@ class CameraUpload {
 								(b.info.modificationTime ?? b.info.creationTime ?? 0) -
 								(a.info.modificationTime ?? a.info.creationTime ?? 0)
 						)
-						.slice(0, params?.maxUploads ?? allDeltas.length)
 				: allDeltas
+			const deltas = prioritised ? eligibleDeltas.slice(0, params?.maxUploads ?? eligibleDeltas.length) : eligibleDeltas
 
 			// BACKGROUND mirror mode: drop the shield ONLY for the picked deltas whose tree key is
 			// absent from the clean remote listing, right before the worker runs (scope-narrowing
@@ -1646,14 +1674,28 @@ class CameraUpload {
 
 			// One definition for all three soft-stop checkpoints below (see deadlineAt on sync()). A pass
 			// given no deadline — every foreground pass — is never window-bound, so this is always false
-			// for it.
-			const windowSpent = (): boolean => params?.deadlineAt !== undefined && Date.now() >= params.deadlineAt
+			// for it. A true answer also records stoppedAtDeadline: the checkpoint is about to give up.
+			const windowSpent = (): boolean => {
+				if (params?.deadlineAt === undefined || Date.now() < params.deadlineAt) {
+					return false
+				}
+
+				stoppedAtDeadline = true
+
+				return true
+			}
 
 			const uploadWorker = async (): Promise<void> => {
 				while (true) {
 					const index = nextDeltaIndex++
 
-					if (index >= deltas.length || abortController.signal.aborted) {
+					if (index >= deltas.length) {
+						return
+					}
+
+					if (abortController.signal.aborted) {
+						deltasLeft = true
+
 						return
 					}
 
@@ -1978,6 +2020,8 @@ class CameraUpload {
 								await cameraUploadState.setAbort(assetId, (cameraUploadState.getAbort(assetId) ?? 0) + 1)
 							}
 
+							unresolved++
+
 							return
 						}
 
@@ -1989,6 +2033,8 @@ class CameraUpload {
 					})
 
 					if (!result.success) {
+						unresolved++
+
 						if (abortController.signal.aborted) {
 							// Thrown-abort surface (staging copy / parent-dir creation aborted
 							// before transfers.upload resolved null) — same persistent counting
@@ -2060,6 +2106,22 @@ class CameraUpload {
 			if (!params?.background) {
 				this.lastCompletedAt = Date.now()
 			}
+
+			// Lets the media trigger skip wakes for photos this pass already covered. Only a pass that
+			// saw a clean listing and resolved ALL of it vouches for that: not one capped by maxUploads,
+			// stopped at its deadline, aborted, built on a degraded listing whose gaps are not evidence of
+			// anything, or left with a failed upload (`unresolved`), which the trigger must keep waking for.
+			if (
+				generationAtListing !== null &&
+				deltas.length === eligibleDeltas.length &&
+				unresolved === 0 &&
+				!stoppedAtDeadline &&
+				!abortController.signal.aborted &&
+				!localListing.degraded &&
+				!remoteListing.degraded
+			) {
+				commitMediaWatermark(generationAtListing, mediaTriggerConfigKey(config))
+			}
 		})
 
 		// BG-03: a foreground sync was requested (and dropped by the in-flight guard) while THIS background
@@ -2084,7 +2146,7 @@ class CameraUpload {
 		if (!result.success) {
 			if (abortController.signal.aborted) {
 				// Cancellation (deadline / user) is not a failure.
-				return { success: true, uploaded }
+				return { success: true, uploaded, incomplete: true }
 			}
 
 			logger.error("cameraUpload", "Sync run failed unexpectedly", { error: result.error })
@@ -2099,7 +2161,15 @@ class CameraUpload {
 			return { success: false, error: result.error, uploaded }
 		}
 
-		return { success: true, skipped, uploaded }
+		// A hard abort (deadline, expiration) usually lands while workers sit in a transfer, and they then
+		// leave at the loop top without reaching a soft-stop checkpoint, so an abort counts too, but only
+		// with work actually left: an abort after the last upload, or during an early skip, left nothing.
+		return {
+			success: true,
+			skipped,
+			uploaded,
+			incomplete: stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0))
+		}
 	}
 }
 

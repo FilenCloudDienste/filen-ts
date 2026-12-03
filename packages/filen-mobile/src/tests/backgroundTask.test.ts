@@ -102,6 +102,7 @@ import {
 } from "@/features/cameraUpload/backgroundTask"
 import { Platform } from "react-native"
 import backgroundRunLog from "@/features/cameraUpload/backgroundRunLog"
+import { enableMediaTrigger, disableMediaTrigger } from "@/modules/filen-media-trigger"
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -136,7 +137,7 @@ describe("registerBackgroundSync", () => {
 	it("registers the task when status equals BackgroundTaskStatus.Available", async () => {
 		mockBackgroundTask.getStatusAsync.mockResolvedValue(mockBackgroundTask.BackgroundTaskStatus.Available)
 
-		await registerBackgroundSync()
+		await registerBackgroundSync({ mediaTrigger: null })
 
 		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledWith("filen-camera-upload-sync", { minimumInterval: 180 })
 	})
@@ -144,7 +145,7 @@ describe("registerBackgroundSync", () => {
 	it("skips registration when status is Restricted", async () => {
 		mockBackgroundTask.getStatusAsync.mockResolvedValue(mockBackgroundTask.BackgroundTaskStatus.Restricted)
 
-		await registerBackgroundSync()
+		await registerBackgroundSync({ mediaTrigger: null })
 
 		expect(mockBackgroundTask.registerTaskAsync).not.toHaveBeenCalled()
 	})
@@ -152,7 +153,7 @@ describe("registerBackgroundSync", () => {
 	it("does not throw when getStatusAsync rejects, and does not register the task", async () => {
 		mockBackgroundTask.getStatusAsync.mockRejectedValue(new Error("unavailable"))
 
-		await expect(registerBackgroundSync()).resolves.toBeUndefined()
+		await expect(registerBackgroundSync({ mediaTrigger: null })).resolves.toBeUndefined()
 		expect(mockBackgroundTask.registerTaskAsync).not.toHaveBeenCalled()
 	})
 
@@ -160,7 +161,7 @@ describe("registerBackgroundSync", () => {
 		mockBackgroundTask.getStatusAsync.mockResolvedValue(mockBackgroundTask.BackgroundTaskStatus.Available)
 		mockBackgroundTask.registerTaskAsync.mockRejectedValue(new Error("register failed"))
 
-		await expect(registerBackgroundSync()).resolves.toBeUndefined()
+		await expect(registerBackgroundSync({ mediaTrigger: null })).resolves.toBeUndefined()
 		// Ensures the code reached registerTaskAsync before the rejection — without this
 		// assertion the test would pass even if status-check early-returned silently.
 		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledWith("filen-camera-upload-sync", { minimumInterval: 180 })
@@ -169,12 +170,58 @@ describe("registerBackgroundSync", () => {
 	it("calls registerTaskAsync on every invocation (no idempotency guard)", async () => {
 		mockBackgroundTask.getStatusAsync.mockResolvedValue(mockBackgroundTask.BackgroundTaskStatus.Available)
 
-		await registerBackgroundSync()
-		await registerBackgroundSync()
+		await registerBackgroundSync({ mediaTrigger: null })
+		await registerBackgroundSync({ mediaTrigger: null })
 
 		// registerBackgroundSync has no isTaskRegisteredAsync guard, so both calls
 		// reach registerTaskAsync — this documents and verifies that behavior.
 		expect(mockBackgroundTask.registerTaskAsync).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe("registerBackgroundSync — media trigger", () => {
+	const SETTINGS = { avoidCellular: true, pauseOnPowerSave: false, albumIds: ["-1739773001"], configKey: "key" }
+
+	it("arms the media trigger after registering when asked to", async () => {
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(enableMediaTrigger).toHaveBeenCalledTimes(1)
+		expect(enableMediaTrigger).toHaveBeenCalledWith(SETTINGS)
+		expect(disableMediaTrigger).not.toHaveBeenCalled()
+	})
+
+	it("disarms the media trigger when only the offline producers need the task", async () => {
+		await registerBackgroundSync({ mediaTrigger: null })
+
+		expect(disableMediaTrigger).toHaveBeenCalledTimes(1)
+		expect(enableMediaTrigger).not.toHaveBeenCalled()
+	})
+
+	// A trigger armed by an earlier launch persists natively; it must be disarmed, not just left alone.
+	it("disarms the media trigger when background tasks are unavailable", async () => {
+		mockBackgroundTask.getStatusAsync.mockResolvedValue(mockBackgroundTask.BackgroundTaskStatus.Restricted)
+
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(enableMediaTrigger).not.toHaveBeenCalled()
+		expect(disableMediaTrigger).toHaveBeenCalledTimes(1)
+	})
+
+	it("disarms the media trigger when registration throws", async () => {
+		mockBackgroundTask.registerTaskAsync.mockRejectedValue(new Error("register failed"))
+
+		await registerBackgroundSync({ mediaTrigger: SETTINGS })
+
+		expect(enableMediaTrigger).not.toHaveBeenCalled()
+		expect(disableMediaTrigger).toHaveBeenCalledTimes(1)
+	})
+
+	it("does not throw when the native trigger throws", async () => {
+		vi.mocked(enableMediaTrigger).mockImplementationOnce(() => {
+			throw new Error("work manager unavailable")
+		})
+
+		await expect(registerBackgroundSync({ mediaTrigger: SETTINGS })).resolves.toBeUndefined()
 	})
 })
 
@@ -202,6 +249,14 @@ describe("unregisterBackgroundSync", () => {
 
 		await expect(unregisterBackgroundSync()).resolves.toBeUndefined()
 		expect(mockBackgroundTask.unregisterTaskAsync).not.toHaveBeenCalled()
+	})
+
+	it("disarms the media trigger even when the task is not registered", async () => {
+		mockTaskManager.isTaskRegisteredAsync.mockResolvedValue(false)
+
+		await unregisterBackgroundSync()
+
+		expect(disableMediaTrigger).toHaveBeenCalledTimes(1)
 	})
 
 	it("does not throw when unregisterTaskAsync rejects", async () => {
