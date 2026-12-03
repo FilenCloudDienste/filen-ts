@@ -28,6 +28,24 @@ vi.mock("@/lib/logger", () => ({ default: loggerMock }))
 // The real module reaches expo-localization.
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
+// The real module imports @filen/sdk-rs, which cannot load in Node. notesOffline only needs the composite
+// abort signal (a background pass combines its own cancelBackground() signal with the shared one).
+vi.mock("@/lib/signals", () => ({
+	createCompositeAbortSignal: (...signals: AbortSignal[]) => {
+		const controller = new AbortController()
+
+		for (const signal of signals) {
+			if (signal.aborted) {
+				controller.abort()
+			} else {
+				signal.addEventListener("abort", () => controller.abort(), { once: true })
+			}
+		}
+
+		return Object.assign(controller.signal, { dispose: () => {} })
+	}
+}))
+
 // Sentinel a test can plant to make exactly one row undecodable.
 const CORRUPT_ROW = "__corrupt__"
 
@@ -954,6 +972,38 @@ describe("pass coalescing", () => {
 		await Promise.all([foreground, background])
 
 		expect(notesFetchMock).toHaveBeenCalledTimes(2)
+	})
+
+	// The background task's deadline calls cancelBackground(). By then the user may have a pass of their
+	// own running on this singleton, which must survive it.
+	it("cancelBackground() leaves a foreground pass running", async () => {
+		kvStore.set("notesOffline:marked:a", { editedTimestamp: "10" })
+		notesFetchMock.mockResolvedValue([note("a", 10)])
+
+		const notesOffline = new NotesOffline()
+		const foreground = notesOffline.sync()
+
+		notesOffline.cancelBackground()
+
+		await foreground
+
+		expect(notesFetchMock).toHaveBeenCalledTimes(1)
+	})
+
+	it("cancelBackground() stops a background pass queued behind a foreground one, before it fetches", async () => {
+		kvStore.set("notesOffline:marked:a", { editedTimestamp: "10" })
+		notesFetchMock.mockResolvedValue([note("a", 10)])
+
+		const notesOffline = new NotesOffline()
+		const foreground = notesOffline.sync()
+		const background = notesOffline.sync({ background: true })
+
+		notesOffline.cancelBackground()
+
+		await Promise.all([foreground, background])
+
+		// The foreground pass fetched; the cancelled background pass never did.
+		expect(notesFetchMock).toHaveBeenCalledTimes(1)
 	})
 
 	// Reconnect is the opposite of a spurious wake — socket events are lost while offline, so it is

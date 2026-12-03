@@ -239,12 +239,24 @@ export class OfflineSync {
 	private readonly standaloneHealBackoff: HealBackoff = new Map()
 	private readonly treeHealBackoff: HealBackoff = new Map()
 	private inFlight: Promise<void> | null = null
+	// Whether the in-flight pass was started by a background caller (see cancelBackground).
+	private inFlightBackground = false
 	private lastCompletedAt = 0
 	private abortController = new AbortController()
 
 	public cancel(): void {
 		this.abortController.abort()
 		this.abortController = new AbortController()
+	}
+
+	/**
+	 * Aborts the in-flight pass only if a BACKGROUND caller started it; for the background task's deadline
+	 * and expiration. A background phase that joined a pass the user started must not cancel it.
+	 */
+	public cancelBackground(): void {
+		if (this.inFlight && this.inFlightBackground) {
+			this.cancel()
+		}
 	}
 
 	public async sync({ manual, background }: { manual?: boolean; background?: boolean } = {}): Promise<void> {
@@ -269,6 +281,7 @@ export class OfflineSync {
 		// passes trust the metas. background ⟹ BUDGETED (see runPass): tree selection is gated
 		// by meta size and standalone files are capped, so an OS background window never pays a
 		// deep tree's full listing.
+		this.inFlightBackground = background === true
 		this.inFlight = this.runPass({
 			thorough: manual === true,
 			background: background === true
@@ -278,6 +291,7 @@ export class OfflineSync {
 			throw e
 		}).finally(() => {
 			this.inFlight = null
+			this.inFlightBackground = false
 		})
 
 		return this.inFlight

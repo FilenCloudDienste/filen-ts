@@ -26,7 +26,7 @@ const { mockTaskManager, mockBackgroundTask, mockRemoveListener, mockSetup, mock
 
 	const mockSetup = { setup: vi.fn().mockResolvedValue({ isAuthed: false }) }
 
-	const mockCameraUpload = { cancel: vi.fn(), sync: vi.fn().mockResolvedValue(undefined) }
+	const mockCameraUpload = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn().mockResolvedValue(undefined) }
 
 	return { mockTaskManager, mockBackgroundTask, mockRemoveListener, mockSetup, mockCameraUpload, capturedTaskCallback }
 })
@@ -51,7 +51,8 @@ vi.mock("@/features/cameraUpload/cameraUpload", () => ({ default: mockCameraUplo
 vi.mock("@/features/offline/offlineSync", () => ({
 	default: {
 		sync: vi.fn(async () => undefined),
-		cancel: vi.fn()
+		cancel: vi.fn(),
+		cancelBackground: vi.fn()
 	}
 }))
 
@@ -60,7 +61,8 @@ vi.mock("@/features/offline/offlineSync", () => ({
 vi.mock("@/features/notes/notesOffline", () => ({
 	default: {
 		sync: vi.fn(async () => undefined),
-		cancel: vi.fn()
+		cancel: vi.fn(),
+		cancelBackground: vi.fn()
 	}
 }))
 
@@ -323,21 +325,26 @@ describe("background task callback (defineTask body)", () => {
 			expect(mockBackgroundTask.addExpirationListener).toHaveBeenCalledWith(expect.any(Function))
 		})
 
-		it("calls cameraUpload.cancel when the expiration listener fires on iOS", async () => {
+		it("cancels the background camera pass when the expiration listener fires mid-camera-phase on iOS", async () => {
 			;(Platform as { OS: string }).OS = "ios"
-			mockSetup.setup.mockResolvedValue({ isAuthed: false })
+			mockSetup.setup.mockResolvedValue({ isAuthed: true })
 
 			let expirationCallback: (() => void) | null = null
 			mockBackgroundTask.addExpirationListener.mockImplementation((cb: () => void) => {
 				expirationCallback = cb
 				return { remove: mockRemoveListener }
 			})
+			mockCameraUpload.sync.mockImplementation(async () => {
+				expirationCallback?.()
+
+				return { success: true }
+			})
 
 			await runTask()
 
-			expect(expirationCallback).not.toBeNull()
-			expirationCallback!()
-			expect(mockCameraUpload.cancel).toHaveBeenCalledTimes(1)
+			expect(mockCameraUpload.cancelBackground).toHaveBeenCalledTimes(1)
+			// Never the full cancel(): it would also abort a foreground pass and wipe unrelated state.
+			expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
 		})
 
 		it("removes the expiration listener via defer after the task body completes on iOS", async () => {
@@ -366,6 +373,7 @@ describe("background task callback (defineTask body)", () => {
 			await runTask()
 
 			expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
+			expect(mockCameraUpload.cancelBackground).not.toHaveBeenCalled()
 			expect(mockRemoveListener).not.toHaveBeenCalled()
 		})
 	})

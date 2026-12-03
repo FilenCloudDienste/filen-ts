@@ -840,6 +840,85 @@ describe("cancel", () => {
 	})
 })
 
+// The background task's deadline/expiration must only stop ITS pass: by then the user may have opened
+// the app and started a foreground pass on this same singleton.
+describe("cancelBackground", () => {
+	const drain = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
+	// Parks a pass on a gated getConfig so it stays in flight; a disabled config then ends it at once.
+	function gatePass(): { release: () => void; restore: () => void } {
+		let release: () => void = () => {}
+		const gate = new Promise<void>(resolve => {
+			release = resolve
+		})
+		let calls = 0
+		const spy = vi.spyOn(cameraUpload as unknown as { getConfig: () => Promise<Config> }, "getConfig").mockImplementation(async () => {
+			calls++
+
+			if (calls === 1) {
+				await gate
+			}
+
+			return { enabled: false } as unknown as Config
+		})
+
+		return { release, restore: () => spy.mockRestore() }
+	}
+
+	it("does nothing when no pass is in flight", () => {
+		const controller = (cameraUpload as any).globalAbortController as AbortController
+
+		cameraUpload.cancelBackground()
+
+		expect(controller.signal.aborted).toBe(false)
+		expect((cameraUpload as any).globalAbortController).toBe(controller)
+	})
+
+	it("leaves a foreground pass running", async () => {
+		const pass = gatePass()
+		const fg = cameraUpload.sync()
+
+		await drain()
+
+		const controller = (cameraUpload as any).globalAbortController as AbortController
+
+		cameraUpload.cancelBackground()
+
+		expect(controller.signal.aborted).toBe(false)
+		expect((cameraUpload as any).syncing).toBe(true)
+
+		pass.release()
+		await fg
+		pass.restore()
+	})
+
+	it("aborts a background pass without wiping unrelated state, and keeps the pass's slot until it unwinds", async () => {
+		const pass = gatePass()
+
+		mockClearSkippedAssets.mockClear()
+
+		const bg = cameraUpload.sync({ background: true })
+
+		await drain()
+
+		const controller = (cameraUpload as any).globalAbortController as AbortController
+
+		cameraUpload.cancelBackground()
+
+		expect(controller.signal.aborted).toBe(true)
+		// Unlike cancel(), the slot stays taken until the aborted pass unwinds, so nothing can overlap it.
+		expect((cameraUpload as any).syncing).toBe(true)
+		// Unlike cancel(), skipped assets (and failure counts) survive: the deadline says nothing about them.
+		expect(mockClearSkippedAssets).not.toHaveBeenCalled()
+
+		pass.release()
+		await bg
+
+		expect((cameraUpload as any).syncing).toBe(false)
+		pass.restore()
+	})
+})
+
 // ─── Constructor event subscriptions ─────────────────────────────────────────
 
 describe("constructor events", () => {

@@ -45,11 +45,15 @@ const {
 
 	const mockSetup = { setup: vi.fn(async () => ({ isAuthed: false })) }
 
-	const mockCameraUpload = { cancel: vi.fn(), sync: vi.fn(async (): Promise<{ success: boolean; error?: unknown }> => ({ success: true })) }
+	const mockCameraUpload = {
+		cancel: vi.fn(),
+		cancelBackground: vi.fn(),
+		sync: vi.fn(async (): Promise<{ success: boolean; error?: unknown }> => ({ success: true }))
+	}
 
-	const mockOfflineSync = { cancel: vi.fn(), sync: vi.fn(async () => undefined) }
+	const mockOfflineSync = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn(async () => undefined) }
 
-	const mockNotesOffline = { cancel: vi.fn(), sync: vi.fn(async () => undefined) }
+	const mockNotesOffline = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn(async () => undefined) }
 
 	const mockSecureStoreGet = vi.fn(async () => null as unknown)
 
@@ -109,7 +113,7 @@ vi.mock("@/features/cameraUpload/backgroundRunLog", () => ({
 }))
 
 import "@/features/cameraUpload/backgroundTask"
-import { BACKGROUND_RUN_BUDGET_MS } from "@/features/cameraUpload/backgroundTask"
+import { BACKGROUND_RUN_BUDGET_MS, CANCEL_GRACE_MS } from "@/features/cameraUpload/backgroundTask"
 import { Platform } from "react-native"
 
 async function runTask(): Promise<unknown> {
@@ -372,7 +376,7 @@ describe("hardening — budgeted offline phase wiring", () => {
 		expect(result).toBe(mockBackgroundTask.BackgroundTaskResult.Failed)
 	})
 
-	it("the run-budget deadline cancels EVERY engine", async () => {
+	it("the run-budget deadline cancels only the current phase's engine (camera: background pass only)", async () => {
 		vi.useFakeTimers()
 
 		try {
@@ -392,9 +396,12 @@ describe("hardening — budgeted offline phase wiring", () => {
 			// Let the task reach the hanging camera sync, then blow the budget.
 			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + 1_000)
 
-			expect(mockCameraUpload.cancel).toHaveBeenCalledTimes(1)
-			expect(mockOfflineSync.cancel).toHaveBeenCalledTimes(1)
-			expect(mockNotesOffline.cancel).toHaveBeenCalledTimes(1)
+			// The camera engine may be serving a foreground pass by now: only a background pass is aborted,
+			// and the offline engines, which this run has not reached, are left alone.
+			expect(mockCameraUpload.cancelBackground).toHaveBeenCalledTimes(1)
+			expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
+			expect(mockOfflineSync.cancelBackground).not.toHaveBeenCalled()
+			expect(mockNotesOffline.cancelBackground).not.toHaveBeenCalled()
 
 			releaseSync()
 
@@ -404,7 +411,85 @@ describe("hardening — budgeted offline phase wiring", () => {
 		}
 	})
 
-	it("the iOS expiration listener cancels EVERY engine", async () => {
+	it("an offline phase that rejects before any cancel still fails the run", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockSecureStoreGet.mockResolvedValue(true)
+		mockOfflineSync.sync.mockRejectedValueOnce(new Error("offline pass broke"))
+
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Failed)
+	})
+
+	it("the deadline gives an aborted pass of the run's own a grace period to unwind", async () => {
+		vi.useFakeTimers()
+
+		try {
+			mockSetup.setup.mockResolvedValue({ isAuthed: true })
+			mockSecureStoreGet.mockResolvedValue(true)
+
+			// The run's own background offline pass: aborted at the deadline, it needs a moment to unwind.
+			let unwound = false
+
+			mockOfflineSync.sync.mockImplementationOnce(
+				() =>
+					new Promise<undefined>(resolve => {
+						mockOfflineSync.cancelBackground.mockImplementationOnce(() => {
+							setTimeout(() => {
+								unwound = true
+								resolve(undefined)
+							}, 1_000)
+						})
+					})
+			)
+
+			let unwoundAtFlush: boolean | null = null
+
+			mockKvFlushNow.mockImplementationOnce(async () => {
+				unwoundAtFlush = unwound
+			})
+
+			const task = runTask()
+
+			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
+			await task
+
+			// The flush ran after the pass had unwound, not while it was still writing.
+			expect(unwoundAtFlush).toBe(true)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("the deadline stops the run waiting on an offline pass the user started (which it must not abort)", async () => {
+		vi.useFakeTimers()
+
+		try {
+			mockSetup.setup.mockResolvedValue({ isAuthed: true })
+			mockSecureStoreGet.mockResolvedValue(true)
+			// The phase joined the user's pass, which outlasts the run budget by far.
+			mockOfflineSync.sync.mockImplementationOnce(() => new Promise<undefined>(() => {}))
+
+			let settled = false
+			const task = runTask().then(result => {
+				settled = true
+
+				return result
+			})
+
+			await vi.advanceTimersByTimeAsync(BACKGROUND_RUN_BUDGET_MS + CANCEL_GRACE_MS + 1_000)
+
+			expect(settled).toBe(true)
+			// It stopped waiting; the user's pass was left alone (cancelBackground only aborts background passes).
+			expect(mockOfflineSync.cancelBackground).toHaveBeenCalledTimes(1)
+			expect(mockOfflineSync.cancel).not.toHaveBeenCalled()
+			expect(mockNotesOffline.sync).not.toHaveBeenCalled()
+
+			await task
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("an iOS expiration after the run ended cancels nothing (the user may have foreground passes running)", async () => {
 		;(Platform as { OS: string }).OS = "ios"
 		mockSetup.setup.mockResolvedValue({ isAuthed: false })
 
@@ -423,9 +508,33 @@ describe("hardening — budgeted offline phase wiring", () => {
 		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 		expirationCallback!()
 
-		expect(mockCameraUpload.cancel).toHaveBeenCalledTimes(1)
-		expect(mockOfflineSync.cancel).toHaveBeenCalledTimes(1)
-		expect(mockNotesOffline.cancel).toHaveBeenCalledTimes(1)
+		expect(mockCameraUpload.cancel).not.toHaveBeenCalled()
+		expect(mockCameraUpload.cancelBackground).not.toHaveBeenCalled()
+		expect(mockOfflineSync.cancelBackground).not.toHaveBeenCalled()
+		expect(mockNotesOffline.cancelBackground).not.toHaveBeenCalled()
+	})
+
+	it("an iOS expiration during the offline-notes phase cancels only the notes engine", async () => {
+		;(Platform as { OS: string }).OS = "ios"
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+
+		let expirationCallback: (() => void) | null = null
+
+		mockBackgroundTask.addExpirationListener.mockImplementation((cb: () => void) => {
+			expirationCallback = cb
+
+			return { remove: mockRemoveListener }
+		})
+
+		mockNotesOffline.sync.mockImplementation(async () => {
+			expirationCallback?.()
+		})
+
+		await runTask()
+
+		expect(mockNotesOffline.cancelBackground).toHaveBeenCalledTimes(1)
+		expect(mockCameraUpload.cancelBackground).not.toHaveBeenCalled()
+		expect(mockOfflineSync.cancelBackground).not.toHaveBeenCalled()
 	})
 
 	it("an expiration during the offline-FILES phase prevents the notes phase from STARTING", async () => {
@@ -482,7 +591,8 @@ describe("hardening — budgeted offline phase wiring", () => {
 
 		await runTask()
 
-		expect(mockOfflineSync.cancel).toHaveBeenCalledTimes(1)
+		expect(mockCameraUpload.cancelBackground).toHaveBeenCalledTimes(1)
+		expect(mockOfflineSync.cancelBackground).not.toHaveBeenCalled()
 		expect(mockOfflineSync.sync).not.toHaveBeenCalled()
 		// Both remaining phases, not just the next one — the run-local flag gates every one of them.
 		expect(mockNotesOffline.sync).not.toHaveBeenCalled()
@@ -648,11 +758,11 @@ describe("hardening — persist-before-suspend flushes", () => {
 		)
 	})
 
-	it("BG-02: a throwing engine cancel does not block the remaining engines' cancels", async () => {
+	it("BG-02: a throwing engine cancel cannot escape the expiration callback or break the run", async () => {
 		;(Platform as { OS: string }).OS = "ios"
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
 		mockSecureStoreGet.mockResolvedValue(true)
-		mockCameraUpload.cancel.mockImplementation(() => {
+		mockCameraUpload.cancelBackground.mockImplementationOnce(() => {
 			throw new Error("cancel boom")
 		})
 
@@ -664,21 +774,19 @@ describe("hardening — persist-before-suspend flushes", () => {
 			return { remove: mockRemoveListener }
 		})
 
-		// Fire the expiration mid-camera-phase → cancelRun → cancelBackgroundWork, where
-		// cameraUpload.cancel() throws.
+		// Fire the expiration mid-camera-phase → cancelRun → cancelBackgroundWork, where the cancel throws.
 		mockCameraUpload.sync.mockImplementation(async () => {
-			expirationCallback?.()
+			expect(() => expirationCallback?.()).not.toThrow()
 
 			return { success: true }
 		})
 
-		await runTask()
+		await expect(runTask()).resolves.toBe(mockBackgroundTask.BackgroundTaskResult.Success)
 
-		expect(mockCameraUpload.cancel).toHaveBeenCalled()
-		// Pre-fix the throw escaped cancelBackgroundWork before reaching offlineSync.cancel; the per-engine
-		// try/catch must keep the second cancel reachable.
-		expect(mockOfflineSync.cancel).toHaveBeenCalled()
-		expect(mockNotesOffline.cancel).toHaveBeenCalled()
+		expect(mockCameraUpload.cancelBackground).toHaveBeenCalled()
+		// The run-local flag still stops the later phases.
+		expect(mockOfflineSync.sync).not.toHaveBeenCalled()
+		expect(mockRunLogAppend).toHaveBeenCalledWith(expect.objectContaining({ phase: "camera", cancelled: true }))
 	})
 
 	it("a breadcrumb write failure never flips a healthy run's result", async () => {

@@ -49,25 +49,47 @@ export const OFFLINE_BACKGROUND_MIN_REMAINING_MS = 15_000
 // run in the tail of a budget the earlier phases mostly consumed.
 export const NOTES_OFFLINE_BACKGROUND_MIN_REMAINING_MS = 5_000
 
-function cancelBackgroundWork(): void {
-	// BG-02: isolate each cancel so a throw in one engine can't block the other's cancel or escape the
-	// deadline timer / iOS expiration callback this runs from (mirrors auth.ts logout's per-step isolation).
-	try {
-		cameraUpload.cancel()
-	} catch (e) {
-		logger.warn("cameraUpload", "cameraUpload.cancel() threw during background cancel", { error: e })
-	}
+// How long a cancelled run still waits for a phase to settle before it stops waiting: enough for an
+// aborted background pass to unwind and land its last writes before the persist-before-suspend flush, and
+// short against the time a pass the user started (which is not aborted) can take.
+export const CANCEL_GRACE_MS = 2_000
 
+// Stops the work THIS run is doing, and nothing else. By the time the deadline or an iOS expiration
+// (which fires when the user starts using the device) lands, the user may have opened the app and
+// started foreground passes on the same engine singletons; cancelling every engine killed those.
+// Only the current phase's engine can hold this run's work: earlier phases have finished, and the
+// run-local `cancelled` flag keeps later ones from starting. And each engine aborts only a pass a
+// background caller started: a phase can find a user's pass in flight (camera upload skips, offline
+// sync joins it, offline notes queues behind it), and that pass is left running.
+function cancelBackgroundWork(phase: BackgroundRunPhase): void {
 	try {
-		offlineSync.cancel()
-	} catch (e) {
-		logger.warn("cameraUpload", "offlineSync.cancel() threw during background cancel", { error: e })
-	}
+		switch (phase) {
+			case "camera": {
+				cameraUpload.cancelBackground()
 
-	try {
-		notesOffline.cancel()
+				break
+			}
+
+			case "offline": {
+				offlineSync.cancelBackground()
+
+				break
+			}
+
+			case "notesOffline": {
+				notesOffline.cancelBackground()
+
+				break
+			}
+
+			case "setup":
+			case "done": {
+				break
+			}
+		}
 	} catch (e) {
-		logger.warn("cameraUpload", "notesOffline.cancel() threw during background cancel", { error: e })
+		// Runs from a timer or the iOS expiration callback: a throw must not escape it.
+		logger.warn("cameraUpload", "Engine cancel threw during background cancel", { phase, error: e })
 	}
 }
 
@@ -103,16 +125,46 @@ TaskManager.defineTask(TASK_NAME, async () => {
 			await queryClientPersisterKv.flushNow()
 		})
 
-		// Both engines abort safely mid-flight (aborted stores keep the old copy; every
-		// pass re-converges on the next run), so the deadline simply cancels them. The
-		// flag exists because cancel() swaps in a FRESH AbortController for the next run:
-		// a cancel landing between phases aborts nothing, so a not-yet-started phase
-		// would otherwise run un-aborted (e.g. an iOS expiration at t=30s leaves
+		// The deadline (and the iOS expiration) cancels the run: cancelBackgroundWork aborts the current
+		// phase's background pass, which stops safely mid-flight (aborted stores keep the old copy; every
+		// pass re-converges on the next run). The `cancelled` flag exists because an engine's cancel swaps
+		// in a FRESH AbortController for the next pass: a cancel landing between phases aborts nothing, so
+		// a not-yet-started phase would otherwise run un-aborted (e.g. an iOS expiration at t=30s leaves
 		// remaining = 90s > the min-remaining gate). Once cancelled, no phase starts.
+		//
+		// A phase that joined or queued behind a pass the user started is not aborted (that pass is the
+		// user's), so untilCancelled stops the run WAITING for it instead: otherwise the run would hold the
+		// task open past its budget, and on iOS past the expiration, for as long as the user's pass takes.
+		// It still grants CANCEL_GRACE_MS, so an aborted pass of the run's own can unwind and land its last
+		// writes before the flush below runs.
+		const runAbort = new AbortController()
+		const untilCancelled = <T>(phaseWork: Promise<T>): Promise<T | undefined> => {
+			// The abandoned work may still reject after the run stopped waiting; it is not this run's to report.
+			phaseWork.catch(() => undefined)
+
+			return Promise.race([
+				phaseWork,
+				new Promise<undefined>(resolve => {
+					const giveUp = (): void => {
+						setTimeout(() => resolve(undefined), CANCEL_GRACE_MS)
+					}
+
+					if (runAbort.signal.aborted) {
+						giveUp()
+
+						return
+					}
+
+					runAbort.signal.addEventListener("abort", giveUp, { once: true })
+				})
+			])
+		}
+
 		const cancelRun = (): void => {
 			cancelled = true
 
-			cancelBackgroundWork()
+			cancelBackgroundWork(phase)
+			runAbort.abort()
 		}
 
 		const deadlineTimer = setTimeout(cancelRun, BACKGROUND_RUN_BUDGET_MS)
@@ -174,9 +226,11 @@ TaskManager.defineTask(TASK_NAME, async () => {
 		if (offlineEnabled && !cancelled && BACKGROUND_RUN_BUDGET_MS - (Date.now() - startedAt) >= OFFLINE_BACKGROUND_MIN_REMAINING_MS) {
 			phase = "offline"
 
-			await offlineSync.sync({
-				background: true
-			})
+			await untilCancelled(
+				offlineSync.sync({
+					background: true
+				})
+			)
 		}
 
 		if (cancelled) {
@@ -202,9 +256,11 @@ TaskManager.defineTask(TASK_NAME, async () => {
 		if (!cancelled && BACKGROUND_RUN_BUDGET_MS - (Date.now() - startedAt) >= NOTES_OFFLINE_BACKGROUND_MIN_REMAINING_MS) {
 			phase = "notesOffline"
 
-			await notesOffline.sync({
-				background: true
-			})
+			await untilCancelled(
+				notesOffline.sync({
+					background: true
+				})
+			)
 		}
 
 		// Every path that reaches here finished what it intended, including the intended early ends

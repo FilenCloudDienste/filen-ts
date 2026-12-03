@@ -1,4 +1,5 @@
 import { run, Semaphore } from "@filen/shared"
+import { createCompositeAbortSignal } from "@/lib/signals"
 import { onlineManager } from "@tanstack/react-query"
 import sqlite from "@/lib/sqlite"
 import { forEachKvRowByPrefix, KV_SMALL_ROW_PAGE_SIZE } from "@/lib/kvScan"
@@ -233,6 +234,9 @@ export class NotesOffline {
 	private generation = 0
 
 	private abortController = new AbortController()
+	// The current background pass's own abort, combined with abortController in runPass. Null when no
+	// background pass is queued or running; see cancelBackground().
+	private backgroundAbortController: AbortController | null = null
 	// In-flight pass, for coalescing. Overlapping triggers JOIN this instead of queueing behind the
 	// mutex and each running a full listNotes.
 	private inFlight: Promise<void> | null = null
@@ -249,6 +253,15 @@ export class NotesOffline {
 	public cancel(): void {
 		this.abortController.abort()
 		this.abortController = new AbortController()
+	}
+
+	/**
+	 * Aborts the BACKGROUND pass only, also while it still waits behind another pass; for the background
+	 * task's deadline and expiration. cancel() would abort whatever runs, which by then can be a pass the
+	 * user started (or reconnect's), on this same singleton.
+	 */
+	public cancelBackground(): void {
+		this.backgroundAbortController?.abort()
 	}
 
 	/**
@@ -939,6 +952,12 @@ export class NotesOffline {
 		}
 
 		const previous = this.inFlight
+		const backgroundAbortController = options?.background === true ? new AbortController() : null
+
+		if (backgroundAbortController) {
+			this.backgroundAbortController = backgroundAbortController
+		}
+
 		const start = async (): Promise<void> => {
 			// Let the un-privileged pass finish first so the two don't interleave on the ledger; its
 			// rejection is impossible (runPass never throws) but is neutralised anyway.
@@ -946,13 +965,17 @@ export class NotesOffline {
 				await previous.catch(() => undefined)
 			}
 
-			await this.runPass(options)
+			await this.runPass(options, backgroundAbortController?.signal)
 		}
 
 		const promise = start().finally(() => {
 			if (this.inFlight === promise) {
 				this.inFlight = null
 				this.inFlightPrivileged = false
+			}
+
+			if (backgroundAbortController && this.backgroundAbortController === backgroundAbortController) {
+				this.backgroundAbortController = null
 			}
 		})
 
@@ -962,13 +985,23 @@ export class NotesOffline {
 		return promise
 	}
 
-	private async runPass(options?: { background?: boolean; force?: boolean }): Promise<void> {
+	private async runPass(options?: { background?: boolean; force?: boolean }, backgroundSignal?: AbortSignal): Promise<void> {
 		// Captured BEFORE any await. cancel() aborts the current controller and installs a fresh one,
 		// so reading `this.abortController` later would hand a pass that started before a cancel the
 		// NEXT controller's signal — un-abortable, and in a headless run it would hold the task open
-		// past its budget until the OS hard-kills it.
-		const signal = this.abortController.signal
+		// past its budget until the OS hard-kills it. A background pass also honours its own
+		// cancelBackground() signal, even one that fired while it waited behind another pass.
+		const composite = backgroundSignal ? createCompositeAbortSignal(this.abortController.signal, backgroundSignal) : null
+		const signal = composite ?? this.abortController.signal
 
+		try {
+			await this.runPassWithSignal(options, signal)
+		} finally {
+			composite?.dispose()
+		}
+	}
+
+	private async runPassWithSignal(options: { background?: boolean; force?: boolean } | undefined, signal: AbortSignal): Promise<void> {
 		if (this.locked) {
 			return
 		}

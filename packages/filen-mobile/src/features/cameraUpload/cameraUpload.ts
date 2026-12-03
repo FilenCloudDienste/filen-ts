@@ -438,6 +438,24 @@ class CameraUpload {
 		useCameraUploadStore.getState().clearSkippedAssets()
 	}
 
+	/**
+	 * Aborts the in-flight pass only if it is a budgeted BACKGROUND pass; for the background task's
+	 * deadline and expiration. cancel() would abort whatever runs, which by then can be a foreground pass
+	 * the user started by opening the app, and would also wipe state that has nothing to do with the
+	 * deadline (failure counts, skipped assets, the queued foreground re-run).
+	 *
+	 * `syncing` stays as it is: the aborted pass clears it when it unwinds, so no new pass can start
+	 * alongside it, and its BG-03 re-run then serves a foreground request it absorbed.
+	 */
+	public cancelBackground(): void {
+		if (!this.syncingBackground) {
+			return
+		}
+
+		this.globalAbortController.abort()
+		this.globalAbortController = new AbortController()
+	}
+
 	// CU-09: a permanently-skipped asset (one that burned MAX_UPLOAD_FAILURES) is otherwise dropped
 	// forever — the upload-pipeline skip guard keys on `uploadFailures >= MAX_UPLOAD_FAILURES`, so it
 	// never retries on future syncs unless the count is reset. Retrying CLEARS the skip: drop the

@@ -1359,6 +1359,67 @@ describe("offlineSync — gates & coalescing", () => {
 		expect(vi.mocked(offline.reconcileTree).mock.calls[0]?.[0]?.thorough).toBe(false)
 	})
 
+	// The background task's deadline calls cancelBackground(). A background phase can JOIN a pass the
+	// user started, and that pass must survive the deadline.
+	describe("cancelBackground()", () => {
+		function givenOneTree(): void {
+			givenTrees([
+				{
+					item: makeTreeItem("tree-1", "Tree", "parent-1"),
+					parent: makeNormalParent("parent-1")
+				}
+			])
+			client.getDirOptional.mockImplementation(async (uuid: string) =>
+				uuid === "tree-1" ? makeRemoteDir("tree-1", "Tree", uuidParent("parent-1")) : undefined
+			)
+		}
+
+		it("leaves a pass the user started running", async () => {
+			givenOneTree()
+
+			const sync = new OfflineSync()
+
+			vi.mocked(offline.listFiles).mockImplementationOnce(async () => {
+				sync.cancelBackground()
+
+				return []
+			})
+
+			const cancelSpy = vi.spyOn(sync, "cancel")
+
+			await sync.sync({ manual: true })
+
+			expect(cancelSpy).not.toHaveBeenCalled()
+			expect(vi.mocked(offline.reconcileTree)).toHaveBeenCalled()
+		})
+
+		it("aborts a pass a background caller started", async () => {
+			givenOneTree()
+
+			const sync = new OfflineSync()
+			const cancelSpy = vi.spyOn(sync, "cancel")
+
+			vi.mocked(offline.listFiles).mockImplementationOnce(async () => {
+				sync.cancelBackground()
+
+				return []
+			})
+
+			await sync.sync({ background: true })
+
+			expect(cancelSpy).toHaveBeenCalledTimes(1)
+		})
+
+		it("does nothing with no pass in flight", () => {
+			const sync = new OfflineSync()
+			const cancelSpy = vi.spyOn(sync, "cancel")
+
+			sync.cancelBackground()
+
+			expect(cancelSpy).not.toHaveBeenCalled()
+		})
+	})
+
 	it("17c. cancel() mid-pass: an aborted AUTO pass leaves syncErrors untouched and does NOT stamp completion — the next auto sync runs immediately", async () => {
 		givenTrees([
 			{
