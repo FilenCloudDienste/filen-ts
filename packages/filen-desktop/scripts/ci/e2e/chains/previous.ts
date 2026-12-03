@@ -36,11 +36,11 @@ import { runCloudFullCheck, takeQuotaCredentials } from "./cloudFullCheck.ts"
 import { runDiskFullCheck } from "./diskFullCheck.ts"
 import { runFileLockCheck } from "./fileLockCheck.ts"
 import { runProxyChecks } from "./proxyCheck.ts"
-import { runUpdateRowCheck } from "./updateRowCheck.ts"
+import { BUSY_DIR, busyMissing, runUpdateRowCheck, writeBusyTree } from "./updateRowCheck.ts"
 import { realWorldFor } from "./realWorld.ts"
 import { fixtureTree, PREVIOUS_DELTAS, PREVIOUS_PAIRS, treeSnapshot, writeTree } from "../fixtures.ts"
 import { chooseThrough } from "../extraPair.ts"
-import { cloudSnapshot, diffSnapshots, snapshotText, type Snapshot } from "../snapshot.ts"
+import { cloudSnapshot, diffSnapshots, localSnapshot, snapshotText, type Snapshot } from "../snapshot.ts"
 import { START_TIMEOUT_MS, tail, TEST_UPDATE_INSTALL_ENV, type UpdateOptions } from "../update.ts"
 import { logMark } from "../updateFaults.ts"
 import {
@@ -113,11 +113,16 @@ export function gap5Checks(platform: Platform, offlineSpike: boolean): Gap5Check
 	return offlineSpike ? [] : ["diskFull", ...(platform === "win" ? (["fileLock"] as const) : []), "proxy"]
 }
 
-// Where P18 writes the files that keep a sync pass busy: a localToRemote pair no later check counts.
-const P18_BUSY_PAIR = "e2e-l2r"
-const BUSY_LISTED_TIMEOUT_MS = 3 * 60 * 1000
-// What P18 writes there (chains/updateRowCheck.ts: p18-busy/ and p18-busy.bin).
-const P18_BUSY_PREFIX = "p18-busy"
+// Where P18's busy files land: a remoteToLocal pair, so the pass that keeps Restart busy is a pull, which never takes
+// drive-write (sdk-rs sync_engine/apply/mod.rs): no other client of the account waits on it. Not the two-way pair:
+// P12's deletion guard there (max(10, half of what it tracks)) is sized for its own tree.
+const P18_BUSY_PAIR = "e2e-r2l"
+// Where set-up stages them in the cloud, outside every pair: rclone's uploads and mkdirs take no drive-write. Left out
+// of every cloud snapshot here; P18 moves p18-busy/ from it into the pair.
+const P18_STAGING = "p18-staging"
+const BUSY_STAGE_TIMEOUT_MS = 10 * 60 * 1000
+const BUSY_STAGE_TRANSFERS = 16
+const BUSY_PULLED_TIMEOUT_MS = 3 * 60 * 1000
 
 // How long the drive's mount may take to answer a directory read before the first chooser.
 const DRIVE_SETTLE_MS = 30_000
@@ -161,6 +166,9 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 
 	// Gap 6: the names and scale pairs (chains/realWorld.ts), on three entries.
 	const realWorld = realWorldFor(chain, options.arch)
+	const cloudExclude = [...realWorld.cloudExclude, P18_STAGING]
+	// P18's busy files as staged: what the pair must hold once they are pulled.
+	let busyStaged: Snapshot | null = null
 
 	const setUp = async (): Promise<void> => {
 		await connect()
@@ -426,6 +434,19 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 				})
 			}
 
+			await findings.check("P18 staging: the busy files uploaded outside the pairs", async () => {
+				const staged = path.join(work, P18_STAGING)
+
+				writeBusyTree(staged)
+				await cloud.upload(staged, `${cloudDir}/${P18_STAGING}`, {
+					timeoutMs: BUSY_STAGE_TIMEOUT_MS,
+					transfers: BUSY_STAGE_TRANSFERS
+				})
+				busyStaged = await localSnapshot(staged)
+
+				return `${String([...busyStaged.values()].filter(node => node.kind === "file").length)} files in ${cloudDir}/${P18_STAGING}/${BUSY_DIR}`
+			})
+
 			// Baseline: what N must hold untouched.
 			state.local = new Map()
 
@@ -433,7 +454,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 				state.local.set(pair.name, await snapshotOf(pair.name))
 			}
 
-			state.cloud = (await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)
+			state.cloud = (await cloudSnapshot(cloud, cloudDir, work, { exclude: cloudExclude })) ?? fail(`${cloudDir} is gone`)
 			state.vaultSize = statSync(userData("session.vault")).size
 			findings.attach("previous-baseline-cloud.jsonl", snapshotText(state.cloud))
 
@@ -484,7 +505,7 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 				)
 			}
 
-			const after = await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })
+			const after = await cloudSnapshot(cloud, cloudDir, work, { exclude: cloudExclude })
 
 			differences.push(
 				...diffSnapshots(state.cloud ?? fail("no cloud baseline"), after ?? new Map(), { identity: true }).map(
@@ -823,42 +844,40 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 					prevVersion: options.prevVersion ?? fail("--prev-version is required"),
 					nextVersion: options.nextVersion,
 					mark,
-					// Not the two-way pair: P12's deletion guard there (max(10, half of what it tracks)) is sized for its own
-					// tree, and a thousand more tracked files would let the purge it holds through.
-					busyPair: rootOf(P18_BUSY_PAIR),
-					// The busy file synced: N must hold it untouched too (P4).
+					// One move of the staged directory: a single MoveItem, drive-write held about a second.
+					startBusy: async () => {
+						if (busyStaged === null) {
+							fail("P18's busy files were not staged")
+						}
+
+						await cloud.moveto(`${cloudDir}/${P18_STAGING}/${BUSY_DIR}`, `${cloudDir}/${P18_BUSY_PAIR}/${BUSY_DIR}`)
+					},
+					// The busy files pulled: N must hold them untouched too (P4). The cloud holds them whole from the move on.
 					rebaseline: async () => {
-						const local = await snapshotOf(P18_BUSY_PAIR)
-
-						state.local?.set(P18_BUSY_PAIR, local)
-
-						// A pair idle can come before the cloud lists its last uploads: every busy file listed first.
-						const busy = [...local].filter(([relPath, node]) => node.kind === "file" && relPath.startsWith(P18_BUSY_PREFIX))
-
+						const expected = busyStaged ?? fail("P18's busy files were not staged")
 						const waitStarted = Date.now()
 						let missingFirst: number | null = null
-
-						await waitFor(
-							`the cloud to list P18's ${String(busy.length)} busy files in ${P18_BUSY_PAIR}`,
-							BUSY_LISTED_TIMEOUT_MS,
+						const local = await waitFor(
+							`${P18_BUSY_PAIR} to hold P18's busy files`,
+							BUSY_PULLED_TIMEOUT_MS,
 							async () => {
-								const listed = await cloudSnapshot(cloud, `${cloudDir}/${P18_BUSY_PAIR}`, work, { listOnly: true })
-								const missing =
-									listed === null ? busy.length : busy.filter(([relPath]) => !listed.has(relPath.normalize("NFC"))).length
+								const snapshot = await snapshotOf(P18_BUSY_PAIR)
+								const missing = busyMissing(expected, snapshot).length
 
 								missingFirst ??= missing
 
-								return missing === 0 ? true : null
+								return missing === 0 ? snapshot : null
 							},
 							5000
 						)
-						// Whether the engine reports the pair idle before the cloud lists its last uploads.
+
+						// Whether the engine reports the pair idle before its last download lands.
 						findings.info(
-							"P18 the cloud listed every busy file once the pairs were idle",
-							`after ${String(Math.round((Date.now() - waitStarted) / 1000))} s; ${String(missingFirst ?? 0)} of ${String(busy.length)} missing on the first look`
+							"P18 the pair held every busy file once the pairs were idle",
+							`after ${String(Math.round((Date.now() - waitStarted) / 1000))} s; ${String(missingFirst ?? 0)} missing on the first look`
 						)
-						state.cloud =
-							(await cloudSnapshot(cloud, cloudDir, work, { exclude: realWorld.cloudExclude })) ?? fail(`${cloudDir} is gone`)
+						state.local?.set(P18_BUSY_PAIR, local)
+						state.cloud = (await cloudSnapshot(cloud, cloudDir, work, { exclude: cloudExclude })) ?? fail(`${cloudDir} is gone`)
 						findings.attach("previous-baseline-cloud-p18.jsonl", snapshotText(state.cloud))
 					}
 				})

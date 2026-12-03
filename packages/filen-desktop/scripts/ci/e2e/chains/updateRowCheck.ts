@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type { DesktopLockStatus } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
@@ -8,38 +8,50 @@ import { BUSY_CONFIRM_CANCEL } from "../../../../src/main/confirmDialogs.ts"
 import { errorMessage, fail, waitFor } from "../../support.ts"
 import { APP_ORIGIN, desktop, desktopCall, putOffKeysReminder, underReminder, unlockThroughScreen } from "../app.ts"
 import { connectRenderer } from "../cdp/renderer.ts"
+import { driveWriteGrants } from "../driveLock.ts"
 import { cancelMessageBox, visibleWindowsOf } from "../linux.ts"
 import type { MessageBoxButton } from "../os.ts"
+import type { Snapshot } from "../snapshot.ts"
 import { START_TIMEOUT_MS } from "../update.ts"
 import { logMark, logSince, type LogMark } from "../updateFaults.ts"
 import { SETUP_TIMEOUT_MS, type Chain } from "./common.ts"
 
 // Chain P's P18, inside N-1's update launch (FILEN_DESKTOP_TEST_UPDATE_INSTALL=quit, so the update waits for Restart):
 // once N is ready, Settings > Desktop > Updates shows N-1's version, N as ready and Restart now; with a sync pass
-// running (a 50 MB file and 1000 small ones in a pair) Restart now asks first and a cancel leaves N-1
-// running; once the pass is done Restart now asks nothing and starts the install, which P1 (the update scenario) then
-// verifies.
+// running (a pull of 1000 small files and a 50 MB one into a remoteToLocal pair) Restart now asks first and a cancel
+// leaves N-1 running; once the pass is done Restart now asks nothing and starts the install, which P1 (the update
+// scenario) then verifies. The busy files are staged in the cloud during set-up and one cloud move brings them into the
+// pair: a pull takes no drive-write, so the pass holds no other client of the account up.
 
 // How long N may take to download from the loopback feed and be ready.
 const READY_TIMEOUT_MS = 10 * 60 * 1000
-// The 50 MB upload's pass, from its start to every pair idle.
+// The busy pull's pass, from its start to every pair idle.
 const PASS_TIMEOUT_MS = 10 * 60 * 1000
 const BOX_TIMEOUT_MS = 30_000
 // A click that opens main's box settles only after it is answered: past the wait for the box and its answer.
 const CLICK_TIMEOUT_MS = 4 * BOX_TIMEOUT_MS
 // How long N-1 may take to start its install (and quit) after a Restart that asks nothing.
 const RESTART_TIMEOUT_MS = 60_000
-const BUSY_FILE = "p18-busy.bin"
+// The one directory the busy files are in, staged and moved whole.
+export const BUSY_DIR = "p18-busy"
+const BUSY_FILE = "large.bin"
 const BUSY_SIZE = 50 * 1024 * 1024
-// Beside the 50 MB file, small files the pass uploads one by one: each costs its own requests whatever the runner's
-// bandwidth, so the pass stays busy well past the click and the box on a fast runner too.
-const BUSY_DIR = "p18-busy"
+// Beside the 50 MB file, small files the pass downloads one by one: each costs its own requests whatever the runner's
+// bandwidth, so the pass stays busy well past the click and the box on a fast runner too. Too short a pass is fixed
+// with more files, not larger ones.
 const BUSY_FILES = 1000
 const BUSY_FILE_SIZE = 4096
+// What makes Restart ask (main's shellBusySyncing): a pass running, or waiting for the cloud's listing.
+const BUSY_PHASES: ReadonlySet<string> = new Set(["syncing", "waitingForCloud"])
 const READY_LOG = "is ready to install"
 const ASKED_LOG = "updater: restart asked while busy"
 const CANCELLED_LOG = "updater: restart cancelled while busy"
 const CANCEL: MessageBoxButton = { label: DESKTOP_SHELL_STRINGS.shellCancel, index: BUSY_CONFIRM_CANCEL }
+
+// The first pair phase that makes Restart ask, if any.
+export function busyPhaseOf(phases: readonly string[]): string | undefined {
+	return phases.find(phase => BUSY_PHASES.has(phase))
+}
 
 export interface UpdateRowCheck {
 	debugPort: number
@@ -48,20 +60,38 @@ export interface UpdateRowCheck {
 	nextVersion: string
 	// main.log from before the update launch.
 	mark: LogMark
-	// The root of the pair the busy files go to.
-	busyPair: string
-	// Once the busy file synced: what N must hold untouched now includes it.
+	// Moves the staged busy files into the pair (one cloud move): the pull that keeps a pass syncing.
+	startBusy(): Promise<void>
+	// Once the busy files are pulled: what N must hold untouched now includes them.
 	rebaseline(): Promise<void>
 }
 
-function writeBusyFiles(root: string): void {
-	mkdirSync(path.join(root, BUSY_DIR), { recursive: true })
+// The busy files under `root`/p18-busy, for the harness to stage in the cloud.
+export function writeBusyTree(root: string): void {
+	const dir = path.join(root, BUSY_DIR)
+
+	mkdirSync(dir, { recursive: true })
 
 	for (let index = 0; index < BUSY_FILES; index++) {
-		writeFileSync(path.join(root, BUSY_DIR, `${String(index).padStart(4, "0")}.bin`), randomBytes(BUSY_FILE_SIZE))
+		writeFileSync(path.join(dir, `${String(index).padStart(4, "0")}.bin`), randomBytes(BUSY_FILE_SIZE))
 	}
 
-	writeFileSync(path.join(root, BUSY_FILE), randomBytes(BUSY_SIZE))
+	writeFileSync(path.join(dir, BUSY_FILE), randomBytes(BUSY_SIZE))
+}
+
+// The busy files (`expected`, a snapshot of the staged tree) a pair's snapshot does not hold with the same bytes.
+export function busyMissing(expected: Snapshot, local: Snapshot): string[] {
+	return [...expected]
+		.filter(([relPath, node]) => {
+			if (node.kind !== "file") {
+				return false
+			}
+
+			const held = local.get(relPath)
+
+			return held?.kind !== "file" || held.size !== node.size || held.sha256 !== node.sha256
+		})
+		.map(([relPath]) => relPath)
 }
 
 export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Promise<void> {
@@ -86,6 +116,8 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 				)
 			: cancelMessageBox(pids, before, BOX_TIMEOUT_MS, path.join(artifacts, evidence))
 	let restarted = false
+	// The busy files moved into the pair: what N must hold untouched changed, whatever P18 got to.
+	let moved = false
 
 	try {
 		const ready = await findings.check("P18 N is ready to install, N-1's page connected and unlocked", async () => {
@@ -126,9 +158,16 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 		}
 
 		const pids = mainPids()
+		const pullMark = logMark(target)
+		let busySince: number | null = null
 		const busy = await findings.check("P18 Restart now while a pass syncs asks first; Cancel keeps N-1 running", async () => {
-			writeBusyFiles(check.busyPair)
-			await waitFor("a sync pass", SETUP_TIMEOUT_MS, async () => ((await phases()).includes("syncing") ? true : null), 250)
+			await check.startBusy()
+			moved = true
+
+			// The pull's pass waits for the cache to list the moved-in directory, then downloads; Restart asks in both.
+			const phase = await waitFor("a sync pass", SETUP_TIMEOUT_MS, async () => busyPhaseOf(await phases()), 250)
+
+			busySince = Date.now()
 
 			const before = await windowsBefore(pids)
 			const mark = logMark(target)
@@ -167,7 +206,7 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 				fail(`N-1's main process changed: ${pids.join(", ")} before, ${now.join(", ") || "none"} now`)
 			}
 
-			return `main.log: ${ASKED_LOG}; ${answered}; N-1 still pid ${pids.join(", ")}; main.log: ${CANCELLED_LOG}`
+			return `a pair ${phase}; main.log: ${ASKED_LOG}; ${answered}; N-1 still pid ${pids.join(", ")}; main.log: ${CANCELLED_LOG}`
 		})
 
 		if (!busy) {
@@ -176,6 +215,13 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 
 		await findings.check("P18 once the pass is done, Restart now asks nothing and starts the install", async () => {
 			await allIdle()
+			// How long the pull kept a pair busy past the first look (the margin over the click and the box), and the
+			// drive-write grants N-1 logged meanwhile: a pull takes none (the cache's relist of the moved-in directory
+			// may take one, briefly).
+			findings.info(
+				"P18 the busy pull",
+				`busy for at least ${String(Math.round((Date.now() - (busySince ?? Date.now())) / 1000))} s; ${String(driveWriteGrants(logSince(target, pullMark)).length)} drive-write grant(s) in main.log from the move to idle`
+			)
 			await check.rebaseline()
 
 			const before = await windowsBefore(pids)
@@ -211,13 +257,13 @@ export async function runUpdateRowCheck(chain: Chain, check: UpdateRowCheck): Pr
 		})
 	} finally {
 		// The update must still go ahead for P1 when P18 stopped before its Restart: the contract's, once the passes settle,
-		// with what N must hold untouched taken again when the busy files went in (P4).
+		// with what N must hold untouched taken again when the busy files were moved in (P4).
 		if (!restarted && chain.renderer !== null) {
 			findings.info(
 				"P18 stopped before its Restart; the install started through the contract",
 				await allIdle()
 					.then(async () => {
-						if (existsSync(path.join(check.busyPair, BUSY_FILE))) {
+						if (moved) {
 							await check.rebaseline()
 						}
 
