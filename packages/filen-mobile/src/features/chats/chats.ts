@@ -509,28 +509,29 @@ class Chats {
 			mimeType?: string
 		}[]
 	): Promise<string[]> {
-		// Refused before any transfer row exists; the caller shows the message like any failed upload.
-		const refusal = await uploadQuotaRefusal(
-			assets.map(asset => {
-				const assetFile = new FileSystem.File(asset.uri)
+		const assetFiles = assets.map(asset => new FileSystem.File(asset.uri))
+		let parent: AnyNormalDir
 
-				return assetFile.exists ? assetFile.size : 0
-			})
-		)
+		// The picked files are this flow's to delete. Until the per-asset defers below own them, any
+		// throw (quota refusal, a failed chat-uploads directory lookup) deletes the whole batch here.
+		try {
+			// Refused before any transfer row exists; the caller shows the message like any failed upload.
+			const refusal = await uploadQuotaRefusal(assetFiles.map(assetFile => (assetFile.exists ? assetFile.size : 0)))
 
-		if (refusal) {
-			for (const asset of assets) {
-				const assetFile = new FileSystem.File(asset.uri)
+			if (refusal) {
+				throw new Error(refusal)
+			}
 
+			parent = new AnyNormalDir.Dir(await this.getChatUploadsDirectory())
+		} catch (e) {
+			for (const assetFile of assetFiles) {
 				if (assetFile.exists) {
 					assetFile.delete()
 				}
 			}
 
-			throw new Error(refusal)
+			throw e
 		}
-
-		const parent = new AnyNormalDir.Dir(await this.getChatUploadsDirectory())
 
 		return (
 			await Promise.all(

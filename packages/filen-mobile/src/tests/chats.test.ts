@@ -1582,4 +1582,22 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 		expect(makeDriveItemPublicLink).toHaveBeenCalledWith({ item, linkUuid: "link-uuid" })
 		expect(fs.has(assetUri)).toBe(false)
 	})
+
+	it("deletes every staged pick when the chat-uploads directory lookup throws", async () => {
+		const assetUris = ["file:///cache/a.bin", "file:///cache/b.bin"]
+
+		for (const uri of assetUris) {
+			fs.set(uri, new Uint8Array([1, 2, 3]))
+		}
+
+		vi.spyOn(chats, "getChatUploadsDirectory").mockRejectedValueOnce(new Error("network down"))
+
+		await expect(chats.uploadAssetsAndGenerateLinks(assetUris.map(uri => ({ uri, name: "x.bin" })))).rejects.toThrow("network down")
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+
+		for (const uri of assetUris) {
+			expect(fs.has(uri)).toBe(false)
+		}
+	})
 })
