@@ -262,6 +262,10 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 
 		run.stopping = true
 
+		const started = deps.now()
+
+		log.info("mounts: stopping rclone")
+
 		for (const role of roles.values()) {
 			if (role.state === "running") {
 				role.state = "stopping"
@@ -273,7 +277,9 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 		try {
 			const report = await run.daemon.stop({ graceMs: DAEMON_STOP_GRACE_MS })
 
-			log.info(`mounts: rclone stopped (${String(report.pendingUploads)} uploads kept${report.forced ? ", killed" : ""})`)
+			log.info(
+				`mounts: rclone stopped in ${String(deps.now() - started)} ms (${String(report.pendingUploads)} uploads kept${report.forced ? ", killed" : ""})`
+			)
 		} catch (error) {
 			log.warn(`mounts: rclone did not stop cleanly: ${describe(error)}`)
 		}
@@ -291,6 +297,8 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 	// A role that keeps running when its stop failed (a busy drive) stays listed, in error, and is stopped again by the
 	// next apply.
 	async function stopRole(run: DaemonRun, role: RoleRun): Promise<void> {
+		const started = deps.now()
+
 		try {
 			if (role.mounted !== null) {
 				await run.daemon.unmount(role.mounted)
@@ -299,6 +307,7 @@ export function createMountsHost(deps: MountsHostDeps): MountsHost {
 			}
 
 			roles.delete(role.role)
+			log.info(`mounts: ${role.role} stopped in ${String(deps.now() - started)} ms`)
 		} catch (error) {
 			role.state = "error"
 			role.error = fail(error)
