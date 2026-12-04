@@ -438,6 +438,19 @@ describe("resolveFileKind for a text/* type the table does not know", () => {
 		})
 	})
 
+	it("keeps the extension the name and the type agree on", () => {
+		expect(resolveFileKind({ name: "sheet.csv", mime: "text/csv" }, kindOf)).toMatchObject({
+			kind: "text",
+			extension: "csv",
+			source: "mime"
+		})
+		expect(resolveFileKind({ name: "Export.TSV", mime: "text/tab-separated-values" }, kindOf)).toMatchObject({
+			kind: "text",
+			extension: "tsv",
+			source: "mime"
+		})
+	})
+
 	it("keeps a kind the table knows for the type", () => {
 		expect(resolveFileKind({ name: "script", mime: "text/x-python" }, kindOf)).toMatchObject({ kind: "code", extension: "py" })
 	})

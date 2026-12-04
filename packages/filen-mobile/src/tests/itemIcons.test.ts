@@ -392,6 +392,13 @@ describe("resolveFileIconKey", () => {
 		expect(resolveFileIconKey("disk.vmdk")).toBe("iso")
 	})
 
+	// A .csv or .tsv typed as such keeps the spreadsheet icon; an extensionless one typed text/csv reads as text.
+	it("icons a .csv or .tsv with its text/* type as a spreadsheet", () => {
+		expect(resolveFileIconKey("sheet.csv", "text/csv")).toBe("xls")
+		expect(resolveFileIconKey("table.tsv", "text/tab-separated-values")).toBe("xls")
+		expect(resolveFileIconKey("export", "text/csv")).toBe("txt")
+	})
+
 	// Before = after: the Pages and Numbers types name extensions this platform's tables lack.
 	it("keeps an extensionless Pages or Numbers document the generic icon", () => {
 		expect(resolveFileIconKey("report", "application/vnd.apple.pages")).toBe("other")

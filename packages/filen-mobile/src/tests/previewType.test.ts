@@ -409,6 +409,14 @@ describe("getPreviewType — stored mime", () => {
 		expect(getPreviewType("export", "text/csv")).toBe("text")
 		expect(getPreviewType("export.dat", "text/tab-separated-values")).toBe("text")
 		expect(fileTypeExtension("export", "text/csv")).toBe("txt")
+		expect(fileTypeExtension("export.dat", "text/tab-separated-values")).toBe("txt")
+	})
+
+	// A name whose extension the type agrees with keeps it: the spreadsheet icon and its `.csv` cache suffix.
+	it("keeps a .csv or .tsv typed as such as its own extension", () => {
+		expect(getPreviewType("sheet.csv", "text/csv")).toBe("text")
+		expect(fileTypeExtension("sheet.csv", "text/csv")).toBe("csv")
+		expect(fileTypeExtension("table.tsv", "text/tab-separated-values")).toBe("tsv")
 	})
 
 	// Before: "unknown" (no row named either alias), with no type extension.

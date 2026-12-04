@@ -22,7 +22,8 @@ export { MIN_TRANSPORT_STREAM_BYTES }
 //    video: browsers upload TypeScript as video/mp2t too. One with no usual meaning (`.key`) reads, until a verdict
 //    says otherwise, like an unknown extension, as in 3.
 // 3. No or an unknown extension: a well-known name prefix (`.env.local`), else its MIME type, else, for a text/*
-//    type the table does not know, plain text, else unknown.
+//    type the table does not know, plain text (under the name's own extension when the type names that one, else
+//    `txt`), else unknown.
 // Whatever a verdict or a MIME type points at, an extension the caller's table does not know is passed over
 // for the next candidate: an app that has no audio Matroska keeps showing an `.mkv` as video. An extension
 // none of whose meanings the table knows is read as in 3 (an `.ogg` typed audio/opus on a table without
@@ -451,12 +452,14 @@ export function resolveFileKind<K>(
 			return fileKind(kind, byMime, "mime", ambiguous, canSniff)
 		}
 
-		// A text/* type is text, whichever kind of text the table lacks (text/csv where no table lists csv).
+		// A text/* type is text, whichever kind of text the table lacks (text/csv where no table lists csv). A name whose
+		// extension the type agrees with keeps it (a `sheet.csv` typed text/csv keeps its icon and cache suffix); any
+		// other reads as plain text.
 		if (byMime !== PLAIN_TEXT && input.mime !== null && input.mime !== undefined && TEXT_TYPE.test(input.mime)) {
 			const textKind = kindOf(PLAIN_TEXT)
 
 			if (textKind !== null) {
-				return fileKind(textKind, PLAIN_TEXT, "mime", ambiguous, canSniff)
+				return fileKind(textKind, own === byMime ? own : PLAIN_TEXT, "mime", ambiguous, canSniff)
 			}
 		}
 	}
