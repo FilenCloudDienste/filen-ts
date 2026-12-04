@@ -1,8 +1,8 @@
 // Five-tier transfer performance ladder, plus a custom chunk count (TransferPerformanceChoice). The names are shared by every Filen client, so a preset means
 // the same intent everywhere; TRANSFER_PRESET_VALUES holds mobile's numbers, kept low by the iOS
 // file-descriptor ceiling, and DESKTOP_WEB_TRANSFER_PRESET_VALUES holds the web's and the desktop shell's.
-// concurrency caps the SDK's in-flight chunk transfers (every other request gets 4 more places), memoryMib is its
-// file-IO chunk-buffer budget.
+// concurrency caps the SDK's in-flight chunk transfers (every other request gets 4 more places), chunks is its
+// file-IO chunk-buffer budget in full chunks (budget = chunks * FULL_CHUNK_BYTES) on both ladders.
 // The streaming read-ahead window is capped at budget/2 and floored at one encrypted chunk (~1 MiB), so
 // the 4 MiB minimum keeps a >= 2 MiB window.
 export const TRANSFER_PERFORMANCE_PRESETS = ["slowConnection", "batterySaver", "balanced", "performance", "maximum"] as const
@@ -16,15 +16,15 @@ export const TRANSFER_PERFORMANCE_CHOICES = [...TRANSFER_PERFORMANCE_PRESETS, "c
 
 export type TransferPerformanceChoice = (typeof TRANSFER_PERFORMANCE_CHOICES)[number]
 
-// A custom choice's buffer never drops below 4 chunks (4 MiB on mobile), so a download's read-ahead keeps 2.
+// A custom choice's buffer never drops below 4 chunks, so a download's read-ahead keeps 2.
 const MIN_BUFFER_CHUNKS = 4
 
-export const TRANSFER_PRESET_VALUES: Record<TransferPerformancePreset, { concurrency: number; memoryMib: number }> = {
-	slowConnection: { concurrency: 2, memoryMib: 4 },
-	batterySaver: { concurrency: 4, memoryMib: 4 },
-	balanced: { concurrency: 8, memoryMib: 8 },
-	performance: { concurrency: 16, memoryMib: 16 },
-	maximum: { concurrency: 32, memoryMib: 32 }
+export const TRANSFER_PRESET_VALUES: Record<TransferPerformancePreset, { chunks: number; concurrency: number }> = {
+	slowConnection: { chunks: 4, concurrency: 2 },
+	batterySaver: { chunks: 4, concurrency: 4 },
+	balanced: { chunks: 8, concurrency: 8 },
+	performance: { chunks: 16, concurrency: 16 },
+	maximum: { chunks: 32, concurrency: 32 }
 }
 
 // One full chunk as the SDK's file-IO budget counts it: 1 MiB of data plus the 28-byte encryption overhead, so a
@@ -61,14 +61,14 @@ export function clampCustomConcurrency(value: unknown, max: number, fallback: nu
 export function mobileTransferValues(
 	choice: TransferPerformanceChoice,
 	customConcurrency: number
-): { concurrency: number; memoryMib: number } {
+): { chunks: number; concurrency: number } {
 	if (choice !== "custom") {
 		return TRANSFER_PRESET_VALUES[choice]
 	}
 
 	const concurrency = clampCustomConcurrency(customConcurrency, MOBILE_CUSTOM_CONCURRENCY_MAX, MOBILE_CUSTOM_CONCURRENCY_MAX)
 
-	return { concurrency, memoryMib: Math.max(MIN_BUFFER_CHUNKS, concurrency) }
+	return { chunks: Math.max(MIN_BUFFER_CHUNKS, concurrency), concurrency }
 }
 
 export function desktopWebTransferValues(

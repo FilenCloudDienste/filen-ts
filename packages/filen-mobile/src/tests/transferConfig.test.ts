@@ -16,6 +16,7 @@ vi.mock("@/lib/secureStore", () => ({
 	useSecureStore: vi.fn()
 }))
 
+import { FULL_CHUNK_BYTES } from "@filen/shared"
 import {
 	resolveTransferValues,
 	getResolvedTransferConfig,
@@ -36,29 +37,32 @@ import {
 
 const MIB = 1024 * 1024
 
+// A budget of N full chunks (1 MiB + 28 bytes each) buys exactly N chunks; N MiB would buy N - 1.
+const chunks = (n: number) => n * FULL_CHUNK_BYTES
+
 describe("transferConfig — resolveTransferValues", () => {
 	// Conservative 4/8/16/32 ladder — the previous 160/224/256 tiers exhausted iOS's low FD limit
 	// through the shared client that also backs the video HTTP provider ("could not load this file").
-	it("maps the default (balanced) preset to 8 conc / 8 MiB", () => {
+	it("maps the default (balanced) preset to 8 conc / 8 full chunks", () => {
 		expect(resolveTransferValues("balanced", DEFAULT_CUSTOM_CONCURRENCY)).toEqual({
 			concurrency: 8,
-			fileIoMemoryBudget: BigInt(8 * MIB),
+			fileIoMemoryBudget: BigInt(chunks(8)),
 			maxParallelRequests: 8,
-			maxIoMemoryUsage: 8 * MIB
+			maxIoMemoryUsage: chunks(8)
 		})
 	})
 
-	it("maps maximum to 32 conc / 32 MiB (2× the SDK default, deep FD headroom on iOS)", () => {
+	it("maps maximum to 32 conc / 32 full chunks (2× the SDK default, deep FD headroom on iOS)", () => {
 		expect(resolveTransferValues("maximum", DEFAULT_CUSTOM_CONCURRENCY)).toEqual({
 			concurrency: 32,
-			fileIoMemoryBudget: BigInt(32 * MIB),
+			fileIoMemoryBudget: BigInt(chunks(32)),
 			maxParallelRequests: 32,
-			maxIoMemoryUsage: 32 * MIB
+			maxIoMemoryUsage: chunks(32)
 		})
 	})
 
-	it("maps batterySaver to 4 / 4 MiB (memory floor: budget/2 stays above one chunk)", () => {
-		expect(resolveTransferValues("batterySaver", DEFAULT_CUSTOM_CONCURRENCY)).toMatchObject({ concurrency: 4, maxIoMemoryUsage: 4 * MIB })
+	it("maps batterySaver to 4 / 4 full chunks (memory floor: budget/2 stays above one chunk)", () => {
+		expect(resolveTransferValues("batterySaver", DEFAULT_CUSTOM_CONCURRENCY)).toMatchObject({ concurrency: 4, maxIoMemoryUsage: chunks(4) })
 	})
 
 	it("keeps every preset's concurrency well under iOS's ~256 FD soft limit (regression guard)", () => {
@@ -67,23 +71,29 @@ describe("transferConfig — resolveTransferValues", () => {
 		}
 	})
 
-	it("maps slowConnection to 2 / 4 MiB", () => {
+	it("maps slowConnection to 2 / 4 full chunks", () => {
 		expect(resolveTransferValues("slowConnection", DEFAULT_CUSTOM_CONCURRENCY)).toEqual({
 			concurrency: 2,
-			fileIoMemoryBudget: BigInt(4 * MIB),
+			fileIoMemoryBudget: BigInt(chunks(4)),
 			maxParallelRequests: 2,
-			maxIoMemoryUsage: 4 * MIB
+			maxIoMemoryUsage: chunks(4)
 		})
 	})
 
-	it("maps custom to exactly its count, with a buffer of at least 4 MiB", () => {
+	it("maps custom to exactly its count, with a buffer of at least 4 full chunks", () => {
 		expect(resolveTransferValues("custom", 2)).toEqual({
 			concurrency: 2,
-			fileIoMemoryBudget: BigInt(4 * MIB),
+			fileIoMemoryBudget: BigInt(chunks(4)),
 			maxParallelRequests: 2,
-			maxIoMemoryUsage: 4 * MIB
+			maxIoMemoryUsage: chunks(4)
 		})
-		expect(resolveTransferValues("custom", 12)).toMatchObject({ concurrency: 12, maxIoMemoryUsage: 12 * MIB })
+		expect(resolveTransferValues("custom", 12)).toMatchObject({ concurrency: 12, maxIoMemoryUsage: chunks(12) })
+	})
+
+	it("gives a custom count of N a budget that holds N full chunks, not N - 1", () => {
+		for (const n of [4, 12, 32]) {
+			expect(Math.floor(resolveTransferValues("custom", n).maxIoMemoryUsage / FULL_CHUNK_BYTES)).toBe(n)
+		}
 	})
 
 	it("ignores the custom count for a preset", () => {
@@ -159,7 +169,7 @@ describe("transferConfig — getResolvedTransferConfig", () => {
 		const resolved = await getResolvedTransferConfig()
 
 		expect(resolved.concurrency).toBe(3)
-		expect(resolved.fileIoMemoryBudget).toBe(BigInt(4 * MIB))
+		expect(resolved.fileIoMemoryBudget).toBe(BigInt(chunks(4)))
 	})
 
 	it("clamps a stored out-of-range custom count and defaults a missing one", async () => {

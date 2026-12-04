@@ -10,14 +10,20 @@ import {
 } from "@filen/shared"
 
 describe("TRANSFER_PRESET_VALUES", () => {
-	it("maps the five tiers to their concurrency + memoryMib values", () => {
+	it("maps the five tiers to their concurrency + buffered chunk counts", () => {
 		expect(TRANSFER_PRESET_VALUES).toEqual({
-			slowConnection: { concurrency: 2, memoryMib: 4 },
-			batterySaver: { concurrency: 4, memoryMib: 4 },
-			balanced: { concurrency: 8, memoryMib: 8 },
-			performance: { concurrency: 16, memoryMib: 16 },
-			maximum: { concurrency: 32, memoryMib: 32 }
+			slowConnection: { chunks: 4, concurrency: 2 },
+			batterySaver: { chunks: 4, concurrency: 4 },
+			balanced: { chunks: 8, concurrency: 8 },
+			performance: { chunks: 16, concurrency: 16 },
+			maximum: { chunks: 32, concurrency: 32 }
 		})
+	})
+
+	it("buffers at least as many chunks as are in flight, and at least four, on every preset", () => {
+		for (const values of Object.values(TRANSFER_PRESET_VALUES)) {
+			expect(values.chunks).toBeGreaterThanOrEqual(Math.max(4, values.concurrency))
+		}
 	})
 })
 
@@ -59,8 +65,8 @@ describe("custom transfer values", () => {
 		expect(desktopWebTransferValues("custom", 1)).toEqual({ chunks: 4, concurrency: 1, rateLimitPerSec: 64 })
 		expect(desktopWebTransferValues("custom", 13)).toEqual({ chunks: 13, concurrency: 13, rateLimitPerSec: 160 })
 		expect(desktopWebTransferValues("custom", 160)).toEqual({ chunks: 160, concurrency: 160, rateLimitPerSec: 640 })
-		expect(mobileTransferValues("custom", 1)).toEqual({ concurrency: 1, memoryMib: 4 })
-		expect(mobileTransferValues("custom", 20)).toEqual({ concurrency: 20, memoryMib: 20 })
+		expect(mobileTransferValues("custom", 1)).toEqual({ chunks: 4, concurrency: 1 })
+		expect(mobileTransferValues("custom", 20)).toEqual({ chunks: 20, concurrency: 20 })
 	})
 
 	it("keeps a custom count within 1 and the ladder's maximum", () => {

@@ -5,6 +5,7 @@ import {
 	type TransferPerformanceChoice,
 	DEFAULT_TRANSFER_PERFORMANCE_PRESET,
 	TRANSFER_PRESET_VALUES,
+	FULL_CHUNK_BYTES,
 	MOBILE_CUSTOM_CONCURRENCY_MAX,
 	clampCustomConcurrency,
 	mobileTransferValues
@@ -19,8 +20,6 @@ export const TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY = "transfers.download
 
 // API request-rate governor (requests/sec). Not user-tunable — pinned to today's value.
 export const SDK_RATE_LIMIT_PER_SEC = 128
-
-const MIB = 1024 * 1024
 
 // 1 / 2 / 5 / 10 / 25 / 50 MB/s in KB/s (1024-based). null = unlimited. All ≥ the SDK's 16 KB/s upload floor.
 export const TRANSFER_BANDWIDTH_PRESETS_KBPS: readonly number[] = [1024, 2048, 5120, 10240, 25600, 51200]
@@ -58,8 +57,9 @@ export type ResolvedTransferValues = {
 }
 
 export function resolveTransferValues(choice: TransferPerformanceChoice, customConcurrency: number): ResolvedTransferValues {
-	const { concurrency, memoryMib } = mobileTransferValues(choice, customConcurrency)
-	const bytes = memoryMib * MIB
+	const { chunks, concurrency } = mobileTransferValues(choice, customConcurrency)
+	// Full chunks with their encryption overhead, as on desktop and web: N MiB would buy only N - 1 chunks.
+	const bytes = chunks * FULL_CHUNK_BYTES
 
 	return {
 		concurrency,
