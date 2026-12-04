@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { useCoverBackgroundOnceShown } from "@/lib/coveredBackground"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import {
@@ -129,6 +130,10 @@ export function VideoStage(props: VideoStageProps) {
 	useWindowLayer(STAGE_SURFACE)
 
 	const [container, setContainer] = useState<HTMLDivElement | null>(null)
+	const stageRef = useRef<HTMLDivElement | null>(null)
+
+	// The stage covers the whole window, opaque: the app behind (a library scan's spinner, say) pauses its endless loops.
+	useCoverBackgroundOnceShown(stageRef)
 	const [video, setVideo] = useState<HTMLVideoElement | null>(null)
 	const [paused, setPaused] = useState(true)
 	const [stall, setStall] = useState<StallState>("none")
@@ -639,7 +644,10 @@ export function VideoStage(props: VideoStageProps) {
 
 	const stage = (
 		<div
-			ref={setContainer}
+			ref={element => {
+				stageRef.current = element
+				setContainer(element)
+			}}
 			// A modal layer over the app: the app's own shortcuts stand down while it is open (dialogGuard).
 			role="dialog"
 			aria-modal="true"

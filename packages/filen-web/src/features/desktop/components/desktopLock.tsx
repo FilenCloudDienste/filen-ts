@@ -24,6 +24,7 @@ import { browserZoomKey, matchesOverride, userBinding } from "@/lib/keymap/brows
 import { bindingsOf, comboFor, currentKeymapRecord, CURRENT_PLATFORM, registeredAction } from "@/lib/keymap/registry"
 import { log } from "@/lib/log"
 import { useWindowLayer } from "@/lib/useWindowLayer"
+import { useCoverBackgroundOnceShown } from "@/lib/coveredBackground"
 
 const IS_DESKTOP = desktopBridge() !== undefined
 
@@ -186,6 +187,10 @@ function LockScreen() {
 	const [error, setError] = useState<"wrong" | "failed" | null>(null)
 	const [forgot, setForgot] = useState(false)
 	const inputRef = useRef<HTMLInputElement>(null)
+	const popupRef = useRef<HTMLDivElement>(null)
+
+	// Opaque over the whole window while locked (for hours, with an auto-lock): the app behind pauses its endless loops.
+	useCoverBackgroundOnceShown(popupRef)
 	// Main reports the backoff with every status, before it answers the attempt that caused it.
 	const retryAt = status?.retryAt ?? null
 	// Ended by the countdown, on the wall clock: main pushes nothing when a backoff runs out.
@@ -341,6 +346,7 @@ function LockScreen() {
 		>
 			<DialogPrimitive.Portal>
 				<DialogPrimitive.Popup
+					ref={popupRef}
 					onKeyDown={keepKeys}
 					onKeyUp={keepKeys}
 					initialFocus={inputRef}

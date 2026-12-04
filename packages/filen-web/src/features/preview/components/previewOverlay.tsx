@@ -132,6 +132,7 @@ import { PreviewAssistantPane } from "@/features/assistant/components/assistantP
 import { PreviewAssistantToggle } from "@/features/assistant/components/assistantToggle"
 import { isDesktopApp, type WindowLayerSurface } from "@/lib/desktop"
 import { useWindowLayer } from "@/lib/useWindowLayer"
+import { useCoverBackgroundOnceShown } from "@/lib/coveredBackground"
 
 const IS_MAC = isMacPlatform()
 
@@ -569,6 +570,9 @@ export function PreviewOverlay({
 			return next === null ? [] : next.items
 		})
 	})
+
+	// Once faded in, the popup covers the whole window: the app behind it pauses its endless loops until it goes.
+	useCoverBackgroundOnceShown(popupRef)
 
 	// The opening list follows the files removed, moved or renamed meanwhile, as the host's list does.
 	useEffect(() => {

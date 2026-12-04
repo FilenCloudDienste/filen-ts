@@ -443,6 +443,13 @@
 	}
 }
 
+/* The app behind a full-window overlay (lib/coveredBackground.ts) pauses its endless loops; the toasts show above it. */
+:root[data-background-covered]
+	#root
+	:is([data-slot="spinner"], .animate-spin, .animate-pulse, .animate-bounce, .animate-indeterminate):not([data-sonner-toaster] *) {
+	animation-play-state: paused;
+}
+
 /* Rich-text (Quill) editor theming — restyle the imported `snow` theme over the app's CSS variables so
    it reads correctly in BOTH light and dark (mobile does this via a JS QuillThemeCustomizer; the web
    equivalent is variable overrides, no JS theming port). Scoped to `.notes-rich-editor` so nothing else
