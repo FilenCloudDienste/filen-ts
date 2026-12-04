@@ -928,6 +928,53 @@ describe("hardening — media-triggered runs and overlap", () => {
 		expect(mockCameraUpload.sync).not.toHaveBeenCalled()
 	})
 
+	it("a media run whose setup throws counts as idle for the back-off", async () => {
+		// Otherwise a headless start that fails every time keeps the re-arm at its minimum, booting the app
+		// for nothing on every image change.
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockSetup.setup.mockRejectedValueOnce(new Error("setup broke"))
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenCalledTimes(1)
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: false, mediaTriggered: true })
+	})
+
+	it("a media run cancelled before its camera phase counts as idle for the back-off", async () => {
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockSetup.setup.mockImplementationOnce(async () => {
+			// The expiration (iOS, set in beforeEach) lands while the app is still starting up.
+			mockBackgroundTask.addExpirationListener.mock.calls.at(-1)?.[0]()
+
+			return { isAuthed: true }
+		})
+
+		await runTask()
+
+		expect(mockCameraUpload.sync).not.toHaveBeenCalled()
+		expect(recordMediaRunOutcome).toHaveBeenCalledTimes(1)
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: false, mediaTriggered: true })
+	})
+
+	it("reports a run's outcome once, whichever way it ends", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 2 })
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenCalledTimes(1)
+		expect(recordMediaRunOutcome).toHaveBeenCalledWith({ uploaded: true, mediaTriggered: true })
+
+		vi.mocked(recordMediaRunOutcome).mockClear()
+		mockSetup.setup.mockResolvedValue({ isAuthed: false })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).toHaveBeenCalledTimes(1)
+	})
+
 	it("a camera skip that passes on its own does not count toward the back-off", async () => {
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
 

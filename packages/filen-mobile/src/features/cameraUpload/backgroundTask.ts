@@ -238,6 +238,21 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 	// "we ran and a gate skipped us" apart from "we ran and uploaded".
 	let cameraUploaded: number | undefined = undefined
 	let cameraSkipReason: CameraUploadSkipReason | undefined = undefined
+	// The trigger's back-off hears about this run exactly once: from the camera phase, or as an idle run
+	// from the defer below on every other way out (setup threw, cancelled before the camera phase).
+	let outcomeSettled = false
+	const settleOutcome = (uploaded: boolean | null): void => {
+		if (outcomeSettled) {
+			return
+		}
+
+		outcomeSettled = true
+
+		// null: settled without a report (a camera skip that passes on its own, see TRANSIENT_CAMERA_SKIPS).
+		if (uploaded !== null) {
+			reportRunOutcome(uploaded, mediaTriggered)
+		}
+	}
 
 	const result = await run(async defer => {
 		// Persist-before-suspend: query-cache writes (e.g. driveItemsQueryUpdate) still debounce through
@@ -250,6 +265,12 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 		// covers every exit path (early returns and failures) for free.
 		defer(async () => {
 			await queryClientPersisterKv.flushNow()
+		})
+
+		// A run that ended before the camera phase reported made no progress. Without this, a headless start
+		// that fails every time would keep the trigger's re-arm at its minimum.
+		defer(() => {
+			settleOutcome(false)
 		})
 
 		// The deadline (and the iOS expiration) cancels the run: cancelBackgroundWork aborts the current
@@ -323,7 +344,7 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 			// and disabling on that would leave a logged-in user without the trigger until they open the
 			// app. A trigger left on after logout (a debounced registration can re-enable it inside the
 			// logout window) thereby backs off to a wake every 15 minutes at most.
-			reportRunOutcome(false, mediaTriggered)
+			settleOutcome(false)
 
 			return
 		}
@@ -355,9 +376,9 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 		// Not for a skip that passes on its own (connectivity, power saving, a foreground pass already
 		// uploading): the next run may well upload, and counting those would delay a real photo by up to
 		// the back-off's cap for a user who is often offline or in the app.
-		if (cameraResult.skipped === undefined || !TRANSIENT_CAMERA_SKIPS.has(cameraResult.skipped)) {
-			reportRunOutcome((cameraResult.uploaded ?? 0) > 0, mediaTriggered)
-		}
+		settleOutcome(
+			cameraResult.skipped === undefined || !TRANSIENT_CAMERA_SKIPS.has(cameraResult.skipped) ? (cameraResult.uploaded ?? 0) > 0 : null
+		)
 
 		// Uploads left over after the time budget would otherwise wait for the next photo or the next
 		// scheduled run (Android: a delayed one-off run; no-op elsewhere and when the trigger is off). Only
