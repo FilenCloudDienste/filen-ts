@@ -565,8 +565,9 @@ describe("background run window", () => {
 		expect(result.uploaded).toBe(0)
 		// A spent window is not a failure, and must not be recorded as one...
 		expect(result.success).toBe(true)
-		// ...but it is unfinished work, which the background task turns into a follow-up run.
-		expect(result.incomplete).toBe(true)
+		// ...nor a reason for a follow-up run: the window ran out before a single delta was settled (a
+		// listing that ate it all, say), so an immediate follow-up would only spend the next one the same way.
+		expect(result.incomplete).toBe(false)
 		// And nothing EXPENSIVE ran either. Hashing is a full-file read per asset, so a gate placed
 		// after it would still burn the disk (and the battery) for every queued delta once the window
 		// had already closed. Pins the checkpoint ahead of the hash, not merely ahead of the upload.
@@ -934,9 +935,9 @@ describe("background run window", () => {
 
 		expect(result.success).toBe(true)
 		expect(result.uploaded).toBe(0)
-		// Work was left behind: the background task turns this into a follow-up run. The workers leave at
-		// the loop top on abort, never reaching a soft-stop checkpoint, so this must not hinge on one.
-		expect(result.incomplete).toBe(true)
+		// Work was left behind, but nothing was settled: a follow-up run would cut the same transfer again,
+		// so the pass asks for none (the abort counter below is what eventually moves past such an asset).
+		expect(result.incomplete).toBe(false)
 
 		// By identity and by value, not just "something was written": the counter is what
 		// MAX_BACKGROUND_UPLOAD_ABORTS counts against, so an off-by-one or a write against the wrong
@@ -946,6 +947,52 @@ describe("background run window", () => {
 		for (const [assetId, count] of cameraUploadState.aborts) {
 			expect(assetId).toMatch(/^bg-\d+$/)
 			expect(count).toBe(1)
+		}
+	})
+
+	it("a hard abort after some uploads, with deltas left, reports the pass incomplete", async () => {
+		// The workers leave at the loop top on abort, never reaching a soft-stop checkpoint, so this must
+		// not hinge on one.
+		seedAssets(8)
+
+		let calls = 0
+
+		vi.mocked(transfers.upload).mockImplementation(async () => {
+			calls++
+
+			if (calls === 1) {
+				return { files: [] } as any
+			}
+
+			cameraUpload.cancel()
+
+			return null as any
+		})
+
+		const result = await cameraUpload.sync({ background: true })
+
+		expect(result.success).toBe(true)
+		expect(result.uploaded).toBe(1)
+		expect(result.incomplete).toBe(true)
+	})
+
+	it("an abort that makes the pass throw before any delta is settled does not report it incomplete", async () => {
+		// The thrown-abort path (a listing cut by the hard abort, say) must answer like the normal one: no
+		// settled work, no follow-up run, or a pass whose listing always outlasts the budget would ask for
+		// one every few minutes without ever uploading.
+		const spy = vi.spyOn(cameraUpload as unknown as { getConfig: () => Promise<Config> }, "getConfig").mockImplementation(async () => {
+			cameraUpload.cancel()
+
+			throw new Error("aborted")
+		})
+
+		try {
+			const result = await cameraUpload.sync({ background: true })
+
+			expect(result.success).toBe(true)
+			expect(result.incomplete).toBe(false)
+		} finally {
+			spy.mockRestore()
 		}
 	})
 

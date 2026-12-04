@@ -360,7 +360,9 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 		}
 
 		// Uploads left over after the time budget would otherwise wait for the next photo or the next
-		// scheduled run (Android: a delayed one-off run; no-op elsewhere and when the trigger is off).
+		// scheduled run (Android: a delayed one-off run; no-op elsewhere and when the trigger is off). Only
+		// after a pass that made progress (see `incomplete` on cameraUpload.sync()): one that settled nothing
+		// would spend the follow-up the same way, every few minutes.
 		if (cameraResult.incomplete) {
 			try {
 				requestBacklogFollowUp()

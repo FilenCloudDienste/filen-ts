@@ -1252,9 +1252,12 @@ class CameraUpload {
 		skipped?: CameraUploadSkipReason
 		uploaded?: number
 		/**
-		 * The pass stopped before finishing its delta set: its deadlineAt window ran out, or it was
-		 * aborted. Tells the background task that work remains, so it can ask for a follow-up run instead
-		 * of leaving the rest to the next photo or the next scheduled run.
+		 * The pass stopped before finishing its delta set (its deadlineAt window ran out, or it was
+		 * aborted) AFTER settling at least one delta. Tells the background task that work remains and that
+		 * another run gets through it, so it can ask for a follow-up run instead of leaving the rest to the
+		 * next photo or the next scheduled run. A pass that settled nothing (the window spent on the
+		 * listing, an asset aborted mid-transfer every time) is not incomplete: an immediate follow-up
+		 * would only repeat it, so the rest waits for the next photo or the next scheduled run.
 		 */
 		incomplete?: boolean
 	}> {
@@ -1275,6 +1278,9 @@ class CameraUpload {
 		let unresolved = 0
 		// Whether an abort left deltas the upload pipeline never picked up.
 		let deltasLeft = false
+		// Deltas this pass settled: uploaded, found already in the destination, or re-verified unchanged. Each
+		// one is work the next pass no longer does, which is what makes a follow-up run worth asking for.
+		let settled = 0
 
 		const result = await run(async defer => {
 			if (this.syncing) {
@@ -1809,6 +1815,8 @@ class CameraUpload {
 								paths: cachedEntry.paths
 							})
 
+							settled++
+
 							return
 						}
 
@@ -1876,6 +1884,8 @@ class CameraUpload {
 							remoteSkips++
 
 							await recordAsBackedUp()
+
+							settled++
 
 							return
 						}
@@ -1986,6 +1996,8 @@ class CameraUpload {
 
 							await recordAsBackedUp()
 
+							settled++
+
 							return
 						}
 
@@ -2030,6 +2042,7 @@ class CameraUpload {
 						await recordAsBackedUp()
 
 						uploaded++
+						settled++
 					})
 
 					if (!result.success) {
@@ -2143,10 +2156,16 @@ class CameraUpload {
 			}
 		}
 
+		// A hard abort (deadline, expiration) usually lands while workers sit in a transfer, and they then
+		// leave at the loop top without reaching a soft-stop checkpoint, so an abort counts too, but only
+		// with work actually left: an abort after the last upload, during an early skip or during the
+		// listing left nothing the pass knows of. And only after progress (see `incomplete` above).
+		const incomplete = settled > 0 && (stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0)))
+
 		if (!result.success) {
 			if (abortController.signal.aborted) {
 				// Cancellation (deadline / user) is not a failure.
-				return { success: true, uploaded, incomplete: true }
+				return { success: true, uploaded, incomplete }
 			}
 
 			logger.error("cameraUpload", "Sync run failed unexpectedly", { error: result.error })
@@ -2161,14 +2180,11 @@ class CameraUpload {
 			return { success: false, error: result.error, uploaded }
 		}
 
-		// A hard abort (deadline, expiration) usually lands while workers sit in a transfer, and they then
-		// leave at the loop top without reaching a soft-stop checkpoint, so an abort counts too, but only
-		// with work actually left: an abort after the last upload, or during an early skip, left nothing.
 		return {
 			success: true,
 			skipped,
 			uploaded,
-			incomplete: stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0))
+			incomplete
 		}
 	}
 }
