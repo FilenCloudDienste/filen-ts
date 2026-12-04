@@ -438,9 +438,25 @@ async function applyAuthSuccess(biometric: EnabledBiometric, onSuccess: () => vo
 	}
 }
 
+function lockedOut(biometric: EnabledBiometric): boolean {
+	return Date.now() < effectiveLockout(biometric, useAppLockoutStore.getState()).lockedUntil
+}
+
+// Module scope, not per component: BiometricInner is re-keyed on every return to the foreground, so a
+// per-instance guard would reset while the previous attempt's passcode dialog is still open, and the new attempt
+// would queue its own passcode prompt behind it (prompts.input is serialized), each having passed the lockout
+// check. Only the passcode dialog is guarded: a biometric prompt the OS cancelled on backgrounding may settle
+// after the foreground return, and that return must still get its own biometric prompt.
+let pinPromptOpen = false
+
 // One unlock attempt: the biometric prompt first when preferred and allowed, else (or when biometrics cannot be
-// used on this device) the passcode prompt. onUnlocked runs once the user has proven themselves.
+// used on this device) the passcode prompt. onUnlocked runs once the user has proven themselves. While a passcode
+// dialog is open a new attempt does nothing; that dialog stays usable.
 export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => void): Promise<void> {
+	if (pinPromptOpen) {
+		return
+	}
+
 	const biometric = await secureStore.get<TBiometric>(BIOMETRIC_SECURE_STORE_KEY)
 
 	if (!biometric?.enabled) {
@@ -449,7 +465,7 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 
 	// The overlay shows the countdown instead of prompting while locked out; enforce the lockout here too, so no
 	// caller can prompt through it.
-	if (Date.now() < effectiveLockout(biometric, useAppLockoutStore.getState()).lockedUntil) {
+	if (lockedOut(biometric)) {
 		alerts.error(i18n.t("app_locked"))
 
 		return
@@ -459,6 +475,13 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 		const biometricResult = await promptBiometric()
 
 		if (biometricResult.success) {
+			// A lockout can start while the prompt is open; every path to applyAuthSuccess checks it again.
+			if (lockedOut(biometric)) {
+				alerts.error(i18n.t("app_locked"))
+
+				return
+			}
+
 			await applyAuthSuccess(biometric, onUnlocked)
 
 			return
@@ -471,7 +494,32 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 		}
 	}
 
-	const pinResult = await promptPin(biometric)
+	// Checked again here: another attempt may have opened its passcode dialog while this one awaited above.
+	if (pinPromptOpen) {
+		return
+	}
+
+	pinPromptOpen = true
+
+	let pinResult: PinResult
+
+	try {
+		pinResult = await promptPin(biometric)
+	} finally {
+		pinPromptOpen = false
+	}
+
+	if (!pinResult.success && pinResult.error === "cancelled") {
+		return
+	}
+
+	// A lockout that started while the dialog was open refuses the entry, right or wrong, with the same answer and
+	// without escalating, so a guess made during the lockout learns nothing.
+	if (lockedOut(biometric)) {
+		alerts.error(i18n.t("app_locked"))
+
+		return
+	}
 
 	if (pinResult.success) {
 		await applyAuthSuccess(biometric, onUnlocked)
@@ -479,9 +527,7 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 		return
 	}
 
-	if (pinResult.error === "invalid_pin") {
-		await applyAuthFailure(biometric)
-	}
+	await applyAuthFailure(biometric)
 }
 
 function AuthIconBlock() {
@@ -611,20 +657,9 @@ function PrimaryButton({ onPress, children }: { onPress: () => void; children: s
 
 function BiometricInner({ setAuthenticated }: { setAuthenticated: React.Dispatch<React.SetStateAction<boolean>> }) {
 	const { t } = useTranslation()
-	const isPromptingRef = useRef<boolean>(false)
 
 	const tryAuth = async (preferBiometric: boolean): Promise<void> => {
-		const result = await run(async defer => {
-			if (isPromptingRef.current) {
-				return
-			}
-
-			isPromptingRef.current = true
-
-			defer(() => {
-				isPromptingRef.current = false
-			})
-
+		const result = await run(async () => {
 			await attemptUnlock(preferBiometric, () => {
 				setAuthenticated(true)
 			})

@@ -437,3 +437,171 @@ describe("effectiveLockout (what the overlay counts down and enforces)", () => {
 		expect(effectiveLockout({ enabled: false }, { lockedUntil: 5_000, lockedMultiplier: 4 })).toEqual({ lockedUntil: 0, lockSeconds: 0 })
 	})
 })
+
+describe("attemptUnlock while another attempt is open", () => {
+	const NOW = 1_000_000_000
+
+	function at(ms: number): void {
+		vi.spyOn(Date, "now").mockReturnValue(ms)
+	}
+
+	// The passcode dialog stays open until the returned function answers it.
+	function openPasscodeDialog(): (value: string) => void {
+		let answer: (value: string) => void = () => {}
+
+		mocks.promptInput.mockImplementationOnce(
+			async () =>
+				await new Promise(resolve => {
+					answer = value => {
+						resolve({ cancelled: false, value })
+					}
+				})
+		)
+
+		return value => {
+			answer(value)
+		}
+	}
+
+	async function flush(): Promise<void> {
+		for (let i = 0; i < 10; i++) {
+			await Promise.resolve()
+		}
+	}
+
+	it("queues no second passcode prompt behind an open one (lock screen remounted on return)", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		const answer = openPasscodeDialog()
+		const first = attemptUnlock(true, vi.fn())
+
+		await flush()
+
+		const onUnlocked = vi.fn()
+		const second = attemptUnlock(true, onUnlocked)
+
+		await second
+
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+		expect(onUnlocked).not.toHaveBeenCalled()
+
+		answer("0000")
+
+		await first
+	})
+
+	it("prompts again for biometrics on a foreground return while the previous biometric prompt has not settled yet", async () => {
+		at(NOW)
+		mocks.stored = lock()
+		let settleFirst: (result: { success: false; error: string }) => void = () => {}
+
+		mocks.authenticateAsync.mockImplementationOnce(
+			async () =>
+				await new Promise(resolve => {
+					settleFirst = resolve
+				})
+		)
+		const first = attemptUnlock(true, vi.fn())
+
+		await flush()
+
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked)
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledTimes(2)
+		expect(onUnlocked).toHaveBeenCalledOnce()
+
+		settleFirst({ success: false, error: "system_cancel" })
+
+		await first
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+	})
+
+	it("shows no biometric prompt over an open passcode dialog", async () => {
+		at(NOW)
+		mocks.stored = lock()
+		mocks.authenticateAsync.mockResolvedValueOnce({ success: false, error: "user_fallback" })
+		const answer = openPasscodeDialog()
+		const first = attemptUnlock(true, vi.fn())
+
+		await flush()
+		await attemptUnlock(true, vi.fn())
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+
+		answer("1234")
+
+		await first
+	})
+
+	it("refuses the correct passcode when a lockout started while its dialog was open, without revealing the match", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		const answer = openPasscodeDialog()
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(false, onUnlocked)
+
+		await flush()
+		useAppLockoutStore.getState().setLockout({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+		answer("1234")
+
+		await attempt
+
+		expect(onUnlocked).not.toHaveBeenCalled()
+		expect(mocks.alertsError).toHaveBeenCalledWith("app_locked")
+		expect(mocks.alertsError).not.toHaveBeenCalledWith("invalid_pin")
+		expect(mocks.secureStoreSet).not.toHaveBeenCalled()
+		expect(useAppLockoutStore.getState()).toMatchObject({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+	})
+
+	it("answers a wrong passcode entered during such a lockout the same way, without escalating", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+		const answer = openPasscodeDialog()
+		const attempt = attemptUnlock(false, vi.fn())
+
+		await flush()
+		useAppLockoutStore.getState().setLockout({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+		answer("0000")
+
+		await attempt
+
+		expect(mocks.alertsError).toHaveBeenCalledWith("app_locked")
+		expect(mocks.alertsError).not.toHaveBeenCalledWith("invalid_pin")
+		expect(mocks.secureStoreSet).not.toHaveBeenCalled()
+		expect(useAppLockoutStore.getState()).toMatchObject({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+	})
+
+	it("refuses a biometric success when a lockout started while its prompt was open", async () => {
+		at(NOW)
+		mocks.stored = lock()
+		mocks.authenticateAsync.mockImplementationOnce(async () => {
+			useAppLockoutStore.getState().setLockout({ lockedUntil: NOW + 2_000, lockedMultiplier: 2 })
+
+			return { success: true }
+		})
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked)
+
+		expect(onUnlocked).not.toHaveBeenCalled()
+		expect(mocks.alertsError).toHaveBeenCalledWith("app_locked")
+	})
+
+	it("accepts a new attempt once the open one has ended", async () => {
+		at(NOW)
+		mocks.stored = lock({ pinOnly: true })
+
+		await attemptUnlock(false, vi.fn())
+
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+})
