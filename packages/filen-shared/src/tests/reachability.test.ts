@@ -893,6 +893,96 @@ describe("reachability: interface change during a probe", () => {
 		expect(held.probe).toHaveBeenCalledTimes(2)
 	})
 
+	it("the first interface report during the launch probe keeps it and sends no second probe", async () => {
+		const { reachability } = setup()
+		const held = heldProbe()
+
+		reachability.setProbe(held.probe)
+		reachability.start()
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(1)
+
+		reachability.setInterface(true, "wifi")
+
+		expect(held.flights[0]?.signal.aborted).toBe(false)
+
+		held.flights[0]?.resolve("reachable")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(1)
+		expect(reachability.getReachable()).toBe(true)
+	})
+
+	it("a first report of no interface during the launch probe still drops its answer", async () => {
+		const { reachability } = setup()
+		const held = heldProbe()
+
+		reachability.setProbe(held.probe)
+		reachability.start()
+		await settle()
+
+		reachability.setInterface(false, "none")
+		held.flights[0]?.resolve("reachable")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(1)
+		expect(reachability.getReachable()).toBeNull()
+		expect(reachability.isOnline()).toBe(false)
+	})
+
+	it("a flapping handover probes the first new network at once, then spaces the probes that replace it", async () => {
+		const { reachability } = setup()
+		const held = heldProbe()
+
+		await onlineWithProbeInFlight(reachability, held)
+
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		expect(held.flights[2]?.signal.aborted).toBe(true)
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(3)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(held.probe).toHaveBeenCalledTimes(4)
+
+		// A stale answer still never wins: the old network's late answer is dropped.
+		reachability.setInterface(true, "wifi")
+		held.flights[3]?.resolve("unreachable")
+		await settle()
+
+		expect(reachability.getReachable()).toBe(true)
+
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+
+		expect(held.probe).toHaveBeenCalledTimes(5)
+
+		held.flights[4]?.resolve("reachable")
+		await settle()
+
+		// An answered probe ends the flapping: the next replaced probe is sent at once again.
+		await vi.advanceTimersByTimeAsync(REACHABILITY_PROBE.minGapMs)
+		reachability.requestProbe()
+
+		expect(held.probe).toHaveBeenCalledTimes(6)
+
+		reachability.setInterface(true, "cellular")
+		await settle()
+
+		expect(held.probe).toHaveBeenCalledTimes(7)
+	})
+
 	it("a change with no probe in flight probes as before (spaced)", async () => {
 		const { reachability, probe } = setup()
 
