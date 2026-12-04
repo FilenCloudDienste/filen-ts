@@ -6,12 +6,12 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.provider.MediaStore
 import androidx.work.Constraints
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import androidx.work.workDataOf
 import java.time.Duration
 
 /**
@@ -34,10 +34,12 @@ object MediaTrigger {
 	const val FOLLOW_UP_WORK_NAME = "FILEN_MEDIA_TRIGGER_FOLLOW_UP"
 	const val BACKLOG_WORK_NAME = "FILEN_MEDIA_TRIGGER_BACKLOG"
 
-	// Input data on follow-up work: whether it is a BACKLOG run, and how many retries in a row found the app
-	// open or the scheduled run busy (bounds that chain, see requestRetry in MediaTriggerWorker).
+	// Input data on follow-up work: whether it is a BACKLOG run, how many retries in a row found the app
+	// open or the scheduled run busy (bounds that chain, see requestRetry in MediaTriggerWorker), and the
+	// generation below which the wake check calls nothing new (see [WakeFilter.skipReason]).
 	const val KEY_BACKLOG = "backlog"
 	const val KEY_RETRY_ATTEMPT = "retryAttempt"
+	const val KEY_MIN_GENERATION = "minGeneration"
 	const val MAX_RETRY_ATTEMPTS = 10
 
 	// expo-background-task's unique work name (BackgroundTaskScheduler.WORKER_IDENTIFIER, private).
@@ -264,9 +266,13 @@ object MediaTrigger {
 	 * it is appended (KEEP would drop it), so a follow-up can ask for another. No-op once disabled.
 	 *
 	 * @param backlog uploads were left at a run's time budget: the run skips the photo part of the wake check.
+	 * @param minGeneration photos at or below it were a run's to upload already: the wake check looks only
+	 * above it (and above the watermark). Without it a run that left the watermark behind (uploads left, a
+	 * failure) would pass the check every time, and follow-ups would come back to back past the backlog
+	 * spacing and the idle back-off.
 	 * @return whether a run was queued.
 	 */
-	fun requestFollowUp(context: Context, delay: Duration, backlog: Boolean = false, retryAttempt: Int = 0): Boolean {
+	fun requestFollowUp(context: Context, delay: Duration, backlog: Boolean = false, retryAttempt: Int = 0, minGeneration: Long? = null): Boolean {
 		val name = if (backlog) BACKLOG_WORK_NAME else FOLLOW_UP_WORK_NAME
 
 		if (!isEnabled(context) || hasPending(context, name)) {
@@ -276,7 +282,17 @@ object MediaTrigger {
 		val request = OneTimeWorkRequestBuilder<MediaTriggerWorker>()
 			.setConstraints(Constraints.Builder().setNetwork(context).build())
 			.setInitialDelay(delay)
-			.setInputData(workDataOf(KEY_BACKLOG to backlog, KEY_RETRY_ATTEMPT to retryAttempt))
+			.setInputData(
+				Data.Builder()
+					.putBoolean(KEY_BACKLOG, backlog)
+					.putInt(KEY_RETRY_ATTEMPT, retryAttempt)
+					.apply {
+						if (minGeneration != null) {
+							putLong(KEY_MIN_GENERATION, minGeneration)
+						}
+					}
+					.build()
+			)
 			.build()
 
 		WorkManager.getInstance(context).enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request)

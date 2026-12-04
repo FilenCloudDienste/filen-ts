@@ -45,14 +45,19 @@ object WakeFilter {
 			listOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.ACCESS_MEDIA_LOCATION)
 		}
 
-	/** Why the run would skip, or null to run it. Never throws: anything unexpected runs it. */
-	fun skipReason(context: Context, checkForNewPhotos: Boolean): String? =
+	/**
+	 * Why the run would skip, or null to run it. Never throws: anything unexpected runs it.
+	 *
+	 * @param minGeneration with [checkForNewPhotos], photos at or below it count as nothing new even above
+	 * the watermark: a run that started there already had them to upload.
+	 */
+	fun skipReason(context: Context, checkForNewPhotos: Boolean, minGeneration: Long? = null): String? =
 		try {
 			when {
 				!hasFullMediaAccess(context) -> NO_PERMISSIONS
 				MediaTrigger.pausesOnPowerSave(context) && context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true ->
 					LOW_POWER
-				checkForNewPhotos && !hasNewPhotos(context) -> NOTHING_NEW
+				checkForNewPhotos && !hasNewPhotos(context, minGeneration) -> NOTHING_NEW
 				else -> null
 			}
 		} catch (t: Throwable) {
@@ -83,16 +88,17 @@ object WakeFilter {
 	}
 
 	/**
-	 * Whether a selected album holds an image added or changed after the watermark: the generation the
-	 * last completed pass started at. Edits count: camera upload re-uploads a photo whose content changed.
+	 * Whether a selected album holds an image added or changed after the watermark (the generation the
+	 * last completed pass started at) and after [minGeneration]. Edits count: camera upload re-uploads a
+	 * photo whose content changed.
 	 * Deleted and trashed rows, and other apps' pending rows, are excluded by MediaStore's default query,
 	 * so removing a photo wakes nothing, and a camera's pending row wakes when it is published.
 	 */
-	private fun hasNewPhotos(context: Context): Boolean {
+	private fun hasNewPhotos(context: Context, minGeneration: Long?): Boolean {
 		val albumIds = MediaTrigger.albumIds(context)
 		val watermark = MediaTrigger.watermark(context)
 
-		if (albumIds.isEmpty() || watermark == null) {
+		if (albumIds.isEmpty() || (watermark == null && minGeneration == null)) {
 			return true
 		}
 
@@ -106,11 +112,20 @@ object WakeFilter {
 			// The generation fell below the watermark: the database was rebuilt (cleared, restored, OS
 			// upgrade), so the watermark no longer means anything. Dropped, not just ignored: once the new
 			// counter climbs back past it, a photo between the two would otherwise never wake the app.
-			if (MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY) < watermark) {
+			val generation = MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+
+			if (watermark != null && generation < watermark) {
 				MediaTrigger.dropWatermark(context)
 
 				return true
 			}
+
+			// Same for the run's floor, which was read from the database before a rebuild.
+			if (minGeneration != null && generation < minGeneration) {
+				return true
+			}
+
+			val floor = maxOf(watermark ?: -1L, minGeneration ?: -1L)
 
 			// likelihood() tells SQLite the generation range is almost never true, so it reads
 			// generation_modified_index (only rows changed since the watermark) instead of bucket_index
@@ -124,7 +139,7 @@ object WakeFilter {
 					ContentResolver.QUERY_ARG_SQL_SELECTION,
 					"${MediaStore.Images.Media.BUCKET_ID} IN ($placeholders) AND likelihood(${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?, 0.000001)"
 				)
-				putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, (albumIds.toList() + watermark.toString()).toTypedArray())
+				putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, (albumIds.toList() + floor.toString()).toTypedArray())
 				putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
 			}
 

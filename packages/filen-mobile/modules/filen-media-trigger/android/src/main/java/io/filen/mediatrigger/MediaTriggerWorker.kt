@@ -107,7 +107,11 @@ class MediaTriggerWorker(context: Context, params: WorkerParameters) : Coroutine
 		}
 
 		val skipReason = withContext(Dispatchers.IO) {
-			WakeFilter.skipReason(context, checkForNewPhotos = !inputData.getBoolean(MediaTrigger.KEY_BACKLOG, false))
+			WakeFilter.skipReason(
+				context,
+				checkForNewPhotos = !inputData.getBoolean(MediaTrigger.KEY_BACKLOG, false),
+				minGeneration = minGeneration()
+			)
 		}
 
 		if (skipReason != null) {
@@ -155,14 +159,17 @@ class MediaTriggerWorker(context: Context, params: WorkerParameters) : Coroutine
 		// Any change on the volume since then (not only images: the counter is volume-wide) queues a
 		// follow-up, which runs the wake check before booting the app. The counter is O(1); a row query
 		// here would scan the whole image table, since the media provider's own media_type condition
-		// steers SQLite onto media_type_index rather than generation_modified_index.
+		// steers SQLite onto media_type_index rather than generation_modified_index. The follow-up checks
+		// only above generationBefore: what this run had, and left, is the backlog follow-up's (spaced and
+		// asked for only after progress). A check against a watermark this run left behind would pass on
+		// every write to the volume.
 		val generationAfter = MediaTrigger.generation(context)
 
 		if (generationBefore != null && generationAfter != null && generationAfter > generationBefore) {
 			Log.d(TAG, "MediaStore changed during the run, queueing a follow-up")
 
 			withContext(Dispatchers.IO) {
-				MediaTrigger.requestFollowUp(context, MediaTrigger.FOLLOW_UP_NEW_MEDIA_DELAY)
+				MediaTrigger.requestFollowUp(context, MediaTrigger.FOLLOW_UP_NEW_MEDIA_DELAY, minGeneration = generationBefore)
 			}
 		}
 	}
@@ -188,14 +195,20 @@ class MediaTriggerWorker(context: Context, params: WorkerParameters) : Coroutine
 		// call them nothing new.
 		val backlog = inputData.getBoolean(MediaTrigger.KEY_BACKLOG, false)
 
+		// The floor carries over, so a retry looks at the same photos the request it repeats did.
+		val minGeneration = minGeneration()
+
 		withContext(Dispatchers.IO) {
-			if (WakeFilter.skipReason(context, checkForNewPhotos = !backlog) == null) {
+			if (WakeFilter.skipReason(context, checkForNewPhotos = !backlog, minGeneration = minGeneration) == null) {
 				val delay = if (backlog) MediaTrigger.FOLLOW_UP_BACKLOG_DELAY else MediaTrigger.FOLLOW_UP_RETRY_DELAY
 
-				MediaTrigger.requestFollowUp(context, delay, backlog = backlog, retryAttempt = attempt + 1)
+				MediaTrigger.requestFollowUp(context, delay, backlog = backlog, retryAttempt = attempt + 1, minGeneration = minGeneration)
 			}
 		}
 	}
+
+	/** The follow-up's floor for the wake check ([MediaTrigger.requestFollowUp]), or null for none. */
+	private fun minGeneration(): Long? = inputData.getLong(MediaTrigger.KEY_MIN_GENERATION, -1L).takeIf { it >= 0 }
 
 	/** Whether expo's scheduled run, or another of this module's runs, is running right now. */
 	private suspend fun isAnotherRunActive(context: Context): Boolean =
