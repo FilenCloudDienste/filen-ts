@@ -266,9 +266,10 @@ export function DriveSidebar() {
 				<p className={GROUP_HEADER_CLASS}>{t("driveGroupShared")}</p>
 				<div className="flex flex-col gap-0.5">{sharedItems.map(renderItem)}</div>
 			</div>
-			{/* Bottom block: storage-usage meter above a tonal-only separator (no hard rule). */}
-			<div className="shrink-0 px-3 pb-3">
-				<Separator className="mb-3 bg-border/50" />
+			{/* Bottom block: storage-usage meter below a tonal-only separator (no hard rule) that runs the panel's full
+				    width, meeting its border. */}
+			<Separator className="shrink-0 bg-border/50" />
+			<div className="shrink-0 px-3 pt-3 pb-3">
 				<StorageMeter />
 			</div>
 		</ResizableSidebarPanel>
