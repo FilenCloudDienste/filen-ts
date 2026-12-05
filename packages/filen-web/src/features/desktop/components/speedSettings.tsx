@@ -1,9 +1,9 @@
-import { useId, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { DESKTOP_SPEED_KBPS_MAX, type DesktopClientSpeed, type DesktopSpeed } from "@filen/shared/desktop"
 import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared"
-import { SettingsBlock, SettingsGroup } from "@/features/settings/components/settingsLayout"
+import { SettingsGroup } from "@/features/settings/components/settingsLayout"
 import { SettingsNumberRow, SettingsSelectRow } from "@/features/settings/components/settingRows"
 import { PRESET_LABEL_KEYS } from "@/features/settings/lib/presetLabels"
 import { setDesktopPref, useDesktopPrefs } from "@/features/desktop/lib/prefs"
@@ -23,8 +23,6 @@ export function SpeedSettings() {
 	const { t } = useTranslation("settings")
 	const speed = useDesktopPrefs(state => state.prefs?.speed)
 	const [pending, setPending] = useState(false)
-	// Each client's rows sit in a group named by its subheading: the rows share their labels.
-	const headingId = useId()
 
 	function change(client: SpeedClient, patch: Partial<DesktopClientSpeed>): void {
 		if (speed === undefined) {
@@ -43,23 +41,14 @@ export function SpeedSettings() {
 
 	const presetOptions = TRANSFER_PERFORMANCE_CHOICES.map(preset => ({ value: preset, label: t(PRESET_LABEL_KEYS[preset]) }))
 
+	// One group per client, its own card: the rows share their labels, the group's title names them.
 	return (
-		<SettingsGroup title={t("settingsDesktopSpeedTitle")}>
+		<>
 			{CLIENTS.map(({ client, title }) => (
-				<div
+				<SettingsGroup
 					key={client}
-					role="group"
-					aria-labelledby={`${headingId}-${client}`}
-					className="divide-y divide-border/60"
+					title={t(title)}
 				>
-					<SettingsBlock className="pt-3 pb-0">
-						<h3
-							id={`${headingId}-${client}`}
-							className="text-sm font-semibold"
-						>
-							{t(title)}
-						</h3>
-					</SettingsBlock>
 					<SettingsSelectRow
 						label={t("settingsDesktopSpeedPreset")}
 						id={`desktop-speed-${client}-preset`}
@@ -108,11 +97,9 @@ export function SpeedSettings() {
 							change(client, { downloadKbps })
 						}}
 					/>
-				</div>
+				</SettingsGroup>
 			))}
-			<SettingsBlock className="py-3">
-				<p className="text-sm text-muted-foreground">{t("settingsDesktopSpeedNote")}</p>
-			</SettingsBlock>
-		</SettingsGroup>
+			<p className="-mt-6 px-5 text-sm text-muted-foreground">{t("settingsDesktopSpeedNote")}</p>
+		</>
 	)
 }

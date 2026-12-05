@@ -131,11 +131,11 @@ describe("speed group", () => {
 		render(createElement(SpeedSettings))
 	}
 
-	it("shows both clients with their preset and limits, and the note", () => {
+	it("shows each client as its own group with its preset and limits, and the note", () => {
 		renderGroup()
 
-		expect(screen.getByText("Sync")).toBeTruthy()
-		expect(screen.getByText("Uploads & downloads")).toBeTruthy()
+		expect(screen.getByRole("heading", { name: "Sync speed" })).toBeTruthy()
+		expect(screen.getByRole("heading", { name: "Uploads & downloads speed" })).toBeTruthy()
 		expect(screen.getAllByText("Performance")).toHaveLength(2)
 		expect(screen.getAllByText("KB/s")).toHaveLength(4)
 		expect(screen.getByText("0 = unlimited. Applies at once.")).toBeTruthy()
