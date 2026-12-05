@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { toErrorDTO, asErrorDTO, labelFirst, type ErrorDTO } from "@/lib/sdk/errors"
+import {
+	toErrorDTO,
+	asErrorDTO,
+	labelFirst,
+	isDirectoryGoneError,
+	plainErrorDTO,
+	SHARED_DIRECTORY_NOT_FOUND,
+	type ErrorDTO
+} from "@/lib/sdk/errors"
 import { liveSdkError } from "@/tests/support/sdkError"
 
 // Production minification mangles the real glue class to an arbitrary identifier, so detection must NOT
@@ -122,5 +130,22 @@ describe("asErrorDTO", () => {
 
 	it("normalizes a random object that is not a DTO", () => {
 		expect(asErrorDTO({ foo: 1 }).species).toBe("plain")
+	})
+})
+
+describe("isDirectoryGoneError", () => {
+	it("is the server's not-found, the worker's unreached share and any not-found server code", () => {
+		expect(isDirectoryGoneError(plainErrorDTO("Directory not found.", "FolderNotFound"))).toBe(true)
+		expect(isDirectoryGoneError(plainErrorDTO("shared directory not found: x", SHARED_DIRECTORY_NOT_FOUND))).toBe(true)
+		expect(isDirectoryGoneError({ species: "sdk", kind: "Server", serverCode: "dir_link_not_found", label: "", message: "" })).toBe(
+			true
+		)
+	})
+
+	it("is not a failure a retry may fix", () => {
+		expect(isDirectoryGoneError(plainErrorDTO("network down"))).toBe(false)
+		expect(isDirectoryGoneError({ species: "sdk", kind: "Server", serverCode: "internal_error", label: "", message: "" })).toBe(false)
+		// Another resource's not-found: an auth failure, not a missing directory.
+		expect(isDirectoryGoneError(toErrorDTO(live()))).toBe(false)
 	})
 })

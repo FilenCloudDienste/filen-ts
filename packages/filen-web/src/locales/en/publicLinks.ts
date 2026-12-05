@@ -137,6 +137,12 @@ export const publicLinks = {
 	filterPlaceholder: "Search this directory",
 	/** Directory view — empty directory */
 	emptyDirectory: "This directory is empty",
+	/** Directory view — a subdirectory being browsed was deleted or moved out of the link meanwhile */
+	subdirectoryGoneTitle: "This directory no longer exists",
+	/** Directory view — under the subdirectory-gone title */
+	subdirectoryGoneBody: "It was deleted or moved out of this link.",
+	/** Directory view — button from a gone subdirectory back to the link's top directory; {{name}} is that directory */
+	subdirectoryGoneBack: "Back to {{name}}",
 	/** Directory view — no items match the active filter */
 	noMatches: "No items match your search",
 	/** Directory view — under the search box while the first search lists every subdirectory of the directory on screen (a progress bar follows) */

@@ -89,7 +89,7 @@ import {
 import { isOfflineReadable, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { readLocalRange } from "@/workers/localRead"
 import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
-import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
+import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX, SHARED_DIRECTORY_NOT_FOUND } from "@/lib/sdk/errors"
 import {
 	compressReportToDTO,
 	copyReportToDTO,
@@ -116,6 +116,7 @@ import {
 	isOutsideRoot,
 	type SharedDirContext
 } from "@/features/drive/lib/cache"
+import { resolveDirectoryRoute, type DirectoryRouteState } from "@/features/drive/lib/directoryRoute"
 import {
 	coalesceSharedPathDeps,
 	createSharedPathInFlight,
@@ -1338,7 +1339,12 @@ async function sharedDirContextOf(c: Client, uuid: string, hint: SharedPathHint 
 		hint === undefined ? getSharedDirContext(uuid) : await resolveSharedDirContext(sharedPathDeps(c, hint.variant), uuid, hint.path)
 
 	if (context === undefined) {
-		throw new Error(`shared directory not found: ${uuid}`)
+		const error = new Error(`shared directory not found: ${uuid}`)
+
+		// Its name crosses to the page as the error's kind (isDirectoryGoneError).
+		error.name = SHARED_DIRECTORY_NOT_FOUND
+
+		throw error
 	}
 
 	return context
@@ -3028,6 +3034,43 @@ const api = {
 			hint
 		)
 	},
+	// What a My Drive route's chain names (features/drive/lib/directoryRoute.ts), from the dir cache first: the chain's
+	// own directories are the lookups the breadcrumb's names make, so a deep link's check shares them, and above the chain
+	// only the cache is read. A chain the cache holds is the answer; any other verdict (trashed, gone, moved) is asked of
+	// the server before it is given, as the cache can be out of date (a directory trashed or restored elsewhere leaves
+	// the ones below it cached as they were). `fresh` asks the server at once: it refused the directory's listing.
+	async resolveDirectoryRoute(path: string[], fresh: boolean): Promise<DirectoryRouteState> {
+		const c = requireClient()
+		const rootUuid = c.root().uuid
+
+		if (!fresh) {
+			const cached = await resolveDirectoryRoute(path, rootUuid, {
+				lookup: uuid => resolveOwnedDir(c, uuid),
+				above: uuid => Promise.resolve(getCachedDir(uuid))
+			})
+
+			if (cached.kind === "ok") {
+				return cached
+			}
+		}
+
+		const fetchDir = async (uuid: string): Promise<Dir | undefined> => {
+			if (!isUuid(uuid)) {
+				return undefined
+			}
+
+			const dir = await c.getDirOptional(uuid)
+
+			if (dir !== undefined) {
+				cacheDirs([dir])
+			}
+
+			return dir
+		}
+
+		return await resolveDirectoryRoute(path, rootUuid, { lookup: fetchDir, above: fetchDir })
+	},
+
 	// ── Contacts ─────────────────────────────────────────────────────────────
 	// Plain pass-throughs, same shape as getDirectory/getUserInfo above — every returned record is
 	// flat scalars (no enum-typed field, unlike e.g. DirPublicLinkRW's password union, so no shim

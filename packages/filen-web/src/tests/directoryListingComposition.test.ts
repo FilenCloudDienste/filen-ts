@@ -22,9 +22,12 @@ const {
 	handleDialogAction,
 	virtualizerItems,
 	useDriveDirectorySizes,
-	EmptyState
+	EmptyState,
+	useDirectoryRoute
 } = vi.hoisted(() => ({
 	navigate: vi.fn(),
+	// What the My Drive route names; null (nothing to report) unless a test sets it.
+	useDirectoryRoute: vi.fn<(...args: unknown[]) => unknown>(() => null),
 	useDriveDirectorySizes: vi.fn(),
 	EmptyState: vi.fn((_props: { action?: ReactNode }) => null),
 	useAction: vi.fn<(...args: unknown[]) => () => void>(() => () => undefined),
@@ -100,6 +103,11 @@ vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 
 // Presentational children reduced to probes: each renders only what the listing DECIDED for it.
 vi.mock("@/features/drive/components/breadcrumb", () => ({ Breadcrumb: () => null }))
+vi.mock("@/features/drive/hooks/useDirectoryRoute", () => ({ useDirectoryRoute, invalidateDirectoryRoutes: vi.fn() }))
+vi.mock("@/features/drive/components/directoryGoneState", () => ({
+	DirectoryGoneState: ({ state }: { state: { kind: string } }) =>
+		createElement("div", { "data-testid": "route-gone", "data-kind": state.kind })
+}))
 vi.mock("@/features/drive/components/sortMenu", () => ({ SortMenu: () => null }))
 vi.mock("@/features/drive/components/viewModeToggle", () => ({ ViewModeToggle: () => null }))
 vi.mock("@/features/drive/components/searchInput", () => ({
@@ -315,6 +323,7 @@ function writeSurfaceStates(): Record<string, string> {
 beforeEach(() => {
 	vi.clearAllMocks()
 	useIsOnline.mockReturnValue(true)
+	useDirectoryRoute.mockReturnValue(null)
 	useBlockedUsers.mockReturnValue(EMPTY_BLOCKED_USERS)
 	listingQuery.current = { data: [], status: "success", isRefetchError: false, error: null }
 	hiddenPref.current = false
@@ -377,6 +386,89 @@ describe("DirectoryListing — keys offline", () => {
 
 // One gate feeds New directory, Upload, the drop target and the empty-space upload menu — a listing with
 // no confirmed write target (or no connection) must offer none of them.
+describe("DirectoryListing — route check (My Drive)", () => {
+	const splat = `${testUuid("a")}/${testUuid("b")}`
+
+	it("shows the in-trash state for a trashed directory, listing and writing nothing", () => {
+		useDirectoryRoute.mockReturnValue({ kind: "trashed", dir: mockDir("a") })
+		renderListing({ splat, items: [narrowItem(mockDir("Documents"))] })
+
+		expect(screen.getByTestId("route-gone").getAttribute("data-kind")).toBe("trashed")
+		expect(renderedNames()).toEqual([])
+		expect(writeSurfaceStates()).toMatchObject({ newMenu: "true", dropzone: "true" })
+	})
+
+	it("shows the no-longer-exists state for a gone directory", () => {
+		useDirectoryRoute.mockReturnValue({ kind: "missing" })
+		renderListing({ splat })
+
+		expect(screen.getByTestId("route-gone").getAttribute("data-kind")).toBe("missing")
+	})
+
+	it("lists and writes nothing while the route is still being checked", () => {
+		useDirectoryRoute.mockReturnValue(undefined)
+		renderListing({ splat, items: [narrowItem(mockDir("Documents"))] })
+
+		expect(renderedNames()).toEqual([])
+		expect(writeSurfaceStates()).toMatchObject({ newMenu: "true", dropzone: "true" })
+	})
+
+	it("asks the server again once it refused the listing as not found, even under rows still on screen", () => {
+		listingQuery.current = {
+			data: [narrowItem(mockDir("Documents"))],
+			status: "error",
+			isRefetchError: true,
+			error: Object.assign(new Error("Directory not found."), { name: "FolderNotFound" })
+		}
+		renderListing({ splat })
+
+		expect(useDirectoryRoute).toHaveBeenLastCalledWith("drive", [testUuid("a"), testUuid("b")], true)
+	})
+
+	it("takes the corrected chain when a link of the route broke", () => {
+		useDirectoryRoute.mockReturnValue({ kind: "moved", path: [testUuid("x"), testUuid("b")] })
+		renderListing({ splat })
+
+		expect(navigate).toHaveBeenCalledWith({ to: "/drive/$", params: { _splat: `${testUuid("x")}/${testUuid("b")}` }, replace: true })
+	})
+})
+
+describe("DirectoryListing — gone directories (shared)", () => {
+	const splat = `${testUuid("a")}/${testUuid("b")}`
+	const gone = (kind: string) => ({
+		data: undefined,
+		status: "error" as const,
+		isRefetchError: false,
+		error: Object.assign(new Error("not found"), { name: kind })
+	})
+
+	it("says a Shared with me directory its listing no longer reaches is unavailable", () => {
+		for (const kind of ["FolderNotFound", "SharedDirectoryNotFound"]) {
+			listingQuery.current = gone(kind)
+			renderListing({ variant: "sharedIn", splat })
+
+			expect(screen.getByTestId("route-gone").getAttribute("data-kind")).toBe("unavailable")
+			cleanup()
+		}
+	})
+
+	it("keeps the plain error for a Shared with me listing that failed for another reason", () => {
+		listingQuery.current = { data: undefined, status: "error", isRefetchError: false, error: new Error("network down") }
+		renderListing({ variant: "sharedIn", splat })
+
+		expect(screen.queryByTestId("route-gone")).toBeNull()
+	})
+
+	it("asks a gone Shared with others directory's own state, and says when it is no longer shared", () => {
+		listingQuery.current = gone("SharedDirectoryNotFound")
+		useDirectoryRoute.mockReturnValue({ kind: "unshared" })
+		renderListing({ variant: "sharedOut", splat })
+
+		expect(useDirectoryRoute).toHaveBeenLastCalledWith("sharedOut", [testUuid("a"), testUuid("b")], true)
+		expect(screen.getByTestId("route-gone").getAttribute("data-kind")).toBe("unshared")
+	})
+})
+
 describe("DirectoryListing — write gate", () => {
 	it("enables every write surface in an online, loaded drive listing", () => {
 		renderListing({ items: [narrowItem(mockDir("Documents"))] })

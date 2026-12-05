@@ -83,6 +83,7 @@ vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 	}
 }))
 vi.mock("@/features/drive/components/breadcrumb", () => ({ Breadcrumb: () => null }))
+vi.mock("@/features/drive/hooks/useDirectoryRoute", () => ({ useDirectoryRoute: () => null, invalidateDirectoryRoutes: vi.fn() }))
 vi.mock("@/features/drive/components/sortMenu", () => ({
 	SortMenu: (props: { onChange: (next: string | null) => void }) => {
 		controls.sort = props.onChange

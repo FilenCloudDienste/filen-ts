@@ -57,7 +57,7 @@ import {
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import { queryClient } from "@/queries/client"
 import { GRID_INSET, ROW_HEIGHT, TILE_ROW_HEIGHT, TILE_WIDTH } from "@/features/drive/lib/gridLayout"
-import { asErrorDTO } from "@/lib/sdk/errors"
+import { asErrorDTO, isDirectoryGoneError } from "@/lib/sdk/errors"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import type { Options } from "react-hotkeys-hook"
 import { useBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
@@ -121,6 +121,8 @@ import { useDirectoryDestination } from "@/features/drive/hooks/useDirectoryDest
 import { useIsOnline } from "@/lib/useIsOnline"
 import { Spinner } from "@/components/ui/spinner"
 import { EmptyMessage, NoResultsMessage } from "@/components/emptyMessage"
+import { DirectoryGoneState, type DirectoryGoneVerdict } from "@/features/drive/components/directoryGoneState"
+import { useDirectoryRoute } from "@/features/drive/hooks/useDirectoryRoute"
 import { reroutedRoute, subscribeBranchChanges } from "@/features/drive/lib/branchChanges"
 import { cachedOwnParents } from "@/features/drive/lib/ownAncestry"
 import { cachedItemLocations, ItemLocationContext, showsItemLocation } from "@/features/drive/lib/itemLocation"
@@ -279,6 +281,19 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	const driveLocation: DriveLocation = { variant, uuid }
 
 	const listingQuery = useDirectoryListingQuery(variant, uuid, pathUuids)
+	// What the route names (a deep link, a bookmark or another tab may name a trashed, gone, moved or unshared directory):
+	// until it is known, nothing is listed or written; a moved one's route is corrected below. A listing that failed as
+	// not there (also under rows a cached listing still shows) has it asked of the server. Shared with me can only tell
+	// from that failure: the user's lookups do not reach someone else's directories.
+	const listingGone = listingQuery.status === "error" && isDirectoryGoneError(asErrorDTO(listingQuery.error))
+	const route = useDirectoryRoute(variant, pathUuids, listingGone)
+	const gone: DirectoryGoneVerdict | null =
+		route?.kind === "trashed" || route?.kind === "missing" || route?.kind === "unshared"
+			? route
+			: variant === "sharedIn" && uuid !== null && listingGone
+				? { kind: "unavailable" }
+				: null
+	const routeHeld = route === undefined || route?.kind === "moved"
 	const sortPrefsQuery = useSortPreferencesQuery()
 	const viewModePrefsQuery = useViewModePreferencesQuery()
 	const hiddenPrefQuery = useHideHiddenItemsPreferenceQuery()
@@ -293,7 +308,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// Shared by NewMenu and UploadDropzone below (both write into the same
 	// `uuid`). Offline folds in here too: both write to the SDK, which has nothing to reach while
 	// offline.
-	const writeDisabled = !canWriteVariant(variant, uuid) || !listingReady || !isOnline
+	const writeDisabled = !canWriteVariant(variant, uuid) || !listingReady || !isOnline || routeHeld || gone !== null
 	const windowBarSlot = useWindowBarSlot()
 	// Gates the underlying contacts/blocked fetch itself (see useBlockedUsers.ts) — only sharedIn
 	// filters by it, so the other 5 variants skip the getContacts/getBlockedContacts worker round trip
@@ -595,6 +610,13 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 			}
 		})
 	}, [variant, splat, navigate])
+
+	// A route naming a directory under another chain (a stale link, another tab's move) takes its real one.
+	useEffect(() => {
+		if (route?.kind === "moved") {
+			void navigate({ to: "/drive/$", params: { _splat: route.path.join("/") }, replace: true })
+		}
+	}, [route, navigate])
 
 	// Stale-selection purge (sharedIn only): drops any selected item that just became blocked (the
 	// user blocked its sharer while viewing this listing) so the bulk bar can never target a
@@ -1593,6 +1615,28 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 								uuid={uuid}
 								hideHidden={hideHidden}
 								onOpenDirectory={openFallbackDirectory}
+							/>
+						) : gone !== null && uuid !== null && (variant === "drive" || variant === "sharedIn" || variant === "sharedOut") ? (
+							<div className="flex flex-1 overflow-y-auto">
+								<DirectoryGoneState
+									state={gone}
+									variant={variant}
+									uuid={uuid}
+									onOpenTrash={() => {
+										void navigate({ to: "/trash" })
+									}}
+									onOpenDirectory={directory => {
+										void navigate({ to: "/drive/$", params: { _splat: directory } })
+									}}
+									onLeave={() => {
+										void navigate({ to: driveRouteIdFor(variant), params: { _splat: "" } })
+									}}
+								/>
+							</div>
+						) : routeHeld ? (
+							<PendingState
+								fetchStatus="fetching"
+								size="lg"
 							/>
 						) : listingQuery.status === "pending" ? (
 							<PendingState

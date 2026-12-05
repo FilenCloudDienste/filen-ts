@@ -43,6 +43,32 @@ export const drive = {
 	driveHiddenItemsAllHiddenTitle: "Everything here is hidden",
 	/** Drive listing empty state — body of the all-hidden state; {{setting}} = driveShowHiddenItems, {{display}} = driveDisplay */
 	driveHiddenItemsAllHiddenBody: "Turn on {{setting}} under {{display}} to see them.",
+	/** Listing — title when a link or bookmark opens a directory that is in the trash, or inside a trashed directory */
+	driveRouteTrashedTitle: "This directory is in the trash",
+	/** Listing — under the in-trash title when the directory itself was trashed */
+	driveRouteTrashedDescription: "Restore it to open it again.",
+	/** Listing — under the in-trash title when a directory holding this one was trashed; {{name}} is that directory */
+	driveRouteTrashedAboveDescription: "{{name}}, which holds it, is in the trash. Restore it to open this directory again.",
+	/** Listing — button restoring the trashed directory that holds the one the link opens; {{name}} is that directory */
+	driveRouteRestoreAbove: "Restore {{name}}",
+	/** Listing — button opening the Trash from the in-trash state */
+	driveRouteOpenTrash: "Open Trash",
+	/** Listing — title when a link or bookmark opens a directory that was deleted or never existed (Cloud Drive, Shared with others) */
+	driveRouteMissingTitle: "This directory no longer exists",
+	/** Listing — under the no-longer-exists title */
+	driveRouteMissingDescription: "It was deleted, or the link is wrong.",
+	/** Listing — button leaving a gone directory's state for the top of its section; {{section}} is Cloud Drive, Shared with me or Shared with others */
+	driveRouteOpenSection: "Go to {{section}}",
+	/** Listing (Shared with others) — title when a directory on the link or bookmark is in the user's drive but no longer shared */
+	driveRouteUnsharedTitle: "This directory is no longer shared",
+	/** Listing (Shared with others) — under the no-longer-shared title */
+	driveRouteUnsharedDescription: "It is still in your Cloud Drive.",
+	/** Listing (Shared with others) — button opening the no-longer-shared directory in Cloud Drive */
+	driveRouteOpenInDrive: "Open in Cloud Drive",
+	/** Listing (Shared with me) — title when a shared directory can no longer be opened */
+	driveRouteUnavailableTitle: "This directory is no longer available",
+	/** Listing (Shared with me) — under the no-longer-available title; which of the two happened is not known */
+	driveRouteUnavailableDescription: "It was deleted, or is no longer shared with you.",
 	/** Toast after creating a dot-prefixed directory or text file while the hidden-items filter is on; {{setting}} = driveShowHiddenItems, {{display}} = driveDisplay */
 	driveCreatedItemHiddenToast: "Created — it won't be listed until you turn on {{setting}} under {{display}}.",
 	/** Toast after renaming an item to a dot-prefixed name while the hidden-items filter is on; {{setting}} = driveShowHiddenItems, {{display}} = driveDisplay */

@@ -13,12 +13,14 @@ import "@/lib/i18n"
 // The directory link's list: drive's selection model over the level on screen, its selection bar, and the
 // per-row menus.
 
-const { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload, saveable, dialog } = vi.hoisted(() => ({
+const { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload, saveable, dialog, subLevelError } = vi.hoisted(() => ({
 	startAnonDirZipDownload: vi.fn<() => Promise<AnonDownloadOutcome>>(),
 	startAnonFileDownload: vi.fn<() => Promise<AnonDownloadOutcome>>(),
 	startAnonItemsZipDownload: vi.fn<() => Promise<AnonDownloadOutcome>>(),
 	saveable: { current: false },
-	dialog: { current: null as SaveToDriveDialogProps | null }
+	dialog: { current: null as SaveToDriveDialogProps | null },
+	// A subdirectory's listing failure, when a test sets one; the top level always lists.
+	subLevelError: { current: null as Error | null }
 }))
 
 vi.mock("@/features/publicLinks/lib/download", () => ({ startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload }))
@@ -32,7 +34,10 @@ vi.mock("@/lib/sdk/client", () => ({
 }))
 vi.mock("@/features/publicLinks/queries/publicLink", () => ({
 	useLinkSaveable: () => saveable.current,
-	usePublicDirListing: () => ({ status: "success", data: LISTING, refetch: vi.fn() }),
+	usePublicDirListing: ({ levelUuid }: { levelUuid: string | null }) =>
+		subLevelError.current !== null && levelUuid !== INFO.root.inner.uuid
+			? { status: "error", data: undefined, error: subLevelError.current, refetch: vi.fn() }
+			: { status: "success", data: LISTING, refetch: vi.fn() },
 	usePublicDirSize: () => ({ data: undefined }),
 	usePublicVisitorSignedIn: () => ({ data: false }),
 	usePublicViewModeQuery: () => ({ data: "list", refetch: () => Promise.resolve() })
@@ -125,6 +130,7 @@ beforeEach(() => {
 	mockViewportHeight(element => element.getAttribute("role") === "listbox", 800)
 	saveable.current = false
 	dialog.current = null
+	subLevelError.current = null
 })
 
 afterEach(() => {
@@ -268,6 +274,30 @@ describe("DirectoryBrowser — the list", () => {
 
 		expect(screen.getByRole("heading", { name: "Sub" })).toBeDefined()
 		expect(screen.queryByRole("toolbar", { name: "Selection actions" })).toBeNull()
+	})
+
+	it("says a subdirectory gone meanwhile no longer exists, and goes back to the top", () => {
+		subLevelError.current = Object.assign(new Error("Directory not found."), { name: "FolderNotFound" })
+		renderBrowser()
+
+		fireEvent.doubleClick(option("Sub"))
+
+		expect(screen.getByText("This directory no longer exists")).toBeDefined()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
+
+		fireEvent.click(screen.getByRole("button", { name: /^Back to / }))
+
+		expect(option("a.txt")).toBeDefined()
+	})
+
+	it("keeps Try again for a subdirectory that failed for another reason", () => {
+		subLevelError.current = new Error("network down")
+		renderBrowser()
+
+		fireEvent.doubleClick(option("Sub"))
+
+		expect(screen.queryByText("This directory no longer exists")).toBeNull()
+		expect(screen.getByRole("button", { name: "Try again" })).toBeDefined()
 	})
 
 	it("opens a file in place", () => {

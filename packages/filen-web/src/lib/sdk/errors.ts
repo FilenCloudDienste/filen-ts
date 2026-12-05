@@ -159,3 +159,20 @@ export const PARENT_NOT_FOUND_PREFIX = "parent directory not found: "
 // saved root directory that was trashed/deleted elsewhere), same message-prefix convention as
 // PARENT_NOT_FOUND_PREFIX.
 export const DIRECTORY_NOT_FOUND_PREFIX = "directory not found: "
+
+// The worker's name for a shared directory its share chain no longer reaches (unshared, or gone with its share).
+export const SHARED_DIRECTORY_NOT_FOUND = "SharedDirectoryNotFound"
+
+// A server code saying a directory or a link's directory is not found (folder_not_found and the link endpoints' own),
+// never another resource's (api_key_not_found is an auth failure).
+const DIRECTORY_GONE_CODE = /^(?:folder|dir|directory|link)[a-z_]*_not_found$/u
+
+// A directory's listing failed because the directory is not there to list: deleted, trashed, unshared, or out of a
+// link. Not a failure a retry fixes.
+export function isDirectoryGoneError(dto: ErrorDTO): boolean {
+	return (
+		dto.kind === "FolderNotFound" ||
+		dto.kind === SHARED_DIRECTORY_NOT_FOUND ||
+		(dto.serverCode !== undefined && DIRECTORY_GONE_CODE.test(dto.serverCode))
+	)
+}

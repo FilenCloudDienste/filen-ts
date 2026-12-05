@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { driveItemName, formatBytes, nameSearchKey, type CopyJobGlyph } from "@filen/shared"
-import { ChevronRightIcon, DownloadIcon } from "lucide-react"
+import { ChevronRightIcon, DownloadIcon, FolderXIcon } from "lucide-react"
 import type { AnyItemWithContext, DirPublicInfo, DirPublicLink } from "@filen/sdk-rs"
 import { type DriveSortBy } from "@/features/drive/lib/sort"
 import { type DriveViewMode } from "@/features/drive/lib/preferences"
@@ -53,7 +53,7 @@ import {
 	type AnonDownloadOutcome,
 	type AnonDownloadProgress
 } from "@/features/publicLinks/lib/download"
-import type { ErrorDTO } from "@/lib/sdk/errors"
+import { asErrorDTO, isDirectoryGoneError, type ErrorDTO } from "@/lib/sdk/errors"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { linkFingerprint } from "@/features/publicLinks/lib/queryKey.logic"
 import { PagedFileHero } from "@/features/publicLinks/components/pagedFileHero"
@@ -63,6 +63,7 @@ import { SaveToDriveButton, SaveToDriveDialog } from "@/features/publicLinks/com
 import { SaveAsArchiveButton } from "@/features/publicLinks/components/publicArchive"
 import { BrowseList, type BrowseListHandle, type BrowseResume } from "@/features/publicLinks/components/browseList"
 import { Button } from "@/components/ui/button"
+import { EmptyMessage } from "@/components/emptyMessage"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
 import { PendingState } from "@/components/pendingState"
@@ -413,7 +414,11 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 		: listing.status === "pending"
 			? "loading"
 			: listing.status === "error"
-				? "error"
+				? // A subdirectory deleted or moved out of the link meanwhile: no retry brings it back. The top directory's
+					// own loss is the link's, which its own screens tell.
+					stack.length > 1 && isDirectoryGoneError(asErrorDTO(listing.error))
+					? "gone"
+					: "error"
 				: "ready"
 	const downloadNotice =
 		download.status !== "idle" && download.status !== "running" && download.forUuid === current.uuid ? download : null
@@ -550,6 +555,23 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 						fetchStatus={searching ? "fetching" : listing.fetchStatus}
 						size="md"
 					/>
+				) : pane === "gone" ? (
+					<div className="flex flex-1 overflow-y-auto">
+						<EmptyMessage
+							icon={FolderXIcon}
+							title={t("subdirectoryGoneTitle")}
+							description={t("subdirectoryGoneBody")}
+						>
+							<Button
+								variant="outline"
+								onClick={() => {
+									jumpTo(0)
+								}}
+							>
+								{t("subdirectoryGoneBack", { name: stack[0]?.name ?? "" })}
+							</Button>
+						</EmptyMessage>
+					</div>
 				) : pane === "error" ? (
 					<div className="flex flex-1 overflow-y-auto">
 						<PublicLinkError
