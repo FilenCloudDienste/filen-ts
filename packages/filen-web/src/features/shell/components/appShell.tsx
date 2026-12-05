@@ -194,7 +194,11 @@ export function AppShell() {
 	}, [router])
 
 	return (
-		<div className="flex h-svh w-full flex-col overflow-hidden bg-canvas text-foreground">
+		<div
+			// Fills the window: the document itself never scrolls (index.css).
+			data-window-shell=""
+			className="flex h-svh w-full flex-col overflow-hidden bg-canvas text-foreground"
+		>
 			<AccountReminders />
 			{/* Mod+K's command palette over the whole signed-in app. */}
 			<CommandPaletteHost />

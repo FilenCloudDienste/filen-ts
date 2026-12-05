@@ -383,6 +383,12 @@
 	html {
 		@apply font-sans;
 	}
+	/* A shell that fills the window (data-window-shell) scrolls inside its panes, never the document: a popup reaching
+     past an edge for a moment (a tooltip while it is placed) would otherwise add the document's scrollbars where
+     they always show (macOS set to show them, Windows, Linux). Pages that grow past the window (sign-in) keep it. */
+	html:has([data-window-shell]) {
+		overflow: hidden;
+	}
 	/* Opt-in text selection (spec: "restrict selection ONLY to components that actually need it") —
      `body`'s select-none above is the default; inputs/textareas and any contenteditable surface (this
      also covers CodeMirror's .cm-content, which carries the attribute even while read-only) opt back

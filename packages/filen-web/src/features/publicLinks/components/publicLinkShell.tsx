@@ -31,7 +31,11 @@ export function PublicLinkShell({ children }: { children: ReactNode }) {
 	useWindowLayer(PUBLIC_LINK_SURFACE)
 
 	return (
-		<div className="flex h-svh flex-col overflow-hidden bg-canvas text-foreground">
+		<div
+			// Fills the window: the document itself never scrolls (index.css).
+			data-window-shell=""
+			className="flex h-svh flex-col overflow-hidden bg-canvas text-foreground"
+		>
 			{/* Window chrome on desktop: in the window-button row on Windows/Linux, beside the macOS lights. */}
 			<header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border pr-(--layer-inset-right) pl-(--layer-inset-left) app-region-chrome sm:pr-[max(1.5rem,calc(var(--window-inset-right)+0.75rem))] sm:pl-[max(1.5rem,var(--window-inset-left))]">
 				<a
