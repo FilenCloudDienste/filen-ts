@@ -102,7 +102,7 @@ export function SetAsShowDialog({
 				</DialogHeader>
 				<form
 					id={ids.form}
-					className="flex min-h-0 flex-col gap-5"
+					className="flex min-h-0 min-w-0 flex-col gap-5"
 					onSubmit={event => {
 						event.preventDefault()
 						save()

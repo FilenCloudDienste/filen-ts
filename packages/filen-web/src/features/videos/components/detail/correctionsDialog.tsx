@@ -73,7 +73,12 @@ export function OptionSelect({
 				id={id}
 				className="w-full"
 			>
-				<SelectValue />
+				{/* The label in a span of its own: a long one (a series' title) ends in "…" instead of widening the dialog. */}
+				<SelectValue className="min-w-0">
+					{(selected: string) => (
+						<span className="min-w-0 truncate">{options.find(option => option.value === selected)?.label}</span>
+					)}
+				</SelectValue>
 			</SelectTrigger>
 			<SelectContent>
 				<SelectGroup>
@@ -209,7 +214,7 @@ export function CorrectionsDialog({
 				</DialogHeader>
 				<form
 					id={ids.title + "-form"}
-					className="flex flex-col gap-5"
+					className="flex min-w-0 flex-col gap-5"
 					onSubmit={event => {
 						event.preventDefault()
 						save()
@@ -341,7 +346,7 @@ export function CorrectionsDialog({
 				{isSeries && (mergeOptions.length > 0 || splittable) ? (
 					<>
 						<Separator />
-						<div className="flex flex-col gap-3">
+						<div className="flex min-w-0 flex-col gap-3">
 							{mergeOptions.length > 0 ? (
 								<Field>
 									<FieldLabel htmlFor={ids.merge}>{t("detailMergeInto")}</FieldLabel>
