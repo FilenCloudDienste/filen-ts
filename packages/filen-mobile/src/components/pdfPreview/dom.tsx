@@ -163,6 +163,13 @@ styles.textContent = `
 	.annotationLayer { position: absolute; inset: 0; transform-origin: 0 0; pointer-events: none; z-index: 2; }
 	.annotationLayer section { position: absolute; pointer-events: auto; box-sizing: border-box; }
 	.annotationLayer .linkAnnotation a { display: block; width: 100%; height: 100%; }
+	/* A text box's (FreeText) text, which pdf.js adds for screen readers: the canvas already draws it, so it
+	   stays invisible, as upstream keeps it. Shown, it overlapped every box at the WebView's font size. */
+	.annotationLayer .annotationTextContent {
+		position: absolute; width: 100%; height: 100%; opacity: 0; color: transparent;
+		user-select: none; -webkit-user-select: none; pointer-events: none;
+	}
+	.annotationLayer .annotationTextContent span { width: 100%; display: inline-block; }
 	.annotationLayer input, .annotationLayer textarea, .annotationLayer select {
 		position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box;
 		font-size: 13px; background: rgba(0, 100, 255, 0.06); border: 1px solid rgba(0, 100, 255, 0.35);
