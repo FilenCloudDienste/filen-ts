@@ -82,14 +82,14 @@ describe("artCandidates", () => {
 	const upVideo = index("Up (2009).mkv", "d1")
 	const episodeVideo = index("Show S01E01.mkv", "s1s1")
 
-	it("orders a movie poster: NFO, stem poster, embedded cover, drive thumbnail, typographic, then a frame", () => {
+	it("orders a movie poster: NFO, stem poster, embedded cover, drive thumbnail, a frame, then typographic", () => {
 		expect(artCandidates(lib, { kind: "movie", movie: up, nfo: { poster: 99 } }, "p")).toEqual<ArtCandidate[]>([
 			{ source: "sidecar", file: 99 },
 			{ source: "sidecar", file: index("Up (2009)-poster.jpg", "d1") },
 			{ source: "embedded", file: upVideo },
 			{ source: "driveThumb", file: upVideo },
-			{ source: "typographic" },
-			{ source: "frame", file: upVideo }
+			{ source: "frame", file: upVideo },
+			{ source: "typographic" }
 		])
 	})
 
@@ -99,8 +99,8 @@ describe("artCandidates", () => {
 		expect(artCandidates(lib, { kind: "movie", movie: bare }, "p").map(candidate => candidate.source)).toEqual([
 			"embedded",
 			"driveThumb",
-			"typographic",
-			"frame"
+			"frame",
+			"typographic"
 		])
 		expect(artCandidates(lib, { kind: "movie", movie: bare }, "b")).toEqual<ArtCandidate[]>([
 			{ source: "frame", file: video },

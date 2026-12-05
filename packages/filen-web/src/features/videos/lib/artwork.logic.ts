@@ -158,7 +158,7 @@ function videoStill(
 // always renders, so a loader trying them in order always has an answer.
 //
 // Movie poster: NFO image, sidecar poster (stem form before directory form, as the classifier ranked
-// them), embedded cover, drive thumbnail, typographic card; a generated frame only past it.
+// them), embedded cover, drive thumbnail, a generated frame, then the typographic card.
 // Backdrop: NFO fanart, sidecar backdrop, generated frame, dominant-colour gradient.
 // Series poster: its own poster, the first season's, the first episode's frame. Season poster: its own,
 // then the series'. Still: see videoStill; a movie's falls back to its backdrop image before the drive
@@ -177,8 +177,8 @@ export function artCandidates(library: VideoLibrary, subject: ArtSubject, slot: 
 					.file("sidecar", movie.art.poster)
 					.file("embedded", video)
 					.file("driveThumb", video)
-					.synthetic("typographic")
-					.file("frame", video).items
+					.file("frame", video)
+					.synthetic("typographic").items
 			}
 
 			if (slot === "b") {
