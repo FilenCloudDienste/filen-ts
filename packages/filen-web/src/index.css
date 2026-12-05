@@ -153,7 +153,7 @@
 	--color-popover-foreground: var(--foreground);
 	--color-popover: var(--popover);
 	--color-card-foreground: var(--foreground);
-	--color-card: var(--background);
+	--color-card: var(--card);
 	--color-foreground: var(--foreground);
 	--color-background: var(--background);
 	--color-canvas: var(--canvas);
@@ -197,6 +197,10 @@
 	--background: oklch(1 0 0);
 	--foreground: oklch(0.145 0 0);
 	--popover: oklch(1 0 0);
+	/* Cards (settings groups, panels) are the content surface; on a popover surface (a dialog, a popover) a step
+       above it, which light's white popover already is. Declared in both themes so a nested .dark resolves its own. */
+	--card: var(--background);
+	--popover-card: var(--background);
 	--primary: oklch(0.205 0 0);
 	--primary-foreground: oklch(0.985 0 0);
 	/* Fills and state layers are translucent ink, not fixed grays: the same token then shifts
@@ -253,6 +257,8 @@
 	--background: oklch(0.21 0 0);
 	--foreground: oklch(0.985 0 0);
 	--popover: oklch(0.25 0 0);
+	--card: var(--background);
+	--popover-card: oklch(0.29 0 0);
 	--primary: oklch(0.922 0 0);
 	--primary-foreground: oklch(0.205 0 0);
 	--secondary: oklch(1 0 0 / 7%);
@@ -447,6 +453,12 @@
 			scroll-behavior: auto !important;
 		}
 	}
+}
+
+/* A card inside a popover surface sits a step above it: the content surface would be below the dialog, a sunken
+   fill under a light ring. */
+:is([data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="popover-content"]) {
+	--card: var(--popover-card);
 }
 
 /* The app behind a full-window overlay (lib/coveredBackground.ts) pauses its endless loops; the toasts show above it. */
