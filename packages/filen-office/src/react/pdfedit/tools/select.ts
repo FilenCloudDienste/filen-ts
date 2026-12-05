@@ -137,6 +137,11 @@ export function resizeRect(from: PdfRect, handle: SelectHandle, dx: number, dy: 
 	return [x0, y0, x1, y1]
 }
 
+// A move of `info` grabbed at `point`: the grab offset is kept while it is dragged.
+export function moveDrag(info: PdfAnnotationInfo, point: readonly [number, number]): SelectDrag {
+	return { kind: "move", start: point, from: info.rect, rect: info.rect, moved: false }
+}
+
 const same = (a: PdfRect, b: PdfRect): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]
 
 function refOf(info: PdfAnnotationInfo): PdfAnnotationRef {
@@ -165,9 +170,7 @@ export function selectPointer(state: SelectState, event: ToolPointer, context: S
 
 			if (hit === null) return selected === null ? { state } : { state: SELECT_IDLE, commit: { kind: "select", ref: null } }
 
-			const drag: SelectDrag | null = canMove(hit)
-				? { kind: "move", start: event.point, from: hit.rect, rect: hit.rect, moved: false }
-				: null
+			const drag: SelectDrag | null = canMove(hit) ? moveDrag(hit, event.point) : null
 			const changed = selected?.page !== hit.page || selected.id !== hit.id
 
 			return { state: { selected: hit, drag }, ...(changed ? { commit: { kind: "select", ref: refOf(hit) } } : {}) }

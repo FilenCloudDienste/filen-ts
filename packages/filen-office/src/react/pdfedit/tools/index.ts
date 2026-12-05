@@ -38,6 +38,7 @@ export {
 	handlePoint,
 	hitAnnotation,
 	hitHandle,
+	moveDrag,
 	resizeRect,
 	SELECT_HANDLES,
 	SELECT_IDLE,
@@ -53,6 +54,8 @@ export {
 export {
 	TEXT_BOX_IDLE,
 	TEXT_BOX_SIZE,
+	textBoxDraft,
+	textBoxDropped,
 	textBoxEdit,
 	textBoxFinish,
 	textBoxInput,
@@ -60,6 +63,7 @@ export {
 	textBoxPointer,
 	type TextBoxCommit,
 	type TextBoxEditing,
+	type TextBoxMove,
 	type TextBoxState
 } from "./textBox"
 export {

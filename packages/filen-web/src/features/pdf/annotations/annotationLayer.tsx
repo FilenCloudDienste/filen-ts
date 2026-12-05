@@ -28,6 +28,8 @@ import {
 	stampSize,
 	TEXT_BOX_IDLE,
 	TOOL_CLICK_SLOP,
+	textBoxDraft,
+	textBoxDropped,
 	textBoxEdit,
 	textBoxFinish,
 	textBoxInput,
@@ -39,13 +41,16 @@ import {
 	type PdfToolDraft,
 	type RectSize,
 	type RectToolState,
+	type SelectCommit,
 	type SelectState,
 	type ShapeCommit,
 	type ShapeState,
 	type TextBoxCommit,
+	type TextBoxMove,
 	type TextBoxState,
 	type ToolKey,
-	type ToolPointer
+	type ToolPointer,
+	type ToolStep
 } from "@filen/office/react/pdfedit/tools"
 import { PdfAnnotationPopover, type PdfAnnotationStyleChange } from "@/features/pdf/annotations/annotationPopover"
 import { annotationStoreOf, type PdfAnnotationStore } from "@/features/pdf/annotations/annotationStore"
@@ -310,9 +315,20 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		context.finish()
 	}
 
-	const commitTextBox = (commit: TextBoxCommit | undefined): void => {
-		if (commit === undefined) return
+	// A move, resize or delete of an existing annotation (the select tool's, or a text box picked up by its tool).
+	const editAnnotation = (commit: Exclude<SelectCommit, { readonly kind: "select" }>): void => {
+		if (!context.editable) return
 
+		context.edit(session =>
+			commit.kind === "move"
+				? session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
+				: commit.kind === "resize"
+					? session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
+					: session.dispatch("annotations.delete", commit.ref)
+		)
+	}
+
+	const commitTextBox = (commit: TextBoxCommit): void => {
 		if (commit.id !== undefined) {
 			const ref = { page: commit.page, id: commit.id }
 
@@ -332,6 +348,23 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				session.dispatch("annotations.textBox", { ...ANNOTATION_TEXT_STYLE, page, author, rect: commit.rect, text: commit.text }),
 			finishTool
 		)
+	}
+
+	// One text box step: an edit that ends is done with (its editor's blur must not end it again); a new box dropped
+	// with nothing to commit ends the tool as a placed one does.
+	const stepTextBox = (step: ToolStep<TextBoxState, TextBoxCommit | TextBoxMove>): void => {
+		const before = textBox
+
+		setTextBox(step.state)
+
+		if ((before.editing === null) !== (step.state.editing === null)) dropped.current = before.editing !== null
+
+		const commit = step.commit
+
+		if (commit === undefined) {
+			if (textBoxDropped(before, step)) finishTool()
+		} else if ("kind" in commit) editAnnotation(commit)
+		else commitTextBox(commit)
 	}
 
 	// A shape drawn with the pointer or placed from the keyboard: a line (an arrow with its head) or a rect shape.
@@ -439,26 +472,14 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 				const commit = step.commit
 
-				if (commit === undefined || commit.kind === "select" || !context.editable) return
-
-				context.edit(session =>
-					commit.kind === "move"
-						? session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
-						: commit.kind === "resize"
-							? session.dispatch("annotations.resize", { ...commit.ref, rect: commit.rect })
-							: session.dispatch("annotations.delete", commit.ref)
-				)
+				if (commit !== undefined && commit.kind !== "select") editAnnotation(commit)
 
 				return
 			}
-			case "textBox": {
-				const step = textBoxPointer(textBox, input)
-
-				setTextBox(step.state)
-				commitTextBox(step.commit)
+			case "textBox":
+				stepTextBox(textBoxPointer(textBox, input, { annotations, tolerance }))
 
 				return
-			}
 			case "draw": {
 				const step = inkPointer(ink, input)
 				const commit = step.commit
@@ -550,8 +571,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 				if (step.state === textBox) return false
 
-				setTextBox(step.state)
-				commitTextBox(step.commit)
+				stepTextBox(step)
 
 				return true
 			}
@@ -659,13 +679,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 					? { kind: "line", from: shape.line.from, to: shape.line.to }
 					: null
 	const placed =
-		mode === "shape"
-			? rectToolDraft(shape)
-			: mode === "stamp"
-				? rectToolDraft(rect)
-				: mode === "textBox"
-					? rectToolDraft(textBox)
-					: null
+		mode === "shape" ? rectToolDraft(shape) : mode === "stamp" ? rectToolDraft(rect) : mode === "textBox" ? textBoxDraft(textBox) : null
 	const placedDraft: PdfToolDraft | null =
 		placed?.page !== page
 			? null
@@ -809,8 +823,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 							event.preventDefault()
 							event.stopPropagation()
-							dropped.current = true
-							setTextBox(TEXT_BOX_IDLE)
+							stepTextBox({ state: TEXT_BOX_IDLE })
 						}}
 					>
 						<PdfTextBoxEditor
@@ -828,12 +841,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							onDone={() => {
 								if (dropped.current) return
 
-								dropped.current = true
-
-								const step = textBoxFinish(textBox)
-
-								setTextBox(step.state)
-								commitTextBox(step.commit)
+								stepTextBox(textBoxFinish(textBox))
 							}}
 						/>
 					</span>

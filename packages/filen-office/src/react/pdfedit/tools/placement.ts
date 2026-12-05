@@ -106,8 +106,10 @@ export function dragRect(anchor: PdfPoint, point: PdfPoint, constrain: boolean, 
 	return normalizeRect([anchor[0], anchor[1], anchor[0] + Math.sign(dx || 1) * width, anchor[1] + Math.sign(dy || 1) * height])
 }
 
-// One pointer event of a rect drag (`drag` null before the press). A click places `size` centred at the point; a drag
-// shorter than the minimum size on either side is grown to it. The rect stays inside the page box.
+// One pointer event of a rect drag (`drag` null before the press). Until the pointer passes the click slop, the rect is
+// `size` centred on the pointer (a ghost of what a click places, which it places as shown); past it, the rect is
+// dragged out from the anchor, grown to the minimum size on either side when shorter. The rect stays inside the page
+// box.
 export function rectDragPointer(
 	drag: RectDrag | null,
 	event: ToolPointer,
@@ -118,7 +120,7 @@ export function rectDragPointer(
 
 	switch (event.type) {
 		case "down":
-			return { state: { page: event.page, anchor: point, rect: [point[0], point[1], point[0], point[1]], dragged: false } }
+			return { state: { page: event.page, anchor: point, rect: centredRect(point, size.width, size.height, box), dragged: false } }
 		case "move": {
 			if (drag === null || event.page !== drag.page) return { state: drag }
 
@@ -128,14 +130,15 @@ export function rectDragPointer(
 				state: {
 					...drag,
 					dragged,
-					rect: dragRect(drag.anchor, point, event.shift === true || size.lockAspect === true, size.aspect)
+					rect: dragged
+						? dragRect(drag.anchor, point, event.shift === true || size.lockAspect === true, size.aspect)
+						: centredRect(point, size.width, size.height, box)
 				}
 			}
 		}
 		case "up": {
 			if (drag === null) return { state: null }
-			if (!drag.dragged)
-				return { state: null, commit: { page: drag.page, rect: centredRect(drag.anchor, size.width, size.height, box) } }
+			if (!drag.dragged) return { state: null, commit: { page: drag.page, rect: drag.rect } }
 
 			const [x0, y0, x1, y1] = drag.rect
 			const rect = clampRect([x0, y0, Math.max(x1, x0 + TOOL_MIN_SIZE), Math.max(y1, y0 + TOOL_MIN_SIZE)], box)

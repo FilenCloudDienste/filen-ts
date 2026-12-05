@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, waitFor } from "@testing-library/react"
 import { PdfEngineError } from "@filen/office/dom/pdfedit"
 import { PageViewport, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import { rectStyle } from "@filen/office/react/pdfedit/tools"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { fakeToolContext } from "@/tests/support/pdfToolContext"
 import type { AnnotationMode } from "@/features/pdf/annotations/annotationTools.logic"
@@ -70,8 +71,10 @@ function setup(mode: AnnotationMode, variant: string | null, annotations: unknow
 		},
 		getSnapshot: () => ({ state: { revision: 1 } })
 	} as unknown as PdfEditSessionModel
+	const finish = vi.fn()
 	const context = fakeToolContext({
 		swap,
+		finish,
 		edit: change => {
 			void change(session)
 		}
@@ -93,7 +96,7 @@ function setup(mode: AnnotationMode, variant: string | null, annotations: unknow
 		</>
 	)
 
-	return { commands, store, context, view, warm }
+	return { commands, store, context, view, warm, finish }
 }
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -438,5 +441,89 @@ describe("annotation store reads", () => {
 		await settle()
 
 		expect(calls).toEqual([[0, 1]])
+	})
+})
+
+describe("text box tool pointer", () => {
+	function press(layer: HTMLElement, type: "pointerDown" | "pointerMove" | "pointerUp", x: number, y: number): void {
+		fireEvent[type](layer, { clientX: x, clientY: y, button: 0 })
+	}
+
+	it("shows the default box from the press and places it where it was shown", async () => {
+		const { view } = setup("textBox", null)
+
+		await act(flush)
+
+		const layer = layerOf(view)
+
+		Reflect.set(layer, "setPointerCapture", () => undefined)
+		press(layer, "pointerDown", 300, 300)
+
+		const ghost = view.container.querySelector("rect.fo-pdf-tool-draft")
+
+		expect([ghost?.getAttribute("x"), ghost?.getAttribute("y"), ghost?.getAttribute("width"), ghost?.getAttribute("height")]).toEqual([
+			"200",
+			"280",
+			"200",
+			"40"
+		])
+
+		press(layer, "pointerUp", 300, 300)
+
+		const editor = view.container.querySelector<HTMLTextAreaElement>("textarea")
+		const placed = rectStyle([200, 280, 400, 320], [0, 0, 600, 800])
+		const percents = (values: readonly unknown[]): number[] => values.map(value => Math.round(parseFloat(String(value)) * 1000))
+
+		expect(view.container.querySelector("rect.fo-pdf-tool-draft")).toBeNull()
+		expect(percents([editor?.style.left, editor?.style.top, editor?.style.width, editor?.style.height])).toEqual(
+			percents([placed.left, placed.top, placed.width, placed.height])
+		)
+	})
+
+	it("a new box dropped empty by a press outside ends the tool", async () => {
+		const { commands, finish, view } = setup("textBox", null)
+
+		await act(flush)
+
+		const layer = layerOf(view)
+
+		Reflect.set(layer, "setPointerCapture", () => undefined)
+		press(layer, "pointerDown", 300, 300)
+		press(layer, "pointerUp", 300, 300)
+		expect(view.container.querySelector("textarea")).not.toBeNull()
+
+		press(layer, "pointerDown", 20, 700)
+
+		expect(view.container.querySelector("textarea")).toBeNull()
+		expect(finish).toHaveBeenCalledTimes(1)
+		expect(commands).toEqual([])
+	})
+
+	it("a press on an existing text box moves it by the pointer's travel and places no new box", async () => {
+		const { commands, finish, view } = setup("textBox", null, [viewerAnnotation(9, "FreeText", [100, 600, 300, 640], "Ada", "Hi")])
+
+		await act(flush)
+
+		const layer = layerOf(view)
+
+		Reflect.set(layer, "setPointerCapture", () => undefined)
+		// Grabbed off its centre (page space: the box is [100, 160, 300, 200]).
+		press(layer, "pointerDown", 250, 190)
+		press(layer, "pointerMove", 251, 190)
+		expect(view.container.querySelector("rect.fo-pdf-tool-draft")).toBeNull()
+
+		press(layer, "pointerMove", 270, 210)
+
+		const dragged = view.container.querySelector("rect.fo-pdf-tool-draft")
+
+		expect([dragged?.getAttribute("x"), dragged?.getAttribute("y")]).toEqual(["120", "180"])
+
+		press(layer, "pointerUp", 270, 210)
+
+		await waitFor(() => {
+			expect(commands).toEqual([["annotations.move", { page: 0, id: 9, dx: 20, dy: 20 }]])
+		})
+		expect(view.container.querySelector("textarea")).toBeNull()
+		expect(finish).not.toHaveBeenCalled()
 	})
 })

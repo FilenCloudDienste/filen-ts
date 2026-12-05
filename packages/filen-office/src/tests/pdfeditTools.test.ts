@@ -14,7 +14,18 @@ import {
 	stampSize
 } from "../react/pdfedit/tools/rectTools"
 import { resizeRect, SELECT_IDLE, selectKey, selectPointer, selectRefresh, type SelectState } from "../react/pdfedit/tools/select"
-import { TEXT_BOX_IDLE, textBoxEdit, textBoxFinish, textBoxInput, textBoxKey, textBoxPointer } from "../react/pdfedit/tools/textBox"
+import {
+	TEXT_BOX_IDLE,
+	TEXT_BOX_SIZE,
+	textBoxDraft,
+	textBoxDropped,
+	textBoxEdit,
+	textBoxFinish,
+	textBoxInput,
+	textBoxKey,
+	textBoxPointer,
+	type TextBoxState
+} from "../react/pdfedit/tools/textBox"
 import type { ToolPointer } from "../react/pdfedit/tools/types"
 
 // The annotation tools' state machines: pointer gestures, keyboard placement and what each commits.
@@ -172,18 +183,30 @@ describe("rect tools", () => {
 	})
 })
 
+const NO_ANNOTATIONS = { annotations: [], tolerance: 2 }
+
 describe("text box", () => {
 	it("places a box, takes text and commits on finish or a press outside", () => {
-		let state = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [100, 100])).state
+		let state = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [100, 100]), NO_ANNOTATIONS).state
 
-		state = textBoxPointer(state, pointer("up", [100, 100])).state
+		state = textBoxPointer(state, pointer("up", [100, 100]), NO_ANNOTATIONS).state
 		expect(state.editing).toEqual({ page: 2, rect: [0, 80, 200, 120], text: "" })
 
 		state = textBoxInput(state, "Hello")
 		// A press inside the box is the editor's.
-		expect(textBoxPointer(state, pointer("down", [50, 100])).state).toBe(state)
-		expect(textBoxPointer(state, pointer("down", [500, 500])).commit).toEqual({ page: 2, rect: [0, 80, 200, 120], text: "Hello" })
+		expect(textBoxPointer(state, pointer("down", [50, 100]), NO_ANNOTATIONS).state).toBe(state)
+		expect(textBoxPointer(state, pointer("down", [500, 500]), NO_ANNOTATIONS).commit).toEqual({
+			page: 2,
+			rect: [0, 80, 200, 120],
+			text: "Hello"
+		})
 		expect(textBoxFinish(state).commit?.text).toBe("Hello")
+	})
+
+	it("lets a key it does not take through, the same state back, so the editor's shortcuts still work", () => {
+		expect(textBoxKey(TEXT_BOX_IDLE, { key: "Escape" }, PAGE).state).toBe(TEXT_BOX_IDLE)
+		expect(textBoxKey(TEXT_BOX_IDLE, { key: "Delete" }, PAGE).state).toBe(TEXT_BOX_IDLE)
+		expect(textBoxKey(TEXT_BOX_IDLE, { key: "Enter" }, PAGE).state).not.toBe(TEXT_BOX_IDLE)
 	})
 
 	it("drops an empty new box and Escape; keeps an emptied existing one for the host to delete", () => {
@@ -198,6 +221,80 @@ describe("text box", () => {
 			text: "",
 			id: 7
 		})
+	})
+
+	it("shows the default box from the press, following the pointer, and places it where it was shown", () => {
+		let state: TextBoxState = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [300, 300]), NO_ANNOTATIONS).state
+
+		expect(textBoxDraft(state)).toEqual({ page: 2, rect: [200, 280, 400, 320] })
+
+		// Within the click slop the ghost follows the pointer.
+		state = textBoxPointer(state, pointer("move", [302, 301]), NO_ANNOTATIONS).state
+
+		const ghost = textBoxDraft(state)?.rect
+
+		expect(ghost).toEqual([302 - TEXT_BOX_SIZE.width / 2, 281, 302 + TEXT_BOX_SIZE.width / 2, 321])
+
+		state = textBoxPointer(state, pointer("up", [302, 301]), NO_ANNOTATIONS).state
+		expect(state.editing?.rect).toEqual(ghost)
+
+		// Past the slop it becomes the dragged-out rect.
+		state = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [300, 300]), NO_ANNOTATIONS).state
+		state = textBoxPointer(state, pointer("move", [360, 340]), NO_ANNOTATIONS).state
+		expect(textBoxDraft(state)?.rect).toEqual([300, 300, 360, 340])
+	})
+
+	it("moves an existing box pressed on, keeping the grab offset, and places nothing", () => {
+		const box = info(9, [100, 100, 300, 140], { type: "FreeText", text: "Hi" })
+		const context = { annotations: [box], tolerance: 2 }
+		let state: TextBoxState = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [250, 130]), context).state
+
+		expect(state.drag).toBeNull()
+		expect(textBoxDraft(state)).toBeNull()
+
+		// Within the slop nothing moves (and the state is kept).
+		expect(textBoxPointer(state, pointer("move", [251, 130]), context).state).toBe(state)
+
+		state = textBoxPointer(state, pointer("move", [270, 150]), context).state
+		expect(textBoxDraft(state)).toEqual({ page: 2, rect: [120, 120, 320, 160] })
+
+		const step = textBoxPointer(state, pointer("up", [270, 150]), context)
+
+		expect(step).toEqual({ state: TEXT_BOX_IDLE, commit: { kind: "move", ref: { page: 2, id: 9 }, dx: 20, dy: 20 } })
+	})
+
+	it("edits an existing box clicked without moving; places over a locked one", () => {
+		const box = info(9, [100, 100, 300, 140], { type: "FreeText", text: "Hi" })
+		const context = { annotations: [box], tolerance: 2 }
+		const down = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [250, 130]), context).state
+		const click = textBoxPointer(down, pointer("up", [251, 130]), context)
+
+		expect(click.commit).toBeUndefined()
+		expect(click.state).toEqual(textBoxEdit(2, 9, [100, 100, 300, 140], "Hi"))
+
+		const locked = { annotations: [{ ...box, locked: true }], tolerance: 2 }
+
+		expect(textBoxPointer(TEXT_BOX_IDLE, pointer("down", [250, 130]), locked).state.drag).not.toBeNull()
+	})
+
+	it("tells when a new box ends with nothing to commit", () => {
+		const placed = textBoxPointer(
+			textBoxPointer(TEXT_BOX_IDLE, pointer("down", [300, 300]), NO_ANNOTATIONS).state,
+			pointer("up", [300, 300]),
+			NO_ANNOTATIONS
+		).state
+		const outside = textBoxPointer(placed, pointer("down", [10, 700]), NO_ANNOTATIONS)
+
+		expect(outside).toEqual({ state: TEXT_BOX_IDLE })
+		expect(textBoxDropped(placed, outside)).toBe(true)
+		expect(textBoxDropped(placed, textBoxKey(textBoxInput(placed, "x"), { key: "Escape" }, PAGE))).toBe(true)
+		// A box with text commits; an existing box is the host's to update or delete.
+		expect(textBoxDropped(placed, textBoxFinish(textBoxInput(placed, "x")))).toBe(false)
+
+		const existing = textBoxEdit(2, 7, [1, 1, 50, 20], "old")
+
+		expect(textBoxDropped(existing, { state: TEXT_BOX_IDLE })).toBe(false)
+		expect(textBoxDropped(TEXT_BOX_IDLE, { state: TEXT_BOX_IDLE })).toBe(false)
 	})
 })
 
