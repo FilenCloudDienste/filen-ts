@@ -23,7 +23,7 @@ vi.mock("@/features/office/lib/officeSettings", () => ({ useOfficeSettings: () =
 const { PdfFieldOverlay } = await import("@/features/pdf/session/fieldOverlay")
 const { combSpacing, controlField, engineFields, fieldEmpty, pdfjsFields } = await import("@/features/pdf/session/fieldOverlay.logic")
 const { pdfFormSaveGate } = await import("@/features/pdf/forms/formSave")
-const { FillSignOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
+const { FillSignOverlay, FillSignToolOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
 const { PdfLiveRegion } = await import("@/features/pdf/tools/pdfLiveRegion")
 const { markSize, pageBox, signatureSize, textBox } = await import("@/features/pdf/fillSign/fillSign.logic")
 
@@ -425,6 +425,42 @@ describe("Fill & Sign placement", () => {
 
 		fireEvent.keyDown(surface, { key: "Escape" })
 		expect(finish).toHaveBeenCalled()
+	})
+
+	it("keeps the focused page through a switch between its tools, dropping a keyboard placement begun with the last", () => {
+		const { dispatch, session } = fakeSession()
+		const base = fakeToolContext({
+			edit: vi.fn((change: (session: PdfEditSessionModel) => Promise<unknown>) => {
+				void change(session)
+			})
+		})
+		const overlay = (activeTool: string) => (
+			<FillSignToolOverlay
+				context={{ ...base, activeTool }}
+				page={1}
+				viewport={VIEWPORT}
+				widgets={null}
+				editing
+				document={pdfjsDocument()}
+				variant={null}
+			/>
+		)
+		const { rerender } = render(overlay("fillSign.check"))
+		const surface = screen.getByRole("application", { name: "Place on page 2" })
+
+		act(() => {
+			surface.focus()
+		})
+		fireEvent.keyDown(surface, { key: "Enter" })
+		rerender(overlay("fillSign.cross"))
+
+		expect(screen.getByRole("application", { name: "Place on page 2" })).toBe(surface)
+		expect(document.activeElement).toBe(surface)
+		// The check's placement was dropped: Enter starts a new one (the cross's), and the next Enter places a cross.
+		fireEvent.keyDown(surface, { key: "Enter" })
+		expect(dispatch).not.toHaveBeenCalled()
+		fireEvent.keyDown(surface, { key: "Enter" })
+		expect(dispatch).toHaveBeenCalledWith("fillSign.mark", expect.objectContaining({ mark: "cross" }))
 	})
 
 	it("opens a text box where clicked and adds the text on Enter", async () => {

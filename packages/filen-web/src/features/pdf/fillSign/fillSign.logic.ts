@@ -12,6 +12,18 @@ export type FillSignMode =
 	| { readonly kind: "mark"; readonly mark: PdfFillMark }
 	| { readonly kind: "signature"; readonly role: PdfSignatureRole }
 
+// Each Fill & Sign tool's mode, by tool id (tools/fillSign.tool.tsx). The tools share one overlay component that reads its
+// mode here, so switching between them keeps the page surface mounted and focused (the ribbon keeps focus on the page; a
+// component of its own per tool would remount it, and focus would fall back to the preview dialog).
+export const FILL_SIGN_MODES: ReadonlyMap<string, FillSignMode> = new Map<string, FillSignMode>([
+	["fillSign.text", { kind: "text" }],
+	["fillSign.check", { kind: "mark", mark: "check" }],
+	["fillSign.cross", { kind: "mark", mark: "cross" }],
+	["fillSign.dot", { kind: "mark", mark: "dot" }],
+	["fillSign.signature", { kind: "signature", role: "signature" }],
+	["fillSign.initials", { kind: "signature", role: "initials" }]
+])
+
 export const FILL_TEXT_SIZE = 12
 // The text box a keyboard placement starts with (the typed text then sizes the box).
 export const FILL_TEXT_BOX = { width: 160, height: 20 } as const

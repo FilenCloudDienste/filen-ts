@@ -7,6 +7,7 @@ import { SignatureDialog } from "@/features/pdf/fillSign/signatureDialog"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import { fillSignChoice, setFillSignChoice, useFillSignChoice } from "@/features/pdf/fillSign/fillSignChoice"
 import {
+	FILL_SIGN_MODES,
 	FILL_TEXT_BOX,
 	FILL_TEXT_SIZE,
 	lineWidths,
@@ -75,6 +76,14 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 	}
 
 	const placement = useKeyboardPlacement({ page: pageSize, size, onCommit: place })
+	// The page stays mounted from one Fill & Sign tool to the next (so its focus stays): a placement started with the
+	// previous tool, sized for it, is dropped. Text being typed stays, its box commits as before.
+	const [placingFor, setPlacingFor] = useState(mode)
+
+	if (placingFor !== mode) {
+		setPlacingFor(mode)
+		placement.cancel()
+	}
 
 	useAnnouncement(
 		context.swap,
@@ -183,6 +192,19 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 				/>
 			)}
 		</div>
+	)
+}
+
+// Every Fill & Sign tool's overlay: the active tool's mode (FILL_SIGN_MODES) on the same component, so the page surface
+// stays mounted from one tool to the next.
+export function FillSignToolOverlay(props: PdfToolOverlayProps) {
+	const mode = props.context.activeTool === null ? undefined : FILL_SIGN_MODES.get(props.context.activeTool)
+
+	return mode === undefined ? null : (
+		<FillSignOverlay
+			{...props}
+			mode={mode}
+		/>
 	)
 }
 

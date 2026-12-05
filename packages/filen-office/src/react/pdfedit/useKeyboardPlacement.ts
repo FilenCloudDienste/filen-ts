@@ -17,6 +17,8 @@ export interface KeyboardPlacement {
 	readonly rect: PlacementRect | null
 	// Puts it down at the page's centre, or centred on `at`.
 	start(at?: { readonly x: number; readonly y: number }): void
+	// Drops the rectangle being placed without committing it (onCancel is not called).
+	cancel(): void
 	// The focused page's keydown: true when placement took the key (it is then kept from everything else).
 	onKeyDown(event: KeyboardEvent): boolean
 }
@@ -28,6 +30,9 @@ export function useKeyboardPlacement(options: KeyboardPlacementOptions): Keyboar
 		rect,
 		start: at => {
 			setRect(placementStart(options.page, options.size, at))
+		},
+		cancel: () => {
+			setRect(null)
 		},
 		onKeyDown: event => {
 			if (rect === null || event.nativeEvent.isComposing) return false
