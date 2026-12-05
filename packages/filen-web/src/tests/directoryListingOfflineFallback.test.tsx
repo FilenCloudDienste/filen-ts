@@ -10,44 +10,58 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { Dir } from "@filen/sdk-rs"
 import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineSearchWithin } from "@filen/shared/desktop"
 
-const { navigate, online, desktop, offline, marks, listingQuery, searchState, openStored, queryOptionCalls, offlineMargins, hiddenPref } =
-	vi.hoisted(() => ({
-		navigate: vi.fn(() => Promise.resolve()),
-		online: { current: false },
-		desktop: { present: true },
-		offline: { items: vi.fn(), listDirectory: vi.fn(), search: vi.fn() },
-		marks: {
-			files: new Set<string>(),
-			directories: new Set<string>(["marked", "inner"]),
-			roots: new Set<string>(["marked"])
-		},
-		listingQuery: {
-			current: {
-				data: undefined as unknown[] | undefined,
-				status: "pending",
-				fetchStatus: "paused",
-				isRefetchError: false,
-				error: null as Error | null
-			}
-		},
-		searchState: {
-			current: {
-				input: "",
-				setInput: vi.fn(),
-				active: false,
-				results: [] as unknown[],
-				parentPaths: new Map<string, string>(),
-				total: 0n,
-				status: "idle",
-				clear: vi.fn()
-			}
-		},
-		openStored: vi.fn(() => Promise.resolve()),
-		queryOptionCalls: { directory: 0, search: 0, items: 0 },
-		// Each offline table's rows margin in its scroller, in render order.
-		offlineMargins: [] as number[],
-		hiddenPref: { current: false }
-	}))
+const {
+	navigate,
+	online,
+	desktop,
+	offline,
+	marks,
+	listingQuery,
+	searchState,
+	openStored,
+	queryOptionCalls,
+	offlineMargins,
+	hiddenPref,
+	route
+} = vi.hoisted(() => ({
+	navigate: vi.fn(() => Promise.resolve()),
+	// What the route check says: nothing to report unless a test sets it.
+	route: { current: null as { kind: "missing" } | null | undefined },
+	online: { current: false },
+	desktop: { present: true },
+	offline: { items: vi.fn(), listDirectory: vi.fn(), search: vi.fn() },
+	marks: {
+		files: new Set<string>(),
+		directories: new Set<string>(["marked", "inner"]),
+		roots: new Set<string>(["marked"])
+	},
+	listingQuery: {
+		current: {
+			data: undefined as unknown[] | undefined,
+			status: "pending",
+			fetchStatus: "paused",
+			isRefetchError: false,
+			error: null as Error | null
+		}
+	},
+	searchState: {
+		current: {
+			input: "",
+			setInput: vi.fn(),
+			active: false,
+			results: [] as unknown[],
+			parentPaths: new Map<string, string>(),
+			total: 0n,
+			status: "idle",
+			clear: vi.fn()
+		}
+	},
+	openStored: vi.fn(() => Promise.resolve()),
+	queryOptionCalls: { directory: 0, search: 0, items: 0 },
+	// Each offline table's rows margin in its scroller, in render order.
+	offlineMargins: [] as number[],
+	hiddenPref: { current: false }
+}))
 
 vi.mock("@/lib/desktop", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/desktop")>()),
@@ -149,6 +163,7 @@ vi.mock("@/features/drive/hooks/useDriveVirtualizer", () => ({
 	}
 }))
 vi.mock("@/features/drive/components/breadcrumb", () => ({ Breadcrumb: () => null }))
+vi.mock("@/features/drive/hooks/useDirectoryRoute", () => ({ useDirectoryRoute: () => route.current, invalidateDirectoryRoutes: vi.fn() }))
 vi.mock("@/features/drive/components/sortMenu", () => ({ SortMenu: () => null }))
 vi.mock("@/features/drive/components/viewModeToggle", () => ({ ViewModeToggle: () => null }))
 vi.mock("@/features/drive/components/searchInput", () => ({ SearchInput: () => null }))
@@ -277,6 +292,7 @@ function offlineRowUuids(): (string | undefined)[] {
 }
 
 beforeEach(() => {
+	route.current = null
 	desktop.present = true
 	online.current = false
 	listingQuery.current = { data: undefined, status: "pending", fetchStatus: "paused", isRefetchError: false, error: null }
@@ -462,6 +478,13 @@ describe("DirectoryListing offline", () => {
 		await settle()
 		expect(screen.getByText("Unavailable offline")).toBeTruthy()
 		expect(offline.listDirectory).not.toHaveBeenCalled()
+	})
+
+	it("says Unavailable offline, not a spinner, while the route is still being checked offline", async () => {
+		route.current = undefined
+		renderListing("drive", "elsewhere")
+		await settle()
+		expect(screen.getByText("Unavailable offline")).toBeTruthy()
 	})
 
 	it("a cached listing renders its own rows offline", async () => {

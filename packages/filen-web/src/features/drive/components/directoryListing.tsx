@@ -1634,8 +1634,9 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 								/>
 							</div>
 						) : routeHeld ? (
+							// Offline, the listing it holds back is paused: that, not a spinner, is what to say meanwhile.
 							<PendingState
-								fetchStatus="fetching"
+								fetchStatus={listingQuery.fetchStatus === "paused" ? "paused" : "fetching"}
 								size="lg"
 							/>
 						) : listingQuery.status === "pending" ? (
