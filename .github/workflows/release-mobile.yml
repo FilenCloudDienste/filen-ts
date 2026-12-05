@@ -188,7 +188,9 @@ jobs:
           name="$(sed -nE "s/.* versionName='([^']+)'.*/\1/p" <<< "${badging}")"
           [ -n "${code}" ] || { echo "::error::no versionCode in the APK's badging"; exit 1; }
           [ "${name}" = "${VERSION}" ] || { echo "::error::the APK's versionName is '${name}', not ${VERSION}"; exit 1; }
-          certs="$("${BT}/apksigner" verify --print-certs "${APK}" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p')"
+          # Older apksigner prints `Signer #1 certificate …`, build-tools 37's `V2 Signer: certificate …` (a line per
+          # signature scheme): one certificate, however often it is listed.
+          certs="$("${BT}/apksigner" verify --print-certs "${APK}" | sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer):? certificate SHA-256 digest: ([0-9a-f]{64})$/\2/p' | sort -u)"
           [ "$(wc -l <<< "${certs}")" -eq 1 ] && [ -n "${certs}" ] || { echo "::error::the APK must have exactly one signer"; exit 1; }
           mkdir -p "${RUNNER_TEMP}/release-android" "${RUNNER_TEMP}/android-store"
           cp "${APK}" "${RUNNER_TEMP}/release-android/Filen.apk"
