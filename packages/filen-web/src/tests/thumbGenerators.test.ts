@@ -233,11 +233,14 @@ import {
 	generatePsdThumb,
 	generateIllustratorThumb,
 	generateEpsThumb,
+	generateTransportStreamThumb,
 	rasterizeSvgThumb,
 	resetDriveKeyframes,
 	warmUploadThumbnail
 } from "@/features/drive/lib/thumbGenerators"
 import { frameHints, probeRecords } from "@/features/videos/lib/records"
+import { fileKindVerdict } from "@/features/drive/lib/fileKindVerdicts"
+import { TS_SNIFF_BYTES } from "@filen/shared/videos"
 import { rangeReads } from "@/lib/media/rangeReads"
 import { testUuid } from "@/tests/support/uuid"
 import { encodePsd } from "@/tests/support/psdBytes"
@@ -328,7 +331,8 @@ describe("registration", () => {
 			["raster", generateRasterThumb],
 			["psd", generatePsdThumb],
 			["illustrator", generateIllustratorThumb],
-			["eps", generateEpsThumb]
+			["eps", generateEpsThumb],
+			["transportStream", generateTransportStreamThumb]
 		])
 	})
 })
@@ -879,6 +883,73 @@ describe("generateIllustratorThumb", () => {
 		).resolves.toEqual({
 			type: "failed"
 		})
+	})
+})
+
+// `size` bytes whose first packets carry a sync byte every 188 bytes, as a transport stream's do.
+function transportStreamBytes(size: number): Uint8Array {
+	const bytes = new Uint8Array(size)
+
+	for (let at = 0; at < size; at += 188) {
+		bytes[at] = 0x47
+	}
+
+	return bytes
+}
+
+function tsItem(name: string, size: number): BaseFileItem {
+	return itemAsBaseFile(narrowItem(namedFile(name, "video/mp2t", { size: BigInt(size) })))
+}
+
+describe("generateTransportStreamThumb", () => {
+	beforeEach(() => {
+		readFileBytesRangeMock.mockReset()
+	})
+
+	it("reads only the head, keeps a TypeScript source's verdict, and never reads it again", async () => {
+		const item = tsItem("server.ts", 40_000)
+
+		readFileBytesRangeMock.mockResolvedValue(new TextEncoder().encode("export const x = 1\n".repeat(50)).slice(0, TS_SNIFF_BYTES))
+
+		await expect(generateTransportStreamThumb(item, live())).resolves.toEqual({ type: "unavailable", reason: "unsupported" })
+		expect(readFileBytesRangeMock).toHaveBeenCalledOnce()
+		expect(readFileBytesRangeMock.mock.calls[0]?.slice(1, 3)).toEqual([0, TS_SNIFF_BYTES])
+		expect(fileKindVerdict(item.data.uuid)).toBe("notTransportStream")
+
+		await expect(generateTransportStreamThumb(item, live())).resolves.toEqual({ type: "unavailable", reason: "unsupported" })
+		expect(readFileBytesRangeMock).toHaveBeenCalledOnce()
+	})
+
+	it("keeps a small transport stream's verdict, reading no more than the file", async () => {
+		const item = tsItem("clip.ts", 600)
+
+		readFileBytesRangeMock.mockResolvedValue(transportStreamBytes(600))
+
+		await generateTransportStreamThumb(item, live())
+
+		expect(readFileBytesRangeMock.mock.calls[0]?.slice(1, 3)).toEqual([0, 600])
+		expect(fileKindVerdict(item.data.uuid)).toBe("transportStream")
+	})
+
+	it("fails, keeping no verdict, when the head could not be read", async () => {
+		const item = tsItem("clip.ts", 40_000)
+
+		readFileBytesRangeMock.mockRejectedValue(new Error("network"))
+
+		await expect(generateTransportStreamThumb(item, live())).resolves.toEqual({ type: "failed" })
+		expect(fileKindVerdict(item.data.uuid)).toBeUndefined()
+	})
+
+	it("settles an uploaded .ts from its local head, reading nothing remote", async () => {
+		const uploaded = namedFile("app.ts", "video/mp2t", { size: 4_000n })
+
+		warmUploadThumbnail(uploaded, new File(["export const x = 1\n".repeat(250)], "app.ts"))
+
+		const produce = seedThumbnailMock.mock.calls[0]?.[1]
+
+		await expect(produce?.()).resolves.toEqual({ type: "none" })
+		expect(fileKindVerdict(uploaded.uuid)).toBe("notTransportStream")
+		expect(readFileBytesRangeMock).not.toHaveBeenCalled()
 	})
 })
 

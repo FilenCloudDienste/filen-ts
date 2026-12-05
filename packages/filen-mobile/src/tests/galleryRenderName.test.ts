@@ -76,7 +76,7 @@ describe("a gallery page's content verdict", () => {
 		expect(galleryItemNeedsSniff({ type: "drive", data: file("v1", "capture.ts", undefined, STREAM_SIZED) })).toBe(true)
 		// iOS (the mocked platform) shows neither a stream nor an .mts: nothing to read for.
 		expect(galleryItemNeedsSniff({ type: "drive", data: file("v1", "camera.mts", undefined, STREAM_SIZED) })).toBe(false)
-		expect(galleryItemNeedsSniff({ type: "drive", data: file("v1", "main.ts", undefined, 1024) })).toBe(false)
+		expect(galleryItemNeedsSniff({ type: "drive", data: file("v1", "main.ts", undefined, 400) })).toBe(false)
 		expect(galleryItemNeedsSniff({ type: "drive", data: file("v1", "lib.d.ts", undefined, STREAM_SIZED) })).toBe(false)
 		expect(
 			galleryItemNeedsSniff({ type: "drive", data: file("v1", "capture.ts", undefined, STREAM_SIZED), verdict: "notTransportStream" })
@@ -93,7 +93,7 @@ describe("a gallery page's content verdict", () => {
 	})
 
 	it("keeps a .ts page in the text viewer when a save grows it past the size a stream starts at", () => {
-		const opened: GalleryItemTagged = { type: "drive", data: file("v1", "main.ts", undefined, 1024) }
+		const opened: GalleryItemTagged = { type: "drive", data: file("v1", "main.ts", undefined, 400) }
 		const saved = galleryItemFollowing(opened, file("v2", "main.ts", undefined, STREAM_SIZED))
 
 		expect(saved).toMatchObject({ verdict: "notTransportStream" })

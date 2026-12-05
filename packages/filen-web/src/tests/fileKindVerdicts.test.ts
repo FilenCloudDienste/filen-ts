@@ -221,7 +221,7 @@ describe("only verdicts that change a file's kind are kept", () => {
 		recordProbeVerdict({ uuid: "mp4", name: "film.mp4", mime: "video/mp4", size: MIB }, probe({ video: PICTURE }))
 		recordProbeVerdict({ uuid: "webm", name: "film.webm", mime: "", size: MIB }, probe({ container: "webm", video: PICTURE }))
 		recordProbeVerdict({ uuid: "mov", name: "film.mov", mime: "", size: MIB }, probe({ container: "mov", audio: [SOUND] }))
-		recordContentVerdict({ uuid: "small", name: "index.ts", mime: "video/mp2t", size: 4_000 }, "notTransportStream")
+		recordContentVerdict({ uuid: "small", name: "index.ts", mime: "video/mp2t", size: 500 }, "notTransportStream")
 		recordContentVerdict({ uuid: "decl", name: "lib.d.ts", mime: "video/mp2t", size: 40 * MIB }, "notTransportStream")
 		await settle()
 

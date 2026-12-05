@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+	MIN_TRANSPORT_STREAM_BYTES,
 	resolveFileKind,
 	SNIFF_VERDICTS,
 	sniffCandidates,
@@ -10,6 +11,7 @@ import {
 	type FileKindSource,
 	type FileVerdict
 } from "@filen/shared"
+import { TS_MIN_PACKETS, TS_PACKET_BYTES } from "@filen/shared/videos/transportStreamHead"
 
 // An app table as web's preview categories read it.
 const KINDS: Readonly<Record<string, string>> = {
@@ -70,7 +72,8 @@ const ROWS: Row[] = [
 	["bracket.stp", null, MIB, "notTrackerModule", null, "stp", "sniff", true, false],
 	["song.med", null, MIB, "trackerModule", "audio", "med", "sniff", true, false],
 	// TypeScript uploads as video/mp2t: the MIME type never makes a .ts a video.
-	["index.ts", "video/mp2t", 4_000, null, "code", "ts", "default", true, false],
+	["index.ts", "video/mp2t", 563, null, "code", "ts", "default", true, false],
+	["index.ts", "video/mp2t", 564, null, "code", "ts", "default", true, true],
 	["bundle.ts", "video/mp2t", 4 * MIB, null, "code", "ts", "default", true, true],
 	["bundle.ts", "video/mp2t", 4 * MIB, "notTransportStream", "code", "ts", "sniff", true, false],
 	["lib.d.ts", "video/mp2t", 4 * MIB, null, "code", "ts", "default", true, false],
@@ -176,12 +179,16 @@ describe("resolveFileKind", () => {
 		expect(resolveFileKind({ name: "clip.ts" }, kindOf).sniffable).toBe(false)
 	})
 
-	it("sniffs a .ts only when it is large enough and no declaration file, whatever its case", () => {
+	it("sniffs a .ts only when it holds the packets a sniff needs and is no declaration file, whatever its case", () => {
+		expect(MIN_TRANSPORT_STREAM_BYTES).toBe(TS_MIN_PACKETS * TS_PACKET_BYTES)
 		expect(resolveFileKind({ name: "lib.d.ts", size: 2 * MIB }, kindOf).sniffable).toBe(false)
+		expect(resolveFileKind({ name: "types.d.mts", size: MIN_TRANSPORT_STREAM_BYTES }, kindOf).sniffable).toBe(false)
 		expect(resolveFileKind({ name: "LIB.D.TS", size: 2 * MIB }, kindOf).sniffable).toBe(false)
 		expect(resolveFileKind({ name: "movie.ts", size: 2 * MIB }, kindOf).sniffable).toBe(true)
 		expect(resolveFileKind({ name: "movie.ts", size: 2n * BigInt(MIB) }, kindOf).sniffable).toBe(true)
-		expect(resolveFileKind({ name: "movie.ts", size: MIB - 1 }, kindOf).sniffable).toBe(false)
+		expect(resolveFileKind({ name: "clip.ts", size: MIN_TRANSPORT_STREAM_BYTES }, kindOf).sniffable).toBe(true)
+		expect(resolveFileKind({ name: "clip.mts", size: MIN_TRANSPORT_STREAM_BYTES }, kindOf).sniffable).toBe(true)
+		expect(resolveFileKind({ name: "clip.ts", size: MIN_TRANSPORT_STREAM_BYTES - 1 }, kindOf).sniffable).toBe(false)
 	})
 })
 
@@ -270,7 +277,7 @@ describe("resolveFileKind when none of an extension's meanings is in the table",
 
 	it("keeps sniffable as the ambiguity decides it", () => {
 		expect(resolveFileKind({ name: "notes.mts", mime: "text/plain", size: 40 * MIB }, mobileKindOf).sniffable).toBe(true)
-		expect(resolveFileKind({ name: "notes.mts", mime: "text/plain", size: 4_000 }, mobileKindOf).sniffable).toBe(false)
+		expect(resolveFileKind({ name: "notes.mts", mime: "text/plain", size: 500 }, mobileKindOf).sniffable).toBe(false)
 		expect(resolveFileKind({ name: "voice.oga", mime: "audio/mpeg" }, mobileKindOf).sniffable).toBe(true)
 		expect(resolveFileKind({ name: "voice.oga", mime: "audio/mpeg", verdict: "audio" }, mobileKindOf).sniffable).toBe(false)
 	})
@@ -292,7 +299,7 @@ describe("verdictChangesKind", () => {
 	it("keeps only a verdict that moves an ambiguous file to another kind or settles a .ts", () => {
 		expect(verdictChangesKind({ name: "clip.ts", size: 40 * MIB }, "transportStream", kindOf)).toBe(true)
 		expect(verdictChangesKind({ name: "server.ts", size: 40 * MIB }, "notTransportStream", kindOf)).toBe(true)
-		expect(verdictChangesKind({ name: "index.ts", size: 4_000 }, "notTransportStream", kindOf)).toBe(false)
+		expect(verdictChangesKind({ name: "index.ts", size: 500 }, "notTransportStream", kindOf)).toBe(false)
 		expect(verdictChangesKind({ name: "lib.d.ts", size: 40 * MIB }, "notTransportStream", kindOf)).toBe(false)
 		expect(verdictChangesKind({ name: "talk.webm", mime: "video/webm" }, "audio", kindOf)).toBe(true)
 		expect(verdictChangesKind({ name: "talk.webm", mime: "video/webm" }, "video", kindOf)).toBe(false)

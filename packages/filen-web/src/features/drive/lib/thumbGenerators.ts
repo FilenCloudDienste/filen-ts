@@ -1,4 +1,4 @@
-import { runTimeout, driveItemName, Semaphore, type DeferFn, type FileVerdict, type Result } from "@filen/shared"
+import { runTimeout, driveItemName, Semaphore, SNIFF_VERDICTS, type DeferFn, type FileVerdict, type Result } from "@filen/shared"
 import * as Comlink from "comlink"
 import { onlineManager } from "@tanstack/react-query"
 import type { AnyFile, File as SdkFile } from "@filen/sdk-rs"
@@ -45,11 +45,11 @@ import type { PreviewStreamStatus } from "@/lib/sw/protocol"
 import { onAbort } from "@/lib/abort"
 import { SAMPLE_HEIGHT, SAMPLE_WIDTH, isDark, meanLuma } from "@/lib/media/framePick.logic"
 import { allowedMediaContentType } from "@/features/preview/lib/mediaType"
-import { driveItemMime, narrowItem, type BaseFileItem, type DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, driveItemMime, narrowItem, type BaseFileItem, type DriveItem } from "@/features/drive/lib/item"
 import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import { getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker } from "pdfjs-dist"
 import { openPdf, PdfReadError, type PdfDocument, type PdfJs, type PdfSource } from "@filen/office/dom/pdf"
-import { BLOCK_BYTES, ReadBudgetError, type ProbeTier, type VideoProbe } from "@filen/shared/videos"
+import { BLOCK_BYTES, ReadBudgetError, TS_SNIFF_BYTES, transportStreamOfHead, type ProbeTier, type VideoProbe } from "@filen/shared/videos"
 import { PDF_WORKER_SRC, pdfViewerSetup } from "@/features/preview/lib/pdfViewerSetup"
 import { openOriginRangeSource, type OriginRangeSource } from "@/features/preview/lib/origin/rangeSource"
 import { MAX_RUN_BLOCKS } from "@/lib/media/blockCache"
@@ -75,7 +75,7 @@ import { recordContentVerdict, recordProbeVerdict } from "@/features/drive/lib/c
 import { runContentSniff } from "@/features/preview/lib/contentSniff"
 import { thumbnailRaster } from "@/features/drive/lib/thumbRaster"
 import { gunzipSvg } from "@/features/preview/lib/svgz"
-import { itemTypeExtension } from "@/features/drive/lib/preview.logic"
+import { itemTypeExtension, needsContentSniff } from "@/features/drive/lib/preview.logic"
 import { sniffJxlUpright } from "@/features/preview/lib/imageSniff/jxl"
 import { sniffPsd } from "@/features/preview/lib/imageSniff/psd"
 import { epsPreview } from "@/features/preview/lib/epsPreview"
@@ -213,6 +213,18 @@ export const generateSdkThumb: ThumbGenerator = item => sdkThumb(DRIVE_THUMB_REA
 export function warmUploadThumbnail(uploaded: SdkFile, file: File): void {
 	const item = narrowItem(uploaded)
 	const category = thumbnailCategory(item)
+
+	// The local head settles a `.ts` without a read of the uploaded one. A transport stream is left to the drive-side
+	// arm, which then skips its own head read.
+	if (category === "transportStream") {
+		seedThumbnail(item, async (): Promise<ThumbSeedResult> => {
+			const head = new Uint8Array(await file.slice(0, TS_SNIFF_BYTES).arrayBuffer())
+
+			return recordTransportStreamHead(item, head, "authed") ? { type: "unanswered" } : { type: "none" }
+		})
+
+		return
+	}
 
 	// Its size gate is already in the category. The rasteriser's verdicts are about the markup itself,
 	// which the drive-side arm would read identically; only a failure leaves the uuid to it.
@@ -1145,6 +1157,47 @@ async function illustratorThumb(readers: ThumbByteReaders, item: BaseFileItem, s
 	return verdict === "pdfCompatible" ? await pdfThumb(readers, item, signal) : { type: "unavailable", reason: "unsupported" }
 }
 
+// Keeps what a `.ts`'s first TS_SNIFF_BYTES say, decided as the open-time probe decides it (transportStreamOfHead);
+// true for a transport stream.
+function recordTransportStreamHead(item: DriveItem, head: Uint8Array, access: OriginAccess): boolean {
+	const base = asDirectoryOrFile(item)
+	const size = Number(base.data.size)
+	const verdict = SNIFF_VERDICTS.transportStream[transportStreamOfHead(head, size) === null ? 1 : 0]
+	const meta = base.type === "file" ? base.data.decryptedMeta : null
+
+	if (meta !== null) {
+		recordContentVerdict({ uuid: base.data.uuid, name: meta.name, mime: meta.mime, size: base.data.size }, verdict, {
+			memoryOnly: access !== "authed"
+		})
+	}
+
+	return verdict === "transportStream"
+}
+
+// A `.ts`/`.mts` no read has settled: its first TS_SNIFF_BYTES (one ranged read, never the whole file) tell whether
+// it is a transport stream, and the verdict is kept, so its row's icon and type follow without opening it and the
+// next ask goes to the video generator or to none. A transport stream then gets a video's thumbnail.
+async function transportStreamThumb(readers: ThumbByteReaders, item: BaseFileItem, signal: AbortSignal): Promise<ThumbGenerationResult> {
+	// A verdict kept since the category was read (an upload's local head, an open) spares the read.
+	if (needsContentSniff(item) === "transportStream") {
+		let head: Uint8Array
+
+		try {
+			head = await readFileRange(readers, item, 0, Math.min(Number(item.data.size), TS_SNIFF_BYTES), signal)
+		} catch (e) {
+			if (!signal.aborted) {
+				log.warn("thumb-generators", "transportStreamThumb: head read failed", item.data.uuid, e)
+			}
+
+			return { type: "failed" }
+		}
+
+		recordTransportStreamHead(item, head, readers.access)
+	}
+
+	return thumbnailCategory(item) === "video" ? await videoThumbOf(readers, item, signal) : { type: "unavailable", reason: "unsupported" }
+}
+
 // An EPS file's preview picture, read by range: a DOS EPS's TIFF section (within the size the SDK's from-file path
 // decodes whole) handed to the SDK, an EPSI preview decoded in the raster decode pool straight to the tile's size. One
 // with neither has none: its PostScript is never run.
@@ -1439,6 +1492,7 @@ export const generatePsdThumb: ThumbGenerator = (item, signal) => psdThumb(DRIVE
 export const generateIllustratorThumb: ThumbGenerator = (item, signal) => illustratorThumb(DRIVE_THUMB_READERS, item, signal)
 export const generateEpsThumb: ThumbGenerator = (item, signal) => epsThumb(DRIVE_THUMB_READERS, item, signal)
 export const generatePdfThumb: ThumbGenerator = (item, signal) => pdfThumb(DRIVE_THUMB_READERS, item, signal)
+export const generateTransportStreamThumb: ThumbGenerator = (item, signal) => transportStreamThumb(DRIVE_THUMB_READERS, item, signal)
 
 // The file as the byte layer reads it through `readers`' client.
 function fileOrigin(readers: ThumbByteReaders, item: BaseFileItem): ByteOrigin {
@@ -1458,7 +1512,8 @@ export function thumbGeneratorsWith(readers: ThumbByteReaders): ReadonlyMap<Thum
 		["raster", (item, signal) => rasterThumb(readers, item, signal)],
 		["psd", (item, signal) => psdThumb(readers, item, signal)],
 		["illustrator", (item, signal) => illustratorThumb(readers, item, signal)],
-		["eps", (item, signal) => epsThumb(readers, item, signal)]
+		["eps", (item, signal) => epsThumb(readers, item, signal)],
+		["transportStream", (item, signal) => transportStreamThumb(readers, item, signal)]
 	])
 }
 
@@ -1476,3 +1531,4 @@ registerThumbGenerator("raster", generateRasterThumb)
 registerThumbGenerator("psd", generatePsdThumb)
 registerThumbGenerator("illustrator", generateIllustratorThumb)
 registerThumbGenerator("eps", generateEpsThumb)
+registerThumbGenerator("transportStream", generateTransportStreamThumb)

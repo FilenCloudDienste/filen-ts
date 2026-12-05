@@ -166,8 +166,9 @@ describe("previewType — extension category map", () => {
 		expect(previewType(fileNamed("talk.webm", { mime: "video/webm" }))).toBe("video")
 	})
 
-	it("never asks about a small .ts or a declaration file", () => {
-		expect(needsContentSniff(fileNamed("index.ts", { size: 4_000n }))).toBeNull()
+	it("never asks about a .ts too small for three packets or a declaration file", () => {
+		expect(needsContentSniff(fileNamed("index.ts", { size: 563n }))).toBeNull()
+		expect(needsContentSniff(fileNamed("index.ts", { size: 564n }))).toBe("transportStream")
 		expect(needsContentSniff(fileNamed("lib.d.ts", { size: 4_000_000n }))).toBeNull()
 		expect(needsContentSniff(fileNamed("clip.mts", { size: 4_000_000n }))).toBe("transportStream")
 	})

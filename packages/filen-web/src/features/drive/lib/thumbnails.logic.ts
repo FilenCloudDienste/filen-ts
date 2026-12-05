@@ -11,7 +11,9 @@ import { itemTypeExtension, needsContentSniff, previewType, videoContainerOf } f
 // resource, a JPEG), read by range and handed to the SDK. "illustrator" is an `.ai` no read has settled yet: its head
 // read tells whether a PDF is inside, whose first page is its thumbnail.
 // "eps" is an EPS file's preview picture: its TIFF section handed to the SDK, or its EPSI preview decoded in the pool.
-export type ThumbnailCategory = "sdk" | "video" | "pdf" | "svg" | "raster" | "psd" | "illustrator" | "eps" | "none"
+// "transportStream" is a `.ts`/`.mts` no read has settled yet: its head read tells whether it is a transport stream,
+// whose frame is its thumbnail.
+export type ThumbnailCategory = "sdk" | "video" | "pdf" | "svg" | "raster" | "psd" | "illustrator" | "eps" | "transportStream" | "none"
 
 // The thumbnail's width bound, shared by every producer — one target keeps every cached .thumb file
 // roughly the same size. The video and pdf generators use it for both dimensions (a square fit), the
@@ -179,8 +181,14 @@ export function thumbnailCategory(item: DriveItem, verdict?: FileVerdict): Thumb
 		return "eps"
 	}
 
-	if (needsContentSniff(item, verdict) === "pdfCompatible") {
+	const sniff = needsContentSniff(item, verdict)
+
+	if (sniff === "pdfCompatible") {
 		return "illustrator"
+	}
+
+	if (sniff === "transportStream") {
+		return "transportStream"
 	}
 
 	return base.data.canMakeThumbnail ? "sdk" : "none"

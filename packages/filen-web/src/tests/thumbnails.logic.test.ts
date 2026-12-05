@@ -129,6 +129,15 @@ describe("thumbnailCategory", () => {
 		expect(thumbnailCategory(fileNamed("logo.ai", { canMakeThumbnail: false }), "notPdfCompatible")).toBe("none")
 	})
 
+	it("routes an unread .ts that may be a transport stream to its head read, and nothing else", () => {
+		expect(thumbnailCategory(fileNamed("clip.ts", { canMakeThumbnail: false, size: 564n }))).toBe("transportStream")
+		expect(thumbnailCategory(fileNamed("clip.mts", { canMakeThumbnail: false, size: BIG }))).toBe("transportStream")
+		expect(thumbnailCategory(fileNamed("index.ts", { canMakeThumbnail: false, size: 563n }))).toBe("none")
+		expect(thumbnailCategory(fileNamed("lib.d.ts", { canMakeThumbnail: false, size: BIG }))).toBe("none")
+		expect(thumbnailCategory(fileNamed("server.ts", { canMakeThumbnail: false, size: BIG }), "notTransportStream")).toBe("none")
+		expect(thumbnailCategory(fileNamed("notes.txt", { canMakeThumbnail: false, size: BIG }))).toBe("none")
+	})
+
 	it("routes an EPS file to its preview picture", () => {
 		expect(thumbnailCategory(fileNamed("figure.eps", { canMakeThumbnail: false }))).toBe("eps")
 		expect(thumbnailCategory(fileNamed("figure.epsf", { canMakeThumbnail: true }))).toBe("eps")

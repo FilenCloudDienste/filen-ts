@@ -117,7 +117,7 @@ describe("isPhotoCandidate", () => {
 	it("keeps photos and what a content verdict could still make one, without reading any verdict", () => {
 		expect(isPhotoCandidate(fileNamed("beach.jpg"))).toBe(true)
 		expect(isPhotoCandidate(fileNamed("clip.ts", big))).toBe(true)
-		expect(isPhotoCandidate(fileNamed("index.ts"))).toBe(false)
+		expect(isPhotoCandidate(fileNamed("index.ts", { size: 500n }))).toBe(false)
 		expect(isPhotoCandidate(fileNamed("lib.d.ts", big))).toBe(false)
 		expect(isPhotoCandidate(fileNamed("notes.txt", big))).toBe(false)
 		expect(isPhotoCandidate(fileNamed("camera.mts", big))).toBe(true)

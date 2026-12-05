@@ -664,7 +664,7 @@ describe("content verdicts", () => {
 
 	it("marks a .ts large enough to be a stream, without a verdict, as unchecked", () => {
 		expect(isUncheckedTransportStream("capture.ts", null, 2 * MIB, null)).toBe(true)
-		expect(isUncheckedTransportStream("main.ts", null, 1024, null)).toBe(false)
+		expect(isUncheckedTransportStream("main.ts", null, 400, null)).toBe(false)
 		expect(isUncheckedTransportStream("lib.d.ts", null, 2 * MIB, null)).toBe(false)
 		expect(isUncheckedTransportStream("capture.ts", null, 2 * MIB, "notTransportStream")).toBe(false)
 		expect(isUncheckedTransportStream("clip.mp4", null, 2 * MIB, null)).toBe(false)

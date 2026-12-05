@@ -5,7 +5,7 @@
 // JS `\b` only knows ASCII word characters even under /u, so token edges are lookarounds on \p{L}\p{N}. Underscores
 // count as separators: file names use them in place of spaces.
 
-import { MIN_TRANSPORT_STREAM_BYTES, mayBeTransportStream } from "./transportStream"
+import { MIN_LIBRARY_TRANSPORT_STREAM_BYTES, mayBeTransportStream } from "./transportStream"
 import type { ProbeContainer } from "./probeTypes"
 
 export type VideoFileKind = "video" | "unsupportedVideo" | "subtitle" | "image" | "nfo" | "edl"
@@ -110,7 +110,10 @@ export function videoFileKind(extension: string, size: number, lowerStem: string
 		return null
 	}
 
-	if (TRANSPORT_STREAM_EXTENSIONS.has(extension) && (notTransportStream || !mayBeTransportStream(size, lowerStem))) {
+	if (
+		TRANSPORT_STREAM_EXTENSIONS.has(extension) &&
+		(notTransportStream || !mayBeTransportStream(size, lowerStem, MIN_LIBRARY_TRANSPORT_STREAM_BYTES))
+	) {
 		return null
 	}
 
@@ -121,7 +124,7 @@ export function videoFileKind(extension: string, size: number, lowerStem: string
 // change of this that what it kept may no longer be what it would keep.
 export const VIDEO_FILE_KINDS_SIGNATURE = [
 	...[...FILE_KINDS].map(([extension, kind]) => `${extension}=${kind}`),
-	`ts,mts>=${String(MIN_TRANSPORT_STREAM_BYTES)}`
+	`ts,mts>=${String(MIN_LIBRARY_TRANSPORT_STREAM_BYTES)}`
 ].join(",")
 
 // Index of the extension dot, or -1. A leading dot is a hidden name, not an extension.

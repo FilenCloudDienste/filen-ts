@@ -124,10 +124,11 @@ vi.mock("@/lib/nativeImageSupport", () => ({ supportsNativeImage: supportsNative
 vi.mock("@/features/drive/lib/thumbRaster", () => ({ thumbnailRaster: thumbnailRasterMock }))
 
 import { linkThumbnailSource } from "@/features/publicLinks/lib/thumbnails"
+import { fileKindVerdict } from "@/features/drive/lib/fileKindVerdicts"
 
 const LINK_THUMBNAIL_SOURCE = linkThumbnailSource("scope")
 
-const CATEGORIES: ThumbGeneratorCategory[] = ["sdk", "video", "pdf", "svg", "raster", "psd", "illustrator", "eps"]
+const CATEGORIES: ThumbGeneratorCategory[] = ["sdk", "video", "pdf", "svg", "raster", "psd", "illustrator", "eps", "transportStream"]
 
 let counter = 0
 
@@ -296,6 +297,17 @@ describe("linkThumbnailSource", () => {
 		})
 		expect(runContentSniffMock.mock.calls[0]?.[1]).toMatchObject({ kind: "linkedFile" })
 		expect(runContentSniffMock.mock.calls[0]?.[3]).toMatchObject({ access: "anon", scope: "anon:scope" })
+		expectNoSessionRead()
+	})
+
+	it("reads a .ts head through the public-link client and keeps its verdict", async () => {
+		const item = fileItem("server.ts", "video/mp2t", 40_000)
+
+		serveRanges(new TextEncoder().encode("export const x = 1\n".repeat(2_000)))
+
+		await expect(generator("transportStream")(item, live())).resolves.toEqual({ type: "unavailable", reason: "unsupported" })
+		expect(sdk.readLinkedFileBytesRangeAnon).toHaveBeenCalledOnce()
+		expect(fileKindVerdict(item.data.uuid)).toBe("notTransportStream")
 		expectNoSessionRead()
 	})
 

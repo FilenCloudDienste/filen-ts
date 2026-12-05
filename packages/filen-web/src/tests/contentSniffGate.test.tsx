@@ -54,7 +54,7 @@ afterEach(() => {
 
 describe("ContentSniffGate on a .ts", () => {
 	it("renders a file that cannot be a transport stream at once, probing nothing", () => {
-		renderGate("index.ts", 4_000n, "a1000000-0000-0000-0000-000000000000")
+		renderGate("index.ts", 500n, "a1000000-0000-0000-0000-000000000000")
 
 		expect(screen.getByText("viewer:code")).toBeTruthy()
 		expect(probe.probeTransportStream).not.toHaveBeenCalled()
@@ -71,6 +71,16 @@ describe("ContentSniffGate on a .ts", () => {
 		})
 		expect(probe.probeTransportStream).toHaveBeenCalledOnce()
 		expect(saved).toContain("a2000000-0000-0000-0000-000000000000")
+	})
+
+	it("probes a small .ts that holds three packets", async () => {
+		probe.probeTransportStream.mockResolvedValue(true)
+		renderGate("clip.ts", 64_000n, "a8000000-0000-0000-0000-000000000000")
+
+		await waitFor(() => {
+			expect(screen.getByText("viewer:video")).toBeTruthy()
+		})
+		expect(probe.probeTransportStream).toHaveBeenCalledOnce()
 	})
 
 	// A shared browser's next signed-in user must not inherit what an anonymous visit read.
