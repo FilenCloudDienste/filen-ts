@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import os from "node:os"
 import path from "node:path"
 import { assertDisposableMachine } from "./e2e/context.ts"
-import { asarVersion, fail, powershellText, processTable, psQuote, run, runBounded } from "./support.ts"
+import { asarVersion, errorMessage, fail, powershellText, processTable, psQuote, run, runBounded } from "./support.ts"
 
 // One install format on the runner it is tested on: how a user installs it, where its files and userData land, how
 // it is launched and how its running main process is found. Names and locations are the frozen 3.x ones,
@@ -292,6 +292,27 @@ function windows(arch: Arch): Target {
 			})
 	const mainProcesses = async (): Promise<AppProcess[]> =>
 		windowsMainProcesses(await powershellText("Filen.exe processes", WINDOWS_MAIN_PROCESS_QUERY))
+	// Right after the uninstall another process (a scanner, the indexer) may still hold a handle in the install: rmSync
+	// retries EPERM and EBUSY for up to ~27 s. Past that, what is left and every process naming the install are logged.
+	const removeInstallDir = async (): Promise<void> => {
+		try {
+			rmSync(installDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+		} catch (error) {
+			const left = await powershellText(
+				"what is left of the install",
+				`Get-ChildItem -LiteralPath ${psQuote(installDir)} -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 50 | ForEach-Object { "$($_.Attributes) $($_.FullName)" }`
+			).catch((listError: unknown) => errorMessage(listError))
+			const holders = await powershellText(
+				"processes naming the install",
+				`Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf(${psQuote(installDir)}, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { "$($_.ProcessId) $($_.Name) $($_.CommandLine)" }`
+			).catch((listError: unknown) => errorMessage(listError))
+
+			console.log(`left in ${installDir}:\n${left === "" ? "(nothing)" : left}`)
+			console.log(`processes naming it:\n${holders === "" ? "(none)" : holders}`)
+
+			throw error
+		}
+	}
 
 	return {
 		platform: "win",
@@ -352,9 +373,9 @@ function windows(arch: Arch): Target {
 				console.log(`msiexec /x ${product}: exit ${String(status)}`)
 			}
 
+			await removeInstallDir()
 			// All of <appData>/@filen, as on macOS and Linux: N leaves 3.0.47's network-drive, s3 and webdav directories.
 			remove(
-				installDir,
 				path.join(appData, "@filen"),
 				path.join(localAppData, "@filendesktop-updater"),
 				path.join(localAppData, "@filen", "desktop-updater")
