@@ -76,4 +76,30 @@ describe("the production Worker", () => {
 		expect(response.status).toBe(503)
 		expect(fetch).not.toHaveBeenCalled()
 	})
+
+	it("serves the native apps' password autofill association as JSON", async () => {
+		const { env: bindings, fetch } = env()
+
+		for (const [path, expected] of [
+			["/.well-known/apple-app-site-association", { webcredentials: { apps: ["7YTW5D2K7P.io.filen.app"] } }],
+			[
+				"/.well-known/assetlinks.json",
+				[
+					{
+						relation: ["delegate_permission/common.get_login_creds"],
+						target: { namespace: "android_app", package_name: "io.filen.app" }
+					}
+				]
+			]
+		] as const) {
+			const response = await worker.fetch(new Request(`https://app.example${path}`, { headers: { Accept: "*/*" } }), bindings)
+
+			expect(response.status).toBe(200)
+			expect(response.headers.get("Content-Type")).toBe("application/json")
+			expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600")
+			expect(await response.json()).toMatchObject(expected)
+		}
+
+		expect(fetch).not.toHaveBeenCalled()
+	})
 })

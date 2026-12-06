@@ -27,6 +27,15 @@ function brokenDownload(): Response {
 	return new Response(readable, { status: 503, headers: { "Cache-Control": "no-store" } })
 }
 
+// The password autofill association the native apps declare for this host (webcredentials only, never applinks:
+// a link must keep opening here). Byte for byte what the host served before this deployment; the Apple team and
+// Android package are the mobile app's (filen-mobile src/lib/appIdentity.ts), the fingerprint its release signing key.
+const WELL_KNOWN: Readonly<Record<string, string>> = {
+	"/.well-known/apple-app-site-association": '{"webcredentials":{"apps":["7YTW5D2K7P.io.filen.app"]}}',
+	"/.well-known/assetlinks.json":
+		'[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app","package_name":"io.filen.app","sha256_cert_fingerprints":["2C:90:DF:59:1A:39:E0:8A:AD:E9:4F:72:80:D1:92:D3:34:47:F0:1E:1E:12:75:19:82:B8:AE:C3:F9:0F:AD:AB"]}}]'
+}
+
 // A navigation, by its Sec-Fetch-Mode; a browser that sends none (Safari before 16.4) by asking for HTML.
 function isPageLoad(request: Request): boolean {
 	if (request.method !== "GET" && request.method !== "HEAD") {
@@ -40,8 +49,18 @@ function isPageLoad(request: Request): boolean {
 
 export default {
 	fetch(request: Request, env: Env): Promise<Response> | Response {
-		if (new URL(request.url).pathname.startsWith("/sw/")) {
+		const { pathname } = new URL(request.url)
+
+		if (pathname.startsWith("/sw/")) {
 			return brokenDownload()
+		}
+
+		const wellKnown = WELL_KNOWN[pathname]
+
+		if (wellKnown !== undefined && (request.method === "GET" || request.method === "HEAD")) {
+			return new Response(request.method === "HEAD" ? null : wellKnown, {
+				headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }
+			})
 		}
 
 		// "/" resolves to index.html, and _headers still applies because the asset binding answers it.

@@ -253,7 +253,8 @@ const PREVIEW_FILE_HEADERS = Object.fromEntries(Object.entries(DEV_HEADERS).filt
 export default defineConfig(({ mode }) => ({
 	plugins: [
 		responseHeaders(previewHeaderSet(mode)),
-		deployHeaders(previewHeaderSet(mode)),
+		// HTTPS only, as the host announced before this deployment (preview runs over plain http, where it means nothing).
+		deployHeaders({ ...previewHeaderSet(mode), "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload" }),
 		arkTypeJitless(),
 		latin1Output(),
 		tanstackRouter({ target: "react", autoCodeSplitting: false }),
