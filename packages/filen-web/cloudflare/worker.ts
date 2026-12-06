@@ -1,9 +1,9 @@
-// Runs only when no static asset matches (assets are served first) and the request is not a navigation:
-// with `assets_navigation_prefers_asset_serving` (on by default since the 2025-04-01 compatibility date)
-// a navigation gets the single-page-application fallback without invoking this script. So what reaches
-// here is a subresource miss — typically an open tab from before a deploy asking for a worker file the
-// new build no longer has. It must get a real 404: the index.html fallback would come back as a 200 under
-// /assets/*, where _headers marks responses immutable, and the browser would keep that HTML for a year.
+// Runs only when no static asset matches (wrangler.jsonc's not_found_handling is "none"), and first for /sw/*. A
+// run_worker_first list turns off Cloudflare's own navigation detection, under which the single-page fallback answered
+// every miss with index.html; so the fallback is decided here. A page load (an app route such as /drive/...) gets
+// index.html; any other miss gets a real 404 — typically an open tab from before a deploy asking for a worker file the
+// new build no longer has, where index.html would come back as a 200 under /assets/*, which _headers marks immutable,
+// and the browser would keep that HTML for a year.
 // A Workers runtime global: a stream whose response declares exactly this many bytes.
 declare const FixedLengthStream: new (expectedLength: number) => TransformStream<Uint8Array, Uint8Array>
 
@@ -27,21 +27,26 @@ function brokenDownload(): Response {
 	return new Response(readable, { status: 503, headers: { "Cache-Control": "no-store" } })
 }
 
+// A navigation, by its Sec-Fetch-Mode; a browser that sends none (Safari before 16.4) by asking for HTML.
+function isPageLoad(request: Request): boolean {
+	if (request.method !== "GET" && request.method !== "HEAD") {
+		return false
+	}
+
+	const mode = request.headers.get("Sec-Fetch-Mode")
+
+	return mode === null ? (request.headers.get("Accept") ?? "").includes("text/html") : mode === "navigate"
+}
+
 export default {
 	fetch(request: Request, env: Env): Promise<Response> | Response {
 		if (new URL(request.url).pathname.startsWith("/sw/")) {
 			return brokenDownload()
 		}
 
-		// A browser that sends no Sec-Fetch-Mode (Safari before 16.4) lands here for every deep link, so
-		// the fallback is repeated for what looks like a page load. "/" resolves to index.html, and
-		// _headers still applies because the asset binding answers it.
-		if (
-			request.method === "GET" &&
-			!request.headers.has("Sec-Fetch-Mode") &&
-			(request.headers.get("Accept") ?? "").includes("text/html")
-		) {
-			return env.ASSETS.fetch(new Request(new URL("/", request.url), { headers: request.headers }))
+		// "/" resolves to index.html, and _headers still applies because the asset binding answers it.
+		if (isPageLoad(request)) {
+			return env.ASSETS.fetch(new Request(new URL("/", request.url), { method: request.method, headers: request.headers }))
 		}
 
 		return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } })
