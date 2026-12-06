@@ -1,0 +1,10 @@
+// The www.app.filen.io redirect (cloudflare/wwwRedirect.ts), deployed by the web release beside the app's Worker. Its
+// custom domain is attached in the dashboard: the deploy token may edit Workers only.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "filen-web-www",
+	"main": "cloudflare/wwwRedirect.ts",
+	"compatibility_date": "2026-09-30",
+	"workers_dev": false,
+	"preview_urls": false
+}
