@@ -9,6 +9,11 @@ const UUID = "11111111-2222-4333-8444-555555555555"
 // A realistic 32-char plaintext key → 64 hex chars, comfortably above the route's min-fragment floor.
 const KEY_PLAINTEXT = "0123456789abcdef0123456789abcdef"
 const KEY_HEX = Buffer.from(KEY_PLAINTEXT, "utf-8").toString("hex")
+// A 64-char key → 128 hex chars.
+const KEY_PLAINTEXT_V3 = KEY_PLAINTEXT.repeat(2)
+const KEY_HEX_V3 = Buffer.from(KEY_PLAINTEXT_V3, "utf-8").toString("hex")
+// A raw key from an older link: the old generator's alphabet, [A-Za-z0-9_-].
+const KEY_RAW = "AbCdEfGhIjKlMnOpQrStUvWxYz01-_45"
 
 // Format-recognition cases (new/legacy eras, rejections) live in @filen/shared's
 // src/tests/publicLink.test.ts. This file keeps what stays web-local: building links (checked against
@@ -96,5 +101,44 @@ describe("inspectRouteLink — tells a bad link from a cut-off one", () => {
 
 	it("reports a truncated key as incomplete", () => {
 		expect(inspectRouteLink(UUID, `#${KEY_HEX.slice(0, 8)}`)).toEqual({ status: "incomplete" })
+	})
+})
+
+describe("inspectRouteLink — every key format", () => {
+	it.each([
+		["a 64-hex key", KEY_HEX, KEY_PLAINTEXT],
+		["an upper-case 64-hex key", KEY_HEX.toUpperCase(), KEY_PLAINTEXT],
+		["a 128-hex key", KEY_HEX_V3, KEY_PLAINTEXT_V3],
+		["a raw 32-char key", KEY_RAW, KEY_RAW]
+	])("resolves %s, in a fragment or after %%23 in the path", (_name, fragment, key) => {
+		expect(inspectRouteLink(UUID, `#${fragment}`)).toEqual({ status: "ok", uuid: UUID, key })
+		expect(inspectRouteLink(`${UUID}%23${fragment}`, "")).toEqual({ status: "ok", uuid: UUID, key })
+	})
+
+	it.each([".", ",", ";", ":", "!", ")", "/", ").", "..."])("strips an autolinker's trailing %s", punctuation => {
+		expect(inspectRouteLink(UUID, `#${KEY_HEX}${punctuation}`)).toEqual({ status: "ok", uuid: UUID, key: KEY_PLAINTEXT })
+		expect(inspectRouteLink(UUID, `#${KEY_HEX_V3}${punctuation}`)).toEqual({ status: "ok", uuid: UUID, key: KEY_PLAINTEXT_V3 })
+		expect(inspectRouteLink(UUID, `#${KEY_RAW}${punctuation}`)).toEqual({ status: "ok", uuid: UUID, key: KEY_RAW })
+		expect(inspectRouteLink(`${UUID}%23${KEY_HEX}${punctuation}`, "")).toEqual({ status: "ok", uuid: UUID, key: KEY_PLAINTEXT })
+		// A keyless link whose punctuation landed on the uuid.
+		expect(inspectRouteLink(`${UUID}${punctuation}`, "")).toEqual({ status: "incomplete" })
+	})
+
+	it("reports only punctuation after the # as incomplete", () => {
+		expect(inspectRouteLink(UUID, "#.")).toEqual({ status: "incomplete" })
+		expect(inspectRouteLink(UUID, "#/")).toEqual({ status: "incomplete" })
+	})
+
+	it.each([
+		["cut to an even length", KEY_HEX.slice(0, 40)],
+		["cut to an odd length", KEY_HEX.slice(0, 63)],
+		["a 64-hex key one byte short", KEY_HEX.slice(0, 62)],
+		["a 128-hex key cut short", KEY_HEX_V3.slice(0, 100)],
+		["a 128-hex key one char short", KEY_HEX_V3.slice(0, 127)],
+		["between the two hex lengths", `${KEY_HEX}abcd`],
+		["a raw key cut short", KEY_RAW.slice(0, 20)],
+		["a raw key cut short, then punctuation", `${KEY_RAW.slice(0, 20)}.`]
+	])("reports a hex or raw key %s as incomplete", (_name, fragment) => {
+		expect(inspectRouteLink(UUID, `#${fragment}`)).toEqual({ status: "incomplete" })
 	})
 })

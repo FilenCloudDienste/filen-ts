@@ -3,6 +3,7 @@ import { isContactsSectionFilter } from "@/features/contacts/components/contacts
 import { syncTab } from "@/features/sync/lib/syncTabs"
 import { parsePlanId } from "@/features/settings/lib/billingLinks"
 import { resetTokenFromHash } from "@/features/auth/lib/resetToken.logic"
+import { stripTrailingLinkPunctuation } from "@/features/publicLinks/lib/format.logic"
 
 // Every URL an earlier form of this app handed out, rewritten to where it lives now. main.tsx applies the result with
 // history.replaceState before the router is created, so the router, its guards and a signed-out visit's return
@@ -34,8 +35,10 @@ const PAIR_ID_RE = /^(?:0|[1-9]\d{0,19})$/
 const LINK_KEY_RE = /^[\x21\x22\x24-\x3e\x40-\x5b\x5d-\x7e]{1,1024}$/
 // The previous app's public links: #/d/<uuid>%23<key> (or a literal "#" before the key), optionally followed by
 // ?embed=…&theme=…&hidePreview=… display options, which have no equivalent and are dropped. Its letters are the other
-// way round: "d" was a file, "f" a directory.
-const LEGACY_PUBLIC_LINK_RE = new RegExp(`^#/([df])/(${UUID_SUB})(?:%23|#)([^?]*)(?:\\?.*)?$`, "i")
+// way round: "d" was a file, "f" a directory. The tail after the uuid is the separator and key, or nothing for a link
+// cut off before its key.
+const LEGACY_PUBLIC_LINK_RE = new RegExp(`^#/([df])/(${UUID_SUB})([^?]*)(?:\\?.*)?$`, "i")
+const LINK_KEY_SEPARATOR_RE = /^(?:%23|#)/
 
 const CONTACTS_TABS: Readonly<Record<string, string>> = {
 	all: "all",
@@ -194,14 +197,30 @@ function legacyHashTarget(hash: string): string | null {
 	const link = LEGACY_PUBLIC_LINK_RE.exec(hash)
 
 	if (link !== null) {
-		const [, letter, uuid, key] = link
+		const [, letter, uuid, tail] = link
 
-		if (letter === undefined || uuid === undefined || key === undefined || !LINK_KEY_RE.test(key)) {
+		if (letter === undefined || uuid === undefined || tail === undefined) {
 			return null
 		}
 
+		const path = `/${letter.toLowerCase() === "d" ? "f" : "d"}/${uuid.toLowerCase()}`
+		// Trailing punctuation is an autolinker's, never part of a key.
+		const trimmed = stripTrailingLinkPunctuation(tail)
+		const separator = LINK_KEY_SEPARATOR_RE.exec(trimmed)?.[0]
+
+		if (trimmed.length > 0 && separator === undefined) {
+			return null
+		}
+
+		const key = trimmed.slice(separator?.length ?? 0)
+
+		// No key: the link page reports the link as incomplete.
+		if (key.length === 0) {
+			return path
+		}
+
 		// The key stays in the fragment, byte for byte; the link page decodes it.
-		return `/${letter.toLowerCase() === "d" ? "f" : "d"}/${uuid.toLowerCase()}#${key}`
+		return LINK_KEY_RE.test(key) ? `${path}#${key}` : null
 	}
 
 	const route = hash.slice(2)

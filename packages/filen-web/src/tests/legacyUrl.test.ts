@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { legacyUrlTarget } from "@/lib/legacyUrl.logic"
+import { inspectRouteLink } from "@/features/publicLinks/lib/format.logic"
 
 // Every URL an earlier form of the app handed out, against where it opens now (docs/web-routes-audit.md, Part C).
 // `fragment` is what stays after "#" in the new URL: only ever a public link's key or a reset token.
@@ -9,6 +10,8 @@ const UUID_B = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 const UUID_C = "cccccccc-dddd-4eee-8fff-000000000000"
 const KEY_HEX = "3031323334353637383961626364656630313233343536373839616263646566"
 const KEY_RAW = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+// A 64-char key, hex-encoded.
+const KEY_HEX_V3 = KEY_HEX.repeat(2)
 const TOKEN = "f3a9c1d2e4b5a6c7d8e9f0a1b2c3d4e5"
 
 function hashTarget(hash: string): string | null {
@@ -52,6 +55,22 @@ const HASH_ROWS: readonly Row[] = [
 	{ audit: "A8", old: `#/f/${UUID}%23${KEY_HEX}`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
 	{ audit: "A8", old: `#/F/${UUID.toUpperCase()}%23${KEY_RAW}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
 	{ audit: "A9", old: `#/f/${UUID}#${KEY_HEX}?embed=true&theme=light`, target: `/d/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+	{ audit: "A6", old: `#/d/${UUID}%23${KEY_HEX_V3}`, target: `/f/${UUID}#${KEY_HEX_V3}`, fragment: KEY_HEX_V3 },
+	{ audit: "A6", old: `#/d/${UUID}%23${KEY_RAW}`, target: `/f/${UUID}#${KEY_RAW}`, fragment: KEY_RAW },
+	// Keyless: the link page reports it as incomplete.
+	{ audit: "A6 keyless", old: `#/d/${UUID}`, target: `/f/${UUID}` },
+	{ audit: "A6 keyless", old: `#/d/${UUID}/`, target: `/f/${UUID}` },
+	{ audit: "A6 keyless", old: `#/d/${UUID}%23`, target: `/f/${UUID}` },
+	{ audit: "A6 keyless", old: `#/d/${UUID}#`, target: `/f/${UUID}` },
+	{ audit: "A6 keyless", old: `#/d/${UUID}%23?embed=true`, target: `/f/${UUID}` },
+	{ audit: "A8 keyless", old: `#/f/${UUID}`, target: `/d/${UUID}` },
+	{ audit: "A8 keyless", old: `#/f/${UUID}/`, target: `/d/${UUID}` },
+	{ audit: "A8 keyless", old: `#/f/${UUID}.`, target: `/d/${UUID}` },
+	// An autolinker's trailing punctuation.
+	...[".", ",", ";", ":", "!", ")", "/", ").", "..."].flatMap(punctuation => [
+		{ audit: "A6 punctuation", old: `#/d/${UUID}%23${KEY_HEX}${punctuation}`, target: `/f/${UUID}#${KEY_HEX}`, fragment: KEY_HEX },
+		{ audit: "A8 punctuation", old: `#/f/${UUID}#${KEY_RAW}${punctuation}`, target: `/d/${UUID}#${KEY_RAW}`, fragment: KEY_RAW }
+	]),
 	{ audit: "A10", old: "#/drive", target: "/drive" },
 	{ audit: "A10", old: `#/drive/${UUID}`, target: "/drive" },
 	{ audit: "A10", old: `#/drive/${UUID}/${UUID_B}/${UUID_C}`, target: `/drive/${UUID_B}/${UUID_C}` },
@@ -218,11 +237,11 @@ describe("legacyUrlTarget: hostile and unknown input loads unchanged", () => {
 		"#/syncs/12",
 		"#/terminal/x",
 		"#/login/x",
-		// Public links without a usable key.
-		`#/d/${UUID}`,
-		`#/d/${UUID}%23`,
-		`#/d/${UUID}%23?embed=true`,
+		// Public links with an unusable key or tail.
 		`#/d/${UUID}%23key with space`,
+		`#/d/${UUID}x%23${KEY_HEX}`,
+		`#/d/${UUID}/extra`,
+		`#/d/${UUID}.%23${KEY_HEX}`,
 		"#/d/not-a-uuid%23abcdef0123456789",
 		// Reset links without a usable token.
 		"#/reset/",
@@ -258,5 +277,27 @@ describe("legacyUrlTarget: hostile and unknown input loads unchanged", () => {
 
 		expect(hashTarget(`#/reset/${token}`)).toBe(`/reset#${token}`)
 		expect(hashTarget(`#/reset/${token}?utm=x`)).toBe(`/reset#${token}`)
+	})
+})
+
+describe("legacyUrlTarget: an old public link opens the link page in the right state", () => {
+	function inspect(old: string): ReturnType<typeof inspectRouteLink> {
+		const url = new URL(hashTarget(old) ?? "", "https://app.invalid")
+		const uuid = url.pathname.split("/")[2] ?? ""
+
+		return inspectRouteLink(uuid, url.hash)
+	}
+
+	it.each([
+		[`#/d/${UUID}%23${KEY_HEX}`, "0123456789abcdef0123456789abcdef"],
+		[`#/d/${UUID}%23${KEY_HEX_V3}`, "0123456789abcdef".repeat(4)],
+		[`#/f/${UUID}#${KEY_RAW}`, KEY_RAW],
+		[`#/f/${UUID}%23${KEY_HEX}).`, "0123456789abcdef0123456789abcdef"]
+	])("%s resolves", (old, key) => {
+		expect(inspect(old)).toEqual({ status: "ok", uuid: UUID, key })
+	})
+
+	it.each([`#/d/${UUID}`, `#/f/${UUID}/`, `#/d/${UUID}%23`, `#/d/${UUID}%23${KEY_HEX.slice(0, 40)}`])("%s is incomplete", old => {
+		expect(inspect(old)).toEqual({ status: "incomplete" })
 	})
 })

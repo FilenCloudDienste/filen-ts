@@ -37,28 +37,39 @@ export function buildPublicLinkUrl(kind: PublicLinkKind, uuid: string, keyPlain:
 	return `${origin}${path}${uuid}#${Buffer.from(keyPlain, "utf-8").toString("hex")}`
 }
 
-// A too-short fragment is rejected outright ("key invalid or expired" — a real key is 64 hex chars,
-// or a 32-char legacy raw key). Comfortably below both, well above any accidental short garbage.
-const MIN_KEY_FRAGMENT_LENGTH = 16
-
 function stripLeadingHash(fragment: string): string {
 	return fragment.startsWith("#") ? fragment.slice(1) : fragment
 }
 
-// Decodes the key carried in a route's URL fragment to the SDK's plaintext key. Lenient (unlike the
-// chat recognizer): an even-length all-hex fragment is this app's own hex-encoded key and is decoded;
-// anything else is taken verbatim as an already-plaintext key (a legacy link redirected in with a raw
-// key). Returns null for an empty / too-short fragment — the route's "key too short" invalid trigger.
-function decodeLinkKeyFragment(fragment: string): string | null {
-	const trimmed = stripLeadingHash(fragment)
+// What a chat or mail autolinker can pull in after a link. No key alphabet holds any of it: hex, and the raw keys'
+// [A-Za-z0-9_-].
+const TRAILING_LINK_PUNCTUATION = ".,;:!)/"
 
-	if (trimmed.length < MIN_KEY_FRAGMENT_LENGTH) {
-		return null
+export function stripTrailingLinkPunctuation(value: string): string {
+	let end = value.length
+
+	while (end > 0 && TRAILING_LINK_PUNCTUATION.includes(value.charAt(end - 1))) {
+		end--
 	}
 
-	const key = /^[0-9a-f]+$/i.test(trimmed) && trimmed.length % 2 === 0 ? decodeHexKey(trimmed) : trimmed
+	return end === value.length ? value : value.slice(0, end)
+}
 
-	return key === null || key.length === 0 ? null : key
+const HEX_RE = /^[0-9a-f]+$/i
+// A raw key from an older link, taken verbatim.
+const RAW_KEY_LENGTH = 32
+
+// Decodes the key carried in a route's URL fragment to the SDK's plaintext key: an all-hex fragment is a hex-encoded
+// 32- or 64-char key (64 or 128 hex chars), anything else a raw 32-char key. Any other length was cut short (line
+// wrapping, a partial copy), so it returns null and the route reports the link as incomplete.
+function decodeLinkKeyFragment(fragment: string): string | null {
+	const trimmed = stripTrailingLinkPunctuation(stripLeadingHash(fragment))
+
+	if (HEX_RE.test(trimmed)) {
+		return trimmed.length === 64 || trimmed.length === 128 ? decodeHexKey(trimmed) : null
+	}
+
+	return trimmed.length === RAW_KEY_LENGTH ? trimmed : null
 }
 
 export interface ResolvedRouteLink {
@@ -70,7 +81,7 @@ export interface ResolvedRouteLink {
 // the uuid + key are resolved here. The uuid comes from the path param; the key from the URL fragment
 // (window.location.hash) so it stays client-side. Defensive fallback for a hand-built link that put
 // the key in the PATH via %23 instead of a real fragment: split the param on the first %23/# and take
-// the tail as the key. A bad uuid is "invalid"; a missing, too-short or undecodable key is "incomplete"
+// the tail as the key. A bad uuid is "invalid"; a missing, cut-short or undecodable key is "incomplete"
 // (the link was cut off at or before the '#'), so the page can ask for the full link.
 export type RouteLinkResolution = ({ status: "ok" } & ResolvedRouteLink) | { status: "invalid" } | { status: "incomplete" }
 
@@ -87,6 +98,11 @@ export function inspectRouteLink(uuidParam: string, hash: string): RouteLinkReso
 			uuid = splitUuid
 			rawKey = splitKey
 		}
+	}
+
+	// Nothing follows the uuid, so an autolinker's trailing punctuation lands on it instead.
+	if (rawKey.length === 0) {
+		uuid = stripTrailingLinkPunctuation(uuid)
 	}
 
 	uuid = uuid.toLowerCase()
