@@ -1,6 +1,13 @@
 import { type SdkErrorKind } from "@/lib/sdk/errorKinds.gen"
 import type { MediaErrorKind } from "@/lib/media/mediaFailure"
-import type { DOWNLOAD_GONE, DOWNLOAD_NEEDS_RELOAD, DOWNLOAD_STALLED, DOWNLOAD_WORKER_UNAVAILABLE, NAME_TAKEN } from "@/lib/sdk/errors"
+import type {
+	DOWNLOAD_GONE,
+	DOWNLOAD_NEEDS_RELOAD,
+	DOWNLOAD_SAVE_FAILED,
+	DOWNLOAD_STALLED,
+	DOWNLOAD_WORKER_UNAVAILABLE,
+	NAME_TAKEN
+} from "@/lib/sdk/errors"
 
 // English source catalog — "errors" namespace, keyed by the SDK's finite `SdkErrorKind` taxonomy
 // (@/lib/sdk/errorKinds.gen, generated from @filen/sdk-rs's ErrorKind enum) so a lookup is
@@ -98,6 +105,8 @@ export const errors = {
 	DownloadStalled: "The download stopped responding. Please try again.",
 	/** Raised by the app (not the SDK) when the browser's background download helper is missing, did not answer or refused the download; shown on the download's row in transfers */
 	DownloadWorkerUnavailable: "The download couldn't start. Please try again.",
+	/** Raised by the app (not the SDK) when the browser couldn't write a download into the file the user picked in the save dialog (the file changed or was removed meanwhile, e.g. by a sync app, or the disk is full); shown on the download's row in transfers and wherever the download reports */
+	DownloadSaveFailed: "The file couldn't be saved to that location. Please try again or choose a different directory.",
 	/** Raised by the app from the server's answer when an item can't take a name because another item in that directory already has it (a move, rename or restore); shown wherever the operation reports */
 	NameTaken: "An item with this name already exists in that directory."
 } as const satisfies Partial<
@@ -108,7 +117,8 @@ export const errors = {
 		| typeof DOWNLOAD_NEEDS_RELOAD
 		| typeof DOWNLOAD_GONE
 		| typeof DOWNLOAD_STALLED
-		| typeof DOWNLOAD_WORKER_UNAVAILABLE,
+		| typeof DOWNLOAD_WORKER_UNAVAILABLE
+		| typeof DOWNLOAD_SAVE_FAILED,
 		string
 	>
 >

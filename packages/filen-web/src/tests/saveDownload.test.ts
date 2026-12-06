@@ -1,7 +1,7 @@
 import { buildJsClientConfig, DEFAULT_TRANSFER_PREFERENCES } from "@/features/settings/lib/transferConfig"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile, AnyItemWithContext } from "@filen/sdk-rs"
-import { type SwSaveTarget } from "@/features/drive/lib/saveDownload"
+import { type FsaSaveTarget, type SwSaveTarget } from "@/features/drive/lib/saveDownload"
 import {
 	SW_DOWNLOAD_PREFIX,
 	SW_ERROR_NO_CLIENT,
@@ -24,6 +24,7 @@ import {
 	asErrorDTO,
 	DOWNLOAD_GONE,
 	DOWNLOAD_NEEDS_RELOAD,
+	DOWNLOAD_SAVE_FAILED,
 	DOWNLOAD_STALLED,
 	DOWNLOAD_WORKER_UNAVAILABLE,
 	plainErrorDTO
@@ -37,12 +38,13 @@ import { errors } from "@/locales/en/errors"
 // tests dynamically re-import after vi.resetModules() instead of relying on a single static import
 // (same freshModule() pattern as lib/sw/register.test.ts). sdkApi is mocked module-wide up front;
 // vi.mock is hoisted above imports regardless of where it's written.
-const { toStringified, controllerIsCurrent } = vi.hoisted(() => ({
+const { toStringified, pauseTransfer, controllerIsCurrent } = vi.hoisted(() => ({
 	toStringified: vi.fn(),
+	pauseTransfer: vi.fn(),
 	controllerIsCurrent: vi.fn(() => Promise.resolve(true))
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { toStringified } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { toStringified, pauseTransfer } }))
 // The controlling worker is this build's unless a test says otherwise.
 vi.mock("@/lib/sw/register", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/sw/register")>()),
@@ -1101,5 +1103,274 @@ describe("a download the page streams through the service worker", () => {
 
 		expect(fresh.canTransferStreams()).toBe(false)
 		expect(refusing).toHaveBeenCalledOnce()
+	})
+})
+
+// The picked file's own failures (File System Access): a file changed on disk since the write began is written once
+// more into a fresh writable of the same handle; every failure of the file itself reads as DownloadSaveFailed.
+describe("writing into the picked file", () => {
+	function changedOnDisk(): DOMException {
+		return new DOMException("The state had changed since it was read from disk.", "InvalidStateError")
+	}
+
+	// A real WritableStream, so pipeTo runs the genuine stream protocol; `write` is the FSA convenience call a
+	// buffered write makes. `failClose` rejects its commit.
+	function pickedWritable(written: Uint8Array[], failClose?: () => Error | undefined): FileSystemWritableFileStream {
+		const stream = new WritableStream<Uint8Array>({
+			write: chunk => {
+				written.push(chunk)
+			},
+			close: () => {
+				const error = failClose?.()
+
+				if (error !== undefined) {
+					throw error
+				}
+			}
+		})
+
+		return Object.assign(stream, {
+			write: (data: BufferSource | Blob | string) => {
+				written.push(data as Uint8Array)
+
+				return Promise.resolve()
+			},
+			seek: () => Promise.resolve(),
+			truncate: () => Promise.resolve()
+		})
+	}
+
+	// The picked target: `first` is the writable the picker made, each createWritable() the next of `next`.
+	function pickedTarget(
+		first: FileSystemWritableFileStream,
+		next: (() => Promise<FileSystemWritableFileStream>)[] = []
+	): { target: FsaSaveTarget; createWritable: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> } {
+		const remove = vi.fn(() => Promise.resolve())
+		const createWritable = vi.fn(() => next.shift()?.() ?? Promise.reject(new Error("no writable")))
+		const handle = { kind: "file", name: "picked", createWritable, remove } as unknown as FileSystemFileHandle
+
+		return { target: { kind: "fsa", handle, writable: first }, createWritable, remove }
+	}
+
+	// A producer writing `chunks` into the transferred stream, recording when each run starts and settles.
+	function producer(chunks: Uint8Array[], events: string[]) {
+		let runs = 0
+
+		return vi.fn(async (transferred: WritableStream<Uint8Array>) => {
+			const run = ++runs
+
+			events.push(`start ${String(run)}`)
+
+			const writer = transferred.getWriter()
+
+			for (const chunk of chunks) {
+				await writer.write(chunk)
+			}
+
+			await writer.close()
+			events.push(`end ${String(run)}`)
+		})
+	}
+
+	it("maps only the picked file's own failures, keeping the browser's text for the logs", async () => {
+		const { asPickedFileFailure } = await freshModule()
+
+		for (const name of ["InvalidStateError", "NoModificationAllowedError", "NotReadableError", "NotFoundError", "QuotaExceededError"]) {
+			const dto = asErrorDTO(asPickedFileFailure(new DOMException("raw text", name)))
+
+			expect(dto.kind).toBe(DOWNLOAD_SAVE_FAILED)
+			expect(dto.message).toBe(`${name}: raw text`)
+			expect(errorLabel(dto)).toBe(errors.DownloadSaveFailed)
+		}
+
+		const abort = new DOMException("The user aborted a request.", "AbortError")
+		const cancelled = plainErrorDTO("cancelled", "Cancelled")
+		const other = new Error("InvalidStateError")
+
+		expect(asPickedFileFailure(abort)).toBe(abort)
+		expect(asPickedFileFailure(cancelled)).toBe(cancelled)
+		expect(asPickedFileFailure(other)).toBe(other)
+	})
+
+	it("writes held bytes once more into a fresh writable when the commit finds the file changed", async () => {
+		const { writeBytesToPickedFile } = await freshModule()
+		const firstWritten: Uint8Array[] = []
+		const retryWritten: Uint8Array[] = []
+		const { target, createWritable, remove } = pickedTarget(pickedWritable(firstWritten, changedOnDisk), [
+			() => Promise.resolve(pickedWritable(retryWritten))
+		])
+		const bytes = new Uint8Array([1, 2, 3])
+
+		await writeBytesToPickedFile(target, bytes)
+
+		expect(createWritable).toHaveBeenCalledOnce()
+		expect(retryWritten).toEqual([bytes])
+		expect(remove).not.toHaveBeenCalled()
+	})
+
+	it("surfaces DownloadSaveFailed and discards the file when the retry fails too", async () => {
+		const { writeBytesToPickedFile } = await freshModule()
+		const { target, createWritable, remove } = pickedTarget(pickedWritable([], changedOnDisk), [
+			() => Promise.resolve(pickedWritable([], changedOnDisk))
+		])
+
+		const error = await writeBytesToPickedFile(target, new Uint8Array([1])).catch((e: unknown) => e)
+
+		expect(asErrorDTO(error).kind).toBe(DOWNLOAD_SAVE_FAILED)
+		expect(asErrorDTO(error).message).toContain("InvalidStateError")
+		expect(createWritable).toHaveBeenCalledOnce()
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	it("surfaces DownloadSaveFailed when the file cannot be reopened for the retry", async () => {
+		const { writeBytesToPickedFile } = await freshModule()
+		const { target, remove } = pickedTarget(pickedWritable([], changedOnDisk), [
+			() => Promise.reject(new DOMException("gone", "NotFoundError"))
+		])
+
+		const error = await writeBytesToPickedFile(target, new Uint8Array([1])).catch((e: unknown) => e)
+
+		expect(asErrorDTO(error).kind).toBe(DOWNLOAD_SAVE_FAILED)
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	it("re-runs a streamed write only after the first producer settled, restarting progress first", async () => {
+		const { pipeToPickedFile } = await freshModule()
+		const events: string[] = []
+		const retryWritten: Uint8Array[] = []
+		const { target, remove } = pickedTarget(
+			pickedWritable([], () => {
+				events.push("commit failed")
+
+				return changedOnDisk()
+			}),
+			[() => Promise.resolve(pickedWritable(retryWritten))]
+		)
+		const chunks = [new Uint8Array([1, 2]), new Uint8Array([3])]
+		const run = producer(chunks, events)
+
+		await pipeToPickedFile(target, run, {
+			onRetry: () => {
+				events.push("retry")
+			}
+		})
+
+		expect(run).toHaveBeenCalledTimes(2)
+		expect(events).toEqual(["start 1", "end 1", "commit failed", "retry", "start 2", "end 2"])
+		expect(retryWritten).toEqual(chunks)
+		expect(remove).not.toHaveBeenCalled()
+	})
+
+	it("retries a streamed write whose file changed mid-stream, not only at the commit", async () => {
+		const { pipeToPickedFile } = await freshModule()
+		const broken = Object.assign(
+			new WritableStream<Uint8Array>({
+				write: () => {
+					throw changedOnDisk()
+				}
+			}),
+			{ write: () => Promise.resolve(), seek: () => Promise.resolve(), truncate: () => Promise.resolve() }
+		)
+		const retryWritten: Uint8Array[] = []
+		const { target } = pickedTarget(broken, [() => Promise.resolve(pickedWritable(retryWritten))])
+		const run = vi.fn(async (transferred: WritableStream<Uint8Array>) => {
+			const writer = transferred.getWriter()
+
+			await writer.write(new Uint8Array([7]))
+			await writer.close()
+		})
+
+		await pipeToPickedFile(target, run)
+
+		expect(run).toHaveBeenCalledTimes(2)
+		expect(retryWritten).toEqual([new Uint8Array([7])])
+	})
+
+	it("never retries any other failure of the file, mapping it all the same", async () => {
+		const { pipeToPickedFile } = await freshModule()
+		const { target, createWritable, remove } = pickedTarget(
+			pickedWritable([], () => new DOMException("disk full", "QuotaExceededError"))
+		)
+		const run = producer([new Uint8Array([1])], [])
+
+		const error = await pipeToPickedFile(target, run, { onRetry: vi.fn() }).catch((e: unknown) => e)
+
+		expect(asErrorDTO(error).kind).toBe(DOWNLOAD_SAVE_FAILED)
+		expect(run).toHaveBeenCalledOnce()
+		expect(createWritable).not.toHaveBeenCalled()
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	it("passes a cancel and a producer's own failure through unchanged, without a retry", async () => {
+		const { pipeToPickedFile } = await freshModule()
+
+		for (const failure of [
+			plainErrorDTO("cancelled", "Cancelled"),
+			new DOMException("aborted", "AbortError"),
+			plainErrorDTO("offline", "Network")
+		]) {
+			const { target, createWritable, remove } = pickedTarget(pickedWritable([]))
+			const run = vi.fn<(transferred: WritableStream<Uint8Array>) => Promise<void>>().mockRejectedValue(failure)
+
+			await expect(pipeToPickedFile(target, run)).rejects.toBe(failure)
+			expect(run).toHaveBeenCalledOnce()
+			expect(createWritable).not.toHaveBeenCalled()
+			expect(remove).toHaveBeenCalledOnce()
+		}
+	})
+
+	it("stops at a Cancel the row sent between the two attempts", async () => {
+		const { notePickedFileCancel, pipeToPickedFile } = await freshModule()
+		const { target, remove } = pickedTarget(pickedWritable([], changedOnDisk), [
+			() => {
+				notePickedFileCancel("t1")
+
+				return Promise.resolve(pickedWritable([]))
+			}
+		])
+		const run = producer([new Uint8Array([1])], [])
+		const onRetry = vi.fn()
+
+		const error = await pipeToPickedFile(target, run, { transferId: "t1", onRetry }).catch((e: unknown) => e)
+
+		expect(asErrorDTO(error).kind).toBe("Cancelled")
+		expect(run).toHaveBeenCalledOnce()
+		expect(onRetry).not.toHaveBeenCalled()
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	it("pauses the retry when the row was paused between the two attempts, and forgets the write once it ends", async () => {
+		const { notePickedFileCancel, notePickedFilePaused, pipeToPickedFile } = await freshModule()
+		const { target } = pickedTarget(pickedWritable([], changedOnDisk), [
+			() => {
+				notePickedFilePaused("t2", true)
+
+				return Promise.resolve(pickedWritable([]))
+			}
+		])
+		const run = producer([new Uint8Array([1])], [])
+
+		await pipeToPickedFile(target, run, { transferId: "t2" })
+
+		expect(run).toHaveBeenCalledTimes(2)
+		expect(pauseTransfer).toHaveBeenCalledExactlyOnceWith("t2")
+
+		// A later write under the same id starts clean.
+		notePickedFileCancel("t2")
+
+		const next = pickedTarget(pickedWritable([]))
+
+		await pipeToPickedFile(next.target, producer([new Uint8Array([1])], []), { transferId: "t2" })
+		expect(next.remove).not.toHaveBeenCalled()
+	})
+
+	it("discards a picked file once however many times it is asked", async () => {
+		const { discardPickedFile } = await freshModule()
+		const { target, remove } = pickedTarget(pickedWritable([]))
+
+		await discardPickedFile(target)
+		await discardPickedFile(target)
+
+		expect(remove).toHaveBeenCalledOnce()
 	})
 })

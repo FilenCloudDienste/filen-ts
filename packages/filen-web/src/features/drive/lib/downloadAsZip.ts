@@ -4,6 +4,7 @@ import { convertedCopyName } from "@/features/drive/lib/copyName"
 import { browserEngine } from "@/lib/media/mseController.logic"
 import {
 	activeServiceWorker,
+	asPickedFileFailure,
 	assertSwControlled,
 	canTransferStreams,
 	discardPickedFile,
@@ -83,11 +84,17 @@ export async function writeZipOf(files: AsyncIterable<ZipFile>, sink: ByteSink):
 	})
 }
 
+// Not retried when the file changed on disk (writeToPickedFile): the archive's PDFs are made as it is written, so
+// nothing is held to write again. A failure of the file itself reads as DownloadSaveFailed.
 function fsaDelivery(save: FsaSaveTarget): ZipDelivery {
+	const failed = (e: unknown): never => {
+		throw asPickedFileFailure(e)
+	}
+
 	return {
 		sink: {
-			write: chunk => save.writable.write(chunk as Uint8Array<ArrayBuffer>),
-			close: () => save.writable.close()
+			write: chunk => save.writable.write(chunk as Uint8Array<ArrayBuffer>).catch(failed),
+			close: () => save.writable.close().catch(failed)
 		},
 		saved: () => Promise.resolve(),
 		ready: () => Promise.resolve(),

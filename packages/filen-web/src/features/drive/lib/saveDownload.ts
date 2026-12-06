@@ -1,7 +1,15 @@
 import type { AnyFile, AnyItemWithContext } from "@filen/sdk-rs"
 import { isAbortError } from "@filen/shared"
 import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
-import { DOWNLOAD_NEEDS_RELOAD, DOWNLOAD_STALLED, DOWNLOAD_WORKER_UNAVAILABLE, ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
+import { sdkApi } from "@/lib/sdk/client"
+import {
+	DOWNLOAD_NEEDS_RELOAD,
+	DOWNLOAD_SAVE_FAILED,
+	DOWNLOAD_STALLED,
+	DOWNLOAD_WORKER_UNAVAILABLE,
+	ErrorWithDTO,
+	plainErrorDTO
+} from "@/lib/sdk/errors"
 import { allowNextUnload } from "@/lib/unloadGuard"
 import { pipeWorkerToSink } from "@/lib/pipeWorkerToSink"
 import {
@@ -71,8 +79,16 @@ export async function pickFsaTarget(suggestedName: string): Promise<FsaSaveTarge
 // Picking a location already created the file, emptying one the user chose to overwrite, and aborting
 // the write only drops the browser's swap copy. A download that fails or is cancelled therefore
 // deletes the file too, rather than leaving an empty one behind. Best effort: remove() is Chromium
-// 110+ and fails while a writer still holds the file, so the write is aborted first.
+// 110+ and fails while a writer still holds the file, so the write is aborted first. Once per target.
+const discardedTargets = new WeakSet<FsaSaveTarget>()
+
 export async function discardPickedFile(target: FsaSaveTarget): Promise<void> {
+	if (discardedTargets.has(target)) {
+		return
+	}
+
+	discardedTargets.add(target)
+
 	await target.writable.abort().catch(() => undefined)
 	await target.handle.remove?.().catch(() => undefined)
 }
@@ -95,24 +111,131 @@ export function saveBlob(blob: Blob, name: string): void {
 	}, 10_000)
 }
 
-// Writes a buffer already in memory to the picked file. The buffer is only read, never detached.
-export async function writeBytesToPickedFile(target: FsaSaveTarget, bytes: Uint8Array): Promise<void> {
-	await target.writable.write(bytes as Uint8Array<ArrayBuffer>)
-	await target.writable.close()
+// What the picked file's writable or handle rejects with when the file itself cannot take the bytes: it changed on
+// disk since the write began (InvalidStateError, e.g. a sync app or scanner touched it), it was removed or cannot be
+// written (NotFoundError, NoModificationAllowedError, NotReadableError), or the disk is full (QuotaExceededError).
+// Only meaningful for the picked file's own calls: other APIs use these names for unrelated failures.
+const SAVE_FAILURE_NAMES: ReadonlySet<string> = new Set([
+	"InvalidStateError",
+	"NoModificationAllowedError",
+	"NotReadableError",
+	"NotFoundError",
+	"QuotaExceededError"
+])
+
+function isPickedFileFailure(e: unknown): e is DOMException {
+	return e instanceof DOMException && SAVE_FAILURE_NAMES.has(e.name)
 }
 
-// Streams a worker's output into the picked file, discarding the file if the stream fails.
-export async function pipeToPickedFile(
+// The browser's own text stays the message, for the logs; the kind is what the user reads.
+export function asPickedFileFailure(e: unknown): unknown {
+	return isPickedFileFailure(e) ? new ErrorWithDTO(plainErrorDTO(`${e.name}: ${e.message}`, DOWNLOAD_SAVE_FAILED)) : e
+}
+
+// The row Cancel and pause of each picked-file write still running, by transfer id: the SDK forgets a transfer once
+// its call returns, so one arriving while the file is committed or reopened for the retry reaches only this.
+interface PickedFileWrite {
+	cancelled: boolean
+	paused: boolean
+}
+
+const pickedFileWrites = new Map<string, PickedFileWrite>()
+
+export function notePickedFileCancel(transferId: string): void {
+	const write = pickedFileWrites.get(transferId)
+
+	if (write !== undefined) {
+		write.cancelled = true
+	}
+}
+
+export function notePickedFilePaused(transferId: string, paused: boolean): void {
+	const write = pickedFileWrites.get(transferId)
+
+	if (write !== undefined) {
+		write.paused = paused
+	}
+}
+
+function cancelledError(): ErrorWithDTO {
+	return new ErrorWithDTO(plainErrorDTO("cancelled", "Cancelled"))
+}
+
+// Runs `write` into the picked file, discarding the file if it fails. A file that changed on disk since the write
+// began (InvalidStateError, mostly at the commit) is written once more into a fresh writable of the same handle, with
+// no picker: `onRetry` runs first, so the caller restarts its progress. `write` must settle only once whatever
+// produces its bytes has settled, so the retry's producer is the only one running. `transferId` lets the row's
+// Cancel and pause reach the write between the two attempts.
+export async function writeToPickedFile(
 	target: FsaSaveTarget,
-	run: (transferred: WritableStream<Uint8Array>) => Promise<void>
+	write: (writable: FileSystemWritableFileStream) => Promise<void>,
+	options: { transferId?: string; onRetry?: () => void } = {}
 ): Promise<void> {
+	const { transferId, onRetry } = options
+	const state: PickedFileWrite = { cancelled: false, paused: false }
+
+	if (transferId !== undefined) {
+		pickedFileWrites.set(transferId, state)
+	}
+
 	try {
-		await pipeWorkerToSink(target.writable, run)
+		try {
+			await write(target.writable)
+
+			return
+		} catch (e) {
+			if (!(e instanceof DOMException && e.name === "InvalidStateError")) {
+				throw e
+			}
+		}
+
+		await target.writable.abort().catch(() => undefined)
+		target.writable = await target.handle.createWritable()
+
+		if (state.cancelled) {
+			throw cancelledError()
+		}
+
+		onRetry?.()
+
+		const retried = write(target.writable)
+
+		// Its bytes start unpaused: a pause made since the first attempt ended is applied to them.
+		if (state.paused && transferId !== undefined) {
+			void sdkApi.pauseTransfer(transferId)
+		}
+
+		await retried
 	} catch (e) {
 		await discardPickedFile(target)
 
-		throw e
+		throw asPickedFileFailure(e)
+	} finally {
+		if (transferId !== undefined && pickedFileWrites.get(transferId) === state) {
+			pickedFileWrites.delete(transferId)
+		}
 	}
+}
+
+// Writes a buffer already in memory to the picked file. The buffer is only read, never detached.
+export function writeBytesToPickedFile(target: FsaSaveTarget, bytes: Uint8Array, transferId?: string): Promise<void> {
+	return writeToPickedFile(
+		target,
+		async writable => {
+			await writable.write(bytes as Uint8Array<ArrayBuffer>)
+			await writable.close()
+		},
+		transferId === undefined ? {} : { transferId }
+	)
+}
+
+// Streams a worker's output into the picked file (writeToPickedFile).
+export function pipeToPickedFile(
+	target: FsaSaveTarget,
+	run: (transferred: WritableStream<Uint8Array>) => Promise<void>,
+	options: { transferId?: string; onRetry?: () => void } = {}
+): Promise<void> {
+	return writeToPickedFile(target, writable => pipeWorkerToSink(writable, run, isPickedFileFailure), options)
 }
 
 // One MessageChannel round trip to the active service worker: post `{type, ...payload}` with the

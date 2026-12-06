@@ -108,7 +108,13 @@ function downloadZipViaFsa(
 	save: FsaSaveTarget,
 	onProgress: (bytesWritten: bigint, totalBytes: bigint, itemsProcessed: bigint, totalItems: bigint) => void
 ): Promise<void> {
-	return pipeToPickedFile(save, transferred => sdkApi.downloadItemsToZip(items, transferId, transferred, Comlink.proxy(onProgress)))
+	// A retried write (pipeToPickedFile) zips again from 0.
+	return pipeToPickedFile(save, transferred => sdkApi.downloadItemsToZip(items, transferId, transferred, Comlink.proxy(onProgress)), {
+		transferId,
+		onRetry: () => {
+			onProgress(0n, 0n, 0n, 0n)
+		}
+	})
 }
 
 // The real wiring behind RunZipDownloadDeps.downloadZip: fsa streams through the worker directly, sw

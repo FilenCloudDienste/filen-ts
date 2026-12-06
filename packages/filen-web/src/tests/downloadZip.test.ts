@@ -592,6 +592,30 @@ describe("runZipDownload (real defaultZipDownloadDeps) — fsa sink close failur
 	})
 })
 
+describe("runZipDownload (real defaultZipDownloadDeps) — picked file changed on disk", () => {
+	it("zips again into a fresh writable of the same file, settling done", async () => {
+		const remove = vi.fn(() => Promise.resolve())
+		const createWritable = vi.fn(() => Promise.resolve(fsaWritable()))
+		const save: FsaSaveTarget = {
+			kind: "fsa",
+			handle: Object.assign(fsaHandle(remove), { createWritable }),
+			writable: fsaWritable({ close: () => Promise.reject(new DOMException("changed", "InvalidStateError")) })
+		}
+		saveDownloadMock.mockResolvedValue(save)
+		downloadItemsToZip.mockImplementation(async (_items: AnyItemWithContext[], _id: string, writer: WritableStream<Uint8Array>) => {
+			await writer.getWriter().close()
+		})
+
+		const outcome = await runZipDownload(defaultZipDownloadDeps, { items: [dirItem()], suggestedName: "Documents.zip" })
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(downloadItemsToZip).toHaveBeenCalledTimes(2)
+		expect(createWritable).toHaveBeenCalledOnce()
+		expect(useTransfersStore.getState().transfers[0]?.status).toBe("done")
+		expect(remove).not.toHaveBeenCalled()
+	})
+})
+
 describe("defaultZipDownloadDeps.downloadZip — sw branch", () => {
 	it("delegates to triggerSwZipDownload with the narrowed items and the sw save target, never touching the worker", async () => {
 		const save: SwSaveTarget = { kind: "sw", id: "id-1", url: "/sw/download/id-1", name: "Filen.zip" }

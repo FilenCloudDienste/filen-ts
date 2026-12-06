@@ -2,17 +2,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 // Same mock boundary as download.test.ts's own cancel test: the real sdk client module
 // touches a Vite `?worker`, unresolvable/unwanted under node vitest.
-const { sdkCancel, sdkPause, sdkResume, cancelSwDownload } = vi.hoisted(() => ({
+const { sdkCancel, sdkPause, sdkResume, cancelSwDownload, notePickedFileCancel, notePickedFilePaused } = vi.hoisted(() => ({
 	sdkCancel: vi.fn(),
 	sdkPause: vi.fn(),
 	sdkResume: vi.fn(),
-	cancelSwDownload: vi.fn((_id: string) => false)
+	cancelSwDownload: vi.fn((_id: string) => false),
+	notePickedFileCancel: vi.fn(),
+	notePickedFilePaused: vi.fn()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: { cancelTransfer: sdkCancel, pauseTransfer: sdkPause, resumeTransfer: sdkResume }
 }))
-vi.mock("@/features/drive/lib/saveDownload", () => ({ cancelSwDownload }))
+vi.mock("@/features/drive/lib/saveDownload", () => ({ cancelSwDownload, notePickedFileCancel, notePickedFilePaused }))
 
 const { desktopTransfers } = vi.hoisted(() => ({ desktopTransfers: { cancel: vi.fn(), setPaused: vi.fn() } }))
 
@@ -59,6 +61,17 @@ describe("cancelTransfer", () => {
 		expect(sdkCancel.mock.calls).toEqual([["t2"]])
 	})
 
+	it("tells a picked file's write of the cancel and pause too, which can sit between two attempts", () => {
+		useTransfersStore.setState({ transfers: [makeTransfer({ id: "t2", direction: "download", status: "downloading" })] })
+
+		setTransferPaused("t2", true)
+		cancelTransfer("t2")
+
+		expect(notePickedFilePaused).toHaveBeenCalledExactlyOnceWith("t2", true)
+		expect(notePickedFileCancel).toHaveBeenCalledExactlyOnceWith("t2")
+		expect(sdkCancel.mock.calls).toEqual([["t2"]])
+	})
+
 	it("sends a service-worker download's cancel to the worker instead of the page's SDK", () => {
 		useTransfersStore.setState({
 			transfers: [makeTransfer({ id: "sw1", direction: "download", status: "downloading", browserManaged: true })]
@@ -69,6 +82,7 @@ describe("cancelTransfer", () => {
 
 		expect(cancelSwDownload).toHaveBeenCalledWith("sw1")
 		expect(sdkCancel).not.toHaveBeenCalled()
+		expect(notePickedFileCancel).not.toHaveBeenCalled()
 	})
 
 	it("is a no-op for an id not present in the store", () => {

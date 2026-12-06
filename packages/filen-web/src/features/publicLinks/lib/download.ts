@@ -10,6 +10,7 @@ import {
 	isFsaAvailable,
 	isPickerCancelled,
 	pickFsaTarget,
+	pipeToPickedFile,
 	saveBlob,
 	swTarget,
 	writeBytesToPickedFile,
@@ -118,8 +119,15 @@ export async function startAnonFileDownload(args: {
 
 			onProgress(Number(size), Number(size))
 		} else if (target !== null) {
-			await pipeWorkerToSink(target.writable, transferred =>
-				sdkApi.downloadLinkedFileToWriterAnon(file, transferId, transferred, reportProgress)
+			// A retried write downloads again from 0.
+			await pipeToPickedFile(
+				target,
+				transferred => sdkApi.downloadLinkedFileToWriterAnon(file, transferId, transferred, reportProgress),
+				{
+					onRetry: () => {
+						onProgress(0, Number(size))
+					}
+				}
 			)
 		} else if (strategy.kind === "stream") {
 			await streamProducerToSw(swTarget(name), transferId, Number(size), writable =>
@@ -225,7 +233,12 @@ async function startAnonZipDownload(
 
 	try {
 		if (target !== null) {
-			await pipeWorkerToSink(target.writable, transferred => produce(transferId, transferred, reportProgress))
+			// A retried write zips again from 0.
+			await pipeToPickedFile(target, transferred => produce(transferId, transferred, reportProgress), {
+				onRetry: () => {
+					onProgress(0, null)
+				}
+			})
 		} else if (canStreamToSw()) {
 			await streamProducerToSw(swTarget(fileName), transferId, null, writable =>
 				produce(transferId, Comlink.transfer(writable, [writable]), reportProgress)

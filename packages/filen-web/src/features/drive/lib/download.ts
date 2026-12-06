@@ -11,7 +11,6 @@ import {
 	triggerSwDownload,
 	isPickerCancelled,
 	pipeToPickedFile,
-	discardPickedFile,
 	saveBlob,
 	writeBytesToPickedFile,
 	type SaveTarget,
@@ -126,26 +125,26 @@ export async function runDownload(
 	return { status: "success" }
 }
 
-// Its progress reaches the store through the worker's one progress channel (progressChannel.ts).
-function downloadViaFsa(file: AnyFile, transferId: string, save: FsaSaveTarget): Promise<void> {
+// Its progress reaches the store through the worker's one progress channel (progressChannel.ts); a retried write
+// (pipeToPickedFile) downloads again from 0.
+function downloadViaFsa(file: AnyFile, transferId: string, save: FsaSaveTarget, onProgress: (bytes: bigint) => void): Promise<void> {
 	openProgressChannel()
 
-	return pipeToPickedFile(save, transferred => sdkApi.downloadFileToWriter(file, transferId, transferred))
+	return pipeToPickedFile(save, transferred => sdkApi.downloadFileToWriter(file, transferId, transferred), {
+		transferId,
+		onRetry: () => {
+			onProgress(0n)
+		}
+	})
 }
 
 // Saves a file the preview overlay already holds whole instead of downloading it again: everything it
 // shows from a buffer (documents, text, PDFs, spreadsheets, HEIC). Streamed video, audio and images are
 // never held, so they always download. Read when the download starts, so a preview closed meanwhile
 // (which clears its cache) just means a normal download.
-async function saveHeldBytes(bytes: Uint8Array, save: SaveTarget, onProgress: (bytes: bigint) => void): Promise<void> {
+async function saveHeldBytes(bytes: Uint8Array, transferId: string, save: SaveTarget, onProgress: (bytes: bigint) => void): Promise<void> {
 	if (save.kind === "fsa") {
-		try {
-			await writeBytesToPickedFile(save, bytes)
-		} catch (e) {
-			await discardPickedFile(save)
-
-			throw e
-		}
+		await writeBytesToPickedFile(save, bytes, transferId)
 	} else {
 		saveBlob(new Blob([bytes as Uint8Array<ArrayBuffer>]), save.name)
 	}
@@ -162,11 +161,11 @@ export const defaultDownloadDeps: RunDownloadDeps = {
 		const held = getPreviewBytes(previewCacheScope("authed", undefined), file.uuid)
 
 		if (held !== undefined) {
-			return saveHeldBytes(held, save, onProgress)
+			return saveHeldBytes(held, transferId, save, onProgress)
 		}
 
 		return save.kind === "fsa"
-			? downloadViaFsa(file, transferId, save)
+			? downloadViaFsa(file, transferId, save, onProgress)
 			: triggerSwDownload(file, save, transferId, bytes => {
 					onProgress(BigInt(bytes))
 				})

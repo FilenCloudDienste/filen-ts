@@ -77,6 +77,7 @@ import {
 } from "@/features/drive/lib/download"
 import { useTransfersStore, type Transfer, type TerminalStatus } from "@/features/transfers/store/useTransfersStore"
 import { clearPreviewCache, loadPreviewBytes } from "@/features/preview/lib/previewCache"
+import { cancelTransfers } from "@/features/transfers/lib/control"
 
 const PARENT_UUID = "22222222-2222-2222-2222-222222222222" as UuidStr
 let uuidCounter = 0
@@ -452,6 +453,94 @@ describe("runDownload (real defaultDownloadDeps) — fsa sink close failure", ()
 		expect(outcome.status).toBe("error")
 		expect(useTransfersStore.getState().transfers[0]?.status).toBe("error")
 		expect(remove).toHaveBeenCalledTimes(1)
+	})
+})
+
+// The picked file changed on disk before its commit (a sync app, a scanner): written once more, downloading again.
+describe("runDownload (real defaultDownloadDeps) — picked file changed on disk", () => {
+	function changedOnDisk(): DOMException {
+		return new DOMException("The state had changed since it was read from disk.", "InvalidStateError")
+	}
+
+	function changingTarget(retryClose: () => Promise<void>): { save: FsaSaveTarget; remove: ReturnType<typeof vi.fn> } {
+		const remove = vi.fn(() => Promise.resolve())
+		const handle = Object.assign(fsaHandle(remove), {
+			createWritable: () => Promise.resolve(fsaWritable({ close: retryClose }))
+		})
+
+		return { save: { kind: "fsa", handle, writable: fsaWritable({ close: () => Promise.reject(changedOnDisk()) }) }, remove }
+	}
+
+	// Each run reports the whole file as the worker's progress channel would, after noting what the row showed.
+	function downloadReporting(size: number, seen: number[]): void {
+		downloadFileToWriter.mockImplementation(async (_file: AnyFile, id: string, writer: WritableStream<Uint8Array>) => {
+			seen.push(useTransfersStore.getState().transfers.find(row => row.id === id)?.bytesTransferred ?? -1)
+			useTransfersStore.getState().setProgress(id, size)
+			await writer.getWriter().close()
+		})
+	}
+
+	it("downloads again into a fresh writable and finishes, its progress restarted and never past the size", async () => {
+		const { save, remove } = changingTarget(() => Promise.resolve())
+		const seen: number[] = []
+
+		saveDownloadMock.mockResolvedValue(save)
+		downloadReporting(2_048, seen)
+
+		const outcome = await runDownload(defaultDownloadDeps, { item: fileItem({ size: 2_048n }) })
+		const row = useTransfersStore.getState().transfers[0]
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(downloadFileToWriter).toHaveBeenCalledTimes(2)
+		expect(seen).toEqual([0, 0])
+		expect(row?.status).toBe("done")
+		expect(row?.bytesTransferred).toBe(2_048)
+		expect(remove).not.toHaveBeenCalled()
+	})
+
+	it("settles the row as DownloadSaveFailed and discards the file when the retry fails too", async () => {
+		const { save, remove } = changingTarget(() => Promise.reject(changedOnDisk()))
+
+		saveDownloadMock.mockResolvedValue(save)
+		downloadReporting(1_024, [])
+
+		const outcome = await runDownload(defaultDownloadDeps, { item: fileItem() })
+		const row = useTransfersStore.getState().transfers[0]
+
+		expect(outcome.status).toBe("error")
+		expect(downloadFileToWriter).toHaveBeenCalledTimes(2)
+		expect(row?.status).toBe("error")
+		expect(row?.error?.kind).toBe("DownloadSaveFailed")
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	it("drops the row for a Cancel sent while the file is reopened, downloading nothing more", async () => {
+		const remove = vi.fn(() => Promise.resolve())
+		let rowId = ""
+		const handle = Object.assign(fsaHandle(remove), {
+			createWritable: () => {
+				cancelTransfers([rowId])
+
+				return Promise.resolve(fsaWritable())
+			}
+		})
+
+		saveDownloadMock.mockResolvedValue({
+			kind: "fsa",
+			handle,
+			writable: fsaWritable({ close: () => Promise.reject(changedOnDisk()) })
+		} satisfies FsaSaveTarget)
+		downloadFileToWriter.mockImplementation(async (_file: AnyFile, id: string, writer: WritableStream<Uint8Array>) => {
+			rowId = id
+			await writer.getWriter().close()
+		})
+
+		const outcome = await runDownload(defaultDownloadDeps, { item: fileItem() })
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(downloadFileToWriter).toHaveBeenCalledOnce()
+		expect(useTransfersStore.getState().transfers).toEqual([])
+		expect(remove).toHaveBeenCalledOnce()
 	})
 })
 

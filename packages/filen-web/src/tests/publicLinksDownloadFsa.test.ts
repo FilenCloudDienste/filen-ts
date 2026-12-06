@@ -107,4 +107,68 @@ describe("public link downloads into a picked file", () => {
 		expect(outcome.status).toBe("error")
 		expect(remove).toHaveBeenCalledTimes(1)
 	})
+
+	// The picked file changed on disk before its commit: written once more into a fresh writable, downloading again.
+	function changingPick(retryClose: () => Promise<void>): { remove: ReturnType<typeof vi.fn>; createWritable: ReturnType<typeof vi.fn> } {
+		const remove = vi.fn(() => Promise.resolve())
+		const fsaWritable = (close: () => Promise<void>) =>
+			Object.assign(new WritableStream<Uint8Array>({ close }), {
+				write: () => Promise.resolve(),
+				seek: () => Promise.resolve(),
+				truncate: () => Promise.resolve()
+			})
+		const createWritable = vi.fn(() => Promise.resolve(fsaWritable(retryClose)))
+
+		pickFsaTarget.mockResolvedValue({
+			kind: "fsa",
+			handle: { kind: "file", name: "picked", createWritable, remove },
+			writable: fsaWritable(() => Promise.reject(new DOMException("changed", "InvalidStateError")))
+		})
+
+		return { remove, createWritable }
+	}
+
+	function fileDownload(onProgress: (loaded: number, total: number | null) => void) {
+		return startAnonFileDownload({
+			file: narrowToAnyFile(linkedFileItem("a.txt")),
+			name: "a.txt",
+			size: 4n,
+			linkScope: "link",
+			onProgress
+		})
+	}
+
+	it("downloads a file again when its picked file changed before the commit, restarting the progress", async () => {
+		const { remove, createWritable } = changingPick(() => Promise.resolve())
+		const progress: number[] = []
+
+		downloadLinkedFileToWriterAnon.mockImplementation(async (_file, _id, writable) => {
+			progress.push(4)
+			await writable.getWriter().close()
+		})
+
+		const outcome = await fileDownload(loaded => {
+			progress.push(loaded)
+		})
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(createWritable).toHaveBeenCalledOnce()
+		expect(downloadLinkedFileToWriterAnon).toHaveBeenCalledTimes(2)
+		expect(progress).toEqual([4, 0, 4])
+		expect(remove).not.toHaveBeenCalled()
+	})
+
+	it("reports DownloadSaveFailed and deletes the picked file once when the retry fails too", async () => {
+		const { remove } = changingPick(() => Promise.reject(new DOMException("changed", "InvalidStateError")))
+
+		downloadLinkedDirToZipAnon.mockImplementation(async (_dir, _id, writable) => {
+			await writable.getWriter().close()
+		})
+
+		const outcome = await startAnonDirZipDownload({ dir, name: "Photos", onProgress: vi.fn() })
+
+		expect(outcome.status === "error" ? outcome.dto.kind : outcome.status).toBe("DownloadSaveFailed")
+		expect(downloadLinkedDirToZipAnon).toHaveBeenCalledTimes(2)
+		expect(remove).toHaveBeenCalledOnce()
+	})
 })

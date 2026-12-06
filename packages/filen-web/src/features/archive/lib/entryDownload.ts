@@ -208,9 +208,19 @@ async function downloadEntryViaFsa(
 ): Promise<boolean> {
 	let checked = false
 
-	await pipeToPickedFile(save, async transferred => {
-		checked = await downloadThroughReader(request, transferId, password, transferred, report)
-	})
+	// A retried write reads the entry again from 0.
+	await pipeToPickedFile(
+		save,
+		async transferred => {
+			checked = await downloadThroughReader(request, transferId, password, transferred, report)
+		},
+		{
+			transferId,
+			onRetry: () => {
+				report.progress(0)
+			}
+		}
+	)
 
 	return checked
 }

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest"
-import { streamsSafely } from "@/features/drive/lib/downloadAsZip"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { streamsSafely, zipDelivery } from "@/features/drive/lib/downloadAsZip"
+import { asErrorDTO } from "@/lib/sdk/errors"
 
 // A bulk Download as streams its archive through the service worker everywhere but Linux WebKit, which stops the
 // page's requests while the download starts at a point the page cannot wait for.
@@ -27,5 +28,46 @@ describe("streamsSafely", () => {
 		expect(streamsSafely("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")).toBe(
 			false
 		)
+	})
+})
+
+// The picked file of a bulk Download as is not written again (its PDFs are made as the archive is written), but a
+// failure of the file itself reads as DownloadSaveFailed, and a cancel stays a cancel.
+describe("the picked file of a bulk Download as", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	async function pickedDelivery(sink: UnderlyingSink<Uint8Array>, write: () => Promise<void> = () => Promise.resolve()) {
+		const writable = Object.assign(new WritableStream<Uint8Array>(sink), {
+			write,
+			seek: () => Promise.resolve(),
+			truncate: () => Promise.resolve()
+		})
+		const createWritable = vi.fn(() => Promise.resolve(writable))
+
+		vi.stubGlobal("window", { showSaveFilePicker: () => Promise.resolve({ kind: "file", name: "a.zip", createWritable }) })
+
+		return { delivery: await zipDelivery("a.zip", new AbortController().signal, vi.fn(), vi.fn()), createWritable }
+	}
+
+	it("reports a commit that found the file changed as DownloadSaveFailed, without writing it again", async () => {
+		const { delivery, createWritable } = await pickedDelivery({
+			close: () => {
+				throw new DOMException("changed", "InvalidStateError")
+			}
+		})
+
+		const error = await delivery.sink.close().catch((e: unknown) => e)
+
+		expect(asErrorDTO(error).kind).toBe("DownloadSaveFailed")
+		expect(createWritable).toHaveBeenCalledOnce()
+	})
+
+	it("passes any other write failure through unchanged", async () => {
+		const abort = new DOMException("aborted", "AbortError")
+		const { delivery } = await pickedDelivery({}, () => Promise.reject(abort))
+
+		await expect(delivery.sink.write(new Uint8Array([1]))).rejects.toBe(abort)
 	})
 })

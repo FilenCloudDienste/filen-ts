@@ -132,6 +132,11 @@ export const DOWNLOAD_STALLED = "DownloadStalled"
 // the request: saveDownload.ts's sendToSw and activeServiceWorker); labelled in the "errors" catalog.
 export const DOWNLOAD_WORKER_UNAVAILABLE = "DownloadWorkerUnavailable"
 
+// The kind of a download the browser could not write into the file the user picked (File System Access: the file
+// changed on disk, was removed, or its disk is full); saveDownload.ts's writeToPickedFile. Labelled in the "errors"
+// catalog.
+export const DOWNLOAD_SAVE_FAILED = "DownloadSaveFailed"
+
 // The label kind of a server refusal because the name is taken in the target directory (a move, rename or restore);
 // the server says so only by its code, which isNameTakenError reads. Labelled in the "errors" catalog.
 export const NAME_TAKEN = "NameTaken"

@@ -1,7 +1,7 @@
 import { isJobRunning } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { desktopBridge } from "@/lib/desktop"
-import { cancelSwDownload } from "@/features/drive/lib/saveDownload"
+import { cancelSwDownload, notePickedFileCancel, notePickedFilePaused } from "@/features/drive/lib/saveDownload"
 import {
 	isActiveTransfer,
 	isDirectoryRunRow,
@@ -110,6 +110,11 @@ export function cancelTransfers(ids: readonly string[]): void {
 			continue
 		}
 
+		// Also stops a picked file's write between its attempts, when the SDK holds no call for it.
+		if (transfer.direction === "download") {
+			notePickedFileCancel(id)
+		}
+
 		void sdkApi.cancelTransfer(id)
 	}
 }
@@ -166,6 +171,7 @@ export function setTransfersPaused(ids: readonly string[], paused: boolean): voi
 			native.push(id)
 		} else {
 			void (paused ? sdkApi.pauseTransfer(id) : sdkApi.resumeTransfer(id))
+			notePickedFilePaused(id, paused)
 		}
 
 		eligible.add(id)
