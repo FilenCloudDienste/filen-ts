@@ -1,6 +1,6 @@
 import type { StringifiedClient } from "@filen/sdk-rs"
 import { convertLegacySession, LEGACY_SESSION_KEYS } from "@filen/shared/legacySession"
-import { isNetworkClassErrorKind, runTimeout, TimeoutError } from "@filen/shared"
+import { isCancelledErrorKind, isNetworkClassErrorKind, isTlsVerificationErrorKind, runTimeout, TimeoutError } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { hasPersistedSession, persistSession } from "@/lib/sdk/session"
@@ -25,13 +25,15 @@ import {
 	LEGACY_LOCAL_KEYS,
 	LEGACY_MAX_ATTEMPTS,
 	LEGACY_PREF_KEYS,
+	legacyPrefsSettled,
 	legacyWebWork,
 	mapLegacyDismissedAnnouncements,
 	mapLegacyNoteType,
 	mapLegacySortPreferences,
 	mapLegacyViewModePreferences,
 	readLegacyMarker,
-	updateLegacyMarker
+	updateLegacyMarker,
+	type LegacyMarker
 } from "@/lib/legacyWebMigration.logic"
 
 // Moves the previous web app's signed-in session and a few settings into this app on the first boot after the
@@ -86,10 +88,14 @@ function deleteDatabase(name: string): Promise<boolean> {
 	})
 }
 
-function removeLegacyLocalKeys(): void {
+const PREF_KEYS: ReadonlySet<string> = new Set(Object.values(LEGACY_PREF_KEYS))
+
+function removeLegacyLocalKeys(keepPrefs: boolean): void {
 	try {
 		for (const key of LEGACY_LOCAL_KEYS) {
-			localStorage.removeItem(key)
+			if (!keepPrefs || !PREF_KEYS.has(key)) {
+				localStorage.removeItem(key)
+			}
 		}
 
 		for (let index = localStorage.length - 1; index >= 0; index--) {
@@ -110,17 +116,18 @@ function removeLegacyLocalKeys(): void {
 }
 
 // Removes everything the previous app left: its localStorage keys, the theme cookie and both IndexedDBs. The marker
-// turns done once the databases are gone too; until then it stays retired and a later boot retries. Never rejects.
-export async function wipeLegacyWebData(): Promise<void> {
-	updateLegacyMarker(marker => ({ ...marker, stage: "retired" }))
-	removeLegacyLocalKeys()
+// turns done once the databases are gone too; until then it stays retired and a later boot retries. With keepPrefs
+// (a settings import still to retry) the settings keys stay and the marker stays retired. Never rejects.
+export async function wipeLegacyWebData(keepPrefs = false): Promise<void> {
+	updateLegacyMarker(marker => (keepPrefs ? { ...marker, stage: "retired" } : { ...marker, stage: "retired", prefs: true }))
+	removeLegacyLocalKeys(keepPrefs)
 
 	const [session, cache] = await Promise.all([deleteDatabase(LEGACY_IDB_SESSION), deleteDatabase(LEGACY_IDB_CACHE)])
 
-	if (session && cache) {
-		updateLegacyMarker(() => ({ stage: "done" }))
-	} else {
+	if (!session || !cache) {
 		log.warn("legacyWeb", "the previous app's databases are still open elsewhere; retrying on a later start")
+	} else if (!keepPrefs) {
+		updateLegacyMarker(() => ({ stage: "done" }))
 	}
 }
 
@@ -140,9 +147,9 @@ export function wipeLegacyWebOnSignOut(): Promise<void> {
 	return wipeLegacyWebData()
 }
 
-// Nothing to keep: the old data goes now.
-function retire(): void {
-	void wipeLegacyWebData()
+// No session to keep: the old data goes now, the settings keys only once their import is over.
+function retire(prefsSettled: boolean): void {
+	void wipeLegacyWebData(!prefsSettled)
 }
 
 async function writeIfAbsent(key: string, value: unknown): Promise<void> {
@@ -168,6 +175,51 @@ async function importLegacyPrefs(rootUuid: string | null): Promise<void> {
 	await Promise.all(writes.filter(([, value]) => value !== null).map(([key, value]) => writeIfAbsent(key, value)))
 }
 
+function sessionRootUuid(): string | null {
+	const converted = convertLegacySession(readLocal(LEGACY_SESSION_KEYS.authed), readLocal(LEGACY_SESSION_KEYS.sdkConfig))
+
+	return converted.ok ? converted.session.rootUuid : null
+}
+
+// One attempt at the settings, unless already over. A failure is counted and the root kept for the next start's
+// retry; after LEGACY_MAX_ATTEMPTS failures it is given up. True when the import is over.
+async function settleLegacyPrefs(rootUuid: string | null): Promise<boolean> {
+	const marker = readLegacyMarker()
+
+	if (legacyPrefsSettled(marker)) {
+		return true
+	}
+
+	const root = rootUuid ?? marker?.rootUuid ?? null
+
+	try {
+		await importLegacyPrefs(root)
+		updateLegacyMarker(current => ({ ...(current ?? { stage: "pending" }), prefs: true }))
+
+		return true
+	} catch (e) {
+		log.warn("legacyWeb", "importing the previous app's settings failed", asErrorDTO(e).label)
+
+		const next = updateLegacyMarker(current => {
+			const base: LegacyMarker = current ?? { stage: "pending" }
+
+			return { ...base, prefsAttempts: (base.prefsAttempts ?? 0) + 1, ...(root !== null ? { rootUuid: root } : {}) }
+		})
+
+		return legacyPrefsSettled(next)
+	}
+}
+
+// A later start's settings retry: before a wipe (whose settings keys stay until it is over), or while an import's copies
+// are kept.
+async function retryLegacyPrefs(work: "wipe" | "prefs"): Promise<void> {
+	const settled = await settleLegacyPrefs(sessionRootUuid())
+
+	if (work === "wipe") {
+		await wipeLegacyWebData(!settled)
+	}
+}
+
 type Verification = "verified" | "unverified" | "dead" | "failed"
 
 // One account read, which also seeds the account query so the shell does not repeat it. Offline, or no answer in
@@ -191,11 +243,18 @@ async function verifyImport(): Promise<Verification> {
 
 	const kind = asErrorDTO(read.error).kind
 
+	// The server refused the session itself: it has ended.
 	if (kind === "Unauthenticated") {
 		return "dead"
 	}
 
-	return isNetworkClassErrorKind(kind) ? "unverified" : "failed"
+	// No answer, or one that says nothing about the session (a server-side failure, an unverifiable connection, a
+	// cancelled call): the session stands, verified by the first account read that succeeds, as offline.
+	return isUnrelatedToSession(kind) ? "unverified" : "failed"
+}
+
+function isUnrelatedToSession(kind: string | undefined): boolean {
+	return kind === "Server" || isNetworkClassErrorKind(kind) || isTlsVerificationErrorKind(kind) || isCancelledErrorKind(kind)
 }
 
 async function dropInjectedClient(): Promise<void> {
@@ -216,15 +275,7 @@ async function migrateLocked(now: number): Promise<boolean> {
 	}
 
 	const converted = convertLegacySession(readLocal(LEGACY_SESSION_KEYS.authed), readLocal(LEGACY_SESSION_KEYS.sdkConfig))
-
-	if (marker?.prefs !== true) {
-		try {
-			await importLegacyPrefs(converted.ok ? converted.session.rootUuid : null)
-			updateLegacyMarker(current => ({ ...(current ?? { stage: "pending" }), prefs: true }))
-		} catch (e) {
-			log.warn("legacyWeb", "importing the previous app's settings failed", asErrorDTO(e).label)
-		}
-	}
+	const prefsSettled = await settleLegacyPrefs(converted.ok ? converted.session.rootUuid : null)
 
 	if (marker?.cacheWiped !== true) {
 		void deleteDatabase(LEGACY_IDB_CACHE).then(deleted => {
@@ -236,7 +287,7 @@ async function migrateLocked(now: number): Promise<boolean> {
 
 	if (!converted.ok) {
 		log.info("legacyWeb", `no session to import (${converted.reason})`)
-		retire()
+		retire(prefsSettled)
 
 		return false
 	}
@@ -248,7 +299,7 @@ async function migrateLocked(now: number): Promise<boolean> {
 			expectLegacyVerification()
 		} else {
 			// This app's own session wins; the old one is not kept for it.
-			retire()
+			retire(prefsSettled)
 		}
 
 		return false
@@ -258,7 +309,7 @@ async function migrateLocked(now: number): Promise<boolean> {
 
 	if (attempts > LEGACY_MAX_ATTEMPTS) {
 		log.warn("legacyWeb", "giving up the session import after repeated failures")
-		retire()
+		retire(prefsSettled)
 
 		return false
 	}
@@ -271,7 +322,7 @@ async function migrateLocked(now: number): Promise<boolean> {
 		await sdkApi.injectClient(session)
 	} catch (e) {
 		log.warn("legacyWeb", "the SDK rejected the previous app's session", asErrorDTO(e).label)
-		retire()
+		retire(prefsSettled)
 
 		return false
 	}
@@ -281,13 +332,13 @@ async function migrateLocked(now: number): Promise<boolean> {
 	if (verification === "dead") {
 		log.info("legacyWeb", "the previous app's session has ended; nothing to import")
 		await dropInjectedClient()
-		retire()
+		retire(prefsSettled)
 
 		return false
 	}
 
 	if (verification === "failed") {
-		// Tried again on the next start, up to LEGACY_MAX_ATTEMPTS.
+		// A local failure (the SDK could not read the answer): tried again on the next start, up to LEGACY_MAX_ATTEMPTS.
 		await dropInjectedClient()
 
 		return false
@@ -343,8 +394,8 @@ export async function runLegacyWebMigration(now: number = Date.now()): Promise<b
 		return false
 	}
 
-	if (work === "wipe") {
-		void wipeLegacyWebData()
+	if (work === "wipe" || work === "prefs") {
+		void retryLegacyPrefs(work)
 
 		return false
 	}

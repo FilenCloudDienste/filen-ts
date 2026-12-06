@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // The boot's import of the previous web app's session and settings, against mocked SDK, kv and browser storage.
-const { sdkApi, kv, session, fetchAccount, setQueryData, bridge } = vi.hoisted(() => ({
+const { sdkApi, kv, kvFailures, session, fetchAccount, setQueryData, bridge } = vi.hoisted(() => ({
 	sdkApi: { injectClient: vi.fn(), logout: vi.fn() },
 	kv: new Map<string, unknown>(),
+	// Writes that fail before kv takes them.
+	kvFailures: { count: 0 },
 	session: { hasPersistedSession: vi.fn(), persistSession: vi.fn() },
 	fetchAccount: vi.fn(),
 	setQueryData: vi.fn(),
@@ -16,6 +18,12 @@ vi.mock("@/lib/desktop", () => ({ desktopBridge: () => bridge.current }))
 vi.mock("@/lib/storage/adapter", () => ({
 	kvHas: (key: string) => Promise.resolve(kv.has(key)),
 	kvSetJson: (key: string, value: unknown) => {
+		if (kvFailures.count > 0) {
+			kvFailures.count--
+
+			return Promise.reject(new Error("kv write failed"))
+		}
+
 		kv.set(key, value)
 
 		return Promise.resolve()
@@ -30,6 +38,7 @@ import { runLegacyWebMigration, VERIFY_TIMEOUT_MS, wipeLegacyWebOnSignOut } from
 import { LEGACY_KEEP_MS, readLegacyMarker, writeLegacyMarker } from "@/lib/legacyWebMigration.logic"
 
 const ROOT = "00000000-0000-4000-8000-000000000001"
+const DIR = "11111111-1111-4111-8111-111111111111"
 
 // Fixtures only: shaped like the old client's values, with made-up content.
 const SDK_CONFIG = {
@@ -78,6 +87,7 @@ beforeEach(() => {
 	idbOutcome = "success"
 	deletedDatabases = []
 	kv.clear()
+	kvFailures.count = 0
 	bridge.current = undefined
 	sdkApi.injectClient.mockResolvedValue(undefined)
 	sdkApi.logout.mockResolvedValue(undefined)
@@ -236,9 +246,24 @@ describe("runLegacyWebMigration", () => {
 		expect(readLegacyMarker()).toEqual({ stage: "done" })
 	})
 
-	it("retries another failure on later starts, then gives up", async () => {
+	it.each(["Server", "Response", "TlsVerification", "Cancelled"])(
+		"keeps the session, unverified, when the account read fails with %s, which says nothing about the session",
+		async kind => {
+			seedOldSession()
+			fetchAccount.mockRejectedValue(sdkError(kind))
+
+			await expect(runLegacyWebMigration(1000)).resolves.toBe(true)
+
+			expect(sdkApi.logout).not.toHaveBeenCalled()
+			expect(session.persistSession).toHaveBeenCalledWith(SESSION)
+			expect(readLegacyMarker()).toMatchObject({ stage: "imported", verified: false })
+			expect(store.has("sdkConfig:4:4")).toBe(true)
+		}
+	)
+
+	it("retries a local failure on later starts, then gives up", async () => {
 		seedOldSession()
-		fetchAccount.mockRejectedValue(sdkError("Server"))
+		fetchAccount.mockRejectedValue(sdkError("Internal"))
 
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			await expect(runLegacyWebMigration(1000 + attempt)).resolves.toBe(false)
@@ -292,6 +317,11 @@ describe("runLegacyWebMigration", () => {
 
 	it("wipes every trace seven days after the import, the theme cookie included, and never the referral cookies", async () => {
 		seedOldSession()
+		// Session copies older builds left under their own keys.
+		for (const key of ["authed", "sdkConfig", "desktopConfig", "authed:3:3:3", "authed:2:2", "sdkConfig:1", "desktopConfig:3:3"]) {
+			store.set(key, JSON.stringify(SDK_CONFIG))
+		}
+
 		store.set("driveSortBy", "{}")
 		store.set("conversationParticipantsContainerOpen:abc", "true")
 		store.set("filen.language", "de")
@@ -349,6 +379,78 @@ describe("runLegacyWebMigration", () => {
 		})
 		expect(kv.get("drive.viewModePreferences.v1")).toEqual({ mode: "global", global: "list", perDirectory: {} })
 		expect(kv.get("remoteConfig.dismissedAnnouncements.v1")).toEqual(["x"])
+	})
+
+	it("maps a directory's settings to My Drive and both shared listings", async () => {
+		seedOldSession()
+		store.set("listType", JSON.stringify({ "shared-in": "grid", [DIR]: "grid" }))
+
+		await runLegacyWebMigration(1000)
+
+		expect(kv.get("drive.viewModePreferences.v1")).toEqual({
+			mode: "perDirectory",
+			global: "list",
+			perDirectory: { "sharedIn:": "grid", [`drive:${DIR}`]: "grid", [`sharedIn:${DIR}`]: "grid", [`sharedOut:${DIR}`]: "grid" }
+		})
+	})
+
+	it("keeps the settings keys when their import fails, and imports them on the next start before the wipe", async () => {
+		seedOldSession()
+		fetchAccount.mockRejectedValue(sdkError("Unauthenticated"))
+		store.set("driveSortBy", JSON.stringify({ [ROOT]: "sizeDesc" }))
+		kvFailures.count = 1
+
+		await expect(runLegacyWebMigration(1000)).resolves.toBe(false)
+		await settle()
+
+		// The session copies go at once; the settings stay for the retry, with the root they map against.
+		expect(store.has("sdkConfig:4:4")).toBe(false)
+		expect(store.has("lockPin")).toBe(false)
+		expect(store.has("driveSortBy")).toBe(true)
+		expect(readLegacyMarker()).toMatchObject({ stage: "retired", prefsAttempts: 1, rootUuid: ROOT })
+
+		await runLegacyWebMigration(2000)
+		await settle()
+
+		expect(kv.get("drive.sortPreferences.v1")).toEqual({
+			mode: "perDirectory",
+			global: "nameAsc",
+			perDirectory: { "drive:": "sizeDesc" }
+		})
+		expect(store.has("driveSortBy")).toBe(false)
+		expect(readLegacyMarker()).toEqual({ stage: "done" })
+	})
+
+	it("retries settings that failed beside an imported session while its copies are kept", async () => {
+		seedOldSession()
+		store.set("defaultNoteType", JSON.stringify("md"))
+		kvFailures.count = 1
+
+		await expect(runLegacyWebMigration(1000)).resolves.toBe(true)
+		expect(readLegacyMarker()).toMatchObject({ stage: "imported", prefsAttempts: 1 })
+
+		await expect(runLegacyWebMigration(2000)).resolves.toBe(false)
+		await settle()
+
+		expect(kv.get("notes.defaultType.v1")).toBe("md")
+		expect(readLegacyMarker()).toMatchObject({ stage: "imported", prefs: true })
+		expect(store.has("sdkConfig:4:4")).toBe(true)
+		expect(sdkApi.injectClient).toHaveBeenCalledTimes(1)
+	})
+
+	it("gives the settings up after repeated failures, and then wipes them", async () => {
+		store.set("authed:4:4:4", "false")
+		store.set("defaultNoteType", JSON.stringify("md"))
+		kvFailures.count = 3
+
+		for (let start = 1; start <= 3; start++) {
+			await runLegacyWebMigration(1000 + start)
+			await settle()
+		}
+
+		expect(kv.has("notes.defaultType.v1")).toBe(false)
+		expect(store.has("defaultNoteType")).toBe(false)
+		expect(readLegacyMarker()).toEqual({ stage: "done" })
 	})
 
 	it("imports the settings of a signed-out user too", async () => {

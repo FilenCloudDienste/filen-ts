@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
 	LEGACY_KEEP_MS,
+	LEGACY_LOCAL_KEYS,
 	LEGACY_MARKER_KEY,
+	LEGACY_MAX_ATTEMPTS,
 	legacyWebWork,
 	mapLegacyDismissedAnnouncements,
 	mapLegacyLanguage,
@@ -44,15 +46,35 @@ describe("legacyWebWork", () => {
 		expect(readLegacyMarker()).toBeNull()
 	})
 
+	it.each(["authed", "sdkConfig:2", "authed:3:3:3", "authed:1:1", "desktopConfig:3:3"])(
+		"migrates (and so wipes) an older build's session key %s",
+		key => {
+			expect(LEGACY_LOCAL_KEYS).toContain(key)
+			store.set(key, "true")
+			expect(legacyWebWork(1000)).toBe("migrate")
+		}
+	)
+
+	it("retries settings that failed to land while an import's copies are kept, until given up", () => {
+		writeLegacyMarker({ stage: "imported", at: 1000, verified: true, prefsAttempts: 1 })
+		expect(legacyWebWork(2000)).toBe("prefs")
+		expect(legacyWebWork(1000 + LEGACY_KEEP_MS)).toBe("wipe")
+
+		writeLegacyMarker({ stage: "imported", at: 1000, verified: true, prefsAttempts: LEGACY_MAX_ATTEMPTS })
+		expect(legacyWebWork(2000)).toBe("none")
+		writeLegacyMarker({ stage: "imported", at: 1000, verified: true, prefs: true })
+		expect(legacyWebWork(2000)).toBe("none")
+	})
+
 	it("keeps an import's copies for seven days, then wipes", () => {
-		writeLegacyMarker({ stage: "imported", at: 1000, verified: true })
+		writeLegacyMarker({ stage: "imported", at: 1000, verified: true, prefs: true })
 
 		expect(legacyWebWork(1000 + LEGACY_KEEP_MS - 1)).toBe("none")
 		expect(legacyWebWork(1000 + LEGACY_KEEP_MS)).toBe("wipe")
 	})
 
 	it("restarts the wait when the clock was set back", () => {
-		writeLegacyMarker({ stage: "imported", at: 5000, verified: true })
+		writeLegacyMarker({ stage: "imported", at: 5000, verified: true, prefs: true })
 
 		expect(legacyWebWork(2000)).toBe("none")
 		expect(readLegacyMarker()?.at).toBe(2000)
@@ -175,7 +197,10 @@ describe("drive sort and view mapping", () => {
 			global: DEFAULT_SORT_PREFERENCES.global,
 			perDirectory: {
 				"drive:": "sizeDesc",
+				// A directory was keyed alike in My Drive and both shared listings.
 				[`drive:${DIR}`]: "nameDesc",
+				[`sharedIn:${DIR}`]: "nameDesc",
+				[`sharedOut:${DIR}`]: "nameDesc",
 				"favorites:": "lastModifiedDesc",
 				"trash:": "sizeAsc",
 				"links:": "nameAsc",
@@ -198,7 +223,9 @@ describe("drive sort and view mapping", () => {
 	it("maps the root as a plain directory when the account is unknown", () => {
 		expect(mapLegacyViewModePreferences(JSON.stringify({ [ROOT]: "grid" }), null, DEFAULT_VIEW_MODE_PREFERENCES)?.perDirectory).toEqual(
 			{
-				[`drive:${ROOT}`]: "grid"
+				[`drive:${ROOT}`]: "grid",
+				[`sharedIn:${ROOT}`]: "grid",
+				[`sharedOut:${ROOT}`]: "grid"
 			}
 		)
 	})

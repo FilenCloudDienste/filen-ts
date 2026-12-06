@@ -18,6 +18,17 @@ export const LEGACY_PREF_KEYS = {
 	dismissedAnnouncements: "dismissedAnnouncements"
 } as const
 
+// The session keys of builds before the last one, versioned 1 to 3 and unversioned before that (the web build's
+// authed key skipped the desktop version). Never read: only wiped, as each holds a plaintext session copy.
+const OLDER_SESSION_KEYS: readonly string[] = [
+	"authed",
+	"sdkConfig",
+	"desktopConfig",
+	...["1", "2", "3"].flatMap(v => [`authed:${v}:${v}:${v}`, `authed:${v}:${v}`, `sdkConfig:${v}`, `desktopConfig:${v}`]),
+	"sdkConfig:3:3",
+	"desktopConfig:3:3"
+]
+
 // Every localStorage key the previous app wrote, removed by the wipe by name (never localStorage.clear(), which
 // would take this app's keys too). Secret copies: the session, desktopConfig (another session copy), the old PIN
 // lock, WebDAV/S3 credentials in the desktop configs. The rest is leftover UI state.
@@ -25,6 +36,7 @@ export const LEGACY_LOCAL_KEYS: readonly string[] = [
 	LEGACY_SESSION_KEYS.authed,
 	LEGACY_SESSION_KEYS.sdkConfig,
 	"desktopConfig:4:4",
+	...OLDER_SESSION_KEYS,
 	"lockPin",
 	"lockTimeout",
 	"lockNextTry",
@@ -64,7 +76,8 @@ export const LEGACY_IDB_CACHE = "Filen_reactQuery"
 // How long the old session copies stay after an import, so going back to the previous app still works.
 export const LEGACY_KEEP_MS = 7 * 24 * 60 * 60 * 1000
 
-// Imports that failed for a reason other than the network before the old copies are given up.
+// Imports that failed for a reason other than the network before the old copies are given up; the settings import
+// counts its own attempts the same way.
 export const LEGACY_MAX_ATTEMPTS = 3
 
 export const LEGACY_MARKER_KEY = "filen.legacyWebMigration.v1"
@@ -79,7 +92,11 @@ const markerSchema = type({
 	"at?": "number",
 	"verified?": "boolean",
 	"language?": "boolean",
+	// The settings landed, or nothing is left to import them from.
 	"prefs?": "boolean",
+	"prefsAttempts?": "number.integer >= 0",
+	// The drive root the settings map against, kept for a retry after the session copies are gone.
+	"rootUuid?": "string",
 	"cacheWiped?": "boolean",
 	"+": "delete"
 })
@@ -127,7 +144,13 @@ function readLocal(key: string): string | null {
 	}
 }
 
-export type LegacyWork = "none" | "migrate" | "wipe"
+export type LegacyWork = "none" | "migrate" | "wipe" | "prefs"
+
+// Whether the settings import is over: landed, given up, or the previous app's data is gone. A null marker has not
+// tried yet.
+export function legacyPrefsSettled(marker: LegacyMarker | null): boolean {
+	return marker !== null && (marker.stage === "done" || marker.prefs === true || (marker.prefsAttempts ?? 0) >= LEGACY_MAX_ATTEMPTS)
+}
 
 // Whether anything of the previous app is left to look at; two synchronous reads when there is not. A browser that
 // never ran the previous app gets a done marker on its first boot. An import whose copies are still kept costs a
@@ -166,7 +189,12 @@ export function legacyWebWork(now: number): LegacyWork {
 				return "none"
 			}
 
-			return now - at >= LEGACY_KEEP_MS ? "wipe" : "none"
+			if (now - at >= LEGACY_KEEP_MS) {
+				return "wipe"
+			}
+
+			// Settings that failed to land are tried again while their source is kept.
+			return legacyPrefsSettled(marker) ? "none" : "prefs"
 		}
 	}
 }
@@ -249,27 +277,34 @@ const legacyViewSchema = type("'list'|'grid'")
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 // The previous app keyed both maps by the last route segment: a directory uuid (the drive root's for My Drive), or
-// one of its fixed views. Each maps to this app's per-directory key (`${variant}:${uuid ?? ""}`); anything else is
-// dropped. Recents has a fixed sort here, so only its view mode carries over.
-function legacyLocationKey(segment: string, rootUuid: string | null, forSort: boolean): string | null {
+// one of its fixed views. Each maps to this app's per-directory keys (`${variant}:${uuid ?? ""}`); anything else is
+// dropped. A directory below the root was keyed alike whether reached in My Drive, shared with the user or shared
+// out, so it maps to each of those listings. Recents has a fixed sort here, so only its view mode carries over.
+function legacyLocationKeys(segment: string, rootUuid: string | null, forSort: boolean): readonly string[] {
 	switch (segment) {
 		case "recents":
-			return forSort ? null : "recents:"
+			return forSort ? [] : ["recents:"]
 		case "favorites":
 		case "trash":
 		case "links":
-			return `${segment}:`
+			return [`${segment}:`]
 		case "shared-in":
-			return "sharedIn:"
+			return ["sharedIn:"]
 		case "shared-out":
-			return "sharedOut:"
+			return ["sharedOut:"]
 	}
 
 	if (!UUID.test(segment)) {
-		return null
+		return []
 	}
 
-	return rootUuid !== null && segment.toLowerCase() === rootUuid.toLowerCase() ? "drive:" : `drive:${segment.toLowerCase()}`
+	const uuid = segment.toLowerCase()
+
+	if (uuid === rootUuid?.toLowerCase()) {
+		return ["drive:"]
+	}
+
+	return [`drive:${uuid}`, `sharedIn:${uuid}`, `sharedOut:${uuid}`]
 }
 
 function mapLegacyEntries<T extends string>(
@@ -287,10 +322,13 @@ function mapLegacyEntries<T extends string>(
 	const entries: Record<string, T> = {}
 
 	for (const [segment, value] of Object.entries(map)) {
-		const key = legacyLocationKey(segment, rootUuid, forSort)
 		const parsed = valueSchema(value)
 
-		if (key !== null && !(parsed instanceof type.errors)) {
+		if (parsed instanceof type.errors) {
+			continue
+		}
+
+		for (const key of legacyLocationKeys(segment, rootUuid, forSort)) {
 			entries[key] = parsed
 		}
 	}
