@@ -1256,7 +1256,11 @@ describe("writing into the picked file", () => {
 		})
 
 		expect(run).toHaveBeenCalledTimes(2)
-		expect(events).toEqual(["start 1", "end 1", "commit failed", "retry", "start 2", "end 2"])
+		// The first producer's end and the failed commit race (the close reaches the file a tick later); the retry
+		// must follow both.
+		expect(events.slice(0, 3).toSorted()).toEqual(["commit failed", "end 1", "start 1"])
+		expect(events[0]).toBe("start 1")
+		expect(events.slice(3)).toEqual(["retry", "start 2", "end 2"])
 		expect(retryWritten).toEqual(chunks)
 		expect(remove).not.toHaveBeenCalled()
 	})
