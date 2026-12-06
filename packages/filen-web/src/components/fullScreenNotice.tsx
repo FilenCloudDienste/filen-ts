@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { useDismissBootSplash } from "@/lib/bootSplash"
+import { reloadToCapabilityReturn } from "@/lib/capabilityReturn"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 
 // Full-screen centred notice for the terminal/capability pages and the router's not-found page. Must
@@ -38,16 +39,9 @@ export function FullScreenNotice({
 	)
 }
 
+// On a capability page, loads the URL that page replaced; elsewhere a plain reload.
 export function ReloadButton() {
 	const { t } = useTranslation()
 
-	return (
-		<Button
-			onClick={() => {
-				window.location.reload()
-			}}
-		>
-			{t("reload")}
-		</Button>
-	)
+	return <Button onClick={reloadToCapabilityReturn}>{t("reload")}</Button>
 }

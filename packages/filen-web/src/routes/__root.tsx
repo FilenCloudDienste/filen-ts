@@ -33,6 +33,7 @@ import { DesktopLockGate } from "@/features/desktop/components/desktopLock"
 import { DesktopWindowKeys } from "@/features/desktop/components/desktopWindowKeys"
 import { ShortcutsHost } from "@/lib/keymap/shortcutsHost"
 import { desktopBridge } from "@/lib/desktop"
+import { capabilityReturnHref, currentHref } from "@/lib/capabilityReturn"
 
 // The bridge never appears or disappears mid-session.
 const IS_DESKTOP = desktopBridge() !== undefined
@@ -89,16 +90,30 @@ function BootGate() {
 	useEffect(() => onCachesClearedElsewhere(), [])
 
 	// A missing cross-origin-isolation, or unavailable OPFS storage, is a distinct, actionable
-	// capability-gate failure with its own dedicated page (not the generic boot-error screen).
+	// capability-gate failure with its own dedicated page (not the generic boot-error screen). The
+	// replaced URL rides the entry's state, so a public link's fragment key is not lost.
 	useEffect(() => {
 		if (reason === "coi" && !onNoCoi) {
-			void navigate({ to: "/no-coi", replace: true })
+			void navigate({ to: "/no-coi", replace: true, state: { capabilityReturn: currentHref() } })
 			return
 		}
 		if (reason === "opfs" && !onNoOpfs) {
-			void navigate({ to: "/no-opfs", replace: true })
+			void navigate({ to: "/no-opfs", replace: true, state: { capabilityReturn: currentHref() } })
 		}
 	}, [reason, onNoCoi, onNoOpfs, navigate])
+
+	// A browser reload of a capability page that now boots goes back to the URL it replaced.
+	useEffect(() => {
+		if (phase !== "ready" || (!onNoCoi && !onNoOpfs)) {
+			return
+		}
+
+		const href = capabilityReturnHref()
+
+		if (href !== undefined) {
+			void navigate({ href, replace: true })
+		}
+	}, [phase, onNoCoi, onNoOpfs, navigate])
 
 	// Side effect off the boot state machine, not a phase of it: once the SDK is ready, register the
 	// service worker and surface any waiting update as a dismissible reload prompt.
