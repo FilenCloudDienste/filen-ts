@@ -27,6 +27,7 @@ import { desktopBridge } from "@/lib/desktop"
 import { syncDesktopShellStrings } from "@/lib/i18n/desktopShell"
 import { refreshDocumentTitle } from "@/lib/head/refreshTitle"
 import { startNativeImageProbes } from "@/lib/nativeImageSupport"
+import { startAnalytics } from "@/lib/analytics"
 
 // A URL an earlier form of the app handed out (a bookmark, a reset email, an old public link) becomes its new address
 // before the router reads it, so every guard and a signed-out visit's return target see only the new one.
@@ -44,6 +45,9 @@ if (legacyTarget !== null) {
 // the boot screen until the SDK is ready. Bypassing that would mean teaching BootGate to read
 // router-internal not-found state for a page whose only action is a router Link.
 const router = createRouter({ routeTree, defaultNotFoundComponent: NotFoundScreen, notFoundMode: "root" })
+
+// Opt-in page views, on the production web host only (lib/analytics.ts).
+startAnalytics(router)
 
 // The previous web app's language and signed-in state, read before the splash weights its phases and the language is
 // detected. The desktop app never ran it.

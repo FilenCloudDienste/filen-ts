@@ -273,5 +273,11 @@ export const common = {
 	/** Body, {{domain}} is the link's own hostname */
 	linkTrustBody: "This link leads to {{domain}}, outside Filen. You won't be asked again for this domain.",
 	/** Confirm button (opens the link in a new tab and remembers the domain) */
-	linkTrustConfirm: "Open link"
+	linkTrustConfirm: "Open link",
+	/** Analytics consent card (bottom-right, web only): its text */
+	cookieConsentDescription: "This site uses cookies to measure and improve your experience.",
+	/** Analytics consent card: declines analytics */
+	cookieConsentOnlyNeeded: "Only needed",
+	/** Analytics consent card: allows analytics */
+	cookieConsentAccept: "Accept"
 } as const

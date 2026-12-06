@@ -364,6 +364,13 @@ const APP_HELP_ROWS = [
 		descriptionKey: "settings:storageOfflineDescription",
 		platform: "desktop"
 	},
+	{
+		id: "analytics",
+		section: "advanced",
+		titleKey: "settings:settingsAnalytics",
+		descriptionKey: "settings:settingsAnalyticsDescription",
+		platform: "web"
+	},
 	{ id: "logs", section: "advanced", titleKey: "settings:settingsLogsTitle", descriptionKey: "settings:settingsLogsDescription" },
 	{
 		id: "thirdPartyNotices",

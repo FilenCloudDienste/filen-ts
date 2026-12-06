@@ -17,6 +17,7 @@ import {
 	VIEW_MODE_PREFERENCES_KV_KEY
 } from "@/features/drive/lib/preferences"
 import { DISMISSED_ANNOUNCEMENTS_KV_KEY } from "@/features/settings/lib/remoteConfig"
+import { ANALYTICS_CONSENT_KV_KEY } from "@/lib/analytics.logic"
 import {
 	expectLegacyVerification,
 	LEGACY_IDB_CACHE,
@@ -27,6 +28,7 @@ import {
 	LEGACY_PREF_KEYS,
 	legacyPrefsSettled,
 	legacyWebWork,
+	mapLegacyAnalyticsConsent,
 	mapLegacyDismissedAnnouncements,
 	mapLegacyNoteType,
 	mapLegacySortPreferences,
@@ -165,11 +167,13 @@ async function importLegacyPrefs(rootUuid: string | null): Promise<void> {
 	const sort = mapLegacySortPreferences(readLocal(LEGACY_PREF_KEYS.sortBy), rootUuid, DEFAULT_SORT_PREFERENCES)
 	const view = mapLegacyViewModePreferences(readLocal(LEGACY_PREF_KEYS.listType), rootUuid, DEFAULT_VIEW_MODE_PREFERENCES)
 	const dismissed = mapLegacyDismissedAnnouncements(readLocal(LEGACY_PREF_KEYS.dismissedAnnouncements))
+	const analyticsConsent = mapLegacyAnalyticsConsent(readLocal(LEGACY_PREF_KEYS.analyticsConsent))
 	const writes: [string, unknown][] = [
 		[DEFAULT_NOTE_TYPE_KV_KEY, noteType],
 		[SORT_PREFERENCES_KV_KEY, sort],
 		[VIEW_MODE_PREFERENCES_KV_KEY, view],
-		[DISMISSED_ANNOUNCEMENTS_KV_KEY, dismissed]
+		[DISMISSED_ANNOUNCEMENTS_KV_KEY, dismissed],
+		[ANALYTICS_CONSENT_KV_KEY, analyticsConsent]
 	]
 
 	await Promise.all(writes.filter(([, value]) => value !== null).map(([key, value]) => writeIfAbsent(key, value)))

@@ -32,6 +32,7 @@ import { SignOutOverlay } from "@/features/shell/components/signOutOverlay"
 import { DesktopLockGate } from "@/features/desktop/components/desktopLock"
 import { DesktopWindowKeys } from "@/features/desktop/components/desktopWindowKeys"
 import { ShortcutsHost } from "@/lib/keymap/shortcutsHost"
+import { AnalyticsConsentPrompt } from "@/features/shell/components/analyticsConsentPrompt"
 import { desktopBridge } from "@/lib/desktop"
 import { capabilityReturnHref, currentHref } from "@/lib/capabilityReturn"
 
@@ -173,6 +174,8 @@ function RootLayout() {
 						    Top positions are no alternative — they intercepted the header buttons and the
 						    listing's first rows. */}
 						<Toaster />
+						{/* The analytics choice, in the toast column, which the Toaster clears; web on the production host only. */}
+						{IS_DESKTOP ? null : <AnalyticsConsentPrompt />}
 						{/* The keyboard shortcuts dialog, for the app, the sign-in pages and public links alike. */}
 						<ShortcutsHost />
 						{/* Asked from a drive job's progress toast or its transfers row, so they live beside the toasts. */}

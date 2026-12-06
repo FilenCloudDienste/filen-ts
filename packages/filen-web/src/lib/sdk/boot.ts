@@ -13,6 +13,7 @@ import { parseEnvelope } from "@filen/shared/session"
 import { takeSeededSession } from "@/e2e-hooks/sessionSeed"
 import { kvClear, storage } from "@/lib/storage/adapter"
 import { keepKeymapsAcrossWipe } from "@/lib/keymap/storage"
+import { keepAnalyticsConsentAcrossWipe, loadAnalyticsConsent } from "@/lib/analytics"
 import { readSignOutPending, writeSignOutPending } from "@/lib/signOutPending"
 import { runLegacyWebMigration, wipeLegacyWebOnSignOut } from "@/lib/legacyWebMigration"
 import { withSessionCheckHeld } from "@/lib/sdk/sessionHealth"
@@ -81,8 +82,8 @@ async function finishPendingSignOut(): Promise<boolean> {
 	wipePendingWatch(() => localStorage)
 
 	const outcomes = await Promise.allSettled([
-		// The accounts' keyboard shortcuts survive, as in the sign-out itself.
-		keepKeymapsAcrossWipe(kvClear),
+		// The accounts' keyboard shortcuts and the analytics choice survive, as in the sign-out itself.
+		keepAnalyticsConsentAcrossWipe(() => keepKeymapsAcrossWipe(kvClear)),
 		clearSessionOutsideKv(),
 		wipeImageCaches(),
 		wipeSwClient(),
@@ -299,6 +300,8 @@ export async function bootSdk(): Promise<void> {
 		// The default note type (the notes sidebar's type marks, a new note's type) once the migration above may have
 		// imported the previous app's, so the value held for this session is the one it stored.
 		const defaultNoteType = loadDefaultNoteType()
+		// The analytics choice likewise (the previous app's is imported above), so a visitor who chose is never asked again.
+		const analyticsConsent = loadAnalyticsConsent()
 		// E2E only: the harness serves the session through a page binding rather than the login form.
 		// Persisting it before the resume below makes the very first load already authed, so the route
 		// guards never see an unauthed state and no navigation is needed to correct one.
@@ -311,7 +314,7 @@ export async function bootSdk(): Promise<void> {
 				signedOut = false
 			}
 		}
-		await Promise.all([devicePreferences, defaultNoteType])
+		await Promise.all([devicePreferences, defaultNoteType, analyticsConsent])
 		// The tree map a failed wipe left is the signed-out account's: the next sign-in navigates without a reload, so
 		// it must not start from it (memory only; the deferred sign-out wipes the row).
 		if (signedOut) {

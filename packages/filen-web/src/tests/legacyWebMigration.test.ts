@@ -381,6 +381,56 @@ describe("runLegacyWebMigration", () => {
 		expect(kv.get("remoteConfig.dismissedAnnouncements.v1")).toEqual(["x"])
 	})
 
+	it("imports the analytics choice verbatim, only where none was made here, and wipes the old key once done", async () => {
+		store.set("authed:4:4:4", "false")
+		store.set("cookieConsent", JSON.stringify("full"))
+
+		await runLegacyWebMigration(1000)
+		await settle()
+
+		expect(kv.get("privacy.analyticsConsent.v1")).toBe("full")
+		expect(store.has("cookieConsent")).toBe(false)
+		expect(readLegacyMarker()).toEqual({ stage: "done" })
+	})
+
+	it("keeps a choice made here over the previous app's", async () => {
+		store.set("authed:4:4:4", "false")
+		store.set("cookieConsent", JSON.stringify("full"))
+		kv.set("privacy.analyticsConsent.v1", "needed")
+
+		await runLegacyWebMigration(1000)
+
+		expect(kv.get("privacy.analyticsConsent.v1")).toBe("needed")
+	})
+
+	it("leaves an undecided visitor undecided", async () => {
+		store.set("authed:4:4:4", "false")
+		store.set("cookieConsent", JSON.stringify("undecided"))
+
+		await runLegacyWebMigration(1000)
+		await settle()
+
+		expect(kv.has("privacy.analyticsConsent.v1")).toBe(false)
+		expect(store.has("cookieConsent")).toBe(false)
+	})
+
+	it("keeps the old analytics choice until its import lands", async () => {
+		store.set("authed:4:4:4", "false")
+		store.set("cookieConsent", JSON.stringify("needed"))
+		kvFailures.count = 1
+
+		await runLegacyWebMigration(1000)
+		await settle()
+
+		expect(store.get("cookieConsent")).toBe(JSON.stringify("needed"))
+
+		await runLegacyWebMigration(2000)
+		await settle()
+
+		expect(kv.get("privacy.analyticsConsent.v1")).toBe("needed")
+		expect(store.has("cookieConsent")).toBe(false)
+	})
+
 	it("maps a directory's settings to My Drive and both shared listings", async () => {
 		seedOldSession()
 		store.set("listType", JSON.stringify({ "shared-in": "grid", [DIR]: "grid" }))

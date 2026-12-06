@@ -5,6 +5,7 @@ import {
 	LEGACY_MARKER_KEY,
 	LEGACY_MAX_ATTEMPTS,
 	legacyWebWork,
+	mapLegacyAnalyticsConsent,
 	mapLegacyDismissedAnnouncements,
 	mapLegacyLanguage,
 	mapLegacyNoteType,
@@ -248,5 +249,24 @@ describe("note type and announcements", () => {
 		expect(mapLegacyDismissedAnnouncements(JSON.stringify(["a", "b"]))).toEqual(["a", "b"])
 		expect(mapLegacyDismissedAnnouncements(JSON.stringify([]))).toBeNull()
 		expect(mapLegacyDismissedAnnouncements(JSON.stringify([1]))).toBeNull()
+	})
+})
+
+describe("analytics consent", () => {
+	it("takes the previous choice verbatim, and nothing else", () => {
+		expect(mapLegacyAnalyticsConsent(JSON.stringify("full"))).toBe("full")
+		expect(mapLegacyAnalyticsConsent(JSON.stringify("needed"))).toBe("needed")
+		expect(mapLegacyAnalyticsConsent(JSON.stringify("undecided"))).toBeNull()
+		expect(mapLegacyAnalyticsConsent("full")).toBeNull()
+		expect(mapLegacyAnalyticsConsent(JSON.stringify("FULL"))).toBeNull()
+		expect(mapLegacyAnalyticsConsent(null)).toBeNull()
+	})
+
+	it("counts the old key as the previous app's data, wiped by name", () => {
+		expect(LEGACY_LOCAL_KEYS.filter(key => key === "cookieConsent")).toHaveLength(1)
+
+		store.set("cookieConsent", JSON.stringify("full"))
+
+		expect(legacyWebWork(1000)).toBe("migrate")
 	})
 })

@@ -3,6 +3,7 @@ import type { NoteType } from "@filen/sdk-rs"
 import { LEGACY_SESSION_KEYS } from "@filen/shared/legacySession"
 import { resolveLanguage, SUPPORTED_LANGUAGES, type SupportedLanguage } from "@filen/shared/languages"
 import { writeSignedInHint } from "@/lib/signedInHint"
+import { analyticsConsentSchema, type AnalyticsConsent } from "@/lib/analytics.logic"
 import type { DriveSortBy } from "@/features/drive/lib/sort"
 import type { DrivePreferences, DriveViewMode } from "@/features/drive/lib/preferences"
 
@@ -15,7 +16,8 @@ export const LEGACY_PREF_KEYS = {
 	noteType: "defaultNoteType",
 	sortBy: "driveSortBy",
 	listType: "listType",
-	dismissedAnnouncements: "dismissedAnnouncements"
+	dismissedAnnouncements: "dismissedAnnouncements",
+	analyticsConsent: "cookieConsent"
 } as const
 
 // The session keys of builds before the last one, versioned 1 to 3 and unversioned before that (the web build's
@@ -45,7 +47,6 @@ export const LEGACY_LOCAL_KEYS: readonly string[] = [
 	"webdavConfig:1",
 	"s3Config:1",
 	...Object.values(LEGACY_PREF_KEYS),
-	"cookieConsent",
 	"videoPlayerVolume",
 	"audioPlayerVolume",
 	"chatNotificationsEnabled",
@@ -364,6 +365,13 @@ export function mapLegacyDismissedAnnouncements(raw: string | null): string[] | 
 	const value = dismissedSchema(parseJson(raw))
 
 	return value instanceof type.errors || value.length === 0 ? null : value
+}
+
+// The analytics choice verbatim; "undecided" or anything else leaves the visitor undecided.
+export function mapLegacyAnalyticsConsent(raw: string | null): AnalyticsConsent | null {
+	const value = analyticsConsentSchema(parseJson(raw))
+
+	return value instanceof type.errors ? null : value
 }
 
 // Synchronous, once at startup, before the first language detection and the splash read what it writes. Moves the

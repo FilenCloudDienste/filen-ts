@@ -300,6 +300,13 @@ export const settings = {
 	settingsShowDotFilenDescription:
 		"The .filen directory holds the settings Filen syncs between your devices. While this is off, it is left out of your drive, search and directory pickers",
 
+	// ── Advanced: privacy (web only) ─────────────────────────────────────────
+	settingsPrivacyTitle: "Privacy",
+	/** Switch — opt in to anonymous page statistics; the same choice as the consent card */
+	settingsAnalytics: "Analytics",
+	settingsAnalyticsDescription:
+		"Share anonymous page statistics to help improve Filen. Addresses are sent without file, directory, note, chat or link IDs",
+
 	// ── Advanced: diagnostic logs ─────────────────────────────────────────────
 	settingsLogsTitle: "Diagnostic logs",
 	/** {{count}} is the ring buffer's max size (500) */

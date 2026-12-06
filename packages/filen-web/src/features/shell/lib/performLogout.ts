@@ -14,6 +14,7 @@ import { wipeLegacyWebOnSignOut } from "@/lib/legacyWebMigration"
 import { clearSession, broadcastAuth } from "@/lib/sdk/session"
 import { kvClear } from "@/lib/storage/adapter"
 import { keepKeymapsAcrossWipe } from "@/lib/keymap/storage"
+import { keepAnalyticsConsentAcrossWipe } from "@/lib/analytics"
 import { wipeImageCaches } from "@/features/shell/lib/wipeImageCaches"
 import { resetVideoSession } from "@/features/videos/lib/session"
 import { resetDriveKeyframes } from "@/features/drive/lib/thumbGenerators"
@@ -266,8 +267,9 @@ async function signOut(run: SignOutRun): Promise<boolean> {
 		sdkLogout: () => sdkApi.logout({ purgeCache: true }),
 		clearSession,
 		// A conversation write already past its checks, in any tab, lands before the wipe, never after it. Each
-		// account's keyboard shortcuts survive it (keyed by account, so the next account never inherits them).
-		kvClear: () => withHistoryWritesHeld(() => keepKeymapsAcrossWipe(kvClear)),
+		// account's keyboard shortcuts survive it (keyed by account, so the next account never inherits them), and so does
+		// this browser's analytics choice.
+		kvClear: () => withHistoryWritesHeld(() => keepAnalyticsConsentAcrossWipe(() => keepKeymapsAcrossWipe(kvClear))),
 		wipeThumbnails: wipeImageCaches,
 		wipeServiceWorker: wipeSwClient,
 		wipeLegacyWeb: wipeLegacyWebOnSignOut,
