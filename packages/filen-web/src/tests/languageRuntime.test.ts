@@ -4,13 +4,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 
-const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }))
+const { toastError, kv } = vi.hoisted(() => ({ toastError: vi.fn(), kv: new Map<string, unknown>() }))
 
 // de, zh and zh-TW ship near-complete catalogs; fr has a partial one.
 vi.mock("@/locales/.catalogs.json", () => ({ default: { languages: { de: 1e9, zh: 1e9, "zh-TW": 1e9, fr: 1 } } }))
 // The real map only holds catalog files that exist on disk.
 vi.mock("@/lib/i18n/catalogUrl", () => ({ catalogUrl: (lang: string) => `/assets/${lang}.json` }))
 vi.mock("sonner", () => ({ toast: { error: toastError } }))
+vi.mock("@/lib/storage/adapter", () => ({
+	kvGetJson: (key: string) => Promise.resolve(kv.get(key) ?? null),
+	kvSetJson: (key: string, value: unknown) => {
+		kv.set(key, value)
+
+		return Promise.resolve()
+	}
+}))
 // The select itself is the shared row's concern; a button per option drives onChange here.
 vi.mock("@/features/settings/components/settingRows", () => ({
 	SettingsSelectRow: (props: { options: readonly { value: string; label: string }[]; onChange: (value: string) => void }) =>
@@ -57,6 +65,7 @@ function setBrowserLanguages(languages: string[]): void {
 beforeEach(async () => {
 	vi.stubGlobal("fetch", fetchMock)
 	localStorage.clear()
+	kv.clear()
 	setBrowserLanguages(["en-US"])
 	await language.applyLanguage("en")
 	fetchMock.mockClear()
@@ -174,8 +183,44 @@ describe("setLanguagePreference", () => {
 		expect(localStorage.getItem(language.LANGUAGE_STORAGE_KEY)).toBeNull()
 		expect(i18n.language).toBe("zh")
 		expect(listener).toHaveBeenCalledTimes(2)
+		// Each pick is kept in kv too, "follow the browser" included.
+		expect(kv.get(language.LANGUAGE_KV_KEY)).toEqual({ pick: null })
 
 		unsubscribe()
+	})
+})
+
+describe("reconcileLanguagePreference", () => {
+	it("makes the localStorage pick the durable one when kv holds none", async () => {
+		localStorage.setItem(language.LANGUAGE_STORAGE_KEY, "de")
+
+		await expect(language.reconcileLanguagePreference()).resolves.toBe(false)
+		expect(kv.get(language.LANGUAGE_KV_KEY)).toEqual({ pick: "de" })
+	})
+
+	it("puts back a pick localStorage lost, and applies it", async () => {
+		kv.set(language.LANGUAGE_KV_KEY, { pick: "de" })
+
+		await expect(language.reconcileLanguagePreference()).resolves.toBe(true)
+		expect(localStorage.getItem(language.LANGUAGE_STORAGE_KEY)).toBe("de")
+		expect(i18n.language).toBe("de")
+	})
+
+	it("prefers the durable pick over one refilled since, including following the browser", async () => {
+		kv.set(language.LANGUAGE_KV_KEY, { pick: null })
+		localStorage.setItem(language.LANGUAGE_STORAGE_KEY, "de")
+
+		await expect(language.reconcileLanguagePreference()).resolves.toBe(true)
+		expect(localStorage.getItem(language.LANGUAGE_STORAGE_KEY)).toBeNull()
+		expect(i18n.language).toBe("en")
+	})
+
+	it("changes nothing when both agree", async () => {
+		kv.set(language.LANGUAGE_KV_KEY, { pick: "de" })
+		localStorage.setItem(language.LANGUAGE_STORAGE_KEY, "de")
+
+		await expect(language.reconcileLanguagePreference()).resolves.toBe(false)
+		expect(fetchMock).not.toHaveBeenCalled()
 	})
 })
 
@@ -256,5 +301,15 @@ describe("startLanguage", () => {
 		await vi.waitFor(() => {
 			expect(i18n.language).toBe("zh")
 		})
+
+		// A cleared storage (a previous-app tab signing out): the pick comes back from kv.
+		kv.set(language.LANGUAGE_KV_KEY, { pick: "zh" })
+		localStorage.clear()
+		window.dispatchEvent(new StorageEvent("storage", { key: null }))
+
+		await vi.waitFor(() => {
+			expect(localStorage.getItem(language.LANGUAGE_STORAGE_KEY)).toBe("zh")
+		})
+		expect(i18n.language).toBe("zh")
 	})
 })

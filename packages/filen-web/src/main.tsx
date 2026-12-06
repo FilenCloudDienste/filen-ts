@@ -8,6 +8,7 @@ import { createRouter, RouterProvider } from "@tanstack/react-router"
 import "@/index.css"
 import { routeTree } from "@/routeTree.gen"
 import { bootSdk, whenBootReady } from "@/lib/sdk/boot"
+import { useBootStore } from "@/stores/boot"
 import { advanceBootSplash, dismissBootSplash } from "@/lib/bootSplash"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { followKeymapAccount } from "@/lib/keymap/account"
@@ -16,7 +17,7 @@ import { NotFoundScreen } from "@/features/shell/components/notFoundScreen"
 import { useReminderStore } from "@/features/shell/store/useReminderStore"
 import { connectFileKindVerdictStorage } from "@/features/drive/lib/fileKindVerdictStorage"
 import "@/features/assistant/loop/register" // side-effect: registers the on-device assistant with its UI
-import { LANGUAGE_STORAGE_KEY, startLanguage } from "@/lib/i18n/language"
+import { LANGUAGE_STORAGE_KEY, reconcileLanguagePreference, startLanguage } from "@/lib/i18n/language"
 import { prepareLegacyWebStartup } from "@/lib/legacyWebMigration.logic"
 import { legacyUrlTarget } from "@/lib/legacyUrl.logic"
 import { installSessionEndedCheck } from "@/features/shell/lib/sessionEnded"
@@ -81,6 +82,10 @@ void whenBootReady().then(() => {
 	setTimeout(dismissBootSplash, 10_000)
 	// File-kind verdicts the listings' first paint reads (an icon, a tile's video badge).
 	connectFileKindVerdictStorage()
+	// The language pick back from kv when localStorage lost it; skipped when storage never opened.
+	if (useBootStore.getState().phase !== "error") {
+		void reconcileLanguagePreference()
+	}
 })
 
 // Every keyboard action, registered before the first render — the defs are static data, so `comboFor`

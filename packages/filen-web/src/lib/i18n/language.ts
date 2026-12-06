@@ -1,11 +1,20 @@
+import { type } from "arktype"
 import { SUPPORTED_LANGUAGES, isSupportedLanguage, languageChain, resolveLanguage, type SupportedLanguage } from "@filen/shared/languages"
 import manifest from "@/locales/.catalogs.json"
 import { EN_CATALOGS, EN_NAMESPACES } from "@/lib/i18n/catalog"
 import { catalogUrl } from "@/lib/i18n/catalogUrl"
 import { i18n } from "@/lib/i18n"
+import { kvGetJson, kvSetJson } from "@/lib/storage/adapter"
 
 // The language pick, in this browser's localStorage. Absent = follow the browser's preferred languages.
 export const LANGUAGE_STORAGE_KEY = "filen.language"
+
+// The pick's durable copy in kv (null = follow the browser). localStorage is what the first render reads
+// synchronously; this is what survives a localStorage.clear(), which a still-open tab of the previous web app runs
+// when it signs out. reconcileLanguagePreference puts it back.
+export const LANGUAGE_KV_KEY = "i18n.languagePick.v1"
+
+const languagePickSchema = type({ pick: "string | null" })
 
 // Below this share of the English keys a catalog is not offered: a partial run would show a half-English UI.
 const COMPLETENESS_THRESHOLD = 0.95
@@ -170,8 +179,7 @@ function notifyPreference(): void {
 	}
 }
 
-/** Stores the pick (null = follow the browser) and applies it. Resolves false when its catalog could not be loaded. */
-export async function setLanguagePreference(lang: SupportedLanguage | null): Promise<boolean> {
+function writeStoredValue(lang: string | null): void {
 	try {
 		if (lang === null) {
 			localStorage.removeItem(LANGUAGE_STORAGE_KEY)
@@ -181,10 +189,56 @@ export async function setLanguagePreference(lang: SupportedLanguage | null): Pro
 	} catch {
 		// Private mode or a full quota: the pick still applies to this tab.
 	}
+}
 
+async function writeDurablePick(lang: string | null): Promise<void> {
+	try {
+		await kvSetJson(LANGUAGE_KV_KEY, { pick: lang })
+	} catch {
+		// Storage unavailable: the localStorage copy alone holds the pick.
+	}
+}
+
+/** Stores the pick (null = follow the browser) and applies it. Resolves false when its catalog could not be loaded. */
+export async function setLanguagePreference(lang: SupportedLanguage | null): Promise<boolean> {
+	writeStoredValue(lang)
+	void writeDurablePick(lang)
 	notifyPreference()
 
 	return await applyLanguage(lang ?? detectLanguage())
+}
+
+/**
+ * Once kv is open: the durable copy is the pick. A localStorage copy that differs (cleared, or refilled from the
+ * previous web app's language after its import marker went with it) is put back and the UI follows; with no durable
+ * copy yet, the localStorage one becomes it. Resolves true when it put the pick back. Never rejects.
+ */
+export async function reconcileLanguagePreference(): Promise<boolean> {
+	let durable: { pick: string | null } | null
+
+	try {
+		durable = await kvGetJson(LANGUAGE_KV_KEY, languagePickSchema)
+	} catch {
+		return false
+	}
+
+	const local = storedValue()
+
+	if (durable === null) {
+		await writeDurablePick(local)
+
+		return false
+	}
+
+	if (durable.pick === local) {
+		return false
+	}
+
+	writeStoredValue(durable.pick)
+	notifyPreference()
+	await applyLanguage(detectLanguage())
+
+	return true
 }
 
 let started = false
@@ -200,11 +254,18 @@ export function startLanguage(waitMs = FIRST_RENDER_WAIT_MS): Promise<void> {
 
 	started = true
 
-	// Another tab's pick; null is a cleared storage.
+	// Another tab's pick; null is a cleared storage, whose pick comes back from kv.
 	window.addEventListener("storage", event => {
-		if (event.key === LANGUAGE_STORAGE_KEY || event.key === null) {
+		if (event.key === LANGUAGE_STORAGE_KEY) {
 			notifyPreference()
 			void applyLanguage(detectLanguage())
+		} else if (event.key === null) {
+			void reconcileLanguagePreference().then(restored => {
+				if (!restored) {
+					notifyPreference()
+					void applyLanguage(detectLanguage())
+				}
+			})
 		}
 	})
 
