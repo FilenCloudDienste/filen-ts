@@ -176,7 +176,7 @@ import { classifyNavigation, isTrustedSender } from "./navigation.ts"
 import { isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
-import { registerAppProtocol, registerDevProxy } from "./serve.ts"
+import { createSwBypassLog, registerAppProtocol, registerDevProxy } from "./serve.ts"
 import {
 	type BusyState,
 	busyDetail,
@@ -3513,6 +3513,7 @@ if (!instanceLock.held) {
 			powerMonitor.on("lock-screen", lockNow)
 			sessionEnd.watchPowerMonitor(powerMonitor)
 
+			const swBypassLog = createSwBypassLog(warn)
 			const offlineRoute: OfflineRouteDeps = {
 				localPath: uuid => offlineService.localPath(uuid),
 				missing: uuid => {
@@ -3523,9 +3524,15 @@ if (!instanceLock.held) {
 
 			// Without its headers the web app cannot run (no cross-origin isolation, no CSP), so a missing file is fatal.
 			if (webDevServer === undefined) {
-				registerAppProtocol(SCHEME, webDist, parseHeaders(readFileSync(path.join(webDist, "_headers"), "utf8")), offlineRoute)
+				registerAppProtocol(
+					SCHEME,
+					webDist,
+					parseHeaders(readFileSync(path.join(webDist, "_headers"), "utf8")),
+					offlineRoute,
+					swBypassLog
+				)
 			} else {
-				registerDevProxy(SCHEME, webDevServer, offlineRoute)
+				registerDevProxy(SCHEME, webDevServer, offlineRoute, swBypassLog)
 			}
 
 			// The profile's files went before ready; Chromium's own removal catches what that list does not name.

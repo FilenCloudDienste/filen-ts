@@ -12,12 +12,60 @@ export interface RequestInfo {
 
 export type Resolution =
 	| { kind: "file"; relPath: string; onMissing: "index" | "notFound" }
-	| { kind: "brokenDownload" }
+	| { kind: "brokenDownload"; path: string }
 	| { kind: "notFound" }
 
 // The service worker owns /sw/ (filen-web src/lib/sw/protocol.ts). A request for it that reaches the shell is one
 // the worker never saw; the page navigates to that URL to save, so anything but a failed load replaces the app.
 const SW_PREFIX = "/sw/"
+
+// A /sw/ request that reached main is logged by its route kind only (never the URL: its id names a registration), at
+// most once per window and kind; the ones held back are counted in one line when the window ends.
+const SW_BYPASS_LOG_WINDOW_MS = 60_000
+
+export function swBypassKind(path: string): string {
+	return path.startsWith(`${SW_PREFIX}download/`) ? "download" : "other"
+}
+
+// `path` is the decoded one routing went by.
+export function createSwBypassLog(
+	warn: (message: string) => void,
+	now: () => number = Date.now
+): (path: string, request: RequestInfo) => void {
+	const kinds = new Map<string, { last: number; held: number; flush: ReturnType<typeof setTimeout> | null }>()
+
+	return (path, request) => {
+		const kind = swBypassKind(path)
+		const at = now()
+		let entry = kinds.get(kind)
+
+		if (entry === undefined) {
+			entry = { last: Number.NEGATIVE_INFINITY, held: 0, flush: null }
+			kinds.set(kind, entry)
+		}
+
+		const line = `serve: a /sw/ request reached the shell, not the service worker kind=${kind}`
+
+		if (at - entry.last < SW_BYPASS_LOG_WINDOW_MS) {
+			const held = entry
+
+			held.held++
+			held.flush ??= setTimeout(
+				() => {
+					held.flush = null
+					warn(`${line}: +${String(held.held)} more held back`)
+					held.held = 0
+				},
+				Math.max(0, held.last + SW_BYPASS_LOG_WINDOW_MS - at)
+			)
+
+			return
+		}
+
+		entry.last = at
+		warn(`${line} navigation=${String(isNavigation(request))}`)
+	}
+}
 
 // Mirrors filen-web/cloudflare/worker.ts: a navigation that matches no file gets the SPA's index.html, any other
 // miss a real 404, so a stale hashed asset is never answered with HTML.
@@ -29,16 +77,23 @@ export function isNavigation(request: RequestInfo): boolean {
 	return request.method === "GET" && request.accept.includes("text/html")
 }
 
+// The path a request routes by; null for one that does not decode.
+function decodedPath(pathname: string): string | null {
+	try {
+		return decodeURIComponent(pathname)
+	} catch {
+		return null
+	}
+}
+
 export function resolveRequest(pathname: string, request: RequestInfo): Resolution {
 	if (request.method !== "GET" && request.method !== "HEAD") {
 		return { kind: "notFound" }
 	}
 
-	let decoded: string
+	const decoded = decodedPath(pathname)
 
-	try {
-		decoded = decodeURIComponent(pathname)
-	} catch {
+	if (decoded === null) {
 		return { kind: "notFound" }
 	}
 
@@ -47,7 +102,7 @@ export function resolveRequest(pathname: string, request: RequestInfo): Resoluti
 	}
 
 	if (decoded.startsWith(SW_PREFIX)) {
-		return { kind: "brokenDownload" }
+		return { kind: "brokenDownload", path: decoded }
 	}
 
 	const relPath = decoded === "/" ? "index.html" : decoded.slice(1)
@@ -106,15 +161,24 @@ function requestInfo(request: Request): RequestInfo {
 }
 
 // Stored offline copies are main's to serve in development too: the dev server never sees them.
-export function registerDevProxy(scheme: string, devOrigin: string, offline: OfflineRouteDeps): void {
+export function registerDevProxy(
+	scheme: string,
+	devOrigin: string,
+	offline: OfflineRouteDeps,
+	onSwBypass?: (pathname: string, request: RequestInfo) => void
+): void {
 	protocol.handle(scheme, request => {
-		if (isOfflineRequest(new URL(request.url).pathname)) {
+		const { pathname } = new URL(request.url)
+
+		if (isOfflineRequest(pathname)) {
 			return serveOffline(request, offline, isNavigation(requestInfo(request)))
 		}
 
 		const target = devServerUrl(request.url, devOrigin)
 
 		if (target === null) {
+			onSwBypass?.(decodedPath(pathname) ?? pathname, requestInfo(request))
+
 			return Response.error()
 		}
 
@@ -126,7 +190,13 @@ export function registerDevProxy(scheme: string, devOrigin: string, offline: Off
 	})
 }
 
-export function registerAppProtocol(scheme: string, distDir: string, rules: readonly HeaderRule[], offline: OfflineRouteDeps): void {
+export function registerAppProtocol(
+	scheme: string,
+	distDir: string,
+	rules: readonly HeaderRule[],
+	offline: OfflineRouteDeps,
+	onSwBypass?: (pathname: string, request: RequestInfo) => void
+): void {
 	protocol.handle(scheme, async request => {
 		const { pathname } = new URL(request.url)
 		const info = requestInfo(request)
@@ -138,6 +208,8 @@ export function registerAppProtocol(scheme: string, distDir: string, rules: read
 		const resolution = resolveRequest(pathname, info)
 
 		if (resolution.kind === "brokenDownload") {
+			onSwBypass?.(resolution.path, info)
+
 			return Response.error()
 		}
 
