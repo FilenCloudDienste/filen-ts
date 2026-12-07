@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "บัญชี",
-		"accountWithStatus": "บัญชี: {{status}}",
 		"activityDetails": "รายละเอียด",
 		"activityDetailsDescription": "รายการเหล่านี้ล้มเหลว:",
 		"activityProgress": "ความคืบหน้า",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "โปรดป้อนชื่อของคุณ",
 		"settingsBillingWithdrawNoneEligible": "ขณะนี้ไม่มีสัญญาที่สามารถถอนตัวได้",
 		"settingsBillingWithdrawReceiptMissing": "ได้รับการถอนตัวของคุณแล้ว แต่อีเมลยืนยันอาจไม่ได้ถูกส่ง หากคุณไม่ได้รับ โปรดติดต่อฝ่ายสนับสนุน",
-		"settingsBillingWithdrawStatus": "ถอนตัวจากสัญญาได้จนถึง {{date}}",
 		"settingsBillingWithdrawSuccess": "ได้รับการถอนตัวของคุณแล้ว คุณจะได้รับการยืนยันทางอีเมล",
 		"settingsBillingWithdrawUntil": "จนถึง {{date}}",
 		"settingsBillingWithdrawalReceived": "ได้รับการถอนตัวเมื่อ {{date}}",

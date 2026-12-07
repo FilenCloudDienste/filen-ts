@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Tili",
-		"accountWithStatus": "Tili: {{status}}",
 		"activityDetails": "Tiedot",
 		"activityDetailsDescription": "Nämä kohteet epäonnistuivat:",
 		"activityProgress": "Edistyminen",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Anna nimesi.",
 		"settingsBillingWithdrawNoneEligible": "Mitään sopimusta ei voi peruuttaa juuri nyt.",
 		"settingsBillingWithdrawReceiptMissing": "Peruuttamisesi on vastaanotettu, mutta vahvistussähköpostia ei ehkä lähetetty. Jos sitä ei kuulu, ota yhteyttä tukeen.",
-		"settingsBillingWithdrawStatus": "sopimuksen peruuttaminen mahdollista {{date}} asti",
 		"settingsBillingWithdrawSuccess": "Peruuttamisesi on vastaanotettu. Vahvistus lähetetään sähköpostitse.",
 		"settingsBillingWithdrawUntil": "{{date}} asti",
 		"settingsBillingWithdrawalReceived": "Peruminen vastaanotettu {{date}}",

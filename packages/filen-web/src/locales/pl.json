@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Konto",
-		"accountWithStatus": "Konto: {{status}}",
 		"activityDetails": "Szczegóły",
 		"activityDetailsDescription": "Te elementy się nie powiodły:",
 		"activityProgress": "Postęp",
@@ -8470,7 +8469,6 @@
 		"settingsBillingWithdrawNameRequired": "Wpisz swoje imię i nazwisko.",
 		"settingsBillingWithdrawNoneEligible": "Obecnie nie można odstąpić od żadnej umowy.",
 		"settingsBillingWithdrawReceiptMissing": "Otrzymaliśmy Twoje odstąpienie, ale e-mail z potwierdzeniem mógł nie zostać wysłany. Jeśli nie dotrze, skontaktuj się z pomocą techniczną.",
-		"settingsBillingWithdrawStatus": "odstąpienie od umowy możliwe do {{date}}",
 		"settingsBillingWithdrawSuccess": "Otrzymaliśmy Twoje odstąpienie. Potwierdzenie zostanie wysłane e-mailem.",
 		"settingsBillingWithdrawUntil": "do {{date}}",
 		"settingsBillingWithdrawalReceived": "Odstąpienie otrzymano {{date}}",

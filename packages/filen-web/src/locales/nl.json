@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Account",
-		"accountWithStatus": "Account: {{status}}",
 		"activityDetails": "Details",
 		"activityDetailsDescription": "Deze items zijn mislukt:",
 		"activityProgress": "Voortgang",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Voer je naam in.",
 		"settingsBillingWithdrawNoneEligible": "Er is momenteel geen overeenkomst die kan worden herroepen.",
 		"settingsBillingWithdrawReceiptMissing": "Je herroeping is ontvangen, maar de bevestigingsmail is mogelijk niet verzonden. Neem contact op met support als deze niet aankomt.",
-		"settingsBillingWithdrawStatus": "herroeping van overeenkomst mogelijk tot {{date}}",
 		"settingsBillingWithdrawSuccess": "Je herroeping is ontvangen. Er volgt een bevestiging per e-mail.",
 		"settingsBillingWithdrawUntil": "tot {{date}}",
 		"settingsBillingWithdrawalReceived": "Herroeping ontvangen op {{date}}",

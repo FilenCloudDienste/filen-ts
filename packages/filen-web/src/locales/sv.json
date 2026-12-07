@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Konto",
-		"accountWithStatus": "Konto: {{status}}",
 		"activityDetails": "Detaljer",
 		"activityDetailsDescription": "Dessa objekt misslyckades:",
 		"activityProgress": "Förlopp",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Ange ditt namn.",
 		"settingsBillingWithdrawNoneEligible": "Inget avtal kan ångras just nu.",
 		"settingsBillingWithdrawReceiptMissing": "Din ångran har tagits emot, men bekräftelsemejlet kanske inte har skickats. Kontakta supporten om det inte kommer fram.",
-		"settingsBillingWithdrawStatus": "möjligt att ångra avtalet till och med {{date}}",
 		"settingsBillingWithdrawSuccess": "Din ångran har tagits emot. En bekräftelse skickas via e-post.",
 		"settingsBillingWithdrawUntil": "till och med {{date}}",
 		"settingsBillingWithdrawalReceived": "Ångran mottagen {{date}}",

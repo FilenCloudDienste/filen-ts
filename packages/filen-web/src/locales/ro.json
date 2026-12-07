@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Cont",
-		"accountWithStatus": "Cont: {{status}}",
 		"activityDetails": "Detalii",
 		"activityDetailsDescription": "Aceste elemente au eșuat:",
 		"activityProgress": "Progres",
@@ -8068,7 +8067,6 @@
 		"settingsBillingWithdrawNameRequired": "Introdu numele tău.",
 		"settingsBillingWithdrawNoneEligible": "Momentan nu te poți retrage din niciun contract.",
 		"settingsBillingWithdrawReceiptMissing": "Retragerea ta a fost primită, dar e posibil ca e-mailul de confirmare să nu fi fost trimis. Dacă nu îl primești, contactează asistența.",
-		"settingsBillingWithdrawStatus": "retragerea din contract este posibilă până pe {{date}}",
 		"settingsBillingWithdrawSuccess": "Retragerea ta a fost primită. Vei primi o confirmare prin e-mail.",
 		"settingsBillingWithdrawUntil": "până pe {{date}}",
 		"settingsBillingWithdrawalReceived": "Retragere primită pe {{date}}",

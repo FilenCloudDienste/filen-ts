@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Аккаунт",
-		"accountWithStatus": "Аккаунт: {{status}}",
 		"activityDetails": "Подробности",
 		"activityDetailsDescription": "Не удалось обработать эти элементы:",
 		"activityProgress": "Прогресс",
@@ -8470,7 +8469,6 @@
 		"settingsBillingWithdrawNameRequired": "Введите своё имя.",
 		"settingsBillingWithdrawNoneEligible": "Сейчас нет договоров, от которых можно отказаться.",
 		"settingsBillingWithdrawReceiptMissing": "Ваш отказ получен, но письмо с подтверждением, возможно, не было отправлено. Если оно не придёт, обратитесь в поддержку.",
-		"settingsBillingWithdrawStatus": "отказ от договора возможен до {{date}}",
 		"settingsBillingWithdrawSuccess": "Ваш отказ получен. Подтверждение придёт по эл. почте.",
 		"settingsBillingWithdrawUntil": "до {{date}}",
 		"settingsBillingWithdrawalReceived": "Отказ получен {{date}}",

@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "계정",
-		"accountWithStatus": "계정: {{status}}",
 		"activityDetails": "세부 정보",
 		"activityDetailsDescription": "다음 항목이 실패했습니다:",
 		"activityProgress": "진행률",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "이름을 입력하세요.",
 		"settingsBillingWithdrawNoneEligible": "현재 철회할 수 있는 계약이 없습니다.",
 		"settingsBillingWithdrawReceiptMissing": "철회 요청이 접수되었지만 확인 이메일이 발송되지 않았을 수 있습니다. 이메일이 도착하지 않으면 고객 지원팀에 문의하세요.",
-		"settingsBillingWithdrawStatus": "{{date}}까지 계약 철회 가능",
 		"settingsBillingWithdrawSuccess": "철회 요청이 접수되었습니다. 확인 메일이 발송될 예정입니다.",
 		"settingsBillingWithdrawUntil": "{{date}}까지",
 		"settingsBillingWithdrawalReceived": "{{date}}에 철회 접수됨",

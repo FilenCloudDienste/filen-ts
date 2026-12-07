@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Konto",
-		"accountWithStatus": "Konto: {{status}}",
 		"activityDetails": "Detaljer",
 		"activityDetailsDescription": "Disse elementene mislyktes:",
 		"activityProgress": "Fremdrift",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Skriv inn navnet ditt.",
 		"settingsBillingWithdrawNoneEligible": "Det er ingen avtale du kan gå fra akkurat nå.",
 		"settingsBillingWithdrawReceiptMissing": "Vi har mottatt at du bruker angreretten, men bekreftelsen på e-post er kanskje ikke sendt. Hvis den ikke kommer, kontakter du kundestøtte.",
-		"settingsBillingWithdrawStatus": "angrerett kan brukes til {{date}}",
 		"settingsBillingWithdrawSuccess": "Vi har mottatt at du bruker angreretten. En bekreftelse kommer på e-post.",
 		"settingsBillingWithdrawUntil": "til {{date}}",
 		"settingsBillingWithdrawalReceived": "Angrerett mottatt {{date}}",

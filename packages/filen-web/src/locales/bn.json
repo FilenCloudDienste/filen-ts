@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "অ্যাকাউন্ট",
-		"accountWithStatus": "অ্যাকাউন্ট: {{status}}",
 		"activityDetails": "বিস্তারিত",
 		"activityDetailsDescription": "এই আইটেমগুলো ব্যর্থ হয়েছে:",
 		"activityProgress": "অগ্রগতি",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "অনুগ্রহ করে আপনার নাম লিখুন।",
 		"settingsBillingWithdrawNoneEligible": "এই মুহূর্তে কোনো চুক্তি প্রত্যাহার করা যাবে না।",
 		"settingsBillingWithdrawReceiptMissing": "আপনার প্রত্যাহারের আবেদন গৃহীত হয়েছে, তবে নিশ্চিতকরণ ইমেলটি হয়তো পাঠানো হয়নি। এটি না পৌঁছালে অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।",
-		"settingsBillingWithdrawStatus": "{{date}} পর্যন্ত চুক্তি প্রত্যাহার করা সম্ভব",
 		"settingsBillingWithdrawSuccess": "আপনার প্রত্যাহারের আবেদন গৃহীত হয়েছে। ইমেলে একটি নিশ্চিতকরণ পাঠানো হবে।",
 		"settingsBillingWithdrawUntil": "{{date}} পর্যন্ত",
 		"settingsBillingWithdrawalReceived": "{{date}}-এ প্রত্যাহারের আবেদন গৃহীত হয়েছে",

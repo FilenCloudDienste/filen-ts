@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "帳號",
-		"accountWithStatus": "帳號：{{status}}",
 		"activityDetails": "詳細資料",
 		"activityDetailsDescription": "以下項目失敗：",
 		"activityProgress": "進度",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "請輸入你的姓名。",
 		"settingsBillingWithdrawNoneEligible": "目前沒有可撤回的合約。",
 		"settingsBillingWithdrawReceiptMissing": "已收到你的撤回申請，但確認信可能未寄出。若未收到，請聯絡客服支援。",
-		"settingsBillingWithdrawStatus": "可撤回合約，期限至 {{date}}",
 		"settingsBillingWithdrawSuccess": "已收到你的撤回申請。確認信將以電子郵件寄送給你。",
 		"settingsBillingWithdrawUntil": "截至 {{date}}",
 		"settingsBillingWithdrawalReceived": "已於 {{date}} 收到撤回申請",

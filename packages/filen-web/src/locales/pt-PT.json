@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Conta",
-		"accountWithStatus": "Conta: {{status}}",
 		"activityDetails": "Detalhes",
 		"activityDetailsDescription": "Estes itens falharam:",
 		"activityProgress": "Progresso",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Introduza o seu nome.",
 		"settingsBillingWithdrawNoneEligible": "De momento, não é possível resolver nenhum contrato.",
 		"settingsBillingWithdrawReceiptMissing": "A sua resolução foi recebida, mas o e-mail de confirmação pode não ter sido enviado. Se não o receber, contacte o suporte.",
-		"settingsBillingWithdrawStatus": "resolução do contrato possível até {{date}}",
 		"settingsBillingWithdrawSuccess": "A sua resolução foi recebida. Receberá uma confirmação por e-mail.",
 		"settingsBillingWithdrawUntil": "até {{date}}",
 		"settingsBillingWithdrawalReceived": "Resolução recebida em {{date}}",

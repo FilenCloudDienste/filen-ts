@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Hesap",
-		"accountWithStatus": "Hesap: {{status}}",
 		"activityDetails": "Ayrıntılar",
 		"activityDetailsDescription": "Şu öğeler başarısız oldu:",
 		"activityProgress": "İlerleme",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Lütfen adınızı girin.",
 		"settingsBillingWithdrawNoneEligible": "Şu anda cayılabilecek bir sözleşme yok.",
 		"settingsBillingWithdrawReceiptMissing": "Cayma talebiniz alındı, ancak onay e-postası gönderilememiş olabilir. Ulaşmazsa lütfen destek ekibiyle iletişime geçin.",
-		"settingsBillingWithdrawStatus": "{{date}} tarihine kadar sözleşmeden cayma mümkün",
 		"settingsBillingWithdrawSuccess": "Cayma talebiniz alındı. E-posta ile bir onay gönderilecek.",
 		"settingsBillingWithdrawUntil": "{{date}} tarihine kadar",
 		"settingsBillingWithdrawalReceived": "Cayma talebi {{date}} tarihinde alındı",

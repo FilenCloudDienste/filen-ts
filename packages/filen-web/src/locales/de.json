@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Konto",
-		"accountWithStatus": "Konto: {{status}}",
 		"activityDetails": "Details",
 		"activityDetailsDescription": "Diese Elemente sind fehlgeschlagen:",
 		"activityProgress": "Fortschritt",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Bitte geben Sie Ihren Namen ein.",
 		"settingsBillingWithdrawNoneEligible": "Derzeit kann kein Vertrag widerrufen werden.",
 		"settingsBillingWithdrawReceiptMissing": "Ihr Widerruf ist eingegangen, die Bestätigungs-E-Mail wurde jedoch möglicherweise nicht gesendet. Falls sie nicht ankommt, wenden Sie sich bitte an den Support.",
-		"settingsBillingWithdrawStatus": "Vertragswiderruf bis {{date}} möglich",
 		"settingsBillingWithdrawSuccess": "Ihr Widerruf ist eingegangen. Eine Bestätigung folgt per E-Mail.",
 		"settingsBillingWithdrawUntil": "bis {{date}}",
 		"settingsBillingWithdrawalReceived": "Widerruf am {{date}} eingegangen",

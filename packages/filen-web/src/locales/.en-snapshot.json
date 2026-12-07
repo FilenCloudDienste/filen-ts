@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Account",
-		"accountWithStatus": "Account: {{status}}",
 		"activityDetails": "Details",
 		"activityDetailsDescription": "These items failed:",
 		"activityProgress": "Progress",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Please enter your name.",
 		"settingsBillingWithdrawNoneEligible": "No contract can be withdrawn from right now.",
 		"settingsBillingWithdrawReceiptMissing": "Your withdrawal has been received, but the confirmation email may not have been sent. If it does not arrive, please contact support.",
-		"settingsBillingWithdrawStatus": "contract withdrawal possible until {{date}}",
 		"settingsBillingWithdrawSuccess": "Your withdrawal has been received. A confirmation will follow by email.",
 		"settingsBillingWithdrawUntil": "until {{date}}",
 		"settingsBillingWithdrawalReceived": "Withdrawal received on {{date}}",

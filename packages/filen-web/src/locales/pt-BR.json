@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Conta",
-		"accountWithStatus": "Conta: {{status}}",
 		"activityDetails": "Detalhes",
 		"activityDetailsDescription": "Estes itens falharam:",
 		"activityProgress": "Progresso",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Digite seu nome.",
 		"settingsBillingWithdrawNoneEligible": "No momento, não é possível desistir de nenhum contrato.",
 		"settingsBillingWithdrawReceiptMissing": "Sua desistência foi recebida, mas o e-mail de confirmação pode não ter sido enviado. Se ele não chegar, entre em contato com o suporte.",
-		"settingsBillingWithdrawStatus": "desistência do contrato possível até {{date}}",
 		"settingsBillingWithdrawSuccess": "Sua desistência foi recebida. Uma confirmação será enviada por e-mail.",
 		"settingsBillingWithdrawUntil": "até {{date}}",
 		"settingsBillingWithdrawalReceived": "Desistência recebida em {{date}}",

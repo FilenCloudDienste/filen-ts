@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Účet",
-		"accountWithStatus": "Účet: {{status}}",
 		"activityDetails": "Podrobnosti",
 		"activityDetailsDescription": "Tyto položky selhaly:",
 		"activityProgress": "Průběh",
@@ -8068,7 +8067,6 @@
 		"settingsBillingWithdrawNameRequired": "Zadejte prosím své jméno.",
 		"settingsBillingWithdrawNoneEligible": "Momentálně nelze odstoupit od žádné smlouvy.",
 		"settingsBillingWithdrawReceiptMissing": "Vaše odstoupení bylo přijato, ale potvrzovací e-mail možná nebyl odeslán. Pokud nedorazí, kontaktujte prosím podporu.",
-		"settingsBillingWithdrawStatus": "odstoupení od smlouvy možné do {{date}}",
 		"settingsBillingWithdrawSuccess": "Vaše odstoupení bylo přijato. Potvrzení vám přijde e-mailem.",
 		"settingsBillingWithdrawUntil": "do {{date}}",
 		"settingsBillingWithdrawalReceived": "Odstoupení přijato {{date}}",
