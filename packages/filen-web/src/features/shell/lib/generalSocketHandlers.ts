@@ -2,7 +2,7 @@ import type { SocketEvent, UserEventResult } from "@filen/sdk-rs"
 import { registerSocketHandler } from "@/lib/sdk/socket"
 import { cachedQuery, invalidateJoiningInFlight } from "@/queries/patch"
 import { EVENTS_QUERY_KEY, spliceNewEvent } from "@/features/settings/queries/events"
-import { performLogout } from "@/features/shell/lib/performLogout"
+import { reportSessionSuspect } from "@/lib/sdk/sessionHealth"
 import { log } from "@/lib/log"
 
 // The realtime GENERAL event handlers — the account-scoped socket category (password changes + the
@@ -22,16 +22,10 @@ export function handleGeneralEvent(event: GeneralSocketEvent): void {
 
 	switch (inner.type) {
 		case "passwordChanged": {
-			// The server rotated this session's credentials out from under us — force the SAME full local
-			// wipe + reload the account menu's sign-out drives, so no decrypted state survives a password
-			// change made from another device. `forced`: a dirty preview buffer can delay the wipe (the one
-			// chance to copy that text out — nothing can be saved into a server-dead session) but never
-			// cancel it, so this always completes. Fire-and-forget: performLogout isolates every phase and
-			// never rejects, but its own reload can throw synchronously, so the promise is owned with a
-			// catch here.
-			void performLogout({ forced: true }).catch((e: unknown) => {
-				log.error("socket", "passwordChanged force-logout failed", e)
-			})
+			// Sent to the old and the new key alike, so the tab that made the change hears it too: the session check
+			// decides. It keeps a session the server still accepts (this tab's change, or another tab's saved key)
+			// and signs out one it revoked (a change made on another device).
+			reportSessionSuspect()
 
 			break
 		}

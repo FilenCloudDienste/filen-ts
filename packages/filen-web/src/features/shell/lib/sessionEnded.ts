@@ -51,34 +51,55 @@ async function adoptRotatedKey(deps: SessionEndedDeps): Promise<boolean> {
 
 export function createSessionEndedCheck(deps: SessionEndedDeps): () => Promise<void> {
 	let running = false
+	let reports = 0
 	let ended = false
 
+	// True once it signed out.
+	async function checkOnce(): Promise<boolean> {
+		if (!deps.isOnline() || deps.signOutPending()) {
+			return false
+		}
+
+		for (let round = 0; round < 2; round++) {
+			if (round > 0) {
+				await deps.wait(SESSION_RECHECK_MS)
+			}
+
+			if ((await probeOutcome(deps)) !== "ended" || (await adoptRotatedKey(deps))) {
+				return false
+			}
+		}
+
+		// Another tab may have started the sign-out meanwhile, or the network gone.
+		if (!deps.isOnline() || deps.signOutPending()) {
+			return false
+		}
+
+		ended = true
+		log.warn("session", "the server no longer accepts this session; signing out")
+		await deps.signOut()
+
+		return true
+	}
+
 	return async () => {
-		if (running || ended || !deps.isOnline() || deps.signOutPending()) {
+		reports++
+
+		if (ended || running) {
 			return
 		}
 
 		running = true
 
 		try {
-			for (let round = 0; round < 2; round++) {
-				if (round > 0) {
-					await deps.wait(SESSION_RECHECK_MS)
-				}
+			let seen: number
+			let signedOut: boolean
 
-				if ((await probeOutcome(deps)) !== "ended" || (await adoptRotatedKey(deps))) {
-					return
-				}
-			}
-
-			// Another tab may have started the sign-out meanwhile, or the network gone.
-			if (!deps.isOnline() || deps.signOutPending()) {
-				return
-			}
-
-			ended = true
-			log.warn("session", "the server no longer accepts this session; signing out")
-			await deps.signOut()
+			// A report during a check may postdate its probe (a key revoked meanwhile): checked once more after it.
+			do {
+				seen = reports
+				signedOut = await checkOnce()
+			} while (!signedOut && reports !== seen)
 		} finally {
 			running = false
 		}
