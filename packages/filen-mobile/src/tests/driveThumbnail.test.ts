@@ -4,14 +4,23 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 import { createElement } from "react"
 import { render, waitFor, act } from "@testing-library/react"
 
-const { mockGenerate, mockCanGenerate, mockHasThumbnail, mockIsUnavailable, mockInvalidateFile, appStateListeners } = vi.hoisted(() => ({
-	mockGenerate: vi.fn(),
-	mockCanGenerate: vi.fn(() => true),
-	mockHasThumbnail: vi.fn(() => false),
-	mockIsUnavailable: vi.fn(() => false),
-	mockInvalidateFile: vi.fn(),
-	appStateListeners: new Set<(state: string) => void>()
-}))
+const { mockGenerate, mockCanGenerate, mockHasThumbnail, mockIsUnavailable, mockInvalidateFile, appStateListeners, policy, focus } =
+	vi.hoisted(() => ({
+		mockGenerate: vi.fn(),
+		mockCanGenerate: vi.fn(() => true),
+		mockHasThumbnail: vi.fn(() => false),
+		mockIsUnavailable: vi.fn(() => false),
+		mockInvalidateFile: vi.fn(),
+		appStateListeners: new Set<(state: string) => void>(),
+		policy: {
+			mode: "all",
+			listeners: new Set<() => void>()
+		},
+		focus: {
+			focused: true,
+			effects: new Set<() => void | (() => void)>()
+		}
+	}))
 
 // The shared react-native mock discards AppState handlers; capture them so the AppState-active
 // re-entry point can be fired for real.
@@ -47,6 +56,19 @@ vi.mock("@/lib/thumbnails", () => ({
 	}
 }))
 
+vi.mock("@/lib/thumbnailPolicy", () => ({
+	default: {
+		getMode: () => policy.mode,
+		subscribe: (listener: () => void) => {
+			policy.listeners.add(listener)
+
+			return () => {
+				policy.listeners.delete(listener)
+			}
+		}
+	}
+}))
+
 vi.mock("@/lib/thumbnailsHelpers", () => ({
 	getPath: (item: { data: { uuid: string } }) => `file:///shared/group.io.filen.app/thumbnails/v4/${item.data.uuid}.webp`
 }))
@@ -69,7 +91,16 @@ vi.mock("expo-router", async () => {
 
 	return {
 		useFocusEffect: (effect: () => void | (() => void)) => {
-			useEffect(effect, [effect])
+			useEffect(() => {
+				focus.effects.add(effect)
+
+				const blur = focus.focused ? effect() : undefined
+
+				return () => {
+					focus.effects.delete(effect)
+					blur?.()
+				}
+			}, [effect])
 		}
 	}
 })
@@ -136,6 +167,113 @@ describe("drive Thumbnail — settled contract", () => {
 		mockCanGenerate.mockReturnValue(true)
 		mockHasThumbnail.mockReturnValue(false)
 		mockIsUnavailable.mockReturnValue(false)
+		policy.mode = "all"
+		focus.focused = true
+	})
+
+	async function setMode(mode: string): Promise<void> {
+		await act(async () => {
+			policy.mode = mode
+
+			for (const listener of policy.listeners) {
+				listener()
+			}
+
+			await Promise.resolve()
+		})
+	}
+
+	it("mounts no generator while thumbnails are turned off, and generates once they are back on", async () => {
+		policy.mode = "none"
+		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+
+		const { container } = renderThumbnail()
+
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(appStateListeners.size).toBe(0)
+		expect(mockGenerate).not.toHaveBeenCalled()
+		expect(container.querySelector("[data-testid='file-icon']")).not.toBeNull()
+
+		await setMode("all")
+
+		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
+		expect(mockGenerate).toHaveBeenCalledTimes(1)
+	})
+
+	it("generates nothing on a screen behind another when thumbnails are turned back on, until it is focused", async () => {
+		policy.mode = "none"
+		focus.focused = false
+		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+
+		const { container } = renderThumbnail()
+
+		await setMode("all")
+		await fireAppStateActive()
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(mockGenerate).not.toHaveBeenCalled()
+
+		await act(async () => {
+			for (const effect of focus.effects) {
+				effect()
+			}
+		})
+
+		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
+		expect(mockGenerate).toHaveBeenCalledTimes(1)
+	})
+
+	it("still renders a cached thumbnail while thumbnails are turned off", async () => {
+		policy.mode = "none"
+		mockHasThumbnail.mockReturnValue(true)
+
+		const { container } = renderThumbnail()
+
+		expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull()
+	})
+
+	it("picks up a thumbnail another screen made, in a cell mounted without one, after thumbnails are turned off", async () => {
+		mockGenerate.mockResolvedValue(null)
+
+		const { container } = renderThumbnail()
+
+		await waitFor(() => expect(mockGenerate).toHaveBeenCalledTimes(1))
+
+		mockHasThumbnail.mockReturnValue(true)
+		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+
+		await setMode("none")
+
+		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
+	})
+
+	it("aborts a running generation when Wi-Fi drops to mobile data, and generates when Wi-Fi is back", async () => {
+		const signals: AbortSignal[] = []
+
+		mockGenerate.mockImplementation(({ signal }: { signal: AbortSignal }) => {
+			signals.push(signal)
+
+			return policy.mode === "all" && signals.length > 1
+				? Promise.resolve("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+				: policy.mode === "all"
+					? new Promise(() => {})
+					: Promise.resolve(null)
+		})
+
+		const { container } = renderThumbnail()
+
+		await waitFor(() => expect(signals.length).toBe(1))
+
+		await setMode("localOnly")
+
+		expect(signals[0]?.aborted).toBe(true)
+		await waitFor(() => expect(signals.length).toBe(2))
+		expect(container.querySelector("[data-testid='file-icon']")).not.toBeNull()
+
+		await setMode("all")
+
+		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
 	})
 
 	it("renders the FileIcon without mounting the generator when the lib already settled the uuid", async () => {

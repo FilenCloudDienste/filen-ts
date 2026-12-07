@@ -51,6 +51,15 @@ export const settings = {
 	sync_offline_in_background_description:
 		"Periodically sync your offline files while the app is in the background. Large directories are skipped and sync when you open the app, to save battery and data.",
 
+	/** Offline settings — toggle title: do not download files over mobile data to make thumbnails. Shown on one line */
+	thumbnails_no_mobile_data: "Wi-Fi only thumbnails",
+	/** Offline settings — subtitle under the mobile-data thumbnails toggle */
+	thumbnails_no_mobile_data_description: "Don't use mobile data to generate thumbnails. Existing thumbnails are still shown.",
+	/** Offline settings — toggle title: never generate thumbnails. Shown on one line */
+	thumbnails_disabled: "Turn off thumbnails",
+	/** Offline settings — subtitle under the turn-off-thumbnails toggle; applies to Drive and Photos */
+	thumbnails_disabled_description: "Never generate thumbnails for files and photos. Existing thumbnails are still shown.",
+
 	// ── File / Documents Provider (platform-conditional) ──────────────────────
 	/** iOS-only feature name: integration with the system Files app (File Provider extension) */
 	file_provider: "File Provider",

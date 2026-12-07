@@ -13,6 +13,8 @@ import { useFocusEffect } from "expo-router"
 import logger from "@/lib/logger"
 import { isFileItem } from "@/features/drive/driveSelectors"
 import fileKindVerdicts from "@/lib/fileKindVerdicts"
+import useThumbnailMode from "@/hooks/useThumbnailMode"
+import type { ThumbnailMode } from "@/lib/thumbnailPolicy"
 
 const MAX_ERROR_RETRIES = 3
 const MAX_GENERATE_RETRIES = 3
@@ -43,6 +45,7 @@ const DirectoryThumbnail = ({ item, size, className }: { item: DriveItemDirector
 const FileThumbnailWithGenerate = ({
 	item,
 	verdict,
+	mode,
 	size,
 	className,
 	contentFit,
@@ -50,6 +53,7 @@ const FileThumbnailWithGenerate = ({
 }: {
 	item: DriveItemFileExtracted
 	verdict: ContentVerdict | null
+	mode: ThumbnailMode
 	size: ThumbnailSize
 	className?: string
 	contentFit?: React.ComponentProps<typeof Image>["contentFit"]
@@ -59,6 +63,9 @@ const FileThumbnailWithGenerate = ({
 	const errorRetryCountRef = useRef<number>(0)
 	const isGeneratingRef = useRef<boolean>(false)
 	const localPathRef = useRef<string | null>(null)
+	// Only the screen in front generates: a thumbnail mode change reaches (and mounts) generators on every
+	// mounted screen. False until the focus effect below runs, which then makes the first request.
+	const isFocusedRef = useRef<boolean>(false)
 	// Latches true once an item has exhausted its render-error retry budget. An undecodable-but-
 	// nonzero .webp would otherwise loop forever: <Image> onError → regenerate → same bad bytes →
 	// onError. Once latched, every regeneration entry point bails so the cell renders the static
@@ -84,6 +91,9 @@ const FileThumbnailWithGenerate = ({
 	const generate = useCallback(async () => {
 		if (
 			target !== "Cell" ||
+			!isFocusedRef.current ||
+			// Turned off, but one another screen has made since is still served from disk.
+			(mode === "none" && !thumbnails.hasThumbnail(item.data.uuid)) ||
 			localPathRef.current ||
 			failedPermanentlyRef.current ||
 			// Settled by the lib for this session — a sync Set read; the verdict disappears on the
@@ -158,7 +168,7 @@ const FileThumbnailWithGenerate = ({
 
 			return
 		}
-	}, [item, verdict, setLocalPath, target])
+	}, [item, verdict, setLocalPath, target, mode])
 
 	const generateRef = useRef(generate)
 
@@ -246,19 +256,26 @@ const FileThumbnailWithGenerate = ({
 		}
 	}, [])
 
+	// On unmount, and on a thumbnail mode change: image downloads and queued videos stop when Wi-Fi drops to
+	// mobile data. A video frame already being extracted cannot be cancelled natively and finishes.
+	// Cleanups run before effects, so the generate effect above then starts over under the new mode.
 	useEffect(() => {
 		return () => {
 			cancelGenerate(abortControllerRef, isGeneratingRef)
 		}
-	}, [])
+	}, [mode])
 
 	useFocusEffect(
 		useCallback(() => {
+			isFocusedRef.current = true
+
 			if (!localPathRef.current && !failedPermanentlyRef.current) {
 				generateRef.current?.()
 			}
 
 			return () => {
+				isFocusedRef.current = false
+
 				cancelGenerate(abortControllerRef, isGeneratingRef)
 			}
 		}, [])
@@ -305,6 +322,7 @@ const FileThumbnail = ({
 	contentFit?: React.ComponentProps<typeof Image>["contentFit"]
 	target?: RenderTarget
 }) => {
+	const mode = useThumbnailMode()
 	const verdict = heldVerdict === undefined ? (fileKindVerdicts.get(item.data.uuid) ?? null) : heldVerdict
 	const [localPath] = useRecyclingState<string | null>(() => (thumbnails.hasThumbnail(item.data.uuid) ? getPath(item) : null), [item.data.uuid])
 
@@ -337,11 +355,12 @@ const FileThumbnail = ({
 
 	// The static icon with no generator mounted, whose effects would only call generate() to be told
 	// null again: a session verdict (until the next online flip), or, with no cached path, an item the
-	// lib can never thumbnail (canGenerate is a pure function of the item). The hasThumbnail guard
-	// keeps a generator mounted for a thumbnail generated in-cell before a rename to a non-media name.
+	// lib can never thumbnail (canGenerate is a pure function of the item) or thumbnails turned off.
+	// The hasThumbnail guard keeps a generator mounted for a thumbnail generated in-cell before a rename to
+	// a non-media name.
 	if (
 		thumbnails.isUnavailable(item.data.uuid) ||
-		(!source && !thumbnails.hasThumbnail(item.data.uuid) && !thumbnails.canGenerate(item, verdict))
+		(!source && !thumbnails.hasThumbnail(item.data.uuid) && (mode === "none" || !thumbnails.canGenerate(item, verdict)))
 	) {
 		return (
 			<FileIcon
@@ -359,6 +378,7 @@ const FileThumbnail = ({
 		<FileThumbnailWithGenerate
 			item={item}
 			verdict={verdict}
+			mode={mode}
 			size={size}
 			className={className}
 			contentFit={contentFit}

@@ -20,7 +20,8 @@ const {
 	mockIsOnline,
 	mockOnlineSubscribers,
 	mockSweepStaleThumbnailVersions,
-	mockEnsureDirectory
+	mockEnsureDirectory,
+	mockThumbnailMode
 } = vi.hoisted(() => {
 	const mockRelease = vi.fn()
 	const mockSaveAsync = vi.fn().mockResolvedValue({ uri: "file:///cache/manipulated.jpg" })
@@ -68,6 +69,7 @@ const {
 
 	const mockSweepStaleThumbnailVersions = vi.fn()
 	const mockEnsureDirectory = vi.fn()
+	const mockThumbnailMode = vi.fn(() => "all")
 
 	return {
 		mockSaveAsync,
@@ -89,7 +91,8 @@ const {
 		mockIsOnline,
 		mockOnlineSubscribers,
 		mockSweepStaleThumbnailVersions,
-		mockEnsureDirectory
+		mockEnsureDirectory,
+		mockThumbnailMode
 	}
 })
 
@@ -126,6 +129,12 @@ vi.mock("@filen/sdk-rs", async () => ({
 vi.mock("@/lib/auth", () => ({
 	default: {
 		getSdkClients: mockGetSdkClients
+	}
+}))
+
+vi.mock("@/lib/thumbnailPolicy", () => ({
+	default: {
+		getMode: mockThumbnailMode
 	}
 }))
 
@@ -371,6 +380,99 @@ describe("Thumbnails", () => {
 		mockHttpStoreState.getFileUrl = mockGetFileUrl
 
 		mockIsOnline.mockReturnValue(true)
+		mockThumbnailMode.mockReturnValue("all")
+	})
+
+	describe("thumbnail settings (thumbnailPolicy)", () => {
+		it.each(["photo.jpg", "clip.mp4"])(
+			"localOnly: resolves null for %s without any network, failure or verdict, then generates",
+			async name => {
+				const item = makeFileItem(`local-only-${name.length}-${name.slice(-3)}`, name)
+
+				mockThumbnailMode.mockReturnValue("localOnly")
+
+				for (let i = 0; i < 4; i++) {
+					await expect(thumbnails.generate({ item })).resolves.toBeNull()
+				}
+
+				expect(mockMakeThumbnailInMemory).not.toHaveBeenCalled()
+				expect(mockGetThumbnailAsync).not.toHaveBeenCalled()
+				expect(thumbnails.isUnavailable(item.data.uuid)).toBe(false)
+				expect(thumbnails.hasThumbnail(item.data.uuid)).toBe(false)
+
+				mockThumbnailMode.mockReturnValue("all")
+
+				await expect(thumbnails.generate({ item })).resolves.toBe(`${THUMBNAILS_DIR}/${item.data.uuid}.webp`)
+			}
+		)
+
+		it.each(["photo.jpg", "clip.mp4"])("localOnly: still generates %s from an offline copy", async name => {
+			const { default: offline } = await import("@/features/offline/offline")
+
+			vi.mocked(offline.getLocalFile).mockResolvedValueOnce({ exists: true, uri: `file:///offline/${name}` } as never)
+			mockThumbnailMode.mockReturnValue("localOnly")
+
+			const uuid = `local-copy-${name.slice(-3)}`
+
+			await expect(thumbnails.generate({ item: makeFileItem(uuid, name) })).resolves.toBe(`${THUMBNAILS_DIR}/${uuid}.webp`)
+			expect(mockMakeThumbnailInMemory).not.toHaveBeenCalled()
+			expect(mockGetFileUrl).not.toHaveBeenCalled()
+		})
+
+		it("localOnly: a post-upload request that joins a row's blocked one still decodes the local bytes", async () => {
+			const { default: offline } = await import("@/features/offline/offline")
+			let release: (file: null) => void = () => {}
+
+			vi.mocked(offline.getLocalFile).mockReturnValueOnce(
+				new Promise(resolve => {
+					release = resolve
+				})
+			)
+			mockThumbnailMode.mockReturnValue("localOnly")
+
+			const uuid = "upload-joins-row"
+			const row = thumbnails.generate({ item: makeFileItem(uuid, "photo.jpg") })
+
+			await vi.waitFor(() => expect(offline.getLocalFile).toHaveBeenCalled())
+
+			const upload = thumbnails.generateFromLocalFile({
+				localUri: "file:///local/photo.jpg",
+				uuid,
+				name: "photo.jpg",
+				canMakeThumbnail: true
+			})
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			release(null)
+
+			await expect(row).resolves.toBeNull()
+			await expect(upload).resolves.toBe(`${THUMBNAILS_DIR}/${uuid}.webp`)
+			expect(mockMakeThumbnailFromPath).toHaveBeenCalledTimes(1)
+		})
+
+		it("none: generates nothing, not even from local bytes, and still serves what is on disk", async () => {
+			mockThumbnailMode.mockReturnValue("none")
+
+			await expect(thumbnails.generate({ item: makeFileItem("none-uuid", "photo.jpg") })).resolves.toBeNull()
+			await expect(
+				thumbnails.generateFromLocalFile({
+					localUri: "file:///local/photo.jpg",
+					uuid: "none-upload-uuid",
+					name: "photo.jpg",
+					canMakeThumbnail: true
+				})
+			).resolves.toBeNull()
+
+			expect(mockMakeThumbnailInMemory).not.toHaveBeenCalled()
+			expect(mockMakeThumbnailFromPath).not.toHaveBeenCalled()
+
+			fs.set(`${THUMBNAILS_DIR}/none-cached-uuid.webp`, new Uint8Array(WEBP_BYTES))
+
+			await expect(thumbnails.generate({ item: makeFileItem("none-cached-uuid", "photo.jpg") })).resolves.toBe(
+				`${THUMBNAILS_DIR}/none-cached-uuid.webp`
+			)
+		})
 	})
 
 	describe("generate — SDK image thumbnails (no local bytes)", () => {

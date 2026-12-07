@@ -26,6 +26,7 @@ import fileCache from "@/lib/fileCache"
 import { generateImageViaSdk, generateImageFromPathViaSdk, type SdkThumbnailOutcome } from "@/lib/thumbnailsSdk"
 import { sweepStaleThumbnailVersions } from "@/lib/thumbnailsVersionSweep"
 import { generateVideo } from "@/lib/thumbnailsVideo"
+import thumbnailPolicy from "@/lib/thumbnailPolicy"
 import logger from "@/lib/logger"
 
 export type ThumbnailParams = {
@@ -301,7 +302,8 @@ class Thumbnails {
 	}
 
 	// Resolves the file:// URI of the WebP, or null when this file has no thumbnail by verdict
-	// (settled for the session — never retried by the caller). Throws for transient failures
+	// (settled for the session — never retried by the caller) or by the user's thumbnail settings (NOT
+	// settled: thumbnailPolicy's next mode change asks again). Throws for transient failures
 	// (transport, provider, offline, abort) — those keep the failure ledger and the caller's retry.
 	// Order: what is on disk wins (served even for a settled or vetoed uuid), then the session
 	// verdict, then the eligibility gate and the failure ledger.
@@ -325,6 +327,10 @@ class Thumbnails {
 
 			// A settled verdict is final for the session: no SDK call, no failure count, no retry.
 			if (this.unavailable.has(uuid)) {
+				return null
+			}
+
+			if (thumbnailPolicy.getMode() === "none") {
 				return null
 			}
 
@@ -430,6 +436,9 @@ class Thumbnails {
 				outputPath: params.outputPath,
 				signal: params.signal
 			})
+		} else if (thumbnailPolicy.getMode() !== "all") {
+			// Only a download would give one, and the settings forbid it right now.
+			return null
 		} else {
 			// The SDK reads the bytes over the network. Offline it would fail with a transport error and
 			// poison the failure counter for something that is not the file's fault — bail the same
@@ -507,7 +516,7 @@ class Thumbnails {
 		quality: number
 		videoTimestamp: number
 		signal?: AbortSignal
-	}): Promise<string> {
+	}): Promise<string | null> {
 		const file = driveItemToAnyFile(params.item)
 
 		if (!file) {
@@ -520,6 +529,8 @@ class Thumbnails {
 
 		if (offlineFile?.exists) {
 			videoSourceUrl = normalizeFilePathForExpo(offlineFile.uri)
+		} else if (thumbnailPolicy.getMode() !== "all") {
+			return null
 		} else {
 			// Video thumbnails stream via the local HTTP provider, which internally streams from
 			// Filen servers via the SDK. Offline would stall. Throw abort-flavoured so the failures
@@ -564,6 +575,10 @@ class Thumbnails {
 		videoTimestamp?: number
 		signal?: AbortSignal
 	}): Promise<string | null> {
+		if (thumbnailPolicy.getMode() === "none") {
+			return null
+		}
+
 		// Ahead of the barrier: a file that gets no thumbnail must not wait out a cache clear to be told so.
 		const kind = getThumbnailKindForName(params.name, params.canMakeThumbnail, params.mime)
 
@@ -618,7 +633,13 @@ class Thumbnails {
 		const pendingPromise = this.pending.get(params.uuid)
 
 		if (pendingPromise) {
-			return pendingPromise
+			const pendingPath = await pendingPromise
+
+			// A null without a verdict is a row's request the settings kept off the network: these bytes are
+			// on the device, so they are decoded below.
+			if (pendingPath !== null || this.unavailable.has(params.uuid)) {
+				return pendingPath
+			}
 		}
 
 		const width = params.width ?? DEFAULT_WIDTH
