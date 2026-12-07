@@ -19,6 +19,18 @@
 		// handed the app.
 		"run_worker_first": ["/sw/*"]
 	},
+	// A sample is enough to see which requests reach the Worker script; the dashboard settings are replaced on deploy.
+	"observability": {
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 0.05,
+			"invocation_logs": true,
+			"persist": true
+		},
+		"traces": {
+			"enabled": false
+		}
+	},
 	"workers_dev": true,
 	"preview_urls": false,
 	"env": {
