@@ -2,7 +2,7 @@ import { use } from "react"
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 
 import { cn } from "@filen/shared"
-import { isFocusReturn } from "@/components/ui/tooltip.logic"
+import { isFocusReturn, TOOLTIP_POSITIONER_CLASS } from "@/components/ui/tooltip.logic"
 import { PopupAnchorInBand, usePopupCollisionPadding, usePopupRootAnchor, usePopupTriggerRef } from "@/lib/popupCollisionPadding"
 
 function TooltipProvider({ ...props }: Omit<TooltipPrimitive.Provider.Props, "delay">) {
@@ -63,7 +63,7 @@ function TooltipPositioner({ side, children }: Pick<TooltipPrimitive.Positioner.
 			side={side}
 			sideOffset={4}
 			collisionPadding={padding}
-			className="isolate z-50"
+			className={TOOLTIP_POSITIONER_CLASS}
 		>
 			{children}
 		</TooltipPrimitive.Positioner>

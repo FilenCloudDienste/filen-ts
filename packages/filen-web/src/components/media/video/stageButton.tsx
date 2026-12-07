@@ -3,6 +3,7 @@ import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { TOOLTIP_POSITIONER_CLASS } from "@/components/ui/tooltip.logic"
 import { Kbd } from "@/lib/keymap/kbd"
 import { useVideoStageContainer } from "@/components/media/video/stageContext"
 import { PopupAnchorInBand, usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
@@ -18,7 +19,7 @@ function StageTooltipPositioner({ children }: { children: ReactNode }) {
 			side="top"
 			sideOffset={6}
 			collisionPadding={padding}
-			className="isolate z-50"
+			className={TOOLTIP_POSITIONER_CLASS}
 		>
 			{children}
 		</TooltipPrimitive.Positioner>
