@@ -109,12 +109,7 @@ export function AccountMenu() {
 	const [pending, setPending] = useState(false)
 	const [withdrawOpen, setWithdrawOpen] = useState(false)
 	// Withdrawal lives with web billing, never in the desktop app.
-	const { now, notice: withdrawal } = useWithdrawalNotice(IS_DESKTOP ? NO_SUBS : (accountQuery.data?.subs ?? NO_SUBS))
-	const withdrawUntil = withdrawal?.until
-	const accountLabel =
-		withdrawUntil === undefined
-			? t("account")
-			: t("accountWithStatus", { status: t("settings:settingsBillingWithdrawStatus", { date: withdrawUntil }) })
+	const { now, sub: withdrawal } = useWithdrawalNotice(IS_DESKTOP ? NO_SUBS : (accountQuery.data?.subs ?? NO_SUBS))
 
 	function confirmSignOut(): void {
 		// Anything still queued has until the confirm is answered to reach the server; past that the wipe destroys it.
@@ -165,7 +160,7 @@ export function AccountMenu() {
 									<Button
 										variant="ghost"
 										size="icon-lg"
-										aria-label={accountLabel}
+										aria-label={t("account")}
 										className="relative rounded-full app-region-no-drag"
 									>
 										<Avatar size="sm">
@@ -181,19 +176,13 @@ export function AccountMenu() {
 												<UserIcon className="size-4" />
 											</AvatarFallback>
 										</Avatar>
-										{withdrawUntil === undefined ? null : (
-											<RailStatusDot
-												dot="notice"
-												className="absolute top-1 right-1 ring-2 ring-canvas"
-											/>
-										)}
 									</Button>
 								}
 							/>
 						}
 					/>
 					<TooltipContent side="right">
-						{accountLabel}
+						{t("account")}
 						<Kbd action="app.openAccountMenu" />
 					</TooltipContent>
 				</Tooltip>
@@ -203,27 +192,6 @@ export function AccountMenu() {
 					sideOffset={8}
 					className="min-w-52"
 				>
-					{withdrawUntil === undefined ? null : (
-						<>
-							<DropdownMenuGroup>
-								<DropdownMenuItem
-									className="text-warning-foreground focus:text-warning-foreground"
-									onClick={() => {
-										setWithdrawOpen(true)
-									}}
-								>
-									<FileXIcon className="text-warning-foreground" />
-									<span className="flex min-w-0 flex-col">
-										<span>{t("settings:settingsBillingWithdraw")}</span>
-										<span className="text-xs">
-											{t("settings:settingsBillingWithdrawUntil", { date: withdrawUntil })}
-										</span>
-									</span>
-								</DropdownMenuItem>
-							</DropdownMenuGroup>
-							<DropdownMenuSeparator />
-						</>
-					)}
 					<DropdownMenuGroup>
 						{/* Base UI MenuGroupLabel requires an enclosing group. */}
 						<DropdownMenuLabel className="truncate">{accountQuery.data?.email ?? t("account")}</DropdownMenuLabel>
@@ -269,6 +237,18 @@ export function AccountMenu() {
 						</DropdownMenuItem>
 					</DropdownMenuGroup>
 					<DropdownMenuSeparator />
+					{/* Statutory withdrawal function (§ 356a BGB): present for the whole withdrawal period, two clicks from
+					    any screen, labelled unambiguously. */}
+					{withdrawal === undefined ? null : (
+						<DropdownMenuItem
+							onClick={() => {
+								setWithdrawOpen(true)
+							}}
+						>
+							<FileXIcon />
+							{t("settings:settingsBillingWithdraw")}
+						</DropdownMenuItem>
+					)}
 					<DropdownMenuItem
 						variant="destructive"
 						onClick={confirmSignOut}
@@ -297,7 +277,7 @@ export function AccountMenu() {
 					open={withdrawOpen}
 					account={accountQuery.data}
 					now={now}
-					subId={withdrawal?.sub.id}
+					subId={withdrawal?.id}
 					onOpenChange={setWithdrawOpen}
 				/>
 			)}

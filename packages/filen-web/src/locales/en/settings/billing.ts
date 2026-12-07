@@ -118,8 +118,6 @@ export const settingsBilling = {
 	settingsBillingWithdraw: "Withdraw from contract",
 	/** Withdrawal entry points — how long it is possible; {{date}} is the last day */
 	settingsBillingWithdrawUntil: "until {{date}}",
-	/** Account button — screen-reader status while a withdrawal is possible; {{date}} is the last day */
-	settingsBillingWithdrawStatus: "contract withdrawal possible until {{date}}",
 	/** Withdrawal dialog — description */
 	settingsBillingWithdrawDescription: "You can withdraw within 14 days without giving a reason.",
 	/** Withdrawal dialog — name field label */

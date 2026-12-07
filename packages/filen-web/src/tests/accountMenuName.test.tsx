@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import type { UserAccountSubs } from "@filen/sdk-rs"
 
-// The account button's name: "Account" alone, or one whole phrase with the withdrawal notice folded in, so a
-// translator can order and punctuate it.
+// The withdrawal entry stays out of the account button (no dot, no status in its name) and sits as a plain item
+// right above Sign out while a window is open.
 const { withdrawal } = vi.hoisted(() => ({
-	withdrawal: { current: undefined as { sub: UserAccountSubs; until: string } | undefined }
+	withdrawal: { current: undefined as UserAccountSubs | undefined }
 }))
 
 vi.mock("@/queries/account", async () => ({
@@ -15,7 +15,7 @@ vi.mock("@/queries/account", async () => ({
 	useAccountQuery: () => ({ data: undefined })
 }))
 vi.mock("@/features/settings/hooks/useWithdrawalNotice", () => ({
-	useWithdrawalNotice: () => ({ now: 0, notice: withdrawal.current })
+	useWithdrawalNotice: () => ({ now: 0, sub: withdrawal.current })
 }))
 vi.mock("@/features/shell/hooks/useUnsyncedWork", () => ({ useHasUnsyncedWork: () => false }))
 vi.mock("@/providers/themeProvider", () => ({ useTheme: () => ({ toggleTheme: vi.fn() }) }))
@@ -25,7 +25,6 @@ vi.mock("@tanstack/react-router", async () => ({
 }))
 
 import "@/lib/i18n"
-import { common } from "@/locales/en/common"
 import { AccountMenu } from "@/features/shell/components/iconRail"
 import { registerAllActions } from "@/lib/keymap/actions"
 
@@ -33,22 +32,46 @@ import { registerAllActions } from "@/lib/keymap/actions"
 registerAllActions()
 
 describe("AccountMenu", () => {
-	it("names the account button by one phrase holding the withdrawal notice", () => {
-		withdrawal.current = { sub: {} as UserAccountSubs, until: "12/31/2026" }
+	it("names the account button Account, with or without an open withdrawal window", () => {
+		withdrawal.current = { id: "sub-1" } as UserAccountSubs
+
+		try {
+			const { unmount } = render(<AccountMenu />)
+
+			expect(screen.getByRole("button", { name: "Account" })).toBeTruthy()
+			unmount()
+		} finally {
+			withdrawal.current = undefined
+		}
+
+		render(<AccountMenu />)
+
+		expect(screen.getByRole("button", { name: "Account" })).toBeTruthy()
+	})
+
+	it("lists Withdraw from contract right above Sign out while a window is open", async () => {
+		withdrawal.current = { id: "sub-1" } as UserAccountSubs
 
 		try {
 			render(<AccountMenu />)
+			fireEvent.click(screen.getByRole("button", { name: "Account" }))
 
-			expect(common.accountWithStatus).toBe("Account: {{status}}")
-			expect(screen.getByRole("button", { name: "Account: contract withdrawal possible until 12/31/2026" })).toBeTruthy()
+			const names = (await screen.findAllByRole("menuitem")).map(item => item.textContent)
+			const withdraw = names.findIndex(name => name.startsWith("Withdraw from contract"))
+
+			expect(withdraw).toBeGreaterThan(0)
+			expect(names[withdraw + 1]).toMatch(/^Sign out/)
 		} finally {
 			withdrawal.current = undefined
 		}
 	})
 
-	it("names the account button Account without a notice", () => {
+	it("has no withdrawal item without an open window", async () => {
 		render(<AccountMenu />)
+		fireEvent.click(screen.getByRole("button", { name: "Account" }))
 
-		expect(screen.getByRole("button", { name: "Account" })).toBeTruthy()
+		const names = (await screen.findAllByRole("menuitem")).map(item => item.textContent)
+
+		expect(names.some(name => name.startsWith("Withdraw from contract"))).toBe(false)
 	})
 })

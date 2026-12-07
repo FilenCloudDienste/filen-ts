@@ -249,25 +249,25 @@ describe("useWithdrawalNotice", () => {
 		const subs = [later, earlier]
 		const { result } = renderHook(() => useWithdrawalNotice(subs))
 
-		expect(result.current.notice?.sub.id).toBe(earlier.id)
+		expect(result.current.sub?.id).toBe(earlier.id)
 
-		// The earlier window closes at the end of 22 November: the notice moves to the other contract.
+		// The earlier window closes at the end of 22 November: the entry moves to the other contract.
 		act(() => {
 			vi.advanceTimersByTime(new Date(2026, 10, 23).getTime() - new Date(2026, 10, 10, 12).getTime() + 1000)
 		})
 
-		expect(result.current.notice?.sub.id).toBe(later.id)
+		expect(result.current.sub?.id).toBe(later.id)
 
 		act(() => {
 			vi.advanceTimersByTime(new Date(2026, 10, 24).getTime() - new Date(2026, 10, 23).getTime())
 		})
 
-		expect(result.current.notice).toBeUndefined()
+		expect(result.current.sub).toBeUndefined()
 	})
 
 	it("is absent with nothing eligible", () => {
 		const { result } = renderHook(() => useWithdrawalNotice([sub(Date.now(), { withdrawRequested: 1n })]))
 
-		expect(result.current.notice).toBeUndefined()
+		expect(result.current.sub).toBeUndefined()
 	})
 })
