@@ -27,11 +27,11 @@ import {
 	SW_MSG_WATCH_DOWNLOAD,
 	SW_REQUEST_TIMEOUT_MS,
 	SW_INIT_CLIENT_TIMEOUT_MS,
-	SW_READING_PROTOCOL,
 	type SwDownloadStatus
 } from "@/lib/sw/protocol"
-import { controllerIsCurrent, controllerProtocolVersion } from "@/lib/sw/register"
+import { controllerIsCurrent, knownControllerProtocolVersion } from "@/lib/sw/register"
 import { withSwFailureLog } from "@/lib/sw/downloadFailureLog"
+import { log } from "@/lib/log"
 
 // The disk mechanism a download writes to, picked once per saveDownload() call by capability —
 // callers (features/drive/lib/download.ts) branch on `kind`, never on the browser directly. FSA carries a
@@ -295,11 +295,15 @@ export async function activeServiceWorker(): Promise<ServiceWorker> {
 // permanently wedging every future download behind one transient failure.
 let swClientReady: Promise<void> | null = null
 
+function needsReloadError(): ErrorWithDTO {
+	return new ErrorWithDTO(plainErrorDTO("downloads need the page reloaded", DOWNLOAD_NEEDS_RELOAD))
+}
+
 async function initSwClient(): Promise<void> {
 	// Until this app's worker has taken over (the first load after an update, or after the previous web app's), the
 	// page is still controlled by an older one: it would answer the handoff wrongly and must not receive the session.
 	if (!(await controllerIsCurrent())) {
-		throw new ErrorWithDTO(plainErrorDTO("downloads need the page reloaded", DOWNLOAD_NEEDS_RELOAD))
+		throw needsReloadError()
 	}
 
 	// The SW's client runs every download FSA cannot, so it gets the transfer preset this page applied.
@@ -406,13 +410,16 @@ export async function saveDownload(suggestedName: string): Promise<SaveTarget> {
 }
 
 // saveDownload for bytes the page streams itself (triggerSwStreamDownload): the service worker only pipes
-// them, so it is handed no session. Same synchronous-picker rule.
-export function saveStreamDownload(suggestedName: string): Promise<SaveTarget> {
+// them, so it is handed no session. Same synchronous-picker rule. Rejects with DownloadNeedsReload when the
+// worker controlling the page cannot take the stream (assertSwStreamable).
+export async function saveStreamDownload(suggestedName: string): Promise<SaveTarget> {
 	if (isFsaAvailable()) {
 		return pickFsaTarget(suggestedName)
 	}
 
-	return Promise.resolve(swTarget(suggestedName))
+	await assertSwStreamable()
+
+	return swTarget(suggestedName)
 }
 
 let streamsTransferable: boolean | null = null
@@ -434,10 +441,21 @@ export function canTransferStreams(): boolean {
 	return streamsTransferable
 }
 
-// Whether bytes the page streams itself can save through the service worker (triggerSwStreamDownload): one
-// controls the page and a stream can be posted to it.
-export function canStreamToSw(): boolean {
-	return "serviceWorker" in navigator && navigator.serviceWorker.controller !== null && canTransferStreams()
+// Whether bytes the page streams itself can save through the service worker (triggerSwStreamDownload): this app's
+// worker of this page's protocol controls the page and a stream can be posted to it. The controller's version is
+// asked once per controller (controllerIsCurrent), and the stream download reuses that answer.
+export async function canStreamToSw(): Promise<boolean> {
+	if (!("serviceWorker" in navigator) || navigator.serviceWorker.controller === null || !canTransferStreams()) {
+		return false
+	}
+
+	if (await controllerIsCurrent()) {
+		return true
+	}
+
+	log.info("sw-download", `stream unavailable: controller not current protocol=${String(knownControllerProtocolVersion() ?? "?")}`)
+
+	return false
 }
 
 // The row's Cancel for a download the service worker streams: the page's own SDK isn't running it, so
@@ -490,8 +508,20 @@ export function holdWorkerAlive(fallback: ServiceWorker | null): () => void {
 // answers it with the app itself in place of a file.
 export function assertSwControlled(): void {
 	if (navigator.serviceWorker.controller === null) {
-		throw new ErrorWithDTO(plainErrorDTO("downloads need the page reloaded", DOWNLOAD_NEEDS_RELOAD))
+		throw needsReloadError()
 	}
+}
+
+// A stream the page produces goes only to this app's worker of this page's protocol (controllerIsCurrent, as a
+// drive download's handoff checks): an older one, or the previous web app's, answers the registration wrongly.
+export function assertSwStreamable(): Promise<void> {
+	return withSwFailureLog("streamable", async () => {
+		assertSwControlled()
+
+		if (!(await controllerIsCurrent())) {
+			throw needsReloadError()
+		}
+	})
 }
 
 // Starts a registered download and settles when the service worker reports how it ended: the browser's
@@ -506,7 +536,7 @@ async function startWatchedSwDownload(
 	onProgress: (bytes: number, total: number | null) => void,
 	// Also stops what produces the bytes, when the page does.
 	onCancel?: () => void,
-	// The browser reads the download (a stream download's, SW_READING_PROTOCOL).
+	// The browser reads the download (a stream download's `reading` report).
 	onReading?: () => void
 ): Promise<void> {
 	assertSwControlled()
@@ -612,8 +642,7 @@ export async function triggerSwZipDownload(
 // The page's own bytes (an archive entry the page's SDK reads, an archive the page writes) saved through the
 // service worker: `readable` moves to the worker, which only pipes it into the navigation's response,
 // Content-Length `size` (none when null: bytes made as they stream). Settles as the worker reports the download;
-// `onCancel` is the row's Cancel for the producer. `onStarted` runs once the browser reads the download (an older
-// worker's first report instead: it took the navigation).
+// `onCancel` is the row's Cancel for the producer. `onStarted` runs once the browser reads the download.
 export async function triggerSwStreamDownload(
 	save: SwSaveTarget,
 	transferId: string,
@@ -623,22 +652,13 @@ export async function triggerSwStreamDownload(
 	onStarted?: () => void
 ): Promise<void> {
 	await withSwFailureLog("stream", async () => {
-		const reports = ((await controllerProtocolVersion()) ?? 0) >= SW_READING_PROTOCOL
-
+		await assertSwStreamable()
 		await sendToSw(
 			await activeServiceWorker(),
 			SW_MSG_REGISTER_STREAM_DOWNLOAD,
 			{ id: save.id, name: save.name, size, stream: readable },
 			[readable]
 		)
-		await startWatchedSwDownload(
-			save,
-			transferId,
-			() => {
-				if (!reports) onStarted?.()
-			},
-			onCancel,
-			reports ? onStarted : undefined
-		)
+		await startWatchedSwDownload(save, transferId, () => undefined, onCancel, onStarted)
 	})
 }

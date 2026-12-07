@@ -9,7 +9,15 @@ import { ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import { PUBLIC_BUFFERED_DOWNLOAD_MAX_BYTES } from "@/features/publicLinks/lib/download.logic"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 
-const { downloadLinkedDirToZipAnon, downloadLinkedFileToWriterAnon, cancelTransfer, triggerSwStreamDownload } = vi.hoisted(() => ({
+const {
+	downloadLinkedDirToZipAnon,
+	downloadLinkedFileToWriterAnon,
+	downloadLinkedFileBytesAnon,
+	cancelTransfer,
+	triggerSwStreamDownload,
+	canStreamToSw,
+	saveBlob
+} = vi.hoisted(() => ({
 	downloadLinkedDirToZipAnon:
 		vi.fn<
 			(
@@ -21,16 +29,22 @@ const { downloadLinkedDirToZipAnon, downloadLinkedFileToWriterAnon, cancelTransf
 		>(),
 	downloadLinkedFileToWriterAnon:
 		vi.fn<(file: unknown, id: string, writable: WritableStream<Uint8Array>, onProgress: (bytes: bigint) => void) => Promise<void>>(),
+	downloadLinkedFileBytesAnon: vi.fn<(file: unknown, id: string) => Promise<Uint8Array>>(),
 	cancelTransfer: vi.fn<(id: string) => void>(),
 	triggerSwStreamDownload:
-		vi.fn<(save: SwSaveTarget, id: string, readable: ReadableStream<Uint8Array>, size: number | null) => Promise<void>>()
+		vi.fn<(save: SwSaveTarget, id: string, readable: ReadableStream<Uint8Array>, size: number | null) => Promise<void>>(),
+	canStreamToSw: vi.fn(() => Promise.resolve(true)),
+	saveBlob: vi.fn<(blob: Blob, name: string) => void>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { downloadLinkedDirToZipAnon, downloadLinkedFileToWriterAnon, cancelTransfer } }))
+vi.mock("@/lib/sdk/client", () => ({
+	sdkApi: { downloadLinkedDirToZipAnon, downloadLinkedFileToWriterAnon, downloadLinkedFileBytesAnon, cancelTransfer }
+}))
 vi.mock("@/features/drive/lib/saveDownload", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/drive/lib/saveDownload")>()),
 	isFsaAvailable: () => false,
-	canStreamToSw: () => true,
+	canStreamToSw,
+	saveBlob,
 	assertSwControlled: vi.fn(),
 	triggerSwStreamDownload
 }))
@@ -54,6 +68,7 @@ async function drain(readable: ReadableStream<Uint8Array>): Promise<number[]> {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	canStreamToSw.mockResolvedValue(true)
 	clearPreviewCache()
 })
 
@@ -135,5 +150,61 @@ describe("public link downloads through the service worker", () => {
 			null,
 			expect.any(Function)
 		)
+	})
+})
+
+// The worker controlling the page is not this app's current one (the previous web app's, until this app's takes
+// over): the page saves without it, as where no worker exists.
+describe("public link downloads where the worker is not this app's current one", () => {
+	beforeEach(() => {
+		canStreamToSw.mockResolvedValue(false)
+	})
+
+	it("buffers a file under the in-memory cap and saves it", async () => {
+		downloadLinkedFileBytesAnon.mockResolvedValue(new Uint8Array([1, 2, 3]))
+
+		const onProgress = vi.fn()
+		const outcome = await startAnonFileDownload({
+			file: narrowToAnyFile(linkedFileItem("a.txt")),
+			name: "a.txt",
+			size: 3n,
+			linkScope: "link",
+			onProgress
+		})
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(triggerSwStreamDownload).not.toHaveBeenCalled()
+		expect(downloadLinkedFileToWriterAnon).not.toHaveBeenCalled()
+		expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), "a.txt")
+		expect(onProgress).toHaveBeenCalledWith(3, 3)
+	})
+
+	it("refuses a file over the in-memory cap as too large", async () => {
+		const outcome = await startAnonFileDownload({
+			file: narrowToAnyFile(linkedFileItem("big.bin")),
+			name: "big.bin",
+			size: PUBLIC_BUFFERED_DOWNLOAD_MAX_BYTES + 1n,
+			linkScope: "link",
+			onProgress: vi.fn()
+		})
+
+		expect(outcome).toEqual({ status: "too-large" })
+		expect(downloadLinkedFileBytesAnon).not.toHaveBeenCalled()
+		expect(triggerSwStreamDownload).not.toHaveBeenCalled()
+	})
+
+	it("collects a directory's zip in memory and saves it", async () => {
+		downloadLinkedDirToZipAnon.mockImplementation(async (_dir, _id, writable) => {
+			const writer = writable.getWriter()
+
+			await writer.write(new Uint8Array([1, 2]))
+			await writer.close()
+		})
+
+		const outcome = await startAnonDirZipDownload({ dir, name: "Photos", onProgress: vi.fn() })
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(triggerSwStreamDownload).not.toHaveBeenCalled()
+		expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), "Photos.zip")
 	})
 })

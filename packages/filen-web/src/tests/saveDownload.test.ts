@@ -10,7 +10,6 @@ import {
 	SW_MSG_LOGOUT,
 	SW_MSG_REGISTER_DOWNLOAD,
 	SW_MSG_REGISTER_STREAM_DOWNLOAD,
-	SW_READING_PROTOCOL,
 	SW_MSG_REGISTER_ZIP_DOWNLOAD,
 	SW_MSG_WATCH_DOWNLOAD,
 	SW_MSG_CANCEL_DOWNLOAD,
@@ -1015,10 +1014,6 @@ describe("a download the page streams through the service worker", () => {
 		)
 		stubWindow()
 		stubServiceWorkerReady(sw)
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(() => Promise.resolve(new Response(JSON.stringify({ v: SW_READING_PROTOCOL }))))
-		)
 
 		const { triggerSwStreamDownload } = await freshModule()
 		const onStarted = vi.fn()
@@ -1035,32 +1030,76 @@ describe("a download the page streams through the service worker", () => {
 		await running
 	})
 
-	it("says the download started on an older worker's first report, which never says reading", async () => {
-		let report: (status: SwDownloadStatus) => void = () => undefined
-		const sw = fakeServiceWorker(
-			() => ({ ok: true }),
-			send => {
-				report = send
-			}
-		)
-		stubWindow()
+	it("refuses a worker that is not this app's current one before anything is registered, in one log line", async () => {
+		const sw = fakeServiceWorker(() => ({ ok: true }))
+		const location = stubWindow()
 		stubServiceWorkerReady(sw)
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(() => Promise.resolve(new Response(JSON.stringify({ v: SW_READING_PROTOCOL - 1 }))))
-		)
+		controllerIsCurrent.mockResolvedValueOnce(false)
 
 		const { triggerSwStreamDownload } = await freshModule()
-		const onStarted = vi.fn()
-		const running = triggerSwStreamDownload(save, "transfer-1", new ReadableStream<Uint8Array>(), null, () => undefined, onStarted)
+		const { log } = await import("@/lib/log")
 
+		vi.mocked(log.warn).mockClear()
+
+		const running = triggerSwStreamDownload(save, "transfer-1", new ReadableStream<Uint8Array>(), 1, () => undefined)
+
+		await expect(running).rejects.toMatchObject({ dto: { kind: DOWNLOAD_NEEDS_RELOAD } })
+		expect(sw.postMessage).not.toHaveBeenCalled()
+		expect(location.href).toBe("")
 		await vi.waitFor(() => {
-			expect(sw.watches).toEqual(["abc-123"])
+			expect(vi.mocked(log.warn).mock.calls.filter(call => call[0] === "sw-download")).toHaveLength(1)
 		})
-		report({ type: "progress", bytes: 0, total: null })
-		expect(onStarted).toHaveBeenCalled()
-		report({ type: "done" })
-		await running
+		await new Promise(resolve => setTimeout(resolve, 10))
+		expect(vi.mocked(log.warn).mock.calls.filter(call => call[0] === "sw-download")).toEqual([
+			["sw-download", expect.stringMatching(/^failed what=streamable .* err=DownloadNeedsReload/u)]
+		])
+	})
+
+	it("gives no stream target where the worker is not this app's current one (archive entries, Download as)", async () => {
+		stubWindow()
+		stubServiceWorkerReady(fakeServiceWorker(() => ({ ok: true })))
+		controllerIsCurrent.mockResolvedValueOnce(false)
+
+		const { saveStreamDownload } = await freshModule()
+
+		await expect(saveStreamDownload("entry.txt")).rejects.toMatchObject({ dto: { kind: DOWNLOAD_NEEDS_RELOAD } })
+	})
+
+	it("asks nothing of the worker for a picked file", async () => {
+		const handle = { createWritable: vi.fn(() => Promise.resolve({})) }
+
+		stubWindow({ showSaveFilePicker: vi.fn(() => Promise.resolve(handle)) })
+		stubServiceWorkerReady(null)
+
+		const { saveStreamDownload } = await freshModule()
+
+		await expect(saveStreamDownload("entry.txt")).resolves.toMatchObject({ kind: "fsa" })
+		expect(controllerIsCurrent).not.toHaveBeenCalled()
+	})
+
+	it("streams to the worker only when this app's current one controls the page", async () => {
+		stubServiceWorkerReady(fakeServiceWorker(() => ({ ok: true })))
+
+		const { canStreamToSw } = await freshModule()
+		const { log } = await import("@/lib/log")
+
+		vi.mocked(log.info).mockClear()
+
+		await expect(canStreamToSw()).resolves.toBe(true)
+		expect(log.info).not.toHaveBeenCalled()
+
+		controllerIsCurrent.mockResolvedValueOnce(false)
+
+		await expect(canStreamToSw()).resolves.toBe(false)
+		expect(vi.mocked(log.info).mock.calls).toEqual([
+			["sw-download", expect.stringMatching(/^stream unavailable: controller not current/u)]
+		])
+
+		stubServiceWorkerReady(null)
+		controllerIsCurrent.mockClear()
+
+		await expect(canStreamToSw()).resolves.toBe(false)
+		expect(controllerIsCurrent).not.toHaveBeenCalled()
 	})
 
 	it("stops the producer too when the row cancels it", async () => {

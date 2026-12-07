@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile, UuidStr } from "@filen/sdk-rs"
 import type { EntryJobParams, EntryProgress } from "@/workers/sdk.worker"
 import type { FsaSaveTarget, SaveTarget, SwSaveTarget } from "@/features/drive/lib/saveDownload"
-import { ErrorWithDTO, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
+import { DOWNLOAD_NEEDS_RELOAD, ErrorWithDTO, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import type { Transfer, TerminalStatus } from "@/features/transfers/store/useTransfersStore"
 
 // One archive entry saved on its own: the transfers row and its outcomes, and the two save paths — the
@@ -121,6 +121,20 @@ describe("runEntryDownload", () => {
 
 		await expect(runEntryDownload({ download, store }, { request: REQUEST, password: undefined })).resolves.toEqual({
 			status: "success"
+		})
+		expect(store.add).not.toHaveBeenCalled()
+		expect(download).not.toHaveBeenCalled()
+	})
+
+	it("says the page needs a reload, adding no row, where the worker is not this app's current one", async () => {
+		saveStreamDownload.mockRejectedValue(rejection("downloads need the page reloaded", DOWNLOAD_NEEDS_RELOAD))
+
+		const store = fakeStore()
+		const download = vi.fn()
+
+		await expect(runEntryDownload({ download, store }, { request: REQUEST, password: undefined })).resolves.toMatchObject({
+			status: "error",
+			dto: { kind: DOWNLOAD_NEEDS_RELOAD }
 		})
 		expect(store.add).not.toHaveBeenCalled()
 		expect(download).not.toHaveBeenCalled()

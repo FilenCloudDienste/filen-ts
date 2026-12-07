@@ -122,7 +122,12 @@ export async function startAnonFileDownload(args: {
 		}
 	}
 
-	const strategy = chooseDownloadStrategy({ fsaAvailable: target !== null, streamAvailable: canStreamToSw(), size })
+	// A worker that is not this app's current one (canStreamToSw) leaves the buffered save, under its cap.
+	const strategy = chooseDownloadStrategy({
+		fsaAvailable: target !== null,
+		streamAvailable: target === null && (await canStreamToSw()),
+		size
+	})
 
 	if (strategy.kind === "too-large") {
 		return { status: "too-large" }
@@ -264,7 +269,7 @@ async function startAnonZipDownload(
 					onProgress(0, null)
 				}
 			})
-		} else if (canStreamToSw()) {
+		} else if (await canStreamToSw()) {
 			await streamProducerToSw(swTarget(fileName), transferId, null, writable =>
 				produce(transferId, Comlink.transfer(writable, [writable]), reportProgress)
 			)

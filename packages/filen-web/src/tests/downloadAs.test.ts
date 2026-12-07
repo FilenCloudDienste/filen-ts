@@ -647,6 +647,15 @@ describe("Download as ▸ PDF of several files, saved as the drive's Download sa
 		expect(mocks.toast.error).toHaveBeenCalledWith("downloads need the page reloaded")
 	})
 
+	it("fails fast with the reload message where the worker is not this app's current one, reading nothing", async () => {
+		swSave()
+		mocks.save.saveStreamDownload.mockRejectedValue(new Error("downloads need the page reloaded"))
+
+		expect(await settled(startDownloadAs([file("a.docx"), file("b.docx")], "pdf", CONTEXT))).toBe("settled")
+		expect(mocks.sdk.downloadFileBytes).not.toHaveBeenCalled()
+		expect(mocks.toast.error).toHaveBeenCalledWith("downloads need the page reloaded")
+	})
+
 	it("ends the run and says why when the service worker's download fails after a write is waiting", async () => {
 		swSave()
 		mocks.save.triggerSwStreamDownload.mockImplementation(

@@ -64,15 +64,20 @@ function askWorker(worker: ServiceWorker, type: string, timeoutMs: number): Prom
 	})
 }
 
-// Resolves undefined when the worker does not answer.
-async function workerBuild(worker: ServiceWorker): Promise<string | null | undefined> {
+// The build `worker` reports: undefined when it does not answer, "foreign" when its answer is not this app's (the
+// previous web app's worker answers any message carrying a port, with something else).
+async function workerBuild(worker: ServiceWorker): Promise<{ build: string | null } | "foreign" | undefined> {
 	const answer = await askWorker(worker, SW_MSG_BUILD, BUILD_QUERY_TIMEOUT_MS)
 
 	if (answer === undefined) {
 		return undefined
 	}
 
-	return typeof answer === "object" && answer !== null && "build" in answer && typeof answer.build === "string" ? answer.build : null
+	if (typeof answer !== "object" || answer === null || !("build" in answer)) {
+		return "foreign"
+	}
+
+	return { build: typeof answer.build === "string" ? answer.build : null }
 }
 
 // Streams in flight in `worker`, every tab's: each tab's downloads run through the one active worker. No
@@ -164,7 +169,9 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 
 	// A worker of another build prompts. One of this page's build waiting beside an older active worker
 	// is the worker this page belongs with (the tab reloaded into a new deploy before the old worker
-	// let go), so it takes over without a reload: the page already runs its build.
+	// let go), so it takes over without a reload: the page already runs its build. Any build of this app
+	// takes over from the previous web app's worker the same way: that one serves none of this app's routes,
+	// and a prompt would leave it in control until the user answers.
 	function compareInstalled(reg: ServiceWorkerRegistration, worker: ServiceWorker): void {
 		if (compared.has(worker)) {
 			return
@@ -172,16 +179,30 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 
 		compared.add(worker)
 
-		void workerBuild(worker).then(build => {
-			if (build === undefined) {
+		void workerBuild(worker).then(async answer => {
+			// Silent, or not this app's worker: nothing to offer.
+			if (answer === undefined || answer === "foreign") {
 				return
 			}
 
-			if (build !== PAGE_BUILD) {
-				onUpdateReady()
-			} else if (reg.waiting === worker && reg.active !== null && reg.active !== worker) {
-				activateWhenIdle(reg, worker)
+			const active = reg.active
+			const besideActive = reg.waiting === worker && active !== null && active !== worker
+
+			if (answer.build === PAGE_BUILD) {
+				if (besideActive) {
+					activateWhenIdle(reg, worker)
+				}
+
+				return
 			}
+
+			if (besideActive && (await workerBuild(active)) === "foreign") {
+				activateWhenIdle(reg, worker)
+
+				return
+			}
+
+			onUpdateReady()
 		})
 	}
 

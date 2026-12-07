@@ -252,7 +252,8 @@ export async function zipDelivery(
 	}
 
 	// The worker must control the page and be running before anything is exported: an uncontrolled page (after a
-	// hard reload) fails now, with the reload message, not after the first PDF. The stream needs no session.
+	// hard reload), or one an older or foreign worker controls (saveStreamDownload), fails now, with the reload
+	// message, not after the first PDF. The stream needs no session.
 	assertSwControlled()
 	await activeServiceWorker()
 

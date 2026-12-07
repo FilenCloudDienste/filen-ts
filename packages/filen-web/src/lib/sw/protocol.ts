@@ -30,10 +30,6 @@ export const SW_MSG_CLAIM = "FILEN_SW_CLAIM"
 // which the page's pull treats as no entries, so this needs no protocol bump.
 export const SW_MSG_DUMP_LOGS = "FILEN_SW_DUMP_LOGS"
 
-// The protocol from which a stream download reports `reading` once the browser reads its body (the navigation has
-// become the download).
-export const SW_READING_PROTOCOL = 19
-
 // ── Download route (SW-hosted trimmed SDK stream) ───────────────────────────────────────────────
 // Virtual URL the SW answers with a streamed, attachment-forced file download. The `<id>` is an
 // opaque per-download token (crypto.randomUUID) — NEVER key material (secrets cross only via

@@ -57,6 +57,18 @@ function fakeWorker(state: string, build: string | null = PAGE_BUILD) {
 	return worker
 }
 
+// The previous web app's worker: it answers any message carrying a port with a download URL of its own.
+function foreignWorker(state: string) {
+	const worker = fakeWorker(state, null)
+
+	worker.activeStreams = null
+	worker.postMessage.mockImplementation((_message: { type: string }, ports?: FakePort[]) => {
+		ports?.[0]?.postMessage({ download: "https://app.example/0.123/undefined" })
+	})
+
+	return worker
+}
+
 interface FakePort {
 	onmessage: ((event: { data: unknown }) => void) | null
 	postMessage: (data: unknown) => void
@@ -656,6 +668,165 @@ describe("registerSW / applyUpdate (fake navigator.serviceWorker + window.locati
 		} finally {
 			vi.useRealTimers()
 		}
+	})
+
+	it("a worker of another build takes over from the previous web app's worker at once, without a prompt or a reload", async () => {
+		const waiting = fakeWorker("installed", "build-b")
+		const active = foreignWorker("activated")
+		const { reload, setController, fireControllerChange } = setupBrowser(fakeRegistration(waiting, null, active))
+		const onUpdateReady = vi.fn()
+
+		setController(active)
+
+		const { registerSW } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		expect(postedTypes(waiting)).toEqual([SW_SKIP_WAITING_MESSAGE])
+		expect(onUpdateReady).not.toHaveBeenCalled()
+
+		fireControllerChange()
+
+		expect(reload).not.toHaveBeenCalled()
+	})
+
+	it("a page loaded under the previous web app's worker hands it over once this app's worker installs", async () => {
+		const registration = fakeRegistration()
+		const { reload, setController, fireControllerChange } = setupBrowser(registration)
+		const onUpdateReady = vi.fn()
+		const foreign = foreignWorker("activated")
+
+		registration.active = foreign
+		setController(foreign)
+
+		const { registerSW } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		const installing = fakeWorker("installing", "build-b")
+
+		registration.installing = installing
+		registration.dispatch("updatefound")
+		registration.installing = null
+		registration.waiting = installing
+		installing.state = "installed"
+		installing.dispatch("statechange")
+		await flush()
+
+		expect(postedTypes(installing)).toEqual([SW_SKIP_WAITING_MESSAGE])
+		expect(onUpdateReady).not.toHaveBeenCalled()
+
+		// Activated: this app's worker controls the page now, and no claim or reload follows.
+		registration.waiting = null
+		registration.active = installing
+		setController(installing)
+		fireControllerChange()
+		await flush()
+
+		expect(reload).not.toHaveBeenCalled()
+		expect(postedTypes(foreign)).toEqual([])
+	})
+
+	it("takes over once: a later update beside this app's worker prompts as before", async () => {
+		const waiting = fakeWorker("installed", "build-b")
+		const foreign = foreignWorker("activated")
+		const registration = fakeRegistration(waiting, null, foreign)
+		const { reload, setController, fireControllerChange } = setupBrowser(registration)
+		const onUpdateReady = vi.fn()
+
+		setController(foreign)
+
+		const { registerSW } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		registration.waiting = null
+		registration.active = waiting
+		waiting.state = "activated"
+		setController(waiting)
+		fireControllerChange()
+
+		const next = fakeWorker("installing", "build-c")
+
+		registration.installing = next
+		registration.dispatch("updatefound")
+		registration.installing = null
+		registration.waiting = next
+		next.state = "installed"
+		next.dispatch("statechange")
+		await flush()
+
+		expect(onUpdateReady).toHaveBeenCalledTimes(1)
+		expect(postedTypes(next)).toEqual([])
+		expect(postedTypes(waiting)).toEqual([SW_SKIP_WAITING_MESSAGE])
+		// The previous web app's worker was asked for its build and its streams, once each.
+		expect(foreign.postMessage).toHaveBeenCalledTimes(2)
+		expect(reload).not.toHaveBeenCalled()
+	})
+
+	it("an older build of this app's worker in control still prompts and waits for the user", async () => {
+		const waiting = fakeWorker("installed", "build-b")
+		const active = fakeWorker("activated", "build-old")
+		const { setController } = setupBrowser(fakeRegistration(waiting, null, active))
+		const onUpdateReady = vi.fn()
+
+		setController(active)
+
+		const { registerSW } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		expect(onUpdateReady).toHaveBeenCalledTimes(1)
+		expect(postedTypes(waiting)).toEqual([])
+	})
+
+	it("an active worker that never answers the build query prompts as before, after the timeout", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const waiting = fakeWorker("installed", "build-b")
+			const active = fakeWorker("activated", null)
+			const { setController } = setupBrowser(fakeRegistration(waiting, null, active))
+			const onUpdateReady = vi.fn()
+
+			setController(active)
+
+			const { registerSW } = await freshRegisterModule()
+
+			registerSW(onUpdateReady)
+			await vi.advanceTimersByTimeAsync(4_000)
+
+			expect(onUpdateReady).not.toHaveBeenCalled()
+
+			await vi.advanceTimersByTimeAsync(1_000)
+
+			expect(onUpdateReady).toHaveBeenCalledTimes(1)
+			expect(postedTypes(waiting)).toEqual([])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("a waiting worker that is not this app's is never offered nor activated", async () => {
+		const waiting = foreignWorker("installed")
+		const active = foreignWorker("activated")
+		const { setController } = setupBrowser(fakeRegistration(waiting, null, active))
+		const onUpdateReady = vi.fn()
+
+		setController(active)
+
+		const { registerSW } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		expect(onUpdateReady).not.toHaveBeenCalled()
+		expect(waiting.postMessage.mock.calls.map(([message]) => message.type)).toEqual([SW_MSG_BUILD])
+		expect(active.postMessage).not.toHaveBeenCalled()
 	})
 
 	it("applyUpdate with no waiting worker reloads once and posts nothing", async () => {
