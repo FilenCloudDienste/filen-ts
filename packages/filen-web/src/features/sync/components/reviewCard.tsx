@@ -216,8 +216,7 @@ export interface ReviewSummaryProps {
 	onPlanExpired?: () => void
 }
 
-// What a pair's first run would do: why it was held (findings), the dry run's totals and its lists. Used by the
-// review card and by the add-pair dialog's last step.
+// What a pair's first run would do: why it was held (findings), the dry run's totals and its lists.
 export function ReviewSummary({ summary, findings, planId, listsOpen = false, onPlanExpired }: ReviewSummaryProps) {
 	const { t } = useTranslation("sync")
 	const [showLists, setShowLists] = useState(false)

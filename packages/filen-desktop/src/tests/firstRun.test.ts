@@ -228,6 +228,36 @@ describe("runFirstRun", () => {
 })
 
 describe("attachUnheld", () => {
+	it("a pair the user removes while its directory is walked goes from the engine and never starts", async () => {
+		for (const pair of [
+			shellPair({ localRoot: directory, remoteRoot: REMOTE }),
+			shellPair({ localRoot: directory, remoteRoot: REMOTE, legacyUuid: "11111111-2222-4333-8444-555555555555", state: "preparing" })
+		]) {
+			const store = memoryStore([pair])
+			const { deps, ops } = fakeNative(store, {
+				addPair: () => {
+					void store.update(state => ({ ...state, pairs: [] }))
+
+					return { pairId: "1" }
+				}
+			})
+
+			await attachUnheld(deps)
+
+			expect(ops().slice(-1)).toEqual(["removePair"])
+			expect(ops()).not.toContain("resume")
+			expect(store.get().pairs).toEqual([])
+		}
+	})
+
+	it("leaves a deferred pair alone", async () => {
+		const store = memoryStore([shellPair({ localRoot: directory, remoteRoot: REMOTE })])
+		const { deps, ops } = fakeNative(store)
+
+		await attachUnheld({ ...deps, deferred: id => id === `remote:${REMOTE}` })
+		expect(ops()).toEqual([])
+	})
+
 	it("a missing directory waits and is never created", async () => {
 		const missing = path.join(directory, "unplugged")
 		const store = memoryStore([shellPair({ localRoot: missing, legacyUuid: REMOTE, state: "waitingForRoot" })])

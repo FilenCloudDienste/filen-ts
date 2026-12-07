@@ -61,7 +61,7 @@ describe("SkippedSymlinksSection", () => {
 		const toggle = screen.getByRole("button", { name: /Skipped symlinks \(2\)/ })
 
 		expect(toggle.getAttribute("aria-expanded")).toBe("false")
-		expect(screen.getByText("Synced once under their real path.")).toBeTruthy()
+		expect(screen.getByText("Synced once under another path.")).toBeTruthy()
 		expect(screen.queryByText("Projects/current")).toBeNull()
 		expect(skippedSymlinks).not.toHaveBeenCalled()
 	})

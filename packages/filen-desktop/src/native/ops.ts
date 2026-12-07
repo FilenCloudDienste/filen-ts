@@ -1,5 +1,15 @@
-import type { ConflictReason, ConflictResolution, DeleteGuardState, JsSyncPlan, SyncPairInfo, SyncPassReport } from "@filen/sdk-rs"
-import type { DesktopSyncPlanPage, DesktopSyncResolution } from "@filen/shared/desktop"
+import type {
+	ConflictReason,
+	ConflictResolution,
+	DeleteGuardState,
+	JsSyncPairPreparation,
+	JsSyncPlan,
+	ManagedAbortController,
+	SyncPairInfo,
+	SyncPassReport,
+	SyncPairSurvey
+} from "@filen/sdk-rs"
+import type { DesktopSyncMode, DesktopSyncPlanPage, DesktopSyncResolution } from "@filen/shared/desktop"
 import type { NativeOpArgs, NativeOpResult, NativePair, SyncOp } from "../shared/nativeProtocol.ts"
 import { modeName, type NativeSdk, type SyncEngine, syncMode } from "./addon.ts"
 import type { Convergence } from "./convergence.ts"
@@ -24,6 +34,7 @@ import {
 	truncatedUnsyncable,
 	type UnsyncableSplit
 } from "./plans.ts"
+import { boundedCount, confirmable, createPreparationRegistry, type Preparation, preparationPage, toSurvey } from "./preparations.ts"
 import type { RuntimeFeed } from "./reducer.ts"
 import { remoteRootRefusal, type RootClient } from "./rootCheck.ts"
 
@@ -38,6 +49,8 @@ export interface OpsContext {
 	client: RootClient
 	feed: RuntimeFeed
 	plans: PlanRegistry
+	// How far the check of a new pair has got.
+	onPrepareProgress(requestId: string, entries: number): void
 	convergence: Convergence
 	// Aborted on shutdown.
 	signal: AbortSignal
@@ -120,6 +133,9 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 	const conflictReads = new Map<string, number>()
 	let conflictRead = 0
 	let defaults: string[] | null = null
+	const preparations = createPreparationRegistry()
+	// The checks under way, by the page's request id.
+	const preparing = new Map<string, ManagedAbortController>()
 	// Per conflict reason, the resolutions that can clear it: fixed for the addon, so asked for once per reason.
 	const allowed = new Map<ConflictReason, DesktopSyncResolution[]>()
 
@@ -246,6 +262,74 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 		return plans.get(read)
 	}
 
+	// Checks a new pair's directory; a refused one throws.
+	async function prepare(
+		localRoot: string,
+		remoteRoot: string,
+		mode: DesktopSyncMode,
+		controller: ManagedAbortController,
+		// Told how far the walk has got.
+		requestId?: string
+	): Promise<{ handle: JsSyncPairPreparation; token: string; survey: SyncPairSurvey }> {
+		const handle = await engine.preparePair(
+			{ localRoot, remoteRoot, mode: syncMode(sdk, mode) },
+			requestId === undefined
+				? undefined
+				: {
+						onProgress: progress => {
+							ctx.onPrepareProgress(requestId, boundedCount(progress.entries))
+						}
+					},
+			{ abortSignal: controller.signal(), pauseSignal: undefined }
+		)
+
+		try {
+			const survey = handle.summary()
+
+			return { handle, token: confirmable(sdk, survey), survey }
+		} catch (error) {
+			handle.release()
+
+			throw error
+		}
+	}
+
+	// A check stopped for no other reason than its abort (or the engine closing).
+	function isCanceled(error: unknown): boolean {
+		if (!sdk.FilenSdkError.hasInner(error)) {
+			return false
+		}
+
+		const inner = sdk.FilenSdkError.getInner(error)
+
+		return inner.kind() === sdk.ErrorKind.Cancelled && inner.syncRefusal() === undefined
+	}
+
+	function prepared(preparationId: string): Preparation {
+		const preparation = preparations.get(preparationId)
+
+		if (preparation === null) {
+			throw new HostError({ code: "preparationExpired" })
+		}
+
+		return preparation
+	}
+
+	// The pair `token` adds. One it added already (a confirmation main stopped waiting for) is that pair.
+	async function confirm(token: string): Promise<bigint> {
+		try {
+			return await engine.confirmPair(token)
+		} catch (error) {
+			const refusal = sdk.FilenSdkError.hasInner(error) ? sdk.FilenSdkError.getInner(error).syncRefusal() : undefined
+
+			if (refusal?.tag === "PreparationUsed") {
+				return refusal.inner.pair
+			}
+
+			throw error
+		}
+	}
+
 	function isStale(error: unknown): boolean {
 		return sdk.FilenSdkError.hasInner(error) && sdk.FilenSdkError.getInner(error).kind() === sdk.ErrorKind.StaleState
 	}
@@ -303,27 +387,76 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 
 	const ops: OpHandlers = {
 		listPairs: async () => (await refreshPairs()).map(info => toNativePair(sdk, info)),
-		addPair: async ({ localRoot, remoteRoot, mode }) => {
-			let id: bigint
+		preparePair: async ({ requestId, localRoot, remoteRoot, mode }) => {
+			const controller = new sdk.ManagedAbortController()
+
+			preparing.set(requestId, controller)
 
 			try {
-				id = await engine.addPair(localRoot, remoteRoot, syncMode(sdk, mode))
-			} catch (error) {
-				// The local root no longer resolves to a directory.
-				if (
-					sdk.FilenSdkError.hasInner(error) &&
-					sdk.FilenSdkError.getInner(error).kind() === sdk.ErrorKind.Io &&
-					sdk.FilenSdkError.getInner(error).syncRefusal() === undefined
-				) {
-					throw new HostError({ code: "localRootMissing" })
+				const { handle, token, survey } = await prepare(localRoot, remoteRoot, mode, controller, requestId)
+
+				// Confirming would hand back a pair there already is.
+				if (survey.existingPairId !== undefined) {
+					handle.release()
+
+					throw new HostError({ code: "localRootInUse", pairId: survey.existingPairId.toString() })
 				}
 
-				throw error
+				return { preparationId: preparations.put({ handle, token }), survey: toSurvey(survey) }
+			} catch (error) {
+				throw isCanceled(error) ? new HostError({ code: "canceled" }) : error
+			} finally {
+				preparing.delete(requestId)
 			}
+		},
+		cancelPrepare: async ({ requestId }) => {
+			preparing.get(requestId)?.abort()
+
+			return null
+		},
+		preparationPage: async ({ preparationId, list, offset, limit }) =>
+			preparationPage(prepared(preparationId).handle, list, offset, limit),
+		releasePreparation: async ({ preparationId }) => {
+			preparations.release(preparationId)
+
+			return null
+		},
+		confirmPair: async ({ preparationId }) => {
+			const id = await confirm(prepared(preparationId).token)
 
 			await refreshPairs()
 
 			return { pairId: id.toString() }
+		},
+		addPair: async ({ requestId, localRoot, remoteRoot, mode }) => {
+			const controller = new sdk.ManagedAbortController()
+
+			if (requestId !== undefined) {
+				preparing.set(requestId, controller)
+			}
+
+			try {
+				const { handle, token } = await prepare(localRoot, remoteRoot, mode, controller)
+
+				handle.release()
+
+				// Canceled as the walk ended: nothing is added.
+				if (controller.signal().aborted()) {
+					throw new HostError({ code: "canceled" })
+				}
+
+				const id = await confirm(token)
+
+				await refreshPairs()
+
+				return { pairId: id.toString() }
+			} catch (error) {
+				throw isCanceled(error) ? new HostError({ code: "canceled" }) : error
+			} finally {
+				if (requestId !== undefined) {
+					preparing.delete(requestId)
+				}
+			}
 		},
 		removePair: async ({ pairId }) => {
 			const { id, info } = held(pairId)

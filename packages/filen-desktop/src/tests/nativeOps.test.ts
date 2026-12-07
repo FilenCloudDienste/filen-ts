@@ -7,7 +7,19 @@ import { createHostEngine } from "../native/ops.ts"
 import { createPlanRegistry } from "../native/plans.ts"
 import { createRuntimeFeed } from "../native/reducer.ts"
 import { type FromNative, opResult } from "../shared/nativeProtocol.ts"
-import { action, DIVERGED, fakeEngine, fakePlan, fakeSdk, pairInfo, passEvent, REMOTE_ROOT, report, sdkError } from "./nativeFakes.ts"
+import {
+	action,
+	DIVERGED,
+	fakeEngine,
+	fakePlan,
+	fakePreparation,
+	fakeSdk,
+	pairInfo,
+	passEvent,
+	REMOTE_ROOT,
+	report,
+	sdkError
+} from "./nativeFakes.ts"
 
 beforeEach(() => {
 	vi.useFakeTimers()
@@ -39,19 +51,21 @@ function setup(pairs = [pairInfo()]) {
 			Promise.resolve(uuid === GONE ? undefined : ({ uuid, parent: { tag: "Uuid", inner: [ACCOUNT_ROOT] } } as Dir))
 		)
 	}
+	const onPrepareProgress = vi.fn()
 	const host = createHostEngine({
 		sdk: fakeSdk,
 		engine: fake.handle,
 		client,
 		feed,
 		plans,
+		onPrepareProgress,
 		convergence,
 		signal: new AbortController().signal,
 		convergenceTimeoutMs: 5000,
 		log
 	})
 
-	return { ...fake, convergence, plans, host, log, feed, posted, client }
+	return { ...fake, convergence, plans, host, log, feed, posted, client, onPrepareProgress }
 }
 
 const ACCOUNT_ROOT = "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b"
@@ -94,6 +108,150 @@ describe("native ops", () => {
 			code: "remoteRootContains"
 		})
 		expect(await failure(host.ops.checkReplacement({ pairId: "9", remoteRoot: FREE }))).toEqual({ code: "pairNotFound", pairId: "9" })
+	})
+
+	const REQUEST = "5f0c1b1e-7a52-4c0e-9d53-0a4b8f6f2c11"
+	const NEW_PAIR = { localRoot: "/Users/u/Documents", remoteRoot: FREE, mode: "twoWay" as const }
+
+	it("preparePair checks a directory without adding it, and never lets the token out", async () => {
+		const { engine, host, onPrepareProgress } = setup()
+
+		engine.preparePair.mockImplementation((_params, callback) => {
+			callback?.onProgress({ entries: 40n, filesToHash: 0n, bytesToHash: 0n, filesHashed: 0n, bytesHashed: 0n })
+
+			return Promise.resolve(
+				fakePreparation({ files: 3n, bytes: 2n ** 64n - 1n }, [{ relPath: "a/up", ancestor: "/Users/u" }]).handle
+			)
+		})
+
+		const prepared = await host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR })
+
+		expect(opResult("preparePair")(prepared)).not.toBeInstanceOf(type.errors)
+		// Past what the protocol carries: bounded, not a broken host.
+		expect(prepared.survey).toMatchObject({ files: 3, bytes: Number.MAX_SAFE_INTEGER, loops: 1, remoteUnverified: false })
+		expect(JSON.stringify(prepared)).not.toContain("secret")
+		expect(onPrepareProgress).toHaveBeenCalledExactlyOnceWith(REQUEST, 40)
+		expect(engine.confirmPair).not.toHaveBeenCalled()
+
+		const { preparationId } = prepared
+
+		await expect(host.ops.preparationPage({ preparationId, list: "loops", offset: 0, limit: 10 })).resolves.toEqual({
+			total: 1,
+			entries: [{ relPath: "a/up", detail: "/Users/u" }]
+		})
+		await expect(host.ops.confirmPair({ preparationId })).resolves.toEqual({ pairId: "2" })
+		expect(engine.confirmPair).toHaveBeenCalledExactlyOnceWith("secret")
+	})
+
+	it("confirmPair answers with the pair a lost confirmation added, and refuses a released check", async () => {
+		const { engine, host } = setup()
+		const checked = fakePreparation()
+
+		engine.preparePair.mockResolvedValue(checked.handle)
+
+		const { preparationId } = await host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR })
+
+		engine.confirmPair.mockRejectedValue(sdkError(fakeSdk.ErrorKind.InvalidState, "", { tag: "PreparationUsed", inner: { pair: 9n } }))
+		await expect(host.ops.confirmPair({ preparationId })).resolves.toEqual({ pairId: "9" })
+
+		engine.confirmPair.mockRejectedValue(sdkError(fakeSdk.ErrorKind.InvalidState, "", { tag: "PreparationSuperseded" }))
+		expect(await failure(host.ops.confirmPair({ preparationId }))).toEqual({ code: "preparationExpired" })
+
+		await host.ops.releasePreparation({ preparationId })
+		await host.ops.releasePreparation({ preparationId })
+		expect(checked.preparation.release).toHaveBeenCalledOnce()
+		expect(await failure(host.ops.confirmPair({ preparationId }))).toEqual({ code: "preparationExpired" })
+		expect(await failure(host.ops.preparationPage({ preparationId, list: "loops", offset: 0, limit: 1 }))).toEqual({
+			code: "preparationExpired"
+		})
+	})
+
+	it("cancelPrepare aborts the engine's walk, and only that one", async () => {
+		const { engine, host } = setup()
+		let stop: (error: Error) => void = () => undefined
+
+		engine.preparePair.mockImplementation(
+			() =>
+				new Promise((_resolve, reject) => {
+					stop = reject
+				})
+		)
+
+		const outcome = failure(host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR }))
+		const signal = engine.preparePair.mock.calls[0]?.[2].abortSignal
+
+		await host.ops.cancelPrepare({ requestId: REQUEST.replace("5f", "6f") })
+		expect(signal?.aborted()).toBe(false)
+		await host.ops.cancelPrepare({ requestId: REQUEST })
+		expect(signal?.aborted()).toBe(true)
+
+		stop(sdkError(fakeSdk.ErrorKind.Cancelled))
+		expect(await outcome).toEqual({ code: "canceled" })
+	})
+
+	it("a canceled addPair adds nothing, also when the walk ended as it was canceled", async () => {
+		const { engine, host } = setup()
+
+		engine.preparePair.mockImplementation(async () => {
+			await host.ops.cancelPrepare({ requestId: REQUEST })
+
+			return fakePreparation().handle
+		})
+		expect(await failure(host.ops.addPair({ ...NEW_PAIR, requestId: REQUEST }))).toEqual({ code: "canceled" })
+
+		engine.preparePair.mockRejectedValue(sdkError(fakeSdk.ErrorKind.Cancelled))
+		expect(await failure(host.ops.addPair({ ...NEW_PAIR, requestId: REQUEST }))).toEqual({ code: "canceled" })
+		expect(engine.confirmPair).not.toHaveBeenCalled()
+	})
+
+	it("a check that a later one of the same directories replaced is expired, not canceled", async () => {
+		const { engine, host } = setup()
+
+		engine.preparePair.mockRejectedValue(sdkError(fakeSdk.ErrorKind.Cancelled, "", { tag: "PreparationSuperseded" }))
+		expect(await failure(host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR }))).toEqual({ code: "preparationExpired" })
+	})
+
+	it("a refused check throws its code and confirms nothing", async () => {
+		const { engine, host } = setup()
+
+		for (const [survey, error] of [
+			[{ refusal: { tag: "RemoteRootTrashed", inner: { root: FREE } } }, { code: "remoteRootMissing" }],
+			[{ refusal: { tag: "LocalRootNotUtf8", inner: { path: "/x" } } }, { code: "localRootUnsupported" }],
+			[{ refusal: { tag: "LocalRootNested", inner: { pair: 1n, existing: "/x" } } }, { code: "localRootNested" }],
+			// One the addon could not name.
+			[{}, { code: "unknown" }]
+		] as const) {
+			const refused = fakePreparation({ ...survey, token: undefined })
+
+			engine.preparePair.mockResolvedValue(refused.handle)
+			expect(await failure(host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR }))).toEqual(error)
+			expect(await failure(host.ops.addPair(NEW_PAIR))).toEqual(error)
+			expect(refused.preparation.release).toHaveBeenCalledTimes(2)
+		}
+
+		expect(engine.confirmPair).not.toHaveBeenCalled()
+	})
+
+	it("a check of a pair there already is refuses it; addPair, for pairs agreed to before, takes it", async () => {
+		const { engine, host } = setup()
+
+		engine.preparePair.mockResolvedValue(fakePreparation({ existingPairId: 1n }).handle)
+		engine.confirmPair.mockResolvedValue(1n)
+
+		expect(await failure(host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR }))).toEqual({ code: "localRootInUse", pairId: "1" })
+		await expect(host.ops.addPair(NEW_PAIR)).resolves.toEqual({ pairId: "1" })
+	})
+
+	it("a check the server could not answer still counts, unless it no longer takes the session", async () => {
+		const { engine, host } = setup()
+		const unverified = (kind: number) =>
+			fakePreparation({ remoteRootCheck: { tag: "Unverified", inner: { error: "no answer", kind } } }).handle
+
+		engine.preparePair.mockResolvedValue(unverified(fakeSdk.ErrorKind.Reqwest))
+		expect((await host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR })).survey.remoteUnverified).toBe(true)
+
+		engine.preparePair.mockResolvedValue(unverified(fakeSdk.ErrorKind.Unauthenticated))
+		expect(await failure(host.ops.preparePair({ requestId: REQUEST, ...NEW_PAIR }))).toEqual({ code: "unauthenticated" })
 	})
 
 	it("resume watches a pair paused at open", async () => {

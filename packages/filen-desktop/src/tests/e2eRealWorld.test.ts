@@ -326,8 +326,16 @@ describe("e2e scale pair", () => {
 				return { status: "ok", id: "root", path: path.join(work, "e2e-scale") }
 			}
 
-			if (expression.includes("addPair")) {
-				return { ok: true, value: { pairId: "scale-id", plan: null } }
+			if (expression.includes('"preparePair" in')) {
+				return true
+			}
+
+			if (expression.includes("preparePair")) {
+				return { ok: true, value: { preparationId: "1", survey: null } }
+			}
+
+			if (expression.includes("confirmPair")) {
+				return { ok: true, value: { pairId: "scale-id", started: true } }
 			}
 
 			if (expression.includes("overview")) {

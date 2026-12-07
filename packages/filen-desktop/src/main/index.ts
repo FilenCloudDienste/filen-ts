@@ -778,6 +778,7 @@ const nativeSupervisor = createNativeSupervisor({
 			() => openInAppService.waiting(userId) + openInAppService.saving(userId) > 0,
 			() => dragOut.live() > 0,
 			() => offlineService.hasItems(userId),
+			() => syncService.preparing(userId),
 			async () => (await syncStoreFor(userId)).hasPairs(),
 			async () => (await migrationStash.pending(userId, "sync")) !== undefined,
 			async () => (await mountsStoreFor(userId)).anyEnabled(),

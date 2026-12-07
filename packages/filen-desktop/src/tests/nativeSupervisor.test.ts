@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesktopSyncHostState } from "@filen/shared/desktop"
 import { BACKOFF_BASE_MS, backoffDelay, BACKOFF_CAP_MS, createCrashHistory, CRASH_WINDOW_MS } from "../main/native/backoff.ts"
+import { CALL_TIMEOUT_MS, PREPARE_TIMEOUT_MS } from "../main/native/rpc.ts"
 import {
 	createNativeSupervisor,
 	IDLE_STOP_MS,
@@ -559,6 +560,30 @@ describe("createNativeSupervisor", () => {
 		await result
 		await settle(IDLE_STOP_MS)
 		expect(last().sent.at(-1)).toEqual({ t: "shutdown" })
+	})
+
+	it("a call given longer outlives the usual timeout, keeping its host", async () => {
+		const { supervisor, deps, last } = harness()
+		const onResult = vi.fn()
+
+		deps.demand.mockResolvedValue(false)
+		void supervisor
+			.call(
+				"addPair",
+				{ localRoot: "/Users/u/Work", remoteRoot: "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f", mode: "twoWay" },
+				undefined,
+				PREPARE_TIMEOUT_MS
+			)
+			.then(onResult)
+		await settle()
+		ready(last())
+		await settle(CALL_TIMEOUT_MS * 10)
+		expect(onResult).not.toHaveBeenCalled()
+		expect(supervisor.state()).toEqual({ state: "running" })
+
+		last().reply({ t: "reply", id: last().calls()[0]?.id ?? -1, ok: true, value: { pairId: "1" } })
+		await settle()
+		expect(onResult).toHaveBeenCalledWith({ ok: true, value: { pairId: "1" } })
 	})
 
 	it("passes a socket reconnect to a ready host only, and never starts one for it", async () => {

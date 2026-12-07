@@ -419,12 +419,12 @@ export const sync = {
 		"Another item in its cloud directory has the same name when case and Unicode form are ignored. Rename one of them; until then neither syncs or moves.",
 	/** Unsyncable — the cloud file's content does not match its stored checksum, so it is not downloaded until it changes; the download's error follows */
 	unsyncableRemoteContentHashMismatch: "Its cloud content doesn't match its stored checksum, so it isn't downloaded until it changes.",
-	/** Issues — the muted section, collapsed by default, listing local symlinks to a directory inside the synced directory; no issue */
+	/** Issues — the muted section, collapsed by default, listing local directory symlinks whose directory syncs under another path; no issue */
 	skippedSymlinksTitle_one: "Skipped symlink ({{count}})",
-	/** Issues — the muted section, collapsed by default, listing local symlinks to a directory inside the synced directory; no issue */
+	/** Issues — the muted section, collapsed by default, listing local directory symlinks whose directory syncs under another path; no issue */
 	skippedSymlinksTitle_other: "Skipped symlinks ({{count}})",
-	/** Issues — under the skipped symlinks title: the directory a link leads to syncs once, under its own path, and the link is left alone */
-	skippedSymlinksDescription: "Synced once under their real path.",
+	/** Issues — under the skipped symlinks title: the directory a link leads to syncs once, under another path, and the link is left alone */
+	skippedSymlinksDescription: "Synced once under another path.",
 	/** Skipped symlink row — under the link's path, the path of the directory it leads to, relative to the synced directory; flip the arrow for right-to-left scripts */
 	skippedSymlinkTarget: "→ {{target}}",
 	/** Paged lists — load the next page */
@@ -531,8 +531,65 @@ export const sync = {
 	// ── Review card ─────────────────────────────────────────────────────
 	/** Review — title for a new pair */
 	reviewTitleNew: "Before the first sync",
-	/** Review — description for a new pair */
-	reviewDescriptionNew: "This is what the first sync does. Nothing changes until you start it.",
+	/** Review — description for a new pair: what the check of the directory on this device found */
+	surveyDescription:
+		"This is what's in the directory on this device. Filen hasn't compared it with the cloud yet. Nothing changes until you start.",
+	/** Check of a new pair's directory — title while it runs */
+	surveyCheckingTitle: "Checking the directory",
+	/** Check of a new pair's directory — description while it runs */
+	surveyCheckingDescription: "A large directory can take a few minutes. Nothing is added yet.",
+	/** Check of a new pair's directory — items found so far */
+	surveyFound_one: "{{count}} item found",
+	/** Check of a new pair's directory — items found so far */
+	surveyFound_other: "{{count}} items found",
+	/** Check of a new pair's directory — how many directories it holds */
+	surveyDirectories_one: "{{count}} directory",
+	/** Check of a new pair's directory — how many directories it holds */
+	surveyDirectories_other: "{{count}} directories",
+	/** Check of a new pair's directory — how many files it holds */
+	surveyFiles_one: "{{count}} file",
+	/** Check of a new pair's directory — how many files it holds */
+	surveyFiles_other: "{{count}} files",
+	/** Check of a new pair's directory — links that lead to a directory outside the chosen one; what is in it syncs too */
+	surveyOutside_one: "{{count}} link leads outside this directory, and what it leads to syncs too",
+	/** Check of a new pair's directory — links that lead to a directory outside the chosen one; what is in it syncs too */
+	surveyOutside_other: "{{count}} links lead outside this directory, and what they lead to syncs too",
+	/** Check of a new pair's directory — directories on another drive or a network share */
+	surveyOtherDevice_one: "{{count}} directory is on another drive or a network share",
+	/** Check of a new pair's directory — directories on another drive or a network share */
+	surveyOtherDevice_other: "{{count}} directories are on another drive or a network share",
+	/** Check of a new pair's directory — items the app may not read */
+	surveyUnreadable_one: "{{count}} item can't be read and won't sync",
+	/** Check of a new pair's directory — items the app may not read */
+	surveyUnreadable_other: "{{count}} items can't be read and won't sync",
+	/** Check of a new pair's directory — items whose name another one took, as they differ only by upper and lower case or accents */
+	surveyCollisions_one: "{{count}} item won't sync because its name is too similar to another",
+	/** Check of a new pair's directory — items whose name another one took, as they differ only by upper and lower case or accents */
+	surveyCollisions_other: "{{count}} items won't sync because their names are too similar to others",
+	/** Check of a new pair's directory — items whose name the cloud does not allow */
+	surveyInvalidNames_one: "{{count}} item has a name that isn't allowed in the cloud and won't sync",
+	/** Check of a new pair's directory — items whose name the cloud does not allow */
+	surveyInvalidNames_other: "{{count}} items have names that aren't allowed in the cloud and won't sync",
+	/** Check of a new pair's directory — ignore rules that could not be used */
+	surveyRuleErrors_one: "{{count}} ignore rule isn't valid and has no effect",
+	/** Check of a new pair's directory — ignore rules that could not be used */
+	surveyRuleErrors_other: "{{count}} ignore rules aren't valid and have no effect",
+	/** Check of a new pair's directory — links that lead back to a parent directory */
+	surveyLoops_one: "{{count}} link leads back to a parent directory and is skipped",
+	/** Check of a new pair's directory — links that lead back to a parent directory */
+	surveyLoops_other: "{{count}} links lead back to a parent directory and are skipped",
+	/** Check of a new pair's directory — items the user's own ignore rules hide */
+	surveyIgnored_one: "{{count}} item is hidden by your ignore rules",
+	/** Check of a new pair's directory — items the user's own ignore rules hide */
+	surveyIgnored_other: "{{count}} items are hidden by your ignore rules",
+	/** Check of a new pair's directory — in a list of items that can't be read: the chosen directory itself */
+	surveyRootEntry: "This directory",
+	/** Check of a new pair's directory — some of it could not be read; how much is unknown */
+	surveyIncomplete: "Some of this directory couldn't be read, so deletions may be held",
+	/** Check of a new pair's directory — the cloud directory could not be checked, for example offline */
+	surveyRemoteUnverified: "The cloud directory couldn't be checked",
+	/** Check of a new pair's directory — under an item whose name is too similar to another: {{path}} is the one that syncs */
+	surveyCollisionWith: "Too similar to {{path}}",
 	/** Review — title for a pair moved from the previous desktop app */
 	reviewTitleMigrated: "Check this pair before it starts",
 	/** Review — description for a moved pair */
@@ -653,6 +710,10 @@ export const sync = {
 	errorRootRefused: "This directory can't be synced.",
 	/** Error — the local directory is gone */
 	errorLocalRootMissing: "The directory on this device is missing.",
+	/** Error — the local directory's path has characters sync can't read */
+	errorLocalRootUnsupported: "The path of the directory on this device can't be read. Rename it or choose another.",
+	/** Error — another directory took the place of the chosen one after it was checked */
+	errorLocalRootChanged: "The directory on this device was replaced. Choose it again.",
 	/** Error — the cloud directory is gone */
 	errorRemoteRootMissing: "The cloud directory no longer exists.",
 	/** Error — local directory used by another pair */
@@ -673,6 +734,10 @@ export const sync = {
 	errorInvalidIgnore: "An ignore rule isn't valid.",
 	/** Error — the chosen resolution can't clear this conflict (a backup's file-versus-directory conflict) */
 	errorResolutionRefused: "In this sync mode, this choice can't resolve a conflict between a file and a directory. Choose another.",
+	/** Error — the check of a new pair's directory no longer counts (sync restarted) */
+	errorPreparationExpired: "Check the directory again before you start syncing.",
+	/** Error — the check of a new pair's directory was canceled */
+	errorCanceled: "Canceled.",
 	/** Error — anything else */
 	errorUnknown: "Something went wrong with sync.",
 
@@ -744,17 +809,21 @@ export const sync = {
 	addNext: "Next",
 	/** Add — previous step */
 	addBack: "Back",
-	/** Add — create the pair */
-	addCreate: "Add pair",
+	/** Add — check the directory on this device, the step before the sync starts */
+	addCheck: "Check directory",
 	/** Toast — the pair started */
 	addStarted: "Sync started",
+	/** Toast — the pair was added but could not start */
+	addNotStarted: "The sync pair was added but couldn't start. Resume it to try again.",
 	/** Add — eyebrow of the dialog that moves a pair to another cloud directory */
 	replaceRemoteTitle: "Choose another cloud directory",
 	/** Add — confirm the cloud directory a pair moves to */
 	replaceRemoteConfirm: "Use this directory",
 	/** Add — toast: the pair was removed but could not be added on the new cloud directory; {{reason}} is the error */
 	replaceRemoteRemoved: "The sync pair was removed but couldn't be added on the new cloud directory: {{reason}}",
-	/** Add — under the review when moving a pair to another cloud directory */
+	/** Add — description once a pair moved to another cloud directory and waits to be started */
+	replaceRemoteReady: "The sync pair is set up with the new cloud directory. Start it when you're ready.",
+	/** Add — under that description */
 	replaceRemoteReviewNote:
 		"The old sync pair is already removed. Closing without starting leaves no sync pair; the files on this device stay.",
 	/** Add — toast: the review of a move to another cloud directory was closed without starting */

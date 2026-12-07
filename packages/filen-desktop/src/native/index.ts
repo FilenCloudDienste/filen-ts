@@ -405,6 +405,9 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				client: sessionClient,
 				feed: runtime,
 				plans,
+				onPrepareProgress: (requestId, entries) => {
+					post({ t: "prepareProgress", requestId, entries })
+				},
 				convergence,
 				signal: abort.signal,
 				log

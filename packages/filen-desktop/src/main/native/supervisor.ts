@@ -64,6 +64,7 @@ export type NativeEvent = Extract<
 			| "aggregate"
 			| "activity"
 			| "passEnded"
+			| "prepareProgress"
 			| "mounts"
 			| "mountsStats"
 			| "transfers"
@@ -119,8 +120,9 @@ export interface NativeSupervisor {
 	// Stops the host; settles once it exited (the sign-out deletes the user's engine data then).
 	signedOut(): Promise<void>
 	// Starts the host when needed and waits for it to be ready. With `userId`, only that user's host answers (work
-	// begun for one user never reaches the next one's engine).
-	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeResult<K>>
+	// begun for one user never reaches the next one's engine). `timeoutMs` for the calls that wait long (checking a new
+	// pair's directory).
+	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeResult<K>>
 	// The same for rclone. `timeoutMs` for the calls that wait long (draining an old cache).
 	callMounts<K extends MountsOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeMountsResult<K>>
 	// The same for drive transfers.
@@ -747,7 +749,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 				setState({ state: "off" })
 			})
 		},
-		call: (op, args, userId) => invoke(op, userId, rpc => rpc.call(op, args)),
+		call: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.call(op, args, timeoutMs)),
 		callMounts: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.callMounts(op, args, timeoutMs)),
 		callTransfers: (op, args, userId, timeoutMs) => invoke(op, userId, rpc => rpc.callTransfers(op, args, timeoutMs)),
 		callTransfersIfRunning: (op, args, userId) => ifRunning(userId, rpc => rpc.callTransfers(op, args)),

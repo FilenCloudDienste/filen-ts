@@ -1,3 +1,4 @@
+import type { SyncRefusal } from "@filen/sdk-rs"
 import type { DesktopSyncErrorCode } from "@filen/shared/desktop"
 import { type NativeError, TEXT_MAX } from "../shared/nativeProtocol.ts"
 import type { NativeSdk } from "./addon.ts"
@@ -22,14 +23,33 @@ export class HostError extends Error {
 	}
 }
 
-const REFUSALS: Partial<Record<string, DesktopSyncErrorCode>> = {
+// null: told through other means (opening the engine), or not expected of a call.
+const REFUSALS: Record<SyncRefusal["tag"], DesktopSyncErrorCode | null> = {
+	BaselineInUse: null,
+	BaselineSchemaMismatch: null,
 	LocalRootInUse: "localRootInUse",
 	LocalRootNested: "localRootNested",
 	LocalRootContains: "localRootContains",
 	RemoteRootInUse: "remoteRootInUse",
 	RemoteRootNested: "remoteRootNested",
 	RemoteRootContains: "remoteRootContains",
-	ResolutionRefused: "resolutionRefused"
+	ResolutionRefused: "resolutionRefused",
+	PreparationUnknown: "preparationExpired",
+	PreparationUsed: "preparationExpired",
+	PreparationSuperseded: "preparationExpired",
+	LocalRootUnresolvable: "localRootMissing",
+	LocalRootNotADirectory: "localRootMissing",
+	LocalRootNotUtf8: "localRootUnsupported",
+	LocalRootChanged: "localRootChanged",
+	RemoteRootMissing: "remoteRootMissing",
+	RemoteRootTrashed: "remoteRootMissing",
+	RegisteredWithMode: "modeConflict"
+}
+
+// What a refusal means for main, thrown or reported by a preparation; null for one main has no code for.
+export function refusalCode(refusal: SyncRefusal | undefined): DesktopSyncErrorCode | null {
+	// An addon newer than these typings may name one this build does not know.
+	return refusal === undefined ? null : (REFUSALS[refusal.tag] ?? null)
 }
 
 // What a failed engine call means for main. "unauthenticated" — the server no longer takes the session — is only ever
@@ -50,10 +70,9 @@ export function classify(sdk: NativeSdk, error: unknown): NativeError | "unauthe
 		return "unauthenticated"
 	}
 
-	const refusal = inner.syncRefusal()
-	const refused = refusal === undefined ? undefined : REFUSALS[refusal.tag]
+	const refused = refusalCode(inner.syncRefusal())
 
-	if (refused !== undefined) {
+	if (refused !== null) {
 		return { code: refused }
 	}
 
@@ -63,13 +82,9 @@ export function classify(sdk: NativeSdk, error: unknown): NativeError | "unauthe
 
 	const message = inner.innerMessage() ?? inner.message()
 
-	// The engine names these two only in its message.
+	// The engine names this one only in its message.
 	if (message.includes("unknown sync pair")) {
 		return { code: "pairNotFound" }
-	}
-
-	if (message.includes("is already registered for these roots")) {
-		return { code: "modeConflict", message: clip(message) }
 	}
 
 	return { code: "unknown", message: clip(message) }

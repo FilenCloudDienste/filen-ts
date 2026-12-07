@@ -1,12 +1,14 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import type {
 	DesktopSyncLocalRootChoice,
 	DesktopSyncMode,
+	DesktopSyncNewPair,
 	DesktopSyncPair,
 	DesktopSyncPlan,
+	DesktopSyncPreparation,
 	DesktopSyncResult
 } from "@filen/shared/desktop"
 import type { Page } from "playwright-core"
@@ -17,7 +19,7 @@ import { POLL_MS, type Sampler } from "./offlineBlock.ts"
 import { CHOOSER_BUDGET_MS } from "./os.ts"
 
 // What the checks that bring a pair of their own share (chains/diskFullCheck.ts, cloudFullCheck.ts): the pair added
-// as a user adds one (the native folder chooser, the dry run released, started), read, synced on request and removed
+// as a user adds one (the native folder chooser, its directory checked, started), read, synced on request and removed
 // again; a background watch of the sampler that remembers every offline, error and attention it saw; file hashes.
 
 const CHOOSER_TITLE = "Choose a directory to sync"
@@ -78,6 +80,54 @@ export async function chooseThrough(
 	return answer.chosen
 }
 
+// Adds a pair on a directory the chooser answered with, and starts it. `record` learns of the pair as soon as it exists.
+// A release before preparePair (the previous one, which chains/previous.ts drives) adds it with addPair instead.
+export async function addChosenPair(page: Page, pair: DesktopSyncNewPair, record?: (id: string) => void): Promise<string> {
+	if (!(await desktop<boolean>(page, 'Promise.resolve("preparePair" in window.desktop.sync)'))) {
+		const added = ok(
+			"addPair",
+			await desktop<DesktopSyncResult<{ pairId: string; plan: DesktopSyncPlan | null }>>(
+				page,
+				`window.desktop.sync.addPair(${json(pair)})`
+			)
+		)
+
+		record?.(added.pairId)
+
+		// The page shows the dry run, then the user starts the pair.
+		if (added.plan !== null) {
+			await desktopCall(page, `window.desktop.sync.releasePlan(${json(added.plan.planId)})`)
+		}
+
+		ok("startPair", await desktop<DesktopSyncResult<null>>(page, `window.desktop.sync.startPair(${json(added.pairId)})`))
+
+		return added.pairId
+	}
+
+	const { preparationId } = ok(
+		"preparePair",
+		await desktop<DesktopSyncResult<DesktopSyncPreparation>>(
+			page,
+			`window.desktop.sync.preparePair(${json(randomUUID())}, ${json(pair)})`
+		)
+	)
+	const { pairId, started } = ok(
+		"confirmPair",
+		await desktop<DesktopSyncResult<{ pairId: string; started: boolean }>>(
+			page,
+			`window.desktop.sync.confirmPair(${json(preparationId)})`
+		)
+	)
+
+	record?.(pairId)
+
+	if (!started) {
+		fail(`confirmPair added pair ${pairId} but did not start it`)
+	}
+
+	return pairId
+}
+
 // `remoteRoot` is the cloud directory's uuid. `record` learns of the pair as soon as it exists, so that a failed start
 // still leaves it for removal.
 export async function addPairThroughChooser(
@@ -92,25 +142,14 @@ export async function addPairThroughChooser(
 
 	const chosen = await chooseThrough(chain, pair.localRoot, evidence)
 
-	const added = ok(
-		"addPair",
-		await desktop<DesktopSyncResult<{ pairId: string; plan: DesktopSyncPlan | null }>>(
-			chain.page(),
-			`window.desktop.sync.addPair(${json({ localRootId: chosen.id, remoteRoot: pair.remoteRoot, mode: pair.mode, name: pair.name })})`
-		)
+	const result = { name: pair.name, localRoot: chosen.path, remoteRoot: pair.remoteRoot }
+	const id = await addChosenPair(
+		chain.page(),
+		{ localRootId: chosen.id, remoteRoot: pair.remoteRoot, mode: pair.mode, name: pair.name },
+		added => record?.({ ...result, id: added })
 	)
 
-	const result = { name: pair.name, id: added.pairId, localRoot: chosen.path, remoteRoot: pair.remoteRoot }
-
-	record?.(result)
-
-	if (added.plan !== null) {
-		await desktopCall(chain.page(), `window.desktop.sync.releasePlan(${json(added.plan.planId)})`)
-	}
-
-	ok("startPair", await desktop<DesktopSyncResult<null>>(chain.page(), `window.desktop.sync.startPair(${json(added.pairId)})`))
-
-	return result
+	return { ...result, id }
 }
 
 export async function pairOf(chain: Chain, id: string): Promise<DesktopSyncPair> {

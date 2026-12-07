@@ -106,6 +106,8 @@ export function fakeNative(store: SyncStore, answers: Answers = {}) {
 	})
 	const deps: FirstRunDeps = {
 		call: call as unknown as FirstRunDeps["call"],
+		addPair: (_id, args) => (call as unknown as FirstRunDeps["call"])("addPair", args),
+		deferred: () => false,
 		store,
 		now: () => 5,
 		rootContext: () => Promise.resolve(ROOT_CONTEXT),

@@ -150,6 +150,11 @@ const OFFLINE_ARGS = {
 // One valid call per op.
 const ARGS: { [K in NativeOp]: unknown } = {
 	listPairs: {},
+	preparePair: { requestId: UUID, localRoot: "/Users/u/Documents", remoteRoot: UUID, mode: "localBackup" },
+	cancelPrepare: { requestId: UUID },
+	preparationPage: { preparationId: "1", list: "loops", offset: 0, limit: 1000 },
+	releasePreparation: { preparationId: "1" },
+	confirmPair: { preparationId: "1" },
 	addPair: { localRoot: "/Users/u/Documents", remoteRoot: UUID, mode: "localBackup" },
 	removePair: { pairId: "1" },
 	checkReplacement: { pairId: "1", remoteRoot: UUID },

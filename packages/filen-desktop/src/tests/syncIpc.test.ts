@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { DesktopSyncHostState, DesktopSyncPlanSummary } from "@filen/shared/desktop"
+import type { DesktopSyncHostState, DesktopSyncPlanSummary, DesktopSyncSurvey } from "@filen/shared/desktop"
 import { CHANNELS, syncChannel, type SyncCall } from "../shared/channels.ts"
 import type { NativeOp, NativeOpArgs, NativePairRuntime, NativePlanSummary } from "../shared/nativeProtocol.ts"
 import { createActivityLog } from "../main/sync/activity.ts"
@@ -10,6 +10,7 @@ import type { IpcEvent } from "../main/pages.ts"
 import { fakeIpc } from "./ipcFakes.ts"
 import { registerSyncIpc } from "../main/sync/ipc.ts"
 import { createRootTokens, ROOT_TOKEN_TTL_MS } from "../main/sync/localRoot.ts"
+import { PREPARE_TIMEOUT_MS } from "../main/native/rpc.ts"
 import { createSyncService, OVERVIEW_PUSH_INTERVAL_MS, type SyncServiceDeps } from "../main/sync/service.ts"
 import { loadSyncStore, type ShellPair } from "../main/sync/store.ts"
 import { memoryStore, Refusal, shellPair as baseShellPair } from "./syncFakes.ts"
@@ -33,6 +34,23 @@ const SUMMARY: DesktopSyncPlanSummary = {
 	ignored: 0,
 	refused: null
 }
+
+const SURVEY: DesktopSyncSurvey = {
+	complete: true,
+	remoteUnverified: false,
+	directories: 1,
+	files: 2,
+	bytes: 3,
+	outsideDirectories: 0,
+	otherDeviceDirectories: 0,
+	loops: 0,
+	unreadable: 0,
+	collisions: 0,
+	invalidNames: 0,
+	ignored: 0,
+	ruleErrors: 0
+}
+const REQUEST = "5f0c1b1e-7a52-4c0e-9d53-0a4b8f6f2c11"
 
 function shellPair(overrides: Partial<ShellPair> = {}): ShellPair {
 	return baseShellPair({ pairId: "7", name: "Work", localRoot: "/Users/u/Work", remoteRoot: REMOTE, createdAt: 1, ...overrides })
@@ -63,12 +81,17 @@ type Answers = { [K in NativeOp]?: ((args: NativeOpArgs<K>) => unknown) | undefi
 function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: string; driveRoot?: string } = {}) {
 	let clock = 1_000
 	let added = 6
+	let prepared = 0
 	const onHeld = vi.fn()
 	const openPath = vi.fn((_directory: string) => Promise.resolve(""))
 	const retire = vi.fn(() => Promise.resolve())
 	const store = memoryStore(options.pairs)
-	const host: DesktopSyncHostState = { state: "running" }
+	let host: DesktopSyncHostState = { state: "running" }
 	const answers: Answers = {
+		preparePair: () => ({ preparationId: String(++prepared), survey: SURVEY }),
+		cancelPrepare: () => null,
+		releasePreparation: () => null,
+		confirmPair: () => ({ pairId: String(++added) }),
 		addPair: () => ({ pairId: String(++added) }),
 		awaitConverged: () => true,
 		setMigratedGuard: () => null,
@@ -87,12 +110,12 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 		}),
 		...options.answers
 	}
-	const call = vi.fn((op: NativeOp, args: unknown) => {
+	const call = vi.fn(async (op: NativeOp, args: unknown, _userId?: string, _timeoutMs?: number) => {
 		const answer = answers[op] as ((args: unknown) => unknown) | undefined
 
-		const value = answer === undefined ? new Refusal("unknown") : answer(args)
+		const value = answer === undefined ? new Refusal("unknown") : await answer(args)
 
-		return Promise.resolve(value instanceof Refusal ? { ok: false, error: { code: value.code } } : { ok: true, value })
+		return value instanceof Refusal ? { ok: false, error: { code: value.code } } : { ok: true, value }
 	})
 	const supervisor = {
 		call: call as unknown as SyncServiceDeps["supervisor"]["call"],
@@ -169,6 +192,13 @@ function setup(options: { pairs?: ShellPair[]; answers?: Answers; senderUrl?: st
 
 			return handler(event, ...args)
 		},
+		// The host's state, as the supervisor and its listeners see it.
+		hostState: (state: DesktopSyncHostState) => {
+			host = state
+			service.hostChanged(state)
+		},
+		invokeFrom: async (pageId: number, name: SyncCall, ...args: unknown[]) =>
+			handlers.get(syncChannel(name))?.({ ...event, sender: { ...event.sender, id: pageId } }, ...args),
 		subscribe: (on: unknown) => listeners.get(CHANNELS.syncSubscribe)?.(event, on),
 		// The host reports these engine pairs, halted as given.
 		halt: (pairIds: string[], halted: NativePairRuntime["halted"] = "remoteRootDeleted") =>
@@ -202,28 +232,35 @@ function newPair(localRootId: string, overrides: Record<string, unknown> = {}) {
 }
 
 describe("registerSyncIpc", () => {
-	it("rejects unknown/expired/reused root ids", async () => {
+	it("rejects unknown/expired/spent root ids; a check does not spend one, its start does", async () => {
 		const { invoke, tokens, advance, ops } = setup()
 
-		expect(await invoke("addPair", newPair("0".repeat(32)))).toEqual({ ok: false, error: { code: "rootExpired" } })
+		expect(await invoke("preparePair", REQUEST, newPair("0".repeat(32)))).toEqual({ ok: false, error: { code: "rootExpired" } })
 
 		const expired = tokens.issue(directory)
 
 		advance(ROOT_TOKEN_TTL_MS)
-		expect(await invoke("addPair", newPair(expired))).toEqual({ ok: false, error: { code: "rootExpired" } })
+		expect(await invoke("preparePair", REQUEST, newPair(expired))).toEqual({ ok: false, error: { code: "rootExpired" } })
+		expect(ops()).toEqual([])
 
 		const id = tokens.issue(directory)
 
-		expect(await invoke("addPair", newPair(id))).toMatchObject({ ok: true })
-		expect(await invoke("addPair", newPair(id))).toEqual({ ok: false, error: { code: "rootExpired" } })
-		expect(ops().filter(op => op === "addPair")).toHaveLength(1)
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toMatchObject({ ok: true })
+		await invoke("releasePreparation", "1")
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toMatchObject({ ok: true })
+		expect(await invoke("confirmPair", "2")).toMatchObject({ ok: true })
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toEqual({ ok: false, error: { code: "rootExpired" } })
 	})
 
 	it("never takes a path from the page", async () => {
 		const { invoke, ops } = setup()
 
-		await expect(invoke("addPair", newPair(directory))).rejects.toThrow("invalid sync payload")
-		await expect(invoke("addPair", { ...newPair("0".repeat(32)), localRoot: directory })).rejects.toThrow("invalid sync payload")
+		await expect(invoke("preparePair", REQUEST, newPair(directory))).rejects.toThrow("invalid sync payload")
+		await expect(invoke("preparePair", REQUEST, { ...newPair("0".repeat(32)), localRoot: directory })).rejects.toThrow(
+			"invalid sync payload"
+		)
+		await expect(invoke("preparePair", "request", newPair("0".repeat(32)))).rejects.toThrow("invalid sync payload")
+		await expect(invoke("confirmPair", "1", directory)).rejects.toThrow("invalid sync payload")
 		await expect(invoke("reveal", "7", "root", directory)).rejects.toThrow("invalid sync payload")
 		await expect(invoke("resolveConflict", "7", "a\0b", "keepBoth")).rejects.toThrow("invalid sync payload")
 		expect(ops()).toEqual([])
@@ -232,66 +269,245 @@ describe("registerSyncIpc", () => {
 	it("accepts the account root", async () => {
 		const { invoke, tokens, argsOf } = setup()
 
-		expect(await invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: ACCOUNT_ROOT }))).toMatchObject({ ok: true })
-		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: ACCOUNT_ROOT, mode: "twoWay" }])
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(directory), { remoteRoot: ACCOUNT_ROOT }))).toMatchObject({
+			ok: true
+		})
+		expect(argsOf("preparePair")).toEqual([{ requestId: REQUEST, localRoot: directory, remoteRoot: ACCOUNT_ROOT, mode: "twoWay" }])
 	})
 
 	it("takes a cloud directory uuid the SDK accepts that is not RFC 4122, never a malformed one", async () => {
 		const { invoke, tokens, argsOf, ops } = setup({ pairs: [shellPair({ pairId: "3", localRoot: "/nonexistent-filen-root" })] })
 
-		expect(await invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: NIL_VERSION }))).toMatchObject({ ok: true })
-		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: NIL_VERSION, mode: "twoWay" }])
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(directory), { remoteRoot: NIL_VERSION }))).toMatchObject({
+			ok: true
+		})
+		expect(argsOf("preparePair")).toEqual([{ requestId: REQUEST, localRoot: directory, remoteRoot: NIL_VERSION, mode: "twoWay" }])
 		// Past the payload check: refused for its missing local directory, not as malformed.
 		expect(await invoke("replaceRemoteRoot", "3", NIL_VERSION)).toMatchObject({ ok: false })
-		await expect(invoke("addPair", newPair(tokens.issue(directory), { remoteRoot: "8d3e1a2b-0000-0000-0000" }))).rejects.toThrow(
-			"invalid sync payload"
-		)
+		await expect(
+			invoke("preparePair", REQUEST, newPair(tokens.issue(directory), { remoteRoot: "8d3e1a2b-0000-0000-0000" }))
+		).rejects.toThrow("invalid sync payload")
 		await expect(invoke("replaceRemoteRoot", "3", "8d3e1a2b-0000-0000-0000-00000000000g")).rejects.toThrow("invalid sync payload")
-		expect(ops()).toEqual(["addPair", "pause", "evaluatePlan"])
+		expect(ops()).toEqual(["preparePair"])
 	})
 
-	it("re-checks the root when the pair is added", async () => {
+	it("re-checks the root when the pair is checked", async () => {
 		const { invoke, tokens, store } = setup({ pairs: [shellPair({ localRoot: directory })] })
 
-		expect(await invoke("addPair", newPair(tokens.issue(path.join(directory, "missing"))))).toEqual({
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(path.join(directory, "missing"))))).toEqual({
 			ok: false,
 			error: { code: "rootRefused", message: "notDirectory" }
 		})
-		expect(await invoke("addPair", newPair(tokens.issue(directory)))).toEqual({
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))).toEqual({
 			ok: false,
 			error: { code: "rootRefused", message: "insidePair" }
 		})
 		expect(store.get().pairs).toHaveLength(1)
 	})
 
-	it("addPair leaves the pair paused until startPair", async () => {
-		const { invoke, tokens, store, ops, call } = setup()
+	it("a check adds nothing; confirming it adds the pair as it was checked and starts it, without a dry run", async () => {
+		const { invoke, tokens, store, ops, call, argsOf } = setup()
 
-		expect(await invoke("addPair", newPair(tokens.issue(directory), { name: "  Photos " }))).toEqual({
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(directory), { name: "  Photos " }))).toEqual({
 			ok: true,
-			value: { pairId: "7", plan: { planId: "plan-1", summary: SUMMARY } }
+			value: { preparationId: "1", survey: SURVEY }
 		})
-		expect(ops()).toEqual(["addPair", "pause", "evaluatePlan"])
-		expect(call.mock.calls[0]?.[1]).toMatchObject({ remoteRoot: REMOTE, mode: "twoWay" })
-		expect(store.get().pairs).toEqual([expect.objectContaining({ pairId: "7", name: "Photos", paused: true, state: "active" })])
+		expect(call).toHaveBeenCalledExactlyOnceWith(
+			"preparePair",
+			{ requestId: REQUEST, localRoot: directory, remoteRoot: REMOTE, mode: "twoWay" },
+			"1",
+			PREPARE_TIMEOUT_MS
+		)
+		expect(store.get().pairs).toEqual([])
 
-		expect(await invoke("startPair", "7")).toEqual({ ok: true, value: null })
-		expect(ops().at(-1)).toBe("resume")
-		expect(store.get().pairs[0]?.paused).toBe(false)
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: true, value: { pairId: "7", started: true } })
+		expect(argsOf("confirmPair")).toEqual([{ preparationId: "1" }])
+		// Paused until it is recorded.
+		expect(ops()).toEqual(["preparePair", "confirmPair", "pause", "releasePreparation", "resume"])
+		expect(store.get().pairs).toEqual([
+			expect.objectContaining({
+				pairId: "7",
+				name: "Photos",
+				localRoot: directory,
+				remoteRoot: REMOTE,
+				paused: false,
+				state: "active"
+			})
+		])
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "preparationExpired" } })
 	})
 
-	it("a pair that cannot be planned is removed again", async () => {
-		const { invoke, tokens, store, ops } = setup({ answers: { evaluatePlan: undefined } })
+	it("a confirmed pair that does not start stays listed, paused", async () => {
+		const { invoke, tokens, store } = setup({ answers: { resume: undefined } })
 
-		expect(await invoke("addPair", newPair(tokens.issue(directory)))).toEqual({ ok: false, error: { code: "unknown" } })
-		expect(ops()).toEqual(["addPair", "pause", "evaluatePlan", "removePair"])
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: true, value: { pairId: "7", started: false } })
+		expect(store.get().pairs).toEqual([expect.objectContaining({ pairId: "7", paused: true })])
+	})
+
+	it("a confirmed pair that cannot be paused is removed again", async () => {
+		const { invoke, tokens, store, ops } = setup({ answers: { pause: undefined } })
+
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "unknown" } })
+		expect(ops()).toEqual(["preparePair", "confirmPair", "pause", "removePair", "releasePreparation"])
 		expect(store.get().pairs).toEqual([])
 	})
 
-	it("an unconverged remote adds the pair without a plan", async () => {
-		const { invoke, tokens } = setup({ answers: { evaluatePlan: () => ({ status: "unconverged" }) } })
+	it("a refused check or confirmation reaches the page as its code, and the check can be confirmed again", async () => {
+		let refuse = true
+		const { invoke, tokens, store } = setup({
+			answers: { confirmPair: () => (refuse ? new Refusal("localRootMissing") : { pairId: "7" }) }
+		})
 
-		expect(await invoke("addPair", newPair(tokens.issue(directory)))).toEqual({ ok: true, value: { pairId: "7", plan: null } })
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "localRootMissing" } })
+		expect(store.get().pairs).toEqual([])
+		refuse = false
+		expect(await invoke("confirmPair", "1")).toMatchObject({ ok: true })
+
+		const refused = setup({ answers: { preparePair: () => new Refusal("remoteRootMissing") } })
+
+		expect(await refused.invoke("preparePair", REQUEST, newPair(refused.tokens.issue(directory)))).toEqual({
+			ok: false,
+			error: { code: "remoteRootMissing" }
+		})
+		expect(await refused.invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "preparationExpired" } })
+		expect(refused.ops()).toEqual(["preparePair"])
+	})
+
+	it("a check is its page's and its user's alone", async () => {
+		const { invoke, invokeFrom, tokens, ops, supervisor } = setup()
+
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		expect(await invokeFrom(4, "confirmPair", "1")).toEqual({ ok: false, error: { code: "preparationExpired" } })
+		expect(await invokeFrom(4, "preparationPage", "1", "loops", 0, 10)).toEqual({ ok: false, error: { code: "preparationExpired" } })
+		await invokeFrom(4, "releasePreparation", "1")
+
+		supervisor.user.mockResolvedValueOnce({ userId: "2" })
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "preparationExpired" } })
+		expect(ops()).toEqual(["preparePair"])
+	})
+
+	it("a check longer than the chosen directory's id lives leaves the id usable", async () => {
+		const { invoke, tokens, advance } = setup({
+			answers: {
+				preparePair: () => {
+					advance(ROOT_TOKEN_TTL_MS * 2)
+
+					return { preparationId: "1", survey: SURVEY }
+				}
+			}
+		})
+		const id = tokens.issue(directory)
+
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toMatchObject({ ok: true })
+		advance(ROOT_TOKEN_TTL_MS * 2)
+		await invoke("releasePreparation", "1")
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toMatchObject({ ok: true })
+	})
+
+	it("the host is kept while a checked pair waits, and one that stopped took it along", async () => {
+		const { invoke, tokens, service, hostState, ops } = setup()
+		const id = tokens.issue(directory)
+
+		expect(service.preparing("1")).toBe(false)
+		await invoke("preparePair", REQUEST, newPair(id))
+		expect(service.preparing("1")).toBe(true)
+		expect(service.preparing("2")).toBe(false)
+
+		hostState({ state: "off" })
+		expect(service.preparing("1")).toBe(false)
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "preparationExpired" } })
+		// Nothing starts a host to release what is gone.
+		await invoke("releasePreparation", "1")
+		expect(ops()).toEqual(["preparePair"])
+		expect(await invoke("preparePair", REQUEST, newPair(id))).toMatchObject({ ok: true })
+	})
+
+	it("a check that starts the host survives the start", async () => {
+		const { invoke, tokens, hostState } = setup({
+			answers: {
+				preparePair: () => {
+					hostState({ state: "starting" })
+					hostState({ state: "running" })
+
+					return { preparationId: "1", survey: SURVEY }
+				}
+			}
+		})
+
+		hostState({ state: "off" })
+		expect(await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))).toMatchObject({ ok: true })
+		expect(await invoke("confirmPair", "1")).toMatchObject({ ok: true })
+	})
+
+	it("progress reaches the page that asked; a check nobody waits for is canceled", async () => {
+		let finish: (value: unknown) => void = () => undefined
+		const { invoke, invokeFrom, tokens, service, sent, ops, argsOf, store } = setup({
+			answers: {
+				preparePair: () =>
+					new Promise(resolve => {
+						finish = resolve
+					})
+			}
+		})
+		const checking = invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+
+		await vi.waitFor(() => {
+			expect(ops()).toEqual(["preparePair"])
+		})
+		await service.nativeEvent({ t: "prepareProgress", requestId: REQUEST, entries: 5 }, "1")
+		expect(sent).toEqual([[CHANNELS.syncPrepareProgress, { requestId: REQUEST, entries: 5 }]])
+
+		await invokeFrom(4, "cancelPrepare", REQUEST)
+		expect(ops()).toEqual(["preparePair"])
+		await invoke("cancelPrepare", REQUEST)
+		expect(argsOf("cancelPrepare")).toEqual([{ requestId: REQUEST }])
+
+		// The host had not got the cancel, or finished before it did.
+		await service.nativeEvent({ t: "prepareProgress", requestId: REQUEST, entries: 6 }, "1")
+		expect(sent).toHaveLength(1)
+		expect(argsOf("cancelPrepare")).toHaveLength(2)
+		finish({ preparationId: "1", survey: SURVEY })
+		expect(await checking).toEqual({ ok: false, error: { code: "canceled" } })
+		expect(argsOf("releasePreparation")).toEqual([{ preparationId: "1" }])
+		expect(service.preparing("1")).toBe(false)
+		expect(store.get().pairs).toEqual([])
+	})
+
+	it("a page that goes cancels its check and releases its checked pair", async () => {
+		let finish: (value: unknown) => void = () => undefined
+		let hang = false
+		const { invoke, tokens, service, ops, argsOf } = setup({
+			answers: {
+				preparePair: () =>
+					hang
+						? new Promise(resolve => {
+								finish = resolve
+							})
+						: { preparationId: "1", survey: SURVEY }
+			}
+		})
+
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		hang = true
+
+		const checking = invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+
+		await vi.waitFor(() => {
+			expect(ops()).toEqual(["preparePair", "preparePair"])
+		})
+		service.pageGone(4)
+		expect(ops()).toHaveLength(2)
+		service.pageGone(3)
+		expect(argsOf("cancelPrepare")).toEqual([{ requestId: REQUEST }])
+		expect(argsOf("releasePreparation")).toEqual([{ preparationId: "1" }])
+		expect(service.preparing("1")).toBe(false)
+
+		finish({ preparationId: "2", survey: SURVEY })
+		expect(await checking).toEqual({ ok: false, error: { code: "canceled" } })
+		expect(argsOf("releasePreparation")).toEqual([{ preparationId: "1" }, { preparationId: "2" }])
 	})
 
 	it("replaceRemoteRoot re-adds the pair paused on the new cloud directory with its directory, mode and name", async () => {
@@ -302,10 +518,10 @@ describe("registerSyncIpc", () => {
 		await halt(["3"])
 		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
 			ok: true,
-			value: { status: "added", pairId: "7", plan: { planId: "plan-1", summary: SUMMARY } }
+			value: { status: "added", pairId: "7" }
 		})
 		// The new cloud directory is checked first, and the old pair removed only once it passed.
-		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause", "evaluatePlan"])
+		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause"])
 		expect(argsOf("checkReplacement")).toEqual([{ pairId: "3", remoteRoot: OTHER_REMOTE }])
 		expect(argsOf("removePair")).toEqual([{ pairId: "3" }])
 		expect(argsOf("addPair")).toEqual([{ localRoot: directory, remoteRoot: OTHER_REMOTE, mode: "localBackup" }])
@@ -320,6 +536,121 @@ describe("registerSyncIpc", () => {
 			})
 		])
 		expect(supervisor.ensure).toHaveBeenCalledWith("pair removed")
+	})
+
+	it("confirming checks the directory against the shell's rules again", async () => {
+		const { invoke, tokens, store, ops } = setup()
+
+		await invoke("preparePair", REQUEST, newPair(tokens.issue(directory)))
+		await store.update(state => ({ ...state, pairs: [shellPair({ pairId: null, localRoot: directory, state: "waitingForRoot" })] }))
+		expect(await invoke("confirmPair", "1")).toEqual({ ok: false, error: { code: "rootRefused", message: "insidePair" } })
+		expect(ops()).toEqual(["preparePair"])
+	})
+
+	it("replaceRemoteRoot records the new pair before its directory is walked, held, and no round adds it too", async () => {
+		const seen: ShellPair[][] = []
+		const { invoke, service, store, ops, halt } = setup({
+			pairs: [shellPair({ pairId: "3", localRoot: directory })],
+			answers: {
+				addPair: async () => {
+					seen.push(store.get().pairs)
+					await service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+
+					return { pairId: "7" }
+				}
+			}
+		})
+
+		await halt(["3"])
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({ ok: true, value: { status: "added", pairId: "7" } })
+		expect(seen).toEqual([[expect.objectContaining({ pairId: null, remoteRoot: OTHER_REMOTE, state: "review", paused: true })]])
+		expect(ops().filter(op => op === "addPair")).toHaveLength(1)
+		expect(store.get().pairs).toEqual([expect.objectContaining({ pairId: "7", state: "active", review: null, paused: true })])
+	})
+
+	it("replaceRemoteRoot keeps the new pair's record when the host goes, and drops it when the engine refuses it", async () => {
+		for (const [code, kept] of [
+			["hostUnavailable", 1],
+			["remoteRootMissing", 0]
+		] as const) {
+			const { invoke, store, halt } = setup({
+				pairs: [shellPair({ pairId: "3", localRoot: directory })],
+				answers: { addPair: () => new Refusal(code) }
+			})
+
+			await halt(["3"])
+			expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toEqual({
+				ok: true,
+				value: { status: "removed", error: { code } }
+			})
+			expect(store.get().pairs).toHaveLength(kept)
+		}
+	})
+
+	it("a pair removed while its replacement is added stays removed", async () => {
+		const { invoke, store, argsOf, halt } = setup({
+			pairs: [shellPair({ pairId: "3", localRoot: directory })],
+			answers: {
+				addPair: async () => {
+					await invoke("removePair", `remote:${OTHER_REMOTE}`)
+
+					return { pairId: "7" }
+				}
+			}
+		})
+
+		await halt(["3"])
+		expect(await invoke("replaceRemoteRoot", "3", OTHER_REMOTE)).toMatchObject({ ok: true, value: { status: "removed" } })
+		expect(argsOf("removePair")).toEqual([{ pairId: "3" }, { pairId: "7" }])
+		expect(store.get().pairs).toEqual([])
+	})
+
+	it("a pair whose directory takes long to walk is canceled, then added beside the others, which go on", async () => {
+		const other = path.join(directory, "other")
+		const slowRoot = path.join(directory, "slow")
+
+		await mkdir(other)
+		await mkdir(slowRoot)
+
+		let finish: (value: unknown) => void = () => undefined
+		const { service, store, call, argsOf, invoke } = setup({
+			pairs: [
+				shellPair({ pairId: "1", localRoot: slowRoot, name: "Slow" }),
+				shellPair({ pairId: "2", localRoot: other, remoteRoot: OTHER_REMOTE, name: "Other" })
+			],
+			answers: {
+				addPair: args =>
+					args.localRoot === other
+						? { pairId: "9" }
+						: call.mock.calls.filter(
+									([op, given]) => op === "addPair" && (given as { localRoot: string }).localRoot === slowRoot
+							  ).length === 1
+							? new Refusal("timeout")
+							: new Promise(resolve => {
+									finish = resolve
+								})
+			}
+		})
+
+		// Resolves though the slow pair is still being walked.
+		await service.nativeEvent({ t: "ready", pairs: [], reset: true }, "1")
+		await until(() => argsOf("addPair").length === 3)
+
+		const slowCalls = call.mock.calls.filter(([op, args]) => op === "addPair" && (args as { localRoot: string }).localRoot === slowRoot)
+		const requests = slowCalls.map(([, args]) => (args as { requestId: string }).requestId)
+
+		expect(slowCalls.map(([, , , timeoutMs]) => timeoutMs)).toEqual([undefined, PREPARE_TIMEOUT_MS])
+		expect(argsOf("cancelPrepare")).toEqual([{ requestId: requests[0] }])
+		expect(store.get().pairs.find(pair => pair.name === "Other")).toMatchObject({ pairId: "9", paused: false, state: "active" })
+
+		// Removing it stops the walk, and it does not come back.
+		await invoke("removePair", `remote:${REMOTE}`)
+		expect(argsOf("cancelPrepare").at(-1)).toEqual({ requestId: requests[1] })
+		finish({ pairId: "8" })
+		await until(() => argsOf("removePair").length === 1)
+		expect(argsOf("removePair")).toEqual([{ pairId: "8" }])
+		expect(store.get().pairs.map(pair => pair.name)).toEqual(["Other"])
+		service.signedOut()
 	})
 
 	it("replaceRemoteRoot keeps the pair when its local directory is refused", async () => {
@@ -351,7 +682,7 @@ describe("registerSyncIpc", () => {
 	it("replaceRemoteRoot says the old pair is gone when the engine refuses the new one after the removal", async () => {
 		const { invoke, ops, store, halt } = setup({
 			pairs: [shellPair({ pairId: "3", localRoot: directory })],
-			answers: { evaluatePlan: undefined }
+			answers: { pause: undefined }
 		})
 
 		await halt(["3"])
@@ -359,7 +690,7 @@ describe("registerSyncIpc", () => {
 			ok: true,
 			value: { status: "removed", error: { code: "unknown" } }
 		})
-		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause", "evaluatePlan", "removePair"])
+		expect(ops()).toEqual(["checkReplacement", "removePair", "addPair", "pause", "removePair"])
 		expect(store.get().pairs).toEqual([])
 	})
 
@@ -475,9 +806,9 @@ describe("registerSyncIpc", () => {
 	})
 
 	it("plans released on navigation", async () => {
-		const { invoke, tokens, service, call } = setup()
+		const { invoke, service, call } = setup({ pairs: [shellPair()] })
 
-		await invoke("addPair", newPair(tokens.issue(directory)))
+		await invoke("plan", "7")
 		service.pageGone(4)
 		expect(call).not.toHaveBeenCalledWith("releasePlan", expect.anything())
 

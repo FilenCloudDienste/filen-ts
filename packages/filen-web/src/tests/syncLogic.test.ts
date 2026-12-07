@@ -126,6 +126,8 @@ describe("sync copy", () => {
 			"rootExpired",
 			"rootRefused",
 			"localRootMissing",
+			"localRootUnsupported",
+			"localRootChanged",
 			"remoteRootMissing",
 			"localRootInUse",
 			"localRootNested",
@@ -136,6 +138,8 @@ describe("sync copy", () => {
 			"modeConflict",
 			"invalidIgnore",
 			"resolutionRefused",
+			"preparationExpired",
+			"canceled",
 			"unknown"
 		])
 	})

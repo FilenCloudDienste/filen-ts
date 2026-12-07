@@ -3,18 +3,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { ComponentType, ReactNode } from "react"
+import type { DesktopSyncPrepareProgress, DesktopSyncSurvey } from "@filen/shared/desktop"
 import "@/lib/i18n"
 
-// Leaving the Sync section while addPair is still answering: the pair it answers with is removed (its plan released),
-// not left behind paused, and the dialog is closed so returning does not reopen it.
+// A new pair's directory is checked before anything is added: closing the dialog or leaving the Sync section stops the
+// check or lets go of it, and the dialog is closed so returning does not reopen it.
 
 const { api, closeAddPair, navigate, toast, forgetLastOpened } = vi.hoisted(() => ({
 	api: {
 		chooseLocalDirectory: vi.fn(),
-		addPair: vi.fn(),
+		preparePair: vi.fn(),
+		cancelPrepare: vi.fn(),
+		onPrepareProgress: vi.fn(),
+		preparationPage: vi.fn(),
+		releasePreparation: vi.fn(),
+		confirmPair: vi.fn(),
 		replaceRemoteRoot: vi.fn(),
 		removePair: vi.fn(),
-		releasePlan: vi.fn(),
 		startPair: vi.fn(),
 		overview: vi.fn()
 	},
@@ -52,7 +57,6 @@ vi.mock("@/features/drive/hooks/useDirectoryPicker", () => ({
 vi.mock("@/features/sync/components/remoteDirectoryChooser", () => ({
 	RemoteDirectoryChooser: ({ leading }: { leading?: { node: ReactNode } | undefined }) => leading?.node ?? null
 }))
-vi.mock("@/features/sync/components/reviewCard", () => ({ ReviewSummary: () => null }))
 
 const { AddPairDialog } = await import("@/features/sync/components/addPairDialog")
 const { Route } = await import("@/routes/_app/sync")
@@ -62,39 +66,235 @@ afterEach(() => {
 	vi.clearAllMocks()
 })
 
-describe("AddPairDialog", () => {
-	it("removes the pair addPair answers with after the dialog unmounted", async () => {
-		let answer: (value: unknown) => void = () => undefined
+const SURVEY: DesktopSyncSurvey = {
+	complete: true,
+	remoteUnverified: false,
+	directories: 2,
+	files: 1,
+	bytes: 1024,
+	outsideDirectories: 0,
+	otherDeviceDirectories: 0,
+	loops: 0,
+	unreadable: 0,
+	collisions: 0,
+	invalidNames: 0,
+	ignored: 0,
+	ruleErrors: 0
+}
 
-		api.chooseLocalDirectory.mockResolvedValue({ status: "ok", id: "token", path: "/Users/a/Projects", name: "Projects", warnings: [] })
-		api.addPair.mockReturnValue(
+const CHECKED = { ok: true, value: { preparationId: "p1", survey: SURVEY } }
+
+// The dialog with its form filled in and the check asked for; `answer` answers it.
+async function checking() {
+	const answers: ((value: unknown) => void)[] = []
+	let progress: (progress: DesktopSyncPrepareProgress) => void = () => undefined
+
+	api.chooseLocalDirectory.mockResolvedValue({ status: "ok", id: "token", path: "/Users/a/Projects", name: "Projects", warnings: [] })
+	api.preparePair.mockImplementation(
+		() =>
 			new Promise(resolve => {
-				answer = resolve
+				answers.push(resolve)
 			})
-		)
-		api.removePair.mockResolvedValue({ ok: true, value: undefined })
-		api.releasePlan.mockResolvedValue(undefined)
+	)
+	api.onPrepareProgress.mockImplementation((callback: typeof progress) => {
+		progress = callback
 
-		const { unmount } = render(<AddPairDialog onClose={vi.fn()} />)
+		return () => undefined
+	})
+	api.cancelPrepare.mockResolvedValue(undefined)
+	api.releasePreparation.mockResolvedValue(undefined)
 
-		fireEvent.click(screen.getByRole("button", { name: "Choose directory" }))
-		await screen.findByText("/Users/a/Projects")
-		fireEvent.click(screen.getByRole("button", { name: "Next" }))
-		fireEvent.click(screen.getByRole("button", { name: "Next" }))
-		fireEvent.click(screen.getByRole("button", { name: "Next" }))
-		fireEvent.click(screen.getByRole("button", { name: "Add pair" }))
+	const onClose = vi.fn()
+	const view = render(<AddPairDialog onClose={onClose} />)
 
-		expect(api.addPair).toHaveBeenCalledTimes(1)
+	fireEvent.click(screen.getByRole("button", { name: "Choose directory" }))
+	await screen.findByText("/Users/a/Projects")
+	fireEvent.click(screen.getByRole("button", { name: "Next" }))
+	fireEvent.click(screen.getByRole("button", { name: "Next" }))
+	fireEvent.click(screen.getByRole("button", { name: "Next" }))
+	fireEvent.click(screen.getByRole("button", { name: "Check directory" }))
 
-		unmount()
+	const requestId = api.preparePair.mock.calls[0]?.[0] as string
 
+	return {
+		...view,
+		onClose,
+		requestId,
+		report: (id: string, entries: number) => {
+			act(() => {
+				progress({ requestId: id, entries })
+			})
+		},
+		answer: (value: unknown) =>
+			act(async () => {
+				answers.at(-1)?.(value)
+				await Promise.resolve()
+			})
+	}
+}
+
+describe("AddPairDialog", () => {
+	it("checks the directory, shows how far it got and what it found, then adds and starts the pair", async () => {
+		const { requestId, report, answer, onClose } = await checking()
+
+		expect(api.preparePair).toHaveBeenCalledWith(requestId, {
+			localRootId: "token",
+			remoteRoot: "remote-uuid",
+			mode: "twoWay",
+			name: "Projects"
+		})
+
+		report("another", 99)
+		expect(screen.queryByText("99 items found")).toBeNull()
+		report(requestId, 12)
+		expect(screen.getByText("12 items found")).toBeTruthy()
+
+		await answer({ ok: true, value: { preparationId: "p1", survey: { ...SURVEY, loops: 1, unreadable: 2 } } })
+		expect(screen.getByText(/^2 directories · 1 file · /)).toBeTruthy()
+		expect(screen.getByText("2 items can't be read and won't sync")).toBeTruthy()
+		expect(screen.getByText("1 link leads back to a parent directory and is skipped")).toBeTruthy()
+		expect(screen.queryByText(/ignore rules/)).toBeNull()
+
+		api.confirmPair.mockResolvedValue({ ok: true, value: { pairId: "7", started: true } })
 		await act(async () => {
-			answer({ ok: true, value: { pairId: "pair-1", plan: { planId: "plan-1", summary: null } } })
+			fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
 			await Promise.resolve()
 		})
 
-		expect(api.releasePlan).toHaveBeenCalledWith("plan-1")
-		expect(api.removePair).toHaveBeenCalledWith("pair-1")
+		expect(api.confirmPair).toHaveBeenCalledWith("p1")
+		expect(toast.success).toHaveBeenCalledTimes(1)
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync/$pairId", params: { pairId: "7" } })
+		expect(api.releasePreparation).not.toHaveBeenCalled()
+	})
+
+	it("opens a pair that was added but did not start, and says so", async () => {
+		const { answer, onClose } = await checking()
+
+		await answer(CHECKED)
+		api.confirmPair.mockResolvedValue({ ok: true, value: { pairId: "7", started: false } })
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+			await Promise.resolve()
+		})
+
+		expect(toast.error).toHaveBeenCalledTimes(1)
+		expect(onClose).toHaveBeenCalledTimes(1)
+		expect(navigate).toHaveBeenCalledWith({ to: "/sync/$pairId", params: { pairId: "7" } })
+	})
+
+	it("Cancel stops the check and keeps the form; what it still answers is released", async () => {
+		const { requestId, answer, onClose } = await checking()
+
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+		expect(api.cancelPrepare).toHaveBeenCalledExactlyOnceWith(requestId)
+		expect(screen.getByDisplayValue("Projects")).toBeTruthy()
+		expect(onClose).not.toHaveBeenCalled()
+
+		await answer(CHECKED)
+		expect(api.releasePreparation).toHaveBeenCalledExactlyOnceWith("p1")
+		expect(screen.queryByRole("button", { name: "Start syncing" })).toBeNull()
+	})
+
+	it("closes while the directory is checked, which stops the check", async () => {
+		const { requestId, onClose } = await checking()
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Close" }))
+			await Promise.resolve()
+		})
+
+		expect(api.cancelPrepare).toHaveBeenCalledExactlyOnceWith(requestId)
+		expect(onClose).toHaveBeenCalledTimes(1)
+	})
+
+	it("stops the check when the Sync section is left, and releases what it still answers", async () => {
+		const { requestId, answer, unmount } = await checking()
+
+		unmount()
+		expect(api.cancelPrepare).toHaveBeenCalledExactlyOnceWith(requestId)
+
+		await answer(CHECKED)
+		expect(api.releasePreparation).toHaveBeenCalledExactlyOnceWith("p1")
+	})
+
+	it("releases a finished check when the Sync section is left", async () => {
+		const { answer, unmount } = await checking()
+
+		await answer(CHECKED)
+		unmount()
+
+		expect(api.releasePreparation).toHaveBeenCalledExactlyOnceWith("p1")
+		expect(api.cancelPrepare).not.toHaveBeenCalled()
+		expect(api.removePair).not.toHaveBeenCalled()
+	})
+
+	it("Back releases the check and keeps the form, from where it runs again", async () => {
+		const { answer } = await checking()
+
+		await answer(CHECKED)
+		fireEvent.click(screen.getByRole("button", { name: "Back" }))
+		expect(api.releasePreparation).toHaveBeenCalledExactlyOnceWith("p1")
+
+		fireEvent.click(screen.getByRole("button", { name: "Check directory" }))
+		expect(api.preparePair).toHaveBeenCalledTimes(2)
+		expect(api.chooseLocalDirectory).toHaveBeenCalledTimes(1)
+	})
+
+	it("offers the check again when it expired before the start", async () => {
+		const { answer, onClose } = await checking()
+
+		await answer(CHECKED)
+		api.confirmPair.mockResolvedValue({ ok: false, error: { code: "preparationExpired" } })
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+			await Promise.resolve()
+		})
+
+		expect(screen.getByRole("alert").textContent).toBe("Check the directory again before you start syncing.")
+		expect(screen.getByRole("button", { name: "Check directory" })).toBeTruthy()
+		expect(onClose).not.toHaveBeenCalled()
+	})
+
+	it("asks for another directory when the chosen one was replaced or refused", async () => {
+		const { answer } = await checking()
+
+		await answer({ ok: false, error: { code: "localRootChanged" } })
+
+		expect(screen.getByRole("alert").textContent).toBe("The directory on this device was replaced. Choose it again.")
+		expect(screen.getByRole("button", { name: "Choose directory" })).toBeTruthy()
+	})
+
+	it("shows an error about the cloud directory where it is chosen, and nowhere else", async () => {
+		const { answer } = await checking()
+
+		await answer({ ok: false, error: { code: "remoteRootInUse" } })
+
+		expect(screen.getByRole("alert").textContent).toBe("Another sync pair already uses this cloud directory.")
+		expect(screen.getByText("Directory in the cloud")).toBeTruthy()
+		fireEvent.click(screen.getByRole("button", { name: "Back" }))
+		expect(screen.queryByRole("alert")).toBeNull()
+	})
+
+	it("says nothing of a check stopped without an error", async () => {
+		const { answer } = await checking()
+
+		await answer({ ok: false, error: { code: "canceled" } })
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(screen.getByRole("button", { name: "Check directory" })).toBeTruthy()
+	})
+
+	it("lists what a warning is about", async () => {
+		const { answer } = await checking()
+
+		api.preparationPage.mockResolvedValue({ ok: true, value: { total: 1, entries: [{ relPath: "link", detail: "/data" }] } })
+		await answer({ ok: true, value: { preparationId: "p1", survey: { ...SURVEY, outsideDirectories: 1 } } })
+		fireEvent.click(screen.getByRole("button", { name: /1 link leads outside this directory/ }))
+
+		expect(await screen.findByText("→ /data")).toBeTruthy()
+		expect(api.preparationPage).toHaveBeenCalledWith("p1", "outsideDirectories", 0, 100)
 	})
 })
 
@@ -124,7 +324,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 	const CANCELLED = "The sync pair was removed. The files on this device are kept, and you can set up the sync again anytime."
 
 	it("replaces the cloud directory of a pair from the remote step, never choosing a local directory", async () => {
-		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7" } })
 
 		render(
 			<AddPairDialog
@@ -141,7 +341,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 
 		await screen.findByText(/The old sync pair is already removed/)
 		expect(api.replaceRemoteRoot).toHaveBeenCalledWith("3", "remote-uuid")
-		expect(api.addPair).not.toHaveBeenCalled()
+		expect(api.preparePair).not.toHaveBeenCalled()
 		expect(api.chooseLocalDirectory).not.toHaveBeenCalled()
 	})
 
@@ -167,7 +367,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 	})
 
 	it("cancelling the review of a replace discards the new pair once and says the local files are kept", async () => {
-		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7" } })
 		api.removePair.mockResolvedValue({ ok: true, value: null })
 
 		const onClose = vi.fn()
@@ -203,7 +403,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 	})
 
 	it("says so once when the Sync section is left during the review of a replace", async () => {
-		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7" } })
 		api.removePair.mockResolvedValue({ ok: true, value: null })
 
 		const { unmount } = render(
@@ -229,7 +429,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 	})
 
 	it("says it failed when the new pair of a cancelled replace cannot be removed", async () => {
-		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7" } })
 		api.removePair.mockRejectedValue(new Error("bridge gone"))
 
 		const onClose = vi.fn()
@@ -303,7 +503,7 @@ describe("AddPairDialog replacing a cloud directory", () => {
 	})
 
 	it("a started replace closes without discarding or the cancel notice", async () => {
-		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7", plan: null } })
+		api.replaceRemoteRoot.mockResolvedValue({ ok: true, value: { status: "added", pairId: "7" } })
 		api.startPair.mockResolvedValue({ ok: true, value: null })
 
 		const onClose = vi.fn()

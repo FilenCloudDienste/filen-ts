@@ -1,7 +1,7 @@
 {
 	"generated": {
-		"sdkVersion": "0.5.45",
-		"filenRsRef": "filen-js@0.5.45",
+		"sdkVersion": "0.5.47",
+		"filenRsRef": "filen-js@0.5.47",
 		"web": {
 			"sdkVersion": "0.5.47",
 			"filenRsRef": "filen-js@0.5.47"

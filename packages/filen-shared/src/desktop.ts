@@ -660,8 +660,9 @@ export interface DesktopSyncUnsyncable {
 	detail: string | null
 }
 
-// A local symlink to a directory inside the pair's root: the directory syncs once under its real path, `target`
-// (relative to the root), and the link is left alone on both sides.
+// A directory left alone on both sides because it syncs under another path, `target` (relative to the root): a local
+// symlink to a directory inside the root or to one outside it that another link leads to, or a directory below such a
+// link.
 export interface DesktopSyncSkippedSymlink {
 	relPath: string
 	target: string
@@ -712,6 +713,8 @@ export type DesktopSyncErrorCode =
 	| "rootExpired"
 	| "rootRefused"
 	| "localRootMissing"
+	| "localRootUnsupported"
+	| "localRootChanged"
 	| "remoteRootMissing"
 	| "localRootInUse"
 	| "localRootNested"
@@ -722,6 +725,8 @@ export type DesktopSyncErrorCode =
 	| "modeConflict"
 	| "invalidIgnore"
 	| "resolutionRefused"
+	| "preparationExpired"
+	| "canceled"
 	| "unknown"
 
 // `pairId`: the other pair an overlap refusal names. `line`: the first ignore line that does not parse (1-based).
@@ -750,7 +755,7 @@ export type DesktopSyncRootProblem =
 // A root inside a directory another app syncs: allowed, but both apps then write the same files.
 export type DesktopSyncRootWarning = "iCloud" | "cloudStorage" | "oneDrive"
 
-// `id` stands for the chosen directory in a later addPair; the page never sends a path back.
+// `id` stands for the chosen directory in a later preparePair; the page never sends a path back.
 export type DesktopSyncLocalRootChoice =
 	| { status: "canceled" }
 	| { status: "refused"; path: string; problem: DesktopSyncRootProblem }
@@ -759,16 +764,53 @@ export type DesktopSyncLocalRootChoice =
 // A sync call that can fail for a reason the page shows.
 export type DesktopSyncResult<T> = { ok: true; value: T } | { ok: false; error: DesktopSyncError }
 
-// What replaceRemoteRoot did once it removed the old pair: the pair is on the new cloud directory, paused with its dry run,
-// or the new one could not be added (`error`) and the old one is gone all the same; its local files stay.
-export type DesktopSyncReplaced =
-	| { status: "added"; pairId: string; plan: DesktopSyncPlan | null }
-	| { status: "removed"; error: DesktopSyncError }
+// What replaceRemoteRoot did once it removed the old pair: the pair is on the new cloud directory, paused, or the new one could not be added (`error`) and the old one is gone all the same; its local files stay.
+export type DesktopSyncReplaced = { status: "added"; pairId: string } | { status: "removed"; error: DesktopSyncError }
 
 // A dry run held in the shell for paging; released by the page, on navigation, or after five minutes.
 export interface DesktopSyncPlan {
 	planId: string
 	summary: DesktopSyncPlanSummary
+}
+
+// What a new pair's local directory holds, read before anything is added (nothing is compared with the cloud yet).
+// `complete: false`: something could not be read. `remoteUnverified`: the cloud directory could not be checked.
+// `outsideDirectories`: links to directories outside the chosen one, which sync too. `ignored` counts the user's rules only.
+export interface DesktopSyncSurvey {
+	complete: boolean
+	remoteUnverified: boolean
+	directories: number
+	files: number
+	bytes: number
+	outsideDirectories: number
+	otherDeviceDirectories: number
+	loops: number
+	unreadable: number
+	collisions: number
+	invalidNames: number
+	ignored: number
+	ruleErrors: number
+}
+
+export type DesktopSyncSurveyList = "outsideDirectories" | "loops" | "unreadable" | "collisions" | "invalidNames"
+
+// `detail`: where a link leads (outsideDirectories, loops), the error (unreadable, invalidNames) or the path that took
+// the name (collisions).
+export interface DesktopSyncSurveyEntry {
+	relPath: string
+	detail: string | null
+}
+
+// How far the check of a new pair has got: no total is known.
+export interface DesktopSyncPrepareProgress {
+	requestId: string
+	entries: number
+}
+
+// A checked pair confirmPair adds; released by the page, on navigation or when the native host stops.
+export interface DesktopSyncPreparation {
+	preparationId: string
+	survey: DesktopSyncSurvey
 }
 
 // What happens to the changes a backup mode kept from the destination when the pair leaves that mode.
@@ -811,13 +853,26 @@ export interface DesktopSync {
 	activity(pairId: string, limit: number): Promise<DesktopSyncActivity[]>
 	onActivity(callback: (entries: DesktopSyncActivity[]) => void): () => void
 	chooseLocalDirectory(): Promise<DesktopSyncLocalRootChoice>
-	// Adds the pair paused and dry-runs it; startPair starts it, removePair cancels.
-	addPair(pair: DesktopSyncNewPair): Promise<DesktopSyncResult<{ pairId: string; plan: DesktopSyncPlan | null }>>
+	// Checks the pair's directory, which can take minutes; nothing is added. `requestId` is a uuid the page makes, for
+	// cancelPrepare (the call then answers `canceled`) and onPrepareProgress.
+	preparePair(requestId: string, pair: DesktopSyncNewPair): Promise<DesktopSyncResult<DesktopSyncPreparation>>
+	cancelPrepare(requestId: string): Promise<void>
+	onPrepareProgress(callback: (progress: DesktopSyncPrepareProgress) => void): () => void
+	// `limit` at most 200.
+	preparationPage(
+		preparationId: string,
+		list: DesktopSyncSurveyList,
+		offset: number,
+		limit: number
+	): Promise<DesktopSyncResult<DesktopSyncEntries<DesktopSyncSurveyEntry>>>
+	releasePreparation(preparationId: string): Promise<void>
+	// Adds the pair as it was checked and starts it. `started: false`: it was added but could not start, and stays paused.
+	confirmPair(preparationId: string): Promise<DesktopSyncResult<{ pairId: string; started: boolean }>>
 	startPair(pairId: string): Promise<DesktopSyncResult<null>>
 	// The files stay on both sides.
 	removePair(pairId: string): Promise<DesktopSyncResult<null>>
-	// The pair is removed and added again on `remoteRoot` with the same local directory, mode and name, paused and
-	// dry-run as addPair; startPair starts it, removePair cancels. `ok: false` only before anything was removed, with
+	// The pair is removed and added again on `remoteRoot` with the same local directory, mode and name,
+	// paused; startPair starts it, removePair cancels. `ok: false` only before anything was removed, with
 	// the pair kept.
 	replaceRemoteRoot(pairId: string, remoteRoot: string): Promise<DesktopSyncResult<DesktopSyncReplaced>>
 	pausePair(pairId: string): Promise<DesktopSyncResult<null>>

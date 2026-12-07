@@ -34,6 +34,9 @@ import {
 	type DesktopSyncScanGap,
 	type DesktopSyncSkippedSymlink,
 	type DesktopSyncStage,
+	type DesktopSyncSurvey,
+	type DesktopSyncSurveyEntry,
+	type DesktopSyncSurveyList,
 	type DesktopSyncTransfer,
 	type DesktopSyncUnsyncable,
 	type DesktopClientSpeed,
@@ -108,6 +111,8 @@ const errorCodeSchema = pinned<DesktopSyncErrorCode>()(
 		"rootExpired",
 		"rootRefused",
 		"localRootMissing",
+		"localRootUnsupported",
+		"localRootChanged",
 		"remoteRootMissing",
 		"localRootInUse",
 		"localRootNested",
@@ -118,6 +123,8 @@ const errorCodeSchema = pinned<DesktopSyncErrorCode>()(
 		"modeConflict",
 		"invalidIgnore",
 		"resolutionRefused",
+		"preparationExpired",
+		"canceled",
 		"unknown"
 	)
 )
@@ -339,6 +346,36 @@ const heldDeletionsSchema = pinned<DesktopSyncHeldDeletions>()(
 
 export const planIdSchema = type("0 < string <= 64")
 
+// A prepare under way, named by the page that asked for it.
+export const requestIdSchema = type("string.uuid")
+
+export const preparationIdSchema = type("0 < string <= 64")
+
+export const surveyListSchema = pinned<DesktopSyncSurveyList>()(
+	type("'outsideDirectories' | 'loops' | 'unreadable' | 'collisions' | 'invalidNames'")
+)
+
+const surveySchema = pinned<DesktopSyncSurvey>()(
+	type({
+		complete: "boolean",
+		remoteUnverified: "boolean",
+		directories: countSchema,
+		files: countSchema,
+		bytes: countSchema,
+		outsideDirectories: countSchema,
+		otherDeviceDirectories: countSchema,
+		loops: countSchema,
+		unreadable: countSchema,
+		collisions: countSchema,
+		invalidNames: countSchema,
+		ignored: countSchema,
+		ruleErrors: countSchema,
+		"+": "reject"
+	})
+)
+
+const surveyEntrySchema = pinned<DesktopSyncSurveyEntry>()(type({ relPath: relPathSchema, detail: textSchema.or("null"), "+": "reject" }))
+
 // The engine pages at most 1000 entries at a time.
 const pageLimitSchema = type("1 <= number.integer <= 1000")
 
@@ -369,8 +406,45 @@ const evaluationSchema = type({ status: "'unconverged'", "+": "reject" }).or({
 // Every engine call main can make, with its arguments and result.
 export const SYNC_OPS = {
 	listPairs: { args: noArgs, result: nativePairSchema.array() },
+	// Checks a new pair's directory, posting prepareProgress; confirmPair adds it. The engine's token stays in the host.
+	preparePair: {
+		args: type({
+			requestId: requestIdSchema,
+			localRoot: localPathSchema,
+			remoteRoot: sdkUuidSchema,
+			mode: syncModeSchema,
+			"+": "reject"
+		}),
+		result: type({ preparationId: preparationIdSchema, survey: surveySchema, "+": "reject" })
+	},
+	// Nothing for a request that is not under way.
+	cancelPrepare: { args: type({ requestId: requestIdSchema, "+": "reject" }), result: done },
+	preparationPage: {
+		args: type({
+			preparationId: preparationIdSchema,
+			list: surveyListSchema,
+			offset: countSchema,
+			limit: pageLimitSchema,
+			"+": "reject"
+		}),
+		result: type({ total: countSchema, entries: surveyEntrySchema.array(), "+": "reject" })
+	},
+	releasePreparation: { args: type({ preparationId: preparationIdSchema, "+": "reject" }), result: done },
+	// Adds the pair; confirming again answers with the same one.
+	confirmPair: {
+		args: type({ preparationId: preparationIdSchema, "+": "reject" }),
+		result: type({ pairId: pairIdSchema, "+": "reject" })
+	},
+	// Checks and adds at once, for a pair the user agreed to before: as slow as preparePair, and canceled (cancelPrepare)
+	// by its `requestId`.
 	addPair: {
-		args: type({ localRoot: localPathSchema, remoteRoot: sdkUuidSchema, mode: syncModeSchema, "+": "reject" }),
+		args: type({
+			"requestId?": requestIdSchema,
+			localRoot: localPathSchema,
+			remoteRoot: sdkUuidSchema,
+			mode: syncModeSchema,
+			"+": "reject"
+		}),
 		result: type({ pairId: pairIdSchema, "+": "reject" })
 	},
 	removePair: { args: pairArgs, result: done },
@@ -428,7 +502,7 @@ export const SYNC_OPS = {
 		args: pageArgs,
 		result: type({ total: countSchema, entries: unsyncableSchema.array(), "+": "reject" }).or("null")
 	},
-	// The same report's symlinks to a directory inside the root, which are no unsyncable paths.
+	// The same report's directories that sync under another path, which are no unsyncable paths.
 	skippedSymlinks: {
 		args: pageArgs,
 		result: type({ total: countSchema, entries: skippedSymlinkSchema.array(), "+": "reject" }).or("null")
@@ -1276,6 +1350,7 @@ export type FromNative =
 	| { t: "aggregate"; state: NativeAggregate; syncing: boolean }
 	| { t: "activity"; entries: NativeActivity[] }
 	| { t: "passEnded"; pairId: string }
+	| { t: "prepareProgress"; requestId: string; entries: number }
 	| { t: "mounts"; status: NativeMountsStatus }
 	| { t: "mountsStats"; stats: DesktopMountsStats }
 	| { t: "transfers"; events: NativeTransferEvent[] }
@@ -1301,6 +1376,7 @@ export const fromNativeSchema = tagged<FromNative>()({
 	aggregate: type({ t: "'aggregate'", state: "'idle' | 'syncing' | 'offline' | 'attention'", syncing: "boolean", "+": "reject" }),
 	activity: type({ t: "'activity'", entries: nativeActivitySchema.array(), "+": "reject" }),
 	passEnded: type({ t: "'passEnded'", pairId: pairIdSchema, "+": "reject" }),
+	prepareProgress: type({ t: "'prepareProgress'", requestId: requestIdSchema, entries: countSchema, "+": "reject" }),
 	mounts: type({ t: "'mounts'", status: nativeMountsStatusSchema, "+": "reject" }),
 	mountsStats: type({ t: "'mountsStats'", stats: mountsStatsSchema, "+": "reject" }),
 	transfers: type({ t: "'transfers'", events: transferEventSchema.array().atMostLength(TRANSFER_EVENTS_MAX), "+": "reject" }),

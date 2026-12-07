@@ -16,6 +16,8 @@ export const SYNC_ERROR_KEY: Record<DesktopSyncErrorCode, SyncKey> = {
 	rootExpired: "errorRootExpired",
 	rootRefused: "errorRootRefused",
 	localRootMissing: "errorLocalRootMissing",
+	localRootUnsupported: "errorLocalRootUnsupported",
+	localRootChanged: "errorLocalRootChanged",
 	remoteRootMissing: "errorRemoteRootMissing",
 	localRootInUse: "errorLocalRootInUse",
 	localRootNested: "errorLocalRootNested",
@@ -26,6 +28,8 @@ export const SYNC_ERROR_KEY: Record<DesktopSyncErrorCode, SyncKey> = {
 	modeConflict: "errorModeConflict",
 	invalidIgnore: "errorInvalidIgnore",
 	resolutionRefused: "errorResolutionRefused",
+	preparationExpired: "errorPreparationExpired",
+	canceled: "errorCanceled",
 	unknown: "errorUnknown"
 }
 

@@ -62,6 +62,8 @@ export const CHANNELS = {
 	syncSubscribe: "sync:subscribe",
 	syncOverview: "sync:overview",
 	syncActivity: "sync:activity",
+	// Payload: DesktopSyncPrepareProgress, to the page that asked for the check only.
+	syncPrepareProgress: "sync:prepare-progress",
 	syncOpenPair: "sync:open-pair",
 	// Windows only. Payload: DesktopExplorerCommand, a File Explorer command's dialog for the page to open.
 	explorerCommand: "cloudFiles:explorer-command",
@@ -89,7 +91,11 @@ export const SYNC_CALLS = [
 	"overview",
 	"activity",
 	"chooseLocalDirectory",
-	"addPair",
+	"preparePair",
+	"cancelPrepare",
+	"preparationPage",
+	"releasePreparation",
+	"confirmPair",
 	"startPair",
 	"removePair",
 	"replaceRemoteRoot",

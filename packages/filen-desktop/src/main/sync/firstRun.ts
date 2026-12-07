@@ -26,6 +26,10 @@ import type { ShellPair, SyncStore } from "./store.ts"
 export interface FirstRunDeps {
 	// Engine calls for the user this run is for; another user's host answers none of them.
 	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>): Promise<NativeResult<K>>
+	// Adds the pair the shell knows as `id` to the engine, which walks its whole local directory first.
+	addPair(id: string, args: NativeOpArgs<"addPair">): Promise<NativeResult<"addPair">>
+	// Whether attachUnheld leaves the pair to someone else: its directory takes long to walk, or the page is adding it.
+	deferred(id: string): boolean
 	store: SyncStore
 	now(): number
 	// Where no pair may be, without the pairs (attach adds the ones the engine holds).
@@ -445,6 +449,7 @@ export async function startPreparing(deps: FirstRunDeps): Promise<{ started: str
 // user dismisses the notice (which removes it).
 const REFUSED: Partial<Record<DesktopSyncErrorCode, DesktopSyncNotice>> = {
 	rootRefused: "refusedLocalRoot",
+	localRootUnsupported: "refusedLocalRoot",
 	remoteRootMissing: "refusedRemoteMissing",
 	localRootInUse: "refusedLocalOverlap",
 	localRootNested: "refusedLocalOverlap",
@@ -470,7 +475,7 @@ async function realDirectory(localRoot: string): Promise<string | null> {
 // preparing) before the engine gets it, so a crash in between leaves a pair the next `ready` matches and keeps paused.
 // A migrated pair is checked like a pair the user adds, and gets its rule file first; one that syncs the whole drive
 // waits for the user before the engine lists anything of it.
-async function attach(deps: FirstRunDeps, pair: ShellPair): Promise<void> {
+export async function attach(deps: FirstRunDeps, pair: ShellPair): Promise<void> {
 	const id = shellPairId(pair)
 	const patch = (fields: Partial<ShellPair>) => patchPair(deps.store, entry => shellPairId(entry) === id, fields)
 	const migrated = pair.legacyUuid !== null && (pair.state === "waitingForRoot" || pair.state === "preparing")
@@ -525,7 +530,7 @@ async function attach(deps: FirstRunDeps, pair: ShellPair): Promise<void> {
 
 	await patch({ localRoot, ...held })
 
-	const added = await deps.call("addPair", { localRoot, remoteRoot: pair.remoteRoot, mode: pair.mode })
+	const added = await deps.addPair(id, { localRoot, remoteRoot: pair.remoteRoot, mode: pair.mode })
 
 	if (!added.ok) {
 		const { code } = added.error
@@ -551,6 +556,17 @@ async function attach(deps: FirstRunDeps, pair: ShellPair): Promise<void> {
 		deps.log.warn(`sync: a pair was not paused, tried again later: ${paused.error.code}`)
 		await deps.call("removePair", { pairId })
 		await patch(restore)
+
+		return
+	}
+
+	const stored = deps.store.get().pairs
+
+	// The user removed the pair while its directory was walked: it goes from the engine too, unless it was added anew.
+	if (!stored.some(entry => shellPairId(entry) === id)) {
+		if (!stored.some(entry => entry.pairId === pairId)) {
+			await deps.call("removePair", { pairId })
+		}
 
 		return
 	}
@@ -590,7 +606,7 @@ export function attachable(pair: ShellPair): boolean {
 // after every other pair was attached or refused, so a sibling refused later in the same pass never counts.
 export async function attachUnheld(deps: FirstRunDeps): Promise<void> {
 	for (const pair of deps.store.get().pairs) {
-		if (attachable(pair)) {
+		if (attachable(pair) && !deps.deferred(shellPairId(pair))) {
 			await attach(deps, pair)
 		}
 	}

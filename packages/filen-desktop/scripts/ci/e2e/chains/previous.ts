@@ -6,14 +6,11 @@ import type {
 	DesktopLockStatus,
 	DesktopMountsResult,
 	DesktopPrefs,
-	DesktopServeCredentials,
-	DesktopSyncPlan,
-	DesktopSyncResult
+	DesktopServeCredentials
 } from "@filen/shared/desktop"
 import { errorMessage, fail, freePort, runBounded, waitFor } from "../../support.ts"
 import {
 	desktop,
-	desktopCall,
 	fileProviderState,
 	fileProviderToggle,
 	fileProviderUserEnabled,
@@ -39,7 +36,7 @@ import { runProxyChecks } from "./proxyCheck.ts"
 import { BUSY_DIR, busyMissing, runUpdateRowCheck, writeBusyTree } from "./updateRowCheck.ts"
 import { realWorldFor } from "./realWorld.ts"
 import { fixtureTree, PREVIOUS_DELTAS, PREVIOUS_PAIRS, treeSnapshot, writeTree } from "../fixtures.ts"
-import { chooseThrough } from "../extraPair.ts"
+import { addChosenPair, chooseThrough } from "../extraPair.ts"
 import { cloudSnapshot, diffSnapshots, localSnapshot, snapshotText, type Snapshot } from "../snapshot.ts"
 import { START_TIMEOUT_MS, tail, TEST_UPDATE_INSTALL_ENV, type UpdateOptions } from "../update.ts"
 import { logMark, logSince } from "../updateFaults.ts"
@@ -348,23 +345,11 @@ export async function runPreviousDeep(options: Omit<UpdateOptions, "hooks">, art
 					const chosen = await chooseThrough(chain, rootOf(pair.name), path.join(artifacts, `previous-chooser-${pair.name}`))
 
 					const remoteRoot = remoteRoots.get(pair.name) ?? fail(`no remote root for ${pair.name}`)
-					const added = ok(
-						"addPair",
-						await desktop<DesktopSyncResult<{ pairId: string; plan: DesktopSyncPlan | null }>>(
-							page(),
-							`window.desktop.sync.addPair(${json({ localRootId: chosen.id, remoteRoot, mode: pair.mode, name: pair.name })})`
-						)
-					)
+					const id = await addChosenPair(page(), { localRootId: chosen.id, remoteRoot, mode: pair.mode, name: pair.name })
 
-					// The page shows the dry run, then the user starts the pair.
-					if (added.plan !== null) {
-						await desktopCall(page(), `window.desktop.sync.releasePlan(${json(added.plan.planId)})`)
-					}
+					pairs.push({ name: pair.name, mode: pair.mode, id, localRoot: chosen.path, remoteRoot })
 
-					ok("startPair", await desktop<DesktopSyncResult<null>>(page(), `window.desktop.sync.startPair(${json(added.pairId)})`))
-					pairs.push({ name: pair.name, mode: pair.mode, id: added.pairId, localRoot: chosen.path, remoteRoot })
-
-					return `pair ${added.pairId} at ${chosen.path}`
+					return `pair ${id} at ${chosen.path}`
 				})
 			}
 

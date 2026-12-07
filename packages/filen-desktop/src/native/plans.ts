@@ -117,8 +117,8 @@ const HELD_REASONS: Record<SyncGuardReason["tag"], DesktopSyncHeldReason> = {
 	RestoreUnfinished: "restoreUnfinished"
 }
 
-// A local symlink to a directory inside the root: the directory syncs under its real path, so the link is no issue and
-// is listed apart from the paths that cannot be synced.
+// A directory that syncs under another path (a symlink to a directory inside the root, or to one outside that another
+// link leads to, or a directory below such a link) is no issue and is listed apart from the paths that cannot be synced.
 type SymlinkPath = UnsyncablePath & { reason: Extract<UnsyncablePath["reason"], { tag: "LocalAlias" }> }
 type IssuePath = UnsyncablePath & { reason: Exclude<UnsyncablePath["reason"], { tag: "LocalAlias" }> }
 

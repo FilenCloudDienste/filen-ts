@@ -16,6 +16,7 @@ import type {
 	DesktopPlatform,
 	DesktopSyncActivity,
 	DesktopSyncOverview,
+	DesktopSyncPrepareProgress,
 	DesktopThirdPartyNotices,
 	DesktopTransferEvent,
 	DesktopUpdateState,
@@ -154,6 +155,14 @@ ipcRenderer.on(CHANNELS.syncOverview, (_event, overview: DesktopSyncOverview) =>
 ipcRenderer.on(CHANNELS.syncActivity, (_event, entries: DesktopSyncActivity[]) => {
 	for (const listener of syncActivityListeners) {
 		listener(entries)
+	}
+})
+
+const prepareProgressListeners = new Set<(progress: DesktopSyncPrepareProgress) => void>()
+
+ipcRenderer.on(CHANNELS.syncPrepareProgress, (_event, progress: DesktopSyncPrepareProgress) => {
+	for (const listener of prepareProgressListeners) {
+		listener(progress)
 	}
 })
 
@@ -498,7 +507,18 @@ const bridge: DesktopBridge = {
 			}
 		},
 		chooseLocalDirectory: () => syncInvoke("chooseLocalDirectory"),
-		addPair: pair => syncInvoke("addPair", pair),
+		preparePair: (requestId, pair) => syncInvoke("preparePair", requestId, pair),
+		cancelPrepare: requestId => syncInvoke("cancelPrepare", requestId),
+		onPrepareProgress: callback => {
+			prepareProgressListeners.add(callback)
+
+			return () => {
+				prepareProgressListeners.delete(callback)
+			}
+		},
+		preparationPage: (preparationId, list, offset, limit) => syncInvoke("preparationPage", preparationId, list, offset, limit),
+		releasePreparation: preparationId => syncInvoke("releasePreparation", preparationId),
+		confirmPair: preparationId => syncInvoke("confirmPair", preparationId),
 		startPair: pairId => syncInvoke("startPair", pairId),
 		removePair: pairId => syncInvoke("removePair", pairId),
 		replaceRemoteRoot: (pairId, remoteRoot) => syncInvoke("replaceRemoteRoot", pairId, remoteRoot),

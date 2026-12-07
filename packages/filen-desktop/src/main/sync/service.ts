@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import path from "node:path"
 import type { OpenDialogOptions, OpenDialogReturnValue } from "electron"
 import {
@@ -20,11 +21,15 @@ import {
 	type DesktopSyncPlan,
 	type DesktopSyncPlanList,
 	type DesktopSyncPlanPage,
+	type DesktopSyncPreparation,
+	type DesktopSyncPrepareProgress,
 	type DesktopSyncReplaced,
 	type DesktopSyncResolution,
 	type DesktopSyncResolvedConflicts,
 	type DesktopSyncResult,
 	type DesktopSyncSkippedSymlink,
+	type DesktopSyncSurveyEntry,
+	type DesktopSyncSurveyList,
 	type DesktopSyncUnsyncable,
 	type DesktopSyncUserIgnore,
 	SYNC_ATTENTION_HOLDS
@@ -32,7 +37,7 @@ import {
 import { CHANNELS } from "../../shared/channels.ts"
 import type { NativeOpArgs, NativePairRuntime, SyncOp } from "../../shared/nativeProtocol.ts"
 import { backoffDelay } from "../native/backoff.ts"
-import type { NativeResult } from "../native/rpc.ts"
+import { type NativeResult, PREPARE_TIMEOUT_MS } from "../native/rpc.ts"
 import type { NativeEvent, NativeSupervisor } from "../native/supervisor.ts"
 import { errorCode } from "../atomicFile.ts"
 import { type Page, pushThrottle } from "../pages.ts"
@@ -40,6 +45,7 @@ import { serialQueue } from "../../shared/serial.ts"
 import { stripVerbatim, stripVerbatimIn } from "../../shared/verbatimPath.ts"
 import { createActivityLog } from "./activity.ts"
 import {
+	attach,
 	attachable,
 	attachUnheld,
 	BIN_DIR,
@@ -100,15 +106,27 @@ export interface SyncService {
 	hostChanged(state: DesktopSyncHostState): void
 	signedOut(): void
 	subscribe(page: Page, on: boolean): void
-	// The page navigated or closed: it stops listening and its plans are released.
+	// Whether the user has a checked pair to confirm, which lives in the host: it must not stop meanwhile.
+	preparing(userId: string): boolean
+	// The page navigated or closed: it stops listening, its plans and checks are released.
 	pageGone(pageId: number): void
 	overview(): Promise<DesktopSyncOverview>
 	activity(pairId: string, limit: number): DesktopSyncActivity[]
 	chooseLocalDirectory(): Promise<DesktopSyncLocalRootChoice>
-	addPair(page: Page, pair: DesktopSyncNewPair): Promise<Result<{ pairId: string; plan: DesktopSyncPlan | null }>>
+	preparePair(page: Page, requestId: string, pair: DesktopSyncNewPair): Promise<Result<DesktopSyncPreparation>>
+	cancelPrepare(page: Page, requestId: string): void
+	preparationPage(
+		page: Page,
+		preparationId: string,
+		list: DesktopSyncSurveyList,
+		offset: number,
+		limit: number
+	): Promise<Result<DesktopSyncEntries<DesktopSyncSurveyEntry>>>
+	releasePreparation(page: Page, preparationId: string): void
+	confirmPair(page: Page, preparationId: string): Promise<Result<{ pairId: string; started: boolean }>>
 	startPair(pairId: string): Promise<Result<null>>
 	removePair(pairId: string): Promise<Result<null>>
-	replaceRemoteRoot(page: Page, pairId: string, remoteRoot: string): Promise<Result<DesktopSyncReplaced>>
+	replaceRemoteRoot(pairId: string, remoteRoot: string): Promise<Result<DesktopSyncReplaced>>
 	pausePair(pairId: string): Promise<Result<null>>
 	resumePair(pairId: string): Promise<Result<null>>
 	setMode(pairId: string, mode: DesktopSyncMode, backlog: DesktopSyncBacklog | null): Promise<Result<null>>
@@ -147,6 +165,22 @@ function fail(code: DesktopSyncErrorCode, message?: string): { ok: false; error:
 	return { ok: false, error: message === undefined ? { code } : { code, message } }
 }
 
+// A new pair the host checked, with everything confirming it needs: the page names it by id only.
+interface Preparation {
+	pageId: number
+	userId: string
+	localRootId: string
+	localRoot: string
+	remoteRoot: string
+	mode: DesktopSyncMode
+	name: string
+}
+
+type NewShellPair = Pick<ShellPair, "localRoot" | "remoteRoot" | "mode" | "name">
+
+// Failures that say nothing of the pair: adding it again may work.
+const PASSING: ReadonlySet<DesktopSyncErrorCode> = new Set(["hostUnavailable", "timeout", "unauthenticated"])
+
 const DONE = { ok: true, value: null } as const
 
 function isBackup(mode: DesktopSyncMode): boolean {
@@ -161,6 +195,18 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 	const pages = new Map<number, Page>()
 	// The page each plan was made for.
 	const plans = new Map<string, number>()
+	// The checks under way by request id, and the checked pairs not confirmed yet by the host's id. The host numbers them
+	// from 1 again when it restarts, so an id counts only while it is in here.
+	const checks = new Map<string, Page>()
+	const preparations = new Map<string, Preparation>()
+	// The pairs (bridge ids) being added to the engine by a round, each with its request.
+	const adding = new Map<string, string>()
+	// The pairs (bridge ids) whose directory took longer to walk than a call may: added one at a time beside the rounds,
+	// which would otherwise wait for hours.
+	const slow = new Set<string>()
+	let addingSlow = false
+	// The pairs (bridge ids) replaceRemoteRoot is adding: no round adds them too.
+	const replacing = new Set<string>()
 	let host = supervisor.state()
 	let runtime: readonly NativePairRuntime[] = []
 	// The user the runtime and activity belong to.
@@ -341,6 +387,8 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 		return {
 			call: (op, args) => supervisor.call(op, args, userId),
+			addPair: (id, args) => addUnheld(userId, id, args),
+			deferred: id => slow.has(id) || replacing.has(id),
 			store: {
 				...store,
 				update: async change => {
@@ -367,6 +415,58 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			},
 			log: deps.log
 		}
+	}
+
+	async function addUnheld(userId: string, id: string, args: NativeOpArgs<"addPair">): Promise<NativeResult<"addPair">> {
+		const requestId = randomUUID()
+
+		adding.set(id, requestId)
+
+		try {
+			const added = await supervisor.call("addPair", { ...args, requestId }, userId, slow.has(id) ? PREPARE_TIMEOUT_MS : undefined)
+
+			if (!added.ok && added.error.code === "timeout") {
+				slow.add(id)
+				cancelInHost(requestId)
+			}
+
+			return added
+		} finally {
+			adding.delete(id)
+		}
+	}
+
+	// Adds the next slow pair beside the rounds. One that fails is tried again by a later round, which its being
+	// attachable still brings.
+	function addSlow(run: FirstRunDeps, userId: string, store: SyncStore, scheduled: number): void {
+		const isSlow = (pair: ShellPair) => attachable(pair) && slow.has(shellPairId(pair)) && !replacing.has(shellPairId(pair))
+		const pair = addingSlow ? undefined : store.get().pairs.find(isSlow)
+
+		if (pair === undefined) {
+			return
+		}
+
+		const id = shellPairId(pair)
+
+		addingSlow = true
+		void attach(run, pair)
+			.catch((error: unknown) => {
+				deps.log.warn(`sync: adding a slow pair failed: ${errorCode(error)}`)
+			})
+			.then(() => {
+				addingSlow = false
+
+				if (store.get().pairs.some(entry => shellPairId(entry) === id && isSlow(entry))) {
+					return
+				}
+
+				slow.delete(id)
+
+				// Added or refused: it can move on.
+				if (scheduled === epoch) {
+					roundNow(userId, store)
+				}
+			})
 	}
 
 	// One round: every pair the engine does not hold is added, then (unless a migrated pair's first pass still runs)
@@ -411,6 +511,10 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 		endedWhileStarting.clear()
 
+		if (scheduled === epoch) {
+			addSlow(run, userId, store, scheduled)
+		}
+
 		if (scheduled === epoch && (waiting || store.get().pairs.some(attachable))) {
 			scheduleRound(userId, store, backoffDelay(roundTries++))
 		}
@@ -448,8 +552,9 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		}
 	}
 
-	// The pair goes from the engine (one it no longer holds is gone already) and the store; its files stay on both sides.
-	async function removeStored(found: { store: SyncStore; pair: ShellPair }): Promise<Result<null>> {
+	// The pair goes from the engine (one it no longer holds is gone already) and the store, where `replacement` takes its
+	// place; its files stay on both sides.
+	async function removeStored(found: { store: SyncStore; pair: ShellPair }, replacement?: ShellPair): Promise<Result<null>> {
 		if (found.pair.pairId !== null) {
 			const removed = await supervisor.call("removePair", { pairId: found.pair.pairId })
 
@@ -460,7 +565,18 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 		const pairId = shellPairId(found.pair)
 
-		await updatePairs(found.store, pairs => pairs.filter(pair => shellPairId(pair) !== pairId))
+		await updatePairs(found.store, pairs => [
+			...pairs.filter(pair => shellPairId(pair) !== pairId),
+			...(replacement === undefined ? [] : [replacement])
+		])
+
+		const requestId = adding.get(pairId)
+
+		// Being added: the engine need not walk its directory to the end.
+		if (requestId !== undefined) {
+			cancelInHost(requestId)
+		}
+
 		activityLog.drop(pairId)
 		supervisor.ensure("pair removed")
 		await releaseFirstPass(found.pair.pairId)
@@ -468,55 +584,76 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		return DONE
 	}
 
-	// Adds an inspected directory's pair, paused until the page has shown the dry run and the user started it;
-	// unpausable or unplannable is no pair.
-	async function addInspected(
-		page: Page,
-		store: SyncStore,
-		localRoot: string,
-		remoteRoot: string,
-		mode: DesktopSyncMode,
-		name: string
-	): Promise<Result<{ pairId: string; plan: DesktopSyncPlan | null }>> {
-		const added = await supervisor.call("addPair", { localRoot, remoteRoot, mode })
-
-		if (!added.ok) {
-			return added
+	// The record of a pair the user just set up, paused until it is started.
+	function newShellPair({ localRoot, remoteRoot, mode, name }: NewShellPair): Omit<ShellPair, "pairId"> {
+		return {
+			name: name.trim(),
+			localRoot,
+			remoteRoot,
+			mode,
+			paused: true,
+			state: "active",
+			review: null,
+			legacyUuid: null,
+			legacyRules: null,
+			notices: [],
+			rootProblem: null,
+			holds: [],
+			wholeDriveConfirmed: false,
+			info: [],
+			createdAt: deps.now()
 		}
+	}
 
-		const { pairId } = added.value
+	// Records a pair the engine just added (in the place of the one with the bridge id `replaces`); unpausable is no pair.
+	async function keepPaused(store: SyncStore, pairId: string, pair: NewShellPair, replaces?: string): Promise<Result<null>> {
 		const paused = await supervisor.call("pause", { pairId })
-		const plan = paused.ok ? await evaluate(page, pairId) : paused
 
-		if (!plan.ok) {
+		if (!paused.ok) {
 			await supervisor.call("removePair", { pairId })
 
-			return plan
+			return paused
 		}
 
 		await updatePairs(store, pairs => [
-			...pairs.filter(pair => pair.pairId !== pairId),
-			{
-				pairId,
-				name: name.trim(),
-				localRoot,
-				remoteRoot,
-				mode,
-				paused: true,
-				state: "active",
-				review: null,
-				legacyUuid: null,
-				legacyRules: null,
-				notices: [],
-				rootProblem: null,
-				holds: [],
-				wholeDriveConfirmed: false,
-				info: [],
-				createdAt: deps.now()
-			}
+			...pairs.filter(entry => entry.pairId !== pairId && shellPairId(entry) !== replaces),
+			{ pairId, ...newShellPair(pair) }
 		])
 
-		return { ok: true, value: { pairId, plan: plan.value } }
+		return DONE
+	}
+
+	// The page's own checked pair.
+	function preparationOf(page: Page, preparationId: string): Preparation | null {
+		const preparation = preparations.get(preparationId)
+
+		return preparation?.pageId === page.id ? preparation : null
+	}
+
+	// Only to a running host: a stopped one took its checks with it, and must not start for this.
+	function releaseInHost(preparationId: string): void {
+		if (supervisor.state().state === "running") {
+			void supervisor.call("releasePreparation", { preparationId })
+		}
+	}
+
+	function cancelInHost(requestId: string): void {
+		if (supervisor.state().state === "running") {
+			void supervisor.call("cancelPrepare", { requestId })
+		}
+	}
+
+	// The checked pair goes; its directory can be checked again without choosing it again.
+	function dropPreparation(preparationId: string, preparation: Preparation): void {
+		preparations.delete(preparationId)
+		deps.tokens.renew(preparation.localRootId, preparation.localRoot)
+	}
+
+	// The host stopped, and every checked pair with it. A check under way fails with its call.
+	function hostLost(): void {
+		for (const [preparationId, preparation] of preparations) {
+			dropPreparation(preparationId, preparation)
+		}
 	}
 
 	// After the engine's pairs replaced the mirror's: pairs in review stay paused, the old client's pairs are imported
@@ -644,6 +781,19 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 					return
 				}
+				case "prepareProgress": {
+					const { requestId, entries } = message
+					const page = checks.get(requestId)
+
+					// Canceled before the host had it: it walks for nobody.
+					if (page === undefined) {
+						cancelInHost(requestId)
+					} else {
+						page.send(CHANNELS.syncPrepareProgress, { requestId, entries } satisfies DesktopSyncPrepareProgress)
+					}
+
+					return
+				}
 				case "aggregate":
 					return
 			}
@@ -655,6 +805,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				epoch++
 				runtime = []
 				plans.clear()
+				hostLost()
 				firstPass = null
 				stopRounds()
 			}
@@ -668,6 +819,8 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			hostUser = null
 			runtime = []
 			plans.clear()
+			hostLost()
+			slow.clear()
 			activityLog.clear()
 			schedulePush()
 		},
@@ -683,6 +836,7 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 			supervisor.subscribe(pages.size > 0)
 		},
+		preparing: userId => [...preparations.values()].some(preparation => preparation.userId === userId),
 		pageGone: pageId => {
 			if (pages.delete(pageId)) {
 				supervisor.subscribe(pages.size > 0)
@@ -691,6 +845,20 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 			for (const [planId, owner] of plans) {
 				if (owner === pageId) {
 					release(planId)
+				}
+			}
+
+			for (const [requestId, page] of checks) {
+				if (page.id === pageId) {
+					checks.delete(requestId)
+					cancelInHost(requestId)
+				}
+			}
+
+			for (const [preparationId, preparation] of preparations) {
+				if (preparation.pageId === pageId) {
+					preparations.delete(preparationId)
+					releaseInHost(preparationId)
 				}
 			}
 		},
@@ -707,28 +875,151 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 
 			return chooseLocalDirectory(deps.dialogs.showOpenDialog, () => rootContext(user.userId, store), deps.tokens)
 		},
-		addPair: async (page, { localRootId, remoteRoot, mode, name }) => {
-			const chosen = deps.tokens.take(localRootId)
+		preparePair: async (page, requestId, { localRootId, remoteRoot, mode, name }) => {
+			const chosen = deps.tokens.peek(localRootId)
 
 			if (chosen === null) {
 				return fail("rootExpired")
 			}
 
-			const user = await supervisor.user()
+			checks.set(requestId, page)
 
-			if (user === null) {
-				return fail("hostUnavailable")
+			try {
+				const user = await supervisor.user()
+
+				if (user === null) {
+					return fail("hostUnavailable")
+				}
+
+				const { userId } = user
+				const store = await deps.storeFor(userId)
+				// The directory may have changed since it was chosen.
+				const inspected = await inspectLocalRoot(chosen, await rootContext(userId, store))
+
+				if (inspected.problem !== null) {
+					return fail("rootRefused", inspected.problem)
+				}
+
+				if (checks.get(requestId) !== page) {
+					return fail("canceled")
+				}
+
+				const localRoot = inspected.path
+				const prepared = await supervisor.call(
+					"preparePair",
+					{ requestId, localRoot, remoteRoot, mode },
+					userId,
+					PREPARE_TIMEOUT_MS
+				)
+
+				// A check takes as long as it takes: the directory need not be chosen again after it.
+				deps.tokens.renew(localRootId, chosen)
+
+				if (!prepared.ok) {
+					return prepared
+				}
+
+				const { preparationId } = prepared.value
+
+				// Canceled, or the page went, as it finished.
+				if (checks.get(requestId) !== page) {
+					releaseInHost(preparationId)
+
+					return fail("canceled")
+				}
+
+				preparations.set(preparationId, { pageId: page.id, userId, localRootId, localRoot, remoteRoot, mode, name })
+
+				return prepared
+			} finally {
+				if (checks.get(requestId) === page) {
+					checks.delete(requestId)
+				}
+			}
+		},
+		cancelPrepare: (page, requestId) => {
+			if (checks.get(requestId)?.id === page.id) {
+				checks.delete(requestId)
+				cancelInHost(requestId)
+			}
+		},
+		preparationPage: async (page, preparationId, list, offset, limit) => {
+			const preparation = preparationOf(page, preparationId)
+
+			if (preparation === null) {
+				return fail("preparationExpired")
 			}
 
-			const store = await deps.storeFor(user.userId)
-			// The directory may have changed since it was chosen.
-			const inspected = await inspectLocalRoot(chosen, await rootContext(user.userId, store))
+			const read = await supervisor.call("preparationPage", { preparationId, list, offset, limit }, preparation.userId)
+
+			return read.ok
+				? {
+						ok: true,
+						value: {
+							...read.value,
+							entries: read.value.entries.map(entry =>
+								entry.detail === null ? entry : { ...entry, detail: stripVerbatimIn(entry.detail) }
+							)
+						}
+					}
+				: read
+		},
+		releasePreparation: (page, preparationId) => {
+			const preparation = preparationOf(page, preparationId)
+
+			if (preparation !== null) {
+				dropPreparation(preparationId, preparation)
+				releaseInHost(preparationId)
+			}
+		},
+		confirmPair: async (page, preparationId) => {
+			const preparation = preparationOf(page, preparationId)
+			const user = await supervisor.user()
+
+			if (preparation === null || user?.userId !== preparation.userId) {
+				return fail("preparationExpired")
+			}
+
+			const store = await deps.storeFor(preparation.userId)
+			// A mount, a pair or the directory itself may have changed since it was checked.
+			const inspected = await inspectLocalRoot(preparation.localRoot, await rootContext(preparation.userId, store))
 
 			if (inspected.problem !== null) {
 				return fail("rootRefused", inspected.problem)
 			}
 
-			return addInspected(page, store, inspected.path, remoteRoot, mode, name)
+			const confirmed = await supervisor.call("confirmPair", { preparationId }, preparation.userId)
+
+			if (!confirmed.ok) {
+				if (confirmed.error.code === "preparationExpired") {
+					dropPreparation(preparationId, preparation)
+					releaseInHost(preparationId)
+				}
+
+				return confirmed
+			}
+
+			const { pairId } = confirmed.value
+			const kept = await keepPaused(store, pairId, preparation)
+
+			if (preparations.get(preparationId) === preparation) {
+				dropPreparation(preparationId, preparation)
+				releaseInHost(preparationId)
+			}
+
+			if (!kept.ok) {
+				return kept
+			}
+
+			deps.tokens.take(preparation.localRootId)
+
+			const started = await resume(pairId)
+
+			if (!started.ok) {
+				deps.log.warn(`sync: a new pair was not started: ${started.error.code}`)
+			}
+
+			return { ok: true, value: { pairId, started: started.ok } }
 		},
 		startPair: resume,
 		resumePair: resume,
@@ -739,8 +1030,10 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		},
 		// The engine refuses a second pair on the same local directory, so the old pair goes before the new one is added.
 		// Everything that can be checked is checked first, so a refusal leaves the old pair as it was. Once it is gone
-		// there is no rollback: it is not added again (a trashed directory restored later would have resumed it).
-		replaceRemoteRoot: async (page, pairId, remoteRoot) => {
+		// there is no rollback: it is not added again (a trashed directory restored later would have resumed it). The new pair
+		// is recorded in its place before its directory is walked, so quitting meanwhile loses neither: the next `ready` adds
+		// it, paused in review.
+		replaceRemoteRoot: async (pairId, remoteRoot) => {
 			const user = await supervisor.user()
 
 			if (user === null) {
@@ -787,15 +1080,58 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 				return checked
 			}
 
-			const removed = await removeStored(found)
-
-			if (!removed.ok) {
-				return removed
+			const { mode, name } = found.pair
+			const pair: NewShellPair = { localRoot: inspected.path, remoteRoot, mode, name }
+			const replacement: ShellPair = {
+				pairId: null,
+				...newShellPair(pair),
+				state: "review",
+				review: { reason: "baselineReset", findings: ["unconverged"], summary: null }
 			}
+			const id = shellPairId(replacement)
 
-			const added = await addInspected(page, found.store, inspected.path, remoteRoot, found.pair.mode, found.pair.name)
+			replacing.add(id)
 
-			return { ok: true, value: added.ok ? { status: "added", ...added.value } : { status: "removed", error: added.error } }
+			try {
+				const removed = await removeStored(found, replacement)
+
+				if (!removed.ok) {
+					return removed
+				}
+
+				const { name: _name, ...args } = pair
+				const added = await supervisor.call("addPair", args, user.userId, PREPARE_TIMEOUT_MS)
+				const drop = () => updatePairs(found.store, pairs => pairs.filter(entry => shellPairId(entry) !== id))
+
+				if (!added.ok) {
+					if (!PASSING.has(added.error.code)) {
+						await drop()
+					}
+
+					return { ok: true, value: { status: "removed", error: added.error } }
+				}
+
+				const { pairId: addedId } = added.value
+
+				// Removed while its directory was walked (the page was reloaded).
+				if (!found.store.get().pairs.some(entry => shellPairId(entry) === id)) {
+					await supervisor.call("removePair", { pairId: addedId })
+
+					return { ok: true, value: { status: "removed", error: { code: "pairNotFound" } } }
+				}
+
+				const kept = await keepPaused(found.store, addedId, pair, id)
+
+				if (!kept.ok) {
+					await drop()
+
+					return { ok: true, value: { status: "removed", error: kept.error } }
+				}
+
+				return { ok: true, value: { status: "added", pairId: addedId } }
+			} finally {
+				replacing.delete(id)
+			}
 		},
 		pausePair: async pairId => {
 			const found = await findHeld(pairId)

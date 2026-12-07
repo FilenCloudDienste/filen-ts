@@ -73,8 +73,8 @@ function SkippedSymlinkRows({ pairId, count, lastSyncedAt }: { pairId: string; c
 	)
 }
 
-// Local symlinks to a directory inside the pair's root: that directory syncs once under its real path and the links
-// are left alone, so they are no issue. A muted section under the issues, collapsed until asked for.
+// Local directory symlinks whose directory syncs once under another path: the links are left alone, so they are no
+// issue. A muted section under the issues, collapsed until asked for.
 export function SkippedSymlinksSection({ pairId, count, lastSyncedAt }: { pairId: string; count: number; lastSyncedAt: number | null }) {
 	const { t } = useTranslation("sync")
 	const [open, setOpen] = useState(false)

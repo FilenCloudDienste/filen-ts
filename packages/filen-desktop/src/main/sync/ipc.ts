@@ -6,9 +6,12 @@ import {
 	passTokenSchema,
 	planIdSchema,
 	planListSchema,
+	preparationIdSchema,
 	relPathArgSchema,
+	requestIdSchema,
 	resolutionSchema,
 	sdkUuidSchema,
+	surveyListSchema,
 	syncModeSchema
 } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
@@ -38,11 +41,23 @@ const CALLS: Record<SyncCall, CheckedCall<SyncService>> = {
 	overview: call(type([]), service => service.overview()),
 	activity: call(type([pairIdSchema, limitSchema]), (service, _page, [pairId, limit]) => service.activity(pairId, limit)),
 	chooseLocalDirectory: call(type([]), service => service.chooseLocalDirectory()),
-	addPair: call(type([newPairSchema]), (service, page, [pair]) => service.addPair(page, pair)),
+	preparePair: call(type([requestIdSchema, newPairSchema]), (service, page, [requestId, pair]) =>
+		service.preparePair(page, requestId, pair)
+	),
+	cancelPrepare: call(type([requestIdSchema]), (service, page, [requestId]) => {
+		service.cancelPrepare(page, requestId)
+	}),
+	preparationPage: call(type([preparationIdSchema, surveyListSchema, countSchema, limitSchema]), (service, page, args) =>
+		service.preparationPage(page, ...args)
+	),
+	releasePreparation: call(type([preparationIdSchema]), (service, page, [preparationId]) => {
+		service.releasePreparation(page, preparationId)
+	}),
+	confirmPair: call(type([preparationIdSchema]), (service, page, [preparationId]) => service.confirmPair(page, preparationId)),
 	startPair: call(one, (service, _page, [pairId]) => service.startPair(pairId)),
 	removePair: call(one, (service, _page, [pairId]) => service.removePair(pairId)),
-	replaceRemoteRoot: call(type([pairIdSchema, sdkUuidSchema]), (service, page, [pairId, remoteRoot]) =>
-		service.replaceRemoteRoot(page, pairId, remoteRoot)
+	replaceRemoteRoot: call(type([pairIdSchema, sdkUuidSchema]), (service, _page, [pairId, remoteRoot]) =>
+		service.replaceRemoteRoot(pairId, remoteRoot)
 	),
 	pausePair: call(one, (service, _page, [pairId]) => service.pausePair(pairId)),
 	resumePair: call(one, (service, _page, [pairId]) => service.resumePair(pairId)),

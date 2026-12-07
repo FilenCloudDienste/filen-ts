@@ -168,7 +168,7 @@ export async function realOrBelowParent(value: string): Promise<string> {
 }
 
 // Resolves the chosen directory and the context's own directories (macOS /var is /private/var) and checks it. Also
-// the re-check addPair runs on a token's path, which may have changed since it was chosen.
+// the re-check preparePair runs on a token's path, which may have changed since it was chosen.
 export async function inspectLocalRoot(chosen: string, ctx: LocalRootContext): Promise<InspectedRoot> {
 	let real: string
 
@@ -203,10 +203,14 @@ export async function inspectLocalRoot(chosen: string, ctx: LocalRootContext): P
 
 export const ROOT_TOKEN_TTL_MS = 10 * 60 * 1000
 
-// Opaque stand-ins for chosen directories: the page names a root by id, never by path. Each id works once, within
-// ten minutes.
+// Opaque stand-ins for chosen directories: the page names a root by id, never by path. Each id is taken
+// once, within ten minutes of its last use.
 export interface RootTokens {
 	issue(root: string): string
+	// Reads an id without taking it, for another ten minutes.
+	peek(id: string): string | null
+	// Ten minutes from now for an id peeked before, expired since or not.
+	renew(id: string, root: string): void
 	take(id: string): string | null
 }
 
@@ -228,6 +232,20 @@ export function createRootTokens(now: () => number): RootTokens {
 			tokens.set(id, { path: root, expiresAt: at + ROOT_TOKEN_TTL_MS })
 
 			return id
+		},
+		peek: id => {
+			const token = tokens.get(id)
+
+			if (token === undefined || token.expiresAt <= now()) {
+				return null
+			}
+
+			token.expiresAt = now() + ROOT_TOKEN_TTL_MS
+
+			return token.path
+		},
+		renew: (id, root) => {
+			tokens.set(id, { path: root, expiresAt: now() + ROOT_TOKEN_TTL_MS })
 		},
 		take: id => {
 			const token = tokens.get(id)

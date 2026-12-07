@@ -27,6 +27,10 @@ export const CALL_TIMEOUT_MS = 120_000
 // transfersListTree lists every dragged or downloaded directory recursively, which takes long for a big tree.
 export const LIST_TREE_TIMEOUT_MS = 600_000
 
+// preparePair and addPair walk the whole local directory, for as long as it takes: the user cancels, not the clock, and a
+// call that timed out would go on in the host.
+export const PREPARE_TIMEOUT_MS = 86_400_000
+
 export type NativeReply = Extract<FromNative, { t: "reply" }>
 
 export type NativeResult<K extends SyncOp> = DesktopSyncResult<NativeOpResult<K>>

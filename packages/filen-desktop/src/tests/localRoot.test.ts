@@ -138,6 +138,25 @@ describe("createRootTokens", () => {
 		now += ROOT_TOKEN_TTL_MS - 1
 		expect(tokens.take(third)).toBe("/Users/u/C")
 	})
+
+	it("a peeked token lives on, and one that expired meanwhile is renewed under its id", () => {
+		let now = 1_000
+		const tokens = createRootTokens(() => now)
+		const id = tokens.issue("/Users/u/A")
+
+		now += ROOT_TOKEN_TTL_MS - 1
+		expect(tokens.peek(id)).toBe("/Users/u/A")
+		now += ROOT_TOKEN_TTL_MS - 1
+		expect(tokens.peek(id)).toBe("/Users/u/A")
+
+		now += ROOT_TOKEN_TTL_MS
+		expect(tokens.peek(id)).toBeNull()
+		tokens.issue("/Users/u/B")
+		tokens.renew(id, "/Users/u/A")
+		expect(tokens.take(id)).toBe("/Users/u/A")
+		expect(tokens.peek(id)).toBeNull()
+		expect(tokens.peek("unknown")).toBeNull()
+	})
 })
 
 describe("chooseLocalDirectory", () => {

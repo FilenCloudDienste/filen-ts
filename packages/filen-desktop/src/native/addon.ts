@@ -13,6 +13,7 @@ export type NativeSdk = Pick<
 	| "ConflictResolution"
 	| "ErrorKind"
 	| "LogLevel"
+	| "ManagedAbortController"
 	| "PauseMode"
 	| "PlannedNodeKind"
 	| "PlannedTransfer"

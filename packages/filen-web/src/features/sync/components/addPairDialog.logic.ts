@@ -1,10 +1,10 @@
-import type { DesktopSyncLocalRootChoice, DesktopSyncMode, DesktopSyncNewPair } from "@filen/shared/desktop"
+import type { DesktopSyncErrorCode, DesktopSyncLocalRootChoice, DesktopSyncMode, DesktopSyncNewPair } from "@filen/shared/desktop"
 import { isDotFilenName } from "@filen/shared"
 import type { SyncKey } from "@/lib/i18n"
 import { ROOT_PROBLEM_KEY, ROOT_WARNING_KEY } from "@/features/sync/lib/syncErrors.logic"
 import { pathBasename } from "@/features/sync/lib/syncStatus.logic"
 
-// The steps before the pair exists; once addPair answered the dialog shows the review card instead.
+// The steps before the check of the directory; once preparePair answered the dialog shows what it found instead.
 export type AddPairStep = "local" | "remote" | "mode" | "name"
 
 export const ADD_PAIR_STEPS: readonly AddPairStep[] = ["local", "remote", "mode", "name"]
@@ -88,13 +88,37 @@ export function previousStep(step: AddPairStep, steps: readonly AddPairStep[] = 
 	return index > 0 ? (steps[index - 1] ?? null) : null
 }
 
-// The new pair as addPair takes it; null until every step is filled in.
+// The new pair as preparePair takes it; null until every step is filled in.
 export function addPairRequest(form: AddPairForm): DesktopSyncNewPair | null {
 	if (form.local === null || form.remote === null || form.name.trim().length === 0) {
 		return null
 	}
 
 	return { localRootId: form.local.id, remoteRoot: form.remote, mode: form.mode, name: form.name.trim() }
+}
+
+const LOCAL_ERRORS: ReadonlySet<DesktopSyncErrorCode> = new Set([
+	"rootExpired",
+	"rootRefused",
+	"localRootMissing",
+	"localRootUnsupported",
+	"localRootChanged",
+	"localRootInUse",
+	"localRootNested",
+	"localRootContains"
+])
+
+const REMOTE_ERRORS: ReadonlySet<DesktopSyncErrorCode> = new Set([
+	"remoteRootMissing",
+	"remoteRootInUse",
+	"remoteRootNested",
+	"remoteRootContains"
+])
+
+// The step an error of the check or the start is fixed at: where another directory is chosen, or the last one, to try
+// again.
+export function errorStep(code: DesktopSyncErrorCode): AddPairStep {
+	return LOCAL_ERRORS.has(code) ? "local" : REMOTE_ERRORS.has(code) ? "remote" : "name"
 }
 
 // A newly chosen local directory names the pair unless the user already typed a name of their own.

@@ -13,6 +13,7 @@ import type {
 	JsFileDownloadCallback,
 	JsFileUploadCallback,
 	JsRcloneDaemon,
+	JsSyncPairPreparation,
 	JsSyncPlan,
 	ManagedFuture,
 	NormalDirsAndFiles,
@@ -25,10 +26,14 @@ import type {
 	SyncConflictPage,
 	SyncConflictResolved,
 	SyncPairInfo,
+	SyncPairParams,
+	SyncPairPrepareCallback,
+	SyncPairSurvey,
 	SyncPassEvent,
 	SyncPassReport,
 	SyncPlanSummary,
 	SyncRefusal,
+	SyncSurveyLoop,
 	UnsyncablePath
 } from "@filen/sdk-rs"
 import type { DesktopSpeed } from "@filen/shared/desktop"
@@ -114,6 +119,10 @@ export const fakeSdk = {
 	FilenSdkError: {
 		hasInner: (error: unknown) => error instanceof FakeThrown,
 		getInner: (error: FakeThrown) => error.inner
+	},
+	// Through a call: the class is declared below.
+	get ManagedAbortController() {
+		return FakeManagedAbortController
 	},
 	defaultSyncIgnorePatterns: () => [".DS_Store"],
 	init: () => undefined
@@ -309,12 +318,57 @@ export function fakePlan(actions: PlannedAction[], summary: Partial<SyncPlanSumm
 	return { plan, handle: plan as unknown as JsSyncPlan }
 }
 
+export function fakePreparation(survey: Partial<SyncPairSurvey> = {}, loops: SyncSurveyLoop[] = []) {
+	const preparation = {
+		summary: (): SyncPairSurvey => ({
+			localRoot: "/Users/u/Documents",
+			remoteRoot: REMOTE_ROOT,
+			mode: fakeSdk.SyncMode.TwoWay,
+			remoteRootCheck: { tag: "Exists" },
+			token: "secret",
+			complete: true,
+			dirs: 0n,
+			files: 0n,
+			bytes: 0n,
+			symlinksToFiles: 0n,
+			symlinksToDirs: 0n,
+			outsideDirs: 0n,
+			aliasedInside: 0n,
+			aliasedOutside: 0n,
+			loops: BigInt(loops.length),
+			unreadable: 0n,
+			ignored: 0n,
+			ignoredByDefaults: 0n,
+			collisions: 0n,
+			invalidNames: 0n,
+			otherDeviceDirs: 0n,
+			ruleErrors: 0n,
+			...survey
+		}),
+		loops: vi.fn((offset: bigint, limit: bigint) => loops.slice(Number(offset), Number(offset + limit))),
+		unreadable: () => [],
+		collisions: () => [],
+		outsideDirs: () => [],
+		invalidNames: () => [],
+		release: vi.fn()
+	}
+
+	return { preparation, handle: preparation as unknown as JsSyncPairPreparation }
+}
+
 // An engine whose pairs live in memory; every call resolves unless a test replaces it.
 export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
 	const state = { pairs }
 	const engine = {
 		listPairs: vi.fn(() => Promise.resolve(state.pairs.map(pair => ({ ...pair })))),
-		addPair: vi.fn(() => Promise.resolve(2n)),
+		preparePair: vi.fn(
+			(
+				_params: SyncPairParams,
+				_callback: SyncPairPrepareCallback | undefined,
+				_future: ManagedFuture
+			): Promise<JsSyncPairPreparation> => Promise.resolve(fakePreparation().handle)
+		),
+		confirmPair: vi.fn((_token: string) => Promise.resolve(2n)),
 		removePair: vi.fn(() => Promise.resolve()),
 		pausePair: vi.fn((id: bigint) => {
 			state.pairs = state.pairs.map(pair => (pair.id === id ? { ...pair, paused: true } : pair))
