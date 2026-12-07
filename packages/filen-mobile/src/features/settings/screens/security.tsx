@@ -103,14 +103,10 @@ function Security() {
 										}
 
 										const changePasswordResult = await runWithLoading(async () => {
-											const { authedSdkClient } = await auth.getSdkClients()
-
-											await authedSdkClient.changePassword({
+											await auth.changePassword({
 												currentPassword,
 												newPassword
 											})
-
-											await auth.saveStringifiedClientToSecureStorage(await authedSdkClient.toStringified())
 										})
 
 										if (!changePasswordResult.success) {

@@ -53,6 +53,7 @@ vi.mock("@filen/sdk-rs", () => ({
 		fromConfig: mockFromConfig
 	},
 	FilenSdkError: class FilenSdkError extends Error {},
+	ErrorKind: { Unauthenticated: 7, Io: 1 },
 	LogLevel: { Info: "Info", Debug: "Debug", Warn: "Warn", Error: "Error", Trace: "Trace" }
 }))
 
@@ -64,7 +65,12 @@ vi.mock("@/lib/reachability", () => ({
 }))
 
 vi.mock("@/lib/sdkErrors", () => ({
-	classifyReachabilityProbeError: mockClassifyProbeError
+	classifyReachabilityProbeError: mockClassifyProbeError,
+	unwrapSdkError: (e: unknown) => {
+		const kind = (e as { sdkKind?: number } | null)?.sdkKind
+
+		return kind === undefined ? null : { kind: () => kind }
+	}
 }))
 
 vi.mock("@/lib/secureStore", () => ({
@@ -190,7 +196,9 @@ vi.mock("@/features/settings/fileProvider", () => ({
 	default: {
 		disable: vi.fn(async () => {
 			callLog.push("fileProvider.disable")
-		})
+		}),
+		enabled: vi.fn(async () => false),
+		enable: vi.fn(async () => ({ freshlyRegistered: false }))
 	}
 }))
 
@@ -1448,5 +1456,186 @@ describe("auth.reconnectSocket", () => {
 		auth.reconnectSocket()
 
 		expect(client.reconnectSocket).not.toHaveBeenCalled()
+	})
+})
+
+describe("auth.changePassword", () => {
+	function liveClient(opts: { change: () => Promise<void>; apiKeyAfter: () => string }) {
+		const client = {
+			changePassword: vi.fn(opts.change),
+			toStringified: vi.fn(async () => ({ apiKey: opts.apiKeyAfter(), email: "user@example.com" }))
+		}
+
+		authInternals().authedClient = client
+		authInternals().unauthedClient = {}
+		authInternals().lastStringifiedClient = { apiKey: "old-key", email: "user@example.com" }
+
+		return client
+	}
+
+	beforeEach(async () => {
+		resetAuthClients()
+
+		const fp = await import("@/features/settings/fileProvider")
+
+		vi.mocked(fp.default.enabled).mockReset().mockResolvedValue(false)
+		vi.mocked(fp.default.enable).mockReset().mockResolvedValue({ freshlyRegistered: false })
+	})
+
+	it("persists the rotated key, so a relaunch builds the client from it", async () => {
+		let apiKey = "old-key"
+
+		liveClient({
+			change: async () => {
+				apiKey = "new-key"
+			},
+			apiKeyAfter: () => apiKey
+		})
+
+		await auth.changePassword({ currentPassword: "a", newPassword: "b" })
+
+		const saved = vi.mocked(secureStore.set).mock.calls.at(-1)
+
+		expect(saved?.[0]).toBe(auth.stringifiedClientStorageKey)
+		expect((saved?.[1] as { apiKey: string }).apiKey).toBe("new-key")
+		expect((authInternals().lastStringifiedClient as { apiKey: string }).apiKey).toBe("new-key")
+	})
+
+	it("persists the rotated key even when the SDK's last request fails after swapping it in", async () => {
+		let apiKey = "old-key"
+
+		liveClient({
+			change: async () => {
+				apiKey = "new-key"
+
+				throw new Error("key pair update failed")
+			},
+			apiKeyAfter: () => apiKey
+		})
+
+		await expect(auth.changePassword({ currentPassword: "a", newPassword: "b" })).rejects.toThrow("key pair update failed")
+
+		expect((vi.mocked(secureStore.set).mock.calls.at(-1)?.[1] as { apiKey: string }).apiKey).toBe("new-key")
+	})
+
+	it("writes nothing when the change fails before the key changed", async () => {
+		liveClient({
+			change: async () => {
+				throw new Error("wrong password")
+			},
+			apiKeyAfter: () => "old-key"
+		})
+
+		const writes = vi.mocked(secureStore.set).mock.calls.length
+
+		await expect(auth.changePassword({ currentPassword: "a", newPassword: "b" })).rejects.toThrow("wrong password")
+
+		expect(vi.mocked(secureStore.set).mock.calls.length).toBe(writes)
+	})
+
+	it("refreshes the file provider's copy of the key when it is enabled", async () => {
+		const fp = await import("@/features/settings/fileProvider")
+
+		vi.mocked(fp.default.enabled).mockResolvedValue(true)
+
+		let apiKey = "old-key"
+
+		liveClient({
+			change: async () => {
+				apiKey = "new-key"
+			},
+			apiKeyAfter: () => apiKey
+		})
+
+		await auth.changePassword({ currentPassword: "a", newPassword: "b" })
+
+		expect(fp.default.enable).toHaveBeenCalledOnce()
+	})
+
+	it("reports its own change while in flight and for a grace period after", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		try {
+			vi.setSystemTime(Date.now() + 10 * 60_000)
+
+			expect(auth.isOwnPasswordChangeRecent()).toBe(false)
+
+			let finish = () => {}
+			let apiKey = "old-key"
+
+			liveClient({
+				change: () =>
+					new Promise<void>(resolve => {
+						finish = () => {
+							apiKey = "new-key"
+							resolve()
+						}
+					}),
+				apiKeyAfter: () => apiKey
+			})
+
+			const change = auth.changePassword({ currentPassword: "a", newPassword: "b" })
+
+			await vi.waitFor(() => expect(auth.isOwnPasswordChangeRecent()).toBe(true))
+
+			finish()
+			await change
+
+			expect(auth.isOwnPasswordChangeRecent()).toBe(true)
+
+			vi.setSystemTime(Date.now() + 60_000)
+
+			expect(auth.isOwnPasswordChangeRecent()).toBe(false)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+})
+
+describe("auth.probeSession", () => {
+	beforeEach(() => {
+		resetAuthClients()
+	})
+
+	function withProbe(result: () => Promise<bigint>) {
+		const getAllChatsUnreadCount = vi.fn(result)
+
+		authInternals().authedClient = { getAllChatsUnreadCount }
+
+		return getAllChatsUnreadCount
+	}
+
+	it("is valid when the authenticated read succeeds", async () => {
+		const probe = withProbe(async () => 0n)
+
+		expect(await auth.probeSession()).toBe("valid")
+		expect(probe).toHaveBeenCalledOnce()
+	})
+
+	it("is ended on Unauthenticated", async () => {
+		withProbe(async () => {
+			throw Object.assign(new Error("API key not valid"), { sdkKind: 7 })
+		})
+
+		expect(await auth.probeSession()).toBe("ended")
+	})
+
+	it("is unknown on a network error", async () => {
+		withProbe(async () => {
+			throw Object.assign(new Error("connect failed"), { sdkKind: 1 })
+		})
+
+		expect(await auth.probeSession()).toBe("unknown")
+	})
+
+	it("is unknown with no client or while signing out, and sends nothing", async () => {
+		expect(await auth.probeSession()).toBe("unknown")
+
+		const probe = withProbe(async () => 0n)
+
+		authInternals().logoutPromise = new Promise(() => {})
+
+		expect(await auth.probeSession()).toBe("unknown")
+		expect(probe).not.toHaveBeenCalled()
 	})
 })

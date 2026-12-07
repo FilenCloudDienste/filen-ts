@@ -3,7 +3,9 @@ import {
 	type StringifiedClient,
 	UnauthJsClient,
 	type UnauthJsClientInterface,
-	type JsClientConfig
+	type JsClientConfig,
+	type ChangePasswordParams,
+	ErrorKind
 } from "@filen/sdk-rs"
 import {
 	getResolvedTransferConfig,
@@ -45,12 +47,17 @@ import { reloadAppAsync } from "expo"
 import { isEqual } from "es-toolkit"
 import { initTls } from "@/modules/filen-net"
 import reachability, { type ProbeOutcome } from "@/lib/reachability"
-import { classifyReachabilityProbeError } from "@/lib/sdkErrors"
+import { classifyReachabilityProbeError, unwrapSdkError } from "@/lib/sdkErrors"
 
 const RELOAD_RETRY_DELAY = 1000
 const RELOAD_MAX_ATTEMPTS = 5
 // How long sign-out waits for running copies to hand back their reports.
 const COPY_SETTLE_WAIT_MS = 6000
+// After an in-app password change settles, its own PasswordChanged socket events are still arriving.
+const PASSWORD_CHANGE_GRACE_MS = 15_000
+const SESSION_PROBE_TIMEOUT_MS = 15_000
+
+export type SessionProbeOutcome = "valid" | "ended" | "unknown"
 
 class Auth {
 	private authedClient: JsClientInterface | null = null
@@ -61,6 +68,8 @@ class Auth {
 	// down (logout), so the next setSdkClients always reconstructs.
 	private lastStringifiedClient: StringifiedClient | null = null
 	private logoutPromise: Promise<void> | null = null
+	private passwordChangesInFlight = 0
+	private passwordChangeSettledAt = 0
 	private clientsReadyResolve: (() => void) | null = null
 	private clientsReady: Promise<void> = new Promise(resolve => {
 		this.clientsReadyResolve = resolve
@@ -367,6 +376,90 @@ class Auth {
 		// live client was already mutated in place by changePassword, so no rebuild is warranted.
 		// Set after the write so a failed persist doesn't desync the fingerprint from disk.
 		this.lastStringifiedClient = payload
+	}
+
+	/**
+	 * Changes the password on the live client and persists the rotated credentials. The SDK swaps in the
+	 * new API key before its last request (the key pair update), so the live client is persisted even when
+	 * that request fails: the old key is revoked by then.
+	 */
+	public async changePassword(params: ChangePasswordParams): Promise<void> {
+		const { authedSdkClient } = await this.getSdkClients()
+
+		this.passwordChangesInFlight++
+
+		try {
+			let changeError: unknown = null
+
+			try {
+				await authedSdkClient.changePassword(params)
+			} catch (e) {
+				changeError = e
+			}
+
+			const next = await authedSdkClient.toStringified()
+
+			if (changeError === null || next.apiKey !== this.lastStringifiedClient?.apiKey) {
+				try {
+					await this.saveStringifiedClientToSecureStorage(next)
+				} catch (e) {
+					logger.error("auth", "failed to persist credentials after password change", { err: e })
+
+					throw changeError ?? e
+				}
+
+				await this.refreshFileProviderCredentials()
+			}
+
+			if (changeError !== null) {
+				throw changeError
+			}
+		} finally {
+			this.passwordChangesInFlight--
+			this.passwordChangeSettledAt = Date.now()
+		}
+	}
+
+	// The File/Documents Provider holds its own copy of the API key, revoked by a password change.
+	private async refreshFileProviderCredentials(): Promise<void> {
+		try {
+			if (await fileProvider.enabled()) {
+				await fileProvider.enable()
+			}
+		} catch (e) {
+			logger.error("auth", "file provider credential refresh after password change failed", { err: e })
+		}
+	}
+
+	// True while a password change made in this app is running, and briefly after: its own PasswordChanged
+	// socket events (sent to the old and the new key) must not end the session.
+	public isOwnPasswordChangeRecent(): boolean {
+		return this.passwordChangesInFlight > 0 || Date.now() - this.passwordChangeSettledAt < PASSWORD_CHANGE_GRACE_MS
+	}
+
+	/**
+	 * One cheap authenticated read (a single request, nothing to decrypt) telling whether the server still
+	 * accepts this session's API key. "unknown" when it could not tell: offline, timed out, signing out.
+	 */
+	public async probeSession(): Promise<SessionProbeOutcome> {
+		const client = this.authedClient
+
+		if (this.logoutPromise || !client) {
+			return "unknown"
+		}
+
+		const controller = new AbortController()
+		const timeout = setTimeout(() => controller.abort(), SESSION_PROBE_TIMEOUT_MS)
+
+		try {
+			await client.getAllChatsUnreadCount({ signal: controller.signal })
+
+			return "valid"
+		} catch (e) {
+			return unwrapSdkError(e)?.kind() === ErrorKind.Unauthenticated ? "ended" : "unknown"
+		} finally {
+			clearTimeout(timeout)
+		}
 	}
 
 	public async login(...params: Parameters<UnauthJsClientInterface["login"]>): Promise<JsClientInterface> {

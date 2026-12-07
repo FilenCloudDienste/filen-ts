@@ -21,7 +21,12 @@ const h = vi.hoisted(() => {
 			isSocketConnected: vi.fn(() => true)
 		},
 		appStateHandlers: [] as ((state: string) => void)[],
-		handleDriveEvent: vi.fn(async () => undefined)
+		handleDriveEvent: vi.fn(async () => undefined),
+		auth: {
+			logout: vi.fn(async () => undefined),
+			probeSession: vi.fn(async (): Promise<"valid" | "ended" | "unknown"> => "valid"),
+			isOwnPasswordChangeRecent: vi.fn(() => false)
+		}
 	}
 })
 
@@ -58,7 +63,7 @@ vi.mock("@filen/sdk-rs", () => ({
 	ListenerHandle: class {}
 }))
 vi.mock("@/lib/auth", () => ({
-	default: { logout: vi.fn() },
+	default: h.auth,
 	useSdkClients: () => ({ authedSdkClient: h.client })
 }))
 vi.mock("@/features/chats/store/useChats.store", () => ({ default: { getState: () => ({ setTyping: vi.fn() }) } }))
@@ -69,7 +74,7 @@ vi.mock("@/features/drive/socketHandlers", () => ({ handleDriveEvent: h.handleDr
 vi.mock("@/features/contacts/socketHandlers", () => ({ handleContactEvent: vi.fn() }))
 vi.mock("@/queries/socketSession", () => ({ noteSocketDataEvent: vi.fn() }))
 
-import Socket from "@/components/shell/socket"
+import Socket, { onPasswordChanged } from "@/components/shell/socket"
 import events from "@/lib/events"
 import useSocketStore from "@/stores/useSocket.store"
 import alerts from "@/lib/alerts"
@@ -87,16 +92,26 @@ async function mountRegistered(): Promise<Listener> {
 	return h.client.addEventListener.mock.calls[0]?.[0] as Listener
 }
 
+let testClock = Date.now()
+
 beforeEach(() => {
+	vi.useFakeTimers({ toFake: ["Date"] })
 	h.handle.uniffiDestroy.mockClear()
 	h.client.addEventListener.mockReset().mockResolvedValue(h.handle)
 	h.handleDriveEvent.mockClear()
 	h.appStateHandlers.length = 0
 	useSocketStore.setState({ state: "disconnected" })
+	h.auth.logout.mockClear()
+	h.auth.probeSession.mockReset().mockResolvedValue("valid")
+	h.auth.isOwnPasswordChangeRecent.mockReset().mockReturnValue(false)
+	// Each test past the "valid" reuse window of the previous one.
+	testClock += 60_000
+	vi.setSystemTime(testClock)
 })
 
 afterEach(() => {
 	cleanup()
+	vi.useRealTimers()
 })
 
 describe("the shell socket at logout", () => {
@@ -167,5 +182,96 @@ describe("the shell socket's lock announcements", () => {
 
 		expect(vi.mocked(alerts.error).mock.calls.length).toBe(errorCalls)
 		expect(h.handleDriveEvent).not.toHaveBeenCalled()
+	})
+})
+
+describe("the shell socket's PasswordChanged event", () => {
+	const passwordChanged = { tag: "General", inner: [{ inner: { tag: "PasswordChanged" } }] } as unknown as SocketEvent
+
+	const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+
+	it("is ignored during or just after a password change in this app", async () => {
+		const listener = await mountRegistered()
+
+		h.auth.isOwnPasswordChangeRecent.mockReturnValue(true)
+
+		listener.onEvent(passwordChanged)
+		listener.onEvent(passwordChanged)
+		await flush()
+
+		expect(h.auth.probeSession).not.toHaveBeenCalled()
+		expect(h.auth.logout).not.toHaveBeenCalled()
+	})
+
+	it("keeps the session when the probe succeeds", async () => {
+		const listener = await mountRegistered()
+
+		listener.onEvent(passwordChanged)
+		await flush()
+
+		expect(h.auth.probeSession).toHaveBeenCalledOnce()
+		expect(h.auth.logout).not.toHaveBeenCalled()
+	})
+
+	it("signs out exactly once when the probe finds the session revoked", async () => {
+		const listener = await mountRegistered()
+
+		h.auth.probeSession.mockResolvedValue("ended")
+
+		listener.onEvent(passwordChanged)
+		listener.onEvent(passwordChanged)
+
+		await waitFor(() => expect(h.auth.logout).toHaveBeenCalledOnce())
+		await flush()
+
+		expect(h.auth.probeSession).toHaveBeenCalledOnce()
+		expect(h.auth.logout).toHaveBeenCalledOnce()
+	})
+
+	it("keeps the session when the probe cannot tell (network error, offline)", async () => {
+		const listener = await mountRegistered()
+
+		h.auth.probeSession.mockResolvedValue("unknown")
+
+		listener.onEvent(passwordChanged)
+		await flush()
+
+		expect(h.auth.probeSession).toHaveBeenCalledOnce()
+		expect(h.auth.logout).not.toHaveBeenCalled()
+	})
+
+	it("does not sign out when an own change started while the probe was out", async () => {
+		h.auth.probeSession.mockImplementation(async () => {
+			h.auth.isOwnPasswordChangeRecent.mockReturnValue(true)
+
+			return "ended"
+		})
+
+		await onPasswordChanged()
+
+		expect(h.auth.logout).not.toHaveBeenCalled()
+	})
+
+	it("runs one probe for the two events of one change (old key + new key)", async () => {
+		let settle: (outcome: "valid") => void = () => {}
+
+		h.auth.probeSession.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					settle = resolve
+				})
+		)
+
+		const first = onPasswordChanged()
+		const second = onPasswordChanged()
+
+		settle("valid")
+		await Promise.all([first, second])
+
+		// The second event can also land after the first probe settled.
+		await onPasswordChanged()
+
+		expect(h.auth.probeSession).toHaveBeenCalledOnce()
+		expect(h.auth.logout).not.toHaveBeenCalled()
 	})
 })

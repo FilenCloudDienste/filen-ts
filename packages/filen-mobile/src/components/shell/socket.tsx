@@ -63,6 +63,66 @@ export function isSocketDataEvent(event: SocketEvent): boolean {
 	}
 }
 
+// After a "valid" probe, the same change's second event (old key + new key) needs no probe of its own.
+const PASSWORD_CHANGED_VALID_REUSE_MS = 10_000
+
+let passwordChangedCheck: Promise<void> | null = null
+let passwordChangedValidAt = 0
+
+async function checkSessionAfterPasswordChanged(): Promise<void> {
+	const outcome = await auth.probeSession()
+
+	if (outcome === "valid") {
+		passwordChangedValidAt = Date.now()
+
+		logger.info("socket", "PasswordChanged: session still valid")
+
+		return
+	}
+
+	if (outcome === "unknown") {
+		// Offline or timed out: the next request's Unauthenticated (the query cache) signs out if revoked.
+		logger.warn("socket", "PasswordChanged: session check inconclusive, staying signed in")
+
+		return
+	}
+
+	// A change in this app may have started while the probe was out.
+	if (auth.isOwnPasswordChangeRecent()) {
+		logger.info("socket", "PasswordChanged: own password change in progress, ignored")
+
+		return
+	}
+
+	logger.warn("socket", "PasswordChanged: session revoked by a password change elsewhere, signing out")
+
+	await auth.logout()
+}
+
+// The server revokes the old key and tells both keys before the changing device gets the new one, so an
+// event is no proof this session ended: an own change is ignored, anything else is checked once.
+export function onPasswordChanged(): Promise<void> {
+	if (auth.isOwnPasswordChangeRecent()) {
+		logger.info("socket", "PasswordChanged: own password change, ignored")
+
+		return Promise.resolve()
+	}
+
+	if (passwordChangedCheck) {
+		return passwordChangedCheck
+	}
+
+	if (Date.now() - passwordChangedValidAt < PASSWORD_CHANGED_VALID_REUSE_MS) {
+		return Promise.resolve()
+	}
+
+	passwordChangedCheck = checkSessionAfterPasswordChanged().finally(() => {
+		passwordChangedCheck = null
+	})
+
+	return passwordChangedCheck
+}
+
 async function onEvent(event: SocketEvent) {
 	if (isSocketDataEvent(event)) {
 		noteSocketDataEvent()
@@ -100,7 +160,7 @@ async function onEvent(event: SocketEvent) {
 
 				switch (eventInner.inner.tag) {
 					case GeneralEvent_Tags.PasswordChanged: {
-						auth.logout().catch(e => logger.error("socket", "logout after PasswordChanged failed", { error: e }))
+						onPasswordChanged().catch(e => logger.error("socket", "PasswordChanged session check failed", { error: e }))
 
 						break
 					}
