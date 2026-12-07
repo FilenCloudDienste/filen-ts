@@ -8,8 +8,8 @@ import init, {
 	type StringifiedClient
 } from "@filen/sdk-rs"
 import { runEffect, runTimeout, type Result } from "@filen/shared"
-import { asErrorDTO } from "@/lib/sdk/errors"
-import { log } from "@/lib/log"
+import { asErrorDTO, errorLogText } from "@/lib/sdk/errors"
+import { consoleOnly, log } from "@/lib/log"
 
 // What the workers that run the full SDK (sdk.worker.ts, thumbnail.worker.ts) share: the runtime start, a session
 // rebuilt from its StringifiedClient, the thumbnail DTO, and the Comlink surface that throws ErrorDTOs.
@@ -99,10 +99,11 @@ export function exposeWithErrorDTOs(api: object, label: string, expectedFailures
 						const dto = asErrorDTO(e)
 						// The method, so a failure the caller swallows still says which call it was. A cancel is the
 						// caller's own doing (a scrolled-away thumbnail, a stopped transfer), not a failure.
+						// The ring gets the redacted text (errorLogText), which keeps the cause; the console gets the error itself.
 						if (expectedFailures.has(p)) {
-							log.debug(label, String(p), e)
+							log.debug(label, String(p), errorLogText(dto), consoleOnly(e))
 						} else if (dto.kind !== "Cancelled") {
-							log.error(label, String(p), e)
+							log.error(label, String(p), errorLogText(dto), consoleOnly(e))
 						}
 						// eslint-disable-next-line @typescript-eslint/only-throw-error -- deliberate: Comlink structured-clones a plain thrown object intact; an Error subclass would lose the DTO's custom fields to Comlink's lossy Error serializer.
 						throw dto

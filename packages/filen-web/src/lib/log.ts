@@ -27,14 +27,42 @@ function safeInspect(v: unknown): string {
 	}
 }
 
+// A value for the console only (an error, with its stack in devtools), kept out of the ring a user exports.
+class ConsoleOnly {
+	readonly value: unknown
+
+	constructor(value: unknown) {
+		this.value = value
+	}
+}
+
+export function consoleOnly(value: unknown): unknown {
+	return new ConsoleOnly(value)
+}
+
 function push(level: LogLevel, scope: string, args: unknown[]): void {
-	ring.push({ t: Date.now(), level, scope, msg: args.map(a => (typeof a === "string" ? a : safeInspect(a))).join(" ") })
+	const parts: string[] = []
+	let consoleArgs = args
+
+	for (const [index, a] of args.entries()) {
+		if (a instanceof ConsoleOnly) {
+			if (consoleArgs === args) {
+				consoleArgs = args.slice()
+			}
+
+			consoleArgs[index] = a.value
+		} else {
+			parts.push(typeof a === "string" ? a : safeInspect(a))
+		}
+	}
+
+	ring.push({ t: Date.now(), level, scope, msg: parts.join(" ") })
 
 	if (ring.length > LOG_RING_MAX) {
 		ring.shift()
 	}
 
-	console[level](`[${scope}]`, ...args)
+	console[level](`[${scope}]`, ...consoleArgs)
 }
 
 export const log = {

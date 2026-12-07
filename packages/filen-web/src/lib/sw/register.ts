@@ -257,6 +257,8 @@ export function applyUpdate(): void {
 // The protocol version of the worker controlling this page, which answers `/__sw/version` itself (no
 // network), asked once per controller. Null when nothing controls the page or the answer is unreadable.
 let versionQuery: { controller: ServiceWorker; version: Promise<number | null> } | null = null
+// The last answer, by the controller that gave it, read without asking (knownControllerProtocolVersion).
+let versionAnswer: { controller: ServiceWorker; version: number } | null = null
 
 export function controllerProtocolVersion(): Promise<number | null> {
 	const controller = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
@@ -271,13 +273,22 @@ export function controllerProtocolVersion(): Promise<number | null> {
 		versionQuery = query
 		// Only an answer is kept: a failed ask is asked again next time.
 		void query.version.then(version => {
-			if (version === null && versionQuery === query) {
+			if (version !== null) {
+				versionAnswer = { controller, version }
+			} else if (versionQuery === query) {
 				versionQuery = null
 			}
 		})
 	}
 
 	return versionQuery.version
+}
+
+// The controlling worker's protocol version as already answered, never asking: undefined when not known.
+export function knownControllerProtocolVersion(): number | undefined {
+	const controller = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
+
+	return controller !== null && versionAnswer?.controller === controller ? versionAnswer.version : undefined
 }
 
 // Whether the controlling worker speaks this page's protocol (it may be older: an update waits for the user).

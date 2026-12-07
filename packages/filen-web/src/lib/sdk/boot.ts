@@ -104,12 +104,7 @@ async function finishPendingSignOut(): Promise<boolean> {
 
 // A preference that can't be read applies its own default without dropping the other's, never wasm's
 // built-in values: those match no preset (its transfer knobs sit far below the default one).
-function readClientConfig<P>(
-	name: string,
-	read: () => Promise<P>,
-	build: (prefs: P) => JsClientConfig,
-	fallback: P
-): Promise<JsClientConfig> {
+function readClientConfig<P, R = JsClientConfig>(name: string, read: () => Promise<P>, build: (prefs: P) => R, fallback: P): Promise<R> {
 	return read().then(build, (e: unknown) => {
 		log.warn("boot", `failed to read ${name} config; using defaults`, e)
 
@@ -284,12 +279,17 @@ export async function bootSdk(): Promise<void> {
 		// the worker on wasm's own defaults.
 		try {
 			const [transfer, archive] = await Promise.all([
-				readClientConfig("transfer", getTransferPreferences, buildJsClientConfig, DEFAULT_TRANSFER_PREFERENCES),
+				readClientConfig(
+					"transfer",
+					getTransferPreferences,
+					prefs => ({ config: buildJsClientConfig(prefs), preset: prefs.preset }),
+					DEFAULT_TRANSFER_PREFERENCES
+				),
 				readClientConfig("archive", getArchivePreferences, buildArchiveClientConfig, DEFAULT_ARCHIVE_PREFERENCES)
 			])
 
-			rememberAppliedTransferConfig(transfer)
-			await sdkApi.setClientConfig({ ...transfer, ...archive })
+			rememberAppliedTransferConfig(transfer.config, transfer.preset)
+			await sdkApi.setClientConfig({ ...transfer.config, ...archive })
 		} catch (e) {
 			log.warn("boot", "failed to apply client config; using defaults", e)
 		}

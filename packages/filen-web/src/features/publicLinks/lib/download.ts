@@ -2,7 +2,8 @@ import * as Comlink from "comlink"
 import { refuseOffline } from "@/lib/refuseOffline"
 import type { AnyFile, AnyLinkedDirWithContext, DirPublicLink, NonRootLinkedItem } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
-import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
+import { asErrorDTO, errorLogText, type ErrorDTO } from "@/lib/sdk/errors"
+import { log } from "@/lib/log"
 import { pipeWorkerToSink } from "@/lib/pipeWorkerToSink"
 import {
 	canStreamToSw,
@@ -39,6 +40,30 @@ export type AnonDownloadOutcome =
 	| { status: "too-large" }
 	| { status: "error"; dto: ErrorDTO }
 
+// One line per failed download (a cancel is not a failure); never the link or its key.
+function logFailure(what: string, startedAt: number, dto: ErrorDTO): void {
+	if (dto.kind !== "Cancelled") {
+		log.warn("public-link", `download failed what=${what} ms=${String(Date.now() - startedAt)} err=${errorLogText(dto)}`)
+	}
+}
+
+function failureOutcome(what: string, startedAt: number, error: unknown): AnonDownloadOutcome {
+	const dto = asErrorDTO(error)
+
+	logFailure(what, startedAt, dto)
+
+	return dto.kind === "Cancelled" ? { status: "cancelled" } : { status: "error", dto }
+}
+
+// A picker that failed other than by its dismissal is an error, whatever it names.
+function pickerFailure(startedAt: number, error: unknown): AnonDownloadOutcome {
+	const dto = asErrorDTO(error)
+
+	logFailure("picker", startedAt, dto)
+
+	return { status: "error", dto }
+}
+
 // Picks an FSA file off the calling user gesture. MUST be the first awaited call in a handler
 // (showSaveFilePicker has to run synchronously off the gesture) — callers invoke the start* functions
 // directly from the click handler, and this is their first step. Returns null when the user dismisses
@@ -73,6 +98,7 @@ export async function startAnonFileDownload(args: {
 	onProgress: AnonDownloadProgress
 }): Promise<AnonDownloadOutcome> {
 	const { file, name, size, linkScope, onProgress } = args
+	const startedAt = Date.now()
 	const scope = previewCacheScope("anon", linkScope)
 
 	// Offline, only a file the preview holds whole can still save (from those bytes).
@@ -88,7 +114,7 @@ export async function startAnonFileDownload(args: {
 		try {
 			target = await pickFsaFile(name)
 		} catch (e) {
-			return { status: "error", dto: asErrorDTO(e) }
+			return pickerFailure(startedAt, e)
 		}
 
 		if (target === null) {
@@ -153,9 +179,7 @@ export async function startAnonFileDownload(args: {
 			await discardPickedFile(target)
 		}
 
-		const dto = asErrorDTO(e)
-
-		return dto.kind === "Cancelled" ? { status: "cancelled" } : { status: "error", dto }
+		return failureOutcome(`file size=${String(size)}`, startedAt, e)
 	}
 
 	return { status: "success" }
@@ -211,6 +235,7 @@ async function startAnonZipDownload(
 	produce: ZipProducer
 ): Promise<AnonDownloadOutcome> {
 	const transferId = crypto.randomUUID()
+	const startedAt = Date.now()
 
 	let target: FsaSaveTarget | null = null
 	let sink: CollectingSink | null = null
@@ -219,7 +244,7 @@ async function startAnonZipDownload(
 		try {
 			target = await pickFsaFile(fileName)
 		} catch (e) {
-			return { status: "error", dto: asErrorDTO(e) }
+			return pickerFailure(startedAt, e)
 		}
 
 		if (target === null) {
@@ -261,9 +286,7 @@ async function startAnonZipDownload(
 			return { status: "too-large" }
 		}
 
-		const dto = asErrorDTO(e)
-
-		return dto.kind === "Cancelled" ? { status: "cancelled" } : { status: "error", dto }
+		return failureOutcome("zip", startedAt, e)
 	}
 
 	return { status: "success" }

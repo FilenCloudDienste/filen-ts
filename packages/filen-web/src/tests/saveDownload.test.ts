@@ -265,7 +265,7 @@ describe("saveDownload — sw branch (no FSA)", () => {
 		const { rememberAppliedTransferConfig } = await import("@/features/settings/lib/transferConfig")
 		const applied = buildJsClientConfig({ preset: "maximum" })
 
-		rememberAppliedTransferConfig(applied)
+		rememberAppliedTransferConfig(applied, "maximum")
 		await saveDownload("report.pdf")
 
 		expect(sw.calls[0]?.payload["config"]).toEqual(applied)
@@ -349,6 +349,26 @@ describe("saveDownload — sw branch (no FSA)", () => {
 		shouldFail = false
 		await expect(saveDownload("a.txt")).resolves.toMatchObject({ kind: "sw" })
 		expect(toStringified).toHaveBeenCalledTimes(2) // first attempt failed, memo cleared, second retried
+	})
+
+	it("logs a failed handoff once, however many downloads waited on it", async () => {
+		stubWindow()
+		stubServiceWorkerReady(fakeServiceWorker(type => (type === SW_MSG_INIT_CLIENT ? { ok: false, error: "boom" } : { ok: true })))
+
+		const { saveDownload } = await freshModule()
+		const { log } = await import("@/lib/log")
+
+		vi.mocked(log.warn).mockClear()
+
+		await Promise.all([expect(saveDownload("a.txt")).rejects.toThrow("boom"), expect(saveDownload("b.txt")).rejects.toThrow("boom")])
+		await vi.waitFor(() => {
+			expect(vi.mocked(log.warn).mock.calls.filter(call => call[0] === "sw-download")).toHaveLength(1)
+		})
+		await new Promise(resolve => setTimeout(resolve, 10))
+
+		const lines = vi.mocked(log.warn).mock.calls.filter(call => call[0] === "sw-download")
+
+		expect(lines).toEqual([["sw-download", expect.stringMatching(/^failed what=handoff .* err=DownloadWorkerUnavailable: boom$/u)]])
 	})
 
 	it("rejects when no service worker is active yet", async () => {

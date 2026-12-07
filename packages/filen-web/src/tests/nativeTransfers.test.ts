@@ -79,6 +79,7 @@ import { downloadItemOf, errorDtoOf, uploadParentOf } from "@/features/transfers
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { mockSharedFile, mockSharedRootDir } from "@/tests/fixtures/sdk"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { log } from "@/lib/log"
 
 const ROOT = testUuid("root")
 const PARENT = testUuid("parent")
@@ -261,6 +262,31 @@ describe("native transfers feed", () => {
 		expect(rows()).toHaveLength(1)
 		expect(rows()[0]).toMatchObject({ id: testUuid("b"), status: "error", error: { message: "The disk is full." } })
 		expect(toastError).toHaveBeenCalledOnce()
+	})
+
+	it("logs one diagnostics line per failed native row, none for a cancel", () => {
+		vi.mocked(log.warn).mockClear()
+		vi.useFakeTimers({ now: 1005, toFake: ["Date"] })
+		vi.stubGlobal("document", { visibilityState: "visible" })
+		vi.stubGlobal("navigator", { onLine: true })
+		applyNativeEvent({ t: "added", transfers: [native(), native({ id: testUuid("b"), name: "b.txt" })] })
+		applyNativeEvent({ t: "settled", id: testUuid("a"), outcome: "cancelled" })
+		applyNativeEvent({
+			t: "settled",
+			id: testUuid("b"),
+			outcome: "error",
+			error: { code: "localFull", message: "ENOSPC: no space left on device, write '/Users/me/Downloads/b.txt'" }
+		})
+		vi.useRealTimers()
+
+		const lines = vi
+			.mocked(log.warn)
+			.mock.calls.filter(call => call[0] === "transfers")
+			.map(call => String(call[1]))
+
+		expect(lines).toEqual([
+			`failed id=${testUuid("b")} dir=download size=100 done=0 ms=1000 idle=1000 vis=visible online=true reach=? active=1 preset=? err=code=localFull`
+		])
 	})
 
 	it("failed downloads of one group show one toast", () => {

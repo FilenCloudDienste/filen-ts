@@ -22,6 +22,71 @@ export function labelFirst(dto: ErrorDTO): string {
 	return dto.serverMessage ?? dto.innerMessage ?? dto.message
 }
 
+// Free text an error carries (an SDK, browser or host message) can name local paths, request URLs with their query,
+// emails, item uuids or file names. Logs keep its shape without them. Regex redaction of free text cannot be complete,
+// so a server message, a fixed text per server code, is dropped whenever the code is there (errorLogText).
+const LOG_TEXT_SCAN_MAX = 2000
+const LOG_TEXT_MAX = 300
+// A file name's extension: a letter, then up to seven letters or digits, not followed by more of a name, path or host.
+const EXTENSION = String.raw`\.[a-z][\da-z]{0,7}(?![\w./\\-])`
+const LOG_REDACTIONS: readonly (readonly [RegExp, string])[] = [
+	// The request a failure was for, to the end: its URL may hold parentheses.
+	[/ ?for url \(.*$/su, ""],
+	// Local paths run to the end of the line or the next quote: their names may hold spaces.
+	[/\bfile:[^\n"'`]*/giu, "[path]"],
+	[/\b[a-z][\d+.a-z-]*:\/\/[^\s"'`<>]+/giu, "[url]"],
+	[/"[^"\n]*"/gu, '"…"'],
+	[/`[^`\n]*`/gu, "`…`"],
+	[new RegExp(String.raw`'[^'\n]*(?:[/\\@]|${EXTENSION}(?='))[^'\n]*'`, "giu"), "'…'"],
+	[/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/gu, "[email]"],
+	[/(^|[\s(=:,[])(?:~[/\\]|\/|[a-z]:[/\\]|\\\\)[^\n"'`]*/giu, "$1[path]"],
+	[/([?&][^\s"'`#&=]+)=[^\s"'`#&]*/gu, "$1=…"],
+	[/\b[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}\b/giu, "[uuid]"],
+	// A name after the word that introduces it, spaces included, then any other name-like token.
+	[
+		new RegExp(
+			String.raw`\b(files?|directory|folder|dir|item|named?)\s+(?:[^\s"'\x60]+\s+){0,6}?[^\s/\\"'\x60()<>[\]]+${EXTENSION}`,
+			"giu"
+		),
+		"$1 [name]"
+	],
+	[new RegExp(String.raw`[^\s/\\"'\x60()<>[\]]+${EXTENSION}`, "giu"), "[name]"]
+]
+
+export function redactLogText(text: string): string {
+	// Capped first: every pattern then runs over a bounded string.
+	let out = text.slice(0, LOG_TEXT_SCAN_MAX)
+
+	for (const [pattern, replacement] of LOG_REDACTIONS) {
+		out = out.replace(pattern, replacement)
+	}
+
+	return out.length > LOG_TEXT_MAX ? `${out.slice(0, LOG_TEXT_MAX)}…` : out
+}
+
+// One compact, redacted line for the logs: kind, message, the inner detail and the server's code (its message only
+// when it has none). A raw SDK error stringifies to its wasm pointer, a plain Error to "{}", so log this instead.
+export function errorLogText(dto: ErrorDTO): string {
+	let text = `${dto.kind ?? dto.species}: ${redactLogText(dto.message)}`
+
+	if (dto.innerMessage !== undefined && dto.innerMessage !== dto.message) {
+		text += ` (inner: ${redactLogText(dto.innerMessage)})`
+	}
+
+	if (dto.serverCode !== undefined) {
+		text += ` [server ${dto.serverCode}]`
+	} else if (dto.serverMessage !== undefined) {
+		text += ` [server: ${redactLogText(dto.serverMessage)}]`
+	}
+
+	return text
+}
+
+// The stable part of an error, for counting repeats: its kind and server code.
+export function errorLogKey(dto: ErrorDTO): string {
+	return dto.serverCode === undefined ? (dto.kind ?? dto.species) : `${dto.kind ?? dto.species}/${dto.serverCode}`
+}
+
 // Read a wasm accessor by name, a getter (FilenSdkError's `message`) or a method alike, tolerating a
 // missing/throwing accessor and empty strings (a hollow clone's accessors are gone entirely).
 function readAccessor(o: object, m: string): string | undefined {

@@ -136,7 +136,7 @@ describe("the transfer preset row's live apply", () => {
 
 		await change()
 
-		expect(remember).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG)
+		expect(remember).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG, "custom")
 		expect(forgetHandoff).toHaveBeenCalledOnce()
 		expect(applyTransferConfig).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG)
 		expect(toastError).not.toHaveBeenCalled()

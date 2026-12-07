@@ -58,7 +58,26 @@ describe("sdk worker proxy logging", () => {
 		fakeClient.releaseLocks.mockRejectedValue(sdkError("Server"))
 
 		await expect(api.releaseLocks([])).rejects.toMatchObject({ kind: "Server" })
-		expect(log.error).toHaveBeenCalledWith("sdk.worker", "releaseLocks", expect.anything())
+		expect(log.error).toHaveBeenCalledWith("sdk.worker", "releaseLocks", "Server: Server error", expect.anything())
+	})
+
+	it("logs the error's DTO, never the raw wasm object", async () => {
+		fakeClient.releaseLocks.mockRejectedValue({
+			kind: "Reqwest",
+			message: "request failed",
+			inner_message: () => "connection reset",
+			server_message: () => "busy",
+			server_code: () => "rate_limited",
+			__wbg_ptr: 1234
+		})
+
+		await expect(api.releaseLocks([])).rejects.toMatchObject({ kind: "Reqwest" })
+		expect(log.error).toHaveBeenCalledWith(
+			"sdk.worker",
+			"releaseLocks",
+			"Reqwest: request failed (inner: connection reset) [server rate_limited]",
+			expect.objectContaining({ __wbg_ptr: 1234 })
+		)
 	})
 
 	it("logs a failed health call (the reachability probe's answer) at debug, not as an error", async () => {
@@ -66,7 +85,7 @@ describe("sdk worker proxy logging", () => {
 
 		await expect(api.health()).rejects.toMatchObject({ species: "sdk", kind: "Reqwest" })
 		expect(log.error).not.toHaveBeenCalled()
-		expect(log.debug).toHaveBeenCalledWith("sdk.worker", "health", expect.anything())
+		expect(log.debug).toHaveBeenCalledWith("sdk.worker", "health", "Reqwest: Reqwest error", expect.anything())
 	})
 
 	it("hands out this realm's log ring", async () => {

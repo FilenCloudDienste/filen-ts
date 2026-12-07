@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile, AnyLinkedDirWithContext, DirPublicLink, NonRootLinkedItem } from "@filen/sdk-rs"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { log } from "@/lib/log"
 
 // What a public link's buffered (non-FSA) download reports: a directory's zip that outgrows the
 // in-memory cap is "too large", not a bare failure; a failed zip leaves no rejection unhandled; a
@@ -94,6 +95,10 @@ describe("startAnonDirZipDownload without FSA", () => {
 		const outcome = await startAnonDirZipDownload({ dir, name: "Photos", onProgress: vi.fn() })
 
 		expect(outcome.status).toBe("error")
+		expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+			"public-link",
+			expect.stringMatching(/^download failed what=zip ms=\d+ err=Network: offline$/u)
+		)
 
 		await new Promise(resolve => setTimeout(resolve, 0))
 	})
@@ -136,6 +141,7 @@ describe("startAnonItemsZipDownload without FSA", () => {
 		const outcome = await startAnonItemsZipDownload({ items, link, name: "Photos", onProgress: vi.fn() })
 
 		expect(outcome).toEqual({ status: "cancelled" })
+		expect(log.warn).not.toHaveBeenCalled()
 
 		await new Promise(resolve => setTimeout(resolve, 0))
 	})

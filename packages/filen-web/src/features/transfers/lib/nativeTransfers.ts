@@ -14,6 +14,7 @@ import { findCachedListingItem } from "@/features/drive/queries/drive"
 import { defaultUploadDeps, invalidateUploadedDirectorySizes, landUpload, newUploadBatchRef } from "@/features/drive/lib/upload"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { errorDtoOf, rowOf, uploadParentOf } from "@/features/transfers/lib/nativeTransfers.logic"
+import { logNativeTransferFailure } from "@/features/transfers/lib/diagnostics"
 import {
 	NATIVE_FAILURE_TOAST_ID,
 	markAutoRestartedNative,
@@ -300,6 +301,10 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const networkFailedAt = retry !== undefined && !autoRestarted && isNetworkClassErrorKind(event.error?.kind) ? Date.now() : undefined
 
 	const error = event.error === undefined ? undefined : errorDtoOf(event.error)
+
+	if (event.outcome === "error" || event.outcome === "completedWithErrors") {
+		logNativeTransferFailure(event.id, event.outcome === "completedWithErrors", event.error)
+	}
 	const landed = event.outcome === "done" || event.outcome === "completedWithErrors"
 	const uploaded = row.direction === "upload" && landed ? decoded(event.uploaded) : undefined
 	const item: DriveItem | undefined = uploaded === undefined ? undefined : narrowItem(uploaded)

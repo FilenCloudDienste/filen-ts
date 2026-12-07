@@ -32,7 +32,7 @@ function TransferConfigRow() {
 
 		const config = buildJsClientConfig(next)
 
-		rememberAppliedTransferConfig(config)
+		rememberAppliedTransferConfig(config, next.preset)
 		forgetSwClientHandoff()
 
 		try {

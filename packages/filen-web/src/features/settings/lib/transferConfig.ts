@@ -80,9 +80,16 @@ export function buildJsClientConfig(prefs: TransferPreferences): TransferClientC
 // The transfer config this page's client was built with, so the service worker's own client, which runs
 // the downloads FSA cannot, gets the same one rather than a preset changed since this page loaded.
 let appliedTransferConfig: JsClientConfig = buildJsClientConfig(DEFAULT_TRANSFER_PREFERENCES)
+// Its preset's name, for the diagnostics log.
+let appliedTransferPreset: TransferPerformanceChoice = DEFAULT_TRANSFER_PREFERENCES.preset
 
-export function rememberAppliedTransferConfig(config: JsClientConfig): void {
+export function rememberAppliedTransferConfig(config: JsClientConfig, preset: TransferPerformanceChoice): void {
 	appliedTransferConfig = config
+	appliedTransferPreset = preset
+}
+
+export function getAppliedTransferPreset(): TransferPerformanceChoice {
+	return appliedTransferPreset
 }
 
 export function getAppliedTransferConfig(): JsClientConfig {

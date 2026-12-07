@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyLinkedDirWithContext, DirPublicLink, NonRootLinkedItem } from "@filen/sdk-rs"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { log } from "@/lib/log"
 
 const { downloadLinkedDirToZipAnon, downloadLinkedItemsToZipAnon, downloadLinkedFileToWriterAnon, pickFsaTarget } = vi.hoisted(() => ({
 	downloadLinkedDirToZipAnon: vi.fn<(dir: AnyLinkedDirWithContext, id: string, writable: WritableStream<Uint8Array>) => Promise<void>>(),
@@ -49,6 +50,33 @@ beforeEach(() => {
 })
 
 describe("public link downloads into a picked file", () => {
+	it("reports a picker that failed as an error, logged with the time since the download started", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+		pickFsaTarget.mockImplementation(() => {
+			vi.advanceTimersByTime(1200)
+
+			return Promise.reject(Object.assign(new Error("not allowed"), { name: "SecurityError" }))
+		})
+
+		const zip = await startAnonDirZipDownload({ dir, name: "Photos", onProgress: vi.fn() })
+		const file = await startAnonFileDownload({
+			file: narrowToAnyFile(linkedFileItem("a.txt")),
+			name: "a.txt",
+			size: 3n,
+			linkScope: "scope",
+			onProgress: vi.fn()
+		})
+
+		vi.useRealTimers()
+
+		expect(zip.status).toBe("error")
+		expect(file.status).toBe("error")
+		expect(vi.mocked(log.warn).mock.calls).toEqual([
+			["public-link", "download failed what=picker ms=1200 err=SecurityError: not allowed"],
+			["public-link", "download failed what=picker ms=1200 err=SecurityError: not allowed"]
+		])
+	})
+
 	it("deletes the picked file when the zip fails", async () => {
 		const { remove } = pick()
 		downloadLinkedDirToZipAnon.mockRejectedValue(failure)

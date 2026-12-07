@@ -74,6 +74,7 @@ import { ACCOUNT_QUERY_KEY } from "@/queries/account"
 import { addAccountStorageUsed } from "@/features/drive/lib/quota"
 import { directorySizeQueryKey, driveListingQueryKey, queueListingCreate } from "@/features/drive/queries/drive"
 import { testUuid } from "@/tests/support/uuid"
+import { log } from "@/lib/log"
 
 function mockBrowserFile(name = "report.pdf", size = 1_024): File {
 	return new File([new Uint8Array(size)], name)
@@ -340,6 +341,48 @@ describe("runUpload (injected deps, no worker or query client)", () => {
 		expect(h.settleRunFile.mock.calls[0]?.[3]).toMatchObject({ name: "dir/a.txt", parentUuid: "sub", file })
 		expect(typeof h.settleRunFile.mock.calls[0]?.[3]?.networkFailedAt).toBe("number")
 		expect(h.settleRunFile.mock.calls[1]?.[3]).toEqual({ name: "dir/a.txt", parentUuid: "sub", file })
+	})
+
+	it("logs one diagnostics line for a directory run file's failure, none for its cancel", async () => {
+		const h = makeHarness()
+		const file = mockBrowserFile("a.txt")
+		const run: UploadBatchRef = { id: "run", parentUuid: null, directoryName: "dir" }
+		h.upload.mockRejectedValueOnce(sdkDto("Cancelled")).mockRejectedValueOnce(sdkDto("Reqwest"))
+		// The real store keeps the run's files, which the line reads.
+		h.startRunFile.mockImplementation(file => {
+			useTransfersStore.getState().startRunFile(file)
+		})
+		vi.mocked(log.warn).mockClear()
+
+		await runUpload(h.deps, { parentUuid: "sub", file, batch: run, name: "dir/a.txt" })
+
+		expect(log.warn).not.toHaveBeenCalled()
+
+		await runUpload(h.deps, { parentUuid: "sub", file, batch: run, name: "dir/a.txt" })
+
+		expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+			"transfers",
+			expect.stringMatching(/^failed id=\S+ dir=upload size=\d+ done=0 .* err=Reqwest: /u)
+		)
+	})
+
+	it("logs a directory run file a storage stop refused before it started", async () => {
+		const h = makeHarness()
+		const quotaStop = newQuotaStop()
+		const run: UploadBatchRef = { id: "run", parentUuid: null, directoryName: "dir" }
+
+		quotaStop.refusal = sdkDto("MaxStorageReached")
+		h.startRunFile.mockImplementation(file => {
+			useTransfersStore.getState().startRunFile(file)
+		})
+		vi.mocked(log.warn).mockClear()
+
+		await runUpload(h.deps, { parentUuid: "sub", file: mockBrowserFile("a.txt"), batch: run, name: "dir/a.txt", quotaStop })
+
+		expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+			"transfers",
+			expect.stringMatching(/^failed id=\S+ dir=upload .* err=MaxStorageReached: /u)
+		)
 	})
 
 	it("never warms when the upload fails", async () => {

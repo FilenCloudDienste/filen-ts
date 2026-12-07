@@ -784,6 +784,14 @@ function syncRunRow(draft: RowsDraft, batch: UploadBatch): void {
 // so the store notifies nobody.
 type TransfersData = Pick<TransfersStore, "transfers" | "speedSamples" | "rowSpeedSamples" | "uploadBatches" | "batchSpeedSamples">
 
+// When each active row's bytes last changed, for the diagnostics log: its speed window also holds reports that moved
+// nothing, and empties. Not state, as nothing renders it; dropped once the row settles or goes.
+const rowsMovedAt = new Map<string, number>()
+
+export function rowMovedAt(id: string): number | undefined {
+	return rowsMovedAt.get(id)
+}
+
 function settleState(state: TransfersData, id: string, status: TerminalStatus, error?: ErrorDTO): Partial<TransfersData> {
 	const draft = new RowsDraft(state.transfers)
 	const position = draft.position(id)
@@ -794,6 +802,7 @@ function settleState(state: TransfersData, id: string, status: TerminalStatus, e
 	}
 
 	draft.replace(position, error === undefined ? { ...target, status } : { ...target, status, error })
+	rowsMovedAt.delete(id)
 
 	// Only the first settle of an active row counts toward its run.
 	const batchId = isActiveTransfer(target.status) ? target.batch?.id : undefined
@@ -830,6 +839,10 @@ function setItemState(state: TransfersData, id: string, item: DriveItem, name?: 
 }
 
 function removeManyState(state: TransfersData, ids: ReadonlySet<string>): Partial<TransfersData> {
+	for (const id of ids) {
+		rowsMovedAt.delete(id)
+	}
+
 	const draft = new RowsDraft(state.transfers)
 
 	if (ids.size === 1) {
@@ -911,6 +924,8 @@ function startUploadBatchState(
 }
 
 function endUploadBatchState(state: TransfersData, id: string): Partial<TransfersData> {
+	rowsMovedAt.delete(id)
+
 	const batch = state.uploadBatches[id]
 
 	if (batch === undefined) {
@@ -986,6 +1001,10 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 
 		if (target.bytesTransferred !== update.bytes || target.size !== update.size) {
 			draft.replace(position, { ...target, size: update.size, bytesTransferred: update.bytes })
+
+			if (target.bytesTransferred !== update.bytes) {
+				rowsMovedAt.set(update.id, now)
+			}
 		}
 
 		if (batch !== undefined && batchId !== undefined) {
@@ -1110,9 +1129,22 @@ function applyNativeChangeState(state: TransfersData, change: NativeTransfersCha
 	return next
 }
 
-// The files of directory runs on their way, which have no row: what each moved, and its run. Not state, as
-// nothing renders them; every change to one lands on its run in the same update.
-const runFiles = new Map<string, { batchId: string; size: number; bytesTransferred: number; startedAt: number }>()
+// The files of directory runs on their way, which have no row: what each moved, when it last moved, and its run.
+// Not state, as nothing renders them; every change to one lands on its run in the same update.
+interface RunFile {
+	batchId: string
+	size: number
+	bytesTransferred: number
+	startedAt: number
+	movedAt: number
+}
+
+const runFiles = new Map<string, RunFile>()
+
+// A directory run's file still on its way, for the diagnostics log.
+export function runFileOf(id: string): Readonly<RunFile> | undefined {
+	return runFiles.get(id)
+}
 
 export const useTransfersStore = create<TransfersStore>((set, get) => ({
 	transfers: [],
@@ -1216,6 +1248,11 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 					moveRun(file.batchId, fileMoved, bytesTransferred - file.bytesTransferred)
 					moved += fileMoved
 					reported = true
+
+					if (bytesTransferred !== file.bytesTransferred) {
+						file.movedAt = now
+					}
+
 					file.bytesTransferred = bytesTransferred
 
 					continue
@@ -1231,6 +1268,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 				}
 
 				draft.replace(position, { ...target, bytesTransferred })
+
+				if (bytesTransferred !== target.bytesTransferred) {
+					rowsMovedAt.set(id, now)
+				}
 
 				const rowMoved = Math.max(0, bytesTransferred - target.bytesTransferred)
 
@@ -1282,6 +1323,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 				// A directory run's row moves with its files and keeps their window as its own.
 				if (batch.ref.directoryName !== undefined && draft.position(batchId) !== -1) {
 					syncRunRow(draft, next)
+
+					if (run.delta !== 0) {
+						rowsMovedAt.set(batchId, now)
+					}
 
 					rowSpeedSamples ??= { ...state.rowSpeedSamples }
 					rowSpeedSamples[batchId] = appendSample(rowSpeedSamples[batchId], now, next.transferred)
@@ -1459,6 +1504,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 
 			draft.filter(transfer => !scanningRows.has(transfer.id))
 
+			for (const id of scanningRows) {
+				rowsMovedAt.delete(id)
+			}
+
 			return { uploadBatches, ...draft.result() }
 		})
 	},
@@ -1477,6 +1526,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 
 			draft.filter(transfer => !ids.has(transfer.id))
 
+			for (const id of ids) {
+				rowsMovedAt.delete(id)
+			}
+
 			return {
 				...draft.result(),
 				uploadBatches: withoutKeys(state.uploadBatches, ids),
@@ -1486,7 +1539,9 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 		})
 	},
 	startRunFile: ({ id, batchId, size, counted }) => {
-		runFiles.set(id, { batchId, size, bytesTransferred: 0, startedAt: Date.now() })
+		const now = Date.now()
+
+		runFiles.set(id, { batchId, size, bytesTransferred: 0, startedAt: now, movedAt: now })
 
 		// A file its run was sized for exactly changes nothing anybody sees: no write.
 		if (counted === size) {

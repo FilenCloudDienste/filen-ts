@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { LOG_RING_MAX, log, type LogEntry } from "@/lib/log"
+import { LOG_RING_MAX, consoleOnly, log, type LogEntry } from "@/lib/log"
 import {
 	collectLogs,
 	formatLogEntry,
@@ -163,5 +163,17 @@ describe("collectLogs", () => {
 			vi.unstubAllGlobals()
 			vi.useRealTimers()
 		}
+	})
+})
+
+describe("consoleOnly", () => {
+	it("hands a value to the console but keeps it out of the ring", () => {
+		const error = new Error("with stack")
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined)
+
+		log.error("console-only-test", "uploadFile", "Reqwest: failed", consoleOnly(error))
+
+		expect(log.dump().at(-1)).toMatchObject({ scope: "console-only-test", msg: "uploadFile Reqwest: failed" })
+		expect(consoleError).toHaveBeenCalledWith("[console-only-test]", "uploadFile", "Reqwest: failed", error)
 	})
 })

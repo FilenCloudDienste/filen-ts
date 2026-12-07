@@ -21,8 +21,10 @@ import { LANGUAGE_STORAGE_KEY, reconcileLanguagePreference, startLanguage } from
 import { prepareLegacyWebStartup } from "@/lib/legacyWebMigration.logic"
 import { legacyUrlTarget } from "@/lib/legacyUrl.logic"
 import { installSessionEndedCheck } from "@/features/shell/lib/sessionEnded"
-import { startReachability } from "@/lib/reachability"
+import { reachability, startReachability } from "@/lib/reachability"
 import { startTransferAutoRestart } from "@/features/transfers/lib/autoRestart"
+import { startTransferDiagnostics } from "@/features/transfers/lib/diagnostics"
+import { getAppliedTransferPreset } from "@/features/settings/lib/transferConfig"
 import { desktopBridge } from "@/lib/desktop"
 import { syncDesktopShellStrings } from "@/lib/i18n/desktopShell"
 import { refreshDocumentTitle } from "@/lib/head/refreshTitle"
@@ -62,6 +64,11 @@ installSessionEndedCheck()
 startReachability()
 // A transfer that failed on the network restarts once when Filen is reachable again.
 startTransferAutoRestart()
+// Logs failed and stalled uploads and downloads for an exported log.
+startTransferDiagnostics({
+	reachability: () => `${reachability.isOnline() ? "online" : "offline"}/${String(reachability.getReachable())}`,
+	preset: getAppliedTransferPreset
+})
 
 advanceBootSplash("bundle")
 

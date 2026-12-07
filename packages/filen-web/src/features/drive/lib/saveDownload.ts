@@ -31,6 +31,7 @@ import {
 	type SwDownloadStatus
 } from "@/lib/sw/protocol"
 import { controllerIsCurrent, controllerProtocolVersion } from "@/lib/sw/register"
+import { withSwFailureLog } from "@/lib/sw/downloadFailureLog"
 
 // The disk mechanism a download writes to, picked once per saveDownload() call by capability —
 // callers (features/drive/lib/download.ts) branch on `kind`, never on the browser directly. FSA carries a
@@ -309,7 +310,8 @@ async function initSwClient(): Promise<void> {
 }
 
 export function ensureSwClientReady(): Promise<void> {
-	swClientReady ??= initSwClient().catch((e: unknown) => {
+	// Logged once per handoff, however many downloads wait on it.
+	swClientReady ??= withSwFailureLog("handoff", initSwClient).catch((e: unknown) => {
 		swClientReady = null
 
 		throw e
@@ -585,9 +587,11 @@ export async function triggerSwDownload(
 	transferId: string,
 	onProgress: (bytes: number) => void
 ): Promise<void> {
-	await registerWithSw(SW_MSG_REGISTER_DOWNLOAD, { id: save.id, file, name: save.name, size: Number(file.size) })
-	await startWatchedSwDownload(save, transferId, bytes => {
-		onProgress(bytes)
+	await withSwFailureLog("file", async () => {
+		await registerWithSw(SW_MSG_REGISTER_DOWNLOAD, { id: save.id, file, name: save.name, size: Number(file.size) })
+		await startWatchedSwDownload(save, transferId, bytes => {
+			onProgress(bytes)
+		})
 	})
 }
 
@@ -599,8 +603,10 @@ export async function triggerSwZipDownload(
 	transferId: string,
 	onProgress: (bytesWritten: number, totalBytes: number | null) => void
 ): Promise<void> {
-	await registerWithSw(SW_MSG_REGISTER_ZIP_DOWNLOAD, { id: save.id, items, name: save.name })
-	await startWatchedSwDownload(save, transferId, onProgress)
+	await withSwFailureLog("zip", async () => {
+		await registerWithSw(SW_MSG_REGISTER_ZIP_DOWNLOAD, { id: save.id, items, name: save.name })
+		await startWatchedSwDownload(save, transferId, onProgress)
+	})
 }
 
 // The page's own bytes (an archive entry the page's SDK reads, an archive the page writes) saved through the
@@ -616,18 +622,23 @@ export async function triggerSwStreamDownload(
 	onCancel: () => void,
 	onStarted?: () => void
 ): Promise<void> {
-	const reports = ((await controllerProtocolVersion()) ?? 0) >= SW_READING_PROTOCOL
+	await withSwFailureLog("stream", async () => {
+		const reports = ((await controllerProtocolVersion()) ?? 0) >= SW_READING_PROTOCOL
 
-	await sendToSw(await activeServiceWorker(), SW_MSG_REGISTER_STREAM_DOWNLOAD, { id: save.id, name: save.name, size, stream: readable }, [
-		readable
-	])
-	await startWatchedSwDownload(
-		save,
-		transferId,
-		() => {
-			if (!reports) onStarted?.()
-		},
-		onCancel,
-		reports ? onStarted : undefined
-	)
+		await sendToSw(
+			await activeServiceWorker(),
+			SW_MSG_REGISTER_STREAM_DOWNLOAD,
+			{ id: save.id, name: save.name, size, stream: readable },
+			[readable]
+		)
+		await startWatchedSwDownload(
+			save,
+			transferId,
+			() => {
+				if (!reports) onStarted?.()
+			},
+			onCancel,
+			reports ? onStarted : undefined
+		)
+	})
 }

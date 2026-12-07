@@ -30,6 +30,7 @@ import {
 	type UploadBatchTotals
 } from "@/features/transfers/store/useTransfersStore"
 import { networkFailureTime, settleTransferFailure } from "@/features/transfers/lib/settle"
+import { logTransferFailure } from "@/features/transfers/lib/diagnostics"
 import {
 	defaultHeicUploadDeps,
 	heicUploadConversionEnabled,
@@ -156,6 +157,7 @@ export async function runUpload(
 
 	// Refused before it started: nothing to upload against a full account.
 	if (stop?.refusal !== undefined) {
+		logTransferFailure(id, stop.refusal)
 		deps.store.settle(id, "error", stop.refusal)
 		deps.store.setRetry?.(id, { kind: "upload", file, ...args.origin })
 
@@ -239,6 +241,7 @@ async function runRunFileUpload(
 	deps.store.startRunFile({ id, batchId: batch.id, size: file.size, ...(args.counted === undefined ? {} : { counted: args.counted }) })
 
 	if (stop?.refusal !== undefined) {
+		logTransferFailure(id, stop.refusal)
 		deps.store.settleRunFile(id, "error", stop.refusal, { name: args.name ?? file.name, parentUuid, file })
 
 		return { status: "error", dto: stop.refusal }
@@ -261,6 +264,7 @@ async function runRunFileUpload(
 
 			const networkFailedAt = networkFailureTime(dto, {})
 
+			logTransferFailure(id, dto)
 			deps.store.settleRunFile(id, "error", dto, {
 				name: args.name ?? file.name,
 				parentUuid,

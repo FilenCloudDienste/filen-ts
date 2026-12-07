@@ -724,6 +724,28 @@ describe("controllerProtocolVersion / controllerIsCurrent", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2)
 	})
 
+	it("knownControllerProtocolVersion reads an answer already given, never asking", async () => {
+		const { setController } = setupBrowser(fakeRegistration())
+
+		setController(fakeWorker("activated"))
+
+		const fetchMock = stubVersionFetch(Response.json({ v: 7 }))
+		const { controllerProtocolVersion, knownControllerProtocolVersion } = await freshRegisterModule()
+
+		expect(knownControllerProtocolVersion()).toBeUndefined()
+		expect(fetchMock).not.toHaveBeenCalled()
+
+		await controllerProtocolVersion()
+		await flush()
+
+		expect(knownControllerProtocolVersion()).toBe(7)
+
+		setController(fakeWorker("activated"))
+
+		expect(knownControllerProtocolVersion()).toBeUndefined()
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+	})
+
 	it.each([
 		["a rejected fetch", new Error("worker restarting")],
 		["a non-ok response", new Response(null, { status: 503 })],

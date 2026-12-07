@@ -2,6 +2,7 @@ import { toast } from "sonner"
 import { isNetworkClassErrorKind } from "@filen/shared"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import { noteConnectivityEvidence } from "@/lib/sdk/sessionHealth"
+import { logTransferFailure } from "@/features/transfers/lib/diagnostics"
 import { i18n } from "@/lib/i18n"
 import type { TransferRetry, TransfersStore } from "@/features/transfers/store/useTransfersStore"
 
@@ -36,6 +37,8 @@ export function settleTransferFailure(
 	// Evidence for reachability, covering downloads the service worker streamed, which never pass sdkApi. Evidence
 	// only: a failure that did pass sdkApi already reached the session check, and its duplicate probe request coalesces.
 	noteConnectivityEvidence(dto)
+	// Before the settle drops the row's speed window, which dates its last progress.
+	logTransferFailure(id, dto)
 
 	store.settle(id, "error", dto)
 
