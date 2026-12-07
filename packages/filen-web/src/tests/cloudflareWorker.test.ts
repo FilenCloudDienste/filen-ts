@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
 import { describe, expect, it, vi } from "vitest"
 
 // The production Worker (cloudflare/worker.ts), which Cloudflare runs on every asset miss and first for /sw/*: a page
@@ -101,5 +103,15 @@ describe("the production Worker", () => {
 		}
 
 		expect(fetch).not.toHaveBeenCalled()
+	})
+
+	// Tabs still running the previous app request these forever: an avatar that falls back to this image on every load
+	// error (a missing file made that an endless 404 loop through the Worker) and a service worker poll every 15 s.
+	it("serves the previous app's polled files as static assets, outside the Worker", () => {
+		const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)))
+
+		expect(read("../../public/img/fallbackAvatar.webp").subarray(8, 12).toString("latin1")).toBe("WEBP")
+		expect(read("../../public/sw/ping").toString("utf8").trim()).not.toBe("OK")
+		expect(read("../../wrangler.jsonc").toString("utf8")).toMatch(/"run_worker_first":\s*\[\s*"\/sw\/\*",\s*"!\/sw\/ping"\s*\]/)
 	})
 })
