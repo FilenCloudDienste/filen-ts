@@ -3,8 +3,8 @@
 		"sdkVersion": "0.5.45",
 		"filenRsRef": "filen-js@0.5.45",
 		"web": {
-			"sdkVersion": "0.5.45",
-			"filenRsRef": "filen-js@0.5.45"
+			"sdkVersion": "0.5.47",
+			"filenRsRef": "filen-js@0.5.47"
 		},
 		"fileProviderFilenRs": "23b6b236e92c7a6aaf61314f476ce4b39449d0a7",
 		"cloudFilesHelper": {
