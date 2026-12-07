@@ -384,6 +384,30 @@ describe("reachability: network interface", () => {
 		expect(flips).toEqual([false, true])
 	})
 
+	it("reports the interface type and notifies on a type change that is no online flip", () => {
+		const { reachability, flips } = setup()
+		const listener = vi.fn()
+		const unsubscribe = reachability.subscribeInterface(listener)
+
+		expect(reachability.getInterfaceType()).toBe(null)
+
+		reachability.setInterface(true, "wifi")
+		reachability.setInterface(true, "wifi")
+
+		expect(listener).toHaveBeenCalledTimes(1)
+
+		reachability.setInterface(true, "cellular")
+
+		expect(reachability.getInterfaceType()).toBe("cellular")
+		expect(listener).toHaveBeenCalledTimes(2)
+		expect(flips).toEqual([])
+
+		unsubscribe()
+		reachability.setInterface(true, "wifi")
+
+		expect(listener).toHaveBeenCalledTimes(2)
+	})
+
 	it("ignores repeated interface events that change nothing", async () => {
 		const { reachability, probe } = setup()
 

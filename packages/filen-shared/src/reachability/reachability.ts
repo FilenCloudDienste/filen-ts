@@ -84,6 +84,7 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 	private timer: ReturnType<typeof setTimeout> | null = null
 	private readonly listeners = new Set<(online: boolean) => void>()
 	private readonly confirmedListeners = new Set<() => void>()
+	private readonly interfaceListeners = new Set<() => void>()
 
 	private readonly host: ReachabilityHost<Signal>
 
@@ -115,6 +116,20 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 		return () => {
 			this.confirmedListeners.delete(listener)
+		}
+	}
+
+	/** The interface type as the platform last reported it (mobile: NetInfo's), null before the first report. */
+	public getInterfaceType(): string | null {
+		return this.interfaceType
+	}
+
+	/** Called on every interface change, an online one to another type included. */
+	public subscribeInterface(listener: () => void): () => void {
+		this.interfaceListeners.add(listener)
+
+		return () => {
+			this.interfaceListeners.delete(listener)
 		}
 	}
 
@@ -224,6 +239,10 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 
 		this.interfaceConnected = isConnected
 		this.interfaceType = type
+
+		for (const listener of this.interfaceListeners) {
+			listener()
+		}
 
 		if (changed) {
 			this.generation++
