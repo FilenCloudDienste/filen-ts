@@ -23,6 +23,7 @@ function makeMockPlayer() {
 		clearLockScreenControls: vi.fn(),
 		remove: vi.fn(),
 		playing: false,
+		muted: false,
 		paused: false,
 		isLoaded: false,
 		loop: false,
@@ -154,6 +155,20 @@ const playlistsCache = vi.hoisted(() => ({ current: [] as unknown[] }))
 // The playlists a test saves or deletes here after a read began, as playlistPatchedSinceNow reports them.
 const patchedSinceRead = vi.hoisted(() => ({ uuids: new Set<string>() }))
 
+vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
+	cachedAudioMetadataQuerySet: vi.fn(),
+	cachedAudioMetadataQueryGet: vi.fn(() => undefined)
+}))
+
+vi.mock("@/lib/previewType", () => ({
+	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : "")
+}))
+
+vi.mock("@/features/settings/transferConfig", () => ({
+	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY: "transfers.performancePreset",
+	normalizeTransferChoice: (value: unknown) => (typeof value === "string" ? value : "balanced")
+}))
+
 vi.mock("@/features/audio/queries/usePlaylists.query", () => ({
 	playlistsQueryUpdate: vi.fn(({ updater }: { updater: unknown }) => {
 		playlistsCache.current =
@@ -203,6 +218,8 @@ import alerts from "@/lib/alerts"
 import { createAudioPlayer, setAudioModeAsync } from "expo-audio"
 import { AppState } from "react-native"
 import { type QueueItem } from "@/features/audio/audio"
+import logger from "@/lib/logger"
+import { cachedAudioMetadataQuerySet } from "@/features/audio/queries/useCachedAudioMetadata.query"
 import { playlistsQueryUpdate } from "@/features/audio/queries/usePlaylists.query"
 import { driveFileItem } from "@/tests/fixtures/driveItems"
 
@@ -240,6 +257,11 @@ function getPlaylistStatusListener(playlist: MockPlayer): ((status: Record<strin
 	const found = playlist.addListener.mock.calls.find((call: unknown[]) => call[0] === "playbackStatusUpdate")
 
 	return found?.[1] as ((status: Record<string, unknown>) => void) | undefined
+}
+
+// The first playing status of a replaced track: only then does the player "hold" it (holdsCurrent).
+function startPlaying(playlist: MockPlayer): void {
+	getPlaylistStatusListener(playlist)?.({ playing: true, isLoaded: true, currentTime: 0, duration: 100 })
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -594,7 +616,8 @@ describe("Audio", () => {
 				item: {
 					type: "drive",
 					data: qi.item
-				}
+				},
+				signal: expect.any(AbortSignal)
 			})
 		})
 
@@ -622,15 +645,33 @@ describe("Audio", () => {
 			expect(playlist.pause).toHaveBeenCalled()
 		})
 
-		it("resumes the player when queue has items", async () => {
+		it("resumes the loaded track in place", async () => {
+			const { audio, playlist } = await createAudio()
+
+			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
+			await audio.play()
+
+			audio.pause()
+
+			playlist.play.mockClear()
+			playlist.replace.mockClear()
+
+			audio.resume()
+
+			expect(playlist.play).toHaveBeenCalled()
+			expect(playlist.replace).not.toHaveBeenCalled()
+		})
+
+		it("loads the current track when the player holds nothing yet", async () => {
 			const { audio, playlist } = await createAudio()
 
 			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
 
-			playlist.play.mockClear()
-
 			audio.resume()
 
+			await flushMicrotasks()
+
+			expect(playlist.replace).toHaveBeenCalledWith(expect.objectContaining({ uri: "file:///cache/audio.mp3" }))
 			expect(playlist.play).toHaveBeenCalled()
 		})
 
@@ -773,6 +814,8 @@ describe("Audio", () => {
 
 			await audio.skipTo(1)
 
+			startPlaying(playlist)
+
 			playlist.seekTo.mockClear()
 			playlist.currentTime = 5
 
@@ -805,6 +848,9 @@ describe("Audio", () => {
 			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
 
 			await audio.setLoopMode("none")
+			await audio.play()
+
+			startPlaying(playlist)
 
 			playlist.seekTo.mockClear()
 			playlist.currentTime = 0
@@ -817,14 +863,36 @@ describe("Audio", () => {
 	})
 
 	describe("seek / stop", () => {
-		it("seeks to given position", async () => {
+		it("seeks to given position once the player holds the current track", async () => {
 			const { audio, playlist } = await createAudio()
+
+			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
+			await audio.play()
+
+			playlist.seekTo.mockClear()
+
+			// Replaced but not started yet: the position still belongs to the old state.
+			await audio.seek(42)
+
+			expect(playlist.seekTo).not.toHaveBeenCalled()
+
+			startPlaying(playlist)
+
+			await audio.seek(42)
+
+			expect(playlist.seekTo).toHaveBeenCalledWith(42)
+		})
+
+		it("ignores a seek when nothing is loaded", async () => {
+			const { audio, playlist } = await createAudio()
+
+			await audio.addToQueue({ item: makeQueueItem("a", "a.mp3") })
 
 			playlist.seekTo.mockClear()
 
 			await audio.seek(42)
 
-			expect(playlist.seekTo).toHaveBeenCalledWith(42)
+			expect(playlist.seekTo).not.toHaveBeenCalled()
 		})
 
 		it("stops: pauses, seeks to 0, clears lock screen", async () => {
@@ -1283,10 +1351,14 @@ describe("Audio", () => {
 
 			await flushMicrotasks()
 
-			// Track loop re-loads the current track without advancing position
+			// Track loop re-loads the current track without advancing position; it pauses only at load start
+			// (before replace), never after, as the end-of-queue branch would.
 			expect(audio.getPosition()).toBe(0)
 			expect(playlist.replace).toHaveBeenCalled()
-			expect(playlist.pause).not.toHaveBeenCalled()
+			expect(
+				playlist.pause.mock.invocationCallOrder.every(order => order < (playlist.replace.mock.invocationCallOrder[0] ?? 0))
+			).toBe(true)
+			expect(playlist.play).toHaveBeenCalled()
 		})
 	})
 
@@ -3119,6 +3191,8 @@ describe("Audio", () => {
 
 			await audio.skipTo(1)
 
+			startPlaying(playlist)
+
 			playlist.seekTo.mockClear()
 			playlist.replace.mockClear()
 			playlist.currentTime = 5
@@ -4186,5 +4260,1011 @@ describe("Audio", () => {
 			expect(result).toHaveLength(1)
 			expect(result[0]!.uuid).toBe("pl-qupdate")
 		})
+	})
+})
+
+describe("Audio — load supersede, controls and load logging", () => {
+	type PendingGet = {
+		uuid: string
+		signal: AbortSignal | undefined
+		abortedWhenCalled: boolean[]
+		resolve: () => void
+	}
+
+	// Every audioCache.get hangs until resolved, and rejects like the real shared load when its signal aborts.
+	function controlledGets(): PendingGet[] {
+		const pending: PendingGet[] = []
+
+		vi.mocked(audioCache.get)
+			.mockReset()
+			.mockImplementation(input => {
+				const uuid = (input.item as { data: DriveItemFileExtracted }).data.data.uuid
+
+				return new Promise((resolve, reject) => {
+					const entry: PendingGet = {
+						uuid,
+						signal: input.signal,
+						abortedWhenCalled: pending.map(p => p.signal?.aborted ?? false),
+						resolve: () =>
+							resolve({
+								audio: { uri: `file:///cache/${uuid}.mp3` },
+								metadata: { title: `Title ${uuid}`, cachedAt: 1 },
+								stats: { cacheHit: "miss", mutexWaitMs: 1, downloadMs: 2, parseWaitMs: 3, parseMs: 4, coverMs: 5 }
+							} as never)
+					}
+
+					input.signal?.addEventListener("abort", () => {
+						const error = new Error("Aborted")
+
+						error.name = "AbortError"
+						reject(error)
+					})
+
+					pending.push(entry)
+				})
+			})
+
+		return pending
+	}
+
+	function statusListenerOf(playlist: MockPlayer): (status: Record<string, unknown>) => void {
+		const listener = getPlaylistStatusListener(playlist)
+
+		if (!listener) {
+			throw new Error("no status listener")
+		}
+
+		return listener
+	}
+
+	beforeEach(() => {
+		vi.mocked(logger.info).mockClear()
+		vi.mocked(logger.warn).mockClear()
+		vi.mocked(logger.error).mockClear()
+		vi.mocked(cachedAudioMetadataQuerySet).mockClear()
+	})
+
+	it("aborts a superseded load's download and never plays it", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+
+		const first = audio.play()
+
+		await flushMicrotasks()
+
+		const second = audio.next()
+
+		await flushMicrotasks()
+
+		expect(gets.map(g => g.uuid)).toEqual(["a", "b"])
+		expect(gets[0]?.signal?.aborted).toBe(true)
+		expect(gets[1]?.signal?.aborted).toBe(false)
+
+		// The superseded load resolves quietly instead of surfacing an error.
+		await expect(first).resolves.toBeUndefined()
+
+		gets[1]?.resolve()
+
+		await second
+
+		expect(playlist.replace).toHaveBeenCalledTimes(1)
+		expect(playlist.replace).toHaveBeenCalledWith(expect.objectContaining({ uri: "file:///cache/b.mp3" }))
+	})
+
+	it("joins the new load before aborting the old one, so the same track's download survives", async () => {
+		const { audio } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		audio.play().catch(() => {})
+
+		await flushMicrotasks()
+
+		audio.skipTo(0).catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(gets.map(g => g.uuid)).toEqual(["a", "a"])
+		// The older signal was still live when the newer caller attached.
+		expect(gets[1]?.abortedWhenCalled).toEqual([false])
+		expect(gets[0]?.signal?.aborted).toBe(true)
+	})
+
+	it("aborts the prefetch when the user jumps elsewhere", async () => {
+		const { audio } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3"), makeQueueItem("c", "c.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		gets[0]?.resolve()
+
+		await playing
+		await flushMicrotasks()
+
+		const prefetch = gets.find(g => g.uuid === "b")
+
+		expect(prefetch?.signal?.aborted).toBe(false)
+
+		audio.skipTo(2).catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(prefetch?.signal?.aborted).toBe(true)
+	})
+
+	// Plays "a" to completion of its load and its first playing status, leaving the player audibly playing it.
+	async function playFirst(audio: AudioTestContext["audio"], playlist: MockPlayer, gets: PendingGet[]): Promise<void> {
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		gets.find(g => g.uuid === "a")?.resolve()
+
+		await playing
+
+		playlist.playing = true
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 10, duration: 100 })
+	}
+
+	it("mutes and loops the outgoing track while the next one loads instead of pausing it", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		playlist.pause.mockClear()
+		playlist.replace.mockClear()
+
+		const next = audio.next()
+
+		await flushMicrotasks()
+
+		expect(audio.getLoading()).toBe(true)
+		expect(playlist.muted).toBe(true)
+		expect(playlist.loop).toBe(true)
+		expect(playlist.pause).not.toHaveBeenCalled()
+		expect(playlist.replace).not.toHaveBeenCalled()
+
+		gets.filter(g => g.uuid === "b")
+			.at(-1)
+			?.resolve()
+
+		await next
+
+		expect(playlist.replace).toHaveBeenCalledWith(expect.objectContaining({ uri: "file:///cache/b.mp3" }))
+		expect(playlist.muted).toBe(false)
+		expect(playlist.loop).toBe(false)
+		expect(playlist.pause).not.toHaveBeenCalled()
+	})
+
+	it("restarts an already-ended outgoing track muted so the session stays alive", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		// "a" reached its end and stopped.
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, isLoaded: true, currentTime: 100, duration: 100 })
+
+		playlist.seekTo.mockClear()
+		playlist.play.mockClear()
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(playlist.muted).toBe(true)
+		expect(playlist.seekTo).toHaveBeenCalledWith(0)
+		expect(playlist.play).toHaveBeenCalled()
+	})
+
+	it("ignores the muted outgoing track's end and error while loading", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3"), makeQueueItem("c", "c.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		const requests = gets.length
+
+		statusListenerOf(playlist)({ playing: false, isLoaded: true, didJustFinish: true, currentTime: 100, duration: 100 })
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, error: "decode failed", currentTime: 0, duration: 100 })
+
+		await flushMicrotasks()
+
+		expect(audio.getPosition()).toBe(1)
+		expect(gets.length).toBe(requests)
+		expect(audio.getLoading()).toBe(true)
+	})
+
+	it("a remote pause during a load bails to paused on the target, unmuted and held", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		const next = audio.next()
+
+		await flushMicrotasks()
+
+		// Lock screen pause acts natively on the muted outgoing track.
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 12, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(false)
+
+		playlist.play.mockClear()
+
+		gets.filter(g => g.uuid === "b")
+			.at(-1)
+			?.resolve()
+
+		await next
+
+		expect(playlist.replace).toHaveBeenLastCalledWith(expect.objectContaining({ uri: "file:///cache/b.mp3" }))
+		expect(playlist.play).not.toHaveBeenCalled()
+		expect(playlist.muted).toBe(false)
+		expect(playlist.loop).toBe(false)
+		expect(audio.holdsCurrent()).toBe(true)
+
+		// The in-app (or a remote) play now acts on the target directly.
+		audio.resume()
+
+		expect(playlist.play).toHaveBeenCalled()
+	})
+
+	it("a remote play during a load restores the intent, still muted", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		const next = audio.next()
+
+		await flushMicrotasks()
+
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 12, duration: 100 })
+
+		playlist.playing = true
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 12, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(true)
+		expect(playlist.muted).toBe(true)
+
+		gets.filter(g => g.uuid === "b")
+			.at(-1)
+			?.resolve()
+
+		await next
+
+		expect(playlist.replace).toHaveBeenLastCalledWith(expect.objectContaining({ uri: "file:///cache/b.mp3" }))
+		expect(playlist.muted).toBe(false)
+	})
+
+	it("does not mirror our own muted play as a remote command", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		playlist.playing = false
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		// A status emitted before our play landed, then the one confirming it.
+		statusListenerOf(playlist)({ playing: false, isLoaded: true, currentTime: 12, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(true)
+
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 12, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(true)
+	})
+
+	it("after a failed load a remote play reloads the target, staying muted until it is swapped in", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		vi.mocked(audioCache.get).mockRejectedValueOnce(new Error("download failed"))
+
+		playlist.pause.mockClear()
+
+		await expect(audio.next()).rejects.toThrow("download failed")
+
+		expect(audio.getLoading()).toBe(false)
+		expect(audio.getIntendPlaying()).toBe(false)
+		expect(playlist.pause).toHaveBeenCalled()
+		expect(audio.holdsCurrent()).toBe(false)
+
+		// The native pause lands.
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 12, duration: 100 })
+
+		const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_000)
+
+		// A lock-screen play starts the muted stale item: the target reloads.
+		playlist.playing = true
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, mute: true, currentTime: 12, duration: 100 })
+
+		expect(audio.getLoading()).toBe(true)
+		expect(playlist.muted).toBe(true)
+
+		nowSpy.mockRestore()
+
+		gets.filter(g => g.uuid === "b")
+			.at(-1)
+			?.resolve()
+
+		await flushMicrotasks()
+
+		expect(playlist.replace).toHaveBeenLastCalledWith(expect.objectContaining({ uri: "file:///cache/b.mp3" }))
+		expect(playlist.muted).toBe(false)
+	})
+
+	it("statuses right after our own commands are never taken for a remote play", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		playlist.playing = false
+
+		vi.mocked(audioCache.get).mockRejectedValueOnce(new Error("download failed"))
+
+		await expect(audio.next()).rejects.toThrow("download failed")
+
+		// A late "playing" from our muted restart, arriving after the failure.
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, mute: true, currentTime: 0, duration: 100 })
+
+		expect(audio.getLoading()).toBe(false)
+	})
+
+	it("an auto-advance retry keeps the outgoing track silent between failed attempts, pausing only when it gives up", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3"), makeQueueItem("c", "c.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		vi.mocked(audioCache.get).mockRejectedValueOnce(new Error("b failed"))
+
+		playlist.pause.mockClear()
+
+		statusListenerOf(playlist)({ playing: false, isLoaded: true, didJustFinish: true, currentTime: 100, duration: 100 })
+
+		await flushMicrotasks()
+
+		// b failed; c is loading and nothing paused in between.
+		expect(audio.getPosition()).toBe(2)
+		expect(audio.getLoading()).toBe(true)
+		expect(playlist.pause).not.toHaveBeenCalled()
+		expect(playlist.muted).toBe(true)
+
+		gets.filter(g => g.uuid === "c")
+			.at(-1)
+			?.resolve()
+
+		await flushMicrotasks()
+
+		expect(playlist.replace).toHaveBeenLastCalledWith(expect.objectContaining({ uri: "file:///cache/c.mp3" }))
+		expect(playlist.pause).not.toHaveBeenCalled()
+	})
+
+	it("a muted status emitted by the loop setter after the swap does not count as played (iOS)", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		// Like iOS' isLooping didSet: the setter queues a status, delivered asynchronously.
+		const queued: Record<string, unknown>[] = []
+		let loop = playlist.loop
+
+		Object.defineProperty(playlist, "loop", {
+			configurable: true,
+			get: () => loop,
+			set: (value: boolean) => {
+				loop = value
+
+				queued.push({ playing: true, isLoaded: true, mute: playlist.muted, loop: value, currentTime: 50, duration: 100 })
+			}
+		})
+
+		vi.mocked(logger.info).mockClear()
+
+		const next = audio.next()
+
+		await flushMicrotasks()
+
+		gets.filter(g => g.uuid === "b")
+			.at(-1)
+			?.resolve()
+
+		await next
+
+		for (const status of queued) {
+			statusListenerOf(playlist)(status)
+		}
+
+		expect(queued.length).toBeGreaterThan(0)
+		expect(queued.every(status => status["mute"] === true)).toBe(true)
+		expect(audio.holdsCurrent()).toBe(false)
+		expect(vi.mocked(logger.info).mock.calls.some(call => call[1] === "track load" && (call[2] as { uuid: string }).uuid === "b")).toBe(
+			false
+		)
+
+		// The new track's own playing status completes it.
+		startPlaying(playlist)
+
+		expect(audio.holdsCurrent()).toBe(true)
+		expect(vi.mocked(logger.info).mock.calls.some(call => call[1] === "track load" && (call[2] as { uuid: string }).uuid === "b")).toBe(
+			true
+		)
+	})
+
+	it("a remote pause of the playing track is mirrored, so time passing never auto-advances", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const { audio, playlist } = await createAudio()
+
+			await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+			await audio.play()
+
+			playlist.playing = true
+			playlist.duration = 100
+			playlist.currentTime = 10
+			statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 10, duration: 100 })
+
+			expect(audio.holdsCurrent()).toBe(true)
+
+			// Lock screen pause (or a call interruption) mid-track.
+			playlist.playing = false
+			statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 10, duration: 100 })
+
+			expect(audio.getIntendPlaying()).toBe(false)
+
+			playlist.replace.mockClear()
+
+			await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+
+			expect(playlist.replace).not.toHaveBeenCalled()
+			expect(audio.getPosition()).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("buffering or waiting is not a pause", async () => {
+		const { audio, playlist } = await createAudio()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+		await audio.play()
+
+		startPlaying(playlist)
+
+		statusListenerOf(playlist)({
+			playing: false,
+			timeControlStatus: "waitingToPlayAtSpecifiedRate",
+			isLoaded: true,
+			currentTime: 10,
+			duration: 100
+		})
+		statusListenerOf(playlist)({
+			playing: false,
+			timeControlStatus: "paused",
+			isBuffering: true,
+			isLoaded: true,
+			currentTime: 10,
+			duration: 100
+		})
+
+		expect(audio.getIntendPlaying()).toBe(true)
+	})
+
+	it("a native resume restores the intent so end detection works again", async () => {
+		const { audio, playlist } = await createAudio()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await audio.play()
+
+		startPlaying(playlist)
+
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 10, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(false)
+
+		// Resumed from the lock screen.
+		playlist.playing = true
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 11, duration: 100 })
+
+		expect(audio.getIntendPlaying()).toBe(true)
+
+		// Stopped at the end without didJustFinish: background-safe end detection advances.
+		playlist.replace.mockClear()
+		playlist.playing = false
+		statusListenerOf(playlist)({ playing: false, timeControlStatus: "paused", isLoaded: true, currentTime: 100, duration: 100 })
+
+		await flushMicrotasks()
+
+		expect(audio.getPosition()).toBe(1)
+		expect(playlist.replace).toHaveBeenCalled()
+	})
+
+	it("replaceQueue pauses and rethrows when the shuffle read fails", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+		const secureStoreModule = await import("@/lib/secureStore")
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		playlist.pause.mockClear()
+		vi.mocked(secureStoreModule.default.get).mockRejectedValueOnce(new Error("keychain locked"))
+
+		await expect(audio.replaceQueue({ items: [makeQueueItem("x", "x.mp3")] })).rejects.toThrow("keychain locked")
+
+		expect(playlist.pause).toHaveBeenCalled()
+		expect(audio.getLoading()).toBe(false)
+	})
+
+	it("stop during a load pauses, aborts and clears loading", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		playlist.pause.mockClear()
+
+		await audio.stop()
+
+		expect(playlist.pause).toHaveBeenCalled()
+		expect(gets.filter(g => g.uuid === "b").at(-1)?.signal?.aborted).toBe(true)
+		expect(audio.getLoading()).toBe(false)
+	})
+
+	it("replaceQueue mutes the outgoing track and an empty result stops it and clears loading", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(audio.getLoading()).toBe(true)
+
+		playlist.pause.mockClear()
+
+		const undecryptable = makeQueueItem("x", "x.mp3")
+
+		undecryptable.item.data.undecryptable = true
+
+		await audio.replaceQueue({ items: [undecryptable] })
+
+		expect(audio.getLoading()).toBe(false)
+		expect(playlist.pause).toHaveBeenCalled()
+		expect(gets.filter(g => g.uuid === "b").at(-1)?.signal?.aborted).toBe(true)
+	})
+
+	it("replaceQueue mutes (not pauses) when a new track follows", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		playlist.pause.mockClear()
+
+		await audio.replaceQueue({ items: [makeQueueItem("x", "x.mp3")] })
+
+		expect(playlist.muted).toBe(true)
+		expect(playlist.pause).not.toHaveBeenCalled()
+	})
+
+	it("replaceQueue onto the loading track keeps its download for the following play()", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		const loadingB = gets.filter(g => g.uuid === "b").at(-1)
+
+		await audio.replaceQueue({ items: [makeQueueItem("b", "b.mp3"), makeQueueItem("c", "c.mp3")] })
+
+		expect(loadingB?.signal?.aborted).toBe(false)
+
+		audio.play().catch(() => {})
+
+		await flushMicrotasks()
+
+		// The new load attached before the old one was let go.
+		expect(gets.at(-1)?.uuid).toBe("b")
+		expect(gets.at(-1)?.abortedWhenCalled.at(gets.indexOf(loadingB as PendingGet))).toBe(false)
+	})
+
+	it("keeps the next-track prefetch when the current track is only reloaded", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+		await flushMicrotasks()
+
+		const prefetch = gets.find(g => g.uuid === "b")
+
+		expect(prefetch).toBeDefined()
+
+		// Re-tap the playing track.
+		const reload = audio.skipTo(0)
+
+		await flushMicrotasks()
+
+		gets.filter(g => g.uuid === "a")
+			.at(-1)
+			?.resolve()
+
+		await reload
+		await flushMicrotasks()
+
+		expect(prefetch?.signal?.aborted).toBe(false)
+		expect(gets.filter(g => g.uuid === "b")).toHaveLength(1)
+	})
+
+	it("shows the target on the lock screen while it loads", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+		await playFirst(audio, playlist, gets)
+		await flushMicrotasks()
+
+		playlist.updateLockScreenMetadata.mockClear()
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(playlist.updateLockScreenMetadata).toHaveBeenLastCalledWith(expect.objectContaining({ title: "b.mp3" }))
+	})
+
+	it("resume during a load keeps the load and plays once it is ready", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		audio.pause()
+
+		expect(audio.getIntendPlaying()).toBe(false)
+
+		playlist.play.mockClear()
+
+		audio.resume()
+
+		expect(audio.getIntendPlaying()).toBe(true)
+		expect(playlist.play).not.toHaveBeenCalled()
+
+		gets[0]?.resolve()
+
+		await playing
+
+		expect(playlist.replace).toHaveBeenCalledWith(expect.objectContaining({ uri: "file:///cache/a.mp3" }))
+		expect(playlist.play).toHaveBeenCalled()
+		expect(events.emit).toHaveBeenCalledWith("audioIntendPlaying", true)
+	})
+
+	it("previous during a load steps back instead of restarting the outgoing track", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		gets[0]?.resolve()
+
+		await playing
+
+		playlist.currentTime = 42
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		playlist.seekTo.mockClear()
+
+		audio.previous().catch(() => {})
+
+		await flushMicrotasks()
+
+		expect(playlist.seekTo).not.toHaveBeenCalled()
+		expect(audio.getPosition()).toBe(0)
+		expect(gets.at(-1)?.uuid).toBe("a")
+	})
+
+	it("seek is ignored while a load is in flight", async () => {
+		const { audio, playlist } = await createAudio()
+
+		controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		audio.play().catch(() => {})
+
+		await flushMicrotasks()
+
+		playlist.seekTo.mockClear()
+
+		await audio.seek(30)
+
+		expect(playlist.seekTo).not.toHaveBeenCalled()
+	})
+
+	it("pushes the loaded metadata to the list rows' query", async () => {
+		const { audio } = await createAudio()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+		await audio.play()
+
+		expect(cachedAudioMetadataQuerySet).toHaveBeenCalledWith({
+			uuid: "a",
+			metadata: expect.objectContaining({ title: "Test Song" })
+		})
+	})
+
+	it("writes one load record with every field once the track plays", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+
+		secureStoreMap.set("transfers.performancePreset", "fast")
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		gets[0]?.resolve()
+
+		await playing
+
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 0, duration: 100 })
+
+		await flushMicrotasks()
+
+		const records = vi.mocked(logger.info).mock.calls.filter(call => call[1] === "track load")
+
+		expect(records).toHaveLength(1)
+		expect(records[0]?.[2]).toEqual({
+			gen: expect.any(Number),
+			uuid: "a",
+			ext: "mp3",
+			sizeBytes: expect.any(Number),
+			trigger: "tap",
+			cacheHit: "miss",
+			mutexWaitMs: 1,
+			downloadMs: 2,
+			parseWaitMs: 3,
+			parseMs: 4,
+			coverMs: 5,
+			replaceToPlayingMs: expect.any(Number),
+			totalMs: expect.any(Number),
+			outcome: "played",
+			inflightAudioDownloads: undefined,
+			transferPreset: "fast"
+		})
+
+		// A later playing status does not write it again.
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 1, duration: 100 })
+
+		await flushMicrotasks()
+
+		expect(vi.mocked(logger.info).mock.calls.filter(call => call[1] === "track load")).toHaveLength(1)
+	})
+
+	it("logs a load slower than the threshold at warn", async () => {
+		const { audio, playlist } = await createAudio()
+		const gets = controlledGets()
+		const { SLOW_LOAD_WARN_MS } = await import("@/features/audio/audio")
+		const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000)
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		nowSpy.mockReturnValue(1_000 + SLOW_LOAD_WARN_MS + 1)
+
+		gets[0]?.resolve()
+
+		await playing
+
+		statusListenerOf(playlist)({ playing: true, isLoaded: true, currentTime: 0, duration: 100 })
+
+		await flushMicrotasks()
+
+		expect(logger.warn).toHaveBeenCalledWith(
+			"audio",
+			"slow track load",
+			expect.objectContaining({ uuid: "a", outcome: "played", totalMs: SLOW_LOAD_WARN_MS + 1 })
+		)
+		expect(vi.mocked(logger.info).mock.calls.some(call => call[1] === "track load")).toBe(false)
+	})
+
+	it("records superseded and paused-bail outcomes with their trigger", async () => {
+		const { audio } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+
+		audio.play().catch(() => {})
+
+		await flushMicrotasks()
+
+		const second = audio.next()
+
+		await flushMicrotasks()
+
+		audio.pause()
+
+		gets[1]?.resolve()
+
+		await second
+		await flushMicrotasks()
+
+		const records = vi
+			.mocked(logger.info)
+			.mock.calls.filter(call => call[1] === "track load")
+			.map(call => call[2] as Record<string, unknown>)
+
+		expect(records).toEqual([
+			expect.objectContaining({ uuid: "a", trigger: "tap", outcome: "superseded", replaceToPlayingMs: null }),
+			expect.objectContaining({ uuid: "b", trigger: "next", outcome: "pausedBail" })
+		])
+	})
+
+	it("closes the record as pausedBeforePlaying, stopped or error with their own outcome", async () => {
+		const { audio } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3"), makeQueueItem("b", "b.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		gets[0]?.resolve()
+
+		await playing
+
+		// Replaced, then paused before any playing status.
+		audio.pause()
+
+		audio.next().catch(() => {})
+
+		await flushMicrotasks()
+
+		await audio.stop()
+
+		vi.mocked(audioCache.get).mockRejectedValueOnce(new Error("boom"))
+
+		await expect(audio.play()).rejects.toThrow("boom")
+
+		const outcomes = vi
+			.mocked(logger.info)
+			.mock.calls.filter(call => call[1] === "track load")
+			.map(call => (call[2] as { uuid: string; outcome: string }).outcome)
+
+		expect(outcomes).toEqual(["pausedBeforePlaying", "stopped", "error"])
+	})
+
+	it("logs the transfer preset read when the load started", async () => {
+		const { audio, playlist } = await createAudio()
+
+		secureStoreMap.set("transfers.performancePreset", "fast")
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+		await audio.play()
+
+		secureStoreMap.set("transfers.performancePreset", "slow")
+
+		startPlaying(playlist)
+
+		const record = vi.mocked(logger.info).mock.calls.find(call => call[1] === "track load")?.[2] as { transferPreset: string }
+
+		expect(record.transferPreset).toBe("fast")
+	})
+
+	it("warns once when a load keeps loading true past the stuck threshold", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const { LOADING_STUCK_WARN_MS } = await import("@/features/audio/audio")
+			const { audio } = await createAudio()
+
+			controlledGets()
+
+			await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+			audio.play().catch(() => {})
+
+			await vi.advanceTimersByTimeAsync(LOADING_STUCK_WARN_MS - 1)
+
+			expect(logger.warn).not.toHaveBeenCalledWith("audio", "track load still pending", expect.anything())
+
+			await vi.advanceTimersByTimeAsync(1)
+
+			expect(logger.warn).toHaveBeenCalledWith(
+				"audio",
+				"track load still pending",
+				expect.objectContaining({ uuid: "a", ext: "mp3", trigger: "tap" })
+			)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("stop aborts the in-flight load and clears loading", async () => {
+		const { audio } = await createAudio()
+		const gets = controlledGets()
+
+		await audio.appendToQueue([makeQueueItem("a", "a.mp3")])
+
+		const playing = audio.play()
+
+		await flushMicrotasks()
+
+		await audio.stop()
+
+		expect(gets[0]?.signal?.aborted).toBe(true)
+		expect(audio.getLoading()).toBe(false)
+
+		await expect(playing).resolves.toBeUndefined()
 	})
 })

@@ -6,11 +6,11 @@ import audio, { type PlaylistWithItems, useIsCurrentTrack } from "@/features/aud
 import { PressableScale } from "@/components/ui/pressables"
 import { driveItemDisplayName } from "@/lib/decryption"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
-import useAudioMetadataQuery from "@/features/audio/queries/useAudioMetadata.query"
+import useCachedAudioMetadataQuery from "@/features/audio/queries/useCachedAudioMetadata.query"
 import AudioThumbnail from "@/components/ui/audioThumbnail"
 import { useReorderableDrag } from "react-native-reorderable-list"
 import { selectPlaylists } from "@/features/audio/playlistsSelect"
-import { replaceQueueAndPlay } from "@/features/audio/components/playlistMenuButtons"
+import { replaceQueueAndPlay, startPlayback } from "@/features/audio/components/playlistMenuButtons"
 import Menu, { type MenuButton } from "@/components/ui/menu"
 import EllipsisMenuTrigger from "@/components/ui/ellipsisMenuTrigger"
 import usePlaylistTracksStore, { type PlaylistTrack } from "@/features/audio/store/usePlaylistTracks.store"
@@ -21,9 +21,10 @@ import { type TFunction } from "i18next"
 import logger from "@/lib/logger"
 
 // Replaces the queue with the track's playlist (starting at the track) and starts playback.
-// Shared by the row tap (primary action) and the trailing dropdown's "play" button.
+// Shared by the row tap (primary action) and the trailing dropdown's "play" button. Not behind the
+// full-screen loader: the queue switches at once and the player shows the track loading.
 async function playTrack({ t, track, playlist }: { t: TFunction; track: PlaylistTrack; playlist: PlaylistWithItems }): Promise<void> {
-	const result = await runWithLoading(async () => {
+	const result = await run(async () => {
 		const index = playlist.files.findIndex(f => f.uuid === track.uuid)
 
 		await replaceQueueAndPlay({
@@ -104,7 +105,7 @@ export function buildTrackButtons({ t, track, playlist }: { t: TFunction; track:
 			title: t("add_to_queue"),
 			icon: "queue",
 			onPress: async () => {
-				const result = await runWithLoading(async () => {
+				const result = await run(async () => {
 					const queueLengthBefore = audio.getQueue().length
 
 					const added = await audio.addToQueue({
@@ -119,7 +120,7 @@ export function buildTrackButtons({ t, track, playlist }: { t: TFunction; track:
 					}
 
 					if (queueLengthBefore === 0) {
-						await audio.play()
+						startPlayback()
 					}
 				})
 
@@ -193,7 +194,7 @@ export function Track({ track, playlist, reorderDisabled }: { track: PlaylistTra
 		}))
 	)
 
-	const audioMetadataQuery = useAudioMetadataQuery({
+	const audioMetadataQuery = useCachedAudioMetadataQuery({
 		type: "drive",
 		data: {
 			uuid: track.item.data.uuid,

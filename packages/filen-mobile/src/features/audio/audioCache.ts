@@ -13,6 +13,7 @@ import { META_FILE_SUFFIX, metaFileName } from "@/lib/metaFile"
 import { CACHE_MAX_SIZE_BYTES } from "@/lib/cacheEviction"
 import { GC_AGE_MS, GC_CONCURRENCY } from "@/lib/cacheGc"
 import logger from "@/lib/logger"
+import { SharedTasks, createAbortError } from "@/lib/sharedTask"
 import { isFileItem } from "@/features/drive/driveSelectors"
 import { loadMimeTypes } from "@/lib/utils"
 
@@ -43,7 +44,7 @@ function hasMetadata(m: Metadata): m is NonNullable<Metadata> {
 }
 
 // Tags are immutable per uuid, so a parsed result only needs refetching once its cover file is gone.
-// null is not servable: get() also returns null after swallowed transient parse/IO failures, which must keep retrying.
+// null is not servable: get() also returns null after swallowed transient failures; refetchUnlessServable bounds those retries.
 export function isMetadataServable(data: Metadata | undefined): boolean {
 	return !!data && (!data.pictureUri || new FileSystem.File(data.pictureUri).exists)
 }
@@ -73,7 +74,30 @@ function audioFileTooLargeToParse(sizeBytes: number | null | undefined): boolean
 	return typeof sizeBytes === "number" && sizeBytes > AUDIO_METADATA_MAX_PARSE_SIZE_BYTES
 }
 
+export type AudioLoadStats = {
+	cacheHit: "offline" | "fileCache" | "miss"
+	mutexWaitMs: number
+	downloadMs: number
+	parseWaitMs: number
+	parseMs: number
+	coverMs: number
+}
+
+export type AudioLoadResult = {
+	audio: FileSystem.File
+	metadata: Metadata
+	stats: AudioLoadStats
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+	if (signal.aborted) {
+		throw createAbortError()
+	}
+}
+
 export class AudioCache extends DiskCache {
+	private readonly loads = new SharedTasks<string, AudioLoadResult>()
+
 	// Global gate so concurrent metadata fetches across different items don't pile
 	// parseWebStream's JS-thread work on at once (Hermes is single-threaded — see
 	// AUDIO_METADATA_MAX_CONCURRENT_PARSES). The per-key mutex below only serializes
@@ -98,16 +122,15 @@ export class AudioCache extends DiskCache {
 		}
 	}
 
-	public async getMetadata({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<Metadata> {
+	// Sidecar only: never downloads or parses. null when no usable sidecar exists (list rows show the
+	// file name until a playback fills it).
+	public async getCachedMetadata({ item }: { item: CacheItem }): Promise<Metadata> {
 		if (item.type === "drive" && !isFileItem(item.data)) {
 			throw new Error("Item must be a file or shared file")
 		}
 
-		// AU-08: metadata-only fast path. The metadata sidecar (tiny) and the audio BYTES (large,
-		// in fileCache under its own 250MB cap) evict INDEPENDENTLY, so the steady state is "sidecar
-		// present, bytes gone". Return a valid sidecar WITHOUT requiring the bytes and WITHOUT falling
-		// through to get() -> fileCache.get() (a full re-download) just to render a title/cover. Only a
-		// missing / empty / corrupt / no-metadata sidecar falls back to the full get() (download + parse).
+		// The sidecar (tiny) and the audio bytes (fileCache, own 250MB cap) evict independently, so a
+		// valid sidecar is served without the bytes.
 		const cached = await run(async defer => {
 			await this.clearBarrier.enter()
 
@@ -118,7 +141,7 @@ export class AudioCache extends DiskCache {
 			const { metadata: metadataFile } = this.getFiles(item)
 
 			if (!metadataFile.exists || metadataFile.size === 0) {
-				return undefined
+				return null
 			}
 
 			try {
@@ -128,17 +151,33 @@ export class AudioCache extends DiskCache {
 					return metadata
 				}
 			} catch (e) {
-				logger.warn("audioCache", "metadata-only sidecar read failed; falling back to full get", {
+				logger.warn("audioCache", "metadata sidecar read failed", {
 					uuid: cacheItemId(item),
 					error: e
 				})
 			}
 
-			return undefined
+			return null
 		})
 
-		if (cached.success && cached.data !== undefined) {
-			return cached.data
+		if (!cached.success) {
+			logger.warn("audioCache", "metadata sidecar lookup failed", {
+				uuid: cacheItemId(item),
+				error: cached.error
+			})
+
+			return null
+		}
+
+		return cached.data
+	}
+
+	// Single-file surfaces (the drive preview) where a full load is expected: sidecar, else download + parse.
+	public async getMetadata({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<Metadata> {
+		const cached = await this.getCachedMetadata({ item })
+
+		if (cached !== null) {
+			return cached
 		}
 
 		return (
@@ -149,22 +188,40 @@ export class AudioCache extends DiskCache {
 		).metadata
 	}
 
-	public async get({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<{
-		audio: FileSystem.File
-		metadata: Metadata
-	}> {
+	public get inflightLoads(): number {
+		return this.loads.size
+	}
+
+	// Concurrent callers of one item share one load (playback and prefetch of the same track); it is
+	// aborted only once every caller with a signal has aborted. Attaches synchronously on call.
+	public async get({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<AudioLoadResult> {
+		if (item.type === "drive" && !isFileItem(item.data)) {
+			throw new Error("Item must be a file or shared file")
+		}
+
+		const name = item.type === "drive" ? item.data.data.decryptedMeta?.name : item.data.name
+
+		if (!name) {
+			throw new Error("Item metadata is not decrypted")
+		}
+
+		const cacheId = cacheItemId(item)
+
+		return await this.loads.run(cacheId, signal, shared => this.load(item, name, cacheId, shared))
+	}
+
+	private async load(item: CacheItem, name: string, cacheId: string, signal: AbortSignal): Promise<AudioLoadResult> {
+		const stats: AudioLoadStats = {
+			cacheHit: "fileCache",
+			mutexWaitMs: 0,
+			downloadMs: 0,
+			parseWaitMs: 0,
+			parseMs: 0,
+			coverMs: 0
+		}
+
 		return await runOrThrow(async defer => {
-			if (item.type === "drive" && !isFileItem(item.data)) {
-				throw new Error("Item must be a file or shared file")
-			}
-
-			const name = item.type === "drive" ? item.data.data.decryptedMeta?.name : item.data.name
-
-			if (!name) {
-				throw new Error("Item metadata is not decrypted")
-			}
-
-			const cacheId = cacheItemId(item)
+			const mutexStart = Date.now()
 
 			await this.clearBarrier.enter()
 
@@ -173,6 +230,10 @@ export class AudioCache extends DiskCache {
 			})
 
 			defer(await this.keyMutexes.acquire(cacheId))
+
+			stats.mutexWaitMs = Date.now() - mutexStart
+
+			throwIfAborted(signal)
 
 			const { audio, metadata: metadataFile } = this.getFiles(item)
 
@@ -183,7 +244,8 @@ export class AudioCache extends DiskCache {
 					if (hasMetadata(metadata)) {
 						return {
 							audio,
-							metadata
+							metadata,
+							stats
 						}
 					}
 				} catch (e) {
@@ -206,10 +268,16 @@ export class AudioCache extends DiskCache {
 				this.noteWrite()
 			})
 
-			const audioFile = await fileCache.get({
+			const downloadStart = Date.now()
+			const { file: audioFile, source } = await fileCache.getWithSource({
 				item,
 				signal
 			})
+
+			stats.downloadMs = Date.now() - downloadStart
+			stats.cacheHit = source === "download" ? "miss" : source
+
+			throwIfAborted(signal)
 
 			let metadata: Metadata = null
 
@@ -228,11 +296,19 @@ export class AudioCache extends DiskCache {
 
 						// Serialize parses across items so concurrent fetches don't pile parseWebStream's
 						// JS-thread work on at once. Held until get() returns (released by the deferred below).
+						const parseWaitStart = Date.now()
+
 						await this.parseSemaphore.acquire()
 
 						defer(() => {
 							this.parseSemaphore.release()
 						})
+
+						stats.parseWaitMs = Date.now() - parseWaitStart
+
+						throwIfAborted(signal)
+
+						const parseStart = Date.now()
 
 						// Loaded on first parse: both are only needed here, and cache hits never reach it.
 						const [{ parseWebStream }, mimeTypes] = await Promise.all([import("music-metadata"), loadMimeTypes()])
@@ -243,6 +319,12 @@ export class AudioCache extends DiskCache {
 							size: audioFile.size
 						})
 
+						stats.parseMs = Date.now() - parseStart
+
+						// music-metadata takes no signal; check between steps instead.
+						throwIfAborted(signal)
+
+						const coverStart = Date.now()
 						const picture = parsedMetadata?.common?.picture?.at(0)
 						let pictureUri: string | null = null
 						let pictureBlurhash: string | null = null
@@ -282,6 +364,8 @@ export class AudioCache extends DiskCache {
 							}
 						}
 
+						stats.coverMs = Date.now() - coverStart
+
 						const tags = normalizeTrackTags(parsedMetadata)
 
 						metadata = {
@@ -312,6 +396,11 @@ export class AudioCache extends DiskCache {
 						}
 					}
 				} catch (e) {
+					// Superseded: leave the sidecar alone; an orphaned cover is swept by gc.
+					if (signal.aborted) {
+						throw e
+					}
+
 					logger.error("audioCache", "audio metadata parse or sidecar write failed", {
 						uuid: cacheId,
 						error: e
@@ -325,7 +414,8 @@ export class AudioCache extends DiskCache {
 
 			return {
 				audio: audioFile,
-				metadata
+				metadata,
+				stats
 			}
 		})
 	}

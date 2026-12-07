@@ -16,6 +16,7 @@ import { metaFileName } from "@/lib/metaFile"
 import { CACHE_MAX_SIZE_BYTES } from "@/lib/cacheEviction"
 import { GC_AGE_MS, GC_CONCURRENCY } from "@/lib/cacheGc"
 import logger from "@/lib/logger"
+import { SharedTasks } from "@/lib/sharedTask"
 import { isFileItem } from "@/features/drive/driveSelectors"
 
 export type Metadata = (
@@ -95,7 +96,14 @@ function metadataMatchesItem(metadata: Metadata, item: CacheItem): boolean {
 	return metadata.data.url === item.data.url && metadata.data.name === item.data.name
 }
 
+export type FileCacheResult = {
+	file: FileSystem.File
+	source: "offline" | "fileCache" | "download"
+}
+
 export class FileCache extends DiskCache {
+	private readonly downloads = new SharedTasks<string, FileCacheResult>()
+
 	public constructor() {
 		super(PARENT_DIRECTORY, "fileCache")
 	}
@@ -236,6 +244,12 @@ export class FileCache extends DiskCache {
 	}
 
 	public async get({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<FileSystem.File> {
+		return (await this.getWithSource({ item, signal })).file
+	}
+
+	// Same as get(), plus where the bytes came from. Concurrent callers of one key share a single fill,
+	// which aborts only once every caller with a signal has aborted.
+	public async getWithSource({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<FileCacheResult> {
 		if (item.type === "drive" && !isFileItem(item.data)) {
 			throw new Error("Item must be a file or shared file")
 		}
@@ -244,10 +258,17 @@ export class FileCache extends DiskCache {
 			const offlineFile = await offline.getLocalFile(item.data)
 
 			if (offlineFile?.exists) {
-				return offlineFile
+				return {
+					file: offlineFile,
+					source: "offline"
+				}
 			}
 		}
 
+		return await this.downloads.run(cacheItemId(item), signal, shared => this.fill(item, shared))
+	}
+
+	private async fill(item: CacheItem, signal: AbortSignal): Promise<FileCacheResult> {
 		return await runOrThrow(async defer => {
 			await this.clearBarrier.enter()
 
@@ -264,7 +285,10 @@ export class FileCache extends DiskCache {
 					const metadata = deserialize(await metadataFile.text()) as Metadata
 
 					if (metadata && Object.keys(metadata).length > 0 && metadataMatchesItem(metadata, item)) {
-						return file
+						return {
+							file,
+							source: "fileCache" as const
+						}
 					}
 				} catch (e) {
 					logger.warn("fileCache", "sidecar parse failed in get, re-downloading", {
@@ -290,7 +314,7 @@ export class FileCache extends DiskCache {
 
 			try {
 				const { authedSdkClient } = await auth.getSdkClients()
-				const wrappedSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
+				const wrappedSignal = wrapAbortSignalForSdk(signal)
 
 				// TC-12: wrapAbortSignalForSdk allocates uniffi handles (controller + signal) with no GC;
 				// free them once the download settles (success OR throw) — previously leaked on every fill.
@@ -356,16 +380,26 @@ export class FileCache extends DiskCache {
 
 				this.scheduleGc()
 
-				return file
+				return {
+					file,
+					source: "download" as const
+				}
 			} catch (e) {
 				if (parentDirectory.exists) {
 					parentDirectory.delete()
 				}
 
-				logger.error("fileCache", "file download/cache failed", {
-					uuid: cacheItemId(item),
-					error: e
-				})
+				// Every caller detached: expected, not a failure.
+				if (signal.aborted) {
+					logger.debug("fileCache", "file download aborted", {
+						uuid: cacheItemId(item)
+					})
+				} else {
+					logger.error("fileCache", "file download/cache failed", {
+						uuid: cacheItemId(item),
+						error: e
+					})
+				}
 
 				throw e
 			}

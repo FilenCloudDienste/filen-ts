@@ -131,7 +131,7 @@ export function buildSelectionMenuButtons({
 			}
 
 			if (queueWasEmpty && audio.getQueue().length > 0) {
-				await audio.play()
+				startPlayback()
 			}
 		}
 	})
@@ -221,8 +221,19 @@ export function buildSelectionMenuButtons({
 }
 
 /**
- * Replaces the queue with the playlist starting at `startingPosition` and starts playback.
- * Callers run it inside `runWithLoading` and own any shuffle/queue preamble.
+ * Starts loading the current queue position without awaiting the download, so nothing blocks: the
+ * player shows the loading state and its controls stay usable. A failed load is reported here.
+ */
+export function startPlayback(): void {
+	audio.play().catch(e => {
+		logger.error("audio", "playback failed to start", { error: e })
+		alerts.error(e)
+	})
+}
+
+/**
+ * Replaces the queue with the playlist starting at `startingPosition` and starts playback without
+ * awaiting the track's download. Callers own any shuffle/queue preamble.
  */
 export async function replaceQueueAndPlay({
 	t,
@@ -245,7 +256,7 @@ export async function replaceQueueAndPlay({
 		alerts.normal(t("cannot_decrypt_toast"))
 	}
 
-	await audio.play()
+	startPlayback()
 }
 
 /**
@@ -262,11 +273,13 @@ export function playlistPlaybackButtons({ t, playlist }: { t: TFunction; playlis
 			title: t("play"),
 			icon: "play",
 			onPress: async () => {
-				const result = await runWithLoading(async () => {
+				// Local queue work only; the download runs behind the player's loading state.
+				const result = await run(async () => {
 					// Plain play is deterministically in-order: clear any inherited shuffle
 					// mode so a previous "Shuffle play" doesn't bleed into this playback.
+					// No clearQueue(): replaceQueue already supersedes the old queue, and stopping would drop the
+					// lock screen and restart a download of the same first track.
 					await audio.setShuffleEnabled(false)
-					await audio.clearQueue()
 					await replaceQueueAndPlay({
 						t,
 						playlist,
@@ -285,7 +298,7 @@ export function playlistPlaybackButtons({ t, playlist }: { t: TFunction; playlis
 			title: t("shuffle_play"),
 			icon: "listBullet",
 			onPress: async () => {
-				const result = await runWithLoading(async () => {
+				const result = await run(async () => {
 					await audio.setShuffleEnabled(true)
 
 					// Start on a random track so "Shuffle play" actually begins shuffled —
@@ -309,7 +322,7 @@ export function playlistPlaybackButtons({ t, playlist }: { t: TFunction; playlis
 			title: t("add_to_queue"),
 			icon: "queue",
 			onPress: async () => {
-				const result = await runWithLoading(async () => {
+				const result = await run(async () => {
 					const queueLengthBefore = audio.getQueue().length
 
 					const addedResults = await audio.appendToQueue(
@@ -324,7 +337,7 @@ export function playlistPlaybackButtons({ t, playlist }: { t: TFunction; playlis
 					}
 
 					if (queueLengthBefore === 0) {
-						await audio.play()
+						startPlayback()
 					}
 				})
 

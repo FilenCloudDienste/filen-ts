@@ -25,7 +25,7 @@ vi.mock("@/features/audio/audio", () => ({
 	default: {
 		clearQueue: vi.fn(),
 		replaceQueue: vi.fn(),
-		play: vi.fn(),
+		play: vi.fn().mockResolvedValue(undefined),
 		setShuffleEnabled: vi.fn(),
 		appendToQueue: vi.fn(async (items: unknown[]) => items.map(() => true)),
 		getQueue: vi.fn(() => []),
@@ -443,6 +443,8 @@ describe("buildPlaylistMenuButtons", () => {
 
 		expect(audio.setShuffleEnabled).toHaveBeenCalledWith(false)
 		expect(audio.replaceQueue).toHaveBeenCalledWith(expect.objectContaining({ startingPosition: 0 }))
+		// replaceQueue supersedes on its own; a stop would drop the lock screen and the first track's download.
+		expect(audio.clearQueue).not.toHaveBeenCalled()
 	})
 
 	it("shufflePlay enables shuffle and starts on a random in-range track", async () => {

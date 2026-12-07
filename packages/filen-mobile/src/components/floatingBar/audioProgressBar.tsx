@@ -11,13 +11,31 @@ function statusToProgress(status: AudioStatus): number {
 	return Math.min(Math.max(status.currentTime / status.duration, 0), 1)
 }
 
+// 0 unless the player holds the current item: during a load (or after one bailed) the status is the
+// outgoing track's.
 function subscribeProgress(onNext: (next: number) => void): () => void {
-	const subscription = events.subscribe("audioStatus", status => {
-		onNext(statusToProgress(status))
+	let status = audio.getStatus()
+	let holdsCurrent = audio.holdsCurrent()
+
+	const emit = () => {
+		onNext(holdsCurrent && status ? statusToProgress(status) : 0)
+	}
+
+	const statusSubscription = events.subscribe("audioStatus", next => {
+		status = next
+
+		emit()
+	})
+
+	const holdsSubscription = events.subscribe("audioHoldsCurrent", next => {
+		holdsCurrent = next
+
+		emit()
 	})
 
 	return () => {
-		subscription.remove()
+		statusSubscription.remove()
+		holdsSubscription.remove()
 	}
 }
 
@@ -26,7 +44,7 @@ const AudioProgressBar = () => {
 	// Seed from the cached status: a paused player emits no audioStatus events, so a 0 seed
 	// would leave the bar empty after remounting (e.g. navigating back to a tab) until resume.
 	const initialStatus = audio.getStatus()
-	const progress = useProgressValue(initialStatus ? statusToProgress(initialStatus) : 0, subscribeProgress)
+	const progress = useProgressValue(initialStatus && audio.holdsCurrent() ? statusToProgress(initialStatus) : 0, subscribeProgress)
 
 	return <ProgressBar progress={progress} />
 }

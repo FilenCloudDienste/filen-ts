@@ -2,13 +2,19 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 
 vi.mock("expo-crypto", async () => await import("@/tests/mocks/expoCrypto"))
 
-vi.mock("@/lib/fileCache", () => ({
-	default: {
-		getFiles: vi.fn(),
-		get: vi.fn(),
-		has: vi.fn().mockResolvedValue(false)
+vi.mock("@/lib/fileCache", () => {
+	const get = vi.fn()
+
+	return {
+		default: {
+			getFiles: vi.fn(),
+			get,
+			// Routes through get() so tests stub one function.
+			getWithSource: async (params: unknown) => ({ file: await get(params), source: "download" }),
+			has: vi.fn().mockResolvedValue(false)
+		}
 	}
-}))
+})
 
 vi.mock("music-metadata", () => ({
 	parseWebStream: vi.fn().mockResolvedValue({
@@ -186,7 +192,7 @@ describe("AudioCache", () => {
 			const result = await cache.get({ item })
 
 			// Falls through to fileCache.get() + re-parse rather than propagating the parse error.
-			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: undefined })
+			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: expect.any(AbortSignal) })
 			expect(parseWebStream).toHaveBeenCalled()
 			expect(result.audio.uri).toBe(audioPath)
 			expect(result.metadata).not.toBeNull()
@@ -207,7 +213,7 @@ describe("AudioCache", () => {
 
 			const result = await cache.get({ item })
 
-			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: undefined })
+			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: expect.any(AbortSignal) })
 			expect(parseWebStream).toHaveBeenCalled()
 			expect(result.audio.uri).toBe(mockAudioFile.uri)
 			expect(result.metadata).not.toBeNull()
@@ -552,7 +558,7 @@ describe("AudioCache", () => {
 			const result = await cache.get({ item })
 
 			// Confirm hashed id was used and fileCache was called for the external item
-			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: undefined })
+			expect(fileCache.get).toHaveBeenCalledWith({ item, signal: expect.any(AbortSignal) })
 			expect(parseWebStream).toHaveBeenCalled()
 			expect(result.audio.uri).toBe(audioPath)
 			expect(result.metadata).not.toBeNull()
@@ -705,6 +711,143 @@ describe("AudioCache", () => {
 			expect(result).not.toBeNull()
 			expect(result!.title).toBe("Solo Song")
 			expect(fileCache.get).not.toHaveBeenCalled()
+		})
+	})
+
+	describe("getCachedMetadata (list rows)", () => {
+		it("returns null for a missing sidecar without downloading or parsing", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-row-miss", "song.mp3"))
+			const { parseWebStream } = await import("music-metadata")
+
+			await expect(cache.getCachedMetadata({ item })).resolves.toBeNull()
+			expect(fileCache.get).not.toHaveBeenCalled()
+			expect(parseWebStream).not.toHaveBeenCalled()
+		})
+
+		it("returns null for an empty or corrupt sidecar without downloading", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-row-corrupt", "song.mp3"))
+
+			fs.set(`${AUDIO_BASE_DIR}/uuid-row-corrupt.filenmeta`, new Uint8Array(new TextEncoder().encode("{not json")))
+
+			await expect(cache.getCachedMetadata({ item })).resolves.toBeNull()
+			expect(fileCache.get).not.toHaveBeenCalled()
+		})
+
+		it("returns a valid sidecar", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-row-hit", "song.mp3"))
+			const metadata: Metadata = {
+				artist: "Row Artist",
+				title: "Row Song",
+				album: null,
+				date: null,
+				duration: 10,
+				pictureUri: null,
+				pictureBlurhash: null,
+				cachedAt: Date.now()
+			}
+
+			fs.set(`${AUDIO_BASE_DIR}/uuid-row-hit.filenmeta`, new Uint8Array(new TextEncoder().encode(serialize(metadata))))
+
+			await expect(cache.getCachedMetadata({ item })).resolves.toMatchObject({ title: "Row Song" })
+			expect(fileCache.get).not.toHaveBeenCalled()
+		})
+	})
+
+	describe("getCachedMetadata failures", () => {
+		it("warns and returns null when the lookup itself fails", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-row-fail", "song.mp3"))
+			const { default: logger } = await import("@/lib/logger")
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {})
+
+			vi.mocked(fileCache.getFiles).mockImplementationOnce(() => {
+				throw new Error("fs unavailable")
+			})
+
+			await expect(cache.getCachedMetadata({ item })).resolves.toBeNull()
+			expect(warn).toHaveBeenCalledWith(
+				"audioCache",
+				"metadata sidecar lookup failed",
+				expect.objectContaining({ uuid: "uuid-row-fail" })
+			)
+
+			warn.mockRestore()
+		})
+	})
+
+	describe("get — shared loads and abort", () => {
+		it("shares one load between concurrent callers and survives one caller's abort", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-shared", "song.mp3"))
+			let finish: () => void = () => {}
+			let innerSignal: AbortSignal | undefined
+
+			vi.mocked(fileCache.get).mockImplementationOnce((async ({ signal }: { signal?: AbortSignal }) => {
+				innerSignal = signal
+
+				await new Promise<void>(resolve => {
+					finish = resolve
+				})
+
+				const file = new File(`${FILE_CACHE_BASE_DIR}/uuid-shared/uuid-shared.mp3`)
+
+				fs.set(file.uri, new Uint8Array([1, 2, 3]))
+
+				return file
+			}) as never)
+
+			const a = new AbortController()
+			const b = new AbortController()
+			const first = cache.get({ item, signal: a.signal })
+			const second = cache.get({ item, signal: b.signal })
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			a.abort()
+
+			await expect(first).rejects.toMatchObject({ name: "AbortError" })
+			expect(innerSignal?.aborted).toBe(false)
+
+			finish()
+
+			const result = await second
+
+			expect(result.audio.exists).toBe(true)
+			expect(result.stats.cacheHit).toBe("miss")
+			expect(fileCache.get).toHaveBeenCalledTimes(1)
+			expect(cache.inflightLoads).toBe(0)
+		})
+
+		it("aborts the inner download once its only caller aborts and keeps an existing sidecar", async () => {
+			const cache = await createAudioCache()
+			const item = wrapDrive(makeFileItem("uuid-abort", "song.mp3"))
+			let innerSignal: AbortSignal | undefined
+
+			vi.mocked(fileCache.get).mockImplementationOnce((async ({ signal }: { signal?: AbortSignal }) => {
+				innerSignal = signal
+
+				return await new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => {
+						const error = new Error("Aborted")
+
+						error.name = "AbortError"
+						reject(error)
+					})
+				})
+			}) as never)
+
+			const controller = new AbortController()
+			const pending = cache.get({ item, signal: controller.signal })
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			controller.abort()
+
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+			expect(innerSignal?.aborted).toBe(true)
 		})
 	})
 

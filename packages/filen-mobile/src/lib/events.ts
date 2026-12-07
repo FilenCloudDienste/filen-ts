@@ -89,6 +89,8 @@ export type Events = {
 	contactsSelect: SelectionResult<"selectedContacts", Contact[]>
 	audioStatus: AudioStatus
 	audioLoading: boolean
+	audioIntendPlaying: boolean
+	audioHoldsCurrent: boolean
 	audioQueue: QueueItem[]
 	audioQueuePosition: number
 	playlistsSelect: SelectionResult<"selectedPlaylists", PlaylistWithItems[]>

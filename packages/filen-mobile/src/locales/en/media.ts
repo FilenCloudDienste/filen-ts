@@ -136,6 +136,14 @@ export const media = {
 	playlist_not_found: "Playlist not found",
 	/** Playlists — action-sheet / menu item: play the playlist from the beginning */
 	play: "Play",
+	/** Audio player — accessibility label of the skip-back button */
+	audio_previous_track: "Previous track",
+	/** Audio player — accessibility label of the skip-forward button */
+	audio_next_track: "Next track",
+	/** Audio player — accessibility label of the spinner shown while a track loads */
+	audio_loading_track: "Loading track",
+	/** Audio player — accessibility label of the button that stops playback and clears the queue */
+	audio_clear_queue: "Stop and clear queue",
 	/** Playlists — action-sheet item: add all tracks of this playlist to the playback queue */
 	add_to_queue: "Add to queue",
 	/** Playlists — action-sheet / menu item: start this playlist in shuffle mode */

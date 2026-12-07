@@ -1,7 +1,8 @@
-import { useQuery, type Query, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
+import { useQuery, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
 import { sortParams } from "@filen/shared"
 import { type FileSource, fileSourceKey, resolveDriveFileItem } from "@/queries/fileSource"
-import audioCache, { isMetadataServable, type Metadata } from "@/features/audio/audioCache"
+import audioCache, { type Metadata } from "@/features/audio/audioCache"
+import { cachedAudioMetadataQuerySet, refetchUnlessServable } from "@/features/audio/queries/useCachedAudioMetadata.query"
 
 export const BASE_QUERY_KEY = "useAudioMetadataQuery"
 
@@ -17,13 +18,21 @@ export async function fetchData(
 			throw new Error("Drive item not found or is not a file")
 		}
 
-		return await audioCache.getMetadata({
+		const metadata = await audioCache.getMetadata({
 			item: {
 				type: "drive",
 				data: item
 			},
 			signal: params.signal
 		})
+
+		// A full load may have just written the sidecar the list rows read.
+		cachedAudioMetadataQuerySet({
+			uuid: params.data.uuid,
+			metadata
+		})
+
+		return metadata
 	}
 
 	return await audioCache.getMetadata({
@@ -33,11 +42,6 @@ export async function fetchData(
 		},
 		signal: params.signal
 	})
-}
-
-// Mounts and reconnects otherwise re-read the sidecar, or re-download the whole track once it expired.
-function refetchUnlessServable(query: Query<Metadata, Error>): boolean | "always" {
-	return query.state.status === "success" && isMetadataServable(query.state.data) ? false : "always"
 }
 
 export function useAudioMetadataQuery(

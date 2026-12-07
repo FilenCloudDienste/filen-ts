@@ -57,6 +57,20 @@ vi.mock("@/lib/auth", () => ({
 	}
 }))
 
+vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
+	cachedAudioMetadataQuerySet: vi.fn(),
+	cachedAudioMetadataQueryGet: vi.fn(() => undefined)
+}))
+
+vi.mock("@/lib/previewType", () => ({
+	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : "")
+}))
+
+vi.mock("@/features/settings/transferConfig", () => ({
+	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY: "transfers.performancePreset",
+	normalizeTransferChoice: (value: unknown) => (typeof value === "string" ? value : "balanced")
+}))
+
 vi.mock("@/features/audio/queries/usePlaylists.query", () => ({
 	playlistsQueryUpdate: vi.fn(),
 	playlistsQueryGet: vi.fn(() => []),
@@ -92,7 +106,7 @@ vi.mock("react-native-quick-crypto", async () => {
 
 import { renderHook, act } from "@testing-library/react"
 import type { AudioStatus } from "expo-audio"
-import audio, { useAudio, useAudioLoading, useAudioPlaying } from "@/features/audio/audio"
+import audio, { useAudio, useAudioHoldsCurrent, useAudioLoading, useAudioPlaying, useAudioShownPlaying } from "@/features/audio/audio"
 import events from "@/lib/events"
 
 function makeStatus(playing: boolean, currentTime: number): AudioStatus {
@@ -156,5 +170,78 @@ describe("useAudioLoading", () => {
 		})
 
 		expect(result.current).toEqual({ loading: false, fromUseAudio: false })
+	})
+})
+
+describe("useAudioShownPlaying", () => {
+	it("shows the intent until the player holds the current track, then the player state, without flicker", () => {
+		const shown: boolean[] = []
+		const { result } = renderHook(() => {
+			const value = useAudioShownPlaying()
+
+			shown.push(value)
+
+			return value
+		})
+
+		act(() => {
+			events.emit("audioHoldsCurrent", false)
+			events.emit("audioStatus", makeStatus(false, 10))
+			events.emit("audioIntendPlaying", true)
+		})
+
+		// The outgoing track is muted/paused, but the requested track will play: show "pause".
+		expect(result.current).toBe(true)
+
+		const from = shown.length
+
+		act(() => {
+			// The load finished (loading false) and the new track was replaced but has not reported
+			// playing yet: still not held, so the intent keeps showing.
+			events.emit("audioLoading", false)
+			events.emit("audioStatus", makeStatus(false, 0))
+		})
+
+		act(() => {
+			events.emit("audioStatus", makeStatus(true, 0))
+			events.emit("audioHoldsCurrent", true)
+		})
+
+		expect(shown.slice(from).every(value => value)).toBe(true)
+		expect(result.current).toBe(true)
+
+		act(() => {
+			events.emit("audioStatus", makeStatus(false, 5))
+		})
+
+		// Held: the player's own state decides (an in-app or remote pause).
+		expect(result.current).toBe(false)
+
+		act(() => {
+			events.emit("audioHoldsCurrent", false)
+			events.emit("audioIntendPlaying", false)
+		})
+
+		expect(result.current).toBe(false)
+	})
+})
+
+describe("useAudioHoldsCurrent", () => {
+	it("seeds from audio.holdsCurrent() and follows audioHoldsCurrent", () => {
+		const { result } = renderHook(() => useAudioHoldsCurrent())
+
+		expect(result.current).toBe(audio.holdsCurrent())
+
+		act(() => {
+			events.emit("audioHoldsCurrent", true)
+		})
+
+		expect(result.current).toBe(true)
+
+		act(() => {
+			events.emit("audioHoldsCurrent", false)
+		})
+
+		expect(result.current).toBe(false)
 	})
 })

@@ -57,6 +57,20 @@ vi.mock("@/lib/auth", () => ({
 	}
 }))
 
+vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
+	cachedAudioMetadataQuerySet: vi.fn(),
+	cachedAudioMetadataQueryGet: vi.fn(() => undefined)
+}))
+
+vi.mock("@/lib/previewType", () => ({
+	extnameOf: (name: string) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".")) : "")
+}))
+
+vi.mock("@/features/settings/transferConfig", () => ({
+	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY: "transfers.performancePreset",
+	normalizeTransferChoice: (value: unknown) => (typeof value === "string" ? value : "balanced")
+}))
+
 vi.mock("@/features/audio/queries/usePlaylists.query", () => ({
 	playlistsQueryUpdate: vi.fn(),
 	playlistsQueryGet: vi.fn(() => []),

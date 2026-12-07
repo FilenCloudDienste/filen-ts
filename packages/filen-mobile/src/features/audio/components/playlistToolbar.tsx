@@ -3,7 +3,7 @@ import View, { CrossGlassContainerView } from "@/components/ui/view"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import Text from "@/components/ui/text"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
-import audio, { useAudio } from "@/features/audio/audio"
+import audio, { useAudio, useAudioHoldsCurrent, useAudioShownPlaying } from "@/features/audio/audio"
 import AudioThumbnail from "@/components/ui/audioThumbnail"
 import { PressableScale } from "@/components/ui/pressables"
 import Ionicons from "@expo/vector-icons/Ionicons"
@@ -12,15 +12,23 @@ import { AudioSlider, FONT_TABULAR_NUMS } from "@/components/drivePreview/previe
 import alerts from "@/lib/alerts"
 import useNowPlayingDisplay from "@/features/audio/hooks/useNowPlayingDisplay"
 import logger from "@/lib/logger"
+import { useTranslation } from "react-i18next"
 
 const PlaylistToolbar = () => {
 	const insets = useSafeAreaInsets()
 	const textForeground = useResolveClassNames("text-foreground")
 	const textBlue500 = useResolveClassNames("text-blue-500")
-	const { queueItem: currentQueueItem, loading, status, loopMode, shuffleEnabled } = useAudio()
+	const { queueItem, loading, status, loopMode, shuffleEnabled } = useAudio()
+	const { t } = useTranslation()
+	const shownPlaying = useAudioShownPlaying()
+	const holdsCurrent = useAudioHoldsCurrent()
 
-	const queueItem = loading ? null : currentQueueItem
-	const buttonsEnabled = !!queueItem && !loading
+	// Controls stay usable while a track loads: skipping or pausing supersedes the load. Seeking and the
+	// position wait until the player holds (and has started) the current item, not the outgoing track.
+	const buttonsEnabled = !!queueItem
+	const seekEnabled = buttonsEnabled && holdsCurrent
+	const currentTime = seekEnabled ? (status?.currentTime ?? 0) : 0
+	const duration = seekEnabled ? (status?.duration ?? 0) : 0
 
 	const { pictureUri, titleLabel, artistLabel } = useNowPlayingDisplay(queueItem)
 
@@ -42,12 +50,23 @@ const PlaylistToolbar = () => {
 							recyclingKey={queueItem ? `toolbar-audio-picture-${queueItem.item.data.uuid}` : undefined}
 						/>
 						<View className="flex-col bg-transparent flex-1 justify-center">
-							<Text
-								numberOfLines={1}
-								ellipsizeMode="middle"
-							>
-								{titleLabel}
-							</Text>
+							<View className="flex-row items-center gap-2 bg-transparent">
+								<Text
+									className="shrink"
+									numberOfLines={1}
+									ellipsizeMode="middle"
+								>
+									{titleLabel}
+								</Text>
+								{loading && (
+									<ActivityIndicator
+										size="small"
+										color={textForeground.color}
+										accessibilityRole="progressbar"
+										accessibilityLabel={t("audio_loading_track")}
+									/>
+								)}
+							</View>
 							<Text
 								className="text-xs text-muted-foreground"
 								numberOfLines={1}
@@ -73,6 +92,8 @@ const PlaylistToolbar = () => {
 								})
 							}}
 							enabled={buttonsEnabled}
+							accessibilityRole="button"
+							accessibilityLabel={t("audio_clear_queue")}
 						>
 							<Ionicons
 								name="close"
@@ -85,15 +106,15 @@ const PlaylistToolbar = () => {
 				<View
 					className={cn(
 						"bg-transparent flex-col items-center px-2 flex-1 w-full",
-						!buttonsEnabled && "opacity-50 pointer-events-none"
+						!seekEnabled && "opacity-50 pointer-events-none"
 					)}
 				>
 					<AudioSlider
 						themed={true}
-						currentTime={!currentQueueItem ? 0 : (status?.currentTime ?? 0)}
-						duration={!currentQueueItem ? 0 : (status?.duration ?? 0)}
+						currentTime={currentTime}
+						duration={duration}
 						onSeek={seconds => {
-							if (!buttonsEnabled) {
+							if (!seekEnabled) {
 								return
 							}
 
@@ -108,13 +129,13 @@ const PlaylistToolbar = () => {
 							className="text-muted-foreground text-xs"
 							style={FONT_TABULAR_NUMS}
 						>
-							{formatSecondsToMediaClock(!currentQueueItem ? 0 : (status?.currentTime ?? 0))}
+							{formatSecondsToMediaClock(currentTime)}
 						</Text>
 						<Text
 							className="text-muted-foreground text-xs"
 							style={FONT_TABULAR_NUMS}
 						>
-							{formatSecondsToMediaClock(!currentQueueItem ? 0 : (status?.duration ?? 0))}
+							{formatSecondsToMediaClock(duration)}
 						</Text>
 					</View>
 				</View>
@@ -157,6 +178,8 @@ const PlaylistToolbar = () => {
 								alerts.error(err)
 							})
 						}}
+						accessibilityRole="button"
+						accessibilityLabel={t("audio_previous_track")}
 					>
 						<Ionicons
 							name="play-skip-back"
@@ -173,25 +196,20 @@ const PlaylistToolbar = () => {
 								return
 							}
 
-							if (status?.playing) {
+							if (shownPlaying) {
 								audio.pause()
 							} else {
 								audio.resume()
 							}
 						}}
+						accessibilityRole="button"
+						accessibilityLabel={shownPlaying ? t("pause") : t("play")}
 					>
-						{loading ? (
-							<ActivityIndicator
-								size="small"
-								color={textForeground.color}
-							/>
-						) : (
-							<Ionicons
-								name={status?.playing ? "pause" : "play"}
-								size={24}
-								color={textForeground.color}
-							/>
-						)}
+						<Ionicons
+							name={shownPlaying ? "pause" : "play"}
+							size={24}
+							color={textForeground.color}
+						/>
 					</PressableScale>
 					<PressableScale
 						hitSlop={15}
@@ -206,6 +224,8 @@ const PlaylistToolbar = () => {
 								alerts.error(err)
 							})
 						}}
+						accessibilityRole="button"
+						accessibilityLabel={t("audio_next_track")}
 					>
 						<Ionicons
 							name="play-skip-forward"

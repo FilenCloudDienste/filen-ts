@@ -1,7 +1,10 @@
 import { createAudioPlayer, setAudioModeAsync, type AudioStatus } from "expo-audio"
 import { AppState, Platform } from "react-native"
 import { Asset } from "expo-asset"
-import audioCache, { type Metadata } from "@/features/audio/audioCache"
+import audioCache, { type Metadata, type AudioLoadResult, type AudioLoadStats } from "@/features/audio/audioCache"
+import { cachedAudioMetadataQueryGet, cachedAudioMetadataQuerySet } from "@/features/audio/queries/useCachedAudioMetadata.query"
+import { extnameOf } from "@/lib/previewType"
+import { TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY, normalizeTransferChoice } from "@/features/settings/transferConfig"
 import type { DriveItem, DriveItemFileExtracted } from "@/types"
 import { useEffect, useState, useSyncExternalStore } from "react"
 import events from "@/lib/events"
@@ -50,6 +53,34 @@ type State = {
 	position: number
 	loading: boolean
 }
+
+// What started a load; logged with every load record.
+export type LoadTrigger = "tap" | "next" | "prev" | "auto" | "remote" | "loop" | "restore"
+
+// pausedBeforePlaying: replaced, then paused before its first playing status. stopped: stop() or clearQueue().
+type LoadOutcome = "played" | "superseded" | "pausedBail" | "pausedBeforePlaying" | "stopped" | "error"
+
+type PendingLoadLog = {
+	generation: number
+	uuid: string
+	ext: string
+	sizeBytes: number
+	trigger: LoadTrigger
+	startedAt: number
+	inflightAudioDownloads: number
+	stats: AudioLoadStats | null
+	replacedAt: number | null
+}
+
+// Statuses this soon after our own play/pause are treated as theirs, never as a remote command.
+const OWN_COMMAND_SETTLE_MS = 1000
+
+// A load (start to first playing status) slower than this logs at warn, which production persists.
+export const SLOW_LOAD_WARN_MS = 10_000
+
+// Warn once when a single load keeps `loading` true for this long.
+export const LOADING_STUCK_WARN_MS = 30_000
+
 
 // When the native didJustFinish end-of-track signal is missed (observed on short
 // 1-5s tracks where iOS can drop AVPlayerItemDidPlayToEndTime), this watchdog
@@ -102,10 +133,59 @@ export class Audio {
 	private trackEndHandledGeneration: number = -1
 
 	// Whether we currently intend to be playing; gates the watchdog so it doesn't poll while paused/stopped.
-	private intendPlaying: boolean = false
+	// Emitted so controls can show the intended state while a track loads.
+	private intendPlayingValue: boolean = false
+
+	private get intendPlaying(): boolean {
+		return this.intendPlayingValue
+	}
+
+	private set intendPlaying(value: boolean) {
+		if (value === this.intendPlayingValue) {
+			return
+		}
+
+		this.intendPlayingValue = value
+
+		events.emit("audioIntendPlaying", value)
+	}
+
+	// Aborts the in-flight load's download and parse once a newer load supersedes it.
+	private loadAbort: AbortController | null = null
+
+	// The uuid the in-flight load fetches, so replaceQueue onto that same track keeps its download.
+	private loadUuid: string | null = null
+
+	// The queue entry the player currently holds (set on replace).
+	private playerItem: QueueItem | null = null
+
+	// The outgoing track is muted and looping while a load runs (see silenceOutgoing).
+	private silenced: boolean = false
+
+	// Set when we command play/pause and the native state will change; cleared by the status that confirms it.
+	private expectedNativePlaying: boolean | null = null
+	private lastNativeCommandAt: number = 0
+	private lastStatusPlaying: boolean = false
+
+	// Replaced but no playing status yet: controls keep showing the intent instead of the old state.
+	private pendingStart: boolean = false
+
+	// Last emitted holdsCurrent().
+	private holdsCurrentValue: boolean = false
+
+	// Last read transfer preset, logged with each load record.
+	private transferPreset: string | null = null
+
+	// The current load's log record, written once it plays or ends otherwise.
+	private pendingLoadLog: PendingLoadLog | null = null
+
+	private loadingStuckTimer: ReturnType<typeof setTimeout> | null = null
 	// True while the player is registered for lock-screen/notification controls. Gates
 	// updateLockScreen into metadata-only updates after the first activation (see there).
 	private lockScreenActive: boolean = false
+
+	// Bumped per updateLockScreen call so a slower, older update can't overwrite a newer one.
+	private lockScreenSequence: number = 0
 
 	// Consecutive watchdog fires with no playback progress while stopped — see TRACK_END_WATCHDOG_MAX_STALLS.
 	// Reset to 0 on every real status update (which means playback is progressing).
@@ -114,6 +194,7 @@ export class Audio {
 	// Aborts the previous next-track prefetch when a newer track starts, so only the most
 	// recent upcoming track is downloaded ahead of time.
 	private prefetchAbort: AbortController | null = null
+	private prefetchUuid: string | null = null
 
 	// Last status emitted by the player. A PAUSED player emits no further playbackStatusUpdate
 	// events, so freshly-mounted consumers (playlist toolbar slider, floating-bar progress) would
@@ -163,6 +244,8 @@ export class Audio {
 					}
 				}
 
+				this.syncHoldsCurrent()
+
 				return result
 			}
 		}
@@ -179,6 +262,25 @@ export class Audio {
 
 			events.emit("audioStatus", status)
 
+			this.mirrorNativePlayback(status)
+
+			// A muted status still describes the outgoing track (or the new one before it is unmuted).
+			if (status.playing && !this.silenced && status.mute !== true) {
+				const pendingLoad = this.pendingLoadLog
+
+				if (pendingLoad && pendingLoad.replacedAt !== null && pendingLoad.generation === this.loadGeneration) {
+					this.finishLoadLog("played")
+				}
+
+				this.setPendingStart(false)
+			}
+
+			// While a load is in flight the player still holds the muted outgoing track: its end or error
+			// must not advance the queue past the track being loaded.
+			if (this.state.loading || this.silenced) {
+				return
+			}
+
 			// AU-02: a track whose bytes loaded but won't actually play (corrupt/unsupported codec, DRM,
 			// mediaServicesReset) surfaces status.error and never fires didJustFinish — the queue would
 			// wedge silently (no sound, no skip), permanently in the background. Treat a playback error on
@@ -187,6 +289,9 @@ export class Audio {
 			// loadGeneration, so repeated error statuses for the same track advance at most once. Gated on
 			// intendPlaying so an error while paused doesn't resurrect playback.
 			if (status.error && this.intendPlaying) {
+				this.finishLoadLog("error")
+				this.setPendingStart(false)
+
 				logger.error("audio", "player reported a playback error; skip-advancing", {
 					generation: this.loadGeneration,
 					error: status.error
@@ -214,7 +319,7 @@ export class Audio {
 		})
 
 		this.player.addListener("remoteNextTrack", () => {
-			this.next().catch(e =>
+			this.next("remote").catch(e =>
 				logger.error("audio", "next() failed from remote control", {
 					position: this.state.position,
 					error: e
@@ -223,7 +328,7 @@ export class Audio {
 		})
 
 		this.player.addListener("remotePreviousTrack", () => {
-			this.previous().catch(e =>
+			this.previous("remote").catch(e =>
 				logger.error("audio", "previous() failed from remote control", {
 					position: this.state.position,
 					error: e
@@ -359,8 +464,8 @@ export class Audio {
 	// does `++loadGeneration` before any await — NOT a re-read of loadGeneration, so an external
 	// next()/skipTo() that bumped the counter during our failed load is still detected as a supersede
 	// on the caller's next iteration (AU-03).
-	private async loadOwnGeneration(failureMessage: string): Promise<number | null> {
-		const loadPromise = this.loadAndPlay(this.state.position)
+	private async loadOwnGeneration(failureMessage: string, trigger: LoadTrigger): Promise<number | null> {
+		const loadPromise = this.loadAndPlay(this.state.position, trigger, true)
 		const ownGeneration = this.loadGeneration
 
 		try {
@@ -409,7 +514,7 @@ export class Audio {
 		// busy-loop (error → re-play → error → ...).
 		if (loopMode === "track" && !forceAdvance) {
 			try {
-				await this.loadAndPlay(this.state.position)
+				await this.loadAndPlay(this.state.position, "loop")
 			} catch (e) {
 				logger.error("audio", "loadAndPlay failed in track-loop", {
 					uuid: this.state.queue[this.state.position]?.item.data.uuid,
@@ -434,7 +539,7 @@ export class Audio {
 				break
 			}
 
-			const failedGeneration = await this.loadOwnGeneration("track skipped during auto-advance due to load failure")
+			const failedGeneration = await this.loadOwnGeneration("track skipped during auto-advance due to load failure", "auto")
 
 			if (failedGeneration === null) {
 				return
@@ -453,7 +558,7 @@ export class Audio {
 			}
 
 			for (let attempt = 0; attempt < this.state.queue.length; attempt++) {
-				const failedGeneration = await this.loadOwnGeneration("track skipped during queue loop-wrap due to load failure")
+				const failedGeneration = await this.loadOwnGeneration("track skipped during queue loop-wrap due to load failure", "loop")
 
 				if (failedGeneration === null) {
 					return
@@ -475,11 +580,17 @@ export class Audio {
 
 		this.intendPlaying = false
 
-		this.player.pause()
+		this.nativePause()
 	}
 
-	private async loadAndPlay(queueIndex: number): Promise<void> {
+	// `keepSilentOnFailure`: handleTrackEnd's skip-on-error retry pauses only once it gives up, so a failed
+	// track doesn't release audio focus (Android) or the session (iOS) between attempts.
+	private async loadAndPlay(queueIndex: number, trigger: LoadTrigger, keepSilentOnFailure: boolean = false): Promise<void> {
 		const generation = ++this.loadGeneration
+
+		// A replaced track that never reached playing was superseded by this load.
+		this.finishLoadLog("superseded")
+		this.setPendingStart(false)
 
 		await run(
 			async defer => {
@@ -488,6 +599,10 @@ export class Audio {
 				defer(() => {
 					if (generation === this.loadGeneration) {
 						this.state.loading = false
+
+						if (!this.pendingStart) {
+							this.clearLoadingStuckTimer()
+						}
 					}
 				})
 
@@ -497,20 +612,113 @@ export class Audio {
 					return
 				}
 
+				const uuid = entry.item.data.uuid
+				const controller = new AbortController()
+				const previousLoad = this.loadAbort
+
+				this.loadAbort = controller
+				this.loadUuid = uuid
+
+				// Join the shared load BEFORE aborting the older load and the prefetch: when either is the
+				// same track, its download keeps running for us instead of restarting.
+				const loadPromise = audioCache.get({
+					item: {
+						type: "drive",
+						data: entry.item
+					},
+					signal: controller.signal
+				})
+
+				previousLoad?.abort()
+
+				// Reloading the held track (loop, restore, re-tap) leaves the next track unchanged: keep its prefetch.
+				if (this.playerItem?.item.data.uuid !== uuid) {
+					this.abortPrefetch()
+				}
+
+				defer(() => {
+					if (this.loadAbort === controller) {
+						this.loadAbort = null
+						this.loadUuid = null
+					}
+				})
+
 				// AU-04: establish intent-to-play BEFORE the (possibly long) download so a pause() that
 				// lands during it flips this to false and is honored by the guard below.
 				this.intendPlaying = true
 
-				const { audio, metadata } = await audioCache.get({
-					item: {
-						type: "drive",
-						data: entry.item
+				this.clearTrackEndWatchdog()
+				this.silenceOutgoing()
+
+				// The lock screen shows the target (cached tags if any) while it loads.
+				if (this.lockScreenActive) {
+					this.updateLockScreen({
+						item: entry,
+						metadata: cachedAudioMetadataQueryGet(uuid) ?? null,
+						generation
+					}).catch(e =>
+						logger.error("audio", "lock screen update failed", {
+							uuid,
+							error: e
+						})
+					)
+				}
+
+				this.refreshTransferPreset()
+
+				this.pendingLoadLog = {
+					generation,
+					uuid,
+					ext: extnameOf(entry.item.data.decryptedMeta?.name ?? "")
+						.slice(1)
+						.toLowerCase(),
+					sizeBytes: Number(entry.item.data.size),
+					trigger,
+					startedAt: Date.now(),
+					inflightAudioDownloads: audioCache.inflightLoads,
+					stats: null,
+					replacedAt: null
+				}
+
+				this.armLoadingStuckTimer(generation)
+
+				let result: AudioLoadResult
+
+				try {
+					result = await loadPromise
+				} catch (e) {
+					if (generation !== this.loadGeneration || controller.signal.aborted) {
+						this.finishLoadLog("superseded", generation)
+
+						return
 					}
+
+					this.finishLoadLog("error", generation)
+
+					// Nothing to play: stop the muted outgoing track and show paused.
+					if (!keepSilentOnFailure) {
+						this.intendPlaying = false
+						this.nativePause()
+					}
+
+					throw e
+				}
+
+				const { audio, metadata, stats } = result
+
+				if (this.pendingLoadLog?.generation === generation) {
+					this.pendingLoadLog.stats = stats
+				}
+
+				// The sidecar now exists: list rows and the now-playing display pick it up without a disk read.
+				cachedAudioMetadataQuerySet({
+					uuid,
+					metadata
 				})
 
-				// Bail if superseded by a newer load, OR if the user paused during the download (AU-04) —
-				// otherwise a pause issued mid-load would be silently overridden and audio would resume.
-				if (generation !== this.loadGeneration || !this.intendPlaying) {
+				if (generation !== this.loadGeneration) {
+					this.finishLoadLog("superseded", generation)
+
 					return
 				}
 
@@ -518,17 +726,46 @@ export class Audio {
 				// the incoming track re-arms it from its own status updates.
 				this.clearTrackEndWatchdog()
 
-				this.player.replace({
+				const source = {
 					uri: audio.uri,
 					name: metadata?.title ?? driveItemName(entry.item)
-				})
+				}
+
+				// The user paused during the download (AU-04): a pause issued mid-load is honored. The target
+				// is still loaded, paused, so the lock screen, a remote play and the in-app resume all act on it.
+				if (!this.intendPlaying) {
+					this.finishLoadLog("pausedBail", generation)
+					this.nativePause()
+					this.replaceSource(source, entry)
+					this.updateLockScreen({
+						item: entry,
+						metadata,
+						generation
+					}).catch(e =>
+						logger.error("audio", "lock screen update failed", {
+							uuid,
+							error: e
+						})
+					)
+
+					return
+				}
+
+				this.replaceSource(source, entry)
 
 				// No seekTo(0) here on purpose: a freshly-replaced AVPlayerItem is already at
 				// time 0, and the previous `await seekTo(0)` opened a gap between replace() and
 				// play() that could lose the end-of-track observer on very short tracks. Keeping
 				// replace()/play() in one synchronous tick avoids that race. intendPlaying was set
 				// before the download and re-checked after it (AU-04), so it is still true here.
-				this.player.play()
+				this.nativePlay()
+
+				// Until its first playing status the old player state says nothing about this track.
+				this.setPendingStart(true)
+
+				if (this.pendingLoadLog?.generation === generation) {
+					this.pendingLoadLog.replacedAt = Date.now()
+				}
 
 				this.updateLockScreen({
 					item: entry,
@@ -536,7 +773,7 @@ export class Audio {
 					generation
 				}).catch(e =>
 					logger.error("audio", "lock screen update failed", {
-						uuid: entry.item.data.uuid,
+						uuid,
 						error: e
 					})
 				)
@@ -545,12 +782,289 @@ export class Audio {
 				// disk in a single tick instead of awaiting a download mid-gap. A long inter-track
 				// gap lets iOS deactivate the audio session and suspend the app in the background,
 				// which is the main reason auto-advance stalls there. Best-effort.
-				this.prefetchNextTrack().catch(() => {})
+				this.prefetchNextTrack(generation).catch(() => {})
 			},
 			{
 				throw: true
 			}
 		)
+	}
+
+	// Swaps the player to `entry`, unmuting first so the new track is never silent.
+	private replaceSource(source: { uri: string; name: string }, entry: QueueItem): void {
+		this.player.replace(source)
+
+		// After replace: on iOS the loop setter emits a status, which must describe the new item (still
+		// muted, so the played check skips it), not the old one. Unmuting last makes every unmuted status
+		// the new item's.
+		if (this.silenced) {
+			this.player.loop = false
+			this.player.muted = false
+			this.silenced = false
+		}
+
+		this.setPlayerItem(entry)
+	}
+
+	// While a load runs, the outgoing track keeps playing muted and looping instead of pausing: a pause
+	// deactivates the iOS audio session (a locked phone may then suspend before the new track starts) and
+	// releases Android audio focus (the app we interrupted resumes). Looping keeps it from ending mid-load.
+	private silenceOutgoing(): void {
+		if (this.playerItem === null) {
+			return
+		}
+
+		// Each load starts the command bookkeeping afresh, so a lost confirmation can't block mirroring.
+		this.expectedNativePlaying = null
+
+		this.muteOutgoing()
+
+		if (!this.player.playing) {
+			const status = this.lastStatus
+
+			// An ended track only restarts from the top (Android stays ENDED on play).
+			if (status && this.statusAtEnd(status)) {
+				this.player.seekTo(0).catch(() => {})
+			}
+
+			this.nativePlay()
+		}
+	}
+
+	private muteOutgoing(): void {
+		if (this.playerItem === null || this.silenced) {
+			return
+		}
+
+		this.player.muted = true
+		this.player.loop = true
+		this.silenced = true
+	}
+
+	// Our own play/pause, so the status mirror can tell them from remote (lock screen, headset, car) commands.
+	private nativePlay(): void {
+		this.expectedNativePlaying = this.player.playing ? null : true
+		this.lastNativeCommandAt = Date.now()
+		this.player.play()
+	}
+
+	private nativePause(): void {
+		this.expectedNativePlaying = this.player.playing ? false : null
+		this.lastNativeCommandAt = Date.now()
+		this.player.pause()
+	}
+
+	// Remote play/pause (lock screen, notification, headset, car) and system pauses (calls, unplugged
+	// headphones) act natively on the player and reach JS only as status changes: mirror them into the intent.
+	private mirrorNativePlayback(status: AudioStatus): void {
+		if (typeof status.playing !== "boolean") {
+			return
+		}
+
+		// Ticks of an already-playing player are not commands; only a start is.
+		const started = status.playing && !this.lastStatusPlaying
+
+		this.lastStatusPlaying = status.playing
+
+		if (this.expectedNativePlaying !== null) {
+			// Our own command, or a status emitted before it landed.
+			if (status.playing === this.expectedNativePlaying) {
+				this.expectedNativePlaying = null
+			}
+
+			return
+		}
+
+		// Only a definite pause counts: iOS reports playing false while waiting or buffering (also at a loop wrap).
+		const definitePause = !status.playing && status.timeControlStatus === "paused" && !status.isBuffering
+
+		if (this.silenced) {
+			if (this.state.loading) {
+				// A remote pause bails the load to paused; a remote play restores the intent. Muted either way.
+				if (status.playing) {
+					this.intendPlaying = true
+				} else if (definitePause) {
+					this.intendPlaying = false
+				}
+
+				return
+			}
+
+			// A remote play on the stale muted item (after a failed load or stop): load the current track,
+			// still muted until it is swapped in. Our own commands' late statuses are not remote.
+			if (started && Date.now() - this.lastNativeCommandAt > OWN_COMMAND_SETTLE_MS) {
+				this.resume("remote")
+			}
+
+			return
+		}
+
+		// The current track, unmuted: a native pause or resume. Natural ends stay with end detection.
+		if (!this.holdsCurrent() || status.mute === true || status.didJustFinish || this.statusAtEnd(status)) {
+			return
+		}
+
+		if (status.playing && !this.intendPlaying) {
+			this.intendPlaying = true
+		} else if (definitePause && this.intendPlaying) {
+			this.intendPlaying = false
+
+			this.clearTrackEndWatchdog()
+		}
+	}
+
+	private statusAtEnd(status: AudioStatus): boolean {
+		return Number.isFinite(status.duration) && status.duration > 0 && status.currentTime >= status.duration - TRACK_END_STATUS_EPSILON_S
+	}
+
+	// Cancels the in-flight load and prefetch without starting another. `keepUuid` keeps a load or prefetch
+	// of that track running for the play() that follows (replaceQueue onto the loading track).
+	private supersedeLoad(outcome: LoadOutcome, keepUuid?: string): void {
+		this.loadGeneration++
+		this.trackEndHandledGeneration = this.loadGeneration
+
+		if (keepUuid === undefined || this.loadUuid !== keepUuid) {
+			this.loadAbort?.abort()
+			this.loadAbort = null
+			this.loadUuid = null
+		}
+
+		if (keepUuid === undefined || this.prefetchUuid !== keepUuid) {
+			this.abortPrefetch()
+		}
+
+		this.finishLoadLog(outcome)
+		this.setPendingStart(false)
+		this.clearLoadingStuckTimer()
+
+		if (this.state.loading) {
+			this.state.loading = false
+		}
+	}
+
+	private abortPrefetch(): void {
+		this.prefetchAbort?.abort()
+		this.prefetchAbort = null
+		this.prefetchUuid = null
+	}
+
+	private setPlayerItem(item: QueueItem | null): void {
+		this.playerItem = item
+
+		this.syncHoldsCurrent()
+	}
+
+	private setPendingStart(value: boolean): void {
+		if (this.pendingStart === value) {
+			return
+		}
+
+		this.pendingStart = value
+
+		if (!value && !this.state.loading) {
+			this.clearLoadingStuckTimer()
+		}
+
+		this.syncHoldsCurrent()
+	}
+
+	// Whether the player holds the current queue item and has started it: only then do its position,
+	// duration and playing state describe what the UI shows.
+	public holdsCurrent(): boolean {
+		return !this.state.loading && !this.pendingStart && this.playerItem !== null && this.playerItem === this.state.queue[this.state.position]
+	}
+
+	private syncHoldsCurrent(): void {
+		const next = this.holdsCurrent()
+
+		if (next !== this.holdsCurrentValue) {
+			this.holdsCurrentValue = next
+
+			events.emit("audioHoldsCurrent", next)
+		}
+	}
+
+	private refreshTransferPreset(): void {
+		secureStore
+			.get<unknown>(TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY)
+			.then(value => {
+				this.transferPreset = normalizeTransferChoice(value)
+			})
+			.catch(() => {})
+	}
+
+	// Bounds both the load and the wait for the new track's first playing status.
+	private armLoadingStuckTimer(generation: number): void {
+		this.clearLoadingStuckTimer()
+
+		this.loadingStuckTimer = setTimeout(() => {
+			this.loadingStuckTimer = null
+
+			const pending = this.pendingLoadLog
+
+			if (generation !== this.loadGeneration || !(this.state.loading || this.pendingStart) || pending?.generation !== generation) {
+				return
+			}
+
+			logger.warn("audio", "track load still pending", {
+				gen: generation,
+				uuid: pending.uuid,
+				ext: pending.ext,
+				sizeBytes: pending.sizeBytes,
+				trigger: pending.trigger,
+				replaced: pending.replacedAt !== null,
+				elapsedMs: Date.now() - pending.startedAt,
+				inflightAudioDownloads: audioCache.inflightLoads
+			})
+
+			this.setPendingStart(false)
+		}, LOADING_STUCK_WARN_MS)
+	}
+
+	private clearLoadingStuckTimer(): void {
+		if (this.loadingStuckTimer !== null) {
+			clearTimeout(this.loadingStuckTimer)
+
+			this.loadingStuckTimer = null
+		}
+	}
+
+	// Writes the pending load record once. `generation` scopes it to a specific load; omitted = whatever is pending.
+	private finishLoadLog(outcome: LoadOutcome, generation?: number): void {
+		const pending = this.pendingLoadLog
+
+		if (!pending || (generation !== undefined && pending.generation !== generation)) {
+			return
+		}
+
+		this.pendingLoadLog = null
+
+		const now = Date.now()
+		const totalMs = now - pending.startedAt
+		const record = {
+			gen: pending.generation,
+			uuid: pending.uuid,
+			ext: pending.ext,
+			sizeBytes: pending.sizeBytes,
+			trigger: pending.trigger,
+			cacheHit: pending.stats?.cacheHit ?? null,
+			mutexWaitMs: pending.stats?.mutexWaitMs ?? null,
+			downloadMs: pending.stats?.downloadMs ?? null,
+			parseWaitMs: pending.stats?.parseWaitMs ?? null,
+			parseMs: pending.stats?.parseMs ?? null,
+			coverMs: pending.stats?.coverMs ?? null,
+			replaceToPlayingMs: outcome === "played" && pending.replacedAt !== null ? now - pending.replacedAt : null,
+			totalMs,
+			outcome,
+			inflightAudioDownloads: pending.inflightAudioDownloads,
+			transferPreset: this.transferPreset
+		}
+
+		if (totalMs > SLOW_LOAD_WARN_MS) {
+			logger.warn("audio", "slow track load", record)
+		} else {
+			logger.info("audio", "track load", record)
+		}
 	}
 
 	private async updateLockScreen({
@@ -567,11 +1081,12 @@ export class Audio {
 		// now-playing key that isn't overwritten). Android clears the artwork on a missing URL,
 		// and in release builds the asset resolves to a bare drawable name that expo-audio's
 		// URL field rejects, which failed the whole metadata update.
+		const sequence = ++this.lockScreenSequence
 		const artworkUrl = metadata?.pictureUri ?? (Platform.OS === "ios" ? await this.getPlaceholderArtworkUri() : undefined)
 
-		// Resolving the placeholder is async on first use; bail if a newer load has
-		// since superseded this one so we don't overwrite the current track's info.
-		if (generation !== this.loadGeneration) {
+		// Resolving the placeholder is async on first use; bail if a newer load or a newer update (the
+		// loaded track's, after its loading placeholder) has since run, so we don't overwrite it.
+		if (generation !== this.loadGeneration || sequence !== this.lockScreenSequence) {
 			return
 		}
 
@@ -755,10 +1270,16 @@ export class Audio {
 		return loopMode === "queue" ? 0 : null
 	}
 
-	private async prefetchNextTrack(): Promise<void> {
+	private async prefetchNextTrack(generation: number): Promise<void> {
 		try {
 			const shuffle = await this.isShuffleEnabled()
 			const loopMode = await this.getLoopMode()
+
+			// A newer load started meanwhile; it prefetches its own next track.
+			if (generation !== this.loadGeneration) {
+				return
+			}
+
 			const index = this.peekNextPlayIndex(shuffle, loopMode)
 
 			if (index === null) {
@@ -771,20 +1292,38 @@ export class Audio {
 				return
 			}
 
+			// Already fetching this track (the current one was only reloaded): keep it.
+			if (this.prefetchAbort !== null && this.prefetchUuid === entry.item.data.uuid) {
+				return
+			}
+
 			// Only the most recent upcoming track matters — abort any in-flight prefetch.
-			this.prefetchAbort?.abort()
+			this.abortPrefetch()
 
 			const abort = new AbortController()
 
 			this.prefetchAbort = abort
+			this.prefetchUuid = entry.item.data.uuid
 
-			await audioCache.get({
-				item: {
-					type: "drive",
-					data: entry.item
-				},
-				signal: abort.signal
-			})
+			try {
+				const { metadata } = await audioCache.get({
+					item: {
+						type: "drive",
+						data: entry.item
+					},
+					signal: abort.signal
+				})
+
+				cachedAudioMetadataQuerySet({
+					uuid: entry.item.data.uuid,
+					metadata
+				})
+			} finally {
+				if (this.prefetchAbort === abort) {
+					this.prefetchAbort = null
+					this.prefetchUuid = null
+				}
+			}
 		} catch {
 			// Best-effort: a failed or aborted prefetch must never disrupt current playback.
 		}
@@ -909,21 +1448,38 @@ export class Audio {
 		// against the NEW queue and over-advance past the position just set. Bumping the generation AND
 		// marking it handled makes any in-flight or about-to-fire handleTrackEnd bail; intendPlaying=false
 		// + clearing the watchdog avoid a stray resume/fire in the gap before the caller's play().
-		this.loadGeneration++
-		this.trackEndHandledGeneration = this.loadGeneration
-		this.intendPlaying = false
-		this.clearTrackEndWatchdog()
-
 		const droppedBeforePosition = items.slice(0, startingPosition).filter(i => i.item.data.undecryptable).length
 		const filteredItems = items.filter(i => !i.item.data.undecryptable)
 		const adjustedPosition =
 			filteredItems.length === 0 ? 0 : Math.max(0, Math.min(filteredItems.length - 1, startingPosition - droppedBeforePosition))
 		const droppedUndecryptable = items.length > filteredItems.length
 
+		// An in-flight load or prefetch of the new current track keeps running for the caller's play(),
+		// which joins it; anything else is aborted and `loading` cleared, even if no play() follows.
+		this.supersedeLoad("superseded", filteredItems[adjustedPosition]?.item.data.uuid)
+		this.intendPlaying = false
+		this.clearTrackEndWatchdog()
+
+		// The outgoing track goes silent now; an empty queue stops it.
+		if (filteredItems.length === 0) {
+			this.nativePause()
+		} else {
+			this.muteOutgoing()
+		}
+
 		this.state.queue = filteredItems
 		this.state.position = adjustedPosition
 
-		const shuffle = await this.isShuffleEnabled()
+		let shuffle: boolean
+
+		try {
+			shuffle = await this.isShuffleEnabled()
+		} catch (e) {
+			// No play() follows: don't leave the muted track running.
+			this.nativePause()
+
+			throw e
+		}
 
 		if (shuffle && filteredItems.length > 0) {
 			this.reshuffleFrom(adjustedPosition)
@@ -946,9 +1502,9 @@ export class Audio {
 		this.lastStatus = null
 	}
 
-	public async play(): Promise<void> {
+	public async play(trigger: LoadTrigger = "tap"): Promise<void> {
 		if (this.state.queue.length > 0) {
-			await this.loadAndPlay(this.state.position)
+			await this.loadAndPlay(this.state.position, trigger)
 		}
 	}
 
@@ -957,20 +1513,42 @@ export class Audio {
 
 		this.clearTrackEndWatchdog()
 
-		this.player.pause()
+		if (this.pendingLoadLog && this.pendingLoadLog.replacedAt !== null) {
+			this.finishLoadLog("pausedBeforePlaying")
+		}
+
+		this.setPendingStart(false)
+		this.nativePause()
 	}
 
-	public resume(): void {
+	public resume(trigger: LoadTrigger = "restore"): void {
 		if (this.state.queue.length === 0) {
+			return
+		}
+
+		// Paused during a load: the in-flight load plays once it is ready; the muted outgoing track runs
+		// again meanwhile, keeping the session and focus.
+		if (this.state.loading) {
+			this.intendPlaying = true
+
+			if (this.silenced && !this.player.playing) {
+				this.nativePlay()
+			}
+
 			return
 		}
 
 		// A finished queue parks at the end of its last track with that load's end already
 		// consumed: plain play() would stay parked at currentTime≈duration, and any re-fired
 		// end event is deduped per generation. Reload the current track from the start instead
-		// (loadAndPlay bumps the generation, so end-detection re-arms).
-		if (this.trackEndHandledGeneration === this.loadGeneration) {
-			this.loadAndPlay(this.state.position).catch(e =>
+		// (loadAndPlay bumps the generation, so end-detection re-arms). Same when the player still
+		// holds another track (a load that bailed on pause, or a replaced queue).
+		if (
+			this.trackEndHandledGeneration === this.loadGeneration ||
+			this.silenced ||
+			this.playerItem !== this.state.queue[this.state.position]
+		) {
+			this.loadAndPlay(this.state.position, trigger).catch(e =>
 				logger.error("audio", "loadAndPlay failed from resume", {
 					position: this.state.position,
 					uuid: this.state.queue[this.state.position]?.item.data.uuid,
@@ -983,12 +1561,12 @@ export class Audio {
 
 		this.intendPlaying = true
 
-		this.player.play()
+		this.nativePlay()
 	}
 
-	public async next(): Promise<void> {
+	public async next(trigger: LoadTrigger = "next"): Promise<void> {
 		if (await this.advance(1)) {
-			await this.loadAndPlay(this.state.position)
+			await this.loadAndPlay(this.state.position, trigger)
 
 			return
 		}
@@ -997,21 +1575,24 @@ export class Audio {
 
 		if (loopMode === "queue" && this.state.queue.length > 0) {
 			await this.wrapToStart()
-			await this.loadAndPlay(this.state.position)
+			await this.loadAndPlay(this.state.position, trigger)
 		}
 	}
 
-	public async previous(): Promise<void> {
+	public async previous(trigger: LoadTrigger = "prev"): Promise<void> {
+		// Unless the player holds the current item, its position says nothing about it: always step back.
+		const holdsCurrent = this.holdsCurrent()
+
 		// If more than 3 seconds in, restart the current track instead of going back.
 		// Guard against NaN/undefined currentTime (e.g. before playback has started).
-		if (Number.isFinite(this.player.currentTime) && this.player.currentTime > 3) {
+		if (holdsCurrent && Number.isFinite(this.player.currentTime) && this.player.currentTime > 3) {
 			await this.player.seekTo(0)
 
 			return
 		}
 
 		if (await this.advance(-1)) {
-			await this.loadAndPlay(this.state.position)
+			await this.loadAndPlay(this.state.position, trigger)
 
 			return
 		}
@@ -1020,24 +1601,33 @@ export class Audio {
 
 		if (loopMode === "queue" && this.state.queue.length > 0) {
 			await this.wrapToEnd()
-			await this.loadAndPlay(this.state.position)
+			await this.loadAndPlay(this.state.position, trigger)
 
 			return
 		}
 
-		await this.player.seekTo(0)
+		if (holdsCurrent) {
+			await this.player.seekTo(0)
+		}
 	}
 
 	public async seek(seconds: number): Promise<void> {
+		// A seek would hit the outgoing track.
+		if (!this.holdsCurrent()) {
+			return
+		}
+
 		await this.player.seekTo(seconds)
 	}
 
 	public async stop(): Promise<void> {
+		this.supersedeLoad("stopped")
+
 		this.intendPlaying = false
 
 		this.clearTrackEndWatchdog()
 
-		this.player.pause()
+		this.nativePause()
 
 		await this.player.seekTo(0)
 
@@ -1065,7 +1655,7 @@ export class Audio {
 			}
 		}
 
-		await this.loadAndPlay(index)
+		await this.loadAndPlay(index, "tap")
 	}
 
 	public async setLoopMode(mode: LoopMode): Promise<void> {
@@ -1092,6 +1682,10 @@ export class Audio {
 
 	public getLoading() {
 		return this.state.loading
+	}
+
+	public getIntendPlaying(): boolean {
+		return this.intendPlaying
 	}
 
 	public getStatus(): AudioStatus | null {
@@ -1655,6 +2249,39 @@ export function useAudioLoading(): boolean {
 	}, [])
 
 	return loading
+}
+
+// What the play/pause control shows: the intent while a track loads (the player still holds the paused
+// outgoing track), the player's state otherwise.
+export function useAudioShownPlaying(): boolean {
+	const playing = useAudioPlaying()
+	const holdsCurrent = useAudioHoldsCurrent()
+	const [intendPlaying, setIntendPlaying] = useState<boolean>(audio.getIntendPlaying())
+
+	useEffect(() => {
+		const subscription = events.subscribe("audioIntendPlaying", setIntendPlaying)
+
+		return () => {
+			subscription.remove()
+		}
+	}, [])
+
+	return holdsCurrent ? playing : intendPlaying
+}
+
+// Whether the player holds and has started the current queue item: gates seek, position and duration.
+export function useAudioHoldsCurrent(): boolean {
+	const [holdsCurrent, setHoldsCurrent] = useState<boolean>(audio.holdsCurrent())
+
+	useEffect(() => {
+		const subscription = events.subscribe("audioHoldsCurrent", setHoldsCurrent)
+
+		return () => {
+			subscription.remove()
+		}
+	}, [])
+
+	return holdsCurrent
 }
 
 // Boolean state so consumers skip the 1 Hz status ticks during playback (useState bails out on equal values).

@@ -14,7 +14,7 @@ vi.mock("@/components/ui/fullScreenLoadingModal", async () => await import("@/te
 vi.mock("@/features/audio/audio", () => ({
 	default: {
 		replaceQueue: vi.fn(),
-		play: vi.fn(),
+		play: vi.fn().mockResolvedValue(undefined),
 		addToQueue: vi.fn(),
 		getQueue: vi.fn(() => []),
 		savePlaylist: vi.fn()
@@ -72,7 +72,7 @@ vi.mock("react-native-reanimated", () => ({
 	FadeOut: {}
 }))
 
-vi.mock("@/features/audio/queries/useAudioMetadata.query", () => ({
+vi.mock("@/features/audio/queries/useCachedAudioMetadata.query", () => ({
 	default: vi.fn(() => ({ status: "loading", data: null }))
 }))
 
@@ -217,5 +217,27 @@ describe("buildUndecryptableTrackButtons — Menu contract", () => {
 		expect(buttons.some(b => b.id === "close" || b.title === "close")).toBe(false)
 		expect(removeFromPlaylist?.destructive).toBe(true)
 		expect(removeFromPlaylist?.requiresOnline).toBe(true)
+	})
+})
+
+describe("play — non-blocking", () => {
+	it("switches the queue and starts playback without the full-screen loader or awaiting the download", async () => {
+		const audioModule = await import("@/features/audio/audio")
+		const { runWithLoading } = await import("@/components/ui/fullScreenLoadingModal")
+		const audioMock = audioModule.default as unknown as { replaceQueue: ReturnType<typeof vi.fn>; play: ReturnType<typeof vi.fn> }
+
+		audioMock.replaceQueue.mockResolvedValue({ droppedUndecryptable: false })
+		// A download that never finishes must not hold the tap.
+		audioMock.play.mockReturnValueOnce(new Promise(() => {}))
+		vi.mocked(runWithLoading).mockClear()
+
+		const playlist = makePlaylist()
+		const play = buildTrackButtons({ t, track: fakeFile, playlist }).find(b => b.id === "play")
+
+		await play?.onPress?.()
+
+		expect(audioMock.replaceQueue).toHaveBeenCalled()
+		expect(audioMock.play).toHaveBeenCalled()
+		expect(runWithLoading).not.toHaveBeenCalled()
 	})
 })

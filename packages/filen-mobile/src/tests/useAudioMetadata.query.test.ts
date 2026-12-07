@@ -1,8 +1,16 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
 
-const { mockCacheMap, mockAudioCacheGetMetadata } = vi.hoisted(() => ({
+const { mockCacheMap, mockAudioCacheGetMetadata, mockQuerySet } = vi.hoisted(() => ({
 	mockCacheMap: new Map<string, unknown>(),
-	mockAudioCacheGetMetadata: vi.fn()
+	mockAudioCacheGetMetadata: vi.fn(),
+	mockQuerySet: vi.fn()
+}))
+
+vi.mock("@/queries/client", () => ({
+	queryUpdater: {
+		set: mockQuerySet,
+		get: vi.fn()
+	}
 }))
 
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))

@@ -30,6 +30,8 @@ vi.mock("@/lib/auth", () => ({
 
 vi.mock("@/lib/paths", async () => await import("@/tests/mocks/paths"))
 
+vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+
 vi.mock("@/lib/signals", () => ({
 	toSignalOpts: (signal?: AbortSignal) => (signal ? { signal } : undefined),
 	wrapAbortSignalForSdk: vi.fn(s => s),
@@ -47,6 +49,7 @@ import { serialize, deserialize } from "@/lib/serializer"
 import { fs, File, Directory } from "@/tests/mocks/expoFileSystem"
 import { type DriveItem, type CacheItem } from "@/types"
 import auth from "@/lib/auth"
+import logger from "@/lib/logger"
 import { wrapAbortSignalForSdk } from "@/lib/signals"
 import { type Metadata } from "@/lib/fileCache"
 import offline from "@/features/offline/offline"
@@ -811,7 +814,7 @@ describe("FileCache", () => {
 			expect(auth.getSdkClients).not.toHaveBeenCalled()
 		})
 
-		it("passes the AbortSignal through wrapAbortSignalForSdk when provided", async () => {
+		it("hands the SDK the shared fill's signal, not the caller's", async () => {
 			const cache = await createFileCache()
 			const item = wrapDrive(makeFileItem("signal-uuid", "signal.bin"))
 			const controller = new AbortController()
@@ -826,24 +829,128 @@ describe("FileCache", () => {
 
 			await cache.get({ item, signal: controller.signal })
 
-			expect(vi.mocked(wrapAbortSignalForSdk)).toHaveBeenCalledWith(controller.signal)
+			expect(vi.mocked(wrapAbortSignalForSdk)).toHaveBeenCalledTimes(1)
+			expect(vi.mocked(wrapAbortSignalForSdk).mock.calls[0]?.[0]).toBeInstanceOf(AbortSignal)
+			expect(vi.mocked(wrapAbortSignalForSdk).mock.calls[0]?.[0]).not.toBe(controller.signal)
 		})
 
-		it("does not call wrapAbortSignalForSdk when no signal is provided", async () => {
-			const cache = await createFileCache()
-			const item = wrapDrive(makeFileItem("nosignal-uuid", "nosignal.bin"))
+		describe("shared fills", () => {
+			function hangingDownload() {
+				let finish: () => void = () => {}
+				const sdkSignals: AbortSignal[] = []
+				const downloadFileToPath = vi.fn(
+					(_anyFile: unknown, path: string, _p: unknown, _f: unknown, opts: { signal: AbortSignal }) =>
+						new Promise<void>((resolve, reject) => {
+							sdkSignals.push(opts.signal)
 
-			vi.mocked(auth.getSdkClients).mockResolvedValue({
-				authedSdkClient: {
-					downloadFileToPath: vi.fn().mockImplementation(async (_anyFile: unknown, path: string) => {
-						fs.set("file://" + path, new Uint8Array([1]))
-					})
+							opts.signal.addEventListener("abort", () => {
+								const error = new Error("Aborted")
+
+								error.name = "AbortError"
+								reject(error)
+							})
+
+							finish = () => {
+								fs.set("file://" + path, new Uint8Array([1]))
+								resolve()
+							}
+						})
+				)
+
+				vi.mocked(auth.getSdkClients).mockResolvedValue({
+					authedSdkClient: { downloadFileToPath }
+				} as never)
+
+				return { downloadFileToPath, sdkSignals, finish: () => finish() }
+			}
+
+			async function settle(): Promise<void> {
+				for (let i = 0; i < 10; i++) {
+					await new Promise(resolve => setTimeout(resolve, 0))
 				}
-			} as never)
+			}
 
-			await cache.get({ item })
+			it("keeps one download alive while another caller still waits", async () => {
+				const cache = await createFileCache()
+				const item = wrapDrive(makeFileItem("shared-uuid", "shared.mp3"))
+				const download = hangingDownload()
+				const a = new AbortController()
+				const b = new AbortController()
+				const first = cache.get({ item, signal: a.signal })
+				const second = cache.get({ item, signal: b.signal })
 
-			expect(vi.mocked(wrapAbortSignalForSdk)).not.toHaveBeenCalled()
+				await settle()
+
+				a.abort()
+
+				await expect(first).rejects.toMatchObject({ name: "AbortError" })
+				expect(download.sdkSignals[0]?.aborted).toBe(false)
+
+				download.finish()
+
+				const file = await second
+
+				expect(file.exists).toBe(true)
+				expect(download.downloadFileToPath).toHaveBeenCalledTimes(1)
+			})
+
+			it("aborts the download once every caller aborted and logs it at debug", async () => {
+				const cache = await createFileCache()
+				const item = wrapDrive(makeFileItem("abort-uuid", "abort.mp3"))
+				const download = hangingDownload()
+				const a = new AbortController()
+				const b = new AbortController()
+				const first = cache.get({ item, signal: a.signal })
+				const second = cache.get({ item, signal: b.signal })
+
+				await settle()
+
+				a.abort()
+				b.abort()
+
+				await expect(first).rejects.toMatchObject({ name: "AbortError" })
+				await expect(second).rejects.toMatchObject({ name: "AbortError" })
+
+				await settle()
+
+				expect(download.sdkSignals[0]?.aborted).toBe(true)
+				expect(logger.debug).toHaveBeenCalledWith("fileCache", "file download aborted", { uuid: "abort-uuid" })
+				expect(logger.error).not.toHaveBeenCalledWith("fileCache", "file download/cache failed", expect.anything())
+			})
+
+			it("a caller without a signal keeps the download alive", async () => {
+				const cache = await createFileCache()
+				const item = wrapDrive(makeFileItem("nosig-uuid", "nosig.mp3"))
+				const download = hangingDownload()
+				const a = new AbortController()
+				const first = cache.get({ item, signal: a.signal })
+				const second = cache.get({ item })
+
+				await settle()
+
+				a.abort()
+
+				await expect(first).rejects.toMatchObject({ name: "AbortError" })
+
+				download.finish()
+
+				expect((await second).exists).toBe(true)
+				expect(download.sdkSignals[0]?.aborted).toBe(false)
+			})
+
+			it("reports the byte source", async () => {
+				const cache = await createFileCache()
+				const item = wrapDrive(makeFileItem("src-uuid", "src.mp3"))
+				const download = hangingDownload()
+				const pending = cache.getWithSource({ item })
+
+				await settle()
+
+				download.finish()
+
+				expect((await pending).source).toBe("download")
+				expect((await cache.getWithSource({ item })).source).toBe("fileCache")
+			})
 		})
 
 		it("downloads sharedFile type via SDK and caches metadata correctly", async () => {

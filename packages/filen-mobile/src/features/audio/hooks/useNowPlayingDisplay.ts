@@ -1,12 +1,12 @@
 import { useTranslation } from "react-i18next"
 import { type QueueItem } from "@/features/audio/audio"
-import useAudioMetadataQuery from "@/features/audio/queries/useAudioMetadata.query"
+import useCachedAudioMetadataQuery from "@/features/audio/queries/useCachedAudioMetadata.query"
 import { resolveAudioTrackLabels } from "@/features/audio/utils"
 
 export function useNowPlayingDisplay(queueItem: QueueItem | null) {
 	const { t } = useTranslation()
 
-	const audioMetadataQuery = useAudioMetadataQuery(
+	const audioMetadataQuery = useCachedAudioMetadataQuery(
 		{
 			type: "drive",
 			data: {
