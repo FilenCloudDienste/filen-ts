@@ -8,6 +8,8 @@ import {
 	SW_MSG_REGISTER_DOWNLOAD,
 	SW_MSG_REGISTER_PREVIEW,
 	SW_MSG_RELEASE_PREVIEW,
+	SW_MSG_LOG,
+	SW_MSG_REREGISTER,
 	SW_MSG_PREVIEW_STATUS,
 	SW_MSG_PREVIEW_DELIVERED,
 	SW_SKIP_WAITING_MESSAGE
@@ -69,7 +71,26 @@ async function loadSw(): Promise<void> {
 		skipWaiting,
 		clients: {
 			claim: () => Promise.resolve(),
-			matchAll: () => Promise.resolve([{ postMessage: (data: unknown) => posted.push(data) }])
+			// A window that registered none of the ids the worker asks it to register again.
+			matchAll: () =>
+				Promise.resolve([
+					{
+						postMessage: (data: unknown, transfer?: MessagePort[]) => {
+							if (typeof data === "object" && data !== null && "type" in data && data.type === SW_MSG_REREGISTER) {
+								transfer?.[0]?.postMessage({ state: "unknown" })
+
+								return
+							}
+
+							// The worker's own log lines are not what these tests watch.
+							if (typeof data === "object" && data !== null && "type" in data && data.type === SW_MSG_LOG) {
+								return
+							}
+
+							posted.push(data)
+						}
+					}
+				])
 		}
 	})
 	vi.resetModules()
@@ -78,7 +99,7 @@ async function loadSw(): Promise<void> {
 
 function message(data: unknown): Promise<unknown> {
 	return new Promise(resolve => {
-		listeners.get("message")?.({ data, ports: [{ postMessage: resolve }] })
+		listeners.get("message")?.({ data, ports: [{ postMessage: resolve }], waitUntil: () => undefined })
 	})
 }
 
@@ -114,7 +135,7 @@ describe("sw.ts Client lifecycle", () => {
 
 		const pump = streamDownload("d1")
 
-		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toEqual({ ok: true })
+		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toMatchObject({ ok: true })
 
 		const [first, second] = sdk.clients
 
@@ -140,15 +161,15 @@ describe("sw.ts Client lifecycle", () => {
 			throw new Error("attempted to take ownership of Rust value while it was borrowed")
 		})
 
-		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toEqual({ ok: true })
+		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toMatchObject({ ok: true })
 
 		sdk.clients[1]?.free.mockImplementation(() => {
 			throw new Error("boom")
 		})
 
 		await registerDownload("d1")
-		expect(await message({ type: SW_MSG_LOGOUT })).toEqual({ ok: true })
-		expect(await registerDownload("d2")).toEqual({ ok: false, error: SW_ERROR_NO_CLIENT })
+		expect(await message({ type: SW_MSG_LOGOUT })).toMatchObject({ ok: true })
+		expect(await registerDownload("d2")).toMatchObject({ ok: false, error: SW_ERROR_NO_CLIENT })
 	})
 
 	it("defers a logout's free of a streaming Client to the stream's end", async () => {
@@ -179,13 +200,13 @@ describe("sw.ts Client lifecycle", () => {
 
 		const adopted = message({ type: SW_MSG_INIT_CLIENT, blob: {} })
 
-		expect(await message({ type: SW_MSG_LOGOUT })).toEqual({ ok: true })
+		expect(await message({ type: SW_MSG_LOGOUT })).toMatchObject({ ok: true })
 
 		finishInit()
 
 		expect(await adopted).toMatchObject({ ok: false })
 		expect(sdk.clients).toHaveLength(0)
-		expect(await registerDownload("d1")).toEqual({ ok: false, error: SW_ERROR_NO_CLIENT })
+		expect(await registerDownload("d1")).toMatchObject({ ok: false, error: SW_ERROR_NO_CLIENT })
 	})
 
 	it("reports its running streams to the page and activates on SKIP_WAITING without a count of its own", async () => {
@@ -217,25 +238,26 @@ describe("sw.ts Client lifecycle", () => {
 
 		init.mockImplementation(() => Promise.resolve())
 
-		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toEqual({ ok: true })
+		expect(await message({ type: SW_MSG_INIT_CLIENT, blob: {} })).toMatchObject({ ok: true })
 		expect(init).toHaveBeenCalledTimes(2)
-		expect(await registerDownload("d1")).toEqual({ ok: true })
+		expect(await registerDownload("d1")).toMatchObject({ ok: true })
 	})
 })
 
 // The status a GET of a registered id answers with, without streaming its body.
-function status(id: string): number | null {
-	let response: Response | null = null
+async function status(id: string): Promise<number | null> {
+	let response: Response | Promise<Response> | null = null
 
 	listeners.get("fetch")?.({
+		clientId: "",
 		request: { url: `https://app.test${SW_DOWNLOAD_PREFIX}${id}`, method: "GET", mode: "no-cors", headers: new Headers() },
-		respondWith: (value: Response) => {
+		respondWith: (value: Response | Promise<Response>) => {
 			response = value
 		},
 		waitUntil: () => undefined
 	})
 
-	return (response as Response | null)?.status ?? null
+	return (await (response as Response | Promise<Response> | null))?.status ?? null
 }
 
 describe("sw.ts preview release", () => {
@@ -247,19 +269,19 @@ describe("sw.ts preview release", () => {
 		listeners.get("message")?.({ data: { type: SW_MSG_RELEASE_PREVIEW, id: "p1" }, ports: [] })
 		listeners.get("message")?.({ data: { type: SW_MSG_RELEASE_PREVIEW, id: "d1" }, ports: [] })
 
-		expect(status("p1")).toBe(404)
-		expect(status("d1")).not.toBe(404)
+		expect(await status("p1")).toBe(404)
+		expect(await status("d1")).not.toBe(404)
 	})
 
 	it("answers a status query for a session preview from its registry", async () => {
 		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
 		await message({ type: SW_MSG_REGISTER_PREVIEW, id: "p1", file: {}, name: "a.mp4", size: 10, contentType: "video/mp4" })
 
-		expect(await message({ type: SW_MSG_PREVIEW_STATUS, id: "p1" })).toEqual({ status: "present" })
+		expect(await message({ type: SW_MSG_PREVIEW_STATUS, id: "p1" })).toMatchObject({ status: "present" })
 
 		listeners.get("message")?.({ data: { type: SW_MSG_RELEASE_PREVIEW, id: "p1" }, ports: [] })
 
-		expect(await message({ type: SW_MSG_PREVIEW_STATUS, id: "p1" })).toEqual({ status: "missing" })
+		expect(await message({ type: SW_MSG_PREVIEW_STATUS, id: "p1" })).toMatchObject({ status: "missing" })
 	})
 })
 

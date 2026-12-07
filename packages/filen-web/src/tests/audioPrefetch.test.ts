@@ -29,6 +29,7 @@ vi.mock("@/lib/storage/leader", () => ({
 
 import { useAudioStore } from "@/features/audio/store/useAudioStore"
 import { mediaFailureDTO } from "@/lib/media/mediaFailure"
+import { ErrorWithDTO } from "@/lib/sdk/errors"
 import {
 	AudioEngine,
 	type AudioElementAdapter,
@@ -330,6 +331,52 @@ describe("prefetch — promote on advance", () => {
 
 		expect(h.prefetchFakes).toHaveLength(2)
 		expect(h.prefetchFakes[1]?.calls.load).toEqual(["src:c"])
+	})
+})
+
+describe("prefetch — a service worker that was stopped", () => {
+	it("loads a promoted track again when its stream was lost, instead of skipping it", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness()
+
+			// Every source here reports its stream lost when it fails (the worker no longer holds it).
+			h.resolveSource.mockImplementation(t => Promise.resolve({ ...urlSource(`src:${t.uuid}`, released), lost: () => true }))
+			await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
+			await flush()
+
+			// The warm registration went with the worker: the promoted element's first request 404s.
+			h.prefetchFakes[0]?.setPlayImpl(() => Promise.reject(new ErrorWithDTO(mediaFailureDTO("other"))))
+			h.mainFakes[0]?.fire("onEnded")
+			await flush()
+
+			expect(useAudioStore.getState().currentIndex).toBe(1)
+			expect(useAudioStore.getState().status).toBe("loading")
+
+			h.prefetchFakes[0]?.setPlayImpl(() => Promise.resolve())
+			vi.advanceTimersByTime(1_000)
+			await flush()
+
+			expect(h.resolveSource.mock.calls.map(([t]) => t.uuid).filter(uuid => uuid === "b")).toHaveLength(2)
+			expect(useAudioStore.getState().currentIndex).toBe(1)
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("skips a promoted track at once whose failure was not its stream's loss", async () => {
+		const h = makeHarness()
+
+		await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
+		await flush()
+
+		h.prefetchFakes[0]?.setPlayImpl(() => Promise.reject(new ErrorWithDTO(mediaFailureDTO("other"))))
+		h.mainFakes[0]?.fire("onEnded")
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(2)
 	})
 })
 

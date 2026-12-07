@@ -1,3 +1,4 @@
+import { noteSwInstance } from "@/lib/sw/instance"
 import { SW_MSG_ACTIVE_STREAMS, SW_MSG_BUILD, SW_MSG_CLAIM, SW_PROTOCOL_VERSION, SW_SKIP_WAITING_MESSAGE } from "@/lib/sw/protocol"
 import { log } from "@/lib/log"
 import { buildId } from "@/lib/buildId"
@@ -328,6 +329,8 @@ async function fetchProtocolVersion(): Promise<number | null> {
 		}
 
 		const body: unknown = await response.json()
+
+		noteSwInstance(body)
 
 		return typeof body === "object" && body !== null && "v" in body && typeof body.v === "number" ? body.v : null
 	} catch {

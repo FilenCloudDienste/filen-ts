@@ -25,6 +25,8 @@ import { DotFilenGuardDialog } from "@/features/drive/components/dotFilenConfirm
 import { NameConflictDialog } from "@/features/drive/components/nameConflictDialog"
 import { JobReportDialog } from "@/features/transfers/components/jobReportDialog"
 import { allowNextUnload } from "@/lib/unloadGuard"
+import { wipeSwClient } from "@/features/drive/lib/saveDownload"
+import { onLogoutBroadcast } from "@/features/shell/lib/logoutBroadcast"
 import { onCachesClearedElsewhere } from "@/features/settings/lib/cacheReload"
 import { guardStrayDrops } from "@/lib/dropGuard"
 import { titleMeta } from "@/lib/head/routeHead"
@@ -71,9 +73,13 @@ function BootGate() {
 	useEffect(() => {
 		return onAuthBroadcast(message => {
 			if (message.kind === "logout") {
-				// The session is gone for every tab; a running transfer can't be kept by staying.
-				allowNextUnload()
-				location.reload()
+				onLogoutBroadcast({
+					wipe: wipeSwClient,
+					allowUnload: allowNextUnload,
+					reload: () => {
+						location.reload()
+					}
+				})
 				return
 			}
 			void sdkApi

@@ -1,5 +1,5 @@
 import type { LogEntry } from "@/lib/log"
-import { SW_MSG_DUMP_LOGS } from "@/lib/sw/protocol"
+import { SW_FORWARDED_LOG_SCOPE, SW_MSG_DUMP_LOGS } from "@/lib/sw/protocol"
 
 // Every realm keeps its own ring (src/lib/log.ts is one module instance per realm). The page pulls the others on
 // demand, never per entry: the SDK worker and the db worker over their api, the service worker over a message. The
@@ -43,10 +43,34 @@ export function logsExportFilename(): string {
 	return `filen-web-logs.${String(Date.now())}.txt`
 }
 
+// A worker line the page kept (SW_MSG_LOG) is the same line as the worker's own entry when its text matches one this
+// close in time: the copy goes, the worker's own stays.
+const FORWARDED_LOG_TOLERANCE_MS = 2_000
+
 // The page's own entries keep their scope; every other realm's carry it as `realm/scope`. Ordered by time, ties in
-// the order the realms are given (the sort is stable).
-export function mergeLogEntries(page: readonly LogEntry[], others: readonly RealmLogs[]): LogEntry[] {
-	const merged = [...page]
+// the order the realms are given (the sort is stable). The page's copies of the service worker's lines are dropped where
+// the worker's ring still holds them (`serviceWorkerRealm`).
+export function mergeLogEntries(page: readonly LogEntry[], others: readonly RealmLogs[], serviceWorkerRealm?: string): LogEntry[] {
+	const workerTimes = new Map<string, number[]>()
+
+	for (const entry of others.find(realm => realm.realm === serviceWorkerRealm)?.entries ?? []) {
+		const times = workerTimes.get(entry.msg)
+
+		if (times === undefined) {
+			workerTimes.set(entry.msg, [entry.t])
+		} else {
+			times.push(entry.t)
+		}
+	}
+
+	const merged =
+		workerTimes.size === 0
+			? [...page]
+			: page.filter(
+					entry =>
+						entry.scope !== SW_FORWARDED_LOG_SCOPE ||
+						!(workerTimes.get(entry.msg) ?? []).some(t => Math.abs(t - entry.t) <= FORWARDED_LOG_TOLERANCE_MS)
+				)
 
 	for (const { realm, entries } of others) {
 		for (const entry of entries) {
@@ -122,9 +146,13 @@ export async function collectLogs(page: readonly LogEntry[], sources: LogSources
 		pull(serviceWorkerLogs)
 	])
 
-	return mergeLogEntries(page, [
-		{ realm: "sdk-worker", entries: sdkWorker },
-		{ realm: "db-worker", entries: dbWorker },
-		{ realm: "service-worker", entries: serviceWorker }
-	])
+	return mergeLogEntries(
+		page,
+		[
+			{ realm: "sdk-worker", entries: sdkWorker },
+			{ realm: "db-worker", entries: dbWorker },
+			{ realm: "service-worker", entries: serviceWorker }
+		],
+		"service-worker"
+	)
 }

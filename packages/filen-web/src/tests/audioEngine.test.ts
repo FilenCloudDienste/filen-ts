@@ -30,7 +30,8 @@ vi.mock("@/lib/storage/leader", () => ({
 
 import { useAudioStore } from "@/features/audio/store/useAudioStore"
 import { MEDIA_FORMAT_UNSUPPORTED, mediaFailureDTO } from "@/lib/media/mediaFailure"
-import { ErrorWithDTO } from "@/lib/sdk/errors"
+import { ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
+import { log } from "@/lib/log"
 import { MediaSessionOwners } from "@/lib/media/mediaSessionOwner"
 import { claimOnPlay } from "@/features/audio/lib/mediaSession"
 import { setMediaVolume, toggleMediaMuted, useMediaVolumeStore } from "@/lib/media/mediaVolume"
@@ -217,7 +218,27 @@ afterEach(() => {
 	for (const engine of engines.splice(0)) {
 		engine.dispose()
 	}
+
+	vi.restoreAllMocks()
 })
+
+// What the engine logs from here on: each line's message and its fields object, if any.
+function captureLog(): { lines: (prefix: string) => string[]; fields: (prefix: string) => Record<string, unknown> | undefined } {
+	const calls: unknown[][] = []
+
+	for (const level of ["info", "warn"] as const) {
+		vi.spyOn(log, level).mockImplementation((...args: unknown[]) => {
+			calls.push(args)
+		})
+	}
+
+	const matching = (prefix: string) => calls.filter(([, msg]) => typeof msg === "string" && msg.startsWith(prefix))
+
+	return {
+		lines: prefix => matching(prefix).map(([, msg]) => String(msg)),
+		fields: prefix => matching(prefix)[0]?.[2] as Record<string, unknown> | undefined
+	}
+}
 
 describe("enqueueAndPlay", () => {
 	it("loads the start track and settles to playing", async () => {
@@ -583,7 +604,7 @@ describe("bounded auto-skip", () => {
 	it("clears the error and the skip guard when a stopped track resumes in place", async () => {
 		const h = makeHarness()
 
-		h.fake.setPlayImpl(() => Promise.reject(new ErrorWithDTO(mediaFailureDTO("other"))))
+		h.fake.setPlayImpl(() => Promise.reject(new Error("boom")))
 
 		await h.engine.enqueueAndPlay([track("a")], 0)
 		await flush()
@@ -601,7 +622,7 @@ describe("bounded auto-skip", () => {
 
 		// A full skip pass again: on a one-track loop the failed track gets its retry instead of stopping at once.
 		useAudioStore.setState({ loopMode: "all" })
-		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		h.events().onError(() => Promise.resolve(plainErrorDTO("boom")))
 		await flush()
 
 		expect(h.resolveSource).toHaveBeenCalledTimes(2)
@@ -856,37 +877,502 @@ describe("a play() the browser refused", () => {
 })
 
 describe("a stream that broke mid-track", () => {
-	it("retries once from its position while online, then skips on a second failure", async () => {
+	// Every source resolved from here is one whose failures are a lost stream while `lost.value` (the service worker
+	// reported it gone, or holds it no more).
+	function lostSources(h: Harness, lost = { value: true }): { value: boolean } {
+		h.resolveSource.mockImplementation(t => Promise.resolve({ ...urlSource(`src:${t.uuid}`, released), lost: () => lost.value }))
+
+		return lost
+	}
+
+	// The next `times` plays fail as a lost stream's (each retry's load).
+	function failPlays(h: Harness, times = Number.POSITIVE_INFINITY): void {
+		let left = times
+
+		h.fake.setPlayImpl(() => (left-- > 0 ? Promise.reject(new ErrorWithDTO(mediaFailureDTO("other"))) : Promise.resolve()))
+	}
+
+	// Plays "a" of `uuids` to 90 s, then loses its stream.
+	async function breakMidTrack(h: Harness, uuids = ["a", "b"]): Promise<void> {
+		lostSources(h)
+		await h.engine.enqueueAndPlay(uuids.map(track), 0)
+		await flush()
+
+		h.fake.setSample({ currentTimeMs: 90_000, durationMs: 240_000, paused: false, ended: false })
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+	}
+
+	async function advance(ms: number): Promise<void> {
+		vi.advanceTimersByTime(ms)
+		await flush()
+	}
+
+	// Runs out the three retry waits, each failing.
+	async function exhaustRetries(): Promise<void> {
+		for (const wait of [1_000, 2_000, 4_000]) {
+			await advance(wait)
+		}
+	}
+
+	function resolvedUuids(h: Harness): string[] {
+		return h.resolveSource.mock.calls.map(([t]) => t.uuid)
+	}
+
+	it("retries three times from its position, 1 s, 2 s and 4 s apart, then holds paused on the track with its error", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const session = mediaSessionSpy()
+			const h = makeHarness({ isOnline: () => true, mediaSession: session.publisher })
+
+			await breakMidTrack(h)
+			failPlays(h)
+
+			expect(useAudioStore.getState().status).toBe("loading")
+			expect(useAudioStore.getState().lastError).toBeNull()
+
+			await advance(999)
+			expect(h.resolveSource).toHaveBeenCalledTimes(1)
+			await advance(1)
+			expect(h.resolveSource).toHaveBeenCalledTimes(2)
+			expect(useAudioStore.getState().status).toBe("loading")
+
+			await advance(1_999)
+			expect(h.resolveSource).toHaveBeenCalledTimes(2)
+			await advance(1)
+			expect(h.resolveSource).toHaveBeenCalledTimes(3)
+
+			await advance(3_999)
+			expect(h.resolveSource).toHaveBeenCalledTimes(3)
+			await advance(1)
+			expect(h.resolveSource).toHaveBeenCalledTimes(4)
+
+			// Held: no skip, paused where it stood, the error on the track.
+			await advance(60_000)
+			expect(resolvedUuids(h)).toEqual(["a", "a", "a", "a"])
+			expect(useAudioStore.getState().currentIndex).toBe(0)
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(useAudioStore.getState().positionMs).toBe(90_000)
+			expect(useAudioStore.getState().lastError?.kind).toBe("MediaPlaybackFailed")
+			expect(useAudioStore.getState().lastErrorTrack?.uuid).toBe("a")
+			expect(session.states.at(-1)).toBe("paused")
+
+			const skipGuard: unknown = Reflect.get(h.engine, "skipGuard")
+
+			expect(skipGuard).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("does not count the same failure reported again during the wait", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 
 		try {
 			const h = makeHarness({ isOnline: () => true })
 
+			await breakMidTrack(h)
+			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+			await flush()
+			await advance(1_000)
+
+			expect(resolvedUuids(h)).toEqual(["a", "a"])
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("plays on from its position when the second retry succeeds", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			failPlays(h, 1)
+
+			await advance(1_000)
+			expect(useAudioStore.getState().status).toBe("loading")
+
+			await advance(2_000)
+			expect(resolvedUuids(h)).toEqual(["a", "a", "a"])
+			// Each retry loads from where it stood.
+			expect(h.fake.calls.seek).toEqual([90, 90])
+			expect(useAudioStore.getState().status).toBe("playing")
+			expect(useAudioStore.getState().currentIndex).toBe(0)
+			expect(useAudioStore.getState().lastError).toBeNull()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("counts a break before playback moved on toward the same retries, and starts them anew once it did", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			await advance(1_000)
+			expect(useAudioStore.getState().status).toBe("playing")
+
+			// Lost again where it stood, however long after: the second retry, 2 s on.
+			h.setNow(100_000)
+			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+			await flush()
+			await advance(1_000)
+			expect(h.resolveSource).toHaveBeenCalledTimes(2)
+			await advance(1_000)
+			expect(h.resolveSource).toHaveBeenCalledTimes(3)
+			expect(useAudioStore.getState().status).toBe("playing")
+
+			// Lost once playback moved on: the first retry again, 1 s on.
+			h.fake.setSample({ currentTimeMs: 120_000, durationMs: 240_000, paused: false, ended: false })
+			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+			await flush()
+			await advance(1_000)
+			expect(h.resolveSource).toHaveBeenCalledTimes(4)
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("plays a held track again from its position on the next play, and on Try again", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			failPlays(h)
+			await exhaustRetries()
+			expect(useAudioStore.getState().status).toBe("paused")
+
+			// The play fails too: the user's own try gets its retries again, and holds again.
+			h.engine.resume()
+			await flush()
+			expect(useAudioStore.getState().status).toBe("loading")
+			await exhaustRetries()
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(resolvedUuids(h)).toEqual(["a", "a", "a", "a", "a", "a", "a", "a"])
+
+			h.fake.setPlayImpl(() => Promise.resolve())
+			await h.engine.playCurrent()
+			await flush()
+
+			expect(h.fake.calls.seek.every(seconds => seconds === 90)).toBe(true)
+			expect(useAudioStore.getState().status).toBe("playing")
+			expect(useAudioStore.getState().currentIndex).toBe(0)
+			expect(useAudioStore.getState().lastError).toBeNull()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("retries a track whose stream was lost before it played, then skips it as a start failure", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			lostSources(h)
+			// Every load of "a" fails at once, as a restarted worker's 404 does.
+			h.fake.setPlayImpl(() =>
+				useAudioStore.getState().queue[useAudioStore.getState().currentIndex]?.uuid === "a"
+					? Promise.reject(new ErrorWithDTO(mediaFailureDTO("other")))
+					: Promise.resolve()
+			)
 			await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+			await flush()
+
+			expect(useAudioStore.getState().status).toBe("loading")
+			await exhaustRetries()
+
+			expect(resolvedUuids(h)).toEqual(["a", "a", "a", "a", "b"])
+			expect(useAudioStore.getState().currentIndex).toBe(1)
+			expect(useAudioStore.getState().status).toBe("playing")
+			expect(h.fake.calls.seek).toEqual([])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("plays a track at 0:00 once a retry finds its stream again (a restarted worker)", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+			let fails = 1
+
+			lostSources(h)
+			h.fake.setPlayImpl(() => (fails-- > 0 ? Promise.reject(new ErrorWithDTO(mediaFailureDTO("other"))) : Promise.resolve()))
+			await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+			await flush()
+			await advance(1_000)
+
+			expect(resolvedUuids(h)).toEqual(["a", "a"])
+			expect(useAudioStore.getState().currentIndex).toBe(0)
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("still skips a track that failed to resolve before it played", async () => {
+		const h = makeHarness({ isOnline: () => true })
+
+		h.resolveSource.mockRejectedValueOnce(new ErrorWithDTO(mediaFailureDTO("other")))
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		expect(resolvedUuids(h)).toEqual(["a", "b"])
+		expect(useAudioStore.getState().currentIndex).toBe(1)
+	})
+
+	it("still skips a track whose format the browser cannot play, mid-track", async () => {
+		const h = makeHarness({ isOnline: () => true })
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		h.fake.setSample({ currentTimeMs: 90_000, durationMs: 240_000, paused: false, ended: false })
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("format")))
+		await flush()
+
+		expect(resolvedUuids(h)).toEqual(["a", "b"])
+		expect(useAudioStore.getState().currentIndex).toBe(1)
+	})
+
+	it("holds offline instead when the connection drops during the retries, and resumes once it is back", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			let online = true
+			const listeners: ((online: boolean) => void)[] = []
+			const h = makeHarness({
+				isOnline: () => online,
+				subscribeOnline: listener => {
+					listeners.push(listener)
+				}
+			})
+
+			await breakMidTrack(h)
+			online = false
+			h.resolveSource.mockRejectedValueOnce(new ErrorWithDTO(mediaFailureDTO("other")))
+			await advance(1_000)
+
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(useAudioStore.getState().currentIndex).toBe(0)
+
+			online = true
+
+			for (const listener of listeners) {
+				listener(true)
+			}
+
+			await flush()
+
+			expect(resolvedUuids(h)).toEqual(["a", "a", "a"])
+			expect(h.fake.calls.seek).toEqual([90])
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("loads from where the user seeks during the wait, instead of the retry", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			h.engine.seek(120)
+			await flush()
+
+			expect(h.resolveSource).toHaveBeenCalledTimes(2)
+			expect(h.fake.calls.seek).toEqual([120])
+			expect(useAudioStore.getState().status).toBe("playing")
+
+			await advance(10_000)
+			expect(h.resolveSource).toHaveBeenCalledTimes(2)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("drops the retry when the user pauses during the wait, and resumes from the position", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			h.engine.pause()
+			await advance(10_000)
+
+			expect(h.resolveSource).toHaveBeenCalledTimes(1)
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(useAudioStore.getState().lastError).toBeNull()
+
+			h.engine.resume()
+			await flush()
+
+			expect(resolvedUuids(h)).toEqual(["a", "a"])
+			expect(h.fake.calls.seek).toEqual([90])
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("moves a held track's position on a seek, and plays from there", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			await breakMidTrack(h)
+			failPlays(h)
+			await exhaustRetries()
+			expect(useAudioStore.getState().status).toBe("paused")
+
+			h.engine.seek(30)
+			await flush()
+			expect(h.resolveSource).toHaveBeenCalledTimes(4)
+			expect(useAudioStore.getState().positionMs).toBe(30_000)
+
+			h.fake.setPlayImpl(() => Promise.resolve())
+			h.engine.resume()
+			await flush()
+
+			expect(h.fake.calls.seek.at(-1)).toBe(30)
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("skips at once a failure that is not a lost stream: a broken or deleted file, mid-track or at 0:00", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+
+			lostSources(h, { value: false })
+			await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
 			await flush()
 
 			h.fake.setSample({ currentTimeMs: 90_000, durationMs: 240_000, paused: false, ended: false })
 			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
 			await flush()
 
-			expect(useAudioStore.getState().currentIndex).toBe(0)
-			expect(useAudioStore.getState().status).toBe("loading")
-			expect(useAudioStore.getState().lastError).toBeNull()
-			expect(h.resolveSource).toHaveBeenCalledTimes(1)
+			expect(resolvedUuids(h)).toEqual(["a", "b"])
+			expect(useAudioStore.getState().currentIndex).toBe(1)
 
-			vi.advanceTimersByTime(1_000)
-			await flush()
-
-			expect(h.resolveSource).toHaveBeenCalledTimes(2)
-			expect(h.resolveSource.mock.calls[1]?.[0].uuid).toBe("a")
-			expect(h.fake.calls.seek).toEqual([90])
-			expect(useAudioStore.getState().status).toBe("playing")
-
+			h.fake.setSample({ currentTimeMs: 0, durationMs: 240_000, paused: false, ended: false })
 			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
 			await flush()
 
+			expect(resolvedUuids(h)).toEqual(["a", "b", "c"])
+			await advance(10_000)
+			expect(resolvedUuids(h)).toEqual(["a", "b", "c"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("skips once the retries fail while the page is hidden, so the queue plays on, and holds while it is visible", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			let hidden = true
+			const h = makeHarness({ isOnline: () => true, isHidden: () => hidden })
+			const captured = captureLog()
+
+			await breakMidTrack(h, ["a", "b", "c"])
+			failPlays(h)
+			await exhaustRetries()
+
 			expect(useAudioStore.getState().currentIndex).toBe(1)
-			expect(h.resolveSource.mock.calls[2]?.[0].uuid).toBe("b")
+			expect(useAudioStore.getState().lastErrorTrack?.uuid).toBe("a")
+			expect(captured.lines("the stream did not come back, skipping as the page is hidden")).toHaveLength(1)
+			expect(Reflect.get(h.engine, "skipGuard") as unknown).toBe(1)
+
+			// Visible: the next lost stream holds.
+			hidden = false
+			h.fake.setPlayImpl(() => Promise.resolve())
+			await advance(0)
+			h.fake.setSample({ currentTimeMs: 50_000, durationMs: 240_000, paused: false, ended: false })
+			h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+			await flush()
+			failPlays(h)
+			await exhaustRetries()
+
+			expect(useAudioStore.getState().currentIndex).toBe(1)
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(captured.lines("the stream did not come back, holding on the track")).toHaveLength(1)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("logs each retry and the hold", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness({ isOnline: () => true })
+			const captured = captureLog()
+
+			await breakMidTrack(h)
+			failPlays(h)
+			await exhaustRetries()
+
+			expect(captured.lines("the stream was lost, retrying from its position")).toHaveLength(3)
+			expect(captured.fields("the stream was lost, retrying from its position")).toEqual({
+				uuid: "a",
+				positionMs: 90_000,
+				attempt: 1,
+				delayMs: 1_000
+			})
+			expect(captured.fields("the stream did not come back, holding on the track")).toEqual({
+				uuid: "a",
+				positionMs: 90_000,
+				retries: 3
+			})
+			expect(captured.fields("playback failed")).toMatchObject({ lostStream: true, positionMs: 90_000 })
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("moves the lock screen's position with a seek on a held track", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const positions: number[] = []
+			const h = makeHarness({
+				isOnline: () => true,
+				mediaSession: {
+					setMetadata: () => undefined,
+					setPlaybackState: () => undefined,
+					setPositionState: sample => {
+						positions.push(sample.currentTimeMs)
+					}
+				}
+			})
+
+			await breakMidTrack(h)
+			failPlays(h)
+			await exhaustRetries()
+			positions.length = 0
+
+			h.engine.seek(30)
+
+			expect(positions).toEqual([30_000])
 		} finally {
 			vi.useRealTimers()
 		}
@@ -898,6 +1384,7 @@ describe("a stream that broke mid-track", () => {
 		try {
 			const h = makeHarness()
 
+			lostSources(h)
 			await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
 			await flush()
 
@@ -914,6 +1401,124 @@ describe("a stream that broke mid-track", () => {
 		} finally {
 			vi.useRealTimers()
 		}
+	})
+})
+
+describe("the field log", () => {
+	it("logs a scrub as one seek, from where it started to where it ended, once the position is left alone", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness()
+
+			await h.engine.enqueueAndPlay([track("a")], 0)
+			await flush()
+			h.fake.setSample({ currentTimeMs: 12_000, durationMs: 240_000, paused: false, ended: false })
+
+			const captured = captureLog()
+
+			h.engine.seek(20)
+			vi.advanceTimersByTime(300)
+			h.engine.seek(40.5)
+			vi.advanceTimersByTime(499)
+			expect(captured.lines("seek")).toEqual([])
+
+			vi.advanceTimersByTime(1)
+			expect(captured.lines("seek")).toEqual(["seek uuid=a fromMs=12000 toMs=40500"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("logs a pending seek at once when the track changes, and drops it on dispose", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const h = makeHarness()
+
+			await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+			await flush()
+
+			const captured = captureLog()
+
+			h.engine.seek(20)
+			useAudioStore.setState({ currentIndex: 1 })
+			h.engine.seek(5)
+
+			expect(captured.lines("seek")).toEqual(["seek uuid=a fromMs=0 toMs=20000"])
+
+			h.engine.dispose()
+			vi.advanceTimersByTime(1_000)
+			expect(captured.lines("seek")).toEqual(["seek uuid=a fromMs=0 toMs=20000"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("describes only the element that holds the failed track: a failure to resolve logs no element state", async () => {
+		const h = makeHarness({ isOnline: () => true })
+
+		h.fake.adapter.diagnostics = () => ({ code: 2, message: "x", networkState: 2, readyState: 4 })
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		const captured = captureLog()
+
+		h.resolveSource.mockRejectedValueOnce(new ErrorWithDTO(mediaFailureDTO("other")))
+		await h.engine.skipNext()
+		await flush()
+
+		const fields = captured.fields("playback failed")
+
+		expect(fields).toMatchObject({ uuid: "b", lostStream: false })
+		expect(fields).not.toHaveProperty("positionMs")
+		expect(fields).not.toHaveProperty("mediaCode")
+		expect(fields).not.toHaveProperty("readyState")
+	})
+
+	it("logs each track's start with its route and position", async () => {
+		const h = makeHarness()
+		const captured = captureLog()
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+
+		expect(captured.lines("track started")).toEqual(["track started uuid=a route=direct startMs=0"])
+	})
+
+	it("logs a failure with the element's error, its states and the classification, the message redacted", async () => {
+		const h = makeHarness({ isOnline: () => true })
+
+		h.fake.adapter.diagnostics = () => ({
+			code: 2,
+			message: "PIPELINE_ERROR_NETWORK: fetch https://app.test/sw/download/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d failed",
+			networkState: 2,
+			readyState: 1
+		})
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		const captured = captureLog()
+
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+
+		const fields = captured.fields("playback failed")
+
+		expect(fields).toMatchObject({
+			error: "MediaPlaybackFailed: media playback failed",
+			classified: "other",
+			status: "playing",
+			online: true,
+			uuid: "a",
+			mediaCode: 2,
+			networkState: 2,
+			readyState: 1
+		})
+		expect(fields?.["mediaMessage"]).toContain("PIPELINE_ERROR_NETWORK")
+		expect(fields?.["mediaMessage"]).not.toContain("0a1b2c3d")
+		expect(fields?.["mediaMessage"]).not.toContain("app.test")
 	})
 })
 

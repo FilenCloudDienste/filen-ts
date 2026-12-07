@@ -16,6 +16,17 @@ export const SW_SKIP_WAITING_MESSAGE = "SKIP_WAITING"
 // reach: the page's own fetches go to its controller.
 export const SW_MSG_BUILD = "FILEN_SW_BUILD"
 
+// Every ack, the preview status answer, the worker's own messages and `/__sw/version` also carry `instance` and
+// `startedAt` (sw.ts's own id, for the page's log, lib/sw/instance.ts). An older worker leaves them out and the page
+// then logs nothing, so they need no protocol bump. The SW_MSG_BUILD answer does not: it may come from a waiting
+// worker, not the one serving the page.
+
+// SW → every window client, `{ type, level, msg }`: one of the worker's own rate-limited diagnostic lines, kept in the
+// page's log too, since the worker's ring goes with the restart it would explain. An older page ignores it.
+export const SW_MSG_LOG = "FILEN_SW_LOG"
+// The page's scope for those lines; its log export drops the copies the worker's own ring still holds.
+export const SW_FORWARDED_LOG_SCOPE = "sw-worker"
+
 // page → SW: answered on `event.ports[0]` with `{ active: number }`, the streams the worker is pumping for
 // every tab. Asked of the active worker before the waiting one is told to activate: the count lives in the
 // worker that serves the downloads, and a waiting worker serves none.
@@ -66,6 +77,9 @@ export const SW_MSG_REGISTER_PREVIEW = "FILEN_SW_REGISTER_PREVIEW"
 // lets an older one replace a newer, nor one a release has already covered. It acks such a registration
 // with SW_ERROR_SUPERSEDED and closes its port.
 export const SW_MSG_REGISTER_PORT_PREVIEW = "FILEN_SW_REGISTER_PORT_PREVIEW"
+// Either preview registration may carry `pieceBytes`, how much one request of a media element is answered with: an
+// audio player sizes it by the track's bitrate (sw/range.ts). The worker clamps it to whole SDK chunks within its
+// bounds, and without it pieces by the content type.
 export const SW_ERROR_SUPERSEDED = "superseded"
 // page → SW, `{ type, id }`, answered on `event.ports[0]` with `{ status }`: whether the worker can still
 // serve preview `id`, read from its registry alone (no port read, no SDK call, no network). "present": it
@@ -89,9 +103,25 @@ export const SW_MSG_RELEASE_PREVIEW = "FILEN_SW_RELEASE_PREVIEW"
 // SW → every window client, `{ type, id }`: a range request for preview `id` was answered 404 (the worker
 // lost the registration, or its port's server went away). WebKit retries such a request for ever without a
 // MediaError, so the page hears it here and recovers at once. Sent at most once per id per
-// SW_STREAM_GONE_INTERVAL_MS; the id is the URL's own path segment, nothing secret.
+// SW_STREAM_GONE_INTERVAL_MS; the id is the URL's own path segment, nothing secret. Also carries `session`, whether
+// the worker holds a session Client (absent from an older worker); without one the page hands it over again.
 export const SW_MSG_STREAM_GONE = "FILEN_SW_STREAM_GONE"
 export const SW_STREAM_GONE_INTERVAL_MS = 2_000
+// SW → the window that asked (every window when it cannot be found), `{ type, id, session }` and a port: a range
+// request for preview `id` found no registration (`session` false: nor a session Client), which a restarted worker
+// has lost. The page that registered `id` answers `{ state: "healing" }` at once and re-sends the registration (the
+// session first when `session` is false), then `{ state: "done", ok }`; any other page answers `{ state: "unknown" }`.
+// The request waits for that, up to SW_REREGISTER_ANSWER_MS for the first answer and SW_REREGISTER_DONE_MS for the
+// last, then is served, or answered 404 as before. A page older than this message never answers: its 404 only comes
+// later. No protocol bump: either side without it behaves as before.
+export const SW_MSG_REREGISTER = "FILEN_SW_REREGISTER"
+// A session handover or a registration again this soon after SW_MSG_LOGOUT is refused from the windows open at it: a tab
+// that had not heard of the sign-out yet must not put the session back. A window loaded since goes through, and a
+// LOGOUT carrying `refuse: false` (a sign-in redoing an interrupted sign-out's wipes) refuses nothing.
+export const SW_LOGOUT_REFUSAL_MS = 10_000
+export const SW_REREGISTER_ANSWER_MS = 2_500
+// Covers a cold worker's session handover (SW_INIT_CLIENT_TIMEOUT_MS's 15-20 s on a slow CPU).
+export const SW_REREGISTER_DONE_MS = 30_000
 // SW → every window client, `{ type, id }`: a response for inline preview `id` enqueued the file's last byte without
 // error. An image that fails after it had every byte failed in its decoder, not on the network, and no retry of the
 // same bytes changes that. The id is the URL's own path segment, nothing secret.

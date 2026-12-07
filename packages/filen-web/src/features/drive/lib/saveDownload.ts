@@ -8,6 +8,8 @@ import {
 	DOWNLOAD_STALLED,
 	DOWNLOAD_WORKER_UNAVAILABLE,
 	ErrorWithDTO,
+	asErrorDTO,
+	errorLogText,
 	plainErrorDTO
 } from "@/lib/sdk/errors"
 import { allowNextUnload } from "@/lib/unloadGuard"
@@ -32,6 +34,7 @@ import {
 import { controllerIsCurrent, knownControllerProtocolVersion } from "@/lib/sw/register"
 import { withSwFailureLog } from "@/lib/sw/downloadFailureLog"
 import { log } from "@/lib/log"
+import { noteSwInstance } from "@/lib/sw/instance"
 
 // The disk mechanism a download writes to, picked once per saveDownload() call by capability —
 // callers (features/drive/lib/download.ts) branch on `kind`, never on the browser directly. FSA carries a
@@ -265,6 +268,7 @@ export function sendToSw(
 
 		channel.port1.onmessage = (event: MessageEvent<{ ok: boolean; error?: string }>) => {
 			close()
+			noteSwInstance(event.data)
 
 			if (event.data.ok) {
 				resolve()
@@ -350,12 +354,27 @@ export async function registerWithSw(type: string, payload: Record<string, unkno
 		// Only the first of several concurrent registrations invalidates the memo; the rest await whatever
 		// re-init it started, so one restart never triggers several handoffs (each frees the previous
 		// Client, which a stream started in between would be holding).
-		if (swClientReady === handoff) {
+		const first = swClientReady === handoff
+
+		if (first) {
 			swClientReady = null
 		}
 
-		await ensureSwClientReady()
-		await sendToSw(await activeServiceWorker(), type, payload)
+		const startedAt = Date.now()
+		// One line per registration that met a worker without its session: how the handover again went, and how long.
+		const outcome = (ok: boolean): string =>
+			`registration found no session client type=${type} rehandoff=${first ? "sent" : "joined"} ok=${String(ok)} ms=${String(Date.now() - startedAt)}`
+
+		try {
+			await ensureSwClientReady()
+			await sendToSw(await activeServiceWorker(), type, payload)
+		} catch (retryError) {
+			log.warn("sw", `${outcome(false)} err=${errorLogText(asErrorDTO(retryError))}`)
+
+			throw retryError
+		}
+
+		log.info("sw", outcome(true))
 	}
 }
 
@@ -365,7 +384,9 @@ export async function registerWithSw(type: string, payload: Record<string, unkno
 // which blocks forever when no worker controls the page — e.g. dev, or before the first activation)
 // and never lets a dead-but-registered worker's missing or failed ack wedge sign-out: the imminent
 // reload tears the worker down regardless, so a lost ack is not fatal.
-export async function wipeSwClient(): Promise<void> {
+// `refuse: false` (a sign-in, or the boot after a sign-out, redoing its wipes from a fresh page): the worker does not refuse
+// this page's own session handover that follows.
+export async function wipeSwClient({ refuse = true }: { refuse?: boolean } = {}): Promise<void> {
 	swClientReady = null
 
 	if (!("serviceWorker" in navigator)) {
@@ -379,7 +400,7 @@ export async function wipeSwClient(): Promise<void> {
 	}
 
 	await Promise.race([
-		sendToSw(target, SW_MSG_LOGOUT, {}).catch(() => undefined),
+		sendToSw(target, SW_MSG_LOGOUT, refuse ? {} : { refuse: false }).catch(() => undefined),
 		new Promise<void>(resolve => {
 			setTimeout(resolve, 1000)
 		})

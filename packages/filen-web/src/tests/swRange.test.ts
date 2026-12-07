@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest"
 import { BLOCK_BYTES } from "@filen/shared/videos"
-import { LARGE_CLOSED_RANGE_BYTES, parseRange, previewPieceEnd, previewServedEnd, PREVIEW_PIECE_BYTES } from "@/sw/range"
+import {
+	audioPieceBytes,
+	LARGE_CLOSED_RANGE_BYTES,
+	parseRange,
+	previewPieceBytes,
+	previewPieceEnd,
+	previewServedEnd,
+	PREVIEW_PIECE_BYTES
+} from "@/sw/range"
 
 describe("parseRange", () => {
 	it("marks only a start-only range as open-ended", () => {
@@ -84,5 +92,74 @@ describe("previewServedEnd", () => {
 		// A suffix range ends at the last byte but is never pieced: piecing would cut off the tail it asked for.
 		expect(previewServedEnd(range("bytes=-500"), total)).toBe(total - 1)
 		expect(previewServedEnd(range(`bytes=-${String(10 * BLOCK_BYTES + 7)}`), total)).toBe(total - 1)
+	})
+})
+
+describe("previewPieceBytes", () => {
+	const total = 20 * BLOCK_BYTES
+	const range = (header: string) => {
+		const parsed = parseRange(header, total)
+
+		if (parsed === null) {
+			throw new Error(`unparseable ${header}`)
+		}
+
+		return parsed
+	}
+
+	it("serves lossy audio one SDK chunk per piece, FLAC and video four", () => {
+		expect(previewPieceBytes("audio/mpeg")).toBe(BLOCK_BYTES)
+		expect(previewPieceBytes("Audio/FLAC")).toBe(PREVIEW_PIECE_BYTES)
+		expect(previewPieceBytes("video/mp4")).toBe(PREVIEW_PIECE_BYTES)
+		expect(previewPieceBytes("image/gif")).toBe(PREVIEW_PIECE_BYTES)
+	})
+
+	it("ends an audio piece on the chunk boundary after its start, so no chunk is read twice", () => {
+		const audio = previewPieceBytes("audio/mpeg")
+
+		expect(previewServedEnd(range("bytes=0-"), total, audio)).toBe(BLOCK_BYTES - 1)
+		expect(previewServedEnd(range(`bytes=${String(BLOCK_BYTES)}-`), total, audio)).toBe(2 * BLOCK_BYTES - 1)
+		// A seek mid-chunk reads that chunk only; the next piece starts on the boundary.
+		expect(previewServedEnd(range(`bytes=${String(3 * BLOCK_BYTES + 7)}-`), total, audio)).toBe(4 * BLOCK_BYTES - 1)
+		// Closed ranges up to two pieces are answered exactly; longer ones are pieced.
+		expect(previewServedEnd(range(`bytes=0-${String(2 * BLOCK_BYTES - 1)}`), total, audio)).toBe(2 * BLOCK_BYTES - 1)
+		expect(previewServedEnd(range(`bytes=0-${String(2 * BLOCK_BYTES)}`), total, audio)).toBe(BLOCK_BYTES - 1)
+	})
+})
+
+describe("audioPieceBytes", () => {
+	// A three-minute track at `kbps`.
+	const sizeAt = (kbps: number) => (kbps * 1000 * 180) / 8
+
+	it("sizes a piece to about two minutes of the track, whole chunks between one and four", () => {
+		expect(audioPieceBytes(sizeAt(96), 180, "audio/mpeg")).toBe(BLOCK_BYTES)
+		expect(audioPieceBytes(sizeAt(192), 180, "audio/mpeg")).toBe(2 * BLOCK_BYTES)
+		expect(audioPieceBytes(sizeAt(320), 180, "audio/mpeg")).toBe(4 * BLOCK_BYTES)
+		// 96 kHz FLAC: the largest, so the SDK reads its chunks concurrently.
+		expect(audioPieceBytes(sizeAt(4_600), 180, "audio/flac")).toBe(PREVIEW_PIECE_BYTES)
+		// One chunk is the floor, however low the bitrate.
+		expect(audioPieceBytes(sizeAt(24), 180, "audio/mpeg")).toBe(BLOCK_BYTES)
+		// Telephone WAV with its duration known: one chunk.
+		expect(audioPieceBytes(sizeAt(64), 180, "audio/wav")).toBe(BLOCK_BYTES)
+	})
+
+	it("without a duration takes its type's piece: FLAC the largest, WAV and AIFF two chunks, other audio one", () => {
+		expect(audioPieceBytes(10_000_000, null, "audio/flac")).toBe(PREVIEW_PIECE_BYTES)
+		expect(audioPieceBytes(10_000_000, null, "audio/wav")).toBe(2 * BLOCK_BYTES)
+		expect(audioPieceBytes(10_000_000, null, "audio/x-aiff")).toBe(2 * BLOCK_BYTES)
+		expect(audioPieceBytes(10_000_000, null, "audio/mpeg")).toBe(BLOCK_BYTES)
+		expect(audioPieceBytes(10_000_000, 0, "audio/mpeg")).toBe(BLOCK_BYTES)
+	})
+
+	it("gives a preview that declares nothing its type's piece, and clamps a declared one to whole chunks", () => {
+		expect(previewPieceBytes("audio/FLAC; codecs=flac")).toBe(PREVIEW_PIECE_BYTES)
+		expect(previewPieceBytes("audio/wav")).toBe(2 * BLOCK_BYTES)
+		expect(previewPieceBytes("audio/ogg")).toBe(BLOCK_BYTES)
+		expect(previewPieceBytes("video/mp4")).toBe(PREVIEW_PIECE_BYTES)
+		expect(previewPieceBytes("video/3gpp", 2 * BLOCK_BYTES + 5)).toBe(2 * BLOCK_BYTES)
+		expect(previewPieceBytes("audio/mpeg", 10)).toBe(BLOCK_BYTES)
+		expect(previewPieceBytes("audio/mpeg", 100 * BLOCK_BYTES)).toBe(PREVIEW_PIECE_BYTES)
+		expect(previewPieceBytes("audio/mpeg", Number.NaN)).toBe(BLOCK_BYTES)
+		expect(previewPieceBytes("video/mp4", "4")).toBe(PREVIEW_PIECE_BYTES)
 	})
 })

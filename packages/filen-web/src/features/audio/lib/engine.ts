@@ -1,6 +1,6 @@
-import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
+import { asErrorDTO, errorLogText, redactLogText, type ErrorDTO } from "@/lib/sdk/errors"
 import { useMediaVolumeStore, type MediaVolume } from "@/lib/media/mediaVolume"
-import { MEDIA_FORMAT_UNSUPPORTED, type MediaFailureKind } from "@/lib/media/mediaFailure"
+import { MEDIA_FORMAT_UNSUPPORTED, MEDIA_PLAYBACK_FAILED, type MediaFailureKind } from "@/lib/media/mediaFailure"
 import { log } from "@/lib/log"
 import { replayGainFor } from "@filen/shared"
 import { useAudioStore } from "@/features/audio/store/useAudioStore"
@@ -128,6 +128,16 @@ export interface AudioElementAdapter {
 	route?: (output: AudioOutput) => ElementGain | null
 	// Reports data starvation to `listener` (null stops it). Logged during a transition, where two streams compete.
 	watchStalls?: (listener: StallListener | null) => void
+	// The element's own account of its state, for the log of a failure. Absent where there is no media element.
+	diagnostics?: () => MediaDiagnostics
+}
+
+// A media element's error and states (HTMLMediaElement's error.code/message, networkState, readyState).
+export interface MediaDiagnostics {
+	code: number | null
+	message: string
+	networkState: number
+	readyState: number
 }
 
 export type AudioElementFactory = (events: AudioElementEvents) => AudioElementAdapter
@@ -152,6 +162,10 @@ export interface TrackSource {
 	// Present for a stored local copy: true once its failure was the copy's (classify found it unserved), so the track
 	// resolves again, through the network route, from where it stood.
 	fallback?: () => boolean
+	// Present for a registration a service worker holds: true once its classified failure found the stream lost (a 404
+	// of it, or no working registration of it any more, as after the worker was stopped and started again), not the file's
+	// own failure.
+	lost?: () => boolean
 }
 
 // Smooth transitions (crossfades, smart edges, loudness matching). Opt-in by presence like prefetch: without it,
@@ -198,10 +212,18 @@ export interface AudioEngineDeps {
 	isOnline?: () => boolean
 	// Connectivity changes (production: onlineManager.subscribe): a track held offline resumes when it returns.
 	subscribeOnline?: (listener: (online: boolean) => void) => void
+	// Whether the page is hidden (production: document.hidden). Absent means visible.
+	isHidden?: () => boolean
 }
 
-// A stream that broke under a track already playing is tried again from its position after this long.
-const STREAM_RETRY_DELAY_MS = 1_000
+// A lost stream is tried again from its position after each of these waits in turn; past the last, the track holds
+// paused there.
+const STREAM_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000]
+// Playback this far past where the track's last failure stood: the stream worked again, so the next failure has its
+// retries anew (and is itself evidence of a lost stream rather than a broken file).
+const STREAM_PROGRESS_MS = 10_000
+// A seek is logged once the position has been left alone this long, so a scrub logs one line.
+const SEEK_LOG_QUIET_MS = 500
 
 // Cover-art blob URLs are held only for the current + one-ahead prefetched track, so this is headroom
 // for a short back/forward history.
@@ -328,8 +350,8 @@ export class AudioEngine {
 	private playRefused = false
 	// Paused on a failure while offline: the connection coming back resumes the track.
 	private offlineHold = false
-	// The track whose broken stream already had its retry, until another track plays.
-	private streamRetryUuid: string | null = null
+	// The retries a lost stream of the current track had: from where, and how many.
+	private streamRetry: { uuid: string; ms: number; attempts: number } | null = null
 	private streamRetryTimer: ReturnType<typeof setTimeout> | null = null
 	// Where a reload (a degrade, a stream retry, an offline hold) resumes the track.
 	private pendingResume: { uuid: string; ms: number } | null = null
@@ -338,6 +360,8 @@ export class AudioEngine {
 	private startLatencyMs = INITIAL_START_LATENCY_MS
 	private minStartLatencyMs = 0
 	private idleCloseTimer: ReturnType<typeof setTimeout> | null = null
+	// A seek not logged yet, waiting for the position to be left alone.
+	private seekLog: { uuid: string | null; fromMs: number; toMs: number; timer: ReturnType<typeof setTimeout> } | null = null
 
 	public constructor(deps: AudioEngineDeps) {
 		this.deps = deps
@@ -399,16 +423,18 @@ export class AudioEngine {
 		this.loadAbort?.abort()
 		this.loadAbort = null
 		this.offlineHold = false
-
-		if (this.streamRetryTimer !== null) {
-			clearTimeout(this.streamRetryTimer)
-			this.streamRetryTimer = null
-		}
-
+		this.clearStreamRetryTimer()
 		this.dropStarting()
 		this.dropFading()
 
 		return ++this.loadGeneration
+	}
+
+	private clearStreamRetryTimer(): void {
+		if (this.streamRetryTimer !== null) {
+			clearTimeout(this.streamRetryTimer)
+			this.streamRetryTimer = null
+		}
 	}
 
 	private nav(): QueueNav {
@@ -490,9 +516,11 @@ export class AudioEngine {
 					void this.handleTrackEnd()
 				}
 			},
+			// Only while the element holds the current track: a report landing after a stream retry or an offline hold
+			// let go of it (the play() rejection and the error event report one failure) is of bytes nothing plays.
 			onError: failure => {
 				void failure().then(error => {
-					if (error !== null) {
+					if (error !== null && this.holdsCurrent()) {
 						this.onPlaybackFailure(error)
 					}
 				})
@@ -516,14 +544,15 @@ export class AudioEngine {
 		this.pause()
 	}
 
-	// The current track and where it stands, for the field log.
-	private failureContext(): { uuid: string | null; route: SourceRoute | null; positionMs: number } {
+	// The current track and, while the element holds it, where it stands, for the field log.
+	private failureContext(): { uuid: string | null; route: SourceRoute | null; positionMs?: number } {
 		const state = useAudioStore.getState()
+		const element = this.element
 
 		return {
 			uuid: state.queue[state.currentIndex]?.uuid ?? null,
 			route: this.currentSource?.route ?? null,
-			positionMs: this.element?.sample().currentTimeMs ?? state.positionMs
+			...(element !== null && this.holdsCurrent() ? { positionMs: element.sample().currentTimeMs } : {})
 		}
 	}
 
@@ -1672,9 +1701,14 @@ export class AudioEngine {
 	private settlePlaying(element: AudioElementAdapter, prefetch = true): void {
 		this.skipGuard = 0
 
-		if (this.streamRetryUuid !== this.loadedTrackUuid) {
-			this.streamRetryUuid = null
+		if (this.streamRetry?.uuid !== this.loadedTrackUuid) {
+			this.streamRetry = null
 		}
+
+		log.info(
+			"audio",
+			`track started uuid=${this.loadedTrackUuid ?? "none"} route=${this.currentSource?.route ?? "direct"} startMs=${String(Math.round(element.sample().currentTimeMs))}`
+		)
 
 		this.lastPositionWriteAt = 0
 		this.playRefused = false
@@ -2030,7 +2064,7 @@ export class AudioEngine {
 
 	// A track failed to load or play. Surface it LABEL-FIRST, then bounded auto-skip: increment the
 	// guard, and once a full pass over the queue is exhausted settle instead of spinning. Otherwise
-	// advance to the next track and try it.
+	// advance to the next track and try it. A track that was already playing is retried, and held, instead.
 	private onPlaybackFailure(error: ErrorDTO): void {
 		if (this.retryDemoted(error) || this.retryFallback()) {
 			return
@@ -2040,7 +2074,15 @@ export class AudioEngine {
 		const track = state.queue[state.currentIndex] ?? null
 		const online = this.deps.isOnline?.() !== false
 
-		log.warn("audio", "playback failed", { error: error.kind ?? error.message, status: state.status, online, ...this.failureContext() })
+		log.warn("audio", "playback failed", {
+			error: errorLogText(error),
+			classified: error.kind === MEDIA_FORMAT_UNSUPPORTED ? "format" : error.kind === MEDIA_PLAYBACK_FAILED ? "other" : null,
+			status: state.status,
+			online,
+			lostStream: track !== null && this.lostStreamEvidence(track),
+			...this.failureContext(),
+			...this.mediaDiagnostics()
+		})
 
 		if (state.status !== "paused" && online && this.retryStream(error, track)) {
 			return
@@ -2081,37 +2123,95 @@ export class AudioEngine {
 		void this.loadAndPlay(advance.index)
 	}
 
-	// A stream that broke under a track already playing, while online (a dropped connection, a service worker that
-	// lost the stream): one more try from where it stood, after a beat, before the track counts as broken. Once per
-	// track until another one plays.
-	private retryStream(error: ErrorDTO, track: QueueTrack | null): boolean {
-		const element = this.element
+	// The element's error and states, for the failure log; its message redacted (Chromium names the pipeline error there).
+	private mediaDiagnostics(): Record<string, number | string | null> {
+		// Another track's element (a cold load still on its way) says nothing about this failure.
+		const diagnostics = this.holdsCurrent() ? this.element?.diagnostics?.() : undefined
 
-		if (
-			error.kind === MEDIA_FORMAT_UNSUPPORTED ||
-			track === null ||
-			element === null ||
-			this.loadedTrackUuid !== track.uuid ||
-			this.streamRetryUuid === track.uuid
-		) {
+		if (diagnostics === undefined) {
+			return {}
+		}
+
+		return {
+			mediaCode: diagnostics.code,
+			mediaMessage: redactLogText(diagnostics.message),
+			networkState: diagnostics.networkState,
+			readyState: diagnostics.readyState
+		}
+	}
+
+	// A lost stream, while online: a service worker stopped and started again (its 404, or a registration it no longer
+	// holds: lostStreamEvidence), or a stream that broke again after playback had moved on since its last failure. Tried
+	// again from where it stood after each STREAM_RETRY_DELAYS_MS wait. Once they are used up a track that had played
+	// holds paused there with its error, never skipped, and a play tries again; one that never played, or one whose page
+	// is hidden (background playback goes on), fails as a start failure does. Any other failure (a broken or deleted file,
+	// one that did not resolve, a format failure) is not this, and skips at once. True when handled.
+	private retryStream(error: ErrorDTO, track: QueueTrack | null): boolean {
+		if (error.kind === MEDIA_FORMAT_UNSUPPORTED || track === null) {
 			return false
 		}
 
-		const ms = element.sample().currentTimeMs
+		const previous = this.streamRetry?.uuid === track.uuid ? this.streamRetry : null
+		const ms = this.failedAtMs(track, previous)
+		const progressed = previous !== null && ms >= previous.ms + STREAM_PROGRESS_MS
 
-		if (ms <= 0) {
+		if (!progressed && !this.lostStreamEvidence(track)) {
+			this.streamRetry = null
+
 			return false
+		}
+
+		const attempts = progressed ? 0 : (previous?.attempts ?? 0)
+		const delay = STREAM_RETRY_DELAYS_MS[attempts]
+
+		if (delay === undefined) {
+			this.streamRetry = null
+
+			// A track that never played fails as a start failure does, after its retries.
+			if (ms <= 0) {
+				log.warn("audio", "the stream did not come back, skipping the track that never started", {
+					uuid: track.uuid,
+					retries: attempts
+				})
+
+				return false
+			}
+
+			// Hidden, nobody is there to press play: the queue plays on instead.
+			if (this.deps.isHidden?.() === true) {
+				log.warn("audio", "the stream did not come back, skipping as the page is hidden", {
+					uuid: track.uuid,
+					positionMs: ms,
+					retries: attempts
+				})
+
+				return false
+			}
+
+			this.holdBrokenStream(error, track, ms, attempts)
+
+			return true
 		}
 
 		const generation = this.bumpLoadGeneration()
 		const pauseGeneration = this.pauseGeneration
 
-		log.warn("audio", "the stream broke, retrying from its position", { uuid: track.uuid, positionMs: ms })
-		this.streamRetryUuid = track.uuid
-		this.pendingResume = { uuid: track.uuid, ms }
+		log.warn("audio", "the stream was lost, retrying from its position", {
+			uuid: track.uuid,
+			positionMs: ms,
+			attempt: attempts + 1,
+			delayMs: delay
+		})
+		this.streamRetry = { uuid: track.uuid, ms, attempts: attempts + 1 }
+
+		if (ms > 0) {
+			this.pendingResume = { uuid: track.uuid, ms }
+		}
+
 		// No longer holding it: a resume during the wait loads it again from the kept position.
 		this.loadedTrackUuid = null
-		element.pause()
+		this.element?.pause()
+		this.clearTransitionTimer()
 		useAudioStore.getState().setStatus("loading")
 		this.streamRetryTimer = setTimeout(() => {
 			this.streamRetryTimer = null
@@ -2119,9 +2219,55 @@ export class AudioEngine {
 			if (!this.superseded(generation, pauseGeneration)) {
 				void this.loadAndPlay(useAudioStore.getState().currentIndex)
 			}
-		}, STREAM_RETRY_DELAY_MS)
+		}, delay)
 
 		return true
+	}
+
+	// Whether the element's failure of `track` was its stream's loss rather than the file's, as its source found when
+	// classifying it. Only a failure of the source the element holds counts: a resolve failure has none.
+	private lostStreamEvidence(track: QueueTrack): boolean {
+		return this.loadedTrackUuid === track.uuid && this.currentSource?.lost?.() === true
+	}
+
+	// Where the failed track stood: the element's position while it holds the track, else the position its retry or
+	// pending reload kept. 0 for a track that had not played yet.
+	private failedAtMs(track: QueueTrack, previous: { ms: number } | null): number {
+		if (this.element !== null && this.loadedTrackUuid === track.uuid) {
+			const ms = this.element.sample().currentTimeMs
+
+			if (ms > 0) {
+				return ms
+			}
+		}
+
+		if (previous !== null) {
+			return previous.ms
+		}
+
+		return this.pendingResume?.uuid === track.uuid ? this.pendingResume.ms : 0
+	}
+
+	// Every retry of a track that was playing failed: it stays the current track, paused where it stood, with its error
+	// showing (the bar's Try again, or a play, loads it again from there). Not a skip, so the skip guard is untouched.
+	private holdBrokenStream(error: ErrorDTO, track: QueueTrack, ms: number, retries: number): void {
+		log.warn("audio", "the stream did not come back, holding on the track", { uuid: track.uuid, positionMs: ms, retries })
+		this.bumpLoadGeneration()
+		// The next play is the user's own try: it gets every retry again.
+		this.streamRetry = null
+		this.pendingResume = { uuid: track.uuid, ms }
+		this.element?.pause()
+		this.loadedTrackUuid = null
+		this.clearTransitionTimer()
+
+		const state = useAudioStore.getState()
+
+		state.setError(error, track)
+		state.setPosition(ms)
+		state.setStatus("paused")
+		this.deps.mediaSession?.setPlaybackState("paused")
+		this.deps.smoothTransitions?.output.idle()
+		this.armIdleClose()
 	}
 
 	// Paused on the failed track, from where it stood: the element no longer counts as holding it, so resuming loads it
@@ -2559,6 +2705,8 @@ export class AudioEngine {
 		// A pause asked for (or a video taking the session over) is not resumed behind the user's back.
 		this.offlineHold = false
 		this.playRefused = false
+		// A stream retry still waiting goes with it: the track reloads from its kept position on resume.
+		this.clearStreamRetryTimer()
 		this.parkStarting()
 
 		const hadFade = this.fading !== null
@@ -2601,6 +2749,8 @@ export class AudioEngine {
 	public seek(seconds: number): void {
 		const targetMs = Math.max(0, seconds * 1000)
 
+		this.noteSeek(targetMs)
+
 		// A skip the user asked for is still starting: the seek is into the target, which loads there cold.
 		if (this.starting?.advance === null) {
 			const state = useAudioStore.getState()
@@ -2611,6 +2761,30 @@ export class AudioEngine {
 			if (target) {
 				this.pendingResume = { uuid: target.uuid, ms: targetMs }
 				useAudioStore.getState().setPosition(targetMs)
+				void this.loadAndPlay(state.currentIndex)
+			}
+
+			return
+		}
+
+		const state = useAudioStore.getState()
+		const current = state.queue[state.currentIndex]
+
+		// The track reloads toward a kept position (a stream retry waiting or loading, a track held on a failure or
+		// offline): the seek moves that position instead of the element, which does not hold the track. A retry still
+		// waiting is replaced by a load from there now, with its retries anew.
+		if (
+			current !== undefined &&
+			!this.holdsCurrent() &&
+			(this.pendingResume?.uuid === current.uuid || this.streamRetryTimer !== null)
+		) {
+			this.pendingResume = { uuid: current.uuid, ms: targetMs }
+			state.setPosition(targetMs)
+			// The lock screen shows the kept position too.
+			this.deps.mediaSession?.setPositionState({ currentTimeMs: targetMs, durationMs: state.durationMs, paused: true, ended: false })
+
+			if (this.streamRetryTimer !== null) {
+				this.streamRetry = null
 				void this.loadAndPlay(state.currentIndex)
 			}
 
@@ -2642,6 +2816,45 @@ export class AudioEngine {
 		}
 
 		this.armTransitionTimer()
+	}
+
+	// One line per seek once the position is left alone (a scrub logs where it ended, from where it started).
+	private noteSeek(toMs: number): void {
+		const pending = this.seekLog
+		const state = useAudioStore.getState()
+		const uuid = state.queue[state.currentIndex]?.uuid ?? null
+
+		if (pending !== null) {
+			clearTimeout(pending.timer)
+
+			if (pending.uuid !== uuid) {
+				this.logSeek(pending)
+			}
+		}
+
+		const fromMs =
+			pending?.uuid === uuid
+				? pending.fromMs
+				: this.element !== null && this.holdsCurrent()
+					? this.element.sample().currentTimeMs
+					: state.positionMs
+		const timer = setTimeout(() => {
+			const entry = this.seekLog
+
+			if (entry?.timer === timer) {
+				this.seekLog = null
+				this.logSeek(entry)
+			}
+		}, SEEK_LOG_QUIET_MS)
+
+		this.seekLog = { uuid, fromMs, toMs, timer }
+	}
+
+	private logSeek(entry: { uuid: string | null; fromMs: number; toMs: number }): void {
+		log.info(
+			"audio",
+			`seek uuid=${entry.uuid ?? "none"} fromMs=${String(Math.round(entry.fromMs))} toMs=${String(Math.round(entry.toMs))}`
+		)
 	}
 
 	public async skipNext(): Promise<void> {
@@ -2762,7 +2975,7 @@ export class AudioEngine {
 		this.lastPositionWriteAt = 0
 		this.gaplessOnlyUuid = null
 		this.pendingResume = null
-		this.streamRetryUuid = null
+		this.streamRetry = null
 		useAudioStore.getState().reset()
 		this.deps.mediaSession?.setMetadata(null)
 		this.deps.mediaSession?.setPlaybackState("none")
@@ -2853,6 +3066,12 @@ export class AudioEngine {
 	// live source, and clear the store. Nothing leaks across sessions.
 	public dispose(): void {
 		this.clearIdleClose()
+
+		if (this.seekLog !== null) {
+			clearTimeout(this.seekLog.timer)
+			this.seekLog = null
+		}
+
 		this.bumpLoadGeneration()
 
 		if (this.visibilityHandler && typeof document !== "undefined") {
@@ -2877,7 +3096,7 @@ export class AudioEngine {
 		this.lastPositionWriteAt = 0
 		this.gaplessOnlyUuid = null
 		this.pendingResume = null
-		this.streamRetryUuid = null
+		this.streamRetry = null
 		this.playRefused = false
 		useAudioStore.getState().reset()
 		useAudioStore.getState().resetMetadata()

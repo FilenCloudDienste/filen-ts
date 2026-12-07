@@ -86,7 +86,8 @@ async function finishPendingSignOut(): Promise<boolean> {
 		keepAnalyticsConsentAcrossWipe(() => keepKeymapsAcrossWipe(kvClear)),
 		clearSessionOutsideKv(),
 		wipeImageCaches(),
-		wipeSwClient(),
+		// A fresh page about to sign in (or open signed out): the sign-out it finishes armed its own refusal already.
+		wipeSwClient({ refuse: false }),
 		wipeLegacyWebOnSignOut()
 	])
 	const failed = outcomes.find(outcome => outcome.status === "rejected")

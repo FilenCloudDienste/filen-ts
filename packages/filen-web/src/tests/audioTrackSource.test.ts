@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 
-const { releasePreviewStream, previewStreamUrl, previewStreamStatus, openDecodedAudioStream, audioMediaSource, streaming, alive } =
+const { releasePreviewStream, previewStreamUrl, previewStreamStatus, openDecodedAudioStream, audioMediaSource, streaming, alive, gone } =
 	vi.hoisted(() => ({
+		// Stream-gone listeners by id.
+		gone: new Map<string, () => void>(),
 		previewStreamStatus: vi.fn((_id: string) => Promise.resolve("present")),
 		alive: { held: 0 },
 		releasePreviewStream: vi.fn<(id: string) => void>(),
@@ -17,6 +19,14 @@ vi.mock("@/features/preview/lib/previewStream", () => ({
 	previewStreamUrl,
 	previewStreamStatus,
 	isOfflineStreamUrl: (url: string) => url.startsWith("/__offline/"),
+	previewStreamIdOf: (url: string) => url.slice(url.lastIndexOf("/") + 1),
+	onPreviewStreamGone: (id: string, listener: () => void) => {
+		gone.set(id, listener)
+
+		return () => {
+			gone.delete(id)
+		}
+	},
 	releasePreviewStream,
 	holdPreviewStreamAlive: () => {
 		alive.held++
@@ -199,5 +209,76 @@ describe("resolveTrackSource", () => {
 
 		await expect(resolveTrackSource(track("a.mp3"), second.signal)).rejects.toThrow()
 		expect(releasePreviewStream).toHaveBeenCalledOnce()
+	})
+})
+
+describe("a service worker stream that went away", () => {
+	it("classifies a failure of a stream the worker reported gone as the stream's, even once its first block is served again", async () => {
+		const source = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+		const id = (previewStreamUrl.mock.calls[0] as unknown[])[3] as string
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(() => Promise.resolve(new Response(new Uint8Array(1024), { status: 206 })))
+		)
+		expect(await source.classify(4)).toBe("format")
+
+		gone.get(id)?.()
+		expect(await source.classify(4)).toBe("other")
+		expect(await source.classify(2)).toBe("other")
+		expect(source.lost?.()).toBe(true)
+		// A decode failure is the file's, whatever happened to the stream.
+		expect(await source.classify(3)).toBe("format")
+
+		source.release()
+		expect(gone.has(id)).toBe(false)
+		vi.unstubAllGlobals()
+	})
+})
+
+describe("a service worker stream's loss", () => {
+	it("counts a registration the worker no longer holds as the stream's loss, and one it serves as the file's failure", async () => {
+		const source = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+
+		previewStreamStatus.mockResolvedValueOnce("present")
+		expect(await source.classify(2)).toBe("other")
+		expect(source.lost?.()).toBe(false)
+
+		previewStreamStatus.mockResolvedValueOnce("missing")
+		expect(await source.classify(2)).toBe("other")
+		expect(source.lost?.()).toBe(true)
+		source.release()
+	})
+
+	it("declares a piece of about two minutes at the track's bitrate", async () => {
+		await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+
+		// No duration known yet, a lossy file: one chunk.
+		expect((previewStreamUrl.mock.calls[0] as unknown[])[4]).toEqual({ pieceBytes: 1_048_576 })
+
+		await resolveTrackSource(track("b.flac", "audio/flac"), new AbortController().signal)
+
+		// FLAC: the largest piece.
+		expect((previewStreamUrl.mock.calls[1] as unknown[])[4]).toEqual({ pieceBytes: 4 * 1_048_576 })
+
+		await resolveTrackSource(track("c.wav", "audio/wav"), new AbortController().signal)
+
+		// WAV can be telephone audio: two chunks.
+		expect((previewStreamUrl.mock.calls[2] as unknown[])[4]).toEqual({ pieceBytes: 2 * 1_048_576 })
+	})
+
+	it("counts nothing as loss once the worker serves the registration again (a restart it healed)", async () => {
+		const source = await resolveTrackSource(track("a.mp3"), new AbortController().signal)
+
+		// Lost once: the restarted worker held nothing.
+		previewStreamStatus.mockResolvedValueOnce("missing")
+		await source.classify(2)
+		expect(source.lost?.()).toBe(true)
+
+		// The page registered it again; a later failure is the file's own.
+		previewStreamStatus.mockResolvedValueOnce("present")
+		await source.classify(2)
+		expect(source.lost?.()).toBe(false)
+		source.release()
 	})
 })

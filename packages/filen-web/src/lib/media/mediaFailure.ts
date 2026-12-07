@@ -12,8 +12,9 @@ export const MEDIA_PLAYBACK_FAILED = "MediaPlaybackFailed"
 export type MediaErrorKind = typeof MEDIA_FORMAT_UNSUPPORTED | typeof MEDIA_PLAYBACK_FAILED
 
 // MediaError's codes, restated so this stays callable where MediaError is not defined.
+export const MEDIA_ERR_NETWORK = 2
 const MEDIA_ERR_DECODE = 3
-const MEDIA_ERR_SRC_NOT_SUPPORTED = 4
+export const MEDIA_ERR_SRC_NOT_SUPPORTED = 4
 
 // A decode error is the file. MEDIA_ERR_SRC_NOT_SUPPORTED is ambiguous: the HTML spec raises it both for
 // a format the browser cannot play and for a source it could not fetch before its metadata arrived (a

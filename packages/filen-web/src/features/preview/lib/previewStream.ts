@@ -2,10 +2,14 @@ import * as Comlink from "comlink"
 import type { AnyFile } from "@filen/sdk-rs"
 import { DESKTOP_OFFLINE_ROUTE, desktopOfflineUrl } from "@filen/shared/desktop"
 import { isStoredFile, onOfflineChanged } from "@/features/offline/lib/offlineStore"
-import { holdWorkerAlive, registerWithSw, sendToSw } from "@/features/drive/lib/saveDownload"
+import { forgetSwClientHandoff, holdWorkerAlive, registerWithSw, sendToSw } from "@/features/drive/lib/saveDownload"
 import { sdkApi } from "@/lib/sdk/client"
 import { originSize, type ByteOrigin, type OriginAccess } from "@/lib/sdk/byteOrigin"
 import { controllerIsCurrent } from "@/lib/sw/register"
+import { noteSwInstance } from "@/lib/sw/instance"
+import { createLogCap, heldBackLine, logId } from "@/lib/sw/logCap"
+import { log } from "@/lib/log"
+import { asErrorDTO, errorLogText } from "@/lib/sdk/errors"
 import {
 	SW_DOWNLOAD_PREFIX,
 	SW_MSG_PREVIEW_DELIVERED,
@@ -14,6 +18,9 @@ import {
 	SW_MSG_REGISTER_PORT_PREVIEW,
 	SW_MSG_REGISTER_PREVIEW,
 	SW_MSG_RELEASE_PREVIEW,
+	SW_FORWARDED_LOG_SCOPE,
+	SW_MSG_LOG,
+	SW_MSG_REREGISTER,
 	SW_MSG_STREAM_GONE,
 	SW_PREVIEW_BUCKET_PLAYER,
 	SW_PREVIEW_BUCKET_TRANSIENT,
@@ -47,7 +54,7 @@ export async function previewStreamUrl(
 	name: string,
 	contentType: string,
 	id: string = crypto.randomUUID(),
-	options: { transient?: boolean; access?: PreviewAccess } = {}
+	options: { transient?: boolean; access?: PreviewAccess; pieceBytes?: number } = {}
 ): Promise<string> {
 	// A linked file is a public link's, read without the session: never from the store.
 	if (options.access !== "anon" && !("linkedTag" in file) && isStoredFile(file.uuid) && !suspendedLocal.has(file.uuid)) {
@@ -71,7 +78,13 @@ export async function previewStreamUrl(
 
 	if (options.access === "anon") {
 		const token = crypto.randomUUID()
-		const meta = { name, size: Number(file.size), contentType, ...bucket }
+		const meta = {
+			name,
+			size: Number(file.size),
+			contentType,
+			...bucket,
+			...(options.pieceBytes === undefined ? {} : { pieceBytes: options.pieceBytes })
+		}
 
 		await registerPortPreview(
 			id,
@@ -85,15 +98,28 @@ export async function previewStreamUrl(
 			}
 		)
 	} else {
-		workerStreams.add(id)
-		await registerWithSw(SW_MSG_REGISTER_PREVIEW, {
-			id,
+		const registration = {
 			file,
 			name,
 			size: Number(file.size),
 			contentType,
-			...bucket
-		})
+			...bucket,
+			...(options.pieceBytes === undefined ? {} : { pieceBytes: options.pieceBytes })
+		}
+
+		workerStreams.set(id, registration)
+		hearWorker()
+
+		try {
+			await registerWithSw(SW_MSG_REGISTER_PREVIEW, { id, ...registration })
+		} catch (error) {
+			// Never registered: nothing to send again, and the file (with its key) is not held on to.
+			if (workerStreams.get(id) === registration) {
+				workerStreams.delete(id)
+			}
+
+			throw error
+		}
 	}
 
 	return `${SW_DOWNLOAD_PREFIX}${id}`
@@ -107,6 +133,8 @@ export interface PortStreamMeta {
 	// False for bytes the serving side makes as they are read (decoded audio): the service worker reads no
 	// window ahead of the one its consumer asks for.
 	readAhead?: boolean
+	// The piece size a media element's request is answered with (protocol.ts); absent, by the content type.
+	pieceBytes?: number
 }
 
 // Registers a stream whose bytes come from a range port the page has served (lib/media/rangePort.ts) under
@@ -164,9 +192,155 @@ const localStreams = new Map<string, string>()
 // Stored files whose copy the route did not serve: streamed through the service worker until the store's next change of
 // its files, which puts them back unless it removes them (a copy reported missing leaves the store).
 const suspendedLocal = new Set<string>()
-// Ids registered with the service worker under the session (not yet released), so an id that turns local releases
-// that registration once.
-const workerStreams = new Set<string>()
+// Registrations with the service worker under the session, by id, until released: an id that turns local releases
+// that registration once, and a worker that lost one (stopped and started again) has it sent again
+// (SW_MSG_REREGISTER). In memory only, as the element that plays the id holds the file anyway.
+const workerStreams = new Map<string, Record<string, unknown>>()
+// Re-registrations in flight, by id.
+const reregistrations = new Map<string, Promise<boolean>>()
+let hearingWorker = false
+// The worker instance whose lost session was last handed over again: every report from it after the first joins that
+// handover instead of starting another. Undefined before any; null for a worker that names none (older), always
+// handed over again.
+let handedOverTo: string | null | undefined
+// The page's lines about the worker's lost registrations stay few, whatever a restart costs.
+const reregisterCap = createLogCap(10, 60_000, count => {
+	log.info("sw", heldBackLine("re-registered", count))
+})
+
+function instanceOf(message: object): string | null {
+	return "instance" in message && typeof message.instance === "string" ? message.instance : null
+}
+
+// The worker that sent `message` has no session: the next registration hands it over first rather than be refused,
+// once per worker instance.
+function forgetSessionOf(message: object): void {
+	const instance = instanceOf(message)
+
+	if (instance !== null && instance === handedOverTo) {
+		return
+	}
+
+	handedOverTo = instance
+	forgetSwClientHandoff()
+}
+
+// Hears the worker: its SW_MSG_REREGISTER for this page's ids (any other is answered unknown at once), its report of a
+// stream of one gone without a session (SW_MSG_STREAM_GONE), so the next registration hands the session over at once,
+// and its own diagnostic lines (SW_MSG_LOG), kept here since its ring goes with a restart. Installed with the module,
+// and again with a registration in a page the worker came to control later.
+function hearWorker(): void {
+	if (hearingWorker || typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+		return
+	}
+
+	hearingWorker = true
+	navigator.serviceWorker.addEventListener("message", (event: MessageEvent) => {
+		const data: unknown = event.data
+
+		if (typeof data !== "object" || data === null || !("type" in data)) {
+			return
+		}
+
+		if (data.type === SW_MSG_LOG) {
+			noteSwInstance(data)
+
+			if ("msg" in data && typeof data.msg === "string") {
+				const msg = data.msg.slice(0, 1_000)
+
+				if ("level" in data && data.level === "warn") {
+					log.warn(SW_FORWARDED_LOG_SCOPE, msg)
+				} else {
+					log.info(SW_FORWARDED_LOG_SCOPE, msg)
+				}
+			}
+
+			return
+		}
+
+		if (!("id" in data) || typeof data.id !== "string") {
+			return
+		}
+
+		if (data.type === SW_MSG_STREAM_GONE) {
+			noteSwInstance(data)
+
+			if (workerStreams.has(data.id) && !("session" in data && data.session === true)) {
+				forgetSessionOf(data)
+			}
+
+			return
+		}
+
+		const port = event.ports[0]
+
+		if (data.type === SW_MSG_REREGISTER && port !== undefined) {
+			noteSwInstance(data)
+			answerReregister(data.id, data, port)
+		}
+	})
+}
+
+function answerReregister(id: string, ask: object, port: MessagePort): void {
+	const registration = workerStreams.get(id)
+
+	if (registration === undefined) {
+		// Left open: the worker closes its end once answered (a close here could drop the answer still on its way).
+		port.postMessage({ state: "unknown" })
+
+		return
+	}
+
+	port.postMessage({ state: "healing" })
+
+	let pending = reregistrations.get(id)
+
+	if (pending === undefined) {
+		const session = "session" in ask && ask.session === true
+		const startedAt = Date.now()
+
+		if (!session) {
+			forgetSessionOf(ask)
+		}
+
+		pending = registerWithSw(SW_MSG_REGISTER_PREVIEW, { id, ...registration })
+			.then(
+				() => null,
+				(error: unknown) => errorLogText(asErrorDTO(error))
+			)
+			.then(error => {
+				if (reregisterCap(Date.now())) {
+					const line = `re-registered a preview the worker lost id=${logId(id)} session=${String(session)} ok=${String(error === null)} ms=${String(Date.now() - startedAt)}`
+
+					if (error === null) {
+						log.info("sw", line)
+					} else {
+						log.warn("sw", `${line} err=${error}`)
+					}
+				}
+
+				return error === null
+			})
+			.finally(() => {
+				reregistrations.delete(id)
+			})
+		reregistrations.set(id, pending)
+	}
+
+	void pending.then(ok => {
+		const live = workerStreams.has(id)
+
+		// Released meanwhile: the worker lets go of what it just registered, and does not serve it.
+		if (ok && !live) {
+			navigator.serviceWorker.controller?.postMessage({ type: SW_MSG_RELEASE_PREVIEW, id })
+		}
+
+		port.postMessage({ state: "done", ok: ok && live })
+	})
+}
+
+hearWorker()
+
 let followingStore = false
 
 function followStore(): void {
@@ -283,6 +457,8 @@ async function registerPortPreview(
 	open: (port: MessagePort) => Promise<PortStreamMeta & { bucket?: string }>,
 	cancel: () => void
 ): Promise<void> {
+	hearWorker()
+
 	const current = await controllerIsCurrent()
 	// The worker the URL is fetched through.
 	const target = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null
@@ -470,6 +646,10 @@ export async function previewStreamStatus(id: string): Promise<PreviewStreamStat
 
 		channel.port1.onmessage = (event: MessageEvent<{ status?: unknown } | null>) => {
 			const status = event.data?.status
+
+			if (event.data !== null) {
+				noteSwInstance(event.data)
+			}
 
 			settle(status === "present" || status === "lost" ? status : "missing")
 		}

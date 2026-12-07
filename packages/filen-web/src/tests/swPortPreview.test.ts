@@ -10,6 +10,8 @@ import {
 	SW_MSG_PREVIEW_STATUS,
 	SW_MSG_REGISTER_PORT_PREVIEW,
 	SW_MSG_RELEASE_PREVIEW,
+	SW_MSG_LOG,
+	SW_MSG_REREGISTER,
 	SW_MSG_STREAM_GONE,
 	SW_PREVIEW_BUCKET_PLAYER,
 	SW_PROTOCOL_VERSION
@@ -31,6 +33,24 @@ let listeners: Map<string, Listener>
 let posted: unknown[] = []
 const channels: MessageChannel[] = []
 
+// This page's window: it registered none of the ids the worker asks it to register again.
+const windowClient = {
+	postMessage: (data: unknown, transfer?: MessagePort[]) => {
+		if (typeof data === "object" && data !== null && "type" in data && data.type === SW_MSG_REREGISTER) {
+			transfer?.[0]?.postMessage({ state: "unknown" })
+
+			return
+		}
+
+		// The worker's own log lines are not what these tests watch.
+		if (typeof data === "object" && data !== null && "type" in data && data.type === SW_MSG_LOG) {
+			return
+		}
+
+		posted.push(data)
+	}
+}
+
 async function loadSw(): Promise<void> {
 	listeners = new Map()
 	posted = []
@@ -42,8 +62,8 @@ async function loadSw(): Promise<void> {
 		skipWaiting: () => Promise.resolve(),
 		clients: {
 			claim: () => Promise.resolve(),
-			matchAll: () => Promise.resolve([{ postMessage: (data: unknown) => posted.push(data) }]),
-			get: (id: string) => Promise.resolve(id === "window-1" ? { postMessage: (data: unknown) => posted.push(data) } : undefined)
+			matchAll: () => Promise.resolve([windowClient]),
+			get: (id: string) => Promise.resolve(id === "window-1" ? windowClient : undefined)
 		}
 	})
 	vi.resetModules()
@@ -52,7 +72,7 @@ async function loadSw(): Promise<void> {
 
 function message(data: unknown): Promise<unknown> {
 	return new Promise(resolve => {
-		listeners.get("message")?.({ data, ports: [{ postMessage: resolve }] })
+		listeners.get("message")?.({ data, ports: [{ postMessage: resolve }], waitUntil: () => undefined })
 	})
 }
 
@@ -108,8 +128,12 @@ async function registerPort(
 	return { ack, lifetime, reads }
 }
 
-function get(id: string, range?: string, clientId = ""): { response: Response; settled: Promise<unknown> } {
-	const answered: { response?: Response; settled: Promise<unknown> } = { settled: Promise.resolve() }
+function dispatch(
+	id: string,
+	range: string | undefined,
+	clientId: string
+): { response: Response | Promise<Response>; waits: Promise<unknown>[] } {
+	const answered: { response?: Response | Promise<Response>; waits: Promise<unknown>[] } = { waits: [] }
 
 	listeners.get("fetch")?.({
 		clientId,
@@ -119,11 +143,11 @@ function get(id: string, range?: string, clientId = ""): { response: Response; s
 			mode: "no-cors",
 			headers: new Headers(range === undefined ? {} : { Range: range })
 		},
-		respondWith: (value: Response) => {
+		respondWith: (value: Response | Promise<Response>) => {
 			answered.response = value
 		},
 		waitUntil: (promise: Promise<unknown>) => {
-			answered.settled = promise
+			answered.waits.push(promise)
 		}
 	})
 
@@ -131,7 +155,26 @@ function get(id: string, range?: string, clientId = ""): { response: Response; s
 		throw new Error("not answered")
 	}
 
-	return { response: answered.response, settled: answered.settled }
+	return { response: answered.response, waits: answered.waits }
+}
+
+// A request the worker answers at once.
+function get(id: string, range?: string, clientId = ""): { response: Response; settled: Promise<unknown> } {
+	const { response, waits } = dispatch(id, range, clientId)
+
+	if (!(response instanceof Response)) {
+		throw new Error("not answered at once")
+	}
+
+	return { response, settled: Promise.all(waits) }
+}
+
+// A request the worker may first hold (an id it does not know: it asks the page to register it again).
+async function answer(id: string, range?: string, clientId = ""): Promise<{ response: Response; settled: Promise<unknown> }> {
+	const { response, waits } = dispatch(id, range, clientId)
+	const resolved = await response
+
+	return { response: resolved, settled: Promise.all(waits) }
 }
 
 function expected(start: number, end: number): number[] {
@@ -154,7 +197,7 @@ function status(id: string): Promise<unknown> {
 // The worker has seen the port's serving side close.
 async function untilLost(id: string): Promise<void> {
 	await vi.waitFor(async () => {
-		expect(await status(id)).toEqual({ status: "lost" })
+		expect(await status(id)).toMatchObject({ status: "lost" })
 	})
 }
 
@@ -175,7 +218,7 @@ describe("sw.ts port-backed preview", () => {
 	it("registers without a session Client and answers a Range request from the port with an inline 206", async () => {
 		const { ack } = await registerPort("p1", 1_000)
 
-		expect(ack).toEqual({ ok: true })
+		expect(ack).toMatchObject({ ok: true })
 
 		const { response, settled } = get("p1", "bytes=10-19")
 
@@ -320,10 +363,11 @@ describe("sw.ts port-backed preview", () => {
 
 		expect(ack).toMatchObject({ ok: true })
 
-		const { response, settled } = get("p1", "bytes=0-")
+		// Two chunks, answered whole: an audio piece is one chunk.
+		const { response, settled } = get("p1", `bytes=0-${String(2 * BLOCK_BYTES - 1)}`)
 		const body = response.body?.getReader()
 
-		for (let index = 0; index < 3; index++) {
+		for (let index = 0; index < 2; index++) {
 			expect(Array.from((await body?.read())?.value ?? []).slice(0, 2)).toEqual(
 				expected(index * BLOCK_BYTES, index * BLOCK_BYTES + 1)
 			)
@@ -335,8 +379,7 @@ describe("sw.ts port-backed preview", () => {
 		await settled
 		expect(reads).toEqual([
 			[0, BLOCK_BYTES],
-			[BLOCK_BYTES, 2 * BLOCK_BYTES],
-			[2 * BLOCK_BYTES, 3 * BLOCK_BYTES]
+			[BLOCK_BYTES, 2 * BLOCK_BYTES]
 		])
 	})
 
@@ -535,7 +578,7 @@ describe("sw.ts port-backed preview", () => {
 			expect(lifetime.signal.aborted).toBe(true)
 		})
 
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
 	})
 
 	it("closes the port of an id registered again", async () => {
@@ -555,7 +598,7 @@ describe("sw.ts port-backed preview", () => {
 		lifetime.abort()
 		await untilLost("p1")
 
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
 	})
 
 	it("tells its pages a stream is gone when it answers 404, once per id per interval", async () => {
@@ -569,13 +612,17 @@ describe("sw.ts port-backed preview", () => {
 		await first.settled
 		// WebKit's retry storm: the same 404, many times a second.
 		for (let attempt = 0; attempt < 5; attempt++) {
-			await get("p1", "bytes=0-9").settled
+			await (
+				await answer("p1", "bytes=0-9")
+			).settled
 		}
 
-		await get("unknown", "bytes=0-1").settled
+		await (
+			await answer("unknown", "bytes=0-1")
+		).settled
 
 		expect(first.response.status).toBe(404)
-		expect(posted).toEqual([
+		expect(posted).toMatchObject([
 			{ type: SW_MSG_STREAM_GONE, id: "p1" },
 			{ type: SW_MSG_STREAM_GONE, id: "unknown" }
 		])
@@ -598,7 +645,7 @@ describe("sw.ts port-backed preview", () => {
 		await vi.waitFor(() => {
 			expect(lifetime.signal.aborted).toBe(true)
 		})
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
 	})
 
 	it("keeps serving a stream of a newer registration a release does not cover", async () => {
@@ -623,7 +670,30 @@ describe("sw.ts port-backed preview", () => {
 
 		await expect(body).rejects.toThrow()
 		await settled
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
+	})
+
+	it("logs a response whose port failed mid-stream, with the id's head and the range", async () => {
+		const { log } = await import("@/lib/log")
+		const { lifetime, reads } = await registerPort("0a1b2c3d-4e5f", 100, "video/mp4", true)
+		const { response, settled } = get("0a1b2c3d-4e5f", "bytes=0-9")
+		const body = response.arrayBuffer()
+
+		await vi.waitFor(() => {
+			expect(reads).toHaveLength(1)
+		})
+		lifetime.abort()
+
+		await expect(body).rejects.toThrow()
+		await settled
+
+		const lines = vi
+			.mocked(log.warn)
+			.mock.calls.map(([, msg]) => msg)
+			.filter(msg => typeof msg === "string" && msg.startsWith("preview stream failed"))
+
+		expect(lines).toHaveLength(1)
+		expect(lines[0]).toMatch(/^preview stream failed id=0a1b2c3d range=0-9\/100 err=/)
 	})
 
 	it("refuses a registration without a port, with a malformed size or with a malformed read-ahead flag", async () => {
@@ -646,12 +716,12 @@ describe("sw.ts port-backed preview", () => {
 				port: channel.port2
 			})
 		).toMatchObject({ ok: false })
-		expect(get("p1", "bytes=0-0").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-0")).response.status).toBe(404)
 
 		const { ack } = await registerPort("p1", 100, "audio/wav", false, undefined, { readAhead: "no" })
 
 		expect(ack).toMatchObject({ ok: false })
-		expect(get("p1", "bytes=0-0").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-0")).response.status).toBe(404)
 	})
 })
 
@@ -660,7 +730,7 @@ describe("sw.ts port registration order", () => {
 		const newer = await registerPort("p1", 100, "video/mp4", false, 2)
 		const older = await registerPort("p1", 100, "video/mp4", false, 1)
 
-		expect(newer.ack).toEqual({ ok: true })
+		expect(newer.ack).toMatchObject({ ok: true })
 		expect(older.ack).toEqual({ ok: false, error: SW_ERROR_SUPERSEDED })
 
 		const { response } = get("p1", "bytes=0-9")
@@ -675,8 +745,8 @@ describe("sw.ts port registration order", () => {
 		listeners.get("message")?.({ data: { type: SW_MSG_RELEASE_PREVIEW, id: "p1", generation: 3 }, ports: [] })
 
 		expect((await registerPort("p1", 100, "video/mp4", false, 3)).ack).toEqual({ ok: false, error: SW_ERROR_SUPERSEDED })
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
-		expect((await registerPort("p1", 100, "video/mp4", false, 4)).ack).toEqual({ ok: true })
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
+		expect((await registerPort("p1", 100, "video/mp4", false, 4)).ack).toMatchObject({ ok: true })
 		expect(get("p1", "bytes=0-9").response.status).toBe(206)
 	})
 
@@ -695,7 +765,7 @@ describe("sw.ts port registration order", () => {
 		await vi.waitFor(() => {
 			expect(held.lifetime.signal.aborted).toBe(true)
 		})
-		expect(get("p1", "bytes=0-9").response.status).toBe(404)
+		expect((await answer("p1", "bytes=0-9")).response.status).toBe(404)
 	})
 
 	it("refuses a malformed generation", async () => {
@@ -720,15 +790,15 @@ describe("sw.ts preview status", () => {
 	it("answers present, lost and missing from the registry, without reading through the port", async () => {
 		const { lifetime, reads } = await registerPort("p1", 100)
 
-		expect(await status("p1")).toEqual({ status: "present" })
-		expect(await status("unknown")).toEqual({ status: "missing" })
+		expect(await status("p1")).toMatchObject({ status: "present" })
+		expect(await status("unknown")).toMatchObject({ status: "missing" })
 		expect(reads).toEqual([])
 
 		lifetime.abort()
 		await untilLost("p1")
 
 		listeners.get("message")?.({ data: { type: SW_MSG_RELEASE_PREVIEW, id: "p1" }, ports: [] })
-		expect(await status("p1")).toEqual({ status: "missing" })
+		expect(await status("p1")).toMatchObject({ status: "missing" })
 	})
 })
 

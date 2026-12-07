@@ -69,6 +69,7 @@ export const audioEngine = new AudioEngine({
 	subscribeOnline: listener => {
 		onlineManager.subscribe(listener)
 	},
+	isHidden: () => document.visibilityState === "hidden",
 	smoothTransitions: {
 		output: createAudioOutput({
 			createContext,

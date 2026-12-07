@@ -103,6 +103,30 @@ describe("mergeLogEntries", () => {
 	})
 })
 
+describe("the page's copies of the service worker's lines", () => {
+	it("are dropped where the worker's ring still holds the same line, and kept where it no longer does (a restart)", () => {
+		const page = [
+			entry({ t: 1_000, scope: "sw-worker", msg: "not found id=0a1b2c3d entry=none" }),
+			entry({ t: 2_000, scope: "sw-worker", msg: "sw started id=9f8e7d6c" }),
+			// The same text far from the worker's entry: another occurrence, kept.
+			entry({ t: 60_000, scope: "sw-worker", msg: "not found id=0a1b2c3d entry=none" }),
+			entry({ t: 1_000, scope: "audio", msg: "not found id=0a1b2c3d entry=none" })
+		]
+		const merged = mergeLogEntries(
+			page,
+			[{ realm: "service-worker", entries: [entry({ t: 1_500, scope: "sw", msg: "not found id=0a1b2c3d entry=none" })] }],
+			"service-worker"
+		)
+
+		expect(merged.map(e => [e.t, e.scope, e.msg])).toEqual([
+			[1_000, "audio", "not found id=0a1b2c3d entry=none"],
+			[1_500, "service-worker/sw", "not found id=0a1b2c3d entry=none"],
+			[2_000, "sw-worker", "sw started id=9f8e7d6c"],
+			[60_000, "sw-worker", "not found id=0a1b2c3d entry=none"]
+		])
+	})
+})
+
 describe("collectLogs", () => {
 	it("pulls the SDK worker's and the db worker's rings and merges them with the page's", async () => {
 		const merged = await collectLogs([entry({ t: 3, scope: "page" })], {

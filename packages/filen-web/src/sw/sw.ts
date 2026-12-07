@@ -30,6 +30,11 @@ import {
 	SW_MSG_REGISTER_PREVIEW,
 	SW_MSG_REGISTER_PORT_PREVIEW,
 	SW_MSG_RELEASE_PREVIEW,
+	SW_MSG_REREGISTER,
+	SW_MSG_LOG,
+	SW_LOGOUT_REFUSAL_MS,
+	SW_REREGISTER_ANSWER_MS,
+	SW_REREGISTER_DONE_MS,
 	SW_MSG_PREVIEW_STATUS,
 	SW_ERROR_NO_CLIENT,
 	SW_ERROR_SUPERSEDED,
@@ -48,12 +53,13 @@ import { DownloadReporter, type ReportedStream } from "@/lib/sw/downloadReporter
 import { heldBackBody } from "@/lib/sw/heldBackBody"
 import { headTap } from "@/lib/sw/headTap"
 import { streamDownloadHeaders } from "@/lib/sw/streamDownloadHeaders"
-import { plainErrorDTO, toErrorDTO } from "@/lib/sdk/errors"
+import { errorLogText, plainErrorDTO, toErrorDTO } from "@/lib/sdk/errors"
 import { contentDispositionAttachment } from "@/lib/filename"
 import { log } from "@/lib/log"
+import { createLogCap, heldBackLine, logId } from "@/lib/sw/logCap"
 import { BLOCK_BYTES } from "@filen/shared/videos"
 import { rangePortReader, type RangePortReader } from "@/lib/media/rangePort"
-import { parseRange, previewServedEnd, type ByteRange } from "@/sw/range"
+import { parseRange, previewPieceBytes, previewServedEnd, type ByteRange } from "@/sw/range"
 
 // ── SW-hosted trimmed SDK (single-threaded — no COI, no rayon pool) ─────────────────────────────
 // Lazy: only fetch+compile the 2 MB wasm and reconstruct the Client when a session is handed over, so
@@ -61,6 +67,102 @@ import { parseRange, previewServedEnd, type ByteRange } from "@/sw/range"
 // and the resolved AnyFile arrive ONLY via structured-clone postMessage — never a URL.
 let sdkReady: Promise<void> | null = null
 let swClient: SwClient | null = null
+
+// This worker instance: a browser stops an idle worker and starts it again with every global empty, so the page tells
+// a restart by this id changing (it comes with every ack, the preview status, its own messages and /__sw/version).
+const SW_INSTANCE = crypto.randomUUID().slice(0, 8)
+const SW_STARTED_AT = Date.now()
+const instanceFields = { instance: SW_INSTANCE, startedAt: SW_STARTED_AT }
+
+// One of the worker's own diagnostic lines: into its ring, and to its pages' (SW_MSG_LOG), since the ring goes with the
+// restart it would explain. Only rate-limited lines come here.
+function swLog(level: "info" | "warn", msg: string): void {
+	log[level]("sw", msg)
+	void postToWindows({ type: SW_MSG_LOG, level, msg, ...instanceFields })
+}
+
+swLog("info", `sw started id=${SW_INSTANCE}`)
+
+// A broken stream or a stale page can fail every range request it makes: these lines stay few.
+const LOG_CAP_LINES = 10
+const LOG_CAP_WINDOW_MS = 60_000
+
+function cap(what: string): (now: number) => boolean {
+	return createLogCap(LOG_CAP_LINES, LOG_CAP_WINDOW_MS, count => {
+		swLog("warn", heldBackLine(what, count))
+	})
+}
+
+const streamFailureCap = cap("stream failed")
+const notFoundCap = cap("not found")
+const healCap = cap("re-registration")
+
+// A response that was not a whole watched download (an inline preview's piece, a ranged probe of a file) failed
+// mid-stream: the SDK's error kind and server code. One the browser cancelled (a seek, an element let go) is not.
+function logStreamFailure(
+	what: "preview" | "file",
+	id: string,
+	range: { start: number; end: number; total: number },
+	error: unknown
+): void {
+	if (!streamFailureCap(Date.now())) {
+		return
+	}
+
+	swLog(
+		"warn",
+		`${what} stream failed id=${logId(id)} range=${String(range.start)}-${String(range.end)}/${String(range.total)} err=${errorLogText(toErrorDTO(error))}`
+	)
+}
+
+// A range or download request for an id this worker cannot serve (404).
+function logNotFound(event: FetchEvent, id: string, kind: string): void {
+	if (!notFoundCap(Date.now())) {
+		return
+	}
+
+	swLog(
+		"warn",
+		`not found id=${logId(id)} entry=${kind} client=${swClient === null ? "none" : "yes"} entries=${String(downloads.size)} mode=${event.request.mode}`
+	)
+}
+
+// The windows open when a sign-out reached this worker, and when: a session handover or a re-registration from one of
+// them soon after is refused (SW_LOGOUT_REFUSAL_MS), so a tab that had not heard of it yet cannot put the session back.
+// A tab loaded since (a reload, a new sign-in) is another client, and goes through.
+const signedOutClients = new Map<string, number>()
+
+function justLoggedOut(clientId: string | null): boolean {
+	const at = clientId === null ? undefined : signedOutClients.get(clientId)
+
+	return at !== undefined && Date.now() - at < SW_LOGOUT_REFUSAL_MS
+}
+
+// Records `ids` as open at a sign-out now, dropping records past their window.
+function recordSignedOut(ids: Iterable<string>): void {
+	const now = Date.now()
+
+	for (const [id, at] of signedOutClients) {
+		if (now - at >= SW_LOGOUT_REFUSAL_MS) {
+			signedOutClients.delete(id)
+		}
+	}
+
+	for (const id of ids) {
+		signedOutClients.set(id, now)
+	}
+}
+
+// The window a message came from, null for anything else.
+function sourceClientId(event: ExtendableMessageEvent): string | null {
+	const source: unknown = event.source
+
+	return typeof source === "object" && source !== null && "id" in source && typeof source.id === "string" ? source.id : null
+}
+
+function ack(port: MessagePort | null): void {
+	port?.postMessage({ ok: true, ...instanceFields })
+}
 
 // Resolved downloads keyed by opaque token — the `/sw/download/<id>` route reads them. A discriminated
 // union: a single file streams with Range/206 support, a zip is one non-seekable archive stream (no
@@ -84,6 +186,8 @@ interface PendingPreviewDownload {
 	name: string
 	size: number
 	contentType: string
+	// The piece size its page declared (previewPieceBytes clamps it).
+	pieceBytes?: number
 }
 // Bytes the page streams in: one-shot, so `taken` once a GET has it.
 interface PendingStreamDownload {
@@ -107,6 +211,7 @@ interface PendingPortPreview {
 	name: string
 	size: number
 	contentType: string
+	pieceBytes?: number
 	lost: boolean
 	streams: number
 	dropped: boolean
@@ -385,20 +490,19 @@ function handleZipDownload(event: FetchEvent, id: string, pending: PendingZipDow
 // response loaded as its own browsing context/document, never a media/image fetch), but it closes off
 // a direct-navigation edge case: an allowlisted image/svg+xml response, if a URL is copied out of the
 // app and navigated to directly rather than embedded, could otherwise execute an embedded <script> as
-// a full document with no CSP of its own to stop it. `pieced` answers a long range with one
-// PREVIEW_PIECE_BYTES piece (previewServedEnd): for inline media only, since a saved file must stay one
-// whole stream.
+// a full document with no CSP of its own to stop it. `pieced` answers a long range with one piece
+// (previewServedEnd, previewPieceBytes): for inline media only, since a saved file must stay one whole stream.
 function streamFileRange(
 	event: FetchEvent,
 	id: string,
-	pending: { file: SwAnyFile; size: number },
+	pending: { file: SwAnyFile; size: number; pieceBytes?: number },
 	client: SwClient,
 	headers: { contentType: string; disposition: string | null; sandbox?: boolean },
 	reported: boolean,
 	pieced = false
 ): Response {
 	const total = pending.size
-	const served = servedRange(event.request, total, pieced)
+	const served = servedRange(event.request, total, pieced ? previewPieceBytes(headers.contentType, pending.pieceBytes) : null)
 	if (served === null) {
 		return unsatisfiable(total)
 	}
@@ -410,10 +514,9 @@ function streamFileRange(
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
 	// Only the whole file is the download; a ranged request is a probe or a seek.
 	const watched = reported && start === 0 && end === total - 1 ? watchedBody(readable) : null
-	const body =
-		headers.disposition === null
-			? withHead(event, id, watched?.body ?? readable, served, total, headers.contentType)
-			: (watched?.body ?? readable)
+	// Any other body is passed through too, so a failure log can tell the browser's cancel (a seek) from a failure.
+	const passed = watched ?? watchedBody(readable)
+	const body = headers.disposition === null ? withHead(event, id, passed.body, served, total, headers.contentType) : passed.body
 
 	// Built BEFORE pumpToResponse counts the stream (see there).
 	const response = rangeResponse(body, served, total, headers)
@@ -453,7 +556,14 @@ function streamFileRange(
 						: {}),
 					...(range !== null ? { start: BigInt(start), end: BigInt(end + 1) } : {})
 				})
-				.then(() => (delivers ? announceDelivered(id) : undefined)),
+				.then(() => (delivers ? announceDelivered(id) : undefined))
+				.catch((e: unknown) => {
+					if (stream === null && !passed.cancelledByBrowser()) {
+						logStreamFailure(headers.disposition === null ? "preview" : "file", id, { start, end, total }, e)
+					}
+
+					throw e
+				}),
 		watched === null || stream === null ? null : { stream, cancelledByBrowser: watched.cancelledByBrowser }
 	)
 
@@ -461,15 +571,23 @@ function streamFileRange(
 }
 
 // The range a request is answered with: the whole file without a Range header, null for an unsatisfiable
-// one. `end` is inclusive; `pieced` answers a long range with one piece (previewServedEnd).
-function servedRange(request: Request, total: number, pieced: boolean): { range: ByteRange | null; start: number; end: number } | null {
+// one. `end` is inclusive; a `piece` size answers a long range with one piece of it (previewServedEnd).
+function servedRange(
+	request: Request,
+	total: number,
+	piece: number | null
+): { range: ByteRange | null; start: number; end: number } | null {
 	const rangeHeader = request.headers.get("Range")
 	const range = rangeHeader !== null ? parseRange(rangeHeader, total) : null
 	if (rangeHeader !== null && range === null) {
 		return null
 	}
 
-	return { range, start: range?.start ?? 0, end: range === null ? total - 1 : pieced ? previewServedEnd(range, total) : range.end }
+	return {
+		range,
+		start: range?.start ?? 0,
+		end: range === null ? total - 1 : piece !== null ? previewServedEnd(range, total, piece) : range.end
+	}
 }
 
 function unsatisfiable(total: number): Response {
@@ -585,13 +703,14 @@ interface PortSpares {
 // nothing is read past `end`. A cancel aborts every read in flight and leaves the windows that had arrived to
 // `spares`, which also serves any window an earlier response left. `ends` holds the body's quiet ending while it is
 // open: run (the page released the registration), it aborts the reads and closes the body where it stands, so the
-// consumer sees a finished body rather than an error. `finish` hears whether the body closed after byte `end`.
+// consumer sees a finished body rather than an error. `finish` hears whether the body closed after byte `end`, and the
+// error a failed read errored it with.
 function portBody(
 	reader: RangePortReader,
 	start: number,
 	end: number,
 	readAhead: number,
-	finish: (complete: boolean) => void,
+	finish: (complete: boolean, error?: unknown) => void,
 	spares?: PortSpares,
 	ends?: Set<() => void>
 ): ReadableStream<Uint8Array> {
@@ -605,7 +724,7 @@ function portBody(
 	let finished = false
 	let ended = false
 	let quietEnd: (() => void) | undefined
-	const settle = (complete: boolean) => {
+	const settle = (complete: boolean, error?: unknown) => {
 		if (!finished) {
 			finished = true
 			reads.abort()
@@ -614,7 +733,7 @@ function portBody(
 				ends?.delete(quietEnd)
 			}
 
-			finish(complete)
+			finish(complete, error)
 		}
 	}
 	const readWindow = () => {
@@ -706,7 +825,7 @@ function portBody(
 					}
 
 					controller.error(e)
-					settle(false)
+					settle(false, e)
 				}
 			},
 			cancel(reason) {
@@ -733,6 +852,7 @@ function portBody(
 // away answers 404, the status a lost registration has, so the page registers again.
 function handlePortPreview(event: FetchEvent, id: string, pending: PendingPortPreview): Response {
 	if (pending.lost) {
+		logNotFound(event, id, "portPreview-lost")
 		downloads.delete(id)
 		reportStreamGone(event, id)
 
@@ -741,7 +861,7 @@ function handlePortPreview(event: FetchEvent, id: string, pending: PendingPortPr
 
 	const inline = isAllowedInlineContentType(pending.contentType)
 	const total = pending.size
-	const served = servedRange(event.request, total, inline)
+	const served = servedRange(event.request, total, inline ? previewPieceBytes(pending.contentType, pending.pieceBytes) : null)
 	if (served === null) {
 		return unsatisfiable(total)
 	}
@@ -752,7 +872,11 @@ function handlePortPreview(event: FetchEvent, id: string, pending: PendingPortPr
 		served.start,
 		served.end,
 		pending.readAhead,
-		complete => {
+		(complete, error) => {
+			if (error !== undefined) {
+				logStreamFailure(inline ? "preview" : "file", id, { start: served.start, end: served.end, total }, error)
+			}
+
 			done.resolve(complete)
 		},
 		{
@@ -823,11 +947,11 @@ function reportStreamGone(event: FetchEvent, id: string): void {
 		}
 	}
 
-	event.waitUntil(postToWindows({ type: SW_MSG_STREAM_GONE, id }))
+	event.waitUntil(postToWindows({ type: SW_MSG_STREAM_GONE, id, session: swClient !== null, ...instanceFields }))
 }
 
 // Posts `message` to every window client; never rejects.
-function postToWindows(message: { type: string; id: string }): Promise<void> {
+function postToWindows(message: { type: string } & Record<string, unknown>): Promise<void> {
 	return self.clients
 		.matchAll({ type: "window" })
 		.then(clients => {
@@ -919,7 +1043,106 @@ function attachmentHeaders(name: string): { contentType: string; disposition: st
 	return { contentType: "application/octet-stream", disposition: contentDispositionAttachment(name) }
 }
 
-function handleDownload(event: FetchEvent, url: URL): Response {
+// Re-registrations asked for, by id: every request for the id waits on the one ask.
+const heals = new Map<string, Promise<boolean>>()
+
+// Asks the page that registered `id` to register it again (SW_MSG_REREGISTER): the window the request came from, or
+// every window when it cannot be found. True once one says it did, false when none owns it, none answers in time, or
+// the one that does fails.
+async function requestRegistration(clientId: string, id: string): Promise<boolean> {
+	const asker = clientId === "" ? undefined : await self.clients.get(clientId)
+	const targets = asker !== undefined ? [asker] : await self.clients.matchAll({ type: "window" }).catch(() => [])
+
+	if (targets.length === 0) {
+		return false
+	}
+
+	return await new Promise<boolean>(resolve => {
+		const channels: MessageChannel[] = []
+		let unknown = 0
+		let timer = setTimeout(() => {
+			settle(false)
+		}, SW_REREGISTER_ANSWER_MS)
+		let healing = false
+
+		function settle(ok: boolean): void {
+			clearTimeout(timer)
+
+			for (const channel of channels) {
+				channel.port1.close()
+			}
+
+			resolve(ok)
+		}
+
+		for (const target of targets) {
+			const channel = new MessageChannel()
+
+			channels.push(channel)
+			channel.port1.onmessage = (event: MessageEvent<unknown>) => {
+				const data = event.data
+				const state = typeof data === "object" && data !== null && "state" in data ? data.state : null
+
+				if (state === "healing" && !healing) {
+					healing = true
+					clearTimeout(timer)
+					timer = setTimeout(() => {
+						settle(false)
+					}, SW_REREGISTER_DONE_MS)
+				} else if (state === "unknown" && ++unknown === targets.length) {
+					settle(false)
+				} else if (state === "done") {
+					settle(typeof data === "object" && data !== null && "ok" in data && data.ok === true)
+				}
+			}
+			target.postMessage({ type: SW_MSG_REREGISTER, id, session: swClient !== null, ...instanceFields }, [channel.port2])
+		}
+	})
+}
+
+// A media range request for an id this worker does not hold (it was stopped and started again since, losing every
+// registration and the session): the response waits while the page registers it again, then is served, or answered
+// 404 as before.
+async function healThenServe(event: FetchEvent, url: URL, id: string): Promise<Response> {
+	// Right after a sign-out no page is asked: one that had not heard of it would hand the session back.
+	if (justLoggedOut(event.clientId === "" ? null : event.clientId)) {
+		return notServed(event, id, "none")
+	}
+
+	const startedAt = Date.now()
+	let heal = heals.get(id)
+
+	if (heal === undefined) {
+		heal = requestRegistration(event.clientId, id)
+			.catch(() => false)
+			.finally(() => {
+				heals.delete(id)
+			})
+		heals.set(id, heal)
+	}
+
+	const healed = await heal
+	// Healed, the page logs it; a failure only the worker sees.
+	if (!healed && healCap(Date.now())) {
+		swLog("info", `re-registration asked id=${logId(id)} healed=false ms=${String(Date.now() - startedAt)}`)
+	}
+
+	if (healed) {
+		return handleDownload(event, url, false)
+	}
+
+	return notServed(event, id, downloads.get(id)?.kind ?? "none")
+}
+
+function notServed(event: FetchEvent, id: string, kind: string): Response {
+	logNotFound(event, id, kind)
+	reportStreamGone(event, id)
+
+	return notFound(event)
+}
+
+// `heal`: a media request for an id it does not hold first asks its page to register it again (healThenServe).
+function handleDownload(event: FetchEvent, url: URL, heal = true): Response | Promise<Response> {
 	const id = decodeURIComponent(url.pathname.slice(SW_DOWNLOAD_PREFIX.length))
 	const pending = downloads.get(id)
 
@@ -934,9 +1157,11 @@ function handleDownload(event: FetchEvent, url: URL): Response {
 
 	const client = swClient
 	if (pending === undefined || client === null) {
-		reportStreamGone(event, id)
+		if (heal && event.request.mode !== "navigate") {
+			return healThenServe(event, url, id)
+		}
 
-		return notFound(event)
+		return notServed(event, id, pending?.kind ?? "none")
 	}
 
 	if (pending.kind === "zip") {
@@ -980,6 +1205,11 @@ function previewStatus(id: string): PreviewStreamStatus {
 	return swClient !== null ? "present" : "lost"
 }
 
+// A declared piece size, kept when it is a number (previewPieceBytes clamps it when serving).
+function pieceOf(pieceBytes: unknown): { pieceBytes?: number } {
+	return typeof pieceBytes === "number" && Number.isFinite(pieceBytes) ? { pieceBytes } : {}
+}
+
 function previewBucket(bucket: unknown): string | undefined {
 	return bucket === SW_PREVIEW_BUCKET_TRANSIENT || bucket === SW_PREVIEW_BUCKET_PLAYER ? bucket : undefined
 }
@@ -992,7 +1222,7 @@ function hasClient(port: MessagePort | null): boolean {
 		return true
 	}
 
-	port?.postMessage({ ok: false, error: SW_ERROR_NO_CLIENT })
+	port?.postMessage({ ok: false, error: SW_ERROR_NO_CLIENT, ...instanceFields })
 
 	return false
 }
@@ -1053,9 +1283,21 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 
 	if (type === SW_MSG_INIT_CLIENT) {
 		const { blob, config } = event.data as { blob: SwStringifiedClient; config?: SwClientConfig }
-		void adoptSwClient(blob, config).then(
-			() => port?.postMessage({ ok: true }),
-			(e: unknown) => port?.postMessage({ ok: false, error: e instanceof Error ? e.message : String(e) })
+
+		if (justLoggedOut(sourceClientId(event))) {
+			swLog("warn", "session handover refused right after a sign-out")
+			port?.postMessage({ ok: false, error: "signed out" })
+			return
+		}
+
+		// Held by the event, so the worker is not stopped while it compiles the SDK and adopts the session.
+		event.waitUntil(
+			adoptSwClient(blob, config).then(
+				() => {
+					ack(port)
+				},
+				(e: unknown) => port?.postMessage({ ok: false, error: e instanceof Error ? e.message : String(e) })
+			)
 		)
 		return
 	}
@@ -1066,7 +1308,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 		}
 		const msg = event.data as { id: string; file: SwAnyFile; name: string; size: number }
 		downloads.set(msg.id, { kind: "file", file: msg.file, name: msg.name, size: msg.size })
-		port?.postMessage({ ok: true })
+		ack(port)
 		return
 	}
 
@@ -1076,7 +1318,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 		}
 		const msg = event.data as { id: string; items: SwZipItem[]; name: string }
 		downloads.set(msg.id, { kind: "zip", items: msg.items, name: msg.name })
-		port?.postMessage({ ok: true })
+		ack(port)
 		return
 	}
 
@@ -1096,7 +1338,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 			size: typeof msg.size === "number" && Number.isSafeInteger(msg.size) && msg.size >= 0 ? msg.size : null,
 			taken: false
 		})
-		port?.postMessage({ ok: true })
+		ack(port)
 		return
 	}
 
@@ -1104,7 +1346,15 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 		if (!hasClient(port)) {
 			return
 		}
-		const msg = event.data as { id: string; file: SwAnyFile; name: string; size: number; contentType: string; bucket?: unknown }
+		const msg = event.data as {
+			id: string
+			file: SwAnyFile
+			name: string
+			size: number
+			contentType: string
+			bucket?: unknown
+			pieceBytes?: unknown
+		}
 		downloads.set(
 			msg.id,
 			{
@@ -1112,11 +1362,12 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 				file: msg.file,
 				name: msg.name,
 				size: msg.size,
-				contentType: msg.contentType
+				contentType: msg.contentType,
+				...pieceOf(msg.pieceBytes)
 			},
 			previewBucket(msg.bucket)
 		)
-		port?.postMessage({ ok: true })
+		ack(port)
 		return
 	}
 
@@ -1131,6 +1382,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 			port?: unknown
 			generation?: unknown
 			readAhead?: unknown
+			pieceBytes?: unknown
 		}
 
 		if (!(msg.port instanceof MessagePort)) {
@@ -1170,6 +1422,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 			name: msg.name,
 			size: msg.size,
 			contentType: msg.contentType,
+			...pieceOf(msg.pieceBytes),
 			lost: false,
 			streams: 0,
 			dropped: false,
@@ -1181,7 +1434,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 			dropSpare(entry)
 		})
 		downloads.set(msg.id, entry, previewBucket(msg.bucket))
-		port?.postMessage({ ok: true })
+		ack(port)
 		return
 	}
 
@@ -1222,7 +1475,7 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 	if (type === SW_MSG_PREVIEW_STATUS) {
 		const id = (event.data as { id?: unknown }).id
 
-		port?.postMessage({ status: typeof id === "string" ? previewStatus(id) : "missing" })
+		port?.postMessage({ status: typeof id === "string" ? previewStatus(id) : "missing", ...instanceFields })
 		return
 	}
 
@@ -1233,12 +1486,28 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 		// wipe lands regardless of reload timing. A stream still running keeps its Client until it ends.
 		const previous = swClient
 
+		// A sign-in finishing an interrupted sign-out's wipes (`refuse: false`) comes from a page about to hand a new
+		// session over: nothing to refuse there.
+		if ((event.data as { refuse?: unknown }).refuse !== false) {
+			const sender = sourceClientId(event)
+
+			recordSignedOut(sender === null ? [] : [sender])
+			event.waitUntil(
+				self.clients
+					.matchAll({ type: "window", includeUncontrolled: true })
+					.then(windows => {
+						recordSignedOut(windows.map(window => window.id))
+					})
+					.catch(() => undefined)
+			)
+		}
+
 		logoutEpoch++
 		swClient = null
 		downloads.clear()
 		reporter.clear()
 		retireClient(previous)
-		port?.postMessage({ ok: true })
+		ack(port)
 	}
 })
 
@@ -1261,7 +1530,7 @@ self.addEventListener("fetch", event => {
 
 	if (url.pathname === "/__sw/version") {
 		event.respondWith(
-			new Response(JSON.stringify({ v: SW_PROTOCOL_VERSION, build: import.meta.env.VITE_BUILD_ID }), {
+			new Response(JSON.stringify({ v: SW_PROTOCOL_VERSION, build: import.meta.env.VITE_BUILD_ID, ...instanceFields }), {
 				headers: { "Content-Type": "application/json" }
 			})
 		)

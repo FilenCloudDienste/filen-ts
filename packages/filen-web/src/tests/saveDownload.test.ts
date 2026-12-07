@@ -83,7 +83,7 @@ class FakeMessageChannel {
 	}
 }
 
-type SwReply = { ok: true } | { ok: false; error: string } | null
+type SwReply = { ok: true; instance?: string } | { ok: false; error: string } | null
 
 // A fake controlling service worker — postMessage(msg, [port2]) replies through the transferred
 // port2 per a scripted `reply` callback, exactly mirroring sw.ts's own ack shape. A `null` reply is a
@@ -757,6 +757,63 @@ describe("registration against a restarted worker", () => {
 		expect(toStringified).toHaveBeenCalledTimes(2)
 	})
 
+	it("logs the re-handoff and how the registration that followed it went", async () => {
+		stubWindow()
+		const { sw, restart } = fakeRestartableServiceWorker()
+		stubServiceWorkerReady(sw)
+
+		const { saveDownload, triggerSwDownload } = await freshModule()
+		const { log } = await import("@/lib/log")
+		const save = await saveDownload("a.txt")
+
+		if (save.kind !== "sw") {
+			throw new Error("expected a sw target")
+		}
+
+		restart()
+		await triggerSwDownload(testFile(), save, "transfer-1", () => undefined)
+
+		expect(
+			vi
+				.mocked(log.info)
+				.mock.calls.filter(([scope]) => scope === "sw")
+				.map(([, msg]) => msg)
+		).toEqual([
+			expect.stringMatching(
+				new RegExp(`^registration found no session client type=${SW_MSG_REGISTER_DOWNLOAD} rehandoff=sent ok=true ms=\\d+$`)
+			)
+		])
+	})
+
+	it("logs a registration that still fails after the re-handoff", async () => {
+		stubWindow()
+		const sw = fakeServiceWorker(type => (type === SW_MSG_INIT_CLIENT ? { ok: true } : { ok: false, error: SW_ERROR_NO_CLIENT }))
+		stubServiceWorkerReady(sw)
+
+		const { saveDownload, triggerSwDownload } = await freshModule()
+		const { log } = await import("@/lib/log")
+		const save = await saveDownload("a.txt")
+
+		if (save.kind !== "sw") {
+			throw new Error("expected a sw target")
+		}
+
+		await expect(triggerSwDownload(testFile(), save, "transfer-1", () => undefined)).rejects.toThrow()
+
+		expect(
+			vi
+				.mocked(log.warn)
+				.mock.calls.filter(([scope]) => scope === "sw")
+				.map(([, msg]) => msg)
+		).toEqual([
+			expect.stringMatching(
+				new RegExp(
+					`^registration found no session client type=${SW_MSG_REGISTER_DOWNLOAD} rehandoff=sent ok=false ms=\\d+ err=DownloadWorkerUnavailable: ${SW_ERROR_NO_CLIENT}$`
+				)
+			)
+		])
+	})
+
 	it("never re-inits or retries on any other registration failure", async () => {
 		stubWindow()
 		const sw = fakeServiceWorker(type => (type === SW_MSG_INIT_CLIENT ? { ok: true } : { ok: false, error: "no room" }))
@@ -786,6 +843,18 @@ describe("sendToSw", () => {
 
 		expect(openChannels).toHaveLength(1)
 		expect(openChannels.every(channel => channel.port1.closed)).toBe(true)
+	})
+
+	it("notes the worker instance an ack names", async () => {
+		stubWindow()
+		stubServiceWorkerReady(fakeServiceWorker(() => ({ ok: true, instance: "0a1b2c3d" })))
+
+		const { saveDownload } = await freshModule()
+		const { log } = await import("@/lib/log")
+
+		await saveDownload("a.txt")
+
+		expect(vi.mocked(log.info).mock.calls.map(([, msg]) => msg)).toContain("sw instance id=0a1b2c3d")
 	})
 
 	it("rejects instead of pending forever when the worker never acks", async () => {
@@ -900,6 +969,17 @@ describe("wipeSwClient", () => {
 		await wipeSwClient()
 
 		expect(sw.calls).toEqual([{ type: SW_MSG_LOGOUT, payload: {} }])
+	})
+
+	it("asks the worker to refuse nothing for a fresh page redoing an interrupted sign-out's wipes", async () => {
+		stubWindow()
+		const sw = fakeServiceWorker(() => ({ ok: true }))
+		stubServiceWorkerController(sw)
+
+		const { wipeSwClient } = await freshModule()
+		await wipeSwClient({ refuse: false })
+
+		expect(sw.calls).toEqual([{ type: SW_MSG_LOGOUT, payload: { refuse: false } }])
 	})
 
 	it("never lets a failed or missing ack wedge sign-out", async () => {

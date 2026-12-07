@@ -6,6 +6,9 @@ import {
 	SW_MSG_REGISTER_PORT_PREVIEW,
 	SW_MSG_REGISTER_PREVIEW,
 	SW_MSG_RELEASE_PREVIEW,
+	SW_MSG_LOG,
+	SW_MSG_REREGISTER,
+	SW_MSG_STREAM_GONE,
 	SW_PREVIEW_BUCKET_PLAYER,
 	SW_PREVIEW_BUCKET_TRANSIENT,
 	SW_PROTOCOL_VERSION
@@ -18,8 +21,9 @@ import {
 // plumbing), already pinned by saveDownload.test.ts; only the registration payload/URL shape unique to
 // the preview route is re-verified here.
 
-const { registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker, sdk, offline } = vi.hoisted(() => ({
+const { registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker, forgetSwClientHandoff, sdk, offline } = vi.hoisted(() => ({
 	registerWithSw: vi.fn(),
+	forgetSwClientHandoff: vi.fn(),
 	holdWorkerAlive: vi.fn(),
 	sendToSw: vi.fn(),
 	activeServiceWorker: vi.fn(),
@@ -28,7 +32,13 @@ const { registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker, sdk, off
 	offline: { files: new Set<string>(), listeners: new Set<(event: unknown) => void>() }
 }))
 
-vi.mock("@/features/drive/lib/saveDownload", () => ({ registerWithSw, holdWorkerAlive, sendToSw, activeServiceWorker }))
+vi.mock("@/features/drive/lib/saveDownload", () => ({
+	registerWithSw,
+	holdWorkerAlive,
+	sendToSw,
+	activeServiceWorker,
+	forgetSwClientHandoff
+}))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
 vi.mock("@/features/offline/lib/offlineStore", () => ({
 	isStoredFile: (uuid: string) => offline.files.has(uuid),
@@ -903,5 +913,264 @@ describe("local streams (desktop offline store)", () => {
 		vi.mocked(fetch).mockRejectedValueOnce(new TypeError("failed to fetch"))
 		await expect(previewStreamStatus("id-3")).resolves.toBe("missing")
 		expect(fetch).toHaveBeenCalledTimes(6)
+	})
+})
+
+describe("a worker that lost this page's registrations", () => {
+	// A fresh module whose page is controlled by a worker that posts `post` messages to it.
+	async function load() {
+		const worker = new EventTarget()
+		const controller = { postMessage: vi.fn() }
+
+		vi.stubGlobal("navigator", {
+			serviceWorker: Object.assign(worker, { controller, getRegistration: () => Promise.resolve(undefined) })
+		})
+		vi.resetModules()
+		offline.files.clear()
+		registerWithSw.mockResolvedValue(undefined)
+
+		const module = await import("@/features/preview/lib/previewStream")
+		// The same module graph's logger (mocked) and instance record.
+		const { log } = await import("@/lib/log")
+
+		// What the page answers an ask on its port with.
+		async function ask(id: string, session: boolean, instance = "0a1b2c3d"): Promise<unknown[]> {
+			const channel = new MessageChannel()
+			const answers: unknown[] = []
+			const done = Promise.withResolvers<undefined>()
+
+			channel.port1.onmessage = event => {
+				answers.push(event.data)
+
+				const data: unknown = event.data
+
+				if (typeof data === "object" && data !== null && "state" in data && data.state !== "healing") {
+					channel.port1.close()
+					done.resolve(undefined)
+				}
+			}
+			worker.dispatchEvent(
+				new MessageEvent("message", { data: { type: SW_MSG_REREGISTER, id, session, instance }, ports: [channel.port2] })
+			)
+			await done.promise
+
+			return answers
+		}
+
+		return { module, controller, worker, ask, log }
+	}
+
+	it("registers an id it holds again with the same file, and says so", async () => {
+		const { module, ask } = await load()
+		const file = testFile()
+
+		await module.previewStreamUrl(file, "a.mp3", "audio/mpeg", "p1")
+		registerWithSw.mockClear()
+
+		expect(await ask("p1", true)).toEqual([{ state: "healing" }, { state: "done", ok: true }])
+		expect(registerWithSw).toHaveBeenCalledWith(SW_MSG_REGISTER_PREVIEW, {
+			id: "p1",
+			file,
+			name: "a.mp3",
+			size: 4_096,
+			contentType: "audio/mpeg",
+			bucket: SW_PREVIEW_BUCKET_PLAYER
+		})
+		expect(forgetSwClientHandoff).not.toHaveBeenCalled()
+	})
+
+	it("hands the session over again first when the worker has none", async () => {
+		const { module, ask } = await load()
+
+		await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1")
+		registerWithSw.mockClear()
+
+		expect(await ask("p1", false)).toEqual([{ state: "healing" }, { state: "done", ok: true }])
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(1)
+		expect(forgetSwClientHandoff.mock.invocationCallOrder[0]).toBeLessThan(registerWithSw.mock.invocationCallOrder[0] ?? 0)
+	})
+
+	it("answers unknown for an id it never registered or released, and failed when the registration fails", async () => {
+		const { module, ask } = await load()
+
+		await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1")
+		expect(await ask("other", true)).toEqual([{ state: "unknown" }])
+
+		module.releasePreviewStream("p1")
+		expect(await ask("p1", true)).toEqual([{ state: "unknown" }])
+
+		await module.previewStreamUrl(testFile(), "b.mp3", "audio/mpeg", "p2")
+		registerWithSw.mockRejectedValueOnce(new Error("boom"))
+		expect(await ask("p2", true)).toEqual([{ state: "healing" }, { state: "done", ok: false }])
+	})
+
+	it("forgets the session handoff when the worker reports a stream of its own gone without a session", async () => {
+		const { module, worker } = await load()
+
+		await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1")
+
+		worker.dispatchEvent(new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1", session: true } }))
+		worker.dispatchEvent(new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "elsewhere", session: false } }))
+		expect(forgetSwClientHandoff).not.toHaveBeenCalled()
+
+		worker.dispatchEvent(
+			new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1", session: false, instance: "0a1b2c3d" } })
+		)
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(1)
+
+		// The same worker reporting again joins that handover.
+		worker.dispatchEvent(
+			new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1", session: false, instance: "0a1b2c3d" } })
+		)
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(1)
+
+		// Another instance: handed over again.
+		worker.dispatchEvent(
+			new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1", session: false, instance: "9f8e7d6c" } })
+		)
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(2)
+
+		// An older worker's report names no session nor instance: forgotten each time.
+		worker.dispatchEvent(new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1" } }))
+		worker.dispatchEvent(new MessageEvent("message", { data: { type: SW_MSG_STREAM_GONE, id: "p1" } }))
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(4)
+	})
+})
+
+describe("a worker that lost this page's registrations: edges", () => {
+	async function load() {
+		const worker = new EventTarget()
+		const controller = { postMessage: vi.fn() }
+
+		vi.stubGlobal("navigator", {
+			serviceWorker: Object.assign(worker, { controller, getRegistration: () => Promise.resolve(undefined) })
+		})
+		vi.resetModules()
+		offline.files.clear()
+		registerWithSw.mockResolvedValue(undefined)
+
+		const module = await import("@/features/preview/lib/previewStream")
+		const { log } = await import("@/lib/log")
+
+		function ask(id: string, session = true, instance = "0a1b2c3d"): { answers: unknown[]; done: Promise<undefined> } {
+			const channel = new MessageChannel()
+			const answers: unknown[] = []
+			const done = Promise.withResolvers<undefined>()
+
+			channel.port1.onmessage = event => {
+				answers.push(event.data)
+
+				const data: unknown = event.data
+
+				if (typeof data === "object" && data !== null && "state" in data && data.state !== "healing") {
+					channel.port1.close()
+					done.resolve(undefined)
+				}
+			}
+			worker.dispatchEvent(
+				new MessageEvent("message", { data: { type: SW_MSG_REREGISTER, id, session, instance }, ports: [channel.port2] })
+			)
+
+			return { answers, done: done.promise }
+		}
+
+		return { module, controller, worker, ask, log }
+	}
+
+	it("listens from the moment it loads, so a page that registered nothing (or only ports) answers unknown at once", async () => {
+		const { ask, log } = await load()
+		const asked = ask("port-id")
+
+		await asked.done
+		expect(asked.answers).toEqual([{ state: "unknown" }])
+		// Every message of the worker names its instance, which the page notes.
+		expect(vi.mocked(log.info)).toHaveBeenCalledWith("sw", "sw instance id=0a1b2c3d")
+	})
+
+	it("says not done, and lets the worker drop it, when the id is released while registering it again", async () => {
+		const { module, controller, ask } = await load()
+
+		await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1")
+
+		const registered = Promise.withResolvers<undefined>()
+
+		registerWithSw.mockReturnValueOnce(registered.promise)
+
+		const asked = ask("p1")
+
+		module.releasePreviewStream("p1")
+		registered.resolve(undefined)
+		await asked.done
+
+		expect(asked.answers).toEqual([{ state: "healing" }, { state: "done", ok: false }])
+		expect(controller.postMessage).toHaveBeenLastCalledWith({ type: SW_MSG_RELEASE_PREVIEW, id: "p1" })
+	})
+
+	it("keeps nothing of a registration that failed: the file is not held, and an ask for it is unknown", async () => {
+		const { module, ask } = await load()
+
+		registerWithSw.mockRejectedValueOnce(new Error("no worker"))
+		await expect(module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1")).rejects.toThrow("no worker")
+
+		const asked = ask("p1")
+
+		await asked.done
+		expect(asked.answers).toEqual([{ state: "unknown" }])
+	})
+
+	it("logs one line per registration sent again, with its outcome and duration, and keeps them few", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		try {
+			const { module, ask, log } = await load()
+			const ids = Array.from({ length: 12 }, (_, index) => `p${String(index)}`)
+
+			for (const id of ids) {
+				await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", id)
+			}
+
+			for (const id of ids) {
+				await ask(id).done
+			}
+
+			const lines = () =>
+				vi
+					.mocked(log.info)
+					.mock.calls.filter(([scope, msg]) => scope === "sw" && String(msg).startsWith("re-registered"))
+					.map(([, msg]) => String(msg))
+
+			expect(lines()).toHaveLength(10)
+			expect(lines()[0]).toMatch(/^re-registered a preview the worker lost id=p0 session=true ok=true ms=\d+$/)
+
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(lines().at(-1)).toBe("re-registered: +2 more held back")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("keeps the worker's own lines in the page's log", async () => {
+		const { worker, log } = await load()
+
+		worker.dispatchEvent(
+			new MessageEvent("message", {
+				data: { type: SW_MSG_LOG, level: "warn", msg: "not found id=0a1b2c3d entry=none", instance: "0a1b2c3d" }
+			})
+		)
+		worker.dispatchEvent(new MessageEvent("message", { data: { type: SW_MSG_LOG, level: "info", msg: "sw started id=9f8e7d6c" } }))
+
+		expect(vi.mocked(log.warn)).toHaveBeenCalledWith("sw-worker", "not found id=0a1b2c3d entry=none")
+		expect(vi.mocked(log.info)).toHaveBeenCalledWith("sw-worker", "sw started id=9f8e7d6c")
+	})
+
+	it("declares the piece size its caller asked for on the registration", async () => {
+		const { module } = await load()
+
+		await module.previewStreamUrl(testFile(), "a.mp3", "audio/mpeg", "p1", { pieceBytes: 2_097_152 })
+
+		expect(registerWithSw).toHaveBeenLastCalledWith(
+			SW_MSG_REGISTER_PREVIEW,
+			expect.objectContaining({ id: "p1", pieceBytes: 2_097_152 })
+		)
 	})
 })

@@ -2,13 +2,23 @@ import {
 	holdPreviewStreamAlive,
 	isMediaStreamAvailable,
 	isOfflineStreamUrl,
+	onPreviewStreamGone,
+	previewStreamIdOf,
 	previewStreamStatus,
 	previewStreamUrl,
 	releasePreviewStream
 } from "@/features/preview/lib/previewStream"
 import { fileTypeExtension } from "@/features/drive/lib/preview.logic"
 import { ErrorWithDTO, type ErrorDTO } from "@/lib/sdk/errors"
-import { classifyMediaError, mediaFailureDTO, type MediaFailureKind } from "@/lib/media/mediaFailure"
+import {
+	classifyMediaError,
+	MEDIA_ERR_NETWORK,
+	MEDIA_ERR_SRC_NOT_SUPPORTED,
+	mediaFailureDTO,
+	type MediaFailureKind
+} from "@/lib/media/mediaFailure"
+import { audioPieceBytes } from "@/sw/range"
+import { getTrackTags } from "@/features/audio/store/useTrackTagsStore"
 import { audioSynthKind } from "@filen/shared"
 import { BlockSource } from "@filen/shared/videos"
 import { urlReadRange } from "@/lib/media/urlReadRange"
@@ -29,6 +39,36 @@ import type { ElementSample } from "@/features/audio/store/audioQueue"
 // The browser-only half of the audio engine: the concrete media-element adapter and the track→source
 // resolver. Kept out of engine.ts (which stays node-testable) so the singleton can inject these while
 // the engine's own logic imports nothing that constructs a Worker/DOM element.
+
+// A 404 of the stream this long before its element failed counts as its loss.
+const GONE_RECENT_MS = 30_000
+
+// Whether a service worker stream was lost (not the file's own failure): the worker answered a request for it 404
+// lately, or holds no working registration of it when its element fails (it was stopped and started again). `check`
+// asks once per failure (one message, no network) and records it for `lost`.
+function watchLoss(id: string): { check: () => Promise<boolean>; lost: () => boolean; stop: () => void } {
+	let goneAt = Number.NEGATIVE_INFINITY
+	let lost = false
+	const stop = onPreviewStreamGone(id, () => {
+		goneAt = Date.now()
+	})
+
+	return {
+		check: async () => {
+			lost = Date.now() - goneAt < GONE_RECENT_MS
+
+			if (!lost) {
+				const status = await previewStreamStatus(id)
+
+				lost = status === "missing" || status === "lost"
+			}
+
+			return lost
+		},
+		lost: () => lost,
+		stop
+	}
+}
 
 function aborted(signal: AbortSignal): never {
 	throw signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError")
@@ -57,19 +97,23 @@ export async function resolveTrackSource(track: QueueTrack, signal: AbortSignal)
 
 		if (route === "direct" && track.contentType !== null) {
 			const id = crypto.randomUUID()
-			const url = await previewStreamUrl(track.file, track.name, track.contentType, id)
+			const size = Number(track.file.size)
+			const url = await previewStreamUrl(track.file, track.name, track.contentType, id, {
+				pieceBytes: audioPieceBytes(size, getTrackTags(track.uuid)?.durationSec ?? null, track.contentType)
+			})
 
 			if (signal.aborted) {
 				releasePreviewStream(id)
 				aborted(signal)
 			}
 
-			const bytes = new BlockSource(Number(track.file.size), urlReadRange(url))
+			const bytes = new BlockSource(size, urlReadRange(url))
 			const alive = holdPreviewStreamAlive()
 			// The desktop offline store's copy: one its route no longer serves (asked only once the element failed, which
 			// suspends it) has the track resolved again, through the service worker.
 			const local = isOfflineStreamUrl(url)
 			let unserved = false
+			const loss = local ? null : watchLoss(id)
 
 			return {
 				media: { kind: "url", url },
@@ -81,10 +125,18 @@ export async function resolveTrackSource(track: QueueTrack, signal: AbortSignal)
 						return "other"
 					}
 
+					// A lost stream's network failure, or its 404's "not supported", is the stream's, even when the first-byte
+					// read that tells a format failure apart is served again (the page registered it again meanwhile). A decode
+					// failure is the file's whatever happened to the stream.
+					if (loss !== null && (await loss.check()) && (code === MEDIA_ERR_NETWORK || code === MEDIA_ERR_SRC_NOT_SUPPORTED)) {
+						return "other"
+					}
+
 					return await classifyMediaError(code, bytes)
 				},
-				...(local ? { fallback: () => unserved } : {}),
+				...(loss === null ? { fallback: () => unserved } : { lost: loss.lost }),
 				release: () => {
+					loss?.stop()
 					releasePreviewStream(id)
 					alive()
 				},
@@ -103,13 +155,20 @@ export async function resolveTrackSource(track: QueueTrack, signal: AbortSignal)
 			}
 
 			const alive = holdPreviewStreamAlive()
+			const loss = isOfflineStreamUrl(stream.url) ? null : watchLoss(previewStreamIdOf(stream.url))
 
 			return {
 				media: { kind: "url", url: stream.url },
 				route: "transcode",
+				...(loss === null ? {} : { lost: loss.lost }),
 				// The stream is decodable by construction: a failure of it is the stream's, not the format's.
-				classify: () => Promise.resolve("other"),
+				classify: async () => {
+					await loss?.check()
+
+					return "other"
+				},
 				release: () => {
+					loss?.stop()
 					stream.release()
 					alive()
 				}
@@ -286,6 +345,12 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 		watchStalls: listener => {
 			stallListener = listener
 		},
+		diagnostics: () => ({
+			code: element.error?.code ?? null,
+			message: element.error?.message ?? "",
+			networkState: element.networkState,
+			readyState: element.readyState
+		}),
 		dispose: () => {
 			cancelHeldPause(element)
 			element.pause()
