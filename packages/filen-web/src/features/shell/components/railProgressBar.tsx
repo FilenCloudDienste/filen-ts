@@ -25,8 +25,8 @@ const DOT_COLORS = {
 	busy: "bg-primary"
 } as const
 
-// A status dot: attention in the destructive color, work in progress in the primary one. `className` places it; on a rail icon that is `absolute top-1 right-1` with a canvas ring cutting
-// it out of the glyph.
+// A status dot: attention in the destructive color, work in progress in the primary one. `className` places it; on a
+// rail icon that is `absolute top-1 right-1` with a canvas ring cutting it out of the glyph.
 export function RailStatusDot({ dot, className }: { dot: keyof typeof DOT_COLORS; className?: string }) {
 	return (
 		<span

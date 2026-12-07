@@ -111,7 +111,11 @@ describe("the production Worker", () => {
 		const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)))
 
 		expect(read("../../public/img/fallbackAvatar.webp").subarray(8, 12).toString("latin1")).toBe("WEBP")
-		expect(read("../../public/sw/ping").toString("utf8").trim()).not.toBe("OK")
-		expect(read("../../wrangler.jsonc").toString("utf8")).toMatch(/"run_worker_first":\s*\[\s*"\/sw\/\*",\s*"!\/sw\/ping"\s*\]/)
+		// Those tabs compare the body exactly, untrimmed.
+		expect(read("../../public/sw/ping").toString("utf8")).not.toBe("OK")
+		const runWorkerFirst = /"run_worker_first":\s*\[([^\]]*)\]/.exec(read("../../wrangler.jsonc").toString("utf8"))?.[1] ?? ""
+
+		expect(runWorkerFirst).toContain('"/sw/*"')
+		expect(runWorkerFirst).toContain('"!/sw/ping"')
 	})
 })
