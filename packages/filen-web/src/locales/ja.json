@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "アカウント",
-		"accountWithStatus": "アカウント: {{status}}",
 		"activityDetails": "詳細",
 		"activityDetailsDescription": "次の項目が失敗しました:",
 		"activityProgress": "進行状況",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "名前を入力してください。",
 		"settingsBillingWithdrawNoneEligible": "現在、撤回できる契約はありません。",
 		"settingsBillingWithdrawReceiptMissing": "撤回を受け付けましたが、確認メールが送信されていない可能性があります。届かない場合はサポートにお問い合わせください。",
-		"settingsBillingWithdrawStatus": "{{date}} まで契約の撤回が可能",
 		"settingsBillingWithdrawSuccess": "撤回を受け付けました。確認メールが送信されます。",
 		"settingsBillingWithdrawUntil": "{{date}} まで",
 		"settingsBillingWithdrawalReceived": "撤回を {{date}} に受け付けました",

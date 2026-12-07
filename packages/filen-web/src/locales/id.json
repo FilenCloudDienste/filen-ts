@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Akun",
-		"accountWithStatus": "Akun: {{status}}",
 		"activityDetails": "Detail",
 		"activityDetailsDescription": "Item berikut gagal:",
 		"activityProgress": "Kemajuan",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Silakan masukkan nama Anda.",
 		"settingsBillingWithdrawNoneEligible": "Saat ini tidak ada kontrak yang dapat ditarik diri.",
 		"settingsBillingWithdrawReceiptMissing": "Penarikan diri Anda telah diterima, tetapi email konfirmasi mungkin belum terkirim. Jika email tidak tiba, silakan hubungi dukungan.",
-		"settingsBillingWithdrawStatus": "penarikan diri dari kontrak dapat dilakukan hingga {{date}}",
 		"settingsBillingWithdrawSuccess": "Penarikan diri Anda telah diterima. Konfirmasi akan dikirim melalui email.",
 		"settingsBillingWithdrawUntil": "hingga {{date}}",
 		"settingsBillingWithdrawalReceived": "Penarikan diri diterima pada {{date}}",

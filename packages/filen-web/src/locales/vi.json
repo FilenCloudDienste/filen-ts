@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Tài khoản",
-		"accountWithStatus": "Tài khoản: {{status}}",
 		"activityDetails": "Chi tiết",
 		"activityDetailsDescription": "Các mục sau đã thất bại:",
 		"activityProgress": "Tiến trình",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Vui lòng nhập tên của bạn.",
 		"settingsBillingWithdrawNoneEligible": "Hiện không có hợp đồng nào có thể rút.",
 		"settingsBillingWithdrawReceiptMissing": "Đã nhận yêu cầu rút khỏi hợp đồng của bạn, nhưng email xác nhận có thể chưa được gửi. Nếu bạn không nhận được, vui lòng liên hệ bộ phận hỗ trợ.",
-		"settingsBillingWithdrawStatus": "có thể rút khỏi hợp đồng đến {{date}}",
 		"settingsBillingWithdrawSuccess": "Đã nhận yêu cầu rút khỏi hợp đồng của bạn. Xác nhận sẽ được gửi qua email.",
 		"settingsBillingWithdrawUntil": "đến {{date}}",
 		"settingsBillingWithdrawalReceived": "Đã nhận yêu cầu rút khỏi hợp đồng vào {{date}}",

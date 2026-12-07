@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Обліковий запис",
-		"accountWithStatus": "Обліковий запис: {{status}}",
 		"activityDetails": "Подробиці",
 		"activityDetailsDescription": "Не вдалося обробити ці елементи:",
 		"activityProgress": "Перебіг",
@@ -8470,7 +8469,6 @@
 		"settingsBillingWithdrawNameRequired": "Введіть своє ім’я.",
 		"settingsBillingWithdrawNoneEligible": "Зараз немає договорів, від яких можна відмовитися.",
 		"settingsBillingWithdrawReceiptMissing": "Вашу відмову отримано, але лист із підтвердженням міг не надійти. Якщо він не прийде, зверніться до служби підтримки.",
-		"settingsBillingWithdrawStatus": "відмова від договору можлива до {{date}}",
 		"settingsBillingWithdrawSuccess": "Вашу відмову отримано. Підтвердження надійде електронною поштою.",
 		"settingsBillingWithdrawUntil": "до {{date}}",
 		"settingsBillingWithdrawalReceived": "Відмову отримано {{date}}",

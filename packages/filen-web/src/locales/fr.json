@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Compte",
-		"accountWithStatus": "Compte : {{status}}",
 		"activityDetails": "Détails",
 		"activityDetailsDescription": "Ces éléments ont échoué :",
 		"activityProgress": "Progression",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Veuillez saisir votre nom.",
 		"settingsBillingWithdrawNoneEligible": "Aucun contrat ne peut faire l'objet d'une rétractation pour le moment.",
 		"settingsBillingWithdrawReceiptMissing": "Votre rétractation a bien été reçue, mais l'e-mail de confirmation n'a peut-être pas été envoyé. S'il ne vous parvient pas, veuillez contacter l'assistance.",
-		"settingsBillingWithdrawStatus": "rétractation du contrat possible jusqu'au {{date}}",
 		"settingsBillingWithdrawSuccess": "Votre rétractation a bien été reçue. Une confirmation vous sera envoyée par e-mail.",
 		"settingsBillingWithdrawUntil": "jusqu'au {{date}}",
 		"settingsBillingWithdrawalReceived": "Rétractation reçue le {{date}}",

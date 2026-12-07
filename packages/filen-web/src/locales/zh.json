@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "账户",
-		"accountWithStatus": "账户：{{status}}",
 		"activityDetails": "详细信息",
 		"activityDetailsDescription": "以下项目失败：",
 		"activityProgress": "进度",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "请输入你的姓名。",
 		"settingsBillingWithdrawNoneEligible": "目前没有可撤销的合同。",
 		"settingsBillingWithdrawReceiptMissing": "我们已收到你的撤销申请，但确认邮件可能未能发送。如果你没有收到，请联系客服。",
-		"settingsBillingWithdrawStatus": "可在 {{date}} 前撤销合同",
 		"settingsBillingWithdrawSuccess": "我们已收到你的撤销申请。确认函将通过电子邮件发送。",
 		"settingsBillingWithdrawUntil": "截至 {{date}}",
 		"settingsBillingWithdrawalReceived": "已于 {{date}} 收到撤销申请",

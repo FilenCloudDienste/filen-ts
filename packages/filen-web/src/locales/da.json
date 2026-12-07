@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Konto",
-		"accountWithStatus": "Konto: {{status}}",
 		"activityDetails": "Detaljer",
 		"activityDetailsDescription": "Disse elementer mislykkedes:",
 		"activityProgress": "Fremskridt",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Indtast dit navn.",
 		"settingsBillingWithdrawNoneEligible": "Der er ingen aftale, der kan fortrydes lige nu.",
 		"settingsBillingWithdrawReceiptMissing": "Din fortrydelse er modtaget, men bekræftelsesmailen er muligvis ikke sendt. Hvis den ikke kommer frem, så kontakt support.",
-		"settingsBillingWithdrawStatus": "fortrydelse af aftalen mulig indtil {{date}}",
 		"settingsBillingWithdrawSuccess": "Din fortrydelse er modtaget. En bekræftelse følger pr. e-mail.",
 		"settingsBillingWithdrawUntil": "indtil {{date}}",
 		"settingsBillingWithdrawalReceived": "Fortrydelse modtaget {{date}}",

@@ -1,7 +1,6 @@
 {
 	"common": {
 		"account": "Fiók",
-		"accountWithStatus": "Fiók: {{status}}",
 		"activityDetails": "Részletek",
 		"activityDetailsDescription": "Ezek az elemek sikertelenek voltak:",
 		"activityProgress": "Folyamat",
@@ -7666,7 +7665,6 @@
 		"settingsBillingWithdrawNameRequired": "Kérjük, adja meg a nevét.",
 		"settingsBillingWithdrawNoneEligible": "Jelenleg egyik szerződéstől sem lehet elállni.",
 		"settingsBillingWithdrawReceiptMissing": "Az elállását megkaptuk, de előfordulhat, hogy a visszaigazoló e-mail nem lett elküldve. Ha nem érkezik meg, forduljon az ügyfélszolgálathoz.",
-		"settingsBillingWithdrawStatus": "a szerződéstől való elállás eddig lehetséges: {{date}}",
 		"settingsBillingWithdrawSuccess": "Az elállását megkaptuk. A visszaigazolást e-mailben küldjük.",
 		"settingsBillingWithdrawUntil": "eddig: {{date}}",
 		"settingsBillingWithdrawalReceived": "Elállás beérkezett: {{date}}",
