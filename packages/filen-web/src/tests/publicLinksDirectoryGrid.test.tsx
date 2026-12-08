@@ -119,6 +119,8 @@ const INFO = { root: { inner: { uuid: ROOT_UUID, meta: { type: "decoded", data: 
 const LINK = { enableDownload: true, linkKey: "key", password: undefined } as unknown as DirPublicLink
 
 // jsdom lays nothing out: the listbox reports 600px of width, three tiles a row.
+const BAR_FRAME_HEIGHT = 80
+
 class WideResizeObserver {
 	private readonly callback: ResizeObserverCallback
 
@@ -128,8 +130,19 @@ class WideResizeObserver {
 
 	observe(target: Element): void {
 		const width = target.getAttribute("role") === "listbox" ? 600 : 0
+		// The floating selection bar's frame, its note and offset included.
+		const blockSize = target.querySelector("[role=toolbar]") === null ? 800 : BAR_FRAME_HEIGHT
 
-		this.callback([{ target, contentRect: { width, height: 800 } } as unknown as ResizeObserverEntry], this)
+		this.callback(
+			[
+				{
+					target,
+					contentRect: { width, height: 800 },
+					borderBoxSize: [{ blockSize, inlineSize: width }]
+				} as unknown as ResizeObserverEntry
+			],
+			this
+		)
 	}
 
 	unobserve(): void {
@@ -154,6 +167,56 @@ function option(name: string): HTMLElement {
 function press(element: HTMLElement, key: string): void {
 	element.focus()
 	fireEvent.keyDown(element, withCode({ key }))
+}
+
+// The third row's end, 732px down an 800px view, scrolled up past the bar (its frame and gap) and the grid's insets.
+const COVERED_ROW_OFFSET = 3 * TILE_ROW_HEIGHT + 2 * GRID_INSET + BAR_FRAME_HEIGHT + 8 - 800
+
+// Ten rows of tiles: the virtualizer's scrolls land on scrollTop (jsdom scrolls nothing) under their height and the bar's.
+async function renderLongGrid(): Promise<HTMLElement> {
+	stored.mode = "grid"
+	shown.listing = LONG_LISTING
+	Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+		configurable: true,
+		value(this: HTMLElement, options: ScrollToOptions) {
+			this.scrollTop = options.top ?? this.scrollTop
+		}
+	})
+	Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			return this.getAttribute("role") === "listbox" ? 10 * TILE_ROW_HEIGHT + 2 * GRID_INSET + BAR_FRAME_HEIGHT + 8 : 0
+		}
+	})
+	onTestFinished(() => {
+		Reflect.deleteProperty(HTMLElement.prototype, "scrollTo")
+		Reflect.deleteProperty(HTMLElement.prototype, "scrollHeight")
+	})
+	renderBrowser()
+
+	await waitFor(() => {
+		expect(screen.getByRole("listbox").style.padding).toBe("12px")
+	})
+
+	return screen.getByRole("listbox")
+}
+
+// A click on a tile focuses it, as a browser's press does.
+function clickTile(name: string): void {
+	const tile = option(`${name}\\.txt`)
+
+	tile.focus()
+	fireEvent.click(tile, { detail: 1 })
+}
+
+function scrollListTo(listbox: HTMLElement, offset: number): void {
+	listbox.scrollTop = offset
+	fireEvent.scroll(listbox)
+}
+
+function selectAllByKey(listbox: HTMLElement): void {
+	listbox.focus()
+	fireEvent.keyDown(listbox, withCode({ key: "a", ctrlKey: true }))
 }
 
 beforeEach(() => {
@@ -293,6 +356,61 @@ describe("DirectoryBrowser — the grid", () => {
 			expect(document.activeElement).toBe(option("long-19\\.txt"))
 		})
 		expect(screen.getByRole("listbox").scrollTop).toBe(offset)
+	})
+
+	it("pads the grid's end clear of the floating bar and scrolls a clicked tile it would cover back above it", async () => {
+		const listbox = await renderLongGrid()
+		const rows = (): string | undefined => listbox.querySelector<HTMLElement>(":scope > [role=presentation]")?.style.height
+
+		expect(rows()).toBe(`${String(10 * TILE_ROW_HEIGHT)}px`)
+
+		// A tile of the first row stays where it is: the bar covers none of it.
+		clickTile("long-01")
+		expect(rows()).toBe(`${String(10 * TILE_ROW_HEIGHT + BAR_FRAME_HEIGHT + 8)}px`)
+		expect(listbox.scrollTop).toBe(0)
+
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+		expect(rows()).toBe(`${String(10 * TILE_ROW_HEIGHT)}px`)
+
+		// The third row ends 732px down the 800px view, in the band the bar comes up over: it scrolls back above it.
+		clickTile("long-07")
+		expect(listbox.scrollTop).toBe(COVERED_ROW_OFFSET)
+	})
+
+	it("leaves the grid where it is for the header's select-all, the cursor in the covered band notwithstanding", async () => {
+		const listbox = await renderLongGrid()
+
+		clickTile("long-07")
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+		scrollListTo(listbox, 0)
+
+		const selectAll = screen.getByRole("checkbox", { name: "Select all" })
+
+		selectAll.focus()
+		fireEvent.click(selectAll)
+
+		expect(screen.getByRole("toolbar", { name: "Selection actions" })).toBeDefined()
+		expect(listbox.scrollTop).toBe(0)
+	})
+
+	it("leaves the grid where it is for a cursor above or below the view as the bar comes up", async () => {
+		const listbox = await renderLongGrid()
+
+		// The cursor on the first row, scrolled out of view above.
+		clickTile("long-01")
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+		scrollListTo(listbox, 6 * TILE_ROW_HEIGHT)
+		selectAllByKey(listbox)
+		expect(listbox.scrollTop).toBe(6 * TILE_ROW_HEIGHT)
+
+		// The cursor on the last row, scrolled out of view below.
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+		clickTile("long-28")
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+		scrollListTo(listbox, 0)
+		selectAllByKey(listbox)
+		expect(screen.getByRole("toolbar", { name: "Selection actions" })).toBeDefined()
+		expect(listbox.scrollTop).toBe(0)
 	})
 
 	it("thumbnails an image and a pdf through the public-link client and asks nothing for a kind with none", async () => {

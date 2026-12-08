@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type MouseEvent, type Ref } from "react"
+import {
+	useCallback,
+	useEffect,
+	useImperativeHandle,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type MouseEvent,
+	type Ref
+} from "react"
 import { useTranslation } from "react-i18next"
 import { driveItemName } from "@filen/shared"
 import { useVirtualList } from "@/lib/virtualList"
@@ -73,6 +83,8 @@ export interface BrowseListProps {
 	// What a menu opened on an entry offers, and on which entries (the selection it is part of, or itself).
 	menuFor: (entry: BrowseEntry) => BrowseMenu
 	onAction: (descriptor: BrowseActionDescriptor, entries: readonly BrowseEntry[]) => void
+	// Room kept clear below the last row, for a bar floating over the list's end.
+	bottomInset: number
 }
 
 // The level's entries as drive's list view (its column header with a select-all box ahead) or its grid view (a
@@ -94,7 +106,8 @@ export function BrowseList({
 	linkScope,
 	onOpen,
 	menuFor,
-	onAction
+	onAction,
+	bottomInset
 }: BrowseListProps) {
 	const { t } = useTranslation(["drive", "publicLinks"])
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
@@ -111,8 +124,10 @@ export function BrowseList({
 		getScrollElement: () => scrollElement,
 		estimateSize: () => rowHeight,
 		overscan: grid ? GRID_OVERSCAN : LIST_OVERSCAN,
-		// The grid's padding shifts every row down by GRID_INSET, which the offsets do not know about.
-		scrollPaddingEnd: grid ? GRID_INSET * 2 : 0,
+		paddingEnd: bottomInset,
+		// The grid's padding shifts every row down by GRID_INSET, which the offsets do not know about; a key's row stays
+		// clear of a floating bar.
+		scrollPaddingEnd: (grid ? GRID_INSET * 2 : 0) + bottomInset,
 		// A list row is keyed by its entry; a grid row by its index (its tiles carry their own keys).
 		getItemKey: index => (grid ? index : (items[index]?.data.uuid ?? index))
 	})
@@ -156,6 +171,41 @@ export function BrowseList({
 		scrollElement,
 		setCursor: nav.setCursor
 	})
+
+	// A bar coming up over the list's end covers its last visible rows: the cursor's row, the one just clicked or keyed
+	// to, scrolls back above it. The bar's height is read as it mounts, so this runs in the same frame, before paint.
+	// Only for a cursor on a selected entry, with focus in the list (not the header's select-all) and no marquee under
+	// way.
+	const coveredFor = useRef(bottomInset)
+	const listHandle = list.handle
+
+	useLayoutEffect(() => {
+		const grew = bottomInset > coveredFor.current
+
+		coveredFor.current = bottomInset
+
+		const entry = entries[nav.safeActiveIndex]
+
+		if (
+			!grew ||
+			scrollElement === null ||
+			entry === undefined ||
+			!selection.has(entry.item.data.uuid) ||
+			!scrollElement.contains(document.activeElement) ||
+			marquee.rectStore.get() !== null
+		) {
+			return
+		}
+
+		const row = Math.floor(nav.safeActiveIndex / columns)
+		const item = listHandle.measurementsCache[row]
+		const viewEnd = (listHandle.scrollOffset ?? 0) + (listHandle.scrollRect?.height ?? 0)
+
+		// Only a row in the band the bar now covers, not one scrolled out of view.
+		if (item !== undefined && item.start < viewEnd && item.end > viewEnd - listHandle.options.scrollPaddingEnd) {
+			listHandle.scrollToIndex(row, { align: "end" })
+		}
+	}, [bottomInset, scrollElement, listHandle, nav.safeActiveIndex, columns, entries, selection, marquee.rectStore])
 
 	useImperativeHandle(ref, () => ({ focusCursor: nav.focusCursor, scrollOffset: () => scrollElement?.scrollTop ?? 0 }), [
 		nav.focusCursor,

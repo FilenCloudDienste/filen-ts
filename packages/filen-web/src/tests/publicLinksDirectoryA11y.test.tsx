@@ -68,6 +68,23 @@ afterEach(() => {
 })
 
 describe("DirectoryBrowser — accessibility", () => {
+	it("names the root once, as the page's heading, with no trail above it", () => {
+		expect(screen.getAllByText("Photos")).toHaveLength(1)
+		expect(screen.getByRole("heading", { name: "Photos" })).toBeDefined()
+		expect(screen.queryByRole("navigation", { name: "Location in the shared directory" })).toBeNull()
+	})
+
+	it("names a subdirectory once, as the heading closing the trail", () => {
+		fireEvent.doubleClick(screen.getByRole("option", { name: /^Sub/ }))
+
+		const nav = screen.getByRole("navigation", { name: "Location in the shared directory" })
+
+		// The level lists a "Sub" of its own: only the listbox names it again.
+		expect(screen.getAllByText("Sub").filter(element => element.closest("[role=listbox]") === null)).toHaveLength(1)
+		expect(within(nav).getByRole("heading", { name: "Sub" })).toBeDefined()
+		expect(screen.getAllByText("Photos")).toHaveLength(1)
+	})
+
 	it("names the breadcrumb and marks the level on screen as the current location", () => {
 		fireEvent.doubleClick(screen.getByRole("option", { name: /^Sub/ }))
 

@@ -38,7 +38,7 @@ vi.mock("@/features/publicLinks/queries/publicLink", () => ({
 		subLevelError.current !== null && levelUuid !== INFO.root.inner.uuid
 			? { status: "error", data: undefined, error: subLevelError.current, refetch: vi.fn() }
 			: { status: "success", data: LISTING, refetch: vi.fn() },
-	usePublicDirSize: () => ({ data: undefined }),
+	usePublicDirSize: () => ({ data: { files: 3n, dirs: 1n, size: 7168n } }),
 	usePublicVisitorSignedIn: () => ({ data: false }),
 	usePublicViewModeQuery: () => ({ data: "list", refetch: () => Promise.resolve() })
 }))
@@ -160,8 +160,100 @@ describe("DirectoryBrowser — the list", () => {
 		expect(frame?.className.split(" ")).toEqual(expect.arrayContaining(["min-h-60", "flex-1", "contain-size", "overflow-hidden"]))
 		expect(page?.className.split(" ")).toContain("flex-1")
 		expect(page?.className.split(" ")).not.toContain("min-h-0")
-		// The selection bar sits below the list at its own height.
-		expect(screen.getByRole("toolbar", { name: "Selection actions" }).closest(".shrink-0")?.parentElement).toBe(page)
+	})
+
+	// The bar floats over the card's bottom centre, as drive's does: the list keeps its size, and only the bar takes
+	// pointer events over it.
+	it("floats the selection bar over the list's card, out of the page's flow", () => {
+		renderBrowser()
+
+		const frame = screen.getByRole("listbox").parentElement
+
+		fireEvent.click(option("a.txt"), { detail: 1 })
+
+		const bar = screen.getByRole("toolbar", { name: "Selection actions" })
+		const barFrame = bar.parentElement
+
+		expect(barFrame?.parentElement).toBe(frame)
+		expect(frame?.className.split(" ")).toContain("relative")
+		expect(barFrame?.className.split(" ")).toEqual(expect.arrayContaining(["absolute", "bottom-0", "pointer-events-none"]))
+		expect(bar.className.split(" ")).toContain("pointer-events-auto")
+		expect(screen.getByRole("listbox").parentElement).toBe(frame)
+	})
+
+	it("pads the list's end by the floating bar's height while it shows, observing it only then", () => {
+		const observed = new Map<Element, ResizeObserverCallback>()
+
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				private readonly callback: ResizeObserverCallback
+
+				public constructor(callback: ResizeObserverCallback) {
+					this.callback = callback
+				}
+
+				public observe(element: Element): void {
+					observed.set(element, this.callback)
+				}
+
+				public unobserve(): void {
+					// Nothing to stop.
+				}
+
+				public disconnect(): void {
+					// Nothing to stop.
+				}
+			}
+		)
+		renderBrowser()
+
+		const rows = (): HTMLElement | null => screen.getByRole("listbox").querySelector<HTMLElement>(":scope > [role=presentation]")
+
+		expect(rows()?.style.height).toBe("160px")
+		// With nothing selected, only the list is watched.
+		expect([...observed.keys()]).toEqual([screen.getByRole("listbox")])
+
+		fireEvent.click(option("a.txt"), { detail: 1 })
+
+		const barFrame = screen.getByRole("toolbar", { name: "Selection actions" }).parentElement
+
+		if (barFrame === null) {
+			throw new Error("no bar frame")
+		}
+
+		act(() => {
+			observed.get(barFrame)?.(
+				[{ target: barFrame, borderBoxSize: [{ blockSize: 72, inlineSize: 600 }] } as unknown as ResizeObserverEntry],
+				{} as ResizeObserver
+			)
+		})
+
+		expect(rows()?.style.height).toBe("240px")
+
+		fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+
+		expect(rows()?.style.height).toBe("160px")
+	})
+
+	it("keeps the selection on a click on the title or its summary", () => {
+		renderBrowser()
+		fireEvent.click(option("a.txt"), { detail: 1 })
+
+		const plainClick = (target: Element): void => {
+			act(() => {
+				target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }))
+				target.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, detail: 1 }))
+			})
+		}
+
+		plainClick(screen.getByRole("heading", { name: "Photos" }))
+		plainClick(screen.getByText("4 items · 7 KiB"))
+		expect(selectedNames()).toEqual(["a.txt"])
+
+		// Empty space in the list's card still clears it.
+		plainClick(screen.getByRole("listbox").parentElement ?? document.body)
+		expect(selectedNames()).toEqual([])
 	})
 
 	it("selects on a click, toggles with Ctrl and extends with Shift", () => {

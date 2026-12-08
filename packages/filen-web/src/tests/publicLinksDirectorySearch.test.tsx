@@ -410,6 +410,37 @@ describe("DirectoryBrowser — the search", () => {
 		expect(dialog.current?.items).toHaveLength(2)
 	})
 
+	it("keeps the selection on a click on the clash note floating over the list", async () => {
+		sdk.searchLinkedRange.mockResolvedValueOnce({
+			total: 2,
+			hits: [
+				{ item: BEACH, trail: [PHOTOS, TRIP] },
+				{ item: TWIN, trail: [PHOTOS] }
+			]
+		})
+		render(createElement(DirectoryBrowser, { info: INFO, link: LINK }))
+		type("beach")
+		await settle()
+		fireEvent.click(option("beach.jpg"), { detail: 1 })
+		fireEvent.click(option("Beach.JPG"), { detail: 1, ctrlKey: true })
+
+		const plainClick = (target: Element): void => {
+			target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }))
+			target.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, detail: 1 }))
+		}
+
+		act(() => {
+			plainClick(screen.getByText("Some selected items share a name. Download them from their own directories.", { selector: "p" }))
+		})
+		expect(screen.getByRole("toolbar", { name: "Selection actions" })).toBeDefined()
+
+		// Empty space in the list's card still clears it.
+		act(() => {
+			plainClick(screen.getByRole("listbox").parentElement ?? document.body)
+		})
+		expect(screen.queryByRole("toolbar", { name: "Selection actions" })).toBeNull()
+	})
+
 	it("shows a new query under way in place of a failed one's error", async () => {
 		sdk.searchLinkedRange.mockRejectedValueOnce(new Error("boom"))
 		render(createElement(DirectoryBrowser, { info: INFO, link: LINK }))

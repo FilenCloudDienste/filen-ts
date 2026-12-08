@@ -70,6 +70,7 @@ import { PendingState } from "@/components/pendingState"
 import { BulkActionButton, SelectionActionBar } from "@/components/selectionActionBar"
 import { DownloadTooLargeNote, PublicLinkError } from "@/features/publicLinks/components/publicLinkStates"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { useElementHeight } from "@/lib/useElementHeight"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { useReportViewing } from "@/features/publicLinks/lib/reportSubject"
 import { useLinkSearch } from "@/features/publicLinks/hooks/useLinkSearch"
@@ -85,6 +86,9 @@ type DownloadUiState =
 	| { status: "error"; dto: ErrorDTO; forUuid: string }
 
 type DownloadSubject = "file" | "directory" | "selection"
+
+// Room between the list's last row and the floating bar's top.
+const BAR_CLEARANCE_GAP = 8
 
 interface SaveTarget {
 	items: AnyItemWithContext[]
@@ -115,6 +119,10 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 	// The list unmounts under an opened file; this is where it comes back.
 	const [resume, setResume] = useState<BrowseResume | null>(null)
 	const listRef = useRef<BrowseListHandle>(null)
+	// The floating bar's frame while there is a selection, its height (the bar, its note and its offset) what the list
+	// keeps clear at its end.
+	const [barFrame, setBarFrame] = useState<HTMLDivElement | null>(null)
+	const barHeight = useElementHeight(barFrame)
 
 	const current = stack[stack.length - 1] ?? rootCrumb(info)
 	// Asked once for the whole link: its subdirectories and files belong to whoever owns its root. A link
@@ -426,16 +434,18 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 	// Fills the page's main and no more, the list scrolling its rows; with no min-h-0 it stays its content's height
 	// where the page has less room than the list's floor, and main scrolls instead.
 	return (
-		<div className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-3 px-4 pt-4 pb-3 sm:px-6 sm:pt-6">
-			<Breadcrumbs
-				stack={stack}
-				onJump={jumpTo}
-			/>
-
-			<div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-				<div className="flex min-w-0 flex-col">
-					<h1 className="truncate text-lg font-semibold">{current.name}</h1>
-					{summary !== null && <p className="text-xs text-muted-foreground">{summary}</p>}
+		<div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-4 pt-4 pb-3 sm:px-6 sm:pt-6">
+			<div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+				{/* The title, its trail and its summary keep the selection on a click, as the trail's crumbs always have. */}
+				<div
+					className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5"
+					{...KEEP_SELECTION_PROPS}
+				>
+					<LevelTitle
+						stack={stack}
+						onJump={jumpTo}
+					/>
+					{summary !== null && <p className="shrink-0 text-xs text-muted-foreground">{summary}</p>}
 				</div>
 				<div className="flex flex-wrap items-center gap-2">
 					{/* The directory on screen, the link's root or a subdirectory of it. */}
@@ -549,7 +559,7 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 
 			{/* Never below the header and a few rows. Size containment keeps the rows' own height out of the page's: the
 			    floor is all the list asks of it. */}
-			<div className="flex min-h-60 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background contain-size">
+			<div className="relative flex min-h-60 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background contain-size">
 				{pane === "loading" ? (
 					<PendingState
 						fetchStatus={searching ? "fetching" : listing.fetchStatus}
@@ -612,43 +622,54 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 							return { entries, descriptors: browseSelectionActions(entries, actionContext) }
 						}}
 						onAction={runBrowseAction}
+						bottomInset={selectedPicks.length > 0 && barHeight > 0 ? barHeight + BAR_CLEARANCE_GAP : 0}
 					/>
 				)}
-			</div>
-
-			{selectedPicks.length > 0 ? (
-				<div className="flex shrink-0 flex-col items-center gap-1.5">
-					{link.enableDownload && pickedNamesClash ? (
-						<p className="text-center text-xs text-muted-foreground">{t("selectionNamesClash")}</p>
-					) : null}
-					<SelectionActionBar
-						count={selectedPicks.length}
-						countLabel={
-							pickedBytes === null
-								? undefined
-								: t("selectedSummary", { count: selectedPicks.length, size: formatBytes(Number(pickedBytes)) })
-						}
-						clearKbdAction="drive.clearSelection"
-						onClear={clearSelection}
+				{/* The selection bar floats over the card's bottom centre, as drive's does, and leaves the list its size;
+				    the list pads its end by the bar's height so its last rows scroll clear of it. Only the bar and its note
+				    take pointer events. */}
+				{selectedPicks.length > 0 ? (
+					<div
+						ref={setBarFrame}
+						className="pointer-events-none absolute inset-x-4 bottom-0 z-10 flex flex-col items-center gap-1.5 pb-5 sm:inset-x-6 sm:pb-6"
 					>
-						{selectionActions.map(descriptor => (
-							<BulkActionButton
-								key={descriptor.id}
-								icon={descriptor.icon}
-								label={tAction(descriptor.labelKey)}
-								disabled={descriptor.enabled === false}
-								disabledReason={
-									descriptor.disabledReasonKey === undefined ? undefined : tAction(descriptor.disabledReasonKey)
-								}
-								kbdAction={descriptor.kbdAction}
-								onClick={() => {
-									runBrowseAction(descriptor, selectedPicks)
-								}}
-							/>
-						))}
-					</SelectionActionBar>
-				</div>
-			) : null}
+						{link.enableDownload && pickedNamesClash ? (
+							<p
+								className="pointer-events-auto rounded-md border bg-popover px-2 py-1 text-center text-xs text-muted-foreground shadow-sm"
+								{...KEEP_SELECTION_PROPS}
+							>
+								{t("selectionNamesClash")}
+							</p>
+						) : null}
+						<SelectionActionBar
+							count={selectedPicks.length}
+							countLabel={
+								pickedBytes === null
+									? undefined
+									: t("selectedSummary", { count: selectedPicks.length, size: formatBytes(Number(pickedBytes)) })
+							}
+							clearKbdAction="drive.clearSelection"
+							onClear={clearSelection}
+						>
+							{selectionActions.map(descriptor => (
+								<BulkActionButton
+									key={descriptor.id}
+									icon={descriptor.icon}
+									label={tAction(descriptor.labelKey)}
+									disabled={descriptor.enabled === false}
+									disabledReason={
+										descriptor.disabledReasonKey === undefined ? undefined : tAction(descriptor.disabledReasonKey)
+									}
+									kbdAction={descriptor.kbdAction}
+									onClick={() => {
+										runBrowseAction(descriptor, selectedPicks)
+									}}
+								/>
+							))}
+						</SelectionActionBar>
+					</div>
+				) : null}
+			</div>
 
 			{saveTarget !== null ? (
 				<SaveToDriveDialog
@@ -664,45 +685,48 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 	)
 }
 
-function Breadcrumbs({ stack, onJump }: { stack: BrowseCrumb[]; onJump: (index: number) => void }) {
+// The level's name as the page's heading, once: at the root alone, below it at the end of the trail of the levels above,
+// each a way back.
+function LevelTitle({ stack, onJump }: { stack: BrowseCrumb[]; onJump: (index: number) => void }) {
 	const { t } = useTranslation("publicLinks")
+	const current = stack[stack.length - 1]
+
+	if (current === undefined) {
+		return null
+	}
+
+	if (stack.length === 1) {
+		return <h1 className="max-w-full min-w-0 truncate text-lg font-semibold">{current.name}</h1>
+	}
 
 	return (
 		<nav
 			aria-label={t("publicLinksBreadcrumbLabel")}
-			className="flex shrink-0 flex-wrap items-center gap-1 text-sm text-muted-foreground"
-			{...KEEP_SELECTION_PROPS}
+			className="flex min-w-0 flex-wrap items-baseline gap-1 text-sm text-muted-foreground"
 		>
-			{stack.map((crumb, index) => {
-				const isLast = index === stack.length - 1
-
-				return (
-					<span
-						key={crumb.uuid}
-						className="flex items-center gap-1"
+			{stack.slice(0, -1).map((crumb, index) => (
+				<span
+					key={crumb.uuid}
+					className="flex items-baseline gap-1"
+				>
+					<button
+						type="button"
+						onClick={() => {
+							onJump(index)
+						}}
+						className="max-w-[10rem] truncate rounded-md px-1 focus-ring-row transition-colors outline-none hover:text-foreground"
 					>
-						{index > 0 && <ChevronRightIcon className="size-3.5 shrink-0" />}
-						{isLast ? (
-							<span
-								aria-current="location"
-								className="max-w-[12rem] truncate font-medium text-foreground"
-							>
-								{crumb.name}
-							</span>
-						) : (
-							<button
-								type="button"
-								onClick={() => {
-									onJump(index)
-								}}
-								className="max-w-[10rem] truncate rounded-md px-1 focus-ring-row transition-colors outline-none hover:text-foreground"
-							>
-								{crumb.name}
-							</button>
-						)}
-					</span>
-				)
-			})}
+						{crumb.name}
+					</button>
+					<ChevronRightIcon className="size-3.5 shrink-0 self-center" />
+				</span>
+			))}
+			<h1
+				aria-current="location"
+				className="max-w-full min-w-0 truncate pl-1 text-lg font-semibold text-foreground"
+			>
+				{current.name}
+			</h1>
 		</nav>
 	)
 }
