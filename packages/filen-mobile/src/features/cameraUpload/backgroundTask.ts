@@ -69,7 +69,8 @@ const TRANSIENT_CAMERA_SKIPS: ReadonlySet<CameraUploadSkipReason> = new Set<Came
 	"alreadySyncing",
 	"offline",
 	"cellularBlocked",
-	"lowPower"
+	"lowPower",
+	"notCharging"
 ])
 
 // Stops the work THIS run is doing, and nothing else. By the time the deadline or an iOS expiration
@@ -376,15 +377,21 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 		// Not for a skip that passes on its own (connectivity, power saving, a foreground pass already
 		// uploading): the next run may well upload, and counting those would delay a real photo by up to
 		// the back-off's cap for a user who is often offline or in the app.
-		settleOutcome(
-			cameraResult.skipped === undefined || !TRANSIENT_CAMERA_SKIPS.has(cameraResult.skipped) ? (cameraResult.uploaded ?? 0) > 0 : null
-		)
+		// A pass that leaving power stopped is transient the same way, whatever it managed before.
+		const transient =
+			cameraResult.stoppedOffPower === true ||
+			(cameraResult.skipped !== undefined && TRANSIENT_CAMERA_SKIPS.has(cameraResult.skipped))
+
+		settleOutcome(transient ? null : (cameraResult.uploaded ?? 0) > 0)
 
 		// Uploads left over after the time budget would otherwise wait for the next photo or the next
 		// scheduled run (Android: a delayed one-off run; no-op elsewhere and when the trigger is off). Only
 		// after a pass that made progress (see `incomplete` on cameraUpload.sync()): one that settled nothing
 		// would spend the follow-up the same way, every few minutes.
-		if (cameraResult.incomplete) {
+		// Also after an off-power skip ("only while charging"): on Android the follow-up meets the trigger's
+		// off-power check, which hands it to the charge-wait relay, so the work resumes once the device
+		// charges. A no-op on iOS.
+		if (cameraResult.incomplete || cameraResult.skipped === "notCharging") {
 			try {
 				requestBacklogFollowUp()
 			} catch (e) {

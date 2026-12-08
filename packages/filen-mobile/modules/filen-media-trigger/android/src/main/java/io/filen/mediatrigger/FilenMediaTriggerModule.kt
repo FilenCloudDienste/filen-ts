@@ -17,12 +17,13 @@ class FilenMediaTriggerModule : Module() {
 	override fun definition() = ModuleDefinition {
 		Name("FilenMediaTrigger")
 
-		Function("enable") { avoidCellular: Boolean, pauseOnPowerSave: Boolean, albumIds: List<String>, configKey: String ->
+		Function("enable") { avoidCellular: Boolean, pauseOnPowerSave: Boolean, requireCharging: Boolean, albumIds: List<String>, configKey: String ->
 			MediaTrigger.enable(
 				context ?: throw Exceptions.ReactContextLost(),
 				MediaTrigger.Settings(
 					avoidCellular = avoidCellular,
 					pauseOnPowerSave = pauseOnPowerSave,
+					requireCharging = requireCharging,
 					albumIds = albumIds.toSet(),
 					configKey = configKey
 				)

@@ -16,6 +16,7 @@ export const mockAddError = vi.fn()
 export const mockAddSkippedAsset = vi.fn()
 export const mockRemoveSkippedAsset = vi.fn()
 export const mockClearSkippedAssets = vi.fn()
+export const mockSetWaitingForPower = vi.fn()
 
 export default {
 	getState: () => ({
@@ -23,6 +24,7 @@ export default {
 		addError: mockAddError,
 		addSkippedAsset: mockAddSkippedAsset,
 		removeSkippedAsset: mockRemoveSkippedAsset,
-		clearSkippedAssets: mockClearSkippedAssets
+		clearSkippedAssets: mockClearSkippedAssets,
+		setWaitingForPower: mockSetWaitingForPower
 	})
 }

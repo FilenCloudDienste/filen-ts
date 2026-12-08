@@ -13,7 +13,7 @@ vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 // es-toolkit/function's debounce is captured so each created debounced fn's trailing body can be
 // invoked deterministically (no fake timers needed) and its .cancel() can be asserted. The module
 // creates syncDebounced (5s) FIRST, then updateBackgroundTask (1s) — captured in that order.
-const { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlineBg } = vi.hoisted(() => {
+const { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlineBg, configOverrides, batteryListeners, mockBattery, mockStore } = vi.hoisted(() => {
 	type Handle = {
 		delay: number
 		body: () => void
@@ -36,7 +36,29 @@ const { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlin
 
 	const offlineBg = { value: false as boolean }
 
-	return { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlineBg }
+	// Camera upload config overrides for a test; the default config syncs nothing.
+	const configOverrides: { value: Record<string, unknown> } = { value: {} }
+
+	const batteryListeners: ((event: { batteryState: number }) => void)[] = []
+	const mockBattery = {
+		addBatteryStateListener: vi.fn((listener: (event: { batteryState: number }) => void) => {
+			batteryListeners.push(listener)
+
+			return { remove: vi.fn() }
+		}),
+		getBatteryStateAsync: vi.fn(async () => 1),
+		BatteryState: { UNKNOWN: 0, UNPLUGGED: 1, CHARGING: 2, FULL: 3, NOT_CHARGING: 4 }
+	}
+
+	// Just the "waiting for power" flag sync.tsx clears.
+	const mockStore = {
+		waitingForPower: false,
+		setWaitingForPower: vi.fn((value: boolean) => {
+			mockStore.waitingForPower = value
+		})
+	}
+
+	return { debouncedHandles, mockBackgroundTask, mockAuth, mockCameraUpload, offlineBg, configOverrides, batteryListeners, mockBattery, mockStore }
 })
 
 vi.mock("es-toolkit/function", () => ({
@@ -73,8 +95,13 @@ vi.mock("@/features/cameraUpload/backgroundTask", () => mockBackgroundTask)
 
 vi.mock("@/lib/auth", () => ({ default: mockAuth }))
 
+vi.mock("expo-battery", () => mockBattery)
+
+vi.mock("@/features/cameraUpload/store/useCameraUpload.store", () => ({ default: { getState: () => mockStore } }))
+
 vi.mock("@/features/cameraUpload/cameraUpload", () => ({
 	default: mockCameraUpload,
+	isOnPower: (state: number) => state !== 1,
 	// shouldRegisterBackground is toggled purely via the offline-background secureStore key below, so
 	// the config stays a harmless default (shouldSync=false) — keeps this test off the AnyNormalDir graph.
 	useCameraUploadConfig: () => ({
@@ -88,7 +115,9 @@ vi.mock("@/features/cameraUpload/cameraUpload", () => ({
 			cellular: false,
 			background: false,
 			lowBattery: false,
-			compress: false
+			compress: false,
+			onlyWhileCharging: false,
+			...configOverrides.value
 		}
 	})
 }))
@@ -141,6 +170,9 @@ afterEach(() => {
 beforeEach(() => {
 	vi.clearAllMocks()
 	offlineBg.value = false
+	configOverrides.value = {}
+	batteryListeners.length = 0
+	mockStore.waitingForPower = false
 	useNotesOfflineStore.getState().setMarked({})
 	mockAuth.isAuthed.mockResolvedValue({ isAuthed: true })
 	mockBackgroundTask.registerBackgroundSync.mockResolvedValue(undefined)
@@ -344,5 +376,141 @@ describe("CameraUploadSync host — scheduler hygiene", () => {
 		const { container } = render(React.createElement(CameraUploadSync))
 
 		expect(container.firstChild).toBeNull()
+	})
+})
+
+describe("CameraUploadSync host — only while charging", () => {
+	const SYNCING = { enabled: true, remoteDir: { inner: [{ uuid: "dir" }] }, albumIds: ["album-1"] }
+
+	it("adds no battery listener while the setting is off", () => {
+		configOverrides.value = SYNCING
+
+		render(React.createElement(CameraUploadSync))
+
+		expect(mockBattery.addBatteryStateListener).not.toHaveBeenCalled()
+		expect(mockBattery.getBatteryStateAsync).not.toHaveBeenCalled()
+	})
+
+	it("syncs when the device is plugged in, not on every state event, and stops listening on unmount", async () => {
+		configOverrides.value = { ...SYNCING, onlyWhileCharging: true }
+
+		const { unmount } = render(React.createElement(CameraUploadSync))
+
+		await flushMicrotasks()
+
+		const before = syncDebouncedHandle().invokeCount
+
+		for (const listener of batteryListeners) {
+			listener({ batteryState: 2 })
+			listener({ batteryState: 2 })
+		}
+
+		expect(syncDebouncedHandle().invokeCount).toBe(before + 1)
+
+		const subscription = mockBattery.addBatteryStateListener.mock.results[0]?.value as { remove: ReturnType<typeof vi.fn> }
+
+		unmount()
+
+		expect(subscription.remove).toHaveBeenCalled()
+	})
+
+	it("hands the setting to the media trigger", async () => {
+		configOverrides.value = { ...SYNCING, background: true, onlyWhileCharging: true }
+
+		render(React.createElement(CameraUploadSync))
+
+		updateBackgroundTaskHandle().body()
+		await flushMicrotasks()
+
+		expect(mockBackgroundTask.registerBackgroundSync).toHaveBeenCalledWith({
+			mediaTrigger: expect.objectContaining({ requireCharging: true })
+		})
+	})
+
+	it("does not sync on a plug-in while the app is not active", async () => {
+		configOverrides.value = { ...SYNCING, onlyWhileCharging: true }
+
+		render(React.createElement(CameraUploadSync))
+
+		await flushMicrotasks()
+
+		const before = syncDebouncedHandle().invokeCount
+		const appStateMock = AppState as unknown as { currentState: string }
+
+		appStateMock.currentState = "background"
+
+		for (const listener of batteryListeners) {
+			listener({ batteryState: 2 })
+		}
+
+		expect(syncDebouncedHandle().invokeCount).toBe(before)
+	})
+
+	it("does not sync on a state event when the device was already on power at mount", async () => {
+		configOverrides.value = { ...SYNCING, onlyWhileCharging: true }
+		mockBattery.getBatteryStateAsync.mockResolvedValueOnce(2)
+
+		render(React.createElement(CameraUploadSync))
+
+		await flushMicrotasks()
+
+		const before = syncDebouncedHandle().invokeCount
+
+		for (const listener of batteryListeners) {
+			listener({ batteryState: 2 })
+		}
+
+		expect(syncDebouncedHandle().invokeCount).toBe(before)
+	})
+
+	it("clears a stale waiting-for-power line when the first read finds power", async () => {
+		configOverrides.value = { ...SYNCING, onlyWhileCharging: true }
+		mockStore.waitingForPower = true
+		mockBattery.getBatteryStateAsync.mockResolvedValueOnce(2)
+
+		render(React.createElement(CameraUploadSync))
+
+		await flushMicrotasks()
+
+		expect(mockStore.setWaitingForPower).toHaveBeenCalledWith(false)
+	})
+
+	it("re-reads the battery on returning to the foreground and clears a stale line", async () => {
+		configOverrides.value = { ...SYNCING, onlyWhileCharging: true }
+
+		const handlers: ((state: string) => void)[] = []
+		const spy = vi.spyOn(AppState, "addEventListener").mockImplementation(((_type: string, handler: (state: string) => void) => {
+			handlers.push(handler)
+
+			return { remove: () => {} }
+		}) as never)
+
+		try {
+			render(React.createElement(CameraUploadSync))
+
+			await flushMicrotasks()
+
+			// Plugged in while the app was away; the listener could not tell.
+			mockStore.waitingForPower = true
+			mockBattery.getBatteryStateAsync.mockResolvedValueOnce(2)
+
+			for (const handler of handlers) {
+				handler("active")
+			}
+
+			await flushMicrotasks()
+
+			expect(mockStore.setWaitingForPower).toHaveBeenCalledWith(false)
+		} finally {
+			spy.mockRestore()
+		}
+	})
+
+	it("writes nothing to the store while the setting is off and nothing is waiting", () => {
+		configOverrides.value = SYNCING
+
+		render(React.createElement(CameraUploadSync))
+
+		expect(mockStore.setWaitingForPower).not.toHaveBeenCalled()
 	})
 })

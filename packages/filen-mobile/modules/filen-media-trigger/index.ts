@@ -13,6 +13,8 @@ export type MediaTriggerSettings = {
 	avoidCellular: boolean
 	/** Camera upload's "Power saving mode" setting: skip while Battery Saver is on. */
 	pauseOnPowerSave: boolean
+	/** Camera upload's "Only while charging" setting: runs wait for the device to charge. */
+	requireCharging: boolean
 	/** The selected album ids (MediaStore BUCKET_IDs on Android). */
 	albumIds: string[]
 	/** mediaTriggerConfigKey() of the current config; a change resets the watermark. */
@@ -20,7 +22,7 @@ export type MediaTriggerSettings = {
 }
 
 type FilenMediaTriggerNativeModule = {
-	enable: (avoidCellular: boolean, pauseOnPowerSave: boolean, albumIds: string[], configKey: string) => void
+	enable: (avoidCellular: boolean, pauseOnPowerSave: boolean, requireCharging: boolean, albumIds: string[], configKey: string) => void
 	currentGeneration: () => number | null
 	commitWatermark: (generation: number, configKey: string) => void
 	disable: () => void
@@ -35,10 +37,10 @@ const native: FilenMediaTriggerNativeModule | null =
 
 /**
  * Arms the media-change trigger and stores the settings its worker checks before booting the app.
- * Idempotent: a trigger already waiting for a change is kept, unless `avoidCellular` changed.
+ * Idempotent: a trigger already waiting for a change is kept, unless `avoidCellular` or `requireCharging` changed.
  */
-export function enableMediaTrigger({ avoidCellular, pauseOnPowerSave, albumIds, configKey }: MediaTriggerSettings): void {
-	native?.enable(avoidCellular, pauseOnPowerSave, albumIds, configKey)
+export function enableMediaTrigger({ avoidCellular, pauseOnPowerSave, requireCharging, albumIds, configKey }: MediaTriggerSettings): void {
+	native?.enable(avoidCellular, pauseOnPowerSave, requireCharging, albumIds, configKey)
 }
 
 /**

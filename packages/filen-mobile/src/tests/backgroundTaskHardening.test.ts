@@ -49,7 +49,7 @@ const {
 		cancel: vi.fn(),
 		cancelBackground: vi.fn(),
 		sync: vi.fn(
-			async (): Promise<{ success: boolean; error?: unknown; uploaded?: number; incomplete?: boolean; skipped?: string }> => ({
+			async (): Promise<{ success: boolean; error?: unknown; uploaded?: number; incomplete?: boolean; skipped?: string; stoppedOffPower?: boolean }> => ({
 				success: true
 			})
 		)
@@ -906,6 +906,35 @@ describe("hardening — media-triggered runs and overlap", () => {
 		expect(requestBacklogFollowUp).toHaveBeenCalledTimes(1)
 	})
 
+	it("asks for a follow-up after an unplug stop that settled nothing", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		// What cameraUpload.sync() reports for an "only while charging" pass stopped before its first upload.
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, incomplete: true })
+
+		await runTask()
+
+		expect(requestBacklogFollowUp).toHaveBeenCalledTimes(1)
+	})
+
+	it("asks for a follow-up after an off-power skip, so Android resumes on charge", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, skipped: "notCharging" })
+
+		await runTask()
+
+		expect(requestBacklogFollowUp).toHaveBeenCalledTimes(1)
+	})
+
+	it("does not count a media run that leaving power stopped toward the back-off", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, incomplete: true, stoppedOffPower: true })
+
+		await runTask()
+
+		expect(recordMediaRunOutcome).not.toHaveBeenCalled()
+	})
+
 	it("asks for no follow-up when the camera phase finished its work", async () => {
 		mockSetup.setup.mockResolvedValue({ isAuthed: true })
 		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 3, incomplete: false })
@@ -984,6 +1013,16 @@ describe("hardening — media-triggered runs and overlap", () => {
 
 			await runTask()
 		}
+
+		expect(recordMediaRunOutcome).not.toHaveBeenCalled()
+	})
+
+	it("an off-power skip (only while charging) does not count toward the back-off", async () => {
+		mockSetup.setup.mockResolvedValue({ isAuthed: true })
+		vi.mocked(consumeMediaTrigger).mockReturnValueOnce(true)
+		mockCameraUpload.sync.mockResolvedValueOnce({ success: true, uploaded: 0, skipped: "notCharging" })
+
+		await runTask()
 
 		expect(recordMediaRunOutcome).not.toHaveBeenCalled()
 	})

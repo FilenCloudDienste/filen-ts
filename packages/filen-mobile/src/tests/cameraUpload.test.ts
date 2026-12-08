@@ -14,7 +14,11 @@ vi.mock("@react-native-community/netinfo", () => ({
 }))
 
 vi.mock("expo-battery", () => ({
-	isLowPowerModeEnabledAsync: vi.fn(async () => false)
+	isLowPowerModeEnabledAsync: vi.fn(async () => false),
+	getBatteryStateAsync: vi.fn(async () => 2),
+	addBatteryStateListener: vi.fn(() => ({ remove: vi.fn() })),
+	// expo-battery's enum values.
+	BatteryState: { UNKNOWN: 0, UNPLUGGED: 1, CHARGING: 2, FULL: 3, NOT_CHARGING: 4 }
 }))
 
 vi.mock("expo-media-library/legacy", async () => await import("@/tests/mocks/expoMediaLibraryLegacy"))
@@ -111,7 +115,9 @@ import cameraUpload, {
 	type Config,
 	canonicalRemoteName,
 	MAX_BACKGROUND_UPLOAD_ABORTS,
-	MAX_UPLOAD_FAILURES
+	MAX_UPLOAD_FAILURES,
+	POWER_RESYNC_DELAY_MS,
+	withConfigDefaults
 } from "@/features/cameraUpload/cameraUpload"
 import { listCameraUploadRemote, remoteListingPosition } from "@/features/cameraUpload/remoteListing"
 import { InFlight } from "@filen/shared"
@@ -134,7 +140,8 @@ import {
 	mockAddError,
 	mockAddSkippedAsset,
 	mockRemoveSkippedAsset,
-	mockClearSkippedAssets
+	mockClearSkippedAssets,
+	mockSetWaitingForPower
 } from "@/tests/mocks/useCameraUploadStore"
 import { fs, File } from "@/tests/mocks/expoFileSystem"
 import { currentMediaGeneration, commitMediaWatermark } from "@/modules/filen-media-trigger"
@@ -165,7 +172,8 @@ const ENABLED_CONFIG: Config & { enabled: true } = {
 	// the power gate. The field is an opt-IN to pausing (it reads "Pause syncing when the battery is
 	// low"), not a permission to sync.
 	lowBattery: false,
-	compress: false
+	compress: false,
+	onlyWhileCharging: false
 }
 
 function setupDefaultMocks() {
@@ -7136,5 +7144,336 @@ describe("collision-slot ownership", () => {
 		await cameraUpload.sync()
 
 		expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
+	})
+})
+
+// ─── Only while charging ─────────────────────────────────────────────────────
+
+describe("only while charging", () => {
+	const UNKNOWN = 0
+	const UNPLUGGED = 1
+	const CHARGING = 2
+	const FULL = 3
+	const NOT_CHARGING = 4
+
+	type StateListener = (event: { batteryState: number }) => void
+
+	const listeners: StateListener[] = []
+	const removals: ReturnType<typeof vi.fn>[] = []
+
+	function setupAssets(count: number) {
+		const ids = Array.from({ length: count }, (_, index) => `a${index}`)
+
+		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: ids })
+
+		for (const id of ids) {
+			ml.addAsset({ id, filename: `${id}.jpg`, uri: `file:///media/${id}`, mediaType: MediaType.IMAGE })
+			fs.set(`file:///media/${id}`, new Uint8Array([1, 2, 3]))
+		}
+	}
+
+	function useCharging(onlyWhileCharging: boolean, state: number) {
+		vi.mocked(secureStore.get).mockResolvedValue({ ...ENABLED_CONFIG, onlyWhileCharging } as any)
+		vi.mocked(Battery.getBatteryStateAsync).mockResolvedValue(state as never)
+	}
+
+	afterEach(() => {
+		// The clock and query spies must not outlive their test.
+		vi.restoreAllMocks()
+	})
+
+	beforeEach(() => {
+		listeners.length = 0
+		removals.length = 0
+
+		vi.mocked(Battery.addBatteryStateListener).mockImplementation(((listener: StateListener) => {
+			const remove = vi.fn()
+
+			listeners.push(listener)
+			removals.push(remove)
+
+			return { remove }
+		}) as never)
+	})
+
+	it("makes no battery call and adds no listener while the setting is off", async () => {
+		useCharging(false, UNPLUGGED)
+		setupAssets(1)
+
+		await cameraUpload.sync()
+
+		expect(Battery.getBatteryStateAsync).not.toHaveBeenCalled()
+		expect(Battery.addBatteryStateListener).not.toHaveBeenCalled()
+		expect(transfers.upload).toHaveBeenCalledTimes(1)
+	})
+
+	it("reads a config saved before the setting existed as off", async () => {
+		const { onlyWhileCharging: _omitted, ...legacy } = { ...ENABLED_CONFIG, onlyWhileCharging: true }
+
+		vi.mocked(secureStore.get).mockResolvedValue(legacy as any)
+		vi.mocked(Battery.getBatteryStateAsync).mockResolvedValue(UNPLUGGED as never)
+		setupAssets(1)
+
+		expect((await cameraUpload.getConfig()).onlyWhileCharging).toBe(false)
+
+		await cameraUpload.sync()
+
+		expect(Battery.getBatteryStateAsync).not.toHaveBeenCalled()
+		expect(transfers.upload).toHaveBeenCalledTimes(1)
+	})
+
+	for (const manual of [false, true]) {
+		it(`skips a ${manual ? "manual" : "automatic"} pass off power`, async () => {
+			useCharging(true, UNPLUGGED)
+			setupAssets(1)
+
+			const result = await cameraUpload.sync({ manual })
+
+			expect(result.skipped).toBe("notCharging")
+			expect(transfers.upload).not.toHaveBeenCalled()
+			// Subscribed before the read, and removed on the early return.
+			expect(listeners).toHaveLength(1)
+			expect(removals[0]).toHaveBeenCalledTimes(1)
+		})
+	}
+
+	for (const [label, state] of [
+		["charging", CHARGING],
+		["full", FULL],
+		["plugged in but held", NOT_CHARGING],
+		["unknown", UNKNOWN]
+	] as const) {
+		it(`uploads on power (${label}), listening only for the pass`, async () => {
+			useCharging(true, state)
+			setupAssets(1)
+
+			await cameraUpload.sync()
+
+			expect(transfers.upload).toHaveBeenCalledTimes(1)
+			expect(listeners).toHaveLength(1)
+			expect(removals[0]).toHaveBeenCalledTimes(1)
+		})
+	}
+
+	it("unplugging mid-pass stops new work at the next checkpoint, reports incomplete, and resumes on the next pass", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(20)
+
+		const upload = vi.mocked(transfers.upload).getMockImplementation()
+
+		vi.mocked(transfers.upload).mockImplementation(async (params: any) => {
+			// The cable comes out while the first upload runs.
+			if (vi.mocked(transfers.upload).mock.calls.length === 1) {
+				for (const listener of listeners) {
+					listener({ batteryState: UNPLUGGED })
+				}
+			}
+
+			return await (upload as NonNullable<typeof upload>)(params)
+		})
+
+		const result = await cameraUpload.sync()
+		const first = vi.mocked(transfers.upload).mock.calls.length
+
+		expect(first).toBeGreaterThan(0)
+		expect(first).toBeLessThan(20)
+		expect(result.incomplete).toBe(true)
+		expect(removals[0]).toHaveBeenCalledTimes(1)
+
+		// Plugged back in: the next automatic pass is not coalesced away and finishes the rest.
+		await cameraUpload.sync()
+
+		expect(vi.mocked(transfers.upload).mock.calls.length).toBe(20)
+	})
+
+	it("notices an unplug by polling when the listener stays quiet (Android, app in the background)", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(20)
+
+		// The first read (the gate) is on power; every poll after it is not. The listener never fires.
+		vi.mocked(Battery.getBatteryStateAsync).mockResolvedValueOnce(CHARGING as never).mockResolvedValue(UNPLUGGED as never)
+
+		// Every clock read is half a minute later, so each checkpoint is due a poll.
+		const realNow = Date.now.bind(Date)
+		let ticks = 0
+
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + ++ticks * 30_000)
+
+		const result = await cameraUpload.sync({ manual: true })
+
+		expect(vi.mocked(transfers.upload).mock.calls.length).toBeLessThan(20)
+		expect(result.incomplete).toBe(true)
+	})
+
+	it("reports an unplug stop as incomplete even when nothing settled", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(3)
+
+		// Unplugged while listing: the first checkpoint stops the pass before any upload.
+		const original = Query.prototype.exeForMetadata
+
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(async function (this: Query) {
+			for (const listener of listeners) {
+				listener({ batteryState: UNPLUGGED })
+			}
+
+			return await original.call(this)
+		})
+
+		const result = await cameraUpload.sync({ background: true })
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+		expect(result.uploaded).toBe(0)
+		expect(result.incomplete).toBe(true)
+	})
+
+	// Unplugs on the first upload; once a checkpoint has stopped the pass (the other in-flight uploads
+	// finish and free their staging slots meanwhile), power comes back. `onReplug` runs right after.
+	function unplugThenReplug(onReplug?: () => void) {
+		const upload = vi.mocked(transfers.upload).getMockImplementation()
+
+		vi.mocked(transfers.upload).mockImplementation(async (params: any) => {
+			if (vi.mocked(transfers.upload).mock.calls.length === 1) {
+				for (const listener of listeners) {
+					listener({ batteryState: UNPLUGGED })
+				}
+
+				await new Promise(resolve => setTimeout(resolve, 20))
+
+				for (const listener of listeners) {
+					listener({ batteryState: CHARGING })
+				}
+
+				onReplug?.()
+			}
+
+			return await (upload as NonNullable<typeof upload>)(params)
+		})
+	}
+
+	it("resumes once power comes back while a stopped pass finishes its in-flight uploads", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(20)
+		unplugThenReplug()
+
+		const result = await cameraUpload.sync()
+
+		expect(result.incomplete).toBe(true)
+		expect(vi.mocked(transfers.upload).mock.calls.length).toBeLessThan(20)
+
+		// The pass re-syncs itself after a short quiet period; no other trigger runs here.
+		await vi.waitFor(() => expect(vi.mocked(transfers.upload).mock.calls.length).toBe(20), { timeout: POWER_RESYNC_DELAY_MS + 3000 })
+	})
+
+	it("does not re-sync after power comes back when the pass was cancelled", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(20)
+		unplugThenReplug(() => cameraUpload.cancel())
+
+		await cameraUpload.sync()
+
+		const afterPass = vi.mocked(transfers.upload).mock.calls.length
+
+		await new Promise(resolve => setTimeout(resolve, POWER_RESYNC_DELAY_MS + 500))
+
+		expect(vi.mocked(transfers.upload).mock.calls.length).toBe(afterPass)
+	})
+
+	it("a brief unplug between checkpoints stops nothing", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(20)
+
+		const upload = vi.mocked(transfers.upload).getMockImplementation()
+
+		vi.mocked(transfers.upload).mockImplementation(async (params: any) => {
+			// Out and straight back in before any checkpoint looks.
+			if (vi.mocked(transfers.upload).mock.calls.length === 1) {
+				for (const listener of listeners) {
+					listener({ batteryState: UNPLUGGED })
+					listener({ batteryState: CHARGING })
+				}
+			}
+
+			return await (upload as NonNullable<typeof upload>)(params)
+		})
+
+		const result = await cameraUpload.sync()
+
+		expect(vi.mocked(transfers.upload).mock.calls.length).toBe(20)
+		expect(result.incomplete).toBe(false)
+		expect(result.stoppedOffPower).toBeUndefined()
+	})
+
+	it("treats an unreadable battery state as on power", async () => {
+		useCharging(true, CHARGING)
+		vi.mocked(Battery.getBatteryStateAsync).mockRejectedValue(new Error("unavailable"))
+		setupAssets(1)
+
+		const result = await cameraUpload.sync()
+
+		expect(result.success).toBe(true)
+		expect(transfers.upload).toHaveBeenCalledTimes(1)
+	})
+
+	it("removes the listener when the pass throws", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(1)
+
+		// Fails after the charging gate: the listing cannot reach the SDK.
+		vi.mocked(auth.getSdkClients).mockRejectedValue(new Error("boom"))
+
+		const result = await cameraUpload.sync()
+
+		expect(result.success).toBe(false)
+		expect(listeners).toHaveLength(1)
+		expect(removals[0]).toHaveBeenCalledTimes(1)
+	})
+
+	it("sets and clears the waiting-for-power flag from each pass, and never touches it with the setting off", async () => {
+		setupAssets(1)
+
+		useCharging(false, UNPLUGGED)
+		await cameraUpload.sync({ manual: true })
+
+		expect(mockSetWaitingForPower).not.toHaveBeenCalled()
+
+		useCharging(true, UNPLUGGED)
+		await cameraUpload.sync({ manual: true })
+
+		expect(mockSetWaitingForPower).toHaveBeenLastCalledWith(true)
+
+		useCharging(true, CHARGING)
+		await cameraUpload.sync({ manual: true })
+
+		expect(mockSetWaitingForPower).toHaveBeenLastCalledWith(false)
+		expect(mockSetWaitingForPower).toHaveBeenCalledTimes(2)
+	})
+
+	it("sets the waiting-for-power flag when an unplug stops a pass", async () => {
+		useCharging(true, CHARGING)
+		setupAssets(3)
+
+		const original = Query.prototype.exeForMetadata
+
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(async function (this: Query) {
+			for (const listener of listeners) {
+				listener({ batteryState: UNPLUGGED })
+			}
+
+			return await original.call(this)
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(mockSetWaitingForPower).toHaveBeenLastCalledWith(true)
+	})
+
+	it("returns a complete config unchanged and merges an old one once per stored object", () => {
+		const complete = { ...ENABLED_CONFIG }
+		const { onlyWhileCharging: _omitted, ...legacy } = complete
+
+		expect(withConfigDefaults(complete)).toBe(complete)
+		expect(withConfigDefaults(legacy as Config)).toBe(withConfigDefaults(legacy as Config))
+		expect(withConfigDefaults(legacy as Config).onlyWhileCharging).toBe(false)
 	})
 })

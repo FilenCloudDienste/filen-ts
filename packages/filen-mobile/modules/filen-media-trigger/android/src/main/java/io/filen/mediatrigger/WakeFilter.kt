@@ -3,7 +3,10 @@ package io.filen.mediatrigger
 import android.Manifest
 import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -25,6 +28,9 @@ object WakeFilter {
 	// Why a run would skip (skipReason).
 	const val NO_PERMISSIONS = "noPermissions"
 	const val LOW_POWER = "lowPower"
+	// Off power under camera upload's "Only while charging" setting (not Android's NOT_CHARGING, which means
+	// plugged in but held; that counts as on power).
+	const val OFF_POWER = "offPower"
 	const val NOTHING_NEW = "nothingNew"
 
 	// cameraUpload.sync() requires accessPrivileges "all" (hasAllNeededMediaPermissions). expo-media-library
@@ -57,6 +63,7 @@ object WakeFilter {
 				!hasFullMediaAccess(context) -> NO_PERMISSIONS
 				MediaTrigger.pausesOnPowerSave(context) && context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true ->
 					LOW_POWER
+				MediaTrigger.requiresCharging(context) && isUnplugged(context) -> OFF_POWER
 				checkForNewPhotos && !hasNewPhotos(context, minGeneration) -> NOTHING_NEW
 				else -> null
 			}
@@ -66,6 +73,20 @@ object WakeFilter {
 
 			null
 		}
+
+	/**
+	 * Mirrors the JS gate (isOnPower over expo-battery's state): only a reported unplug skips. expo-battery
+	 * maps DISCHARGING, and NOT_CHARGING with nothing plugged in, to UNPLUGGED; everything else (charging,
+	 * full, held while plugged in, unknown) counts as on power. An unreadable state wakes the app.
+	 */
+	private fun isUnplugged(context: Context): Boolean {
+		val battery = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false
+		val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+		val plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+
+		return status == BatteryManager.BATTERY_STATUS_DISCHARGING ||
+			(status == BatteryManager.BATTERY_STATUS_NOT_CHARGING && plugged == 0)
+	}
 
 	private fun hasFullMediaAccess(context: Context): Boolean {
 		val declared = declaredPermissions(context) ?: return true

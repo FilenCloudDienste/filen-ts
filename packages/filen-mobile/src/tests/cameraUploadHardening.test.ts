@@ -178,7 +178,8 @@ const ENABLED_CONFIG: Config = {
 	// false = never consult the power mode, i.e. keep this gate out of the way of these tests. The
 	// field is an opt-IN to pausing; `true` here would mean "pause during Battery Saver".
 	lowBattery: false,
-	compress: false
+	compress: false,
+	onlyWhileCharging: false
 }
 
 type FixtureAsset = {

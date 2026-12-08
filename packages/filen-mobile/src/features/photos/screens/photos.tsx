@@ -22,6 +22,7 @@ import { useTranslation } from "react-i18next"
 import Header from "@/features/photos/components/photosHeader"
 import Photo from "@/features/photos/components/photoItem"
 import DateRange from "@/features/photos/components/dateRange"
+import WaitingForPower from "@/features/photos/components/waitingForPower"
 import { holdsAnyOf, isPhotoGridItem } from "@/features/photos/utils"
 import { LazyWrapper } from "@/components/lazyWrapper"
 import logger from "@/lib/logger"
@@ -81,6 +82,9 @@ const Photos = () => {
 				>
 					<LazyWrapper>
 						{config.enabled && config.remoteDir && !destinationUnavailable && <DateRange />}
+						<WaitingForPower
+							active={config.enabled && config.remoteDir !== null && !destinationUnavailable && config.onlyWhileCharging}
+						/>
 						{config.enabled && config.remoteDir && destinationUnavailable ? (
 							<ListEmpty
 								icon="cloud-offline-outline"

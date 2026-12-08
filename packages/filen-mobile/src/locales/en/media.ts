@@ -70,6 +70,12 @@ export const media = {
 	low_battery: "Power saving mode",
 	/** Camera upload settings — subtitle under the power-saving-mode toggle */
 	low_battery_description: "Pause syncing while Battery Saver or Low Power Mode is on.",
+	/** Camera upload settings — row title for the toggle that limits uploads to while the device is on power */
+	only_while_charging: "Only while charging",
+	/** Camera upload settings — subtitle under the only-while-charging toggle */
+	only_while_charging_description: "Upload only while the device is connected to power.",
+	/** Photos screen status line: camera upload is set to upload only while charging and the device is off power */
+	camera_upload_waiting_for_power: "Waiting for power to upload",
 	/** Camera upload settings (Android only) — row title shown when the system is battery-optimizing the app, which throttles background sync */
 	battery_optimization: "Battery optimization is on",
 	/** Camera upload settings (Android only) — subtitle explaining why background sync is unreliable while optimized */

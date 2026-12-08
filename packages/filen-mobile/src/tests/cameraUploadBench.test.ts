@@ -322,7 +322,8 @@ const BENCH_CONFIG: Config = {
 	background: true,
 	// false = never consult the power mode, i.e. keep this gate out of the way of the bench.
 	lowBattery: false,
-	compress: false
+	compress: false,
+	onlyWhileCharging: false
 }
 
 type FixtureAsset = {

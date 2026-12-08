@@ -180,7 +180,7 @@ describe("registerBackgroundSync", () => {
 })
 
 describe("registerBackgroundSync — media trigger", () => {
-	const SETTINGS = { avoidCellular: true, pauseOnPowerSave: false, albumIds: ["-1739773001"], configKey: "key" }
+	const SETTINGS = { avoidCellular: true, pauseOnPowerSave: false, requireCharging: false, albumIds: ["-1739773001"], configKey: "key" }
 
 	it("arms the media trigger after registering when asked to", async () => {
 		await registerBackgroundSync({ mediaTrigger: SETTINGS })

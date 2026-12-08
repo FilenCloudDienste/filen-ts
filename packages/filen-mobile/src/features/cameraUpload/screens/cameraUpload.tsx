@@ -304,6 +304,12 @@ const CameraUpload = () => {
 											icon: "battery-half-outline"
 										}),
 										makeToggleButton({
+											field: "onlyWhileCharging",
+											title: t("only_while_charging"),
+											subTitle: t("only_while_charging_description"),
+											icon: "battery-charging-outline"
+										}),
+										makeToggleButton({
 											field: "compress",
 											title: t("compress"),
 											subTitle: t("compress_description"),

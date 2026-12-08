@@ -157,6 +157,70 @@ type ShieldPrefetch = {
 	dropped: Set<string>
 }
 
+/**
+ * "Only while charging": everything but a reported unplug counts as on power. CHARGING, FULL and
+ * NOT_CHARGING (plugged in but held, e.g. by battery protection) are connected; UNKNOWN (no battery, or
+ * the state cannot be read) must not block a device that may well be on power.
+ */
+export function isOnPower(state: Battery.BatteryState): boolean {
+	return state !== Battery.BatteryState.UNPLUGGED
+}
+
+// How often a running "only while charging" pass re-reads the battery state itself (see pollPower in sync()).
+const POWER_POLL_INTERVAL_MS = 20_000
+
+// Quiet period before a pass that an unplug stopped re-syncs once power is back; a newer request restarts it.
+export const POWER_RESYNC_DELAY_MS = 2_000
+
+/** The battery state, or UNKNOWN (which counts as on power) when it cannot be read: never fails a pass. */
+async function readBatteryState(): Promise<Battery.BatteryState> {
+	try {
+		return await Battery.getBatteryStateAsync()
+	} catch (e) {
+		logger.warn("cameraUpload", "Reading the battery state failed", { error: e })
+
+		return Battery.BatteryState.UNKNOWN
+	}
+}
+
+const configsWithDefaults = new WeakMap<Config, Config>()
+
+/**
+ * A stored config with every field present: settings added after it was saved read as their default.
+ * Keeps old configs valid without rotating the store key (see VERSION). Referentially stable: a complete
+ * config is returned as is, and a merged one is cached per stored object, so memoization keyed on the
+ * config (and everything derived from it) survives re-renders.
+ */
+export function withConfigDefaults(stored: Config | null | undefined): Config {
+	if (!stored) {
+		return DEFAULT_CONFIG
+	}
+
+	let complete = true
+
+	for (const key in DEFAULT_CONFIG) {
+		if (!(key in stored)) {
+			complete = false
+
+			break
+		}
+	}
+
+	if (complete) {
+		return stored
+	}
+
+	let merged = configsWithDefaults.get(stored)
+
+	if (merged === undefined) {
+		merged = { ...DEFAULT_CONFIG, ...stored }
+
+		configsWithDefaults.set(stored, merged)
+	}
+
+	return merged
+}
+
 export type LocalFile = {
 	info: {
 		mediaType: MediaLibrary.MediaType
@@ -202,6 +266,8 @@ export type Config = {
 	background: boolean
 	lowBattery: boolean
 	compress: boolean
+	/** Upload only while the device is on power. Absent from configs saved before it existed (read as off). */
+	onlyWhileCharging: boolean
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -214,7 +280,8 @@ export const DEFAULT_CONFIG: Config = {
 	cellular: false,
 	background: false,
 	lowBattery: false,
-	compress: false
+	compress: false,
+	onlyWhileCharging: false
 }
 
 /**
@@ -235,6 +302,7 @@ export type CameraUploadSkipReason =
 	| "offline"
 	| "cellularBlocked"
 	| "lowPower"
+	| "notCharging"
 	| "destinationMissing"
 
 export const MAX_UPLOAD_FAILURES = 3
@@ -462,7 +530,27 @@ class CameraUpload {
 		})
 	}
 
+	private resyncAfterPowerTimer: ReturnType<typeof setTimeout> | null = null
+
+	private scheduleResyncAfterPower(): void {
+		if (this.resyncAfterPowerTimer !== null) {
+			clearTimeout(this.resyncAfterPowerTimer)
+		}
+
+		this.resyncAfterPowerTimer = setTimeout(() => {
+			this.resyncAfterPowerTimer = null
+
+			this.sync().catch(e => logger.warn("cameraUpload", "Sync after power came back failed", { error: e }))
+		}, POWER_RESYNC_DELAY_MS)
+	}
+
 	public cancel(): void {
+		if (this.resyncAfterPowerTimer !== null) {
+			clearTimeout(this.resyncAfterPowerTimer)
+
+			this.resyncAfterPowerTimer = null
+		}
+
 		this.globalAbortController.abort()
 		this.globalAbortController = new AbortController()
 		this.syncing = false
@@ -1512,13 +1600,7 @@ class CameraUpload {
 	}
 
 	public async getConfig(): Promise<Config> {
-		const config = await secureStore.get<Config>(this.secureStoreKey)
-
-		if (!config) {
-			return DEFAULT_CONFIG
-		}
-
-		return config
+		return withConfigDefaults(await secureStore.get<Config>(this.secureStoreKey))
 	}
 
 	private async ensureParentDirectoryExists({
@@ -1629,6 +1711,8 @@ class CameraUpload {
 		 * would only repeat it, so the rest waits for the next photo or the next scheduled run.
 		 */
 		incomplete?: boolean
+		/** An "only while charging" pass stopped because the device left power: says nothing about progress. */
+		stoppedOffPower?: boolean
 	}> {
 		const remoteListingSince = params?.remoteListingSince ?? remoteListingPosition()
 		// Capture the controller once so that cancel() — which aborts it and creates a
@@ -1640,6 +1724,37 @@ class CameraUpload {
 		// Set when a soft-stop checkpoint ends the pass (see windowSpent below). Every checkpoint sits where a
 		// delta is about to be worked on, so a stop there always leaves that delta (and any after it) undone.
 		let stoppedAtDeadline = false
+		// "Only while charging" pass state. `onPowerNow` is the latest known power state (null: not yet
+		// known); a checkpoint that finds it false stops the pass like a spent window and records
+		// `stoppedUnplugged`, so a brief unplug between checkpoints stops nothing. `replugged`: power came
+		// back after that stop. Fed by the battery listener and, since expo-battery's Android listener goes
+		// quiet once the app is backgrounded, by a throttled poll from the checkpoints (pollPower).
+		let onPowerNow: boolean | null = null
+		// What this pass says for the Photos "waiting for power" line: null when the setting is off or the
+		// pass ended before the charging gate, so such passes never write to the store.
+		let waitingForPower: boolean | null = null
+		let stoppedUnplugged = false
+		let replugged = false
+		let watchingPower = false
+		let lastPowerPollAt = Date.now()
+		const observePower = (state: Battery.BatteryState): void => {
+			onPowerNow = isOnPower(state)
+
+			if (onPowerNow && stoppedUnplugged) {
+				replugged = true
+			}
+		}
+		const pollPower = (): void => {
+			if (!watchingPower || Date.now() - lastPowerPollAt < POWER_POLL_INTERVAL_MS) {
+				return
+			}
+
+			lastPowerPollAt = Date.now()
+
+			readBatteryState()
+				.then(observePower)
+				.catch(() => {})
+		}
 		// Deltas this pass neither uploaded nor gave up on: a failed or aborted upload. Holds back the
 		// media-trigger watermark, so the trigger keeps waking for them. Assets given up on (past
 		// MAX_UPLOAD_FAILURES, surfaced for a manual retry) or exiled from background runs (past
@@ -1738,6 +1853,36 @@ class CameraUpload {
 
 					return
 				}
+			}
+
+			// "Only while charging", for every pass including manual ones, like the gates above. Reads,
+			// listener and poll exist only while the setting is on.
+			if (config.onlyWhileCharging) {
+				// Subscribed before the first read, so a change while it is in flight is not missed.
+				// Unplugged mid-pass: stop picking up new work at the next checkpoint (windowSpent); what is
+				// in flight finishes, and the pass reports itself incomplete.
+				const subscription = Battery.addBatteryStateListener(({ batteryState }) => {
+					observePower(batteryState)
+				})
+
+				defer(() => {
+					subscription.remove()
+				})
+
+				const initialState = await readBatteryState()
+
+				// The listener may already have reported something newer.
+				onPowerNow ??= isOnPower(initialState)
+
+				if (!isOnPower(initialState)) {
+					skipped = "notCharging"
+					waitingForPower = true
+
+					return
+				}
+
+				watchingPower = true
+				waitingForPower = false
 			}
 
 			// Destination-existence gate: if the configured remote directory was deleted or moved
@@ -2109,6 +2254,15 @@ class CameraUpload {
 			// given no deadline — every foreground pass — is never window-bound, so this is always false
 			// for it. A true answer also records stoppedAtDeadline: the checkpoint is about to give up.
 			const windowSpent = (): boolean => {
+				pollPower()
+
+				if (stoppedUnplugged || onPowerNow === false) {
+					stoppedAtDeadline = true
+					stoppedUnplugged = true
+
+					return true
+				}
+
 				if (params?.deadlineAt === undefined || Date.now() < params.deadlineAt) {
 					return false
 				}
@@ -2559,7 +2713,8 @@ class CameraUpload {
 			// Background passes are partial (bounded by the run's window) so they must NOT stamp — else they'd
 			// suppress the next foreground pass that would finish the remaining uploads (mirrors
 			// offlineSync, which only stamps non-background passes).
-			if (!params?.background) {
+			// Not after a pass that unplugging stopped: plugging back in must not be coalesced away.
+			if (!params?.background && !stoppedUnplugged) {
 				this.lastCompletedAt = Date.now()
 			}
 
@@ -2594,7 +2749,7 @@ class CameraUpload {
 		if (params?.background && this.foregroundRerunRequested) {
 			this.foregroundRerunRequested = false
 
-			if (AppState.currentState === "active") {
+			if (AppState.currentState === "active" && !abortController.signal.aborted) {
 				this.sync().catch(e => logger.warn("cameraUpload", "deferred foreground sync after background pass failed", { error: e }))
 			}
 		}
@@ -2603,7 +2758,21 @@ class CameraUpload {
 		// leave at the loop top without reaching a soft-stop checkpoint, so an abort counts too, but only
 		// with work actually left: an abort after the last upload, during an early skip or during the
 		// listing left nothing the pass knows of. And only after progress (see `incomplete` above).
-		const incomplete = settled > 0 && (stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0)))
+		// An unplug stop is incomplete even before anything settled: the follow-up it asks for waits for
+		// power (on Android, the media trigger's charge-wait relay), so it cannot repeat on its own.
+		const incomplete =
+			stoppedUnplugged || (settled > 0 && (stoppedAtDeadline || (abortController.signal.aborted && (deltasLeft || unresolved > 0))))
+
+		if (waitingForPower !== null) {
+			useCameraUploadStore.getState().setWaitingForPower(waitingForPower || (stoppedUnplugged && !replugged))
+		}
+
+		// Power came back while an unplug-stopped pass finished its in-flight uploads: the plug-in sync
+		// (sync.tsx) found this pass running and was dropped, so pick the work back up here. Never after a
+		// cancel (logout, a config change), and debounced, so a flapping connector cannot chain passes.
+		if (stoppedUnplugged && replugged && !params?.background && !abortController.signal.aborted && AppState.currentState === "active") {
+			this.scheduleResyncAfterPower()
+		}
 
 		if (!result.success) {
 			if (abortController.signal.aborted) {
@@ -2627,7 +2796,8 @@ class CameraUpload {
 			success: true,
 			skipped,
 			uploaded,
-			incomplete
+			incomplete,
+			...(stoppedUnplugged ? { stoppedOffPower: true } : {})
 		}
 	}
 }
@@ -2635,9 +2805,9 @@ class CameraUpload {
 const cameraUpload = new CameraUpload()
 
 export function useCameraUploadConfig() {
-	const [config, setConfig] = useSecureStore<Config>(cameraUpload.secureStoreKey, DEFAULT_CONFIG)
+	const [stored, setConfig] = useSecureStore<Config>(cameraUpload.secureStoreKey, DEFAULT_CONFIG)
 
-	return { config, setConfig }
+	return { config: withConfigDefaults(stored), setConfig }
 }
 
 export default cameraUpload

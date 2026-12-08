@@ -117,6 +117,17 @@ class MediaTriggerWorker(context: Context, params: WorkerParameters) : Coroutine
 		if (skipReason != null) {
 			Log.d(TAG, "Not starting the app: $skipReason")
 
+			// Off power: pick this run up again once the device charges.
+			if (skipReason == WakeFilter.OFF_POWER) {
+				withContext(Dispatchers.IO) {
+					MediaTrigger.waitForCharge(
+						context,
+						backlog = inputData.getBoolean(MediaTrigger.KEY_BACKLOG, false),
+						minGeneration = minGeneration()
+					)
+				}
+			}
+
 			return
 		}
 
@@ -199,10 +210,14 @@ class MediaTriggerWorker(context: Context, params: WorkerParameters) : Coroutine
 		val minGeneration = minGeneration()
 
 		withContext(Dispatchers.IO) {
-			if (WakeFilter.skipReason(context, checkForNewPhotos = !backlog, minGeneration = minGeneration) == null) {
-				val delay = if (backlog) MediaTrigger.FOLLOW_UP_BACKLOG_DELAY else MediaTrigger.FOLLOW_UP_RETRY_DELAY
+			when (WakeFilter.skipReason(context, checkForNewPhotos = !backlog, minGeneration = minGeneration)) {
+				null -> {
+					val delay = if (backlog) MediaTrigger.FOLLOW_UP_BACKLOG_DELAY else MediaTrigger.FOLLOW_UP_RETRY_DELAY
 
-				MediaTrigger.requestFollowUp(context, delay, backlog = backlog, retryAttempt = attempt + 1, minGeneration = minGeneration)
+					MediaTrigger.requestFollowUp(context, delay, backlog = backlog, retryAttempt = attempt + 1, minGeneration = minGeneration)
+				}
+				// Off power: the charge-wait relay queues it once the device charges.
+				WakeFilter.OFF_POWER -> MediaTrigger.waitForCharge(context, backlog = backlog, minGeneration = minGeneration)
 			}
 		}
 	}

@@ -4,7 +4,7 @@ import { vi } from "vitest"
 // index imports expo-modules-core, which cannot load in Node. Defaults to a scheduled (not
 // media-triggered) run.
 export const enableMediaTrigger = vi.fn(
-	(_params: { avoidCellular: boolean; pauseOnPowerSave: boolean; albumIds: string[]; configKey: string }): void => {}
+	(_params: { avoidCellular: boolean; pauseOnPowerSave: boolean; requireCharging: boolean; albumIds: string[]; configKey: string }): void => {}
 )
 export const currentMediaGeneration = vi.fn((): number | null => null)
 export const commitMediaWatermark = vi.fn((_generation: number, _configKey: string): void => {})

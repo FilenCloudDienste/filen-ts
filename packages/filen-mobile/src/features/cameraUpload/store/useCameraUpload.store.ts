@@ -23,7 +23,11 @@ export type CameraUploadStore = {
 	syncing: boolean
 	errors: CameraUploadError[]
 	skippedAssets: CameraUploadSkippedAsset[]
+	// "Only while charging": the last pass was skipped or stopped off power. The Photos status line reads it
+	// together with the setting and camera upload being on.
+	waitingForPower: boolean
 	setSyncing: (syncing: boolean) => void
+	setWaitingForPower: (waitingForPower: boolean) => void
 	addError: (entry: { error: unknown; assetId?: string }) => void
 	clearErrors: () => void
 	addSkippedAsset: (asset: CameraUploadSkippedAsset) => void
@@ -42,6 +46,7 @@ export const useCameraUploadStore = create<CameraUploadStore>(set => ({
 	syncing: false,
 	errors: [],
 	skippedAssets: [],
+	waitingForPower: false,
 	addError({ error, assetId }) {
 		set(state => {
 			const next = [
@@ -66,6 +71,10 @@ export const useCameraUploadStore = create<CameraUploadStore>(set => ({
 	},
 	setSyncing(syncing) {
 		set({ syncing })
+	},
+	setWaitingForPower(waitingForPower) {
+		// No write (and no notification) when nothing changes: called after every "only while charging" pass.
+		set(state => (state.waitingForPower === waitingForPower ? state : { waitingForPower }))
 	},
 	addSkippedAsset(asset) {
 		set(state => {

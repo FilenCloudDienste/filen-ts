@@ -34,6 +34,11 @@ object MediaTrigger {
 	const val FOLLOW_UP_WORK_NAME = "FILEN_MEDIA_TRIGGER_FOLLOW_UP"
 	const val BACKLOG_WORK_NAME = "FILEN_MEDIA_TRIGGER_BACKLOG"
 
+	// Charge-wait relays ([waitForCharge]): one per follow-up kind, so a backlog wait is never dropped in favour
+	// of a plain one already waiting.
+	const val CHARGE_WAIT_WORK_NAME = "FILEN_MEDIA_TRIGGER_CHARGE_WAIT"
+	const val CHARGE_WAIT_BACKLOG_WORK_NAME = "FILEN_MEDIA_TRIGGER_CHARGE_WAIT_BACKLOG"
+
 	// Input data on follow-up work: whether it is a BACKLOG run, how many retries in a row found the app
 	// open or the scheduled run busy (bounds that chain, see requestRetry in MediaTriggerWorker), and the
 	// generation below which the wake check calls nothing new (see [WakeFilter.skipReason]).
@@ -51,6 +56,7 @@ object MediaTrigger {
 	private const val KEY_ENABLED = "enabled"
 	private const val KEY_AVOID_CELLULAR = "avoidCellular"
 	private const val KEY_PAUSE_ON_POWER_SAVE = "pauseOnPowerSave"
+	private const val KEY_REQUIRE_CHARGING = "requireCharging"
 	private const val KEY_ALBUM_IDS = "albumIds"
 	private const val KEY_CONFIG_KEY = "configKey"
 
@@ -106,6 +112,9 @@ object MediaTrigger {
 	// would otherwise spend it in back-to-back runs.
 	val FOLLOW_UP_BACKLOG_DELAY: Duration = Duration.ofMinutes(5)
 
+	// Earliest a charge-wait relay runs after it was queued (see waitForCharge).
+	private val CHARGE_WAIT_DELAY: Duration = Duration.ofSeconds(60)
+
 	// How long a mark from [markTriggered] stays valid for [consumeTriggered]. The worker marks just before it
 	// starts the JS task, which reads it first thing, but a cold start (bundle load, app setup) on a slow
 	// device can take far longer than a warm one. A mark older than this belongs to a run that never read it
@@ -123,6 +132,8 @@ object MediaTrigger {
 		val avoidCellular: Boolean,
 		// Camera upload's "Power saving mode" setting: it skips every pass while Battery Saver is on.
 		val pauseOnPowerSave: Boolean,
+		// Camera upload's "Only while charging" setting: it skips every pass off power.
+		val requireCharging: Boolean,
 		// The selected albums: MediaStore BUCKET_IDs on Android (expo-media-library's album ids).
 		val albumIds: Set<String>,
 		// Identifies everything that decides which photos a pass uploads (mediaTriggerConfigKey in
@@ -132,6 +143,8 @@ object MediaTrigger {
 	)
 
 	fun pausesOnPowerSave(context: Context): Boolean = prefs(context).getBoolean(KEY_PAUSE_ON_POWER_SAVE, false)
+
+	fun requiresCharging(context: Context): Boolean = prefs(context).getBoolean(KEY_REQUIRE_CHARGING, false)
 
 	fun albumIds(context: Context): Set<String> = prefs(context).getStringSet(KEY_ALBUM_IDS, null).orEmpty()
 
@@ -149,10 +162,12 @@ object MediaTrigger {
 	fun enable(context: Context, settings: Settings) {
 		val prefs = prefs(context)
 		val constraintsChanged = prefs.getBoolean(KEY_AVOID_CELLULAR, false) != settings.avoidCellular || !isEnabled(context)
+		val requireChargingChanged = prefs.getBoolean(KEY_REQUIRE_CHARGING, false) != settings.requireCharging
 		val editor = prefs.edit()
 			.putBoolean(KEY_ENABLED, true)
 			.putBoolean(KEY_AVOID_CELLULAR, settings.avoidCellular)
 			.putBoolean(KEY_PAUSE_ON_POWER_SAVE, settings.pauseOnPowerSave)
+			.putBoolean(KEY_REQUIRE_CHARGING, settings.requireCharging)
 			.putStringSet(KEY_ALBUM_IDS, settings.albumIds)
 
 		if (prefs.getString(KEY_CONFIG_KEY, null) != settings.configKey) {
@@ -164,7 +179,23 @@ object MediaTrigger {
 		// The user just opened the app (or changed settings): start the back-off over.
 		editor.remove(KEY_IDLE_RUNS)
 
+		// Follow-ups queued, and states settled, under the other charging rule: start them over.
+		if (requireChargingChanged) {
+			editor.remove(KEY_RECOVERY_GUARD).remove(KEY_MEDIA_FOLLOW_UP_GUARD)
+		}
+
 		editor.commit()
+
+		if (requireChargingChanged) {
+			val workManager = WorkManager.getInstance(context)
+
+			workManager.cancelUniqueWork(FOLLOW_UP_WORK_NAME)
+			workManager.cancelUniqueWork(BACKLOG_WORK_NAME)
+
+			if (!settings.requireCharging) {
+				cancelChargeWaits(context)
+			}
+		}
 
 		// KEEP on the common path: the app calls this on every start, and replacing a pending job would drop a
 		// change it has already observed. REPLACE when the constraints changed, since KEEP would leave the job
@@ -188,6 +219,51 @@ object MediaTrigger {
 		workManager.cancelUniqueWork(WORK_NAME)
 		workManager.cancelUniqueWork(FOLLOW_UP_WORK_NAME)
 		workManager.cancelUniqueWork(BACKLOG_WORK_NAME)
+		cancelChargeWaits(context)
+	}
+
+	private fun cancelChargeWaits(context: Context) {
+		val workManager = WorkManager.getInstance(context)
+
+		workManager.cancelUniqueWork(CHARGE_WAIT_WORK_NAME)
+		workManager.cancelUniqueWork(CHARGE_WAIT_BACKLOG_WORK_NAME)
+	}
+
+	/**
+	 * With camera upload's "Only while charging" setting on, a run that would skip off power (the wake check's
+	 * [WakeFilter.OFF_POWER]) leaves this instead: a relay that waits for the device to charge and then queues
+	 * the follow-up ([ChargeWaitWorker]). Only the relay carries the charging constraint. WorkManager stops a
+	 * running worker whose constraint is lost, so a job that runs the JS task must never have it: an unplug
+	 * would kill the pass mid-upload instead of letting it stop at its next checkpoint. KEEP: one wait per kind
+	 * is enough, whatever asked for it. JobScheduler's "charging" is stricter than the JS gate (plugged in but
+	 * draining, or held at a charge limit, may not count), so such a device can wait for the scheduled run,
+	 * which the JS gate lets through.
+	 */
+	fun waitForCharge(context: Context, backlog: Boolean, minGeneration: Long? = null) {
+		if (!isEnabled(context) || !requiresCharging(context)) {
+			return
+		}
+
+		val request = OneTimeWorkRequestBuilder<ChargeWaitWorker>()
+			.setConstraints(Constraints.Builder().setRequiresCharging(true).build())
+			// Never straight away: a charger that JobScheduler calls charging but the wake check calls off
+			// power (it should not happen, both read the same broadcast) could otherwise cycle relay and
+			// follow-up every few seconds.
+			.setInitialDelay(CHARGE_WAIT_DELAY)
+			.setInputData(
+				Data.Builder()
+					.putBoolean(KEY_BACKLOG, backlog)
+					.apply {
+						if (minGeneration != null) {
+							putLong(KEY_MIN_GENERATION, minGeneration)
+						}
+					}
+					.build()
+			)
+			.build()
+
+		WorkManager.getInstance(context)
+			.enqueueUniqueWork(if (backlog) CHARGE_WAIT_BACKLOG_WORK_NAME else CHARGE_WAIT_WORK_NAME, ExistingWorkPolicy.KEEP, request)
 	}
 
 	/**
@@ -362,7 +438,17 @@ object MediaTrigger {
 		}
 
 		val skipReason = WakeFilter.skipReason(context, checkForNewPhotos = true)
-		val queued = skipReason == null && requestFollowUp(context, FOLLOW_UP_NEW_MEDIA_DELAY)
+		val queued =
+			when (skipReason) {
+				null -> requestFollowUp(context, FOLLOW_UP_NEW_MEDIA_DELAY)
+				// Off power: the charge-wait relay queues the follow-up once the device charges.
+				WakeFilter.OFF_POWER -> {
+					waitForCharge(context, backlog = false)
+
+					true
+				}
+				else -> false
+			}
 
 		// Settled once a run was queued or there is nothing new. After a noPermissions or lowPower skip, or when
 		// a follow-up was already waiting, the same state must be looked at again.

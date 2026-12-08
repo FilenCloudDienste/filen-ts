@@ -1,7 +1,9 @@
 import { useEffect } from "react"
 import { AppState } from "react-native"
 import logger from "@/lib/logger"
-import cameraUpload, { useCameraUploadConfig } from "@/features/cameraUpload/cameraUpload"
+import cameraUpload, { useCameraUploadConfig, isOnPower } from "@/features/cameraUpload/cameraUpload"
+import * as Battery from "expo-battery"
+import useCameraUploadStore from "@/features/cameraUpload/store/useCameraUpload.store"
 import { registerBackgroundSync, unregisterBackgroundSync } from "@/features/cameraUpload/backgroundTask"
 import { debounce } from "es-toolkit/function"
 import { useSecureStore } from "@/lib/secureStore"
@@ -19,6 +21,15 @@ function mountSync(): void {
 
 function foregroundSync(): void {
 	cameraUpload.sync().catch(err => logger.warn("cameraUpload", "Foreground transition sync failed", { error: err }))
+}
+
+// Reads first so the common case (nothing waiting) writes nothing.
+function clearWaitingForPower(): void {
+	const store = useCameraUploadStore.getState()
+
+	if (store.waitingForPower) {
+		store.setWaitingForPower(false)
+	}
 }
 
 const syncDebounced = debounce(
@@ -143,6 +154,75 @@ const CameraUploadSync = () => {
 		}
 	}, [])
 
+	// "Only while charging": a pass skipped (or stopped) off power resumes when the device is plugged back
+	// in while the app is open. Subscribed only while the setting is on; only an unplugged → on-power
+	// transition syncs, since the state event also fires on every level change while charging.
+	const syncOnPlugIn = shouldSync && config.onlyWhileCharging
+
+	useEffect(() => {
+		if (!syncOnPlugIn) {
+			// Setting or camera upload off: nothing is waiting for power any more.
+			clearWaitingForPower()
+
+			return
+		}
+
+		let onPower: boolean | null = null
+		let active = true
+		const subscription = Battery.addBatteryStateListener(({ batteryState }) => {
+			const next = isOnPower(batteryState)
+
+			if (next) {
+				clearWaitingForPower()
+			}
+
+			if (next && onPower === false && AppState.currentState === "active") {
+				syncDebounced()
+			}
+
+			onPower = next
+		})
+
+		// A read clears a stale "waiting for power" line (the device may have been plugged in while the
+		// listener could not hear it: expo-battery's Android listener is off while the app is backgrounded).
+		// `fresh`: the listener may have missed changes (foreground return), so the read replaces its state.
+		const readPower = (fresh: boolean): void => {
+			Battery.getBatteryStateAsync()
+				.then(state => {
+					if (!active) {
+						return
+					}
+
+					const next = isOnPower(state)
+
+					if (next) {
+						clearWaitingForPower()
+					}
+
+					// On mount an event may already have answered.
+					if (fresh || onPower === null) {
+						onPower = next
+					}
+				})
+				.catch(err => logger.warn("cameraUpload", "Reading the battery state failed", { error: err }))
+		}
+
+		readPower(false)
+
+		const appStateSubscription = AppState.addEventListener("change", nextAppState => {
+			if (nextAppState === "active") {
+				readPower(true)
+			}
+		})
+
+		return () => {
+			active = false
+
+			subscription.remove()
+			appStateSubscription.remove()
+		}
+	}, [syncOnPlugIn])
+
 	useEffect(() => {
 		// Same mount-vs-foreground rule as useForegroundTrigger: the initial run of this effect must
 		// not fire an unbudgeted sync during a background launch. Genuine config changes only
@@ -150,7 +230,15 @@ const CameraUploadSync = () => {
 		if (shouldSync && AppState.currentState === "active") {
 			syncDebounced()
 		}
-	}, [shouldSync, albumIdsKey, remoteDirUuid, config.afterActivation, config.activationTimestamp, config.includeVideos])
+	}, [
+		shouldSync,
+		albumIdsKey,
+		remoteDirUuid,
+		config.afterActivation,
+		config.activationTimestamp,
+		config.includeVideos,
+		config.onlyWhileCharging
+	])
 
 	useEffect(() => {
 		lastShouldRegisterBackground = shouldRegisterBackground
@@ -158,6 +246,7 @@ const CameraUploadSync = () => {
 			? {
 					avoidCellular: mediaTriggerAvoidCellular,
 					pauseOnPowerSave: config.lowBattery,
+					requireCharging: config.onlyWhileCharging,
 					// From albumIdsKey, so this effect follows the selected albums' contents rather than the
 					// config array's identity, which is new whenever any camera-upload setting changes. Album
 					// ids are MediaStore bucket ids on Android, which never contain a comma.
@@ -175,7 +264,15 @@ const CameraUploadSync = () => {
 			// logged-out app.
 			updateBackgroundTask.cancel()
 		}
-	}, [shouldRegisterBackground, shouldTriggerOnMedia, mediaTriggerAvoidCellular, config.lowBattery, albumIdsKey, mediaTriggerConfig])
+	}, [
+		shouldRegisterBackground,
+		shouldTriggerOnMedia,
+		mediaTriggerAvoidCellular,
+		config.lowBattery,
+		config.onlyWhileCharging,
+		albumIdsKey,
+		mediaTriggerConfig
+	])
 
 	return null
 }
