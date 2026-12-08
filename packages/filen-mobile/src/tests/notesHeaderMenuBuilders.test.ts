@@ -17,6 +17,7 @@ vi.mock("@filen/sdk-rs", () => ({
 
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 
+vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({ default: { isSupported: () => true, pin: vi.fn(async () => true) } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 vi.mock("@/lib/auth", () => ({

@@ -121,6 +121,7 @@ vi.mock("@/features/drive/drive", () => ({
 		openLinkedFile: vi.fn()
 	}
 }))
+vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({ default: { isSupported: () => true, pin: vi.fn(async () => true) } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/lib/decryption", () => ({
 	messageDisplayBody: (m: unknown) => (m as { inner: { message?: string } }).inner?.message ?? "",
@@ -251,6 +252,14 @@ describe("customEmojiSrcById", () => {
 })
 
 // ─── createMenuButtons ────────────────────────────────────────────────────────
+
+describe("add to home screen entry", () => {
+	it.each([false, true])("undecryptable: %s", undecryptable => {
+		const ids = createMenuButtons({ chat: makeChat({ undecryptable }), userId: 42n, origin: "chat", unreadCount: 0 }).map(b => b.id)
+
+		expect(ids.includes("addToHomeScreen")).toBe(!undecryptable)
+	})
+})
 
 describe("createMenuButtons", () => {
 	describe("undecryptable chats", () => {

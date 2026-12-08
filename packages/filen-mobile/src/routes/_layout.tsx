@@ -34,6 +34,7 @@ import Http from "@/components/http"
 import CameraUploadSync from "@/features/cameraUpload/sync"
 import OfflineSync from "@/features/offline/sync"
 import IncomingShareHandler from "@/features/incomingShare/incomingShareHandler"
+import HomeScreenShortcutHandler from "@/features/homeScreen/components/homeScreenShortcutHandler"
 import FloatingBar from "@/components/floatingBar"
 import ForegroundService from "@/features/transfers/components/foregroundService"
 import TransferLifecycle from "@/features/transfers/components/transferLifecycle"
@@ -239,6 +240,10 @@ const RootLayout = () => {
 												}}
 											/>
 										</Stack>
+										{/* Before everything that reads the stored pathname in a mount effect: after an Android
+										  * Activity relaunch the store still holds the previous root's. */}
+										<Pathname />
+										{Platform.OS === "android" && <HomeScreenShortcutHandler />}
 										{isAuthed && (
 											<Fragment>
 												<FloatingBar />
@@ -254,7 +259,6 @@ const RootLayout = () => {
 												<TransferLifecycle />
 											</Fragment>
 										)}
-										<Pathname />
 										<FullScreenLoadingModal />
 									</View>
 								</ActionSheetProvider>

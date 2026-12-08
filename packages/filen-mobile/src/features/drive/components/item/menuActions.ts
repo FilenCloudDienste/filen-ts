@@ -17,6 +17,8 @@ import { buildCopyMenuButton, offersCopy } from "@/features/drive/components/ite
 import { buildPasteIntoMenuButton, offersPasteInto } from "@/features/drive/components/clipboardMenu"
 import { type DriveClipboardEntry } from "@/features/drive/store/useDriveClipboard.store"
 import { buildSaveToCloudDriveButton, linkAllowsDownload } from "@/features/drive/linkedSave"
+import { homeScreenMenuButtons } from "@/features/homeScreen/homeScreenMenuButton"
+import { driveItemDisplayName } from "@/lib/decryption"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import { inputPrompt } from "@/lib/promptFlow"
 import { run, type ContentVerdict } from "@filen/shared"
@@ -301,6 +303,10 @@ export function createMenuButtons({
 				})
 			}
 		})
+	}
+
+	if (item.type === "directory" && isOwnEditableView(drivePath) && !drivePath.selectOptions) {
+		menuButtons.push(...homeScreenMenuButtons({ kind: "directory", uuid: item.data.uuid }, driveItemDisplayName(item)))
 	}
 
 	if ((item.type === "file" || item.type === "directory") && isOwnItemView(drivePath)) {

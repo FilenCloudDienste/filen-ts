@@ -4,6 +4,8 @@ import MenuComponent, { type MenuButton } from "@/components/ui/menu"
 import { useStringifiedClient } from "@/lib/auth"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import { inputPrompt } from "@/lib/promptFlow"
+import { homeScreenMenuButtons } from "@/features/homeScreen/homeScreenMenuButton"
+import { chatDisplayName } from "@/lib/decryption"
 import alerts from "@/lib/alerts"
 import chats from "@/features/chats/chats"
 import { addChatParticipantsFlow } from "@/features/chats/chatsActions"
@@ -154,6 +156,7 @@ export function createMenuButtons({
 				})
 			}
 		},
+		...homeScreenMenuButtons({ kind: "chat", uuid: chat.uuid }, chatDisplayName(chat, userId, t("just_you"))),
 		...(isOwner
 			? ([
 					{

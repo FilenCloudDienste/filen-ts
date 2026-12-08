@@ -79,5 +79,21 @@ export const misc = {
 	/** Body explaining the setup failure and inviting a retry */
 	setup_failed_description: "Something went wrong while starting the app. Please try again.",
 	/** Button label that retries app setup after a failure */
-	try_again: "Try again"
+	try_again: "Try again",
+
+	// ── Home screen shortcuts (features/homeScreen, Android) ──────────────────
+	/** Menu action on a note, chat or directory: pins a shortcut to it on the Android home screen */
+	add_to_home_screen: "Add to home screen",
+	/** Error shown when the phone's launcher could not add the shortcut */
+	add_to_home_screen_failed: "Couldn't add this to your home screen",
+	/** Generic name of a home screen shortcut to a note, shown in place of the note's title for privacy */
+	home_screen_note: "Note",
+	/** Generic name of a home screen shortcut to a chat, shown in place of the chat's name for privacy */
+	home_screen_chat: "Chat",
+	/** Error shown when a home screen shortcut's note, chat or directory was deleted or can no longer be accessed */
+	home_screen_item_gone: "This item is no longer available",
+	/** Toast shown when a home screen shortcut was tapped while a text file has unsaved edits, which it would have to close */
+	home_screen_unsaved_edits: "Save or discard your changes to open the shortcut",
+	/** Error shown when a home screen shortcut's item is not on the device and the device is offline */
+	home_screen_item_offline: "Connect to the internet to open this item"
 } as const

@@ -19,6 +19,7 @@ vi.mock("@filen/sdk-rs", () => {
 
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 
+vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({ default: { isSupported: () => true, pin: vi.fn(async () => true) } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 vi.mock("@/lib/auth", () => ({
@@ -155,6 +156,20 @@ describe("offline availability entry", () => {
 
 	it("is offered from inside the editor too", () => {
 		expect(offlineEntry({ note: makeNote(), writeAccess: true, origin: "content", isOwner: true })?.id).toBe("makeAvailableOffline")
+	})
+})
+
+describe("add to home screen entry", () => {
+	it.each([
+		["a note", {}, true],
+		["a trashed note", { trash: true }, false],
+		["an undecryptable note", { undecryptable: true }, false]
+	])("%s", (_, overrides, offered) => {
+		for (const origin of ["notes", "content"] as const) {
+			const ids = createMenuButtons({ note: makeNote(overrides), writeAccess: true, origin, isOwner: true }).map(b => b.id)
+
+			expect(ids.includes("addToHomeScreen")).toBe(offered)
+		}
 	})
 })
 

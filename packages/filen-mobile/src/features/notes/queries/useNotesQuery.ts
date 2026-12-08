@@ -1,5 +1,5 @@
 import { type UseQueryOptions } from "@tanstack/react-query"
-import { type QueryUpdater } from "@/queries/client"
+import queryClient, { type QueryUpdater } from "@/queries/client"
 import { createFixedKeyQuery } from "@/queries/createFixedKeyQuery"
 import { socketCoveredRefetchOnMount } from "@/queries/socketSession"
 import auth from "@/lib/auth"
@@ -39,6 +39,17 @@ const notesQuery = createFixedKeyQuery({
 
 export const useNotesQuery = notesQuery.useQuery
 export const notesQueryGet = notesQuery.get
+
+// Through the query registry rather than the bare fetchData, so a mounted observer's in-flight read is shared.
+export function notesQueryFetch(): Promise<Note[]> {
+	return queryClient.fetchQuery({
+		queryKey: [BASE_QUERY_KEY],
+		queryFn: ({ signal }) =>
+			fetchData({
+				signal
+			})
+	})
+}
 
 // A failed refetch keeps the data and only flips `status` (#103) — resolve from the cached list so an
 // offline note still opens.

@@ -24,6 +24,7 @@ import cameraUploadState from "@/features/cameraUpload/cameraUploadState"
 import { unregisterBackgroundSync } from "@/features/cameraUpload/backgroundTask"
 import fileProvider from "@/features/settings/fileProvider"
 import transferSidecar from "@/features/settings/transferSidecar"
+import homeScreenShortcuts from "@/features/homeScreen/homeScreenShortcuts"
 import sqlite from "@/lib/sqlite"
 import audio from "@/features/audio/audio"
 import offline from "@/features/offline/offline"
@@ -660,7 +661,9 @@ class Auth {
 			audio.stop(),
 			// Disable the provider (deletes auth.json), then purge its DEK so no key material outlives
 			// the session.
-			fileProvider.disable().finally(() => fileProvider.purgeKey())
+			fileProvider.disable().finally(() => fileProvider.purgeKey()),
+			// The launcher keeps the shortcuts, so take this account's names off them.
+			homeScreenShortcuts.hideLabelsForLogout()
 		])
 
 		for (const result of phase1) {

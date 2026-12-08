@@ -13,6 +13,7 @@ import notes from "@/features/notes/notes"
 import notesOffline from "@/features/notes/notesOffline"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { inputPrompt } from "@/lib/promptFlow"
+import { homeScreenMenuButtons } from "@/features/homeScreen/homeScreenMenuButton"
 import alerts from "@/lib/alerts"
 import { confirmedAction } from "@/lib/confirmedAction"
 import { router } from "@/lib/router"
@@ -357,6 +358,10 @@ export function createMenuButtons({
 			}
 		}
 	})
+
+	if (!note.trash) {
+		buttons.push(...homeScreenMenuButtons({ kind: "note", uuid: note.uuid }, noteDisplayTitle(note)))
+	}
 
 	if (origin === "content" && note.noteType === NoteType.Checklist && onToggleHideCompletedChecklistItems) {
 		buttons.push({

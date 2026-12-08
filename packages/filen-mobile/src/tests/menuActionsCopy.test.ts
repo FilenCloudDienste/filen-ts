@@ -12,6 +12,7 @@ vi.mock("expo-crypto", () => ({ randomUUID: vi.fn(() => "mock-uuid") }))
 vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }))
 vi.mock("@/lib/router", () => ({ router: { push: vi.fn() } }))
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
+vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({ default: { isSupported: () => true, pin: vi.fn(async () => true) } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/lib/prompts", () => ({ default: { alert: vi.fn(), input: vi.fn() } }))
 vi.mock("@/features/drive/queries/useDriveItemPublicLinkStatus.query", () => ({
@@ -158,6 +159,24 @@ beforeEach(() => {
 	vi.clearAllMocks()
 	h.linkAllowsDownload.mockReturnValue(true)
 	useDriveClipboardStore.getState().clear()
+})
+
+describe("add to home screen entry", () => {
+	for (const pathType of DRIVE_PATH_TYPES) {
+		it.each(ITEM_TYPES)(`${pathType} × %s`, itemType => {
+			const ids = flatIds(createMenuButtons({ item: makeItem(itemType), drivePath: makeDrivePath(pathType), isStoredOffline: false, t }))
+
+			// The account's own directories, where they can be opened in the drive tab.
+			expect(ids.includes("addToHomeScreen")).toBe(itemType === "directory" && MOVE_VIEWS.has(pathType))
+		})
+	}
+
+	it("is not offered in a picker", () => {
+		const drivePath = { ...makeDrivePath("drive"), selectOptions: {} } as DrivePath
+		const ids = flatIds(createMenuButtons({ item: makeItem("directory"), drivePath, isStoredOffline: false, t }))
+
+		expect(ids).not.toContain("addToHomeScreen")
+	})
 })
 
 describe("item menu Copy submenu gating", () => {

@@ -211,6 +211,14 @@ vi.mock("@/features/settings/transferSidecar", () => ({
 	}
 }))
 
+vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({
+	default: {
+		hideLabelsForLogout: vi.fn(async () => {
+			callLog.push("homeScreenShortcuts.hideLabelsForLogout")
+		})
+	}
+}))
+
 vi.mock("@/lib/sqlite", () => ({
 	default: {
 		clearAsync: vi.fn(async () => {
@@ -424,6 +432,18 @@ describe("auth.logout", () => {
 		const reloadIdx = callLog.indexOf("reloadAppAsync")
 
 		expect(reloadIdx).toBeGreaterThan(secureClearIdx)
+	})
+
+	it("takes the account's names off pinned home screen shortcuts before clearing storage", async () => {
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		const hidden = callLog.indexOf("homeScreenShortcuts.hideLabelsForLogout")
+
+		expect(hidden).toBeGreaterThanOrEqual(0)
+		expect(hidden).toBeLessThan(callLog.indexOf("secureStore.clear"))
 	})
 
 	it("empties the drive clipboard", async () => {

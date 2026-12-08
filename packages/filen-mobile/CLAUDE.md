@@ -50,6 +50,7 @@ A feature contains as needed: `screens/` · `components/` · `hooks/` · `querie
 - `offline`: Offline file store and sync (`offline.ts`, `offlineSync.ts`).
 - `events`: Account activity log + detail.
 - `publicLink`: Public link preview.
+- `homeScreen`: Android home screen shortcuts to a note, chat or directory.
 - `incomingShare`: OS share-sheet target + intent handler.
 - `settings`: More tab and all settings screens; File/Documents Provider bridge (`fileProvider.ts`, `authFileKey.ts`), biometric, privacy screen, start screen, transfer config, diagnostics.
 - `auth`: Login and register screens. The SDK client lifecycle is infra (`src/lib/auth.ts`).
@@ -91,7 +92,7 @@ Git submodules under this package; other repositories, never edit them here:
 - `filen-ios-file-provider/`: Swift iOS File Provider extension. `plugins/withFileProvider.ts` builds the Rust xcframework, adds the extension target and copies the provider's `NSExtensionFileProviderActions` / `NSExtensionFileProviderAllowsUserControlledEviction` from its own `FilenFileProviderExtension/Info.plist` (the single source).
 - `filen-android-documents-provider/`: Kotlin Documents Provider. `plugins/withAndroidRustBuild.ts` builds the `.so` files with cargo-ndk, generates uniffi Kotlin bindings, copies `FilenDocumentsProvider.kt` and `AuthKeystore.kt` into `io/filen/app/` and injects the `<provider>`. Its targets and `buildArchs` share `ANDROID_ABIS` in `app.config.ts`.
 
-Other plugins in `plugins/`: `withBlake3SymbolRename.ts` (renames the BLAKE3 C reference symbol in the `FileHash` and `QuickCrypto` pods so it doesn't collide with sdk-rs's Rust `blake3` at link time), `withGradleMemory.ts`, `withAndroidSigning.ts` (reads `../credentials.json`), `withAndroidDebugSuffix.ts` (`.debug` application id), `withAndroidLocaleConfig.ts` (from `SUPPORTED_LANGUAGES`), `withAndroidApplicationAttributes.ts`, `withAndroidNetworkSecurityConfig.ts`. Local Expo modules live in `modules/` (`file-provider-domain`, `filen-auth-key`, `filen-exif`, `filen-media-trigger`: Android WorkManager job that runs the camera-upload background task on MediaStore changes).
+Other plugins in `plugins/`: `withBlake3SymbolRename.ts` (renames the BLAKE3 C reference symbol in the `FileHash` and `QuickCrypto` pods so it doesn't collide with sdk-rs's Rust `blake3` at link time), `withGradleMemory.ts`, `withAndroidSigning.ts` (reads `../credentials.json`), `withAndroidDebugSuffix.ts` (`.debug` application id), `withAndroidLocaleConfig.ts` (from `SUPPORTED_LANGUAGES`), `withAndroidApplicationAttributes.ts`, `withAndroidNetworkSecurityConfig.ts`. Local Expo modules live in `modules/` (`file-provider-domain`, `filen-auth-key`, `filen-exif`, `filen-home-screen`: Android pinned shortcuts, `filen-media-trigger`: Android WorkManager job that runs the camera-upload background task on MediaStore changes).
 
 `src/features/settings/fileProvider.ts` writes the sealed `auth.json` both extensions read (iOS app group container, Android `filesDir`), with config from `authedSdkClient.toSdkConfig()`; `modules/file-provider-domain/README.md` covers the iOS domain contract.
 
