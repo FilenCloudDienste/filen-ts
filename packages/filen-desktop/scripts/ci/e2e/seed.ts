@@ -227,6 +227,10 @@ export async function seedLegacy(page: Page, client: Sdk.StringifiedClient, time
 	const anonymous = await legacyAnonymous(page, timeoutMs)
 	const seed = legacySeed(client, anonymous)
 
+	// 3.0.55 awaits its own startup load, which can still run after the sign-in form shows: a reload before the page's
+	// load event aborts it (ERR_ABORTED), and its launch-failure dialog then blocks main, which serves the page.
+	await page.waitForLoadState("load", { timeout: timeoutMs })
+
 	// Its login also clears the rest of localStorage and its IndexedDB caches, which a fresh install has nothing in.
 	await page.evaluate(
 		([keys, values]) => {
@@ -236,7 +240,7 @@ export async function seedLegacy(page: Page, client: Sdk.StringifiedClient, time
 		},
 		[LEGACY_KEYS, seed] as const
 	)
-	await page.reload()
+	await page.reload({ timeout: timeoutMs })
 	await waitFor("the old app to take the account", timeoutMs, async () => {
 		// The hash router stays on /login until setup is done; a probe during the reload may lose its context.
 		const left = (await page
