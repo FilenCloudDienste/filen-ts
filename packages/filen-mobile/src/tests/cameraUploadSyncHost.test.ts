@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 // Coverage for the <CameraUploadSync /> host component (src/features/cameraUpload/sync.tsx),
@@ -107,7 +107,7 @@ import CameraUploadSync from "@/features/cameraUpload/sync"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { AppState } from "react-native"
 import { requestMediaFollowUp } from "@/modules/filen-media-trigger"
-import { render } from "@testing-library/react"
+import { render, cleanup } from "@testing-library/react"
 import React from "react"
 
 // The two module-level debounced handles, in creation order. Accessors narrow away the
@@ -131,6 +131,12 @@ async function flushMicrotasks(): Promise<void> {
 		await Promise.resolve()
 	}
 }
+
+// Without vitest globals, Testing Library does not unmount between tests: a host left mounted by an
+// earlier test re-runs its effects (and their debounce cancels) during the next one.
+afterEach(() => {
+	cleanup()
+})
 
 beforeEach(() => {
 	vi.clearAllMocks()
