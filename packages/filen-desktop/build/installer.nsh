@@ -85,23 +85,34 @@
 ; "any image under $INSTDIR" would. Without PowerShell it goes by image name, limited to this Windows user's processes
 ; (taskkill /F, as a process without a window ignores a plain one): another user's helper is left, and an update then
 ; fails on the busy exe as it does for any file in use. Waits up to 5 s for them to be gone and leaves the result in
-; $R0: 0 when one still runs. $R1 is the counter here.
+; $R0: 0 when one still runs. $R1 is the counter here. Each call ends after 2 minutes without output (nsExec ends its
+; direct child only): a PowerShell check that timed out (a stuck WMI query, which cloudFilesUninstall.ps1 would meet too)
+; moves the rest of the run to tasklist ($IsPowerShellAvailable 2, as FIND_PROCESS sets it), tried once; one that timed
+; out there too ends the wait as still running, at most about 6 minutes in all.
 !macro endCloudFilesHelpers
 	${If} $IsPowerShellAvailable == 0
-		nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path -ieq '$INSTDIR\resources\native\${CLOUD_FILES_EXE}'} | % { Stop-Process -Id $$_.ProcessId -Force }"`
+		nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path -ieq '$INSTDIR\resources\native\${CLOUD_FILES_EXE}'} | % { Stop-Process -Id $$_.ProcessId -Force }"`
 	${Else}
-		nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /IM "${CLOUD_FILES_EXE}" /FI "USERNAME eq %USERNAME%"`
+		nsExec::Exec /TIMEOUT=120000 `"$SYSDIR\cmd.exe" /C taskkill /F /IM "${CLOUD_FILES_EXE}" /FI "USERNAME eq %USERNAME%"`
 	${EndIf}
 	Pop $R0
 
 	StrCpy $R1 0
 	${Do}
 		${If} $IsPowerShellAvailable == 0
-			nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path -ieq '$INSTDIR\resources\native\${CLOUD_FILES_EXE}'}).Count -gt 0) { exit 0 } else { exit 1 }"`
+			nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path -ieq '$INSTDIR\resources\native\${CLOUD_FILES_EXE}'}).Count -gt 0) { exit 0 } else { exit 1 }"`
 		${Else}
-			nsExec::Exec `"$SYSDIR\cmd.exe" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${CLOUD_FILES_EXE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${CLOUD_FILES_EXE}\""`
+			nsExec::Exec /TIMEOUT=120000 `"$SYSDIR\cmd.exe" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${CLOUD_FILES_EXE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${CLOUD_FILES_EXE}\""`
 		${EndIf}
 		Pop $R0
+		${If} $R0 == "timeout"
+			${If} $IsPowerShellAvailable == 0
+				StrCpy $IsPowerShellAvailable 2
+				${Continue}
+			${EndIf}
+			StrCpy $R0 0
+			${ExitDo}
+		${EndIf}
 		${If} $R0 != 0
 		${OrIf} $R1 >= 10
 			${ExitDo}
@@ -168,6 +179,10 @@
 			${Else}
 				DetailPrint "Filen in File Explorer: the clean-up of every Windows user did not finish ($1); this Windows user's sync roots are unregistered alone"
 			${EndIf}
+		${ElseIf} $IsPowerShellAvailable == 2
+		${AndIf} $installMode == "all"
+		${AndIf} ${UAC_IsAdmin}
+			DetailPrint "Filen in File Explorer: PowerShell timed out (WMI not answering); other Windows users' sync roots stay registered and this Windows user's are unregistered alone"
 		${EndIf}
 
 		; Every profile was looked at, this user's included, when the script finished.

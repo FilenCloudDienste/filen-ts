@@ -89,6 +89,10 @@ patchedDependencies:
   # Passes cache_ram_mib and the context-checkpoint params to the self-built wasm (filen-web
   # scripts/wllama), capping a prompt cache that outgrew the heap. Drop once a wllama release exposes them.
   '@wllama/wllama@3.8.1': patches/@wllama__wllama@3.8.1.patch
+  # Windows installer: the app-running check's PowerShell and tasklist calls end after 2 minutes without output; a
+  # PowerShell find that timed out is tried once by tasklist, then counts as running (an unbounded call could hold a
+  # silent update forever). Re-author on every bump.
+  app-builder-lib@26.18.1: patches/app-builder-lib@26.18.1.patch
   # The DXF viewer builds untrusted drawings, so the patched scene charges work where it allocates: what an entity
   # generates (arc and bulge segments, spline samples, glyph shapes and laid-out glyphs, earcut input) is metered
   # against `maxEntityWork` before it is made, and what it writes (vertices, indices at half a vertex), each entity

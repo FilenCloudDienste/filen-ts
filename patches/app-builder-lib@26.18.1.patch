@@ -1,0 +1,72 @@
+diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+index 7d08e55f5ddf70e51ebd965803d001561bca6d71..46c40152f8064176ca82410b69cfc7e3426f4ce8 100644
+--- a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
++++ b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+@@ -45,12 +45,12 @@
+ !macro IS_POWERSHELL_AVAILABLE
+   Var /GLOBAL IsPowerShellAvailable ; 0 = available, 1 = not available
+   # Try running PowerShell with a simple command to check if it's available
+-  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"`
++  nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"`
+   Pop $0  # Return code (0 = success, other = error)
+ 
+   ${if} $0 == 0
+     # PowerShell is available, check if it's not blocked by policies
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-ExecutionPolicy -Scope Process) -eq 'Restricted') { exit 1 } else { exit 0 }"`
++    nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-ExecutionPolicy -Scope Process) -eq 'Restricted') { exit 1 } else { exit 0 }"`
+     Pop $0
+   ${endIf}
+ 
+@@ -62,20 +62,31 @@
+ !macroend
+ 
+ !macro FIND_PROCESS _FILE _RETURN
++  # Each call ends after 2 minutes without output (nsExec ends its direct child only). A PowerShell check that timed out
++  # (a stuck WMI query) moves this run to tasklist and taskkill ($IsPowerShellAvailable 2) and is tried once that way;
++  # one that timed out there too counts as running, so the kill and retry path ends in "cannot be closed" (at most about
++  # 18 minutes after the PowerShell check) and never overwrites a running app.
+   ${if} $IsPowerShellAvailable == 0
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
++    nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
+     Pop ${_RETURN}
+-  ${else}
++    ${if} ${_RETURN} == "timeout"
++      StrCpy $IsPowerShellAvailable 2
++    ${endIf}
++  ${endIf}
++  ${if} $IsPowerShellAvailable != 0
+     !ifdef INSTALL_MODE_PER_ALL_USERS
+       # exact match via findstr anchored to the start of each CSV line
+-      nsExec::Exec `"$CmdPath" /C tasklist /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
++      nsExec::Exec /TIMEOUT=120000 `"$CmdPath" /C tasklist /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
+       Pop ${_RETURN}
+     !else
+       # find process owned by current user — anchored exact match
+-      nsExec::Exec `"$CmdPath" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
++      nsExec::Exec /TIMEOUT=120000 `"$CmdPath" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
+       Pop ${_RETURN}
+     !endif
+   ${endIf}
++  ${if} ${_RETURN} == "timeout"
++    StrCpy ${_RETURN} 0
++  ${endIf}
+ !macroend
+ 
+ !macro KILL_PROCESS _FILE _FORCE
+@@ -91,12 +102,13 @@
+   ${endIf}
+ 
+   ${if} $IsPowerShellAvailable == 0
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $$_.ProcessId $0 }"`
++    nsExec::Exec /TIMEOUT=120000 `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $$_.ProcessId $0 }"`
+   ${else}
+     !ifdef INSTALL_MODE_PER_ALL_USERS
+-      nsExec::Exec `taskkill /IM "${_FILE}" /FI "PID ne $pid"`
++      # Never /F, even on the force pass (also after FIND_PROCESS moved the run here): a process it leaves ends in "cannot be closed".
++      nsExec::Exec /TIMEOUT=120000 `taskkill /IM "${_FILE}" /FI "PID ne $pid"`
+     !else
+-      nsExec::Exec `"$CmdPath" /C taskkill $0 /IM "${_FILE}" /FI "PID ne $pid" /FI "USERNAME eq %USERNAME%"`
++      nsExec::Exec /TIMEOUT=120000 `"$CmdPath" /C taskkill $0 /IM "${_FILE}" /FI "PID ne $pid" /FI "USERNAME eq %USERNAME%"`
+     !endif
+   ${endIf}
+   Pop $0
