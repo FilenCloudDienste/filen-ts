@@ -8,7 +8,6 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
-import { type } from "arktype"
 import { hashFile } from "../feed.ts"
 import { pipeHost, PsHosts } from "./psHost.ts"
 
@@ -764,16 +763,32 @@ export async function processTable(): Promise<string> {
 }
 
 // A Windows process for processTree: start in UTC (ISO 8601; null for the idle process), CPU as kernel plus user seconds.
-const processRowsSchema = type({
-	pid: "number",
-	ppid: "number",
-	created: "string | null",
-	cpu: "number",
-	name: "string",
-	cmd: "string"
-}).array()
+export interface ProcessRow {
+	pid: number
+	ppid: number
+	created: string | null
+	cpu: number
+	name: string
+	cmd: string
+}
 
-export type ProcessRow = (typeof processRowsSchema.infer)[number]
+// By hand, not arktype: the lanes that install nothing (rpm, the plain dmg) load this file too.
+function isProcessRow(value: unknown): value is ProcessRow {
+	if (typeof value !== "object" || value === null) {
+		return false
+	}
+
+	const row = value as Record<string, unknown>
+
+	return (
+		typeof row["pid"] === "number" &&
+		typeof row["ppid"] === "number" &&
+		(typeof row["created"] === "string" || row["created"] === null) &&
+		typeof row["cpu"] === "number" &&
+		typeof row["name"] === "string" &&
+		typeof row["cmd"] === "string"
+	)
+}
 
 // A process processTree starts from: its pid and, when known, its start as processRows gives it.
 export interface TreeRoot {
@@ -805,9 +820,9 @@ export async function processRows(): Promise<ProcessRow[] | string> {
 	}
 
 	try {
-		const rows = processRowsSchema(JSON.parse(result.stdout))
+		const rows: unknown = JSON.parse(result.stdout)
 
-		return rows instanceof type.errors ? `the process rows: ${rows.summary}` : rows
+		return Array.isArray(rows) && rows.every(isProcessRow) ? rows : "the process rows: not a list of processes"
 	} catch (error) {
 		return `the process rows: ${errorMessage(error)}`
 	}

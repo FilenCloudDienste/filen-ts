@@ -15,7 +15,7 @@ const STATIC = /^[ \t]*(?:import|export)(\s+type\b)?[^;"'`]*?\sfrom\s*"([^"]+)"/
 const BARE = /^[ \t]*import\s*"([^"]+)"/gm
 const DYNAMIC = /\bimport\(\s*"([^"]+)"\s*\)/g
 
-function specifiers(source: string): string[] {
+function specifiers(source: string, dynamic = true): string[] {
 	const found: string[] = []
 
 	for (const match of source.matchAll(STATIC)) {
@@ -24,7 +24,7 @@ function specifiers(source: string): string[] {
 		}
 	}
 
-	for (const pattern of [BARE, DYNAMIC]) {
+	for (const pattern of dynamic ? [BARE, DYNAMIC] : [BARE]) {
 		for (const match of source.matchAll(pattern)) {
 			if (match[1] !== undefined) {
 				found.push(match[1])
@@ -57,9 +57,12 @@ function resolve(from: string, spec: string): string | null {
 	return null
 }
 
-function walk(entries: string[]): { reached: Set<string>; problems: string[] } {
+// `dynamic` false follows static imports only, and `packages` then collects every package they load: what a module
+// reaches before any dynamic import() runs.
+function walk(entries: string[], dynamic = true): { reached: Set<string>; problems: string[]; packages: Set<string> } {
 	const reached = new Set<string>()
 	const problems: string[] = []
+	const packages = new Set<string>()
 	const queue = [...entries]
 
 	for (let file = queue.pop(); file !== undefined; file = queue.pop()) {
@@ -69,8 +72,12 @@ function walk(entries: string[]): { reached: Set<string>; problems: string[] } {
 
 		reached.add(file)
 
-		for (const spec of specifiers(readFileSync(file, "utf8"))) {
+		for (const spec of specifiers(readFileSync(file, "utf8"), dynamic)) {
 			const next = resolve(file, spec)
+
+			if (next === null && !spec.startsWith("node:")) {
+				packages.add(`${path.relative(DESKTOP, file)}: ${spec}`)
+			}
 
 			if (next !== null && !isFile(next)) {
 				problems.push(next)
@@ -80,7 +87,7 @@ function walk(entries: string[]): { reached: Set<string>; problems: string[] } {
 		}
 	}
 
-	return { reached, problems }
+	return { reached, problems, packages }
 }
 
 describe("e2e harness under plain Node", () => {
@@ -95,6 +102,15 @@ describe("e2e harness under plain Node", () => {
 		expect(problems).toEqual([])
 		expect(reached).toContain(path.join(ci, "e2e", "chains", "openInApp.ts"))
 		expect(reached).toContain(path.join(DESKTOP, "src", "shared", "tempLayout.ts"))
+	})
+
+	// The lanes that are neither deep nor a spike install no dependencies (desktop-e2e.yml), so e2e.ts and what it
+	// imports statically use Node's own modules alone; the chains that need packages come through import().
+	it("loads e2e.ts with no installed package", () => {
+		const { problems, packages } = walk([path.join(ci, "e2e.ts")], false)
+
+		expect(problems).toEqual([])
+		expect([...packages]).toEqual([])
 	})
 
 	it("flags an extensionless relative import, and skips a type-only one", () => {
