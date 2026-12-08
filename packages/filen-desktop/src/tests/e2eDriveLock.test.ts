@@ -25,6 +25,7 @@ import {
 	type PageWriteState,
 	pageWriteWait,
 	outputSince,
+	passFailedAt,
 	releaseStopped,
 	residualBackoff,
 	textLockLog
@@ -429,12 +430,35 @@ describe("e2e drive-write in N's log", () => {
 		const at = Date.parse("2026-11-03T12:57:12.000Z")
 		const output = [backoff("2026-11-03T12:56:59.000000Z", 8), backoff("2026-11-03T12:57:03.497000Z", 16)].join("\n")
 
-		expect(residualBackoff(output, at, 60_000)).toBe(7497)
-		expect(residualBackoff(output, at, 5000)).toBe(5000)
+		expect(residualBackoff(output, "2", at, 60_000)).toBe(7497)
+		expect(residualBackoff(output, "2", at, 5000)).toBe(5000)
+		// Another pair's backoff is not this one's.
+		expect(residualBackoff(output, "1", at, 60_000)).toBe(0)
+		expect(residualBackoff(output, "12", at, 60_000)).toBe(0)
 		// Logged after the moment: not yet a backoff then.
-		expect(residualBackoff(backoff("2026-11-03T12:57:13.000000Z", 32), at, 60_000)).toBe(0)
-		expect(residualBackoff(backoff("2026-11-03T12:50:00.000000Z", 32), at, 60_000)).toBe(0)
-		expect(residualBackoff("", at, 60_000)).toBe(0)
+		expect(residualBackoff(backoff("2026-11-03T12:57:13.000000Z", 32), "2", at, 60_000)).toBe(0)
+		expect(residualBackoff(backoff("2026-11-03T12:50:00.000000Z", 32), "2", at, 60_000)).toBe(0)
+		expect(residualBackoff("", "2", at, 60_000)).toBe(0)
+	})
+
+	it("finds a pair's first failed pass logged within a window", () => {
+		const from = Date.parse("2026-11-03T12:57:00.000Z")
+		const to = Date.parse("2026-11-03T12:58:00.000Z")
+		const failed = (at: string, pair: number) =>
+			`native: ${at}  WARN filen_sdk_rs::sync_engine::watch: sync pair ${String(pair)}: 1 consecutive failure(s); waiting 2s before the next pass`
+		const output = [
+			failed("2026-11-03T12:56:59.000000Z", 2),
+			failed("2026-11-03T12:57:20.000000Z", 1),
+			failed("2026-11-03T12:57:28.239000Z", 2),
+			failed("2026-11-03T12:57:40.000000Z", 2)
+		].join("\n")
+
+		expect(passFailedAt(output, "2", from, to)).toBe(Date.parse("2026-11-03T12:57:28.239Z"))
+		expect(passFailedAt(output, "1", from, to)).toBe(Date.parse("2026-11-03T12:57:20.000Z"))
+		// Another pair's id that starts with this one's, and a failure outside the window.
+		expect(passFailedAt(failed("2026-11-03T12:57:20.000000Z", 12), "1", from, to)).toBeNull()
+		expect(passFailedAt(failed("2026-11-03T12:58:01.000000Z", 1), "1", from, to)).toBeNull()
+		expect(passFailedAt("", "1", from, to)).toBeNull()
 	})
 
 	it("reads what a launch appended to the chain's output since a mark", () => {

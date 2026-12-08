@@ -7,7 +7,16 @@ import { errorMessage, fail, runBounded, waitFor } from "../../support.ts"
 import { desktop, unlockThroughScreen } from "../app.ts"
 import { type ConnectProxy, type Fault, startConnectProxy, type Tunnel } from "../connectProxy.ts"
 import { awaitCloud, hostWindow } from "../awaitCloud.ts"
-import { editTiming, fileLockLog, HEAVY_WAIT_MS, lockWaitNote, outputMark, outputSince, residualBackoff } from "../driveLock.ts"
+import {
+	editTiming,
+	fileLockLog,
+	HEAVY_WAIT_MS,
+	lockWaitNote,
+	outputMark,
+	outputSince,
+	passFailedAt,
+	residualBackoff
+} from "../driveLock.ts"
 import { nothingSeen, pairOf, sha256, sha256File, syncNow, waitPair, watchPairs, type PairWatch } from "../extraPair.ts"
 import { seededBytes } from "../fixtures.ts"
 import type { LaunchExtra } from "../launch.ts"
@@ -44,9 +53,11 @@ import { type Chain, firstPassesDone, type Moment, moment } from "./common.ts"
 //                      seeded files): retried, every seeded file on disk, no attention; F4 everything throttled to
 //                      256 KiB/s with an 8 MiB upload; F5 the gateway's first reply bytes held 20 s; F6 every ingest
 //                      tunnel reset for 60 s from N's first new one.
-//                      F1-F5 never offline, never error or attention, the file byte for byte; F6 offline, no attention,
-//                      back online within 60 s of the end of the outage, N at drive-write again within its leftover
-//                      pass backoff plus the lock's cap, and the file uploaded within 60 s of that
+//                      F1-F5 never offline, never error or attention, the file byte for byte; F6 a pass of the pair
+//                      failed during the outage (main.log: sdk-rs retries a pass's chunk requests for about 30 s, so the
+//                      pair reports offline only between passes, which sampling may miss), no error or attention, back online
+//                      within 60 s of the end of the outage, N at drive-write again within its leftover pass backoff
+//                      plus the lock's cap, and the file uploaded within 60 s of that
 // Every upload's window starts when N gets the account's drive-write, not when the file is written: every deep entry of
 // a run (and of an overlapping one) shares the lock and it has no queue, so N's wait for it can be a chain of other
 // clients' holds (each up to 90 s, PASS_LOCK_MAX_HOLD, or a lease another entry's lost network left for its 60 s TTL),
@@ -68,7 +79,8 @@ const EDIT_MS = 60_000
 const FAULT_MS = 3 * 60 * 1000
 const OUTAGE_MS = 60_000
 const RECOVER_MS = 60_000
-// The most of a pass backoff the engine may still have to sleep at F6's lift (sdk-rs doubles it from 2 s per failure).
+// The most of a pass backoff the engine may still have to sleep at F6's lift (sdk-rs doubles it from 2 s per failed pass,
+// each of which retries its chunk requests for about 30 s first).
 const BACKOFF_CAP_MS = 60_000
 // F3's seeded files: enough small ones that the pair root's `dir/download` reply is tens of KiB, far above any other
 // reply the SDK gets from the gateway (lock, messageIds, `v3/dir`, user and keys), so only that listing is reset.
@@ -466,7 +478,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 		)
 
 		await findings.check(
-			"P15 F6 every ingest tunnel reset for 60 s: offline, no attention; back online within 60 s, the file uploaded within 60 s of N's next drive-write",
+			"P15 F6 every ingest tunnel reset for 60 s: a pass fails, no error or attention; back online within 60 s, the file uploaded within 60 s of N's next drive-write",
 			async () => {
 				sampler.reset()
 
@@ -478,7 +490,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 					const mark = outputMark(chain.appOutput)
 					const armed = proxy.arm({ kind: "resetAll", host: INGEST })
 					const armedAt = Date.now()
-					let offline: string
+					let outageAt: number
 					let reached: string
 
 					try {
@@ -487,7 +499,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						// The outage starts when N first tries ingest: another client's hold of the account's drive-write keeps
 						// N's pass waiting for the lock (up to HEAVY_WAIT_MS) before any upload, and an idle tunnel's reset fails
 						// nothing.
-						const outageAt = await waitFor(
+						outageAt = await waitFor(
 							`a new ${INGEST} tunnel`,
 							HEAVY_WAIT_MS,
 							() => firstNewTunnel(proxy.tunnels(), INGEST, armedAt),
@@ -496,11 +508,6 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 						reached = `N reached ${INGEST} ${String(Math.round((outageAt - armedAt) / 1000))} s after the edit`
 
-						const went = await sampler.watch(Math.max(0, outageAt + OUTAGE_MS - Date.now()), sample =>
-							sample.phases.includes(`${pair.name}:offline`)
-						)
-
-						offline = went.hit === null ? "" : describeSample(went.hit)
 						// The outage lasts its whole minute either way: it is the fault.
 						await sleep(Math.max(0, outageAt + OUTAGE_MS - Date.now()))
 					} finally {
@@ -508,8 +515,16 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 					}
 
 					const lifted = Date.now()
-					// What the resets' pass backoff still had to run at the lift (the last one logged before it).
-					const backoff = residualBackoff(outputSince(chain.appOutput, mark), lifted, BACKOFF_CAP_MS)
+					const outage = outputSince(chain.appOutput, mark)
+					// The outage failed a pass of the pair: logged as its watch backs off, the pair named by its id.
+					const failedAt = passFailedAt(outage, pair.id, outageAt, lifted)
+					// What the pair's pass backoff still had to run at the lift (the last one logged before it).
+					const backoff = residualBackoff(outage, pair.id, lifted, BACKOFF_CAP_MS)
+
+					findings.info(
+						"P15 F6 a pair sampled offline during the outage",
+						watching.seen().offline ?? `none in a sample every ${seconds(0, POLL_MS)}`
+					)
 					const recovered = await sampler.watch(RECOVER_MS, sample => sample.offline === 0 && sample.errors === 0)
 					// N's next try after the lift: a drive-write grant. The outage fails the pass, which ends it and lets the lock
 					// go, so the retry takes the lock again; a hold of another client (a lease its lost network left included)
@@ -532,8 +547,8 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						fail("the fault never fired")
 					}
 
-					if (offline === "") {
-						fail(`${pair.name} not offline during the outage`)
+					if (failedAt === null) {
+						fail(`no failed pass of ${pair.name} (pair ${pair.id}) logged during the outage`)
 					}
 
 					if (recovered.hit === null) {
@@ -556,7 +571,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						fail(`${name} in the cloud differs from the local file`)
 					}
 
-					return `fired ${String(armed.fired)}x; ${reached}; offline (${offline}); back online ${seconds(lifted, recovered.hit.at)} after the lift; ${timing}; uploaded ${retried === null ? `${seconds(lifted, uploadedAt)} after the lift, before a grant was seen` : `${seconds(retried, uploadedAt)} after it`}; ${nothingSeen(seen, ["attention"])}`
+					return `fired ${String(armed.fired)}x; ${reached}; a pass failed ${seconds(outageAt, failedAt)} into the outage; back online ${seconds(lifted, recovered.hit.at)} after the lift; ${timing}; uploaded ${retried === null ? `${seconds(lifted, uploadedAt)} after the lift, before a grant was seen` : `${seconds(retried, uploadedAt)} after it`}; ${nothingSeen(seen, ["error", "attention"])}`
 				} finally {
 					// Idempotent: also ends the loop when a wait or a cloud call above throws.
 					await watching.stop()

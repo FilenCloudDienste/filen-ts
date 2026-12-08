@@ -237,8 +237,9 @@ const RELEASE_RETRYING = "Failed to release lock drive-write, retrying in "
 const RELEASE_STOPPED = new RegExp(
 	String.raw`${NATIVE_TIME}WARN \S+: (?:Failed to release lock drive-write(?!, retrying in )|Release of lock drive-write unanswered)`
 )
+// A pass that failed, as the pair's watch backs off before the next one: the pair's id (the desktop pair id) and the wait.
 const PASS_BACKOFF = new RegExp(
-	String.raw`${NATIVE_TIME}WARN \S+: sync pair \S+: \d+ consecutive failure\(s\); waiting (\d+)s before the next pass`
+	String.raw`${NATIVE_TIME}WARN \S+: sync pair (\S+): \d+ consecutive failure\(s\); waiting (\d+)s before the next pass`
 )
 // How close to an acquire's close a failed poll before it or its caller's failure after it lands.
 const FAILURE_WINDOW_MS = 50
@@ -561,14 +562,25 @@ export function planTiming(since: number, timeoutMs: number): GrantTiming {
 	return { since, untilGrantMs: timeoutMs, windowMs: timeoutMs, capMs: HEAVY_WAIT_MS, minMs: timeoutMs }
 }
 
-// How much of a pass backoff logged before `at` was still to run then (ms, 0 when none), at most `capMs`.
-export function residualBackoff(output: string, at: number, capMs: number): number {
+// How much of a pass backoff of pair `pairId` logged before `at` was still to run then (ms, 0 when none), at most `capMs`.
+export function residualBackoff(output: string, pairId: string, at: number, capMs: number): number {
 	const ends = matches(output, PASS_BACKOFF)
-		.map(match => ({ logged: Date.parse(match[1] ?? ""), ends: Date.parse(match[1] ?? "") + Number(match[2]) * 1000 }))
+		.filter(match => match[2] === pairId)
+		.map(match => ({ logged: Date.parse(match[1] ?? ""), ends: Date.parse(match[1] ?? "") + Number(match[3]) * 1000 }))
 		.filter(backoff => backoff.logged <= at)
 		.map(backoff => backoff.ends)
 
 	return Math.min(capMs, Math.max(0, ...ends.map(end => end - at)))
+}
+
+// When the first pass of pair `pairId` that failed within [from, to] was logged (epoch ms), or null.
+export function passFailedAt(output: string, pairId: string, from: number, to: number): number | null {
+	return (
+		matches(output, PASS_BACKOFF)
+			.filter(match => match[2] === pairId)
+			.map(match => Date.parse(match[1] ?? ""))
+			.find(at => at >= from && at <= to) ?? null
+	)
 }
 
 // How much earlier than its last confirmation plus the TTL the server may let a lease lapse (the two clocks, the
