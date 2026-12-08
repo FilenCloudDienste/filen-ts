@@ -48,6 +48,11 @@ const ALLOWED: readonly Allowed[] = [
 		reason: "negative window: a drop over the app starts a page upload at once, its row recorded before any lock wait"
 	},
 	{ file: "chains/dragOut.ts", call: "sleep(CLOUD_POLL_MS)", reason: "the same negative window, polled on the cloud alongside it" },
+	{
+		file: "chains/fileLockCheck.ts",
+		call: "sleep(PUSH_TENURE_MS)",
+		reason: "N's upload stands its confirm tenure before the cloud gets a newer version, an engine clock no log line shows"
+	},
 	{ file: "chains/keyring.ts", call: "setTimeout(resolve, SECOND_INSTANCE_MS)", reason: "the second instance's exit, or its bound" },
 	{
 		file: "chains/legacy.ts",

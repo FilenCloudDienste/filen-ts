@@ -1,7 +1,14 @@
 import { randomBytes } from "node:crypto"
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
-import type { DesktopSyncPlan, DesktopSyncPlanPage, DesktopSyncResult, DesktopSyncUnsyncable } from "@filen/shared/desktop"
+import { setTimeout as sleep } from "node:timers/promises"
+import type {
+	DesktopSyncPlan,
+	DesktopSyncPlanPage,
+	DesktopSyncResolvedConflicts,
+	DesktopSyncResult,
+	DesktopSyncUnsyncable
+} from "@filen/shared/desktop"
 import { errorMessage, fail } from "../../support.ts"
 import { desktop, desktopCall } from "../app.ts"
 import { awaitPair, describePair, pairOf, sha256, sha256File, syncNow, watchPairs } from "../extraPair.ts"
@@ -17,7 +24,8 @@ import { awaitN, json, type Moment, moment, ok, type Chain } from "./common.ts"
 //                and its failed passes shelve it (repeatedFailure in the plan's unsyncable list); after the unlock and
 //                the Issues tab's Retry it is replaced by the cloud's
 //   deleted      a locked synced file whose cloud copy is gone stays while locked; after the unlock the deletion applies
-//   left clean   the locked files gone on both sides and the pair without issues, whatever failed above
+//   left clean   the locked files gone on both sides and the pair without issues (a conflict left above resolved
+//                keeping the cloud's), whatever failed above
 // Information: what the engine reports for the locked paths and whether the sync status asked for attention
 // meanwhile. N runs as the chain started it; nothing signs in.
 
@@ -27,6 +35,9 @@ const SYNC_MS = 2 * 60 * 1000
 const LOCKED_PASSES_MS = 45_000
 // The failed passes after which the engine keeps a path out of its plans (sdk-rs MAX_PATH_FAILURES).
 const SHELVING_FAILURES = 3
+// How long N's upload must stand as the cloud's head before a newer version on top of it is a later edit, not a
+// concurrent one (sdk-rs CONFIRM_TENURE, 10 s from the cache's announcement of it), with a margin.
+const PUSH_TENURE_MS = 15_000
 // Every file the checks lock is named so.
 const LOCKED_PREFIX = "locked-"
 
@@ -174,6 +185,8 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 				const held = await lock(local(name))
 
 				writeFileSync(staged, newer)
+				// Sooner, N reads the newer copy as an edit concurrent with its own upload: a conflict.
+				await sleep(PUSH_TENURE_MS)
 				await cloud.uploadFile(staged, `${cloudDir}/${name}`)
 				// A few passes at the locked file, each asked for and waited on, at least as many as shelve it.
 				for (let passes = 0, until = Date.now() + LOCKED_PASSES_MS; passes < SHELVING_FAILURES || Date.now() < until; passes++) {
@@ -265,15 +278,45 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 				.filter(item => !item.isDir && item.path.startsWith(LOCKED_PREFIX))
 				.map(item => item.path)
 
+			const { conflicts } = (await pairOf(chain, pair.id)).issues
+			// The cloud's copy wins: the local one goes to the pair's bin, and both are removed below. Before the purge, as
+			// keepRemote needs the cloud's copy; its outcome is held, so the removals run whatever it was.
+			let resolved: DesktopSyncResolvedConflicts | null = null
+			let resolveError: string | null = null
+
+			if (conflicts > 0) {
+				try {
+					resolved = ok(
+						"resolveConflicts",
+						await desktop<DesktopSyncResult<DesktopSyncResolvedConflicts>>(
+							chain.page(),
+							`window.desktop.sync.resolveConflicts(${json(pair.id)}, "keepRemote", ${String(conflicts)})`
+						)
+					)
+				} catch (error) {
+					resolveError = errorMessage(error)
+				}
+			}
+
+			const resolveNote =
+				resolveError === null
+					? resolved === null
+						? ""
+						: `${String(resolved.resolved)} of ${String(conflicts)} conflict(s) resolved keeping the cloud's, ${String(resolved.failed)} failed`
+					: `resolving ${String(conflicts)} conflict(s) failed: ${resolveError}`
+
+			// A failed purge still removes the local copies, which the pair's next pass then trashes in the cloud.
+			try {
+				if (leftInCloud.length > 0) {
+					await cloud.purgeFiles(cloudDir, LOCKED_PREFIX)
+				}
+			} finally {
+				for (const name of left) {
+					rmSync(local(name), { force: true })
+				}
+			}
+
 			ok("retryAll", await desktop<DesktopSyncResult<null>>(chain.page(), `window.desktop.sync.retryAll(${json(pair.id)})`))
-
-			if (leftInCloud.length > 0) {
-				await cloud.purgeFiles(cloudDir, LOCKED_PREFIX)
-			}
-
-			for (const name of left) {
-				rmSync(local(name), { force: true })
-			}
 
 			const cleaned = moment(chain)
 
@@ -285,10 +328,16 @@ export async function runFileLockCheck(chain: Chain, options: FileLockOptions): 
 				cleaned,
 				`${pair.name} without issues`,
 				SYNC_MS,
-				found => found.phase === "idle" && found.issues.unsyncable === 0 && found.issues.failed === 0
-			)
+				found =>
+					found.phase === "idle" && found.issues.unsyncable === 0 && found.issues.failed === 0 && found.issues.conflicts === 0
+			).catch((error: unknown) => fail([resolveNote, errorMessage(error)].filter(part => part !== "").join("; ")))
+			const removed = `${String(new Set([...left, ...leftInCloud]).size)} locked-* files removed; ${describePair(clean)}`
 
-			return `${String(new Set([...left, ...leftInCloud]).size)} locked-* files removed; ${describePair(clean)}`
+			if (resolveError !== null) {
+				fail(`${resolveNote}; ${removed}`)
+			}
+
+			return resolveNote === "" ? removed : `${resolveNote}; ${removed}`
 		})
 	}
 }
