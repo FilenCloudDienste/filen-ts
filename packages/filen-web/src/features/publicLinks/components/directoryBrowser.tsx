@@ -434,7 +434,7 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 	// Fills the page's main and no more, the list scrolling its rows; with no min-h-0 it stays its content's height
 	// where the page has less room than the list's floor, and main scrolls instead.
 	return (
-		<div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-4 pt-4 pb-3 sm:px-6 sm:pt-6">
+		<div className="flex w-full flex-1 flex-col gap-3 px-4 pt-4 pb-3 sm:px-6 sm:pt-6">
 			<div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
 				{/* The title, its trail and its summary keep the selection on a click, as the trail's crumbs always have. */}
 				<div
