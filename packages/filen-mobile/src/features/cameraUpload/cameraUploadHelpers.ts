@@ -111,54 +111,77 @@ function applyCollisionSuffix({ path, name, suffix, compress }: { path: string; 
 	return `${parentDir === "/" ? "" : parentDir}/${basename}${suffix}${ext}`.toLowerCase().trim()
 }
 
-/**
- * Walks the collision iterations from an OCCUPIED `path` until a free tree slot is found. listLocal
- * and listRemote both resolve through here so one physical asset lands on the same key on both
- * sides. `name` is the raw asset name (dedupTreeKey is applied here); `sortSec` is the
- * seconds-floored effectiveCreationTimestamp that forms the collision identity. Returns the slot
- * and the suffix it carries (#B2: the upload bakes it into the filename), or null when the
- * iterations are exhausted or the path is degenerate.
- */
-export function resolveCollisionSlot({
-	tree,
-	path,
-	name,
-	sortSec,
-	compress,
-	convertHeic
-}: {
-	tree: Record<string, unknown>
+type CollisionSlotParams = {
 	path: string
 	name: string
 	sortSec: number
 	compress: boolean
 	convertHeic?: boolean
-}): { path: string; suffix: string } | null {
+}
+
+/**
+ * Every tree slot an asset may occupy, in resolution order: the base `path` (suffix ""), then one
+ * slot per collision iteration. Lazy, so a resolution that stops at the first free slot never pays
+ * for the later ones. `name` is the raw asset name (dedupTreeKey is applied here); `sortSec` is the
+ * seconds-floored effectiveCreationTimestamp that forms the collision identity. Ends early when the
+ * iterations are exhausted or the path is degenerate.
+ */
+export function* collisionSlots({
+	path,
+	name,
+	sortSec,
+	compress,
+	convertHeic
+}: CollisionSlotParams): Generator<{ path: string; suffix: string }> {
 	const asset = {
 		name: dedupTreeKey({ path: name, compress, convertHeic }),
 		contentHash: String(sortSec)
 	}
 	let slot = path
-	let suffix = ""
 
-	for (let iteration = 0; tree[slot]; iteration++) {
-		const nextSuffix = collisionNameSuffix({ iteration, asset })
+	yield { path: slot, suffix: "" }
 
-		if (nextSuffix === null) {
-			return null
+	for (let iteration = 0; ; iteration++) {
+		const suffix = collisionNameSuffix({ iteration, asset })
+
+		if (suffix === null) {
+			return
 		}
 
-		const nextSlot = applyCollisionSuffix({ path: slot, name: asset.name, suffix: nextSuffix, compress })
+		const nextSlot = applyCollisionSuffix({ path: slot, name: asset.name, suffix, compress })
 
 		if (nextSlot === null) {
-			return null
+			return
 		}
 
 		slot = nextSlot
-		suffix = nextSuffix
+
+		yield { path: slot, suffix }
+	}
+}
+
+/**
+ * The first slot of `collisionSlots` that is not taken. listLocal and listRemote both resolve
+ * through here so one physical asset lands on the same key on both sides. `isTaken` defaults to
+ * occupancy of `tree`; listLocal also counts slots held for other assets (see listLocal). Returns the
+ * slot and the suffix it carries (#B2: the upload bakes it into the filename), or null when the
+ * iterations are exhausted or the path is degenerate.
+ */
+export function resolveCollisionSlot({
+	tree,
+	isTaken = slot => Boolean(tree[slot]),
+	...params
+}: CollisionSlotParams & {
+	tree: Record<string, unknown>
+	isTaken?: (slot: string) => boolean
+}): { path: string; suffix: string } | null {
+	for (const slot of collisionSlots(params)) {
+		if (!isTaken(slot.path)) {
+			return slot
+		}
 	}
 
-	return { path: slot, suffix }
+	return null
 }
 
 // Strip characters that would split a folder name into multiple path segments
@@ -306,7 +329,9 @@ export const CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY = "cameraUploadReup
 // Toggle the "after activation" camera-upload setting while keeping
 // `activationTimestamp` consistent. Enabling stamps `now` so `listLocal`'s
 // `gte(CREATION_TIME, activationTimestamp)` filter only matches assets created
-// from this moment on; disabling resets it to 0 so the filter is inert.
+// from this moment on (on Android plus, by modification time, assets without a
+// creation time, which MediaStore leaves NULL for media without an EXIF capture
+// date); disabling resets it to 0 so the filters are inert.
 // `now` is injected (rather than calling Date.now() here) so the transform
 // stays pure and deterministically testable.
 export function applyAfterActivationToggle<T extends { afterActivation: boolean; activationTimestamp: number }>({

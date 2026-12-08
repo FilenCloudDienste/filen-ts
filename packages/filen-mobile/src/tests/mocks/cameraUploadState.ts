@@ -44,6 +44,19 @@ export default {
 
 		return found
 	},
+	getHashManyChecked: async (keys: string[]) => {
+		const entries = new Map<string, unknown>()
+
+		for (const key of keys) {
+			const value = hashes.get(key)
+
+			if (value !== undefined) {
+				entries.set(key, value)
+			}
+		}
+
+		return { entries, failed: false }
+	},
 	getHash: async (key: string) => hashes.get(key),
 	hashKeys: () => [...hashes.keys()],
 	setHash: async (key: string, entry: unknown) => {

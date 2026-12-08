@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, beforeAll, afterEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, beforeAll, afterEach, type MockInstance } from "vitest"
 
 // @ts-expect-error __DEV__ is a React Native global
 globalThis.__DEV__ = true
@@ -115,8 +115,8 @@ import cameraUpload, {
 } from "@/features/cameraUpload/cameraUpload"
 import { listCameraUploadRemote, remoteListingPosition } from "@/features/cameraUpload/remoteListing"
 import { InFlight } from "@filen/shared"
-import { AppState } from "react-native"
-import { CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY } from "@/features/cameraUpload/cameraUploadHelpers"
+import { AppState, Platform } from "react-native"
+import { CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY, collisionSlots } from "@/features/cameraUpload/cameraUploadHelpers"
 import secureStore from "@/lib/secureStore"
 import { CONVERT_HEIC_TO_JPG_ENABLED_SECURE_STORE_KEY } from "@/lib/imageConversion"
 import NetInfo from "@react-native-community/netinfo"
@@ -127,7 +127,7 @@ import { getPermissionsAsync } from "expo-media-library/legacy"
 import auth from "@/lib/auth"
 import transfers from "@/features/transfers/transfers"
 import { unwrapFileMeta } from "@/lib/sdkUnwrap"
-import { ml, MediaType, AssetUriVersion } from "@/tests/mocks/expoMediaLibrary"
+import { ml, MediaType, AssetUriVersion, AssetField, Query } from "@/tests/mocks/expoMediaLibrary"
 import { mockParseName } from "@/tests/mocks/sdkName"
 import {
 	mockSetSyncing,
@@ -6270,5 +6270,871 @@ describe("sync flow with SDK-rejected names", () => {
 
 		expect(createDir).toHaveBeenCalledWith(expect.anything(), "2024： Japan", expect.anything())
 		expect(transfers.upload).toHaveBeenCalledWith(expect.objectContaining({ name: "photo.jpg" }))
+	})
+})
+
+// ─── afterActivation: media without a creation time ──────────────────────────
+// Android leaves DATE_TAKEN NULL for media without an EXIF capture date; the mock's gte treats a
+// null like SQL does (never matches), so only the modification-time query can list such assets.
+
+describe("afterActivation with undated media", () => {
+	const ACTIVATION = 5000
+
+	type Spec = { id: string; filename: string; creationTime: number | null; modificationTime: number | null }
+
+	function setupAssets(assets: Spec[]) {
+		ml.addAlbum({ id: "album-1", title: "Camera Roll", assetIds: assets.map(a => a.id) })
+
+		for (const asset of assets) {
+			ml.addAsset({
+				id: asset.id,
+				filename: asset.filename,
+				uri: `file:///media/${asset.id}`,
+				mediaType: MediaType.IMAGE,
+				creationTime: asset.creationTime,
+				modificationTime: asset.modificationTime
+			})
+			fs.set(`file:///media/${asset.id}`, new Uint8Array([1, 2, 3]))
+		}
+	}
+
+	function useConfig(afterActivation: boolean) {
+		vi.mocked(secureStore.get).mockResolvedValue({
+			...ENABLED_CONFIG,
+			afterActivation,
+			activationTimestamp: afterActivation ? ACTIVATION : 0
+		} as any)
+	}
+
+	function uploadedNames(): string[] {
+		return vi
+			.mocked(transfers.upload)
+			.mock.calls.map(call => (call[0] as { name: string }).name)
+			.sort()
+	}
+
+	const MIXED: Spec[] = [
+		{ id: "dated-old", filename: "dated-old.jpg", creationTime: 1000, modificationTime: 2000 },
+		{ id: "dated-new", filename: "dated-new.jpg", creationTime: 10000, modificationTime: 10000 },
+		{ id: "undated-new", filename: "undated-new.jpg", creationTime: null, modificationTime: 10000 },
+		{ id: "undated-old", filename: "undated-old.jpg", creationTime: null, modificationTime: 1000 },
+		{ id: "no-dates", filename: "no-dates.jpg", creationTime: null, modificationTime: null }
+	]
+
+	const originalOS = Platform.OS
+	let gteSpy: MockInstance<Query["gte"]>
+
+	beforeEach(() => {
+		gteSpy = vi.spyOn(Query.prototype, "gte")
+	})
+
+	afterEach(() => {
+		Platform.OS = originalOS
+		vi.restoreAllMocks()
+	})
+
+	function gteFields(): unknown[] {
+		return gteSpy.mock.calls.map(call => call[0])
+	}
+
+	// Ids every metadata query returned, so a "not uploaded" assertion can prove the asset was listed.
+	async function listedIds(spy: MockInstance<Query["exeForMetadata"]>): Promise<string[]> {
+		const rows = await Promise.all(spy.mock.results.map(result => result.value as ReturnType<Query["exeForMetadata"]>))
+
+		return rows.flat().map(row => row.id)
+	}
+
+	it("android: uploads an asset without a creation time modified at or after activation", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: ACTIVATION }])
+
+		await cameraUpload.sync()
+
+		expect(uploadedNames()).toEqual(["IMG-WA0001.jpg"])
+		expect(transfers.upload).toHaveBeenCalledWith(expect.objectContaining({ created: ACTIVATION, modified: ACTIVATION }))
+	})
+
+	it("android: excludes an asset without a creation time modified before activation", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: ACTIVATION - 1 }])
+
+		await cameraUpload.sync()
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+	})
+
+	it("android: excludes an asset with neither a creation nor a modification time", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: null }])
+
+		await cameraUpload.sync()
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+	})
+
+	it("android: with afterActivation on, runs both date queries and uploads dated and undated new assets", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets(MIXED)
+
+		await cameraUpload.sync()
+
+		expect(gteFields()).toEqual([AssetField.MODIFICATION_TIME, AssetField.CREATION_TIME])
+		expect(uploadedNames()).toEqual(["dated-new.jpg", "undated-new.jpg"])
+	})
+
+	it("ios: runs no second query", async () => {
+		Platform.OS = "ios"
+		useConfig(true)
+		setupAssets(MIXED)
+
+		await cameraUpload.sync()
+
+		expect(gteFields()).toEqual([AssetField.CREATION_TIME])
+	})
+
+	it("afterActivation off: runs no date query on either platform", async () => {
+		for (const os of ["android", "ios"] as const) {
+			Platform.OS = os
+			useConfig(false)
+			setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: ACTIVATION }])
+
+			await cameraUpload.sync()
+
+			resetSyncInterval()
+		}
+
+		expect(gteSpy).not.toHaveBeenCalled()
+	})
+
+	it("android: an asset returned by both queries uploads once", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: 10000 }])
+
+		const row = {
+			id: "u1",
+			filename: "IMG-WA0001.jpg",
+			mediaType: MediaType.IMAGE,
+			width: 1,
+			height: 1,
+			duration: null,
+			creationTime: null,
+			modificationTime: 10000,
+			isFavorite: false
+		}
+
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(async () => [{ ...row }])
+
+		await cameraUpload.sync()
+
+		expect(uploadedNames()).toEqual(["IMG-WA0001.jpg"])
+	})
+
+	it("android: an undated asset already in the shield is not uploaded across two passes", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: 10000 }])
+
+		cameraUploadState.hashes.set("u1", {
+			md5: "mock-md5",
+			verifiedModificationTime: 10000
+		})
+
+		const metadataSpy = vi.spyOn(Query.prototype, "exeForMetadata")
+
+		await cameraUpload.sync()
+		resetSyncInterval()
+		await cameraUpload.sync()
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+		expect(await listedIds(metadataSpy)).toContain("u1")
+	})
+
+	it("android: an undated asset already in the destination tree is not uploaded across two passes", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: 10000 }])
+
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				listDirRecursiveWithPaths: vi.fn(async () => ({
+					files: [{ path: "/Camera Roll/IMG-WA0001.jpg", file: { uuid: "remote-1" } }]
+				})),
+				createDir: vi.fn(async () => ({ uuid: "dir" })),
+				getDirOptional: vi.fn(async () => ({ uuid: "remote-uuid", parent: { tag: "Uuid", inner: ["root-uuid"] } }))
+			}
+		} as any)
+		vi.mocked(unwrapFileMeta).mockReturnValue({
+			meta: { name: "IMG-WA0001.jpg", created: 10000n, modified: 10000n, size: 3n }
+		} as any)
+
+		const metadataSpy = vi.spyOn(Query.prototype, "exeForMetadata")
+
+		await cameraUpload.sync()
+		resetSyncInterval()
+		await cameraUpload.sync()
+
+		expect(transfers.upload).not.toHaveBeenCalled()
+		expect(await listedIds(metadataSpy)).toContain("u1")
+	})
+
+	it("android: an undated asset uploaded once is not uploaded on the next pass", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets([{ id: "u1", filename: "IMG-WA0001.jpg", creationTime: null, modificationTime: 10000 }])
+
+		await cameraUpload.sync()
+
+		expect(transfers.upload).toHaveBeenCalledTimes(1)
+
+		resetSyncInterval()
+		await cameraUpload.sync()
+
+		expect(transfers.upload).toHaveBeenCalledTimes(1)
+	})
+
+	it("android: a failed modification-time query keeps the dated assets and surfaces an error", async () => {
+		Platform.OS = "android"
+		useConfig(true)
+		setupAssets(MIXED)
+
+		// An entry for an asset absent from the listing: a clean listing would prune it, a degraded one must not.
+		cameraUploadState.hashes.set("gone", {
+			md5: "gone-md5",
+			verifiedModificationTime: 1,
+			paths: ["/camera roll/gone.jpg"]
+		})
+
+		const original = Query.prototype.exeForMetadata
+		let call = 0
+
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(function (this: Query) {
+			call++
+
+			// The modification-time query is issued first.
+			return call === 1 ? Promise.reject(new Error("query failed")) : original.call(this)
+		})
+
+		await cameraUpload.sync()
+
+		expect(uploadedNames()).toEqual(["dated-new.jpg"])
+		expect(mockAddError).toHaveBeenCalledTimes(1)
+		expect(cameraUploadState.hashes.has("gone")).toBe(true)
+	})
+
+	// A same-named asset joining a collision group late (here: an undated one the second query now
+	// lists) must not displace the asset already uploaded at the base slot.
+	describe("sticky collision slots", () => {
+		// D: dated, already uploaded to the base slot. U: undated, older by its effective time, so plain
+		// sort order would hand it the base slot.
+		function setupDisplacement({ compress, newcomers }: { compress: boolean; newcomers: Spec[] }) {
+			Platform.OS = "android"
+			vi.mocked(secureStore.get).mockResolvedValue({
+				...ENABLED_CONFIG,
+				afterActivation: true,
+				activationTimestamp: ACTIVATION,
+				compress
+			} as any)
+
+			setupAssets([{ id: "d", filename: "image.jpg", creationTime: 30000, modificationTime: 30000 }, ...newcomers])
+
+			cameraUploadState.hashes.set("d", {
+				md5: "mock-md5",
+				verifiedModificationTime: 30000,
+				paths: [compress ? "/camera roll/image" : "/camera roll/image.jpg"]
+			})
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(async () => ({
+						files: [{ path: "/Camera Roll/image.jpg", file: { uuid: "remote-d" } }]
+					})),
+					createDir: vi.fn(async () => ({ uuid: "dir" })),
+					getDirOptional: vi.fn(async () => ({ uuid: "remote-uuid", parent: { tag: "Uuid", inner: ["root-uuid"] } }))
+				}
+			} as any)
+
+			// D's remote copy: its own content, which matches no local re-encode.
+			vi.mocked(unwrapFileMeta).mockReturnValue({
+				meta: {
+					name: "image.jpg",
+					created: 30000n,
+					modified: 30000n,
+					size: 3n,
+					hash: blake3BytesForContent("d-as-uploaded")
+				}
+			} as any)
+		}
+
+		const U: Spec = { id: "u", filename: "image.jpg", creationTime: null, modificationTime: 10000 }
+
+		for (const compress of [true, false]) {
+			it(`keeps the uploaded asset at its slot and uploads the newcomer once to a suffixed slot (compress ${compress ? "on" : "off"})`, async () => {
+				setupDisplacement({ compress, newcomers: [U] })
+
+				await cameraUpload.sync()
+
+				const names = uploadedNames()
+
+				expect(names).toHaveLength(1)
+				expect(names[0]).toMatch(/^image_10\.jpg$/)
+				expect(cameraUploadState.hashes.get("d")).toMatchObject({
+					paths: [compress ? "/camera roll/image" : "/camera roll/image.jpg"]
+				})
+			})
+		}
+
+		it("uploads nothing on a second pass with no changes", async () => {
+			setupDisplacement({ compress: true, newcomers: [U] })
+
+			await cameraUpload.sync()
+			resetSyncInterval()
+			await cameraUpload.sync()
+
+			expect(uploadedNames()).toEqual(["image_10.jpg"])
+		})
+
+		it("gives two newcomers and one recorded asset stable, distinct slots", async () => {
+			setupDisplacement({
+				compress: false,
+				newcomers: [U, { id: "v", filename: "image.jpg", creationTime: 20000, modificationTime: 20000 }]
+			})
+
+			await cameraUpload.sync()
+
+			expect(uploadedNames()).toEqual(["image_10.jpg", "image_20.jpg"])
+
+			resetSyncInterval()
+			await cameraUpload.sync()
+
+			expect(transfers.upload).toHaveBeenCalledTimes(2)
+			expect(cameraUploadState.hashes.get("d")).toMatchObject({ paths: ["/camera roll/image.jpg"] })
+			expect(cameraUploadState.hashes.get("u")).toMatchObject({ paths: ["/camera roll/image_10.jpg"] })
+			expect(cameraUploadState.hashes.get("v")).toMatchObject({ paths: ["/camera roll/image_20.jpg"] })
+		})
+	})
+
+	it("unchanged behaviour: afterActivation off uploads the whole mixed library on both platforms", async () => {
+		const results: Record<string, { gte: unknown[]; uploads: string[] }> = {}
+
+		for (const os of ["android", "ios"] as const) {
+			Platform.OS = os
+			ml.clear()
+			fs.clear()
+			cameraUploadState.hashes.clear()
+			vi.mocked(transfers.upload).mockClear()
+			gteSpy.mockClear()
+			useConfig(false)
+			setupAssets(MIXED)
+
+			await cameraUpload.sync()
+
+			resetSyncInterval()
+
+			results[os] = { gte: gteFields(), uploads: uploadedNames() }
+		}
+
+		const whole = {
+			gte: [],
+			uploads: ["dated-new.jpg", "dated-old.jpg", "no-dates.jpg", "undated-new.jpg", "undated-old.jpg"]
+		}
+
+		expect(results).toEqual({ android: whole, ios: whole })
+	})
+
+	it("unchanged behaviour: ios with afterActivation on uploads only dated assets after activation", async () => {
+		Platform.OS = "ios"
+		useConfig(true)
+		setupAssets(MIXED)
+
+		await cameraUpload.sync()
+
+		expect({ gte: gteFields(), uploads: uploadedNames() }).toEqual({
+			gte: [AssetField.CREATION_TIME],
+			uploads: ["dated-new.jpg"]
+		})
+	})
+})
+
+// ─── Collision-slot ownership ────────────────────────────────────────────────
+
+describe("collision-slot ownership", () => {
+	type Asset = { id: string; filename: string; created: number; modified?: number }
+	// hash: omitted = a hash of content no local asset has; null = no hash recorded (pre-BLAKE3 upload).
+	type Remote = { path: string; uuid: string; created: number; modified: number; hash?: ArrayBuffer | null }
+
+	function addAlbum(id: string, title: string, assets: Asset[]) {
+		ml.addAlbum({ id, title, assetIds: assets.map(asset => asset.id) })
+
+		for (const asset of assets) {
+			ml.addAsset({
+				id: asset.id,
+				filename: asset.filename,
+				uri: `file:///media/${asset.id}`,
+				mediaType: MediaType.IMAGE,
+				creationTime: asset.created,
+				modificationTime: asset.modified ?? asset.created
+			})
+			fs.set(`file:///media/${asset.id}`, new Uint8Array([1, 2, 3]))
+		}
+	}
+
+	function useConfig(overrides: Partial<Config>) {
+		vi.mocked(secureStore.get).mockResolvedValue({ ...ENABLED_CONFIG, ...overrides } as any)
+	}
+
+	function setupRemote(files: Remote[]) {
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				listDirRecursiveWithPaths: vi.fn(async () => ({
+					files: files.map(file => ({ path: file.path, file: { uuid: file.uuid } }))
+				})),
+				createDir: vi.fn(async () => ({ uuid: "dir" })),
+				getDirOptional: vi.fn(async () => ({ uuid: "remote-uuid", parent: { tag: "Uuid", inner: ["root-uuid"] } }))
+			}
+		} as any)
+
+		const byUuid = new Map(files.map(file => [file.uuid, file]))
+
+		vi.mocked(unwrapFileMeta).mockImplementation((file: any) => {
+			const remote = byUuid.get(file?.uuid)
+
+			return {
+				meta: remote
+					? {
+							name: remote.path.slice(remote.path.lastIndexOf("/") + 1),
+							created: BigInt(remote.created),
+							modified: BigInt(remote.modified),
+							size: 3n,
+							hash: remote.hash === undefined ? blake3BytesForContent(`remote-${remote.uuid}`) : (remote.hash ?? undefined)
+						}
+					: null
+			} as any
+		})
+	}
+
+	function uploads(): { name: string; created: unknown }[] {
+		return vi.mocked(transfers.upload).mock.calls.map(call => {
+			const params = call[0] as { name: string; created: unknown }
+
+			return { name: params.name, created: params.created }
+		})
+	}
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	for (const background of [false, true]) {
+		it(`a survivor whose partner was deleted locally is not uploaded over the partner's backup (compress on, ${background ? "background" : "foreground"})`, async () => {
+			// Uploaded earlier as a pair: p at the base slot, s at its suffixed slot. p is gone from the
+			// device; s was touched since (newer mtime), so it is re-examined.
+			useConfig({ compress: true })
+			addAlbum("album-1", "Camera Roll", [{ id: "s", filename: "image.jpg", created: 20000, modified: 30000 }])
+			setupRemote([
+				{ path: "/Camera Roll/image.jpg", uuid: "remote-p", created: 10000, modified: 10000 },
+				{ path: "/Camera Roll/image_20.jpg", uuid: "remote-s", created: 20000, modified: 20000 }
+			])
+
+			cameraUploadState.hashes.set("s", {
+				md5: "mock-md5",
+				verifiedModificationTime: 20000,
+				paths: ["/camera roll/image_20"]
+			})
+
+			await cameraUpload.sync({ background })
+
+			expect(uploads()).toEqual([])
+		})
+	}
+
+	it("a survivor whose own slot was deleted from the destination stays deleted, like any asset (mirror off)", async () => {
+		useConfig({ compress: false })
+		addAlbum("album-1", "Camera Roll", [{ id: "s", filename: "image.jpg", created: 20000, modified: 30000 }])
+		// Only the partner's file is left; the user deleted s's copy remotely.
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-p", created: 10000, modified: 10000 }])
+
+		cameraUploadState.hashes.set("s", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image_20.jpg"]
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads()).toEqual([])
+	})
+
+	it("an edited survivor uploads to its own slot, never over the partner's backup", async () => {
+		useConfig({ compress: false })
+		addAlbum("album-1", "Camera Roll", [{ id: "s", filename: "image.jpg", created: 20000, modified: 30000 }])
+		setupRemote([
+			{ path: "/Camera Roll/image.jpg", uuid: "remote-p", created: 10000, modified: 10000 },
+			{ path: "/Camera Roll/image_20.jpg", uuid: "remote-s", created: 20000, modified: 20000 }
+		])
+
+		cameraUploadState.hashes.set("s", {
+			md5: "older-content",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image_20.jpg"]
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads().map(upload => upload.name)).toEqual(["image_20.jpg"])
+	})
+
+	it("a cancelled listing prunes no shield entry", async () => {
+		addAlbum("album-1", "Camera Roll", [{ id: "a", filename: "a.jpg", created: 10000 }])
+
+		cameraUploadState.hashes.set("unlisted", {
+			md5: "x",
+			verifiedModificationTime: 1,
+			paths: ["/camera roll/unlisted.jpg"]
+		})
+
+		const original = Query.prototype.exeForMetadata
+
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(async function (this: Query) {
+			// A config change lands while the album query runs, after the remote listing finished.
+			await new Promise(resolve => setTimeout(resolve, 10))
+
+			cameraUpload.cancel()
+
+			return await original.call(this)
+		})
+
+		await cameraUpload.sync()
+
+		expect(cameraUploadState.hashes.has("unlisted")).toBe(true)
+	})
+
+	it("a failed shield read falls back to sort order for the colliding assets and prunes nothing", async () => {
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "d", filename: "image.jpg", created: 30000 },
+			{ id: "u", filename: "image.jpg", created: 10000 }
+		])
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-d", created: 30000, modified: 30000 }])
+
+		// d records the base slot, but the read that would tell fails.
+		cameraUploadState.hashes.set("d", {
+			md5: "mock-md5",
+			verifiedModificationTime: 30000,
+			paths: ["/camera roll/image.jpg"]
+		})
+		cameraUploadState.hashes.set("unlisted", {
+			md5: "x",
+			verifiedModificationTime: 1,
+			paths: ["/camera roll/unlisted.jpg"]
+		})
+
+		vi.spyOn(cameraUploadState, "getHashManyChecked").mockResolvedValue({ entries: new Map(), failed: true })
+
+		await cameraUpload.sync()
+
+		// Plain sort order, exactly as before sticky slots: u at base, d at its suffix. Nothing skipped
+		// silently, nothing pruned (the listing is degraded).
+		expect(uploads().map(upload => upload.name)).toEqual(["image_30.jpg"])
+		expect(cameraUploadState.hashes.has("unlisted")).toBe(true)
+	})
+
+	it("background mirror mode keeps the entry of a survivor whose own slot is still in the destination", async () => {
+		useConfig({ compress: false })
+		addAlbum("album-1", "Camera Roll", [{ id: "s", filename: "image.jpg", created: 20000 }])
+		// The partner's base copy is gone from both the device and the destination; s's own copy remains.
+		setupRemote([{ path: "/Camera Roll/image_20.jpg", uuid: "remote-s", created: 20000, modified: 20000 }])
+
+		vi.mocked(secureStore.get).mockImplementation(async (key: string) =>
+			key === CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY ? (true as any) : ({ ...ENABLED_CONFIG, compress: false } as any)
+		)
+
+		cameraUploadState.hashes.set("s", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image_20.jpg"]
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads()).toEqual([])
+		expect(cameraUploadState.hashes.has("s")).toBe(true)
+	})
+
+	it("claims slots from the kv ledger on a background pass", async () => {
+		useConfig({ compress: true })
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "d", filename: "image.jpg", created: 30000 },
+			{ id: "u", filename: "image.jpg", created: 10000 }
+		])
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-d", created: 30000, modified: 30000 }])
+
+		cameraUploadState.hashes.set("d", {
+			md5: "mock-md5",
+			verifiedModificationTime: 30000,
+			paths: ["/camera roll/image"]
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads().map(upload => upload.name)).toEqual(["image_10.jpg"])
+	})
+
+	// d was uploaded at the base slot by an older app (no shield entry); u, same name and older, is new.
+	function setupUnrecordedPair({ compress, remoteHash }: { compress: boolean; remoteHash: ArrayBuffer | null }) {
+		useConfig({ compress })
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "d", filename: "image.jpg", created: 30000 },
+			{ id: "u", filename: "image.jpg", created: 10000 }
+		])
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-d", created: 30000, modified: 30000, hash: remoteHash }])
+	}
+
+	// Pinned pre-change behaviour for an asset with no shield entry at all: plain sort order. u takes the
+	// base key (matched to d's file), d its suffixed key, where nothing records it as uploaded.
+	for (const [label, setup] of [
+		["compress on", { compress: true, remoteHash: blake3BytesForContent("remote-remote-d") }],
+		["destination file without a hash", { compress: false, remoteHash: null }]
+	] as const) {
+		it(`an asset without a shield entry keeps plain sort-order resolution (${label})`, async () => {
+			setupUnrecordedPair(setup)
+
+			await cameraUpload.sync()
+
+			expect(uploads()).toEqual([{ name: "image_30.jpg", created: 30000 }])
+			expect(mockAddError).not.toHaveBeenCalled()
+		})
+	}
+
+	it("a legacy entry without paths keeps plain sort-order resolution and is never uploaded twice", async () => {
+		useConfig({ compress: true })
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "d", filename: "image.jpg", created: 30000 },
+			{ id: "u", filename: "image.jpg", created: 10000 }
+		])
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-d", created: 30000, modified: 30000 }])
+
+		cameraUploadState.hashes.set("d", {
+			md5: "mock-md5",
+			verifiedModificationTime: 30000
+		})
+
+		await cameraUpload.sync()
+		resetSyncInterval()
+		await cameraUpload.sync()
+
+		// Pre-change behaviour: u holds the base key (matched to d's remote file), d its suffixed key,
+		// which the legacy cover-all entry shields. Neither is uploaded.
+		expect(uploads()).toEqual([])
+		expect(mockAddError).not.toHaveBeenCalled()
+		expect(cameraUploadState.hashes.get("d")).toEqual({ md5: "mock-md5", verifiedModificationTime: 30000 })
+	})
+
+	function useMirror(overrides: Partial<Config>) {
+		vi.mocked(secureStore.get).mockImplementation(async (key: string) =>
+			key === CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY ? (true as any) : ({ ...ENABLED_CONFIG, ...overrides } as any)
+		)
+	}
+
+	it("an entry recording both its base and a suffix keeps the base on every pass (mirror on)", async () => {
+		useMirror({ compress: false })
+		addAlbum("album-1", "Camera Roll", [{ id: "a", filename: "image.jpg", created: 20000 }])
+		setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-a", created: 20000, modified: 20000 }])
+
+		cameraUploadState.hashes.set("a", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image.jpg", "/camera roll/image_20.jpg"]
+		})
+
+		await cameraUpload.sync()
+		resetSyncInterval()
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads()).toEqual([])
+		expect(cameraUploadState.hashes.get("a")?.paths).toEqual(["/camera roll/image.jpg", "/camera roll/image_20.jpg"])
+	})
+
+	for (const background of [false, true]) {
+		it(`an edited asset whose entry records its base and a suffix uploads at the base (${background ? "background" : "foreground"})`, async () => {
+			useConfig({ compress: false })
+			addAlbum("album-1", "Camera Roll", [{ id: "a", filename: "image.jpg", created: 20000, modified: 30000 }])
+			setupRemote([{ path: "/Camera Roll/image.jpg", uuid: "remote-a", created: 20000, modified: 20000 }])
+
+			cameraUploadState.hashes.set("a", {
+				md5: "content-before-the-edit",
+				verifiedModificationTime: 20000,
+				paths: ["/camera roll/image.jpg", "/camera roll/image_20.jpg"]
+			})
+
+			await cameraUpload.sync({ background })
+
+			// Same key on both kinds of pass: the base, where the plain placement puts it.
+			expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
+		})
+	}
+
+	it("reads no shield entries for a collision group whose keys are all in the destination", async () => {
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "p", filename: "image.jpg", created: 10000 },
+			{ id: "s", filename: "image.jpg", created: 20000 }
+		])
+		setupRemote([
+			{ path: "/Camera Roll/image.jpg", uuid: "remote-p", created: 10000, modified: 10000 },
+			{ path: "/Camera Roll/image_20.jpg", uuid: "remote-s", created: 20000, modified: 20000 }
+		])
+
+		const read = vi.spyOn(cameraUploadState, "getHashManyChecked")
+
+		await cameraUpload.sync()
+		resetSyncInterval()
+		await cameraUpload.sync({ background: true })
+
+		expect(read).not.toHaveBeenCalled()
+		expect(uploads()).toEqual([])
+	})
+
+	it("background mirror mode keeps the entry when any recorded own slot is in the destination", async () => {
+		useMirror({ compress: false })
+		addAlbum("album-1", "Camera Roll", [{ id: "s", filename: "image.jpg", created: 20000 }])
+
+		// s records two of its own suffixed slots; only the second is still in the destination.
+		const [, first, second] = [...collisionSlots({ path: "/camera roll/image.jpg", name: "image.jpg", sortSec: 20, compress: false })]
+
+		if (!first || !second) {
+			throw new Error("expected two suffixed slots")
+		}
+
+		setupRemote([
+			{
+				path: `/Camera Roll/${second.path.slice(second.path.lastIndexOf("/") + 1)}`,
+				uuid: "remote-s",
+				created: 20000,
+				modified: 20000
+			}
+		])
+
+		cameraUploadState.hashes.set("s", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: [first.path, second.path]
+		})
+
+		await cameraUpload.sync({ background: true })
+
+		expect(uploads()).toEqual([])
+		expect(cameraUploadState.hashes.has("s")).toBe(true)
+	})
+
+	it("a foreground claim never takes another asset's base key", async () => {
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "a", filename: "image.jpg", created: 20000 },
+			{ id: "b", filename: "image_20.jpg", created: 50000 }
+		])
+
+		// a's entry records its suffixed slot, which is exactly b's base key.
+		cameraUploadState.hashes.set("a", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image_20.jpg"]
+		})
+
+		await cameraUpload.sync()
+
+		expect(uploads().find(upload => upload.created === 50000)).toEqual({ name: "image_20.jpg", created: 50000 })
+	})
+
+	for (const background of [false, true]) {
+		it(`mirror mode restores a current key deleted remotely even when a stale suffixed copy remains (${background ? "background" : "foreground"})`, async () => {
+			// a was uploaded twice by an older build (base and suffix), edited since and uploaded at the
+			// base; the user then deleted the base copy in the cloud.
+			useMirror({ compress: false })
+			addAlbum("album-1", "Camera Roll", [{ id: "a", filename: "image.jpg", created: 20000 }])
+			setupRemote([{ path: "/Camera Roll/image_20.jpg", uuid: "remote-stale", created: 20000, modified: 20000 }])
+
+			cameraUploadState.hashes.set("a", {
+				md5: "mock-md5",
+				verifiedModificationTime: 20000,
+				paths: ["/camera roll/image.jpg", "/camera roll/image_20.jpg"]
+			})
+
+			await cameraUpload.sync({ background })
+
+			expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
+		})
+	}
+
+	it("the background upload gate reuses the mirror wave's shield reads", async () => {
+		useMirror({ compress: false })
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "kept", filename: "image.jpg", created: 20000 },
+			{ id: "new", filename: "new.jpg", created: 40000 }
+		])
+		setupRemote([{ path: "/Camera Roll/image_20.jpg", uuid: "remote-kept", created: 20000, modified: 20000 }])
+
+		// kept's own suffixed copy is in the destination, so the wave keeps its entry.
+		cameraUploadState.hashes.set("kept", {
+			md5: "mock-md5",
+			verifiedModificationTime: 20000,
+			paths: ["/camera roll/image_20.jpg"]
+		})
+
+		const pointReads = vi.spyOn(cameraUploadState, "getHash")
+
+		await cameraUpload.sync({ background: true })
+
+		// No kv read for either: kept's entry came with the wave, and new's (none) was dropped by it.
+		expect(pointReads).not.toHaveBeenCalled()
+		expect(uploads().map(upload => upload.name)).toEqual(["new.jpg"])
+	})
+
+	it("an asset in two albums whose titles differ only in case uploads once", async () => {
+		useConfig({ albumIds: ["album-1", "album-2"] })
+		addAlbum("album-1", "Shared", [{ id: "same", filename: "image.jpg", created: 10000 }])
+		ml.addAlbum({ id: "album-2", title: "shared", assetIds: ["same"] })
+
+		await cameraUpload.sync()
+
+		expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
+	})
+
+	it("resolves same-titled albums in selection order, not query completion order", async () => {
+		useConfig({ albumIds: ["album-2", "album-1"] })
+		addAlbum("album-1", "Shared", [{ id: "one", filename: "image.jpg", created: 10000 }])
+		addAlbum("album-2", "Shared", [{ id: "two", filename: "image.jpg", created: 20000 }])
+
+		const original = Query.prototype.exeForMetadata
+		let call = 0
+
+		// The first-selected album's query finishes last.
+		vi.spyOn(Query.prototype, "exeForMetadata").mockImplementation(async function (this: Query) {
+			call++
+
+			if (call === 1) {
+				await new Promise(resolve => setTimeout(resolve, 10))
+			}
+
+			return await original.call(this)
+		})
+
+		await cameraUpload.sync()
+
+		expect(uploads().sort((a, b) => Number(a.created) - Number(b.created))).toEqual([
+			{ name: "image_10.jpg", created: 10000 },
+			{ name: "image.jpg", created: 20000 }
+		])
+	})
+
+	it("an asset in two same-titled albums uploads once", async () => {
+		useConfig({ albumIds: ["album-1", "album-2"] })
+		addAlbum("album-1", "Shared", [{ id: "same", filename: "image.jpg", created: 10000 }])
+		ml.addAlbum({ id: "album-2", title: "Shared", assetIds: ["same"] })
+
+		await cameraUpload.sync()
+
+		expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
 	})
 })

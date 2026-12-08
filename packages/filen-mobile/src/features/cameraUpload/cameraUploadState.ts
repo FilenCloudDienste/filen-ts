@@ -255,10 +255,21 @@ export class CameraUploadState {
 	 * round trip per key, so it goes through a batched read instead.
 	 */
 	public async getHashMany(keys: string[]): Promise<Map<string, CameraUploadHashEntry>> {
+		return (await this.getHashManyChecked(keys)).entries
+	}
+
+	/**
+	 * getHashMany that also says whether the read failed. `failed` means the absent keys are UNKNOWN,
+	 * not absent, for callers that must not read a failure as "no entry".
+	 */
+	public async getHashManyChecked(keys: string[]): Promise<{ entries: Map<string, CameraUploadHashEntry>; failed: boolean }> {
 		const found = new Map<string, CameraUploadHashEntry>()
 
 		if (keys.length === 0) {
-			return found
+			return {
+				entries: found,
+				failed: false
+			}
 		}
 
 		if (this.hashLedger.loaded) {
@@ -270,7 +281,10 @@ export class CameraUploadState {
 				}
 			}
 
-			return found
+			return {
+				entries: found,
+				failed: false
+			}
 		}
 
 		try {
@@ -283,9 +297,17 @@ export class CameraUploadState {
 			// Same policy as the point read: a failed shield lookup degrades to "not verified", which
 			// costs a hash (and possibly an upload), never a skipped backup.
 			logger.warn("cameraUploadState", "Background batched hash read failed", { keys: keys.length, error: err })
+
+			return {
+				entries: found,
+				failed: true
+			}
 		}
 
-		return found
+		return {
+			entries: found,
+			failed: false
+		}
 	}
 
 	// Loaded-memory snapshot of the hash keys (foreground; after loadHashes).
