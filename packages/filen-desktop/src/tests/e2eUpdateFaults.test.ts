@@ -3,7 +3,15 @@ import { get } from "node:http"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { faultPlan, faultSteps, logMark, logSince, pendingProblems, stepLogProblems } from "../../scripts/ci/e2e/updateFaults.ts"
+import {
+	faultPlan,
+	faultSteps,
+	installerRoots,
+	logMark,
+	logSince,
+	pendingProblems,
+	stepLogProblems
+} from "../../scripts/ci/e2e/updateFaults.ts"
 import {
 	describeExit,
 	describeProcesses,
@@ -475,5 +483,23 @@ describe("e2e update install start", () => {
 		expect(textFrom(file, offset)).toBe("Installing update\n")
 		writeFileSync(file, "new\n")
 		expect(textFrom(file, offset)).toBe("new\n")
+	})
+})
+
+describe("installerRoots", () => {
+	it("reads the pid and, on Windows, the start in front of each installer line", () => {
+		expect(
+			installerRoots([
+				"3268 started 2026-01-01T10:00:01.0000000Z C:\\pending\\Filen_win_arm64.exe --updated /S --force-run",
+				"5 started ? elevate.exe",
+				"  412 /usr/bin/dpkg -i /tmp/filen.deb",
+				"(listing failed: x)",
+				""
+			])
+		).toEqual([
+			{ pid: 3268, created: "2026-01-01T10:00:01.0000000Z" },
+			{ pid: 5, created: null },
+			{ pid: 412, created: null }
+		])
 	})
 })

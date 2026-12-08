@@ -20,7 +20,8 @@ import {
 	startXvfb,
 	waitFor,
 	type FeedFaultPlan,
-	type FeedServer
+	type FeedServer,
+	type TreeRoot
 } from "../support.ts"
 import { linuxProcessReport, type AppProcess, type Arch, type Format, type Platform, type Target, updateFileFor } from "../targets.ts"
 import type { Findings } from "./findings.ts"
@@ -28,7 +29,15 @@ import { legacyUpdateHook } from "./legacyHook.ts"
 import { startR2Feed } from "./r2Feed.ts"
 import { installedBy, updateEnvFor, verifyLegacyLink } from "./olderUpdate.ts"
 import { finishUpdateWizard } from "./windows.ts"
-import { installerProcesses, logMark, logSince, runFaultLaunch } from "./updateFaults.ts"
+import {
+	installerProcesses,
+	installerRoots,
+	installerTree,
+	logMark,
+	logSince,
+	recentWindowsEvents,
+	runFaultLaunch
+} from "./updateFaults.ts"
 
 // The update scenarios: an app is installed the way a user installs it, launched, and updated by its own updater from a
 // feed on the loopback interface that serves the candidate build N; the test then holds the relaunched app to N's
@@ -86,6 +95,8 @@ export const INSTALL_START_TIMEOUT_MS = 5 * 60 * 1000
 export const GONE_GRACE_MS = 60 * 1000
 const EXIT_TIMEOUT_MS = 2 * 60 * 1000
 const ALIVE_MS = 20 * 1000
+// Windows: an installer running this long with N not started has its process tree printed once; the wait goes on.
+const INSTALLER_TREE_AFTER_MS = 5 * 60 * 1000
 
 export interface UpdateOptions {
 	scenario: "previous" | "legacy" | "older"
@@ -159,7 +170,7 @@ export interface InstallProbe {
 	// The old app's log since its update launch, and what in it shows the install started.
 	log(): string
 	needles: readonly string[]
-	// Processes installing an update (updateFaults.ts installerProcesses), as "pid command line".
+	// Processes installing an update (installerProcesses), as "pid command line" (Windows: with its start).
 	installers(): Promise<string[]>
 	// Null where reading it is no cheap look (an AppImage's is extracted by running the file the update replaces).
 	installedVersion: (() => string) | null
@@ -591,6 +602,13 @@ export async function runUpdate({
 	// The update launch's stdout and stderr, kept as evidence.
 	const output = path.join(work, `${scenario}-update-launch-output.log`)
 	let feed: FeedServer | null = null
+	// Every installer process the relaunch wait saw (by pid and start: a pid can be reused), for the diagnostics.
+	const installersSeen = new Map<string, TreeRoot>()
+	const sawInstallers = (lines: readonly string[]): void => {
+		for (const root of installerRoots(lines)) {
+			installersSeen.set(`${String(root.pid)} ${root.created ?? ""}`, root)
+		}
+	}
 
 	try {
 		// 3.x is a signed release on Windows and macOS.
@@ -929,6 +947,10 @@ export async function runUpdate({
 			}
 		}
 
+		// Since when the relaunch wait has seen an installer running, and whether its tree was printed.
+		let installersSince: number | null = null
+		let treePrinted = false
+
 		// The cheap looks first: the process list, then the installed version, then the installers.
 		const relaunchLook = async (): Promise<RelaunchLook> => {
 			if ((await processesAt(from)).length > 0 || (from !== target && (await processesAt(target)).length > 0)) {
@@ -953,6 +975,12 @@ export async function runUpdate({
 				return null
 			})
 
+			if (installers !== null) {
+				installersSince = installers.length > 0 ? (installersSince ?? Date.now()) : null
+
+				sawInstallers(installers)
+			}
+
 			return { running: false, installers: installers?.length ?? null, installed }
 		}
 		let idleSince: number | null = null
@@ -972,6 +1000,18 @@ export async function runUpdate({
 				}
 
 				const idle = relaunchIdle(Date.now(), idleSince, await relaunchLook(), fromVersion)
+
+				if (
+					platform === "win" &&
+					!treePrinted &&
+					installersSince !== null &&
+					Date.now() - installersSince >= INSTALLER_TREE_AFTER_MS
+				) {
+					treePrinted = true
+					console.log(
+						`an installer has run for ${seconds(installersSince, Date.now())} and ${nextVersion} has not started; its processes:\n${await installerTree([...installersSeen.values()])}`
+					)
+				}
 
 				idleSince = idle.idleSince
 
@@ -1205,6 +1245,19 @@ export async function runUpdate({
 		if (platform === "linux") {
 			console.log("--- Filen and AppImage processes")
 			console.log(linuxProcessReport())
+		}
+
+		if (platform === "win") {
+			try {
+				sawInstallers(await installerProcesses(from))
+			} catch (listing) {
+				console.log(`listing installer processes: ${errorMessage(listing)}`)
+			}
+
+			console.log("--- installer processes")
+			console.log(await installerTree([...installersSeen.values()]))
+			console.log("--- Windows events of the last 30 minutes")
+			console.log(await recentWindowsEvents())
 		}
 
 		throw error

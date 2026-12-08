@@ -7,7 +7,10 @@ import {
 	errorMessage,
 	fail,
 	powershellBounded,
+	processRows,
+	processTree,
 	psQuote,
+	type TreeRoot,
 	runBounded,
 	section,
 	waitFor,
@@ -208,13 +211,14 @@ export function pendingProblems(target: Pick<Target, "updaterCache">, fullSize: 
 }
 
 // Processes installing an update: anything started from the updater's cache (the NSIS installer and elevate.exe, dpkg
-// or mv on a downloaded file), and on macOS ShipIt. As "pid command line".
+// or mv on a downloaded file), and on macOS ShipIt. As "pid command line"; on Windows "pid started <UTC start> command
+// line", the start telling a reused pid apart (installerRoots).
 export async function installerProcesses(target: Target): Promise<string[]> {
 	const cache = target.updaterCache
 
 	if (target.platform === "win") {
 		const result = await powershellBounded(
-			`Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elevate.exe' -or ($_.CommandLine -and $_.CommandLine.IndexOf(${psQuote(cache)}, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`,
+			`Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elevate.exe' -or ($_.CommandLine -and $_.CommandLine.IndexOf(${psQuote(cache)}, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { "$($_.ProcessId) started $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '?' }) $($_.CommandLine)" }`,
 			TOOL_TIMEOUT_MS
 		)
 
@@ -249,6 +253,71 @@ export async function installerProcesses(target: Target): Promise<string[]> {
 				return []
 			}
 		})
+}
+
+// The processes of installerProcesses' lines, with their start where the line has one.
+export function installerRoots(lines: readonly string[]): TreeRoot[] {
+	return lines.flatMap(line => {
+		const match = /^(\d+)(?: started (\S+))?/.exec(line.trim())
+		const pid = Number(match?.[1])
+
+		return match !== null && pid > 0 ? [{ pid, created: match[2] === undefined || match[2] === "?" ? null : match[2] }] : []
+	})
+}
+
+// Windows: what the installers at `roots` run now (processTree), for an install that does not finish. Never throws.
+export async function installerTree(roots: readonly TreeRoot[]): Promise<string> {
+	if (roots.length === 0) {
+		return "no installer process was seen"
+	}
+
+	try {
+		const rows = await processRows()
+
+		return typeof rows === "string" ? rows : processTree(rows, roots)
+	} catch (error) {
+		return `the installer tree: ${errorMessage(error)}`
+	}
+}
+
+// Each source on its own: Get-WinEvent throws on a log or provider with no matching event, or one this machine lacks.
+const EVENT_SOURCES: readonly { log: string; filter: string; max: number }[] = [
+	{ log: "Application", filter: "ProviderName = 'Application Hang'", max: 10 },
+	{ log: "Application", filter: "ProviderName = 'Application Error'", max: 10 },
+	{ log: "Application", filter: "ProviderName = 'MsiInstaller'", max: 10 },
+	{ log: "System", filter: "Level = 1, 2, 3", max: 10 },
+	{ log: "Microsoft-Windows-WMI-Activity/Operational", filter: "Level = 1, 2, 3", max: 10 }
+]
+const EVENT_MINUTES = 30
+const EVENT_MESSAGE_CHARS = 500
+
+// Windows: the hangs, crashes, Windows Installer and WMI events of the last half hour, newest first per source, one
+// line each. Never throws.
+export async function recentWindowsEvents(): Promise<string> {
+	const script = [
+		`$since = (Get-Date).AddMinutes(-${String(EVENT_MINUTES)})`,
+		...EVENT_SOURCES.map(
+			source =>
+				`try {\n` +
+				`\tGet-WinEvent -MaxEvents ${String(source.max)} -FilterHashtable @{ LogName = ${psQuote(source.log)}; ${source.filter}; StartTime = $since } | ForEach-Object {\n` +
+				`\t\t$message = ([string]$_.Message) -replace '\\s+', ' '\n` +
+				`\t\t"$(if ($_.TimeCreated) { $_.TimeCreated.ToUniversalTime().ToString('o') } else { '?' }) $($_.LogName) $($_.ProviderName) $($_.Id) $($_.LevelDisplayName): $($message.Substring(0, [math]::Min(${String(EVENT_MESSAGE_CHARS)}, $message.Length)))"\n` +
+				`\t}\n` +
+				`} catch {\n` +
+				`\t"${source.log} (${source.filter.replaceAll("'", "")}): $($_.Exception.Message)"\n` +
+				`}`
+		)
+	].join("\n")
+
+	try {
+		const result = await powershellBounded(script, TOOL_TIMEOUT_MS, "recent Windows events")
+
+		return result.status === 0
+			? result.stdout.trim() || "none"
+			: `the events: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-1000)}`
+	} catch (error) {
+		return `the events: ${errorMessage(error)}`
+	}
 }
 
 // Step 5's files: the head of the real zip, and the manifest with that head's sha512 and size for it.

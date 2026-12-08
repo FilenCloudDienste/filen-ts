@@ -8,6 +8,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { setTimeout as sleep } from "node:timers/promises"
+import { type } from "arktype"
 import { hashFile } from "../feed.ts"
 import { pipeHost, PsHosts } from "./psHost.ts"
 
@@ -760,6 +761,137 @@ export async function processTable(): Promise<string> {
 	return result.status === 0
 		? result.stdout.trim()
 		: `the process table: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-1000)}`
+}
+
+// A Windows process for processTree: start in UTC (ISO 8601; null for the idle process), CPU as kernel plus user seconds.
+const processRowsSchema = type({
+	pid: "number",
+	ppid: "number",
+	created: "string | null",
+	cpu: "number",
+	name: "string",
+	cmd: "string"
+}).array()
+
+export type ProcessRow = (typeof processRowsSchema.infer)[number]
+
+// A process processTree starts from: its pid and, when known, its start as processRows gives it.
+export interface TreeRoot {
+	pid: number
+	created: string | null
+}
+
+// Every Windows process with its command line, read once for processTree, which prints those of the processes it was
+// asked about only. A string says why there are none.
+export async function processRows(): Promise<ProcessRow[] | string> {
+	const result = await powershellBounded(
+		"$rows = @(Get-CimInstance Win32_Process | ForEach-Object {\n" +
+			"\t[pscustomobject]@{\n" +
+			"\t\tpid = [int]$_.ProcessId\n" +
+			"\t\tppid = [int]$_.ParentProcessId\n" +
+			"\t\tcreated = $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null })\n" +
+			"\t\tcpu = [math]::Round(([double]$_.KernelModeTime + [double]$_.UserModeTime) / 1e7, 2)\n" +
+			"\t\tname = [string]$_.Name\n" +
+			"\t\tcmd = [string]$_.CommandLine\n" +
+			"\t}\n" +
+			"})\n" +
+			"ConvertTo-Json -InputObject $rows -Compress",
+		60_000,
+		"process rows"
+	)
+
+	if (result.status !== 0) {
+		return `the process rows: ${result.timedOut ? "timed out" : `exit ${String(result.status)}`} ${result.stderr.trim().slice(-1000)}`
+	}
+
+	try {
+		const rows = processRowsSchema(JSON.parse(result.stdout))
+
+		return rows instanceof type.errors ? `the process rows: ${rows.summary}` : rows
+	} catch (error) {
+		return `the process rows: ${errorMessage(error)}`
+	}
+}
+
+// What a command line prints at most.
+const TREE_COMMAND_CHARS = 2000
+
+// The processes below `roots` and the roots themselves, each under its parent, as "pid parent start cpu name: command
+// line". Command lines only for those (another process's can carry a secret). A child is one whose parent pid names a
+// process that started no later than it: Windows reuses the pid of a parent that ended. A root below another root is
+// listed under it only. A root no row names, or one whose pid another process now has (its start differs), is listed
+// as gone.
+export function processTree(rows: readonly ProcessRow[], roots: readonly TreeRoot[]): string {
+	const byPid = new Map(rows.map(row => [row.pid, row]))
+	const parentOf = (row: ProcessRow): ProcessRow | null => {
+		const parent = byPid.get(row.ppid)
+
+		if (parent === undefined || parent.pid === row.pid) {
+			return null
+		}
+
+		return parent.created !== null && row.created !== null && Date.parse(parent.created) > Date.parse(row.created) ? null : parent
+	}
+	const children = new Map<number, ProcessRow[]>()
+
+	for (const row of rows) {
+		const parent = parentOf(row)
+
+		if (parent !== null) {
+			children.set(parent.pid, [...(children.get(parent.pid) ?? []), row])
+		}
+	}
+
+	const rowOf = (root: TreeRoot): ProcessRow | undefined => {
+		const row = byPid.get(root.pid)
+
+		return row !== undefined && (root.created === null || row.created === root.created) ? row : undefined
+	}
+	const rootSet = new Set(roots.filter(root => rowOf(root) !== undefined).map(root => root.pid))
+	const belowRoot = (row: ProcessRow): boolean => {
+		const seen = new Set([row.pid])
+
+		for (let parent = parentOf(row); parent !== null && !seen.has(parent.pid); parent = parentOf(parent)) {
+			if (rootSet.has(parent.pid)) {
+				return true
+			}
+
+			seen.add(parent.pid)
+		}
+
+		return false
+	}
+	const lines: string[] = []
+	const listed = new Set<number>()
+	const list = (row: ProcessRow, depth: number): void => {
+		if (listed.has(row.pid)) {
+			return
+		}
+
+		listed.add(row.pid)
+
+		const command = row.cmd === "" ? "" : `: ${row.cmd.slice(0, TREE_COMMAND_CHARS)}`
+
+		lines.push(
+			`${"  ".repeat(depth)}${String(row.pid)} parent ${String(row.ppid)} started ${row.created ?? "?"} cpu ${row.cpu.toFixed(2)}s ${row.name}${command}`
+		)
+
+		for (const child of children.get(row.pid) ?? []) {
+			list(child, depth + 1)
+		}
+	}
+
+	for (const root of roots) {
+		const row = rowOf(root)
+
+		if (row === undefined) {
+			lines.push(`${String(root.pid)}${root.created === null ? "" : ` started ${root.created}`} gone`)
+		} else if (!belowRoot(row)) {
+			list(row, 0)
+		}
+	}
+
+	return lines.join("\n")
 }
 
 // PowerShell writes its error stream to a redirected stderr as CLIXML ("#< CLIXML" and <S S="Error"> records, line

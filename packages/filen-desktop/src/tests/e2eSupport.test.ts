@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { encodePowerShell, onTimeout, powershellErrorText, psQuote, waitFor } from "../../scripts/ci/support.ts"
+import {
+	encodePowerShell,
+	onTimeout,
+	powershellErrorText,
+	type ProcessRow,
+	processTree,
+	psQuote,
+	waitFor
+} from "../../scripts/ci/support.ts"
 
 describe("encodePowerShell", () => {
 	it("round-trips the script as UTF-16LE base64, stopping on errors and exiting 0 after it", () => {
@@ -45,5 +53,88 @@ describe("onTimeout", () => {
 		}
 
 		await expect(waitFor("a file", 1000, probe).catch(onTimeout(false))).rejects.toThrow("EACCES")
+	})
+})
+
+describe("processTree", () => {
+	const row = (pid: number, ppid: number, created: string | null, name: string, cmd = `${name} --secret`): ProcessRow => ({
+		pid,
+		ppid,
+		created,
+		cpu: pid / 100,
+		name,
+		cmd
+	})
+	const rows: ProcessRow[] = [
+		row(4, 0, null, "System", ""),
+		row(500, 4, "2026-01-01T10:00:00.0000000Z", "services.exe"),
+		row(100, 500, "2026-01-01T10:00:00.0000000Z", "elevate.exe"),
+		row(200, 100, "2026-01-01T10:00:01.0000000Z", "Filen_win_arm64.exe"),
+		row(300, 200, "2026-01-01T10:00:02.0000000Z", "powershell.exe"),
+		row(301, 200, "2026-01-01T10:00:03.0000000Z", "old-uninstaller.exe"),
+		row(400, 301, "2026-01-01T10:00:04.0000000Z", "cmd.exe"),
+		// Its parent pid was reused by the installer after it started: no child of it.
+		row(600, 200, "2026-01-01T09:00:00.0000000Z", "unrelated.exe")
+	]
+
+	it("lists the roots' descendants under their parents with command lines, and nothing else", () => {
+		const tree = processTree(rows, [{ pid: 100, created: "2026-01-01T10:00:00.0000000Z" }])
+
+		expect(tree.split("\n")).toEqual([
+			"100 parent 500 started 2026-01-01T10:00:00.0000000Z cpu 1.00s elevate.exe: elevate.exe --secret",
+			"  200 parent 100 started 2026-01-01T10:00:01.0000000Z cpu 2.00s Filen_win_arm64.exe: Filen_win_arm64.exe --secret",
+			"    300 parent 200 started 2026-01-01T10:00:02.0000000Z cpu 3.00s powershell.exe: powershell.exe --secret",
+			"    301 parent 200 started 2026-01-01T10:00:03.0000000Z cpu 3.01s old-uninstaller.exe: old-uninstaller.exe --secret",
+			"      400 parent 301 started 2026-01-01T10:00:04.0000000Z cpu 4.00s cmd.exe: cmd.exe --secret"
+		])
+		expect(tree).not.toContain("services.exe")
+		expect(tree).not.toContain("unrelated.exe")
+	})
+
+	it("lists a root below another root once, under it, and names a root that is gone", () => {
+		const tree = processTree(rows, [
+			{ pid: 200, created: null },
+			{ pid: 100, created: null },
+			{ pid: 999, created: null }
+		])
+		const lines = tree.split("\n")
+
+		expect(lines.filter(line => line.includes(" Filen_win_arm64.exe"))).toEqual([
+			"  200 parent 100 started 2026-01-01T10:00:01.0000000Z cpu 2.00s Filen_win_arm64.exe: Filen_win_arm64.exe --secret"
+		])
+		expect(lines[0]).toMatch(/^100 /)
+		expect(lines.at(-1)).toBe("999 gone")
+	})
+
+	it("ends on a parent cycle and on a process that names itself as parent", () => {
+		const cyclic = [row(1, 2, null, "a.exe"), row(2, 1, null, "b.exe"), row(3, 3, null, "self.exe")]
+
+		expect(
+			processTree(cyclic, [
+				{ pid: 1, created: null },
+				{ pid: 3, created: null }
+			]).split("\n")
+		).toEqual([
+			"1 parent 2 started ? cpu 0.01s a.exe: a.exe --secret",
+			"  2 parent 1 started ? cpu 0.02s b.exe: b.exe --secret",
+			"3 parent 3 started ? cpu 0.03s self.exe: self.exe --secret"
+		])
+	})
+
+	it("names a root gone when another process now has its pid, printing nothing of that process", () => {
+		const tree = processTree(rows, [
+			{ pid: 200, created: "2026-01-01T09:59:00.0000000Z" },
+			{ pid: 200, created: "2026-01-01T10:00:01.0000000Z" }
+		])
+
+		expect(tree.split("\n")[0]).toBe("200 started 2026-01-01T09:59:00.0000000Z gone")
+		expect(tree.split("\n")[1]).toMatch(/^200 parent 100 /)
+		expect(processTree(rows, [{ pid: 300, created: "2026-01-01T11:00:00.0000000Z" }])).toBe(
+			"300 started 2026-01-01T11:00:00.0000000Z gone"
+		)
+	})
+
+	it("prints no command line when a process has none", () => {
+		expect(processTree(rows, [{ pid: 4, created: null }])).toMatch(/^4 parent 0 started \? cpu 0\.04s System$/m)
 	})
 })
