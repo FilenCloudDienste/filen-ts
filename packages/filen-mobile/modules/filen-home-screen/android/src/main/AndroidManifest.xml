@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+	<application>
+		<!-- Not exported: the system starts a pinned shortcut as this app, so no other app or web page can.
+			Its own task (empty affinity), so starting it never disturbs the app's. -->
+		<activity
+			android:name=".HomeScreenShortcutActivity"
+			android:exported="false"
+			android:excludeFromRecents="true"
+			android:noHistory="true"
+			android:taskAffinity=""
+			android:theme="@android:style/Theme.NoDisplay" />
+	</application>
+</manifest>

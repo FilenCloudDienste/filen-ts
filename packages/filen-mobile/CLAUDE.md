@@ -150,7 +150,7 @@ const getFileUrl = useHttpStore(s => s.getFileUrl) // nullable until the HTTP pr
 ## Testing
 
 - Vitest, node environment, `src/tests/*.test.ts` (`.tsx` when rendering). Hook/store-render tests start with `// @vitest-environment happy-dom` and use `@testing-library/react`.
-- `vitest.config.mts` aliases `react-native` (`src/tests/mocks/reactNative.ts`), `expo-file-system`, the native-module wrappers `@/modules/filen-exif`, `@/modules/filen-net` and `@/modules/filen-media-trigger`, and `uniffi-bindgen-react-native` to mocks, and stubs `require("….svg")`. Other modules are mocked per file with `vi.mock`, whose factories may reuse `src/tests/mocks/*`.
+- `vitest.config.mts` aliases `react-native` (`src/tests/mocks/reactNative.ts`), `expo-file-system`, the native-module wrappers `@/modules/filen-exif`, `@/modules/filen-net`, `@/modules/filen-media-trigger` and `@/modules/filen-home-screen`, and `uniffi-bindgen-react-native` to mocks, and stubs `require("….svg")`. Other modules are mocked per file with `vi.mock`, whose factories may reuse `src/tests/mocks/*`.
 - Lib-singleton tests follow `chats.test.ts`: `vi.hoisted` mocks, `vi.mock("@/lib/auth")`, `vi.mock("@filen/sdk-rs", ...)` enum stubs; tests never call the SDK.
 - `@/components/ui/view` pulls native deps esbuild can't transform; `vi.mock` it when a tested module imports it.
 - `vitest run` strips types, so a green test can still fail `typecheck`.
