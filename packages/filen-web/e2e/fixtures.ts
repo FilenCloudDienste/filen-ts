@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -325,8 +326,124 @@ function stallProbe(updateToastText: string): void {
 
 interface Diagnostics {
 	report: () => string
+	// The native stacks of a frozen page's WebKit processes (webkitStacks), once taken.
+	stacks: () => Promise<string>
 	updateToastSeen: () => boolean
 	stop: () => void
+}
+
+// Playwright's Linux WebKit: pw_run.sh runs minibrowser-wpe/MiniBrowser (headless) or minibrowser-gtk/MiniBrowser, whose
+// auxiliary processes are WPE's or WebKitGTK's. Compared as `comm`, which the kernel cuts to 15 characters.
+const WEBKIT_PROCESSES = new Set(
+	[
+		"WPEWebProcess",
+		"WebKitWebProcess",
+		"WPENetworkProcess",
+		"WebKitNetworkProcess",
+		"WPEGPUProcess",
+		"WebKitGPUProcess",
+		"MiniBrowser"
+	].map(name => name.slice(0, 15))
+)
+const STACK_PROCESS_TIMEOUT_MS = 20_000
+const STACK_TOTAL_MS = 90_000
+const STACK_MAX_PROCESSES = 6
+
+// `file args` with its stdout, or the failure as text; never throws.
+function run(file: string, args: string[], timeout: number): Promise<{ ok: boolean; out: string }> {
+	return new Promise(resolve => {
+		execFile(file, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+			resolve(error === null ? { ok: true, out: stdout } : { ok: false, out: `${error.message}\n${stdout}${stderr}` })
+		})
+	})
+}
+
+// This worker's own WebKit processes (another worker's browser is not its descendant): web processes first, then the
+// newest first, at most STACK_MAX_PROCESSES. Why there are none, as text.
+async function webkitDescendants(): Promise<string[] | string> {
+	const listed = await run("ps", ["-e", "-o", "pid=,ppid=,comm="], 5_000)
+
+	if (!listed.ok) {
+		return `ps failed (${listed.out.split("\n")[0] ?? ""})`
+	}
+
+	const children = new Map<number, { pid: number; comm: string }[]>()
+
+	for (const line of listed.out.split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/u.exec(line)
+
+		if (match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined) {
+			const ppid = Number(match[2])
+			const siblings = children.get(ppid) ?? []
+
+			siblings.push({ pid: Number(match[1]), comm: match[3] })
+			children.set(ppid, siblings)
+		}
+	}
+
+	const found: { pid: number; comm: string }[] = []
+	const queue = [process.pid]
+
+	for (let parent = queue.shift(); parent !== undefined; parent = queue.shift()) {
+		for (const child of children.get(parent) ?? []) {
+			queue.push(child.pid)
+
+			if (WEBKIT_PROCESSES.has(child.comm)) {
+				found.push(child)
+			}
+		}
+	}
+
+	if (found.length === 0) {
+		return `no WebKit process under pid ${String(process.pid)}`
+	}
+
+	const webProcess = (comm: string) => (comm.includes("WebProce") ? 0 : 1)
+
+	return found
+		.sort((a, b) => webProcess(a.comm) - webProcess(b.comm) || b.pid - a.pid)
+		.slice(0, STACK_MAX_PROCESSES)
+		.map(({ pid }) => String(pid))
+}
+
+// A WebKit page's frozen main thread says nothing of where it hangs: its processes' native stacks do. Linux CI only,
+// where the workflow installs gdb and sudo needs no password.
+async function webkitStacks(): Promise<string> {
+	const gdb = await run("sudo", ["-n", "gdb", "--version"], 5_000)
+
+	if (!gdb.ok) {
+		return `no stacks: gdb or passwordless sudo unavailable (${gdb.out.split("\n")[0] ?? ""})`
+	}
+
+	const pids = await webkitDescendants()
+
+	if (typeof pids === "string") {
+		return `no stacks: ${pids}`
+	}
+
+	const deadline = Date.now() + STACK_TOTAL_MS
+	const parts: string[] = []
+
+	for (const pid of pids) {
+		const left = deadline - Date.now()
+
+		if (left <= 0) {
+			parts.push(`== pid ${pid}: skipped, past the ${String(STACK_TOTAL_MS)}ms cap`)
+
+			continue
+		}
+
+		const command = await run("ps", ["-o", "args=", "-p", pid], 5_000)
+		const stacks = await run(
+			"sudo",
+			["-n", "gdb", "-p", pid, "-batch", "-ex", "thread apply all bt"],
+			Math.min(STACK_PROCESS_TIMEOUT_MS, left)
+		)
+
+		parts.push(`== pid ${pid}: ${command.out.trim()}${stacks.ok ? "" : " (gdb failed)"}`, stacks.out)
+	}
+
+	return parts.join("\n")
 }
 
 // A page whose main thread has sent no heartbeat (stallProbe) for this long is frozen, not slow: every action and
@@ -364,9 +481,11 @@ async function answersWithin(page: Page, ms: number): Promise<boolean> {
 	}
 }
 
-async function collectDiagnostics(context: BrowserContext): Promise<Diagnostics> {
+async function collectDiagnostics(context: BrowserContext, browserName: string): Promise<Diagnostics> {
 	const startedAt = Date.now()
 	const lines: string[] = []
+	// Taken once, on the first frozen page.
+	let stacks: Promise<string> | null = null
 	const log = (line: string) => {
 		lines.push(`+${String(Date.now() - startedAt).padStart(6)}ms ${line}`)
 	}
@@ -383,6 +502,17 @@ async function collectDiagnostics(context: BrowserContext): Promise<Diagnostics>
 	const heartbeats = new Map<Page, number>()
 	// Pages the watchdog is probing (answersWithin), so a slow probe is not started twice.
 	const probing = new Set<Page>()
+	const takeStacks = async (tab: string): Promise<void> => {
+		if (browserName !== "webkit" || process.platform !== "linux" || process.env["CI"] === undefined || stacks !== null) {
+			return
+		}
+
+		stacks = webkitStacks().catch((error: unknown) => `no stacks: ${String(error)}`)
+
+		const text = await stacks
+
+		log(`${tab} native stacks taken: ${String(text.length)} chars, attached as webkit-stacks`)
+	}
 	const watch = (page: Page) => {
 		const tab = `tab${String(context.pages().indexOf(page))}`
 
@@ -480,7 +610,10 @@ async function collectDiagnostics(context: BrowserContext): Promise<Diagnostics>
 				const reason = `the page's main thread last answered at +${String(last - startedAt)}ms (no heartbeat for ${String(Date.now() - last)}ms, and no answer to a probe for ${String(FROZEN_PAGE_PROBE_MS)}ms): closed by the frozen-page watchdog (e2e/fixtures.ts)`
 
 				log(`${tab} ${reason}`)
-				void page.close({ reason }).catch(() => undefined)
+				// The stacks are of the hung processes: taken before the close ends them.
+				void takeStacks(tab)
+					.then(() => page.close({ reason }))
+					.catch(() => undefined)
 			})
 		}
 	}, FROZEN_PAGE_CHECK_MS)
@@ -529,6 +662,7 @@ async function collectDiagnostics(context: BrowserContext): Promise<Diagnostics>
 				...(beats.length === 0 ? [] : ["-- heartbeats at the end --", ...beats])
 			].join("\n")
 		},
+		stacks: async () => (await stacks) ?? "",
 		updateToastSeen: () => updateToastSeen,
 		stop: () => {
 			clearInterval(watchdog)
@@ -886,12 +1020,18 @@ export const test = base.extend<{
 		}
 	},
 	failureDiagnostics: [
-		async ({ context }, use, testInfo) => {
-			const diagnostics = await collectDiagnostics(context)
+		async ({ context, browserName }, use, testInfo) => {
+			const diagnostics = await collectDiagnostics(context, browserName)
 
 			await use(undefined)
 
 			diagnostics.stop()
+
+			const stacks = await diagnostics.stacks()
+
+			if (stacks !== "") {
+				await testInfo.attach("webkit-stacks", { body: stacks, contentType: "text/plain" })
+			}
 
 			const failed = testInfo.status !== testInfo.expectedStatus
 

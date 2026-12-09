@@ -846,7 +846,8 @@ jobs:
         id: apt-cache
         with:
           path: ~/apt-archives
-          key: apt-${{ runner.os }}-${{ runner.arch }}-${{ env.IMAGE_OS }}-${{ matrix.browser }}-${{ env.PLAYWRIGHT_VERSION }}
+          # The suffix names the packages beyond Playwright's (the audio sink, gdb): a new one saves a set with them.
+          key: apt-${{ runner.os }}-${{ runner.arch }}-${{ env.IMAGE_OS }}-${{ matrix.browser }}-${{ env.PLAYWRIGHT_VERSION }}-pulse-gdb
           restore-keys: apt-${{ runner.os }}-${{ runner.arch }}-${{ env.IMAGE_OS }}-${{ matrix.browser }}-
       - name: Install Playwright browsers
         working-directory: packages/filen-web
@@ -880,7 +881,14 @@ jobs:
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=e2e
           pactl set-default-sink e2e
-      # After the audio sink, so its packages are among them. Nothing to save when apt kept no debs.
+      # The frozen-page watchdog (e2e/fixtures.ts) dumps a hung WebKit's native stacks with it.
+      - name: Install gdb
+        timeout-minutes: 10
+        if: matrix.browser == 'webkit' || matrix.browser == 'all'
+        run: |
+          read -ra apt_net <<< "${APT_NET}"
+          sudo apt-get "${apt_net[@]}" install -y --no-install-recommends gdb
+      # After the audio sink and gdb, so their packages are among them. Nothing to save when apt kept no debs.
       - name: Collect system packages
         id: apt-collect
         if: steps.apt-cache.outputs.cache-hit != 'true'
