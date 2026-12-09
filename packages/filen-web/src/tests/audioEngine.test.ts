@@ -37,6 +37,7 @@ import { claimOnPlay } from "@/features/audio/lib/mediaSession"
 import { setMediaVolume, toggleMediaMuted, useMediaVolumeStore } from "@/lib/media/mediaVolume"
 import {
 	AudioEngine,
+	STALL_LOG_MS,
 	type AudioElementAdapter,
 	type AudioElementEvents,
 	type AudioEngineDeps,
@@ -1458,7 +1459,7 @@ describe("the field log", () => {
 	it("describes only the element that holds the failed track: a failure to resolve logs no element state", async () => {
 		const h = makeHarness({ isOnline: () => true })
 
-		h.fake.adapter.diagnostics = () => ({ code: 2, message: "x", networkState: 2, readyState: 4 })
+		h.fake.adapter.diagnostics = () => ({ code: 2, message: "x", networkState: 2, readyState: 4, currentTimeMs: 0, buffered: "" })
 		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
 		await flush()
 
@@ -1486,6 +1487,103 @@ describe("the field log", () => {
 		expect(captured.lines("track started")).toEqual(["track started uuid=a route=direct startMs=0"])
 	})
 
+	describe("stall log", () => {
+		async function playing(): Promise<{ h: Harness; captured: ReturnType<typeof captureLog> }> {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+			const h = makeHarness()
+
+			h.fake.adapter.diagnostics = () => ({
+				code: null,
+				message: "",
+				networkState: 2,
+				readyState: 1,
+				currentTimeMs: 0,
+				buffered: "0.00-1.50"
+			})
+			await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+			await flush()
+			h.fake.setSample({ currentTimeMs: 0, durationMs: 240_000, paused: false, ended: false })
+
+			return { h, captured: captureLog() }
+		}
+
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		it("logs nothing for a cold start's wait that ends in playing", async () => {
+			const { h, captured } = await playing()
+
+			h.events().onMediaEvent?.("waiting")
+			vi.advanceTimersByTime(STALL_LOG_MS - 1)
+			h.events().onMediaEvent?.("playing")
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toEqual([])
+		})
+
+		it("logs nothing for a wait the position moves past", async () => {
+			const { h, captured } = await playing()
+
+			h.events().onMediaEvent?.("waiting")
+			h.fake.setSample({ currentTimeMs: 250, durationMs: 240_000, paused: false, ended: false })
+			h.events().onTimeUpdate()
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toEqual([])
+		})
+
+		it("logs a stall past its threshold once, with the events seen and the element's states, and a later one again", async () => {
+			const { h, captured } = await playing()
+
+			h.events().onMediaEvent?.("suspend")
+			h.events().onMediaEvent?.("waiting")
+			h.events().onMediaEvent?.("stalled")
+			h.events().onMediaEvent?.("suspend")
+			vi.advanceTimersByTime(STALL_LOG_MS)
+			h.events().onMediaEvent?.("waiting")
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toHaveLength(1)
+			expect(captured.fields("media stalled")).toMatchObject({
+				events: "waiting stalled suspend",
+				uuid: "a",
+				networkState: 2,
+				readyState: 1,
+				currentTimeMs: 0,
+				buffered: "0.00-1.50"
+			})
+
+			h.events().onMediaEvent?.("playing")
+			h.events().onMediaEvent?.("waiting")
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toHaveLength(2)
+		})
+
+		it("logs nothing for a stalled fetch of a paused element", async () => {
+			const { h, captured } = await playing()
+
+			h.fake.setSample({ currentTimeMs: 0, durationMs: 240_000, paused: true, ended: false })
+			h.events().onMediaEvent?.("stalled")
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toEqual([])
+		})
+
+		it("drops a stall when the track changes", async () => {
+			const { h, captured } = await playing()
+
+			h.events().onMediaEvent?.("waiting")
+			await h.engine.skipNext()
+			await flush()
+			vi.advanceTimersByTime(STALL_LOG_MS)
+
+			expect(captured.lines("media stalled")).toEqual([])
+		})
+	})
+
 	it("logs a failure with the element's error, its states and the classification, the message redacted", async () => {
 		const h = makeHarness({ isOnline: () => true })
 
@@ -1493,7 +1591,9 @@ describe("the field log", () => {
 			code: 2,
 			message: "PIPELINE_ERROR_NETWORK: fetch https://app.test/sw/download/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d failed",
 			networkState: 2,
-			readyState: 1
+			readyState: 1,
+			currentTimeMs: 1500,
+			buffered: "0.00-2.00"
 		})
 
 		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)

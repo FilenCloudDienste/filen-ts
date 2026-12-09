@@ -693,7 +693,42 @@ describe("sw.ts port-backed preview", () => {
 			.filter(msg => typeof msg === "string" && msg.startsWith("preview stream failed"))
 
 		expect(lines).toHaveLength(1)
-		expect(lines[0]).toMatch(/^preview stream failed id=0a1b2c3d range=0-9\/100 err=/)
+		expect(lines[0]).toMatch(/^preview stream failed id=0a1b2c3d range=0-9\/100 delivered=0 err=/)
+	})
+
+	it("warns of an audio response that ended without a byte, and of nothing else that ended", async () => {
+		const { log } = await import("@/lib/log")
+		const lines = () =>
+			[...vi.mocked(log.info).mock.calls, ...vi.mocked(log.warn).mock.calls]
+				.map(([, msg]) => msg)
+				.filter(msg => typeof msg === "string" && msg.includes(" stream ") && !msg.includes("failed"))
+
+		await registerPort("0a1b2c3d-4e5f", 10 * BLOCK_BYTES, "audio/mpeg")
+
+		expect(await bodyOf(get("0a1b2c3d-4e5f", "bytes=0-9").response)).toEqual(expected(0, 9))
+
+		const { response, settled } = get("0a1b2c3d-4e5f", "bytes=20-")
+
+		await response.body?.cancel()
+		await settled
+
+		expect(lines()).toEqual([expect.stringMatching(/^audio stream cancelled empty id=0a1b2c3d range=20-\d+\/\d+$/u)])
+		expect(vi.mocked(log.warn).mock.calls.some(([, msg]) => typeof msg === "string" && msg.startsWith("audio stream cancelled"))).toBe(
+			true
+		)
+	})
+
+	it("logs nothing for a video response the browser cancelled", async () => {
+		const { log } = await import("@/lib/log")
+
+		await registerPort("p1", 10 * BLOCK_BYTES, "video/mp4")
+
+		const { response, settled } = get("p1", "bytes=20-")
+
+		await response.body?.cancel()
+		await settled
+
+		expect(vi.mocked(log.warn).mock.calls.filter(([, msg]) => typeof msg === "string" && msg.includes("stream"))).toEqual([])
 	})
 
 	it("refuses a registration without a port, with a malformed size or with a malformed read-ahead flag", async () => {

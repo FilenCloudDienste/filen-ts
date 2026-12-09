@@ -51,6 +51,53 @@ function midiSong(notes: number): Buffer {
 	return Buffer.from([...header, ...length, ...events])
 }
 
+// The player's element is never in the DOM: an init script keeps the last audio element play() was called on.
+function recordPlayedAudio(): void {
+	const play: unknown = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "play")?.value
+
+	if (typeof play !== "function") {
+		return
+	}
+
+	HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+		if (this instanceof HTMLAudioElement) {
+			Reflect.set(window, "__e2ePlayedAudio", this)
+		}
+
+		return Reflect.apply(play, this, []) as Promise<void>
+	}
+}
+
+// The played element's states, for a failure's report.
+function playedAudioState(page: Page): Promise<string> {
+	return page
+		.evaluate(() => {
+			const audio: unknown = Reflect.get(window, "__e2ePlayedAudio")
+
+			if (!(audio instanceof HTMLAudioElement)) {
+				return "no audio element was played"
+			}
+
+			const buffered: string[] = []
+
+			for (let index = 0; index < audio.buffered.length; index++) {
+				buffered.push(`${audio.buffered.start(index).toFixed(2)}-${audio.buffered.end(index).toFixed(2)}`)
+			}
+
+			return JSON.stringify({
+				readyState: audio.readyState,
+				networkState: audio.networkState,
+				currentTime: audio.currentTime,
+				duration: audio.duration,
+				paused: audio.paused,
+				buffered: buffered.join(" "),
+				error: audio.error?.code ?? null,
+				src: audio.currentSrc
+			})
+		})
+		.catch((error: unknown) => `unreadable: ${String(error)}`)
+}
+
 // Opening the drive row `name` hands it to the persistent player, which plays it: its seek position advances.
 async function playsInPlayer(page: Page, row: Locator, name: string): Promise<void> {
 	await row.dblclick()
@@ -58,15 +105,27 @@ async function playsInPlayer(page: Page, row: Locator, name: string): Promise<vo
 	const bar = page.getByRole("region", { name: "Audio player" })
 
 	await expect(bar.locator(`[title="${name}"]`)).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
-	await expect(bar.getByRole("button", { name: "Pause" })).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
 
-	const seek = bar.getByRole("slider", { name: "Seek" })
+	try {
+		const pause = bar.getByRole("button", { name: "Pause" })
 
-	await expect(seek).toBeEnabled({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+		await expect(pause).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+		// "Pause" also labels the transport while it loads (a spinner in it): playing is its icon alone.
+		await expect(pause.locator('[data-slot="spinner"]')).toHaveCount(0, { timeout: LAZY_VIEWER_TIMEOUT_MS })
 
-	const start = Number(await seek.inputValue())
+		const seek = bar.getByRole("slider", { name: "Seek" })
 
-	await expect.poll(async () => Number(await seek.inputValue()), { timeout: LAZY_VIEWER_TIMEOUT_MS }).toBeGreaterThan(start)
+		await expect(seek).toBeEnabled({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+
+		const start = Number(await seek.inputValue())
+
+		await expect.poll(async () => Number(await seek.inputValue()), { timeout: LAZY_VIEWER_TIMEOUT_MS }).toBeGreaterThan(start)
+	} catch (error) {
+		await test.info().attach(`audio element (${name})`, { body: await playedAudioState(page), contentType: "text/plain" })
+
+		throw error
+	}
+
 	await expect(page.getByRole("dialog")).toHaveCount(0)
 }
 
@@ -81,6 +140,7 @@ test("tracker modules and a MIDI song play in the player, with nothing fetched f
 		}
 	})
 
+	await page.addInitScript(recordPlayedAudio)
 	await bootTo(page)
 
 	const { rows } = await openFixtureRows(page, "preview-synth")

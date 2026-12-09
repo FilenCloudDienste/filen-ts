@@ -25,10 +25,12 @@ function makeAdapter(): {
 	adapter: ReturnType<typeof createDomAudioAdapter>
 	setError: (code: number | null) => void
 	pauses: { count: number }
+	mediaEvents: string[]
 } {
 	let error: MediaError | null = null
 	const failures: (() => Promise<ErrorDTO | null>)[] = []
 	const pauses = { count: 0 }
+	const mediaEvents: string[] = []
 
 	vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => undefined)
 	vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() =>
@@ -46,6 +48,9 @@ function makeAdapter(): {
 		},
 		onPause: () => {
 			pauses.count++
+		},
+		onMediaEvent: kind => {
+			mediaEvents.push(kind)
 		}
 	}
 	const adapter = createDomAudioAdapter(events)
@@ -63,6 +68,7 @@ function makeAdapter(): {
 		failures,
 		adapter,
 		pauses,
+		mediaEvents,
 		setError: code => {
 			error = code === null ? null : ({ code } as MediaError)
 		}
@@ -82,6 +88,24 @@ function readableBytes(): { source: TrackSource; read: ReturnType<typeof vi.fn<R
 		read
 	}
 }
+
+describe("DOM audio adapter — media events", () => {
+	it("forwards its data events, an abort or emptied only once the current source started loading", () => {
+		const { element, adapter, mediaEvents } = makeAdapter()
+
+		adapter.load(readableBytes().source)
+		element.dispatchEvent(new Event("abort"))
+		element.dispatchEvent(new Event("emptied"))
+		element.dispatchEvent(new Event("loadstart"))
+		element.dispatchEvent(new Event("emptied"))
+		element.dispatchEvent(new Event("waiting"))
+		element.dispatchEvent(new Event("stalled"))
+		element.dispatchEvent(new Event("suspend"))
+		element.dispatchEvent(new Event("playing"))
+
+		expect(mediaEvents).toEqual(["emptied", "waiting", "stalled", "suspend", "playing"])
+	})
+})
 
 describe("DOM audio adapter — failures", () => {
 	it("classifies one failure once, shared by the error event and the play() it rejects", async () => {

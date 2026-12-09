@@ -95,6 +95,8 @@ export interface AudioElementEvents {
 	onError: (failure: () => Promise<ErrorDTO | null>) => void
 	// The element paused, other than at its end or on a failure: the engine's own pause, or the browser's or the OS's.
 	onPause: () => void
+	// The element's data events (MediaEventKind), for the stall log. Only the playing element's events listen.
+	onMediaEvent?: (kind: MediaEventKind) => void
 }
 
 // The browser refused to start playback without user activation. The track itself is fine.
@@ -104,6 +106,23 @@ export function isPlayRefused(error: unknown): boolean {
 
 // The element ran out of data (`waiting`) or the network stopped delivering (`stalled`).
 export type StallListener = (kind: "waiting" | "stalled") => void
+
+// The element's account of its data: out of it (`waiting`), the network stopped delivering (`stalled`), the fetch
+// suspended, the current source aborted or emptied, or playback under way again (`playing`).
+export type MediaEventKind = "waiting" | "stalled" | "suspend" | "abort" | "emptied" | "playing"
+
+// How long a stall of the current track lasts before it is logged: a cold start's or a seek's wait ends well before.
+export const STALL_LOG_MS = 8_000
+// The events a stall's log line lists at most.
+const STALL_EVENTS_MAX = 16
+
+// A stall of the current track under way: where it started, the events seen since, and the timer that logs it once it
+// outlasts STALL_LOG_MS (null once logged).
+interface StallEpisode {
+	atMs: number
+	events: MediaEventKind[]
+	timer: ReturnType<typeof setTimeout> | null
+}
 
 // The thin seam over a media element. Everything the engine needs and nothing more, so a fake is
 // trivial. Times are ms (via `sample`). `rebind` swaps which event-callback set a LIVE element reports
@@ -138,6 +157,9 @@ export interface MediaDiagnostics {
 	message: string
 	networkState: number
 	readyState: number
+	currentTimeMs: number
+	// The buffered ranges in seconds, "start-end" separated by spaces.
+	buffered: string
 }
 
 export type AudioElementFactory = (events: AudioElementEvents) => AudioElementAdapter
@@ -356,6 +378,8 @@ export class AudioEngine {
 	// Where a reload (a degrade, a stream retry, an offline hold) resumes the track.
 	private pendingResume: { uuid: string; ms: number } | null = null
 	private watchdog: WatchdogState = INITIAL_WATCHDOG_STATE
+	// A stall of the current track under way (onMediaEvent).
+	private stall: StallEpisode | null = null
 	// How long a warm element takes from play() to being heard here, smoothed: a gapless switch is asked for that early.
 	private startLatencyMs = INITIAL_START_LATENCY_MS
 	private minStartLatencyMs = 0
@@ -503,6 +527,7 @@ export class AudioEngine {
 		return {
 			onTimeUpdate: () => {
 				if (this.holdsCurrent()) {
+					this.stallProgress()
 					this.onTimeUpdate()
 				}
 			},
@@ -512,6 +537,8 @@ export class AudioEngine {
 				}
 			},
 			onEnded: () => {
+				this.endStall()
+
 				if (this.holdsCurrent()) {
 					void this.handleTrackEnd()
 				}
@@ -526,9 +553,74 @@ export class AudioEngine {
 				})
 			},
 			onPause: () => {
+				this.endStall()
 				this.onElementPaused()
+			},
+			onMediaEvent: kind => {
+				this.onMediaEvent(kind)
 			}
 		}
+	}
+
+	// A waiting or stalled element starts a stall; one that outlasts STALL_LOG_MS logs once, at warn, with the events seen
+	// meanwhile and the element's states then. Playing again, or a position that moved, ends it.
+	private onMediaEvent(kind: MediaEventKind): void {
+		const element = this.element
+
+		if (element === null || !this.holdsCurrent()) {
+			return
+		}
+
+		if (kind === "playing") {
+			this.endStall()
+
+			return
+		}
+
+		if (this.stall !== null) {
+			if (this.stall.events.length < STALL_EVENTS_MAX) {
+				this.stall.events.push(kind)
+			}
+
+			return
+		}
+
+		const sample = element.sample()
+
+		// A paused element's fetch may stall too (a restored track not yet played): nothing waits on it.
+		if ((kind !== "waiting" && kind !== "stalled") || sample.paused) {
+			return
+		}
+
+		const stall: StallEpisode = { atMs: sample.currentTimeMs, events: [kind], timer: null }
+
+		stall.timer = setTimeout(() => {
+			stall.timer = null
+
+			if (this.stall === stall && this.holdsCurrent()) {
+				log.warn("audio", `media stalled for ${String(STALL_LOG_MS)}ms`, {
+					events: stall.events.join(" "),
+					...this.failureContext(),
+					...this.mediaDiagnostics()
+				})
+			}
+		}, STALL_LOG_MS)
+		this.stall = stall
+	}
+
+	// A position past where the stall started ends it.
+	private stallProgress(): void {
+		if (this.stall !== null && (this.element?.sample().currentTimeMs ?? 0) > this.stall.atMs) {
+			this.endStall()
+		}
+	}
+
+	private endStall(): void {
+		if (this.stall !== null && this.stall.timer !== null) {
+			clearTimeout(this.stall.timer)
+		}
+
+		this.stall = null
 	}
 
 	// The element stopped while the transport still says playing: the browser or the OS paused it (an interruption,
@@ -1142,6 +1234,7 @@ export class AudioEngine {
 		// The incoming is the current track from here: the store, the scrubber and the Media Session switch at fade
 		// start. The outgoing's source stays alive with the fading element.
 		this.element = starting.incoming
+		this.endStall()
 		this.currentSource = starting.source
 		this.loadedTrackUuid = track.uuid
 		starting.incoming.rebind(this.playbackEvents())
@@ -1887,6 +1980,7 @@ export class AudioEngine {
 
 		const fading: Fading = { element: outgoing, source: this.currentSource, timer: null, endsAt: Number.POSITIVE_INFINITY }
 
+		this.endStall()
 		this.currentSource = null
 		outgoing.rebind(this.fadingEvents(outgoing))
 		fading.timer = setTimeout(() => {
@@ -2059,6 +2153,10 @@ export class AudioEngine {
 			this.currentSource.release()
 		}
 
+		if (this.currentSource !== source) {
+			this.endStall()
+		}
+
 		this.currentSource = source
 	}
 
@@ -2136,7 +2234,9 @@ export class AudioEngine {
 			mediaCode: diagnostics.code,
 			mediaMessage: redactLogText(diagnostics.message),
 			networkState: diagnostics.networkState,
-			readyState: diagnostics.readyState
+			readyState: diagnostics.readyState,
+			currentTimeMs: diagnostics.currentTimeMs,
+			buffered: diagnostics.buffered
 		}
 	}
 

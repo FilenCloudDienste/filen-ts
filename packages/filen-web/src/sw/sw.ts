@@ -96,6 +96,7 @@ function cap(what: string): (now: number) => boolean {
 const streamFailureCap = cap("stream failed")
 const notFoundCap = cap("not found")
 const healCap = cap("re-registration")
+const emptyAudioEndCap = cap("audio stream empty")
 
 // A response that was not a whole watched download (an inline preview's piece, a ranged probe of a file) failed
 // mid-stream: the SDK's error kind and server code. One the browser cancelled (a seek, an element let go) is not.
@@ -103,7 +104,8 @@ function logStreamFailure(
 	what: "preview" | "file",
 	id: string,
 	range: { start: number; end: number; total: number },
-	error: unknown
+	error: unknown,
+	delivered?: number
 ): void {
 	if (!streamFailureCap(Date.now())) {
 		return
@@ -111,8 +113,23 @@ function logStreamFailure(
 
 	swLog(
 		"warn",
-		`${what} stream failed id=${logId(id)} range=${String(range.start)}-${String(range.end)}/${String(range.total)} err=${errorLogText(toErrorDTO(error))}`
+		`${what} stream failed id=${logId(id)} range=${String(range.start)}-${String(range.end)}/${String(range.total)}${delivered === undefined ? "" : ` delivered=${String(delivered)}`} err=${errorLogText(toErrorDTO(error))}`
 	)
+}
+
+// How a range port body ended: past its last byte, cancelled by the browser (a seek, an element let go), closed where
+// it stood as its page released the registration, or failed.
+type PortBodyOutcome = "complete" | "cancelled" | "released" | "error"
+
+// An audio response that ended without handing on a byte (cancelled, or its registration released): the element that
+// asked for it got nothing from it. Warn, so the page's console (and an e2e run's) shows it; a seek or a skip after
+// bytes went out, and every other kind of response, log nothing.
+function logEmptyAudioEnd(id: string, range: { start: number; end: number; total: number }, outcome: "cancelled" | "released"): void {
+	if (!emptyAudioEndCap(Date.now())) {
+		return
+	}
+
+	swLog("warn", `audio stream ${outcome} empty id=${logId(id)} range=${String(range.start)}-${String(range.end)}/${String(range.total)}`)
 }
 
 // A range or download request for an id this worker cannot serve (404).
@@ -703,14 +720,14 @@ interface PortSpares {
 // nothing is read past `end`. A cancel aborts every read in flight and leaves the windows that had arrived to
 // `spares`, which also serves any window an earlier response left. `ends` holds the body's quiet ending while it is
 // open: run (the page released the registration), it aborts the reads and closes the body where it stands, so the
-// consumer sees a finished body rather than an error. `finish` hears whether the body closed after byte `end`, and the
-// error a failed read errored it with.
+// consumer sees a finished body rather than an error. `finish` hears how the body ended, the bytes it handed on, and
+// the error a failed read errored it with.
 function portBody(
 	reader: RangePortReader,
 	start: number,
 	end: number,
 	readAhead: number,
-	finish: (complete: boolean, error?: unknown) => void,
+	finish: (outcome: PortBodyOutcome, delivered: number, error?: unknown) => void,
 	spares?: PortSpares,
 	ends?: Set<() => void>
 ): ReadableStream<Uint8Array> {
@@ -724,7 +741,7 @@ function portBody(
 	let finished = false
 	let ended = false
 	let quietEnd: (() => void) | undefined
-	const settle = (complete: boolean, error?: unknown) => {
+	const settle = (outcome: PortBodyOutcome, error?: unknown) => {
 		if (!finished) {
 			finished = true
 			reads.abort()
@@ -733,7 +750,7 @@ function portBody(
 				ends?.delete(quietEnd)
 			}
 
-			finish(complete, error)
+			finish(outcome, position - start, error)
 		}
 	}
 	const readWindow = () => {
@@ -768,7 +785,7 @@ function portBody(
 			start(controller) {
 				if (position > end) {
 					controller.close()
-					settle(true)
+					settle("complete")
 
 					return
 				}
@@ -780,7 +797,7 @@ function portBody(
 
 					ended = true
 					controller.close()
-					settle(false)
+					settle("released")
 				}
 				ends?.add(quietEnd)
 			},
@@ -816,7 +833,7 @@ function portBody(
 
 					if (position > end) {
 						controller.close()
-						settle(true)
+						settle("complete")
 					}
 				} catch (e) {
 					// Ended quietly while this read waited: its abort is not the body's failure.
@@ -825,7 +842,7 @@ function portBody(
 					}
 
 					controller.error(e)
-					settle(false, e)
+					settle("error", e)
 				}
 			},
 			cancel(reason) {
@@ -840,7 +857,7 @@ function portBody(
 				}
 
 				reads.abort(reason)
-				settle(false)
+				settle("cancelled")
 			}
 		},
 		{ highWaterMark: 0 }
@@ -872,12 +889,17 @@ function handlePortPreview(event: FetchEvent, id: string, pending: PendingPortPr
 		served.start,
 		served.end,
 		pending.readAhead,
-		(complete, error) => {
-			if (error !== undefined) {
-				logStreamFailure(inline ? "preview" : "file", id, { start: served.start, end: served.end, total }, error)
+		(outcome, delivered, error) => {
+			const what = inline ? "preview" : "file"
+			const range = { start: served.start, end: served.end, total }
+
+			if (outcome === "error") {
+				logStreamFailure(what, id, range, error, delivered)
+			} else if (outcome !== "complete" && delivered === 0 && pending.contentType.startsWith("audio/")) {
+				logEmptyAudioEnd(id, range, outcome)
 			}
 
-			done.resolve(complete)
+			done.resolve(outcome === "complete")
 		},
 		{
 			take: start => takeSpare(pending, start),

@@ -207,6 +207,16 @@ export async function resolveTrackSource(track: QueueTrack, signal: AbortSignal)
 	}
 }
 
+function bufferedRanges(ranges: TimeRanges): string {
+	const parts: string[] = []
+
+	for (let index = 0; index < ranges.length; index++) {
+		parts.push(`${ranges.start(index).toFixed(2)}-${ranges.end(index).toFixed(2)}`)
+	}
+
+	return parts.join(" ")
+}
+
 // The shared element builder. `events` is mutable (via `rebind`) rather than captured once in the
 // listener closures: the prefetch element is created with inert events while it warms silently in the
 // background, then rebound to the real playback events at the instant the engine promotes it — without
@@ -220,6 +230,8 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 	// A MediaSource session still attaching: playing waits for it, there is nothing to play before.
 	let attaching: Promise<void> | null = null
 	let failure: { error: MediaError; dto: Promise<ErrorDTO> } | null = null
+	// The source handed over last has started loading (its loadstart), so an abort or emptied is its own.
+	let sourceStarted = false
 
 	// One classification per failure of the loaded source, shared by the error event and the play() the
 	// failure rejects, so whichever reaches the engine first carries the kind and the other is superseded.
@@ -256,9 +268,31 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 	})
 	element.addEventListener("waiting", () => {
 		stallListener?.("waiting")
+		events.onMediaEvent?.("waiting")
 	})
 	element.addEventListener("stalled", () => {
 		stallListener?.("stalled")
+		events.onMediaEvent?.("stalled")
+	})
+	element.addEventListener("suspend", () => {
+		events.onMediaEvent?.("suspend")
+	})
+	element.addEventListener("playing", () => {
+		events.onMediaEvent?.("playing")
+	})
+	// Handing the element a source aborts and empties the one before, ahead of the new one's loadstart.
+	element.addEventListener("loadstart", () => {
+		sourceStarted = true
+	})
+	element.addEventListener("abort", () => {
+		if (sourceStarted) {
+			events.onMediaEvent?.("abort")
+		}
+	})
+	element.addEventListener("emptied", () => {
+		if (sourceStarted) {
+			events.onMediaEvent?.("emptied")
+		}
 	})
 	element.addEventListener("error", () => {
 		const error = element.error
@@ -284,6 +318,7 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 		load: next => {
 			source = next
 			failure = null
+			sourceStarted = false
 
 			if (next.media.kind === "url") {
 				attaching = null
@@ -328,6 +363,7 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 		},
 		clear: () => {
 			cancelHeldPause(element)
+			sourceStarted = false
 			element.removeAttribute("src")
 			element.load()
 		},
@@ -349,7 +385,9 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 			code: element.error?.code ?? null,
 			message: element.error?.message ?? "",
 			networkState: element.networkState,
-			readyState: element.readyState
+			readyState: element.readyState,
+			currentTimeMs: Math.round(element.currentTime * 1000),
+			buffered: bufferedRanges(element.buffered)
 		}),
 		dispose: () => {
 			cancelHeldPause(element)

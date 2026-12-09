@@ -62,7 +62,7 @@ async function flush(): Promise<void> {
 interface FakeElement {
 	adapter: AudioElementAdapter
 	calls: { load: string[]; play: number; pause: number; clear: number; dispose: number; rebindCount: number }
-	fire: (name: keyof AudioElementEvents) => void
+	fire: (name: Exclude<keyof AudioElementEvents, "onMediaEvent">) => void
 	failFormat: () => void
 	// A failure whose classification resolves only when `classified` does.
 	failLater: (classified: Promise<"format" | "other">) => void
