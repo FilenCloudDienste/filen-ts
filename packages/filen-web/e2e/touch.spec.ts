@@ -74,9 +74,14 @@ test.describe("touch", () => {
 		// A finger that travels is a pan: held past the delay, it still selects nothing.
 		const start = await centerOf(download)
 
-		await touchStart(cdp, start)
-		for (let step = 1; step <= 6; step++) {
-			await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x, y: start.y + step * 8 }] })
+		// Start and the first move past both slops go out together: a starved round trip
+		// between them could outlast the long-press delay. One socket keeps their order.
+		await Promise.all([
+			touchStart(cdp, start),
+			cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x, y: start.y + 24 }] })
+		])
+		for (let step = 1; step <= 4; step++) {
+			await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x, y: start.y + 24 + step * 8 }] })
 		}
 		await page.waitForTimeout(HOLD_MS)
 		await touchEnd(cdp)
