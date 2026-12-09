@@ -80,9 +80,19 @@ export function DirectoryGlyph({ color, className }: { color: DirColor; classNam
 // so a caller with just a file NAME — no full DriveItem to hand ItemIcon below — can still render the
 // exact same glyph set; transferRow.tsx's leading type-icon (a transfer row has no DriveItem, only the
 // name/size the store carries) is the first such caller.
-export function FileTypeIcon({ iconKey, className }: { iconKey: FileIconKey; className?: string | undefined }) {
+export function FileTypeIcon({
+	iconKey,
+	className,
+	thumbPending
+}: {
+	iconKey: FileIconKey
+	className?: string | undefined
+	// Marks the icon standing in for a thumbnail still on its way (ItemThumbnail), for the e2e specs.
+	thumbPending?: boolean | undefined
+}) {
 	return (
 		<img
+			data-thumb-pending={thumbPending === true ? "" : undefined}
 			src={FILE_ICON_URL[iconKey]}
 			alt=""
 			aria-hidden="true"
@@ -96,7 +106,15 @@ export function FileTypeIcon({ iconKey, className }: { iconKey: FileIconKey; cla
 // A drive item's icon: a directory to a folder glyph tinted by its own color (a shared directory reads
 // as the neutral default, mirroring the info hero), a file to its type-icon asset. An undecryptable
 // file has no name to route on and falls to the generic "other" glyph.
-export function ItemIcon({ item, className }: { item: DriveItem; className?: string | undefined }) {
+export function ItemIcon({
+	item,
+	className,
+	thumbPending
+}: {
+	item: DriveItem
+	className?: string | undefined
+	thumbPending?: boolean | undefined
+}) {
 	const base = asDirectoryOrFile(item)
 	const verdict = useFileKindVerdict(base.type === "file" ? base.data.uuid : undefined)
 
@@ -113,6 +131,7 @@ export function ItemIcon({ item, className }: { item: DriveItem; className?: str
 		<FileTypeIcon
 			iconKey={fileIconKey(base.data.decryptedMeta?.name ?? "", base.data.decryptedMeta?.mime, base.data.uuid, verdict)}
 			className={className}
+			thumbPending={thumbPending}
 		/>
 	)
 }

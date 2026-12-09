@@ -39,10 +39,13 @@ export function ItemThumbnail({
 	const [thumbFailed, setThumbFailed] = useState(false)
 
 	if (typeof thumbUrl !== "string" || thumbFailed) {
+		const pending = thumbUrl === undefined && !thumbFailed
+
 		return (
 			<ItemIcon
 				item={item}
-				className={cn(iconClassName, thumbUrl === undefined && !thumbFailed && "animate-in delay-150 fill-mode-backwards fade-in")}
+				thumbPending={pending && generate !== false}
+				className={cn(iconClassName, pending && "animate-in delay-150 fill-mode-backwards fade-in")}
 			/>
 		)
 	}

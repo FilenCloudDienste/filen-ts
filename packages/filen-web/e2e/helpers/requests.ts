@@ -74,6 +74,8 @@ export function trackForeignRequests(context: BrowserContext, { strictPreview }:
 export interface EgestObserver {
 	// Chunk requests to the egest hosts since the start or the last reset().
 	requests: () => number
+	// Their urls, oldest first.
+	urls: () => readonly URL[]
 	// Their response body bytes, once every finished one is measured.
 	bytes: () => Promise<number>
 	reset: () => void
@@ -100,16 +102,21 @@ async function responseBytes(request: Request): Promise<number> {
 // "nothing was downloaded" and the measure of a ranged read. `of` narrows the count to the reads it accepts.
 export function observeEgest(context: BrowserContext, { of = () => true }: { of?: (url: URL) => boolean } = {}): EgestObserver {
 	let requests = 0
+	let urls: URL[] = []
 	let measured: Promise<number>[] = []
-	const isEgest = (request: Request): boolean => {
+	const egestUrl = (request: Request): URL | null => {
 		const url = networkUrl(request)
 
-		return url !== null && isFamilyHost(url.hostname, "egest") && of(url)
+		return url !== null && isFamilyHost(url.hostname, "egest") && of(url) ? url : null
 	}
+	const isEgest = (request: Request): boolean => egestUrl(request) !== null
 
 	context.on("request", request => {
-		if (isEgest(request)) {
+		const url = egestUrl(request)
+
+		if (url !== null) {
 			requests++
+			urls.push(url)
 		}
 	})
 	context.on("requestfinished", request => {
@@ -124,9 +131,11 @@ export function observeEgest(context: BrowserContext, { of = () => true }: { of?
 
 	return {
 		requests: () => requests,
+		urls: () => urls,
 		bytes: async () => (await Promise.all(measured)).reduce((sum, size) => sum + size, 0),
 		reset: () => {
 			requests = 0
+			urls = []
 			measured = []
 		}
 	}

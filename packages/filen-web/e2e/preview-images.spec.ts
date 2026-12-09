@@ -6,7 +6,7 @@ import { itemRow, openArchive, openRowMenu } from "./helpers/archive"
 import { menuItemName } from "./helpers/menu"
 import { revealPickerRow } from "./helpers/rows"
 import { trackCspViolations } from "./helpers/csp"
-import { observeEgest, trackForeignRequests, type EgestObserver } from "./helpers/requests"
+import { egestFileOf, observeEgest, trackForeignRequests, type EgestObserver } from "./helpers/requests"
 import { closeLinkDialog, createLink, openLinkDialog } from "./helpers/publicLinks"
 import { PDF_BYTES } from "./helpers/fixtureBytes"
 import {
@@ -566,6 +566,59 @@ async function expectNativeImage(page: Page, name: string): Promise<void> {
 
 const [HUGE, HUGE_PADDED] = FIXTURE_FILES["images-huge"]
 
+// Whether row `name`'s thumbnail is done: drawn, or its icon no longer waiting for one (a file left without a thumbnail).
+async function thumbnailDone(listbox: Locator, name: string): Promise<boolean> {
+	const row = itemRow(listbox, name)
+
+	return (await row.locator('img[src^="blob:"]').count()) > 0 || (await row.locator("[data-thumb-pending]").count()) === 0
+}
+
+// The SDK worker's calls that read a file's bytes or make or store a thumbnail (the details panel's photo header read
+// among them); not the socket subscription or a listing.
+const READ_SDK_CALL = /^(download|read|open\w*Range|probe|store\w*Thumbnail|copyThumbnails)/u
+
+// The rows' thumbnails done, no thumbnail decode or SDK call in flight, and no download request between two looks.
+async function thumbnailsSettled(page: Page, listbox: Locator, names: readonly string[], egest: EgestObserver): Promise<void> {
+	let last = -1
+
+	await expect
+		.poll(
+			async () => {
+				const now = egest.requests()
+
+				for (const name of names) {
+					if (!(await thumbnailDone(listbox, name))) {
+						last = -1
+
+						return false
+					}
+				}
+
+				const busy = await page.evaluate(
+					reads =>
+						window.__filenE2E.pendingSdkCalls().filter(call => new RegExp(reads, "u").test(call.method)).length +
+						window.__filenE2E.pendingWorkerCalls().filter(call => call.method.startsWith("thumbnail-sdk make")).length,
+					READ_SDK_CALL.source
+				)
+				const still = now === last && busy === 0
+
+				last = now
+
+				return still
+			},
+			{ intervals: [1500], timeout: 60_000 }
+		)
+		.toBe(true)
+}
+
+// The egest requests seen since the last reset, as file/chunk.
+function egestReads(egest: EgestObserver): string {
+	return egest
+		.urls()
+		.map(url => `${egestFileOf(url) ?? "?"}/${url.pathname.split("/").at(-1) ?? "?"}`)
+		.join(", ")
+}
+
 // Chromium reports the service worker's requests to the context; Firefox and WebKit do not, so there the <img>'s own
 // stream is not seen and only a read from the page's SDK worker (a head read) would be.
 function streamedChunks(browserName: string, chunks: number): number {
@@ -583,7 +636,7 @@ test("a 60 MP native image opens as the browser's own <img> on a desktop, with n
 
 	const listbox = await gotoFixture(page, "images-huge")
 
-	await egestQuiet(egest)
+	await thumbnailsSettled(page, listbox, [HUGE, HUGE_PADDED], egest)
 
 	// Each file's chunks (1 MiB each), streamed to the <img>: nothing read ahead of them.
 	for (const [name, chunks] of [
@@ -593,7 +646,7 @@ test("a 60 MP native image opens as the browser's own <img> on a desktop, with n
 		egest.reset()
 		await itemRow(listbox, name).dblclick()
 		await expectNativeImage(page, name)
-		expect(egest.requests(), name).toBe(streamedChunks(browserName, chunks))
+		expect(egest.requests(), `${name}: ${egestReads(egest)}`).toBe(streamedChunks(browserName, chunks))
 		await page.keyboard.press("Escape")
 		await expect(picture(page, name)).toHaveCount(0)
 		// The row the double-click selected is the details panel's once the preview is gone (it reads nothing while
