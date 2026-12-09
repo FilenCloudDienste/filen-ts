@@ -192,7 +192,8 @@ test.describe("service worker", () => {
 
 			// A 404, not the 204 a navigation would get: fetch() issues a cors-mode request, and the
 			// worker's own handler branches on that (sw.ts's handleDownload).
-			expect(result.logoutAck).toEqual({ ok: true })
+			// The ack also names the worker instance.
+			expect(result.logoutAck).toMatchObject({ ok: true })
 			expect(result.afterLogoutStatus).toBe(404)
 		})
 	})

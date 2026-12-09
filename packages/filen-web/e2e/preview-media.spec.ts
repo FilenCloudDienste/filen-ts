@@ -203,7 +203,9 @@ test("image/video/audio previews stream over the SW's inline route: range-seekab
 	// ---- a resolved stream that fails MID-CONSUMPTION (network drop, an SW-side decrypt abort, a
 	// lifecycle hiccup) — never just a registration failure — must still recover, not strand the
 	// browser's own broken-media state on screen. The service worker dropping every registration (its
-	// logout message, what a worker restart amounts to) and reloading the same stream reproduces exactly
+	// logout message with refuse false, what a worker restart amounts to: a plain logout would also refuse
+	// this tab's session handover for a while, as after a real sign-out, and fail the audio leg below)
+	// and reloading the same stream reproduces exactly
 	// that: handleDownload (sw.ts) 404s an id it no longer holds, and the stream the element was given is
 	// the one that fails, as in production. The player moves to MediaSource fed by the remux worker over
 	// the SDK worker's range port (never a whole-file buffer), so the element's source becomes a
@@ -220,7 +222,7 @@ test("image/video/audio previews stream over the SW's inline route: range-seekab
 			channel.port1.onmessage = resolve
 		})
 
-		controller.postMessage({ type: logoutType }, [channel.port2])
+		controller.postMessage({ type: logoutType, refuse: false }, [channel.port2])
 		await acked
 
 		// The same stream (the worker routes by path), past Chromium's media cache, which would otherwise
