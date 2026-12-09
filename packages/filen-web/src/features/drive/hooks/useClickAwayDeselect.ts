@@ -6,7 +6,9 @@ import { isKeepSelectionTarget, isPlainPointerClick, isScrollbarPress } from "@/
 
 // The press a click resolves against. `ignore` is decided at pointerdown, before anything reacts to it:
 // a press that dismisses an open menu or lands on a dialog's backdrop only closes that layer, and a
-// press in a scrollbar gutter only scrolls.
+// press in a scrollbar gutter only scrolls. A press on an item or control keeps the selection even
+// when its click lands elsewhere: WebKit targets a click whose mousedown and mouseup hit different
+// elements (a menu trigger that opens on press under a new backdrop) at their common ancestor.
 interface Press {
 	x: number
 	y: number
@@ -40,6 +42,8 @@ export function useClickAwayDeselect(active: boolean, clear: () => void): void {
 
 				ignore = isScrollbarPress(event.clientX - bounds.left, event.clientY - bounds.top, event.target)
 			}
+
+			ignore = ignore || isKeepSelectionTarget(event.target, document.getElementById("root"))
 
 			press = { x: event.clientX, y: event.clientY, ignore }
 		}

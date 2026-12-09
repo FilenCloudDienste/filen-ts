@@ -296,6 +296,24 @@ describe("useClickAwayDeselect", () => {
 		expect(clear).not.toHaveBeenCalled()
 	})
 
+	it("keeps the selection when a press on a control ends in a click on a non-control ancestor", () => {
+		const clear = vi.fn()
+
+		renderHook(() => {
+			useClickAwayDeselect(true, clear)
+		})
+		// WebKit: the trigger opened on press under a new backdrop, so the click goes to the common ancestor.
+		byId("sort").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, clientX: 10, clientY: 10 }))
+		byId("page-header").dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, detail: 1, clientX: 10, clientY: 10 }))
+
+		expect(clear).not.toHaveBeenCalled()
+
+		// A press on empty space still clears.
+		press(byId("header-gap"))
+
+		expect(clear).toHaveBeenCalledTimes(1)
+	})
+
 	it("treats a press that travelled past the drag threshold as a drag, not a click", () => {
 		const clear = vi.fn()
 

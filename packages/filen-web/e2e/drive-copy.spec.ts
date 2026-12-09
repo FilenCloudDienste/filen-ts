@@ -111,7 +111,10 @@ test.describe("drive copy", () => {
 			// Both rows selected: the bulk bar's Copy menu opens the picker on the whole selection.
 			await listbox.getByRole("option", { name: firstName }).click()
 			await listbox.getByRole("option", { name: secondName }).click({ modifiers: ["Shift"] })
-			await page.getByRole("toolbar", { name: "Selection actions" }).getByRole("button", { name: "Copy", exact: true }).click()
+			const copyButton = page.getByRole("toolbar", { name: "Selection actions" }).getByRole("button", { name: "Copy", exact: true })
+
+			await copyButton.click()
+			await expect(copyButton).toHaveAttribute("aria-expanded", "true")
 			await page.getByRole("menuitem", { name: menuItemName("Choose destination…") }).click()
 
 			const dialog = page.getByRole("dialog", { name: "Copy to" })
