@@ -67,8 +67,8 @@ interface Fit {
 
 const OPENING_FIT: Fit = { mode: "auto", page: 1 }
 
-// How long a Next/Previous target stands as the page to step from while its scroll runs: a target that never
-// becomes the page most in view (a last page shorter than the view) expires after it.
+// How long a Next/Previous target stands as the page to step from after its scroll starts or last moved: a target
+// that never becomes the page most in view (a last page shorter than the view) expires once the scroll stops.
 const NAVIGATION_SETTLE_MS = 1000
 
 // A point of the view (from the scroller's top-left) as fractions of the page under it, kept there across a zoom.
@@ -135,8 +135,8 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	// scale change, so a zoom that changed nothing leaves no stale anchor for the next.
 	const anchorRef = useRef<ZoomAnchor | null>(null)
 	// The last Next/Previous/go-to target while its scroll runs: the next step counts from it, not from the page
-	// most in view, which lags a smooth scroll.
-	const pendingRef = useRef<{ readonly page: number; readonly until: number } | null>(null)
+	// most in view, which lags a smooth scroll. Each scroll event while it stands pushes `until` on.
+	const pendingRef = useRef<{ readonly page: number; until: number } | null>(null)
 	// Bumped by every navigation, so a destination whose page loads late does not override a newer one.
 	const navigation = useRef(0)
 	const [find, setFind] = useState<FindState>(CLOSED)
@@ -159,6 +159,12 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			pendingRef.current = null
 		}
 
+		// A key in the view that the host's keymap left to the browser (it prevents the ones it takes) scrolls natively.
+		// On the window in the bubble phase, so it runs after the keymap: a Next key keeps stepping from its target.
+		const onKeyDown = (event: KeyboardEvent): void => {
+			if (!event.defaultPrevented && event.target instanceof Node && scroller.contains(event.target)) pendingRef.current = null
+		}
+
 		const onWheel = (event: WheelEvent): void => {
 			if (!event.ctrlKey && !event.metaKey) {
 				pendingRef.current = null
@@ -179,10 +185,12 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 		scroller.addEventListener("wheel", onWheel, { passive: false })
 		scroller.addEventListener("pointerdown", onPointerDown, { passive: true })
+		window.addEventListener("keydown", onKeyDown)
 
 		return () => {
 			scroller.removeEventListener("wheel", onWheel)
 			scroller.removeEventListener("pointerdown", onPointerDown)
+			window.removeEventListener("keydown", onKeyDown)
 		}
 	}, [])
 
@@ -221,7 +229,21 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			if (frame === 0) frame = requestAnimationFrame(measure)
 		}
 
-		scroller.addEventListener("scroll", schedule, { passive: true })
+		// A scroll keeps a standing target alive; one after it expired drops it for good.
+		const onScroll = (): void => {
+			const pending = pendingRef.current
+
+			if (pending !== null) {
+				const now = performance.now()
+
+				if (now < pending.until) pending.until = now + NAVIGATION_SETTLE_MS
+				else pendingRef.current = null
+			}
+
+			schedule()
+		}
+
+		scroller.addEventListener("scroll", onScroll, { passive: true })
 
 		const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null
 
@@ -232,7 +254,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		schedule()
 
 		return () => {
-			scroller.removeEventListener("scroll", schedule)
+			scroller.removeEventListener("scroll", onScroll)
 			observer?.disconnect()
 			cancelAnimationFrame(frame)
 		}
@@ -344,6 +366,9 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 				if (navigation.current !== sequence || scroller === null) return
 
+				// The scroll starts only now: the target stands from here, not from the click.
+				pendingRef.current = { page: clamped, until: performance.now() + NAVIGATION_SETTLE_MS }
+
 				const [x, y] = proxy
 					.getViewport({ scale: at, rotation: pdfPageRotation(proxy.rotate, turn) })
 					.convertToViewportPoint(left ?? 0, top)
@@ -363,7 +388,10 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			},
 			() => {
 				// An unreadable page is still a page to go to.
-				if (navigation.current === sequence) element.scrollIntoView({ behavior, block: "start" })
+				if (navigation.current !== sequence) return
+
+				pendingRef.current = { page: clamped, until: performance.now() + NAVIGATION_SETTLE_MS }
+				element.scrollIntoView({ behavior, block: "start" })
 			}
 		)
 	}

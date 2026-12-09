@@ -172,6 +172,7 @@ test("EPUB, FB2 and MOBI books open laid out, find, follow the outline, relayout
 
 		// Back to the opening chapter, then a larger text size: the book is laid out again and the chapter stays.
 		await tree.getByRole("treeitem", { name: "Opening" }).click()
+		await expect(page.getByRole("textbox", { name: preview.previewCommandBarPageNumber })).toHaveValue("1")
 		// The relayout itself is observed, not its veil (which a short book shows for less than a poll): a larger text
 		// size lays the book out over more pages.
 		const pagesBefore = await pageCount(page)

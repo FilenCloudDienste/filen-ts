@@ -1807,3 +1807,74 @@ describe("usePdfViewer page steps", () => {
 		expect(scrolled.at(-1)).toBe(pageElement(2))
 	})
 })
+
+describe("usePdfViewer pending target", () => {
+	it("keeps a target standing while its scroll still moves, and drops it once the scroll stops", async () => {
+		const scroll = stubLayout(400, 300)
+		const { pdfjs, opened } = fakePdfJs([fakePage([], [], 200), fakePage([], [], 200), fakePage([], [], 200), fakePage([], [], 200)])
+
+		await mount(pdfjs, opened)
+
+		const scroller = host.firstElementChild as HTMLElement
+		let now = 10_000
+
+		vi.spyOn(performance, "now").mockImplementation(() => now)
+		act(() => {
+			latest.viewer?.dispatch({ type: "page.next" })
+		})
+		expect(latest.viewer?.anchorPage()).toBe(2)
+
+		// Still moving past the first second: the target stands, though page 1 is still the one in view.
+		now += 900
+		scroll.top = 40
+		scroller.dispatchEvent(new Event("scroll"))
+		await settle()
+		now += 600
+		expect(latest.viewer?.state.page).toBe(1)
+		expect(latest.viewer?.anchorPage()).toBe(2)
+
+		// No scroll for a second: the page in view counts again, and a later scroll does not revive the target.
+		now += 500
+		expect(latest.viewer?.anchorPage()).toBe(1)
+		scroller.dispatchEvent(new Event("scroll"))
+		await settle()
+		now -= 1500
+		expect(latest.viewer?.anchorPage()).toBe(1)
+	})
+
+	it("keeps stepping from the target on keys a keymap takes, and drops it on a key left to the browser", async () => {
+		stubLayout(400, 300)
+		const { pdfjs, opened } = fakePdfJs([fakePage([], [], 200), fakePage([], [], 200), fakePage([], [], 200), fakePage([], [], 200)])
+
+		await mount(pdfjs, opened)
+
+		// A host keymap as the reader's: delegated at the root, it takes N and prevents it.
+		const keymap = (event: KeyboardEvent): void => {
+			if (event.key !== "n") return
+
+			event.preventDefault()
+			latest.viewer?.dispatch({ type: "page.next" })
+		}
+
+		host.addEventListener("keydown", keymap)
+
+		const scroller = host.firstElementChild as HTMLElement
+		const key = (name: string): void => {
+			act(() => {
+				scroller.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }))
+			})
+		}
+
+		try {
+			key("n")
+			key("n")
+			expect(scrolled.at(-1)).toBe(pageElement(3))
+			expect(latest.viewer?.anchorPage()).toBe(3)
+
+			key("ArrowDown")
+			expect(latest.viewer?.anchorPage()).toBe(1)
+		} finally {
+			host.removeEventListener("keydown", keymap)
+		}
+	})
+})
