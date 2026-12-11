@@ -70,4 +70,48 @@ describe("the stream-download guard", () => {
 		await expect(save.canStreamToSw()).resolves.toBe(false)
 		await expect(save.assertSwStreamable()).rejects.toMatchObject({ dto: { kind: DOWNLOAD_NEEDS_RELOAD } })
 	})
+
+	it("waits for this app's worker to claim an uncontrolled page, then streams through it", async () => {
+		type Listener = () => void
+		const listeners = new Set<Listener>()
+		const active = { state: "activated", postMessage: vi.fn() }
+		const registration = { installing: null, waiting: null, active, addEventListener: vi.fn(), removeEventListener: vi.fn() }
+		const serviceWorker = {
+			controller: null as typeof active | null,
+			ready: Promise.resolve({ active }),
+			register: vi.fn(() => Promise.resolve(registration)),
+			addEventListener: (_type: string, cb: Listener) => {
+				listeners.add(cb)
+			},
+			removeEventListener: (_type: string, cb: Listener) => {
+				listeners.delete(cb)
+			}
+		}
+
+		vi.stubGlobal("navigator", { serviceWorker })
+		vi.stubGlobal("document", { addEventListener: vi.fn() })
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(() => Promise.resolve(Response.json({ v: SW_PROTOCOL_VERSION })))
+		)
+
+		const { save, register } = await freshModules()
+
+		register.registerSW(vi.fn())
+
+		const streamable = save.canStreamToSw()
+
+		await vi.waitFor(() => {
+			expect(listeners.size).toBe(2)
+		})
+
+		serviceWorker.controller = active
+
+		for (const listener of [...listeners]) {
+			listener()
+		}
+
+		await expect(streamable).resolves.toBe(true)
+		expect(listeners.size).toBe(1)
+	})
 })

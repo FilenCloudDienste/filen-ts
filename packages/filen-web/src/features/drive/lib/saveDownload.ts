@@ -29,9 +29,10 @@ import {
 	SW_MSG_WATCH_DOWNLOAD,
 	SW_REQUEST_TIMEOUT_MS,
 	SW_INIT_CLIENT_TIMEOUT_MS,
+	SW_CONTROL_TIMEOUT_MS,
 	type SwDownloadStatus
 } from "@/lib/sw/protocol"
-import { controllerIsCurrent, knownControllerProtocolVersion } from "@/lib/sw/register"
+import { awaitTakeover, controllerIsCurrent, knownControllerProtocolVersion } from "@/lib/sw/register"
 import { withSwFailureLog } from "@/lib/sw/downloadFailureLog"
 import { log } from "@/lib/log"
 import { noteSwInstance } from "@/lib/sw/instance"
@@ -464,13 +465,26 @@ export function canTransferStreams(): boolean {
 
 // Whether bytes the page streams itself can save through the service worker (triggerSwStreamDownload): this app's
 // worker of this page's protocol controls the page and a stream can be posted to it. The controller's version is
-// asked once per controller (controllerIsCurrent), and the stream download reuses that answer.
+// asked once per controller (controllerIsCurrent), and the stream download reuses that answer. While this app's
+// worker is still taking over (from no controller or the previous web app's), its takeover is awaited, briefly,
+// rather than leaving the capped in-memory save.
 export async function canStreamToSw(): Promise<boolean> {
-	if (!("serviceWorker" in navigator) || navigator.serviceWorker.controller === null || !canTransferStreams()) {
+	if (!("serviceWorker" in navigator) || !canTransferStreams()) {
 		return false
 	}
 
-	if (await controllerIsCurrent()) {
+	const before = navigator.serviceWorker.controller
+
+	if (before !== null && (await controllerIsCurrent())) {
+		return true
+	}
+
+	await awaitTakeover(SW_CONTROL_TIMEOUT_MS)
+
+	// Only a new controller is asked again: the one already answered keeps its answer.
+	const after = navigator.serviceWorker.controller
+
+	if (after !== null && after !== before && (await controllerIsCurrent())) {
 		return true
 	}
 

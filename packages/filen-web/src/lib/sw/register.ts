@@ -5,6 +5,32 @@ import { buildId } from "@/lib/buildId"
 
 let started = false
 let registration: ServiceWorkerRegistration | null = null
+// The registration once register() settles, null when it failed. Null until registerSW runs.
+let registering: Promise<ServiceWorkerRegistration | null> | null = null
+// Workers whose build is still being asked (compareInstalled): whether they take over is not known yet.
+const comparing = new Set<ServiceWorker>()
+// The worker last told to activate or claim the page, until it controls it (activation and clients.claim can lag).
+let claiming: ServiceWorker | null = null
+// The state a takeover wait last timed out in. The same state again (a claim Firefox stalls, which can last a
+// minute) is not waited on twice; any change to it, a controller change included, is.
+interface TakeoverState {
+	controller: ServiceWorker | null
+	claiming: ServiceWorker | null
+	installing: ServiceWorker | null
+	waiting: ServiceWorker | null
+}
+
+let stalledTakeover: TakeoverState | null = null
+
+// awaitTakeover callers, told when a comparison ends or a takeover is held back.
+const takeoverWaiters = new Set<() => void>()
+
+function wakeTakeoverWaiters(): void {
+	for (const wake of takeoverWaiters) {
+		wake()
+	}
+}
+
 // clients.claim() makes the FIRST-ever activation in a tab fire controllerchange too (an
 // uncontrolled tab acquiring one is a "change"), not just a real update — this discriminates the two
 // so only a user-confirmed applyUpdate() ever reloads the page.
@@ -126,6 +152,7 @@ function activateWhenIdle(reg: ServiceWorkerRegistration, waiting: ServiceWorker
 				}
 
 				if (streams === 0) {
+					claiming = waiting
 					waiting.postMessage({ type: SW_SKIP_WAITING_MESSAGE })
 
 					return
@@ -134,6 +161,7 @@ function activateWhenIdle(reg: ServiceWorkerRegistration, waiting: ServiceWorker
 				if (!takeoverHeldBack) {
 					takeoverHeldBack = true
 					takeoverOnDeferred?.()
+					wakeTakeoverWaiters()
 				}
 
 				await new Promise(resolve => setTimeout(resolve, STREAMS_RECHECK_MS))
@@ -157,6 +185,8 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 	onUpdateDeferred = onDeferred
 
 	navigator.serviceWorker.addEventListener("controllerchange", () => {
+		stalledTakeover = null
+
 		if (!updateRequested || reloaded) {
 			return
 		}
@@ -179,11 +209,15 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 		}
 
 		compared.add(worker)
+		comparing.add(worker)
 
-		void workerBuild(worker).then(async answer => {
+		// Whether the worker turned out to be an update to offer; a takeover or nothing to offer is false.
+		async function isUpdate(): Promise<boolean> {
+			const answer = await workerBuild(worker)
+
 			// Silent, or not this app's worker: nothing to offer.
 			if (answer === undefined || answer === "foreign") {
-				return
+				return false
 			}
 
 			const active = reg.active
@@ -194,17 +228,33 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 					activateWhenIdle(reg, worker)
 				}
 
-				return
+				return false
 			}
 
 			if (besideActive && (await workerBuild(active)) === "foreign") {
 				activateWhenIdle(reg, worker)
 
-				return
+				return false
 			}
 
-			onUpdateReady()
-		})
+			return true
+		}
+
+		// A worker gone redundant mid-comparison can throw on postMessage: the comparison still ends.
+		void isUpdate()
+			.catch((e: unknown) => {
+				log.warn("sw", "worker comparison failed", e)
+
+				return false
+			})
+			.then(update => {
+				comparing.delete(worker)
+				wakeTakeoverWaiters()
+
+				if (update) {
+					onUpdateReady()
+				}
+			})
 	}
 
 	function watchInstalling(reg: ServiceWorkerRegistration, installing: ServiceWorker): void {
@@ -215,13 +265,14 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 		})
 	}
 
-	void navigator.serviceWorker
+	registering = navigator.serviceWorker
 		.register(SW_URL, { type: "module", scope: "/" })
 		.then(reg => {
 			registration = reg
 
 			// Loaded beside an active worker without being controlled by it (SW_MSG_CLAIM): asked to take the page.
 			if (navigator.serviceWorker.controller === null && reg.active !== null) {
+				claiming = reg.active
 				reg.active.postMessage({ type: SW_MSG_CLAIM })
 			}
 
@@ -253,10 +304,129 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 					log.warn("sw", "update check failed", e)
 				})
 			})
+
+			return reg
 		})
 		.catch((e: unknown) => {
 			log.warn("sw", "registration failed", e)
+
+			return null
 		})
+}
+
+// Whether this app's worker is on its way to controlling the page: installing, waiting to take over (or still
+// being compared), told to activate or claim and not yet in control, or active beside an uncontrolled page. A waiting
+// update the user has to confirm is not, nor one held back by a download streaming through the active worker.
+function takeoverUnderway(reg: ServiceWorkerRegistration): boolean {
+	if (reg.installing !== null && reg.installing.state !== "redundant") {
+		return true
+	}
+
+	const waiting = reg.waiting
+
+	if (waiting !== null && ((pendingTakeover === waiting && !takeoverHeldBack) || comparing.has(waiting))) {
+		return true
+	}
+
+	const controller = navigator.serviceWorker.controller
+
+	if (claiming !== null && claiming !== controller && claiming.state !== "redundant") {
+		return true
+	}
+
+	return controller === null && reg.active !== null
+}
+
+function takeoverState(reg: ServiceWorkerRegistration): TakeoverState {
+	return { controller: navigator.serviceWorker.controller, claiming, installing: reg.installing, waiting: reg.waiting }
+}
+
+function sameTakeoverState(a: TakeoverState, b: TakeoverState): boolean {
+	return a.controller === b.controller && a.claiming === b.claiming && a.installing === b.installing && a.waiting === b.waiting
+}
+
+// Waits up to `ms` for a takeover underway (takeoverUnderway) to give the page its controller. Resolves at once
+// when none is or the last wait timed out in the same state, and otherwise on the first of: a controller change,
+// an installing worker going redundant, a comparison ending without a takeover, or the timeout.
+export function awaitTakeover(ms: number): Promise<void> {
+	const pending = registering
+
+	if (pending === null) {
+		return Promise.resolve()
+	}
+
+	return new Promise(resolve => {
+		let settled = false
+		let reg: ServiceWorkerRegistration | null = null
+		const watched: ServiceWorker[] = []
+
+		function settle(): void {
+			if (settled) {
+				return
+			}
+
+			settled = true
+			clearTimeout(timer)
+			takeoverWaiters.delete(check)
+			navigator.serviceWorker.removeEventListener("controllerchange", settle)
+			reg?.removeEventListener("updatefound", onUpdateFound)
+
+			for (const worker of watched) {
+				worker.removeEventListener("statechange", check)
+			}
+
+			resolve()
+		}
+
+		// Run whenever a comparison ends, a takeover is held back or a watched worker changes state.
+		function check(): void {
+			if (reg === null || !takeoverUnderway(reg)) {
+				settle()
+			}
+		}
+
+		function watch(worker: ServiceWorker | null): void {
+			if (worker !== null && !watched.includes(worker)) {
+				watched.push(worker)
+				worker.addEventListener("statechange", check)
+			}
+		}
+
+		function onUpdateFound(): void {
+			watch(reg?.installing ?? null)
+		}
+
+		const timer = setTimeout(() => {
+			if (reg !== null) {
+				stalledTakeover = takeoverState(reg)
+			}
+
+			settle()
+		}, ms)
+
+		void pending.then(found => {
+			if (settled) {
+				return
+			}
+
+			reg = found
+
+			if (
+				found === null ||
+				!takeoverUnderway(found) ||
+				(stalledTakeover !== null && sameTakeoverState(stalledTakeover, takeoverState(found)))
+			) {
+				settle()
+
+				return
+			}
+
+			navigator.serviceWorker.addEventListener("controllerchange", settle)
+			found.addEventListener("updatefound", onUpdateFound)
+			takeoverWaiters.add(check)
+			watch(found.installing)
+		})
+	})
 }
 
 // Tells the waiting worker to activate once no download streams through the active one; the

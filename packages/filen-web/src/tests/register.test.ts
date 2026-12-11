@@ -25,6 +25,12 @@ function fakeEventTarget() {
 				listeners.set(type, new Set([cb]))
 			}
 		},
+		removeEventListener(type: string, cb: Listener): void {
+			listeners.get(type)?.delete(cb)
+		},
+		listenerCount(type: string): number {
+			return listeners.get(type)?.size ?? 0
+		},
 		dispatch(type: string): void {
 			for (const cb of listeners.get(type) ?? []) {
 				cb()
@@ -103,8 +109,8 @@ function fakeRegistration(waiting: FakeWorker | null = null, installing: FakeWor
 type FakeRegistration = ReturnType<typeof fakeRegistration>
 
 // Stubs navigator.serviceWorker (register() resolving to the given fake registration, plus
-// controllerchange capture) and window.location.reload -- the only two ambient surfaces
-// registerSW/applyUpdate touch.
+// controllerchange capture), window.location.reload and the document's visibilitychange -- the
+// ambient surfaces registerSW/applyUpdate touch.
 function setupBrowser(registration: FakeRegistration) {
 	const reload = vi.fn()
 	const register = vi.fn().mockResolvedValue(registration)
@@ -113,6 +119,7 @@ function setupBrowser(registration: FakeRegistration) {
 	vi.stubGlobal("window", { location: { reload } })
 	vi.stubGlobal("navigator", { serviceWorker })
 	vi.stubGlobal("MessageChannel", FakeMessageChannel)
+	vi.stubGlobal("document", { ...fakeEventTarget(), visibilityState: "visible" })
 
 	return {
 		reload,
@@ -122,7 +129,8 @@ function setupBrowser(registration: FakeRegistration) {
 		},
 		fireControllerChange: (): void => {
 			serviceWorker.dispatch("controllerchange")
-		}
+		},
+		controllerChangeListeners: (): number => serviceWorker.listenerCount("controllerchange")
 	}
 }
 
@@ -950,5 +958,332 @@ describe("controllerProtocolVersion / controllerIsCurrent", () => {
 		const { controllerIsCurrent } = await freshRegisterModule()
 
 		expect(await controllerIsCurrent()).toBe(current)
+	})
+})
+
+describe("awaitTakeover", () => {
+	// Settles to whether the wait ended, without waiting for it.
+	function tracked(wait: Promise<void>): { done: () => boolean } {
+		let done = false
+
+		void wait.then(() => {
+			done = true
+		})
+
+		return { done: () => done }
+	}
+
+	it("resolves at once when nothing was registered", async () => {
+		setupBrowser(fakeRegistration())
+
+		const { awaitTakeover } = await freshRegisterModule()
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(true)
+	})
+
+	it("resolves at once beside a waiting update the user has to confirm", async () => {
+		const active = fakeWorker("activated")
+		const registration = fakeRegistration(fakeWorker("installed", "build-b"), null, active)
+		const { setController, controllerChangeListeners } = setupBrowser(registration)
+
+		setController(active)
+
+		const onUpdateReady = vi.fn()
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(onUpdateReady)
+		await flush()
+
+		expect(onUpdateReady).toHaveBeenCalledOnce()
+
+		const listeners = controllerChangeListeners()
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(controllerChangeListeners()).toBe(listeners)
+	})
+
+	it("resolves when the worker asked to claim the page takes control", async () => {
+		const active = fakeWorker("activated")
+		const { setController, fireControllerChange, controllerChangeListeners } = setupBrowser(fakeRegistration(null, null, active))
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const listeners = controllerChangeListeners()
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(false)
+
+		setController(active)
+		fireControllerChange()
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(controllerChangeListeners()).toBe(listeners)
+	})
+
+	it("resolves when the installing worker goes redundant", async () => {
+		const installing = fakeWorker("installing")
+
+		setupBrowser(fakeRegistration(null, installing))
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(false)
+
+		installing.state = "redundant"
+		installing.dispatch("statechange")
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(installing.listenerCount("statechange")).toBe(1)
+	})
+
+	it("resolves after the timeout when the takeover never completes", async () => {
+		const { controllerChangeListeners } = setupBrowser(fakeRegistration(null, null, fakeWorker("activated")))
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const listeners = controllerChangeListeners()
+		const wait = tracked(awaitTakeover(20))
+
+		await flush()
+
+		expect(wait.done()).toBe(false)
+
+		await new Promise(resolve => setTimeout(resolve, 40))
+
+		expect(wait.done()).toBe(true)
+		expect(controllerChangeListeners()).toBe(listeners)
+	})
+})
+
+describe("awaitTakeover: what ends the wait", () => {
+	function tracked(wait: Promise<void>): { done: () => boolean } {
+		let done = false
+
+		void wait.then(() => {
+			done = true
+		})
+
+		return { done: () => done }
+	}
+
+	// A waiting worker whose build answer the test sends, so a comparison stays in flight until it does.
+	function deferredWorker(state: string) {
+		const worker = fakeWorker(state)
+		let port: FakePort | undefined
+
+		worker.postMessage.mockImplementation((message: { type: string }, ports?: FakePort[]) => {
+			if (message.type === SW_MSG_BUILD) {
+				port = ports?.[0]
+			}
+		})
+
+		return {
+			worker,
+			answer: (data: unknown): void => {
+				port?.postMessage(data)
+			}
+		}
+	}
+
+	it.each([
+		["an update the user has to confirm", { build: "build-b" }],
+		["a worker that is not this app's", { download: "https://app.example/0.123/undefined" }]
+	])("a comparison ending as %s ends the wait", async (_name, reply) => {
+		const active = fakeWorker("activated")
+		const { worker, answer } = deferredWorker("installed")
+		const { setController } = setupBrowser(fakeRegistration(worker, null, active))
+
+		setController(active)
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(false)
+
+		answer(reply)
+		await flush()
+
+		expect(wait.done()).toBe(true)
+	})
+
+	it("this app's worker taking over from the previous web app's ends the wait on its controller change", async () => {
+		const active = foreignWorker("activated")
+		const waiting = fakeWorker("installed", "build-b")
+		const { reload, setController, fireControllerChange } = setupBrowser(fakeRegistration(waiting, null, active))
+
+		setController(active)
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(postedTypes(waiting)).toEqual([SW_SKIP_WAITING_MESSAGE])
+		expect(wait.done()).toBe(false)
+
+		setController(waiting)
+		fireControllerChange()
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(reload).not.toHaveBeenCalled()
+	})
+
+	it("a wait that timed out is not repeated in the same state, until the controller changes", async () => {
+		const { fireControllerChange } = setupBrowser(fakeRegistration(null, null, fakeWorker("activated")))
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+		await awaitTakeover(20)
+
+		const again = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(again.done()).toBe(true)
+
+		fireControllerChange()
+
+		const afterChange = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(afterChange.done()).toBe(false)
+
+		fireControllerChange()
+		await flush()
+
+		expect(afterChange.done()).toBe(true)
+	})
+
+	it("a takeover held back by a download elsewhere ends the wait", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const waiting = fakeWorker("installed")
+			const active = fakeWorker("activated", "build-b")
+			const { setController } = setupBrowser(fakeRegistration(waiting, null, active))
+
+			setController(active)
+			active.activeStreams = 1
+
+			const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+			registerSW(vi.fn())
+
+			const wait = tracked(awaitTakeover(60_000))
+
+			await vi.advanceTimersByTimeAsync(0)
+
+			expect(postedTypes(waiting)).toEqual([])
+			expect(wait.done()).toBe(true)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("a worker that starts installing during the wait and fails ends it", async () => {
+		const first = fakeWorker("installing")
+		const registration = fakeRegistration(null, first)
+
+		setupBrowser(registration)
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		const second = fakeWorker("installing")
+
+		registration.installing = second
+		registration.dispatch("updatefound")
+		first.state = "redundant"
+		first.dispatch("statechange")
+		await flush()
+
+		expect(wait.done()).toBe(false)
+
+		second.state = "redundant"
+		second.dispatch("statechange")
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(registration.listenerCount("updatefound")).toBe(1)
+	})
+
+	it("a timed-out wait is waited on again once a new worker starts installing", async () => {
+		const registration = fakeRegistration(null, null, fakeWorker("activated"))
+
+		setupBrowser(registration)
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+
+		registerSW(vi.fn())
+		await awaitTakeover(20)
+
+		registration.installing = fakeWorker("installing")
+
+		const again = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(again.done()).toBe(false)
+	})
+
+	it("a comparison that throws still ends, logged, without a prompt", async () => {
+		const active = fakeWorker("activated")
+		const waiting = fakeWorker("installed", "build-b")
+
+		active.postMessage.mockImplementation(() => {
+			throw new DOMException("worker is redundant", "InvalidStateError")
+		})
+
+		const { setController } = setupBrowser(fakeRegistration(waiting, null, active))
+
+		setController(active)
+
+		const { registerSW, awaitTakeover } = await freshRegisterModule()
+		const { log } = await import("@/lib/log")
+		const warn = vi.spyOn(log, "warn")
+		const onUpdateReady = vi.fn()
+
+		registerSW(onUpdateReady)
+
+		const wait = tracked(awaitTakeover(60_000))
+
+		await flush()
+
+		expect(wait.done()).toBe(true)
+		expect(onUpdateReady).not.toHaveBeenCalled()
+		expect(warn).toHaveBeenCalledWith("sw", "worker comparison failed", expect.any(DOMException))
 	})
 })

@@ -17,6 +17,7 @@ import {
 	SW_KEEPALIVE_MS,
 	SW_MSG_KEEPALIVE,
 	SW_REQUEST_TIMEOUT_MS,
+	SW_CONTROL_TIMEOUT_MS,
 	type SwDownloadStatus
 } from "@/lib/sw/protocol"
 import {
@@ -37,17 +38,19 @@ import { errors } from "@/locales/en/errors"
 // tests dynamically re-import after vi.resetModules() instead of relying on a single static import
 // (same freshModule() pattern as lib/sw/register.test.ts). sdkApi is mocked module-wide up front;
 // vi.mock is hoisted above imports regardless of where it's written.
-const { toStringified, pauseTransfer, controllerIsCurrent } = vi.hoisted(() => ({
+const { toStringified, pauseTransfer, controllerIsCurrent, awaitTakeover } = vi.hoisted(() => ({
 	toStringified: vi.fn(),
 	pauseTransfer: vi.fn(),
-	controllerIsCurrent: vi.fn(() => Promise.resolve(true))
+	controllerIsCurrent: vi.fn(() => Promise.resolve(true)),
+	awaitTakeover: vi.fn((_ms: number) => Promise.resolve())
 }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { toStringified, pauseTransfer } }))
 // The controlling worker is this build's unless a test says otherwise.
 vi.mock("@/lib/sw/register", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/sw/register")>()),
-	controllerIsCurrent
+	controllerIsCurrent,
+	awaitTakeover
 }))
 
 async function freshModule() {
@@ -1180,6 +1183,38 @@ describe("a download the page streams through the service worker", () => {
 
 		await expect(canStreamToSw()).resolves.toBe(false)
 		expect(controllerIsCurrent).not.toHaveBeenCalled()
+	})
+
+	it("streams to the worker that takes over within the wait", async () => {
+		const sw = fakeServiceWorker(() => ({ ok: true }))
+		const serviceWorker = { ready: Promise.resolve({ active: sw }), controller: null as typeof sw | null }
+
+		vi.stubGlobal("navigator", { serviceWorker })
+		awaitTakeover.mockImplementationOnce(() => {
+			serviceWorker.controller = sw
+
+			return Promise.resolve()
+		})
+		controllerIsCurrent.mockClear()
+
+		const { canStreamToSw } = await freshModule()
+
+		await expect(canStreamToSw()).resolves.toBe(true)
+		expect(awaitTakeover).toHaveBeenCalledWith(SW_CONTROL_TIMEOUT_MS)
+		expect(controllerIsCurrent).toHaveBeenCalledOnce()
+	})
+
+	it("leaves the buffered save when the takeover does not complete in time, asking the old worker once", async () => {
+		stubServiceWorkerReady(fakeServiceWorker(() => ({ ok: true })))
+		controllerIsCurrent.mockClear()
+		controllerIsCurrent.mockResolvedValueOnce(false)
+		awaitTakeover.mockClear()
+
+		const { canStreamToSw } = await freshModule()
+
+		await expect(canStreamToSw()).resolves.toBe(false)
+		expect(awaitTakeover).toHaveBeenCalledWith(SW_CONTROL_TIMEOUT_MS)
+		expect(controllerIsCurrent).toHaveBeenCalledOnce()
 	})
 
 	it("stops the producer too when the row cancels it", async () => {

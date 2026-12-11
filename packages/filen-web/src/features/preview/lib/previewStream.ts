@@ -25,6 +25,7 @@ import {
 	SW_PREVIEW_BUCKET_PLAYER,
 	SW_PREVIEW_BUCKET_TRANSIENT,
 	SW_PREVIEW_HEAD_BYTES,
+	SW_CONTROL_TIMEOUT_MS,
 	type PreviewStreamStatus
 } from "@/lib/sw/protocol"
 
@@ -666,10 +667,6 @@ export async function previewStreamStatus(id: string): Promise<PreviewStreamStat
 export function isMediaStreamAvailable(): boolean {
 	return "serviceWorker" in navigator && navigator.serviceWorker.controller !== null
 }
-
-// How long to let a registered-but-unclaimed worker finish taking control. A page is uncontrolled for
-// a moment after every install and update, so this is the ordinary first-load state, not an error.
-const SW_CONTROL_TIMEOUT_MS = 5_000
 
 // The awaitable form of the gate above, for callers that would otherwise treat "not yet" as "no".
 // Returns immediately in both settled cases: true when a worker already controls the tab, false when

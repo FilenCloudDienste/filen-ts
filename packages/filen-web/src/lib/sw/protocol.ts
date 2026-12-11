@@ -11,6 +11,10 @@ export const SW_PROTOCOL_VERSION = 21
 // active worker to report no streams (SW_MSG_ACTIVE_STREAMS).
 export const SW_SKIP_WAITING_MESSAGE = "SKIP_WAITING"
 
+// How long the page lets a registered-but-unclaimed worker finish taking control. A page is uncontrolled for a moment
+// after every install and update, so this is the ordinary first-load state, not an error.
+export const SW_CONTROL_TIMEOUT_MS = 5_000
+
 // page → SW: answered on `event.ports[0]` with `{ build: string | null }`, the build the worker was
 // built from. Asked of a worker that is not (yet) the page's controller, which `/__sw/version` cannot
 // reach: the page's own fetches go to its controller.
