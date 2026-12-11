@@ -167,7 +167,7 @@
 		"ImageError": "Nie udało się odczytać tego obrazu.",
 		"InsufficientMemory": "Wymaga to więcej pamięci archiwum, niż pozwalają ustawienia zaawansowane. Zwiększ ją tam lub wybierz inny format.",
 		"Internal": "Wystąpił błąd wewnętrzny. Spróbuj ponownie.",
-		"InvalidName": "Tej nazwy nie można użyć. Nazwa nie może zawierać znaków \\ / : * ? \" < > |, nie może zaczynać się ani kończyć spacją, nie może kończyć się kropką i może mieć najwyżej 255 bajtów.",
+		"InvalidName": "Tej nazwy nie można użyć. Nazwa nie może zawierać znaków \\ / : * ? \" < > | ani znaków sterujących, nie może zaczynać się spacją ani kończyć spacją lub kropką, nie może być zarezerwowaną nazwą urządzenia, taką jak CON, i może mieć najwyżej 255 bajtów.",
 		"InvalidState": "Tej operacji nie można teraz wykonać. Spróbuj ponownie.",
 		"LockLost": "Inne urządzenie może właśnie to zmieniać. Spróbuj ponownie.",
 		"MaxStorageReached": "Osiągnięto maksymalną pojemność Twojej przestrzeni dyskowej.",

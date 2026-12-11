@@ -155,7 +155,7 @@
 		"ImageError": "This image couldn't be read.",
 		"InsufficientMemory": "This needs more archive memory than Advanced settings allow. Raise it there, or choose another format.",
 		"Internal": "An internal error occurred. Please try again.",
-		"InvalidName": "That name can't be used. A name can't contain \\ / : * ? \" < > |, can't start or end with a space, can't end with a dot, and must be 255 bytes or shorter.",
+		"InvalidName": "That name can't be used. A name can't contain \\ / : * ? \" < > | or control characters, can't start with a space or end with a space or dot, can't be a reserved device name such as CON, and must be 255 bytes or shorter.",
 		"InvalidState": "This action can't be completed right now. Please try again.",
 		"LockLost": "Another device may be changing this right now. Please try again.",
 		"MaxStorageReached": "You have reached your maximum storage capacity.",

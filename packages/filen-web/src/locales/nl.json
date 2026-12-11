@@ -155,7 +155,7 @@
 		"ImageError": "Deze afbeelding kon niet worden gelezen.",
 		"InsufficientMemory": "Dit vereist meer archiefgeheugen dan de geavanceerde instellingen toestaan. Verhoog het daar of kies een ander formaat.",
 		"Internal": "Er is een interne fout opgetreden. Probeer het opnieuw.",
-		"InvalidName": "Die naam kan niet worden gebruikt. Een naam mag geen \\ / : * ? \" < > | bevatten, niet met een spatie beginnen of eindigen, niet op een punt eindigen en mag maximaal 255 bytes lang zijn.",
+		"InvalidName": "Die naam kan niet worden gebruikt. Een naam mag geen \\ / : * ? \" < > | of besturingstekens bevatten, mag niet beginnen met een spatie of eindigen op een spatie of punt, mag geen gereserveerde apparaatnaam zoals CON zijn en mag maximaal 255 bytes lang zijn.",
 		"InvalidState": "Deze actie kan nu niet worden voltooid. Probeer het opnieuw.",
 		"LockLost": "Mogelijk wordt dit op dit moment door een ander apparaat gewijzigd. Probeer het opnieuw.",
 		"MaxStorageReached": "Je hebt je maximale opslagcapaciteit bereikt.",

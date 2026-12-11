@@ -161,7 +161,7 @@
 		"ImageError": "Această imagine nu a putut fi citită.",
 		"InsufficientMemory": "Este necesară mai multă memorie pentru arhive decât permit Setările avansate. Mărește-o acolo sau alege alt format.",
 		"Internal": "A apărut o eroare internă. Te rugăm să încerci din nou.",
-		"InvalidName": "Acest nume nu poate fi folosit. Un nume nu poate conține \\ / : * ? \" < > |, nu poate începe sau se termina cu un spațiu, nu se poate termina cu un punct și trebuie să aibă cel mult 255 de octeți.",
+		"InvalidName": "Acest nume nu poate fi folosit. Un nume nu poate conține \\ / : * ? \" < > | sau caractere de control, nu poate începe cu un spațiu și nici nu se poate termina cu un spațiu sau cu un punct, nu poate fi un nume de dispozitiv rezervat, cum ar fi CON, și trebuie să aibă cel mult 255 de octeți.",
 		"InvalidState": "Această acțiune nu poate fi finalizată acum. Te rugăm să încerci din nou.",
 		"LockLost": "Este posibil ca un alt dispozitiv să modifice acest lucru chiar acum. Te rugăm să încerci din nou.",
 		"MaxStorageReached": "Ai atins capacitatea maximă de stocare.",

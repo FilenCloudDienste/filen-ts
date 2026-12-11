@@ -161,7 +161,7 @@
 		"ImageError": "Tento obrázek nelze načíst.",
 		"InsufficientMemory": "Tato akce vyžaduje více paměti pro archivy, než povolují Pokročilá nastavení. Zvyšte ji tam, nebo zvolte jiný formát.",
 		"Internal": "Došlo k interní chybě. Zkuste to prosím znovu.",
-		"InvalidName": "Tento název nelze použít. Název nesmí obsahovat \\ / : * ? \" < > |, nesmí začínat ani končit mezerou, nesmí končit tečkou a může mít nejvýše 255 bajtů.",
+		"InvalidName": "Tento název nelze použít. Název nesmí obsahovat znaky \\ / : * ? \" < > | ani řídicí znaky, nesmí začínat mezerou ani končit mezerou nebo tečkou, nesmí být rezervovaným názvem zařízení, jako je CON, a smí mít nejvýše 255 bajtů.",
 		"InvalidState": "Tuto akci teď nelze dokončit. Zkuste to prosím znovu.",
 		"LockLost": "Tuto položku teď možná mění jiné zařízení. Zkuste to prosím znovu.",
 		"MaxStorageReached": "Dosáhli jste maximální kapacity svého úložiště.",

@@ -155,7 +155,7 @@
 		"ImageError": "Ezt a képet nem sikerült beolvasni.",
 		"InsufficientMemory": "Ehhez több archívummemória kell, mint amennyit a Speciális beállítások engedélyeznek. Növeld ott, vagy válassz másik formátumot.",
 		"Internal": "Belső hiba történt. Próbáld újra.",
-		"InvalidName": "Ez a név nem használható. A név nem tartalmazhatja a következőket: \\ / : * ? \" < > |, nem kezdődhet és nem végződhet szóközzel, nem végződhet ponttal, és legfeljebb 255 bájt hosszú lehet.",
+		"InvalidName": "Ez a név nem használható. A név nem tartalmazhatja a \\ / : * ? \" < > | karaktereket vagy vezérlőkaraktereket, nem kezdődhet szóközzel, nem végződhet szóközre vagy pontra, nem lehet fenntartott eszköznév (például CON), és legfeljebb 255 bájt hosszú lehet.",
 		"InvalidState": "Ez a művelet most nem hajtható végre. Próbáld újra.",
 		"LockLost": "Lehet, hogy egy másik eszköz éppen módosítja ezt. Próbáld újra.",
 		"MaxStorageReached": "Elérted a maximális tárhelykapacitást.",

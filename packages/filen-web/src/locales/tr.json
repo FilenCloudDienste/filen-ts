@@ -155,7 +155,7 @@
 		"ImageError": "Bu görsel okunamadı.",
 		"InsufficientMemory": "Bu işlem, Gelişmiş ayarların izin verdiğinden daha fazla arşiv belleği gerektiriyor. Sınırı orada yükseltin veya başka bir biçim seçin.",
 		"Internal": "Dahili bir hata oluştu. Lütfen tekrar deneyin.",
-		"InvalidName": "Bu ad kullanılamaz. Bir ad \\ / : * ? \" < > | karakterlerini içeremez, boşlukla başlayamaz veya bitemez, noktayla bitemez ve en fazla 255 bayt olmalıdır.",
+		"InvalidName": "Bu ad kullanılamaz. Ad \\ / : * ? \" < > | karakterlerini veya kontrol karakterlerini içeremez, boşlukla başlayamaz, boşluk ya da noktayla bitemez, CON gibi ayrılmış bir aygıt adı olamaz ve en fazla 255 bayt uzunluğunda olmalıdır.",
 		"InvalidState": "Bu işlem şu anda tamamlanamıyor. Lütfen tekrar deneyin.",
 		"LockLost": "Başka bir cihaz şu anda bunu değiştiriyor olabilir. Lütfen tekrar deneyin.",
 		"MaxStorageReached": "Maksimum depolama kapasitenize ulaştınız.",
