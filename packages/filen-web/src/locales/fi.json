@@ -155,7 +155,7 @@
 		"ImageError": "Tätä kuvaa ei voitu lukea.",
 		"InsufficientMemory": "Tämä vaatii enemmän arkistomuistia kuin Lisäasetukset sallivat. Nosta rajaa siellä tai valitse toinen muoto.",
 		"Internal": "Tapahtui sisäinen virhe. Yritä uudelleen.",
-		"InvalidName": "Tätä nimeä ei voi käyttää. Nimi ei voi sisältää merkkejä \\ / : * ? \" < > |, se ei voi alkaa tai päättyä välilyöntiin eikä päättyä pisteeseen, ja sen on oltava enintään 255 tavua pitkä.",
+		"InvalidName": "Tätä nimeä ei voi käyttää. Nimessä ei saa olla merkkejä \\ / : * ? \" < > | tai ohjausmerkkejä, se ei saa alkaa välilyönnillä eikä päättyä välilyöntiin tai pisteeseen, se ei saa olla varattu laitenimi, kuten CON, ja sen on oltava enintään 255 tavua pitkä.",
 		"InvalidState": "Tätä toimintoa ei voi suorittaa juuri nyt. Yritä uudelleen.",
 		"LockLost": "Toinen laite saattaa muuttaa tätä juuri nyt. Yritä uudelleen.",
 		"MaxStorageReached": "Olet saavuttanut tallennustilasi enimmäismäärän.",

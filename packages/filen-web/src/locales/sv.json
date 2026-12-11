@@ -155,7 +155,7 @@
 		"ImageError": "Det gick inte att läsa den här bilden.",
 		"InsufficientMemory": "Detta kräver mer arkivminne än vad Avancerade inställningar tillåter. Höj gränsen där eller välj ett annat format.",
 		"Internal": "Ett internt fel uppstod. Försök igen.",
-		"InvalidName": "Det namnet kan inte användas. Ett namn får inte innehålla \\ / : * ? \" < > |, får inte börja eller sluta med ett mellanslag, får inte sluta med en punkt och får vara högst 255 byte långt.",
+		"InvalidName": "Det namnet kan inte användas. Ett namn får inte innehålla \\ / : * ? \" < > | eller kontrolltecken, får inte börja med ett mellanslag eller sluta med ett mellanslag eller en punkt, får inte vara ett reserverat enhetsnamn som CON och måste vara högst 255 byte.",
 		"InvalidState": "Åtgärden kan inte slutföras just nu. Försök igen.",
 		"LockLost": "En annan enhet kanske ändrar detta just nu. Försök igen.",
 		"MaxStorageReached": "Du har nått din maximala lagringskapacitet.",

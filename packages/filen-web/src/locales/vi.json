@@ -155,7 +155,7 @@
 		"ImageError": "Không thể đọc hình ảnh này.",
 		"InsufficientMemory": "Thao tác này cần nhiều bộ nhớ nén hơn mức cho phép trong Cài đặt nâng cao. Hãy tăng giới hạn tại đó hoặc chọn định dạng khác.",
 		"Internal": "Đã xảy ra lỗi nội bộ. Vui lòng thử lại.",
-		"InvalidName": "Không thể dùng tên đó. Tên không được chứa \\ / : * ? \" < > |, không được bắt đầu hoặc kết thúc bằng dấu cách, không được kết thúc bằng dấu chấm và phải dài tối đa 255 byte.",
+		"InvalidName": "Không thể dùng tên này. Tên không được chứa \\ / : * ? \" < > | hoặc ký tự điều khiển, không được bắt đầu bằng dấu cách hoặc kết thúc bằng dấu cách hay dấu chấm, không được là tên thiết bị dành riêng như CON và phải dài không quá 255 byte.",
 		"InvalidState": "Không thể hoàn tất thao tác này lúc này. Vui lòng thử lại.",
 		"LockLost": "Có thể một thiết bị khác đang thay đổi mục này. Vui lòng thử lại.",
 		"MaxStorageReached": "Bạn đã đạt đến dung lượng lưu trữ tối đa.",

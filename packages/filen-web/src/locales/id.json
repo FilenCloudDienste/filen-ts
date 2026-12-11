@@ -155,7 +155,7 @@
 		"ImageError": "Gambar ini tidak dapat dibaca.",
 		"InsufficientMemory": "Ini memerlukan memori arsip lebih besar dari yang diizinkan Pengaturan lanjutan. Naikkan di sana, atau pilih format lain.",
 		"Internal": "Terjadi kesalahan internal. Silakan coba lagi.",
-		"InvalidName": "Nama tersebut tidak dapat digunakan. Nama tidak boleh berisi \\ / : * ? \" < > |, tidak boleh diawali atau diakhiri spasi, tidak boleh diakhiri titik, dan maksimal 255 byte.",
+		"InvalidName": "Nama itu tidak dapat digunakan. Nama tidak boleh berisi \\ / : * ? \" < > | atau karakter kontrol, tidak boleh diawali spasi atau diakhiri spasi atau titik, tidak boleh berupa nama perangkat yang dicadangkan seperti CON, dan harus berukuran 255 byte atau kurang.",
 		"InvalidState": "Tindakan ini tidak dapat diselesaikan saat ini. Silakan coba lagi.",
 		"LockLost": "Perangkat lain mungkin sedang mengubah ini. Silakan coba lagi.",
 		"MaxStorageReached": "Anda telah mencapai kapasitas penyimpanan maksimum.",

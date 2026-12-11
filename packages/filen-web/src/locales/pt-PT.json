@@ -155,7 +155,7 @@
 		"ImageError": "Não foi possível ler esta imagem.",
 		"InsufficientMemory": "Isto requer mais memória de arquivo do que as definições avançadas permitem. Aumente-a lá ou escolha outro formato.",
 		"Internal": "Ocorreu um erro interno. Tente novamente.",
-		"InvalidName": "Esse nome não pode ser utilizado. Um nome não pode conter \\ / : * ? \" < > |, não pode começar nem terminar com um espaço, não pode terminar com um ponto e tem de ter 255 bytes ou menos.",
+		"InvalidName": "Esse nome não pode ser utilizado. Um nome não pode conter \\ / : * ? \" < > | nem caracteres de controlo, não pode começar nem terminar com um espaço, nem terminar com um ponto, não pode ser um nome de dispositivo reservado, como CON, e tem de ter 255 bytes ou menos.",
 		"InvalidState": "Não é possível concluir esta ação neste momento. Tente novamente.",
 		"LockLost": "Outro dispositivo pode estar a alterar isto neste momento. Tente novamente.",
 		"MaxStorageReached": "Atingiu a sua capacidade máxima de armazenamento.",

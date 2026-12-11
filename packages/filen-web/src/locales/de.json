@@ -155,7 +155,7 @@
 		"ImageError": "Dieses Bild konnte nicht gelesen werden.",
 		"InsufficientMemory": "Hierfür wird mehr Archivspeicher benötigt, als die erweiterten Einstellungen zulassen. Erhöhen Sie ihn dort oder wählen Sie ein anderes Format.",
 		"Internal": "Ein interner Fehler ist aufgetreten. Bitte versuchen Sie es erneut.",
-		"InvalidName": "Dieser Name kann nicht verwendet werden. Ein Name darf \\ / : * ? \" < > | nicht enthalten, nicht mit einem Leerzeichen beginnen oder enden, nicht mit einem Punkt enden und darf höchstens 255 Byte lang sein.",
+		"InvalidName": "Dieser Name kann nicht verwendet werden. Ein Name darf weder \\ / : * ? \" < > | noch Steuerzeichen enthalten, nicht mit einem Leerzeichen beginnen oder mit einem Leerzeichen oder Punkt enden, kein reservierter Gerätename wie CON sein und darf höchstens 255 Bytes lang sein.",
 		"InvalidState": "Diese Aktion kann gerade nicht ausgeführt werden. Bitte versuchen Sie es erneut.",
 		"LockLost": "Möglicherweise wird dies gerade auf einem anderen Gerät geändert. Bitte versuchen Sie es erneut.",
 		"MaxStorageReached": "Sie haben Ihre maximale Speicherkapazität erreicht.",

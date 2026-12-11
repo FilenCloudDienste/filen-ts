@@ -155,7 +155,7 @@
 		"ImageError": "Impossible de lire cette image.",
 		"InsufficientMemory": "Cette opération nécessite plus de mémoire d'archive que les paramètres avancés ne l'autorisent. Augmentez-la dans ces paramètres ou choisissez un autre format.",
 		"Internal": "Une erreur interne s'est produite. Veuillez réessayer.",
-		"InvalidName": "Ce nom ne peut pas être utilisé. Un nom ne peut pas contenir \\ / : * ? \" < > |, ne peut ni commencer ni se terminer par une espace, ne peut pas se terminer par un point et doit faire 255 octets au maximum.",
+		"InvalidName": "Ce nom ne peut pas être utilisé. Un nom ne peut pas contenir \\ / : * ? \" < > | ni de caractères de contrôle, ne peut pas commencer par un espace ni se terminer par un espace ou un point, ne peut pas être un nom de périphérique réservé tel que CON, et doit faire 255 octets ou moins.",
 		"InvalidState": "Cette action ne peut pas être effectuée pour le moment. Veuillez réessayer.",
 		"LockLost": "Un autre appareil est peut-être en train de modifier cet élément. Veuillez réessayer.",
 		"MaxStorageReached": "Vous avez atteint votre capacité de stockage maximale.",
