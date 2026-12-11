@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
 import type { Dir, File as SdkFile, UuidStr } from "@filen/sdk-rs"
+import type { UploadName } from "@filen/shared"
+import { fakeUploadNames } from "@/tests/support/uploadNames"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { RunFileFailure, RunFileStart, Transfer, TerminalStatus, UploadBatchRef } from "@/features/transfers/store/useTransfersStore"
@@ -11,14 +13,15 @@ import { applyProgressBatch } from "@/features/transfers/lib/progressChannel"
 // persister, unresolvable/unwanted under node vitest — mock both down to what this module actually
 // calls, mirroring drive/actions.test.ts's mock boundary. `sonner` is mocked to assert the summary
 // toast's call args without a mounted <Toaster/>.
-const { uploadFile, cancelTransfer, getUserInfo, setProgressSink } = vi.hoisted(() => ({
+const { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames } = vi.hoisted(() => ({
 	uploadFile: vi.fn<(parentUuid: string | null, transferId: string, file: File, runId?: string) => Promise<SdkFile>>(),
 	cancelTransfer: vi.fn(),
 	getUserInfo: vi.fn(),
-	setProgressSink: vi.fn<(sink: (bytesById: Record<string, number>) => void) => Promise<void>>()
+	setProgressSink: vi.fn<(sink: (bytesById: Record<string, number>) => void) => Promise<void>>(),
+	uploadNames: vi.fn<(names: string[]) => Promise<UploadName[]>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { uploadFile, cancelTransfer, getUserInfo, setProgressSink } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { uploadFile, cancelTransfer, getUserInfo, setProgressSink, uploadNames } }))
 
 // A bare, unconfigured QueryClient stands in for the real singleton — driveListingQueryUpdate only
 // needs genuine setQueryData/getQueryData cache mechanics, never the production client's OPFS-backed
@@ -106,6 +109,7 @@ function sdkDto(kind: string): ErrorDTO {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	uploadNames.mockImplementation(fakeUploadNames)
 	useTransfersStore.setState({ transfers: [] })
 	heicUploadConversionEnabledMock.mockResolvedValue(false)
 	maybeConvertHeicUploadMock.mockImplementation((_deps, file) => Promise.resolve(file))
@@ -650,6 +654,60 @@ describe("startUploads (real runUpload + defaultUploadDeps, mocked sdk client/qu
 })
 
 // The run the target listing shows while the pick uploads (pendingUploads.logic.ts).
+describe("startUploads — names the SDK refuses and the OS's junk", () => {
+	it("uploads under the encoded name and leaves Icon\\r out, counting it nowhere", async () => {
+		uploadFile.mockImplementation(() => Promise.resolve(mockSdkFile()))
+
+		await startUploads([mockBrowserFile("Icon\r"), mockBrowserFile("a:b.txt", 10)], "parent-uuid")
+
+		expect(uploadNames).toHaveBeenCalledExactlyOnceWith(["Icon\r", "a:b.txt"])
+		expect(uploadFile).toHaveBeenCalledExactlyOnceWith(
+			"parent-uuid",
+			expect.any(String),
+			expect.objectContaining({ name: "a：b.txt", size: 10 }),
+			undefined
+		)
+		expect(toastTransferStarted).toHaveBeenCalledExactlyOnceWith({ direction: "upload", name: "a：b.txt", count: 1, noun: "files" })
+		expect(toastSuccess).toHaveBeenCalledOnce()
+		expect(toastError).not.toHaveBeenCalled()
+	})
+
+	it("starts nothing when every file is junk", async () => {
+		await startUploads([mockBrowserFile("Icon\r")], null)
+
+		expect(uploadFile).not.toHaveBeenCalled()
+		expect(toastTransferStarted).not.toHaveBeenCalled()
+	})
+
+	it("uploads a name no encoding fits as picked, for the SDK to refuse", async () => {
+		const long = `${"a".repeat(260)}.txt`
+
+		uploadFile.mockRejectedValue(sdkDto("InvalidName"))
+
+		await startUploads([mockBrowserFile(long)], null)
+
+		expect(uploadFile).toHaveBeenCalledExactlyOnceWith(null, expect.any(String), expect.objectContaining({ name: long }), undefined)
+		const transfers = useTransfersStore.getState().transfers
+
+		expect(transfers).toHaveLength(1)
+		expect(transfers[0]).toMatchObject({ name: long, status: "error", error: { kind: "InvalidName" } })
+	})
+
+	it("uploads every file as picked when the names cannot be resolved", async () => {
+		uploadNames.mockRejectedValueOnce(new Error("worker gone"))
+		uploadFile.mockImplementation(() => Promise.resolve(mockSdkFile()))
+
+		await startUploads([mockBrowserFile("a:b.txt")], null)
+
+		expect(uploadFile).toHaveBeenCalledExactlyOnceWith(
+			null,
+			expect.any(String),
+			expect.objectContaining({ name: "a:b.txt" }),
+			undefined
+		)
+	})
+})
+
 describe("startUploads — the server refuses a file for storage", () => {
 	beforeEach(() => {
 		useReminderStore.setState({ storageFullRequested: false })

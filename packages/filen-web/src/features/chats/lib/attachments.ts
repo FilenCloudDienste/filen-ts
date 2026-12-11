@@ -20,6 +20,7 @@ import { getDotFilenSubdir } from "@/lib/dotFilen"
 import { markAccountStale } from "@/queries/account"
 import { addAccountStorageUsed, ensureUploadQuota } from "@/features/drive/lib/quota"
 import { isStorageRefusal, reactToStorageRefusal } from "@/features/drive/lib/upload"
+import { fileNamed, namedForUpload } from "@/features/drive/lib/uploadNames"
 
 // Composer attachment flow: no first-class attachment message type
 // on either mobile or old-web — attachments are Filen public links pasted into the message body. A
@@ -106,9 +107,12 @@ export async function attachExistingDriveItem(item: DriveItem): Promise<Attachme
 }
 
 // The quota pre-flight for a whole local pick, run once before any of its uploadAttachment calls: the
-// pick is blocked as a whole (one message, nothing created) like a drive upload. False once refused.
-export function preflightAttachments(files: readonly File[]): Promise<boolean> {
-	return ensureUploadQuota(sumBytes(files.map(file => file.size)))
+// pick is blocked as a whole (one message, nothing created) like a drive upload. Its files under their upload names,
+// the OS's junk left out (uploadNames.ts, read alongside the quota); none once refused.
+export async function preflightAttachments(files: File[]): Promise<File[]> {
+	const [fits, named] = await Promise.all([ensureUploadQuota(sumBytes(files.map(file => file.size))), namedForUpload(files)])
+
+	return fits ? named : []
 }
 
 // A LOCAL file (file-input / drag-drop path): upload into the chat-uploads directory (registered in the
@@ -142,7 +146,7 @@ export async function uploadAttachment(file: File): Promise<AttachmentOutcome> {
 
 	let uploaded: SdkFile
 	// Wraps the same bytes (no copy) under the unique name.
-	const named = new File([file], uniqueAttachmentName(file.name), { type: file.type, lastModified: file.lastModified })
+	const named = fileNamed(file, uniqueAttachmentName(file.name))
 
 	openProgressChannel()
 

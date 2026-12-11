@@ -395,10 +395,8 @@ export function Composer({
 		// too. Each file's own count is taken before this one is released.
 		setUploadingCount(count => count + 1)
 
-		if (await preflightAttachments(picked)) {
-			for (const file of picked) {
-				void attachLocalFile(file)
-			}
+		for (const file of await preflightAttachments(picked)) {
+			void attachLocalFile(file)
 		}
 
 		setUploadingCount(count => count - 1)

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { Dir, File as SdkFile } from "@filen/sdk-rs"
+import type { UploadName } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { Transfer, TerminalStatus } from "@/features/transfers/store/useTransfersStore"
@@ -11,17 +12,18 @@ import type { Transfer, TerminalStatus } from "@/features/transfers/store/useTra
 // `@/features/drive/lib/upload`, or `@/features/drive/lib/createDirectory`) lets startDirectoryUpload's
 // real defaultDirectoryUploadDeps wiring — driveListingQueryUpdate, runCreateDirectory, runUpload,
 // defaultUploadDeps — run for real against those two mocked leaves.
-const { createDirectory, uploadFile, getUserInfo, openTransferRun, releaseJob, cancelTransfer } = vi.hoisted(() => ({
+const { createDirectory, uploadFile, getUserInfo, openTransferRun, releaseJob, cancelTransfer, uploadNames } = vi.hoisted(() => ({
 	createDirectory: vi.fn<(parentUuid: string | null, name: string) => Promise<Dir>>(),
 	uploadFile: vi.fn<(parentUuid: string | null, transferId: string, file: File, runId?: string) => Promise<SdkFile>>(),
 	getUserInfo: vi.fn(),
 	openTransferRun: vi.fn(),
 	releaseJob: vi.fn(),
-	cancelTransfer: vi.fn()
+	cancelTransfer: vi.fn(),
+	uploadNames: vi.fn<(names: string[]) => Promise<UploadName[]>>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { createDirectory, uploadFile, getUserInfo, openTransferRun, releaseJob, cancelTransfer, setProgressSink: vi.fn() }
+	sdkApi: { createDirectory, uploadFile, getUserInfo, openTransferRun, releaseJob, cancelTransfer, uploadNames, setProgressSink: vi.fn() }
 }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
@@ -56,6 +58,7 @@ import { uploadBatchControl } from "@/features/drive/lib/upload"
 import { cancelTransfers } from "@/features/transfers/lib/control"
 import { testUuid } from "@/tests/support/uuid"
 import { testUserInfo } from "@/tests/support/userInfo"
+import { fakeUploadNames } from "@/tests/support/uploadNames"
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -204,6 +207,7 @@ beforeEach(async () => {
 	await fetchAccount()
 	getUserInfo.mockClear()
 	vi.clearAllMocks()
+	uploadNames.mockImplementation(fakeUploadNames)
 	testQueryClient.clear()
 	useTransfersStore.setState({ transfers: [] })
 	// A cached account with room to spare: the quota pre-flight passes without a read
@@ -1234,5 +1238,148 @@ describe("collectDirectoryUploads — a stopped run's tree", () => {
 		expect(result.files.map(entry => entry.relPath)).toEqual(["b/kept.txt"])
 		expect(heard).not.toContain("a/deep/never.txt")
 		expect(result.dirs).not.toContain("a/deep")
+	})
+})
+
+describe("directory upload — names the SDK refuses and the OS's junk", () => {
+	function dirNamed(name: string): Dir {
+		return mockDir({ uuid: testUuid(name), meta: { type: "decoded", data: { name } } })
+	}
+
+	function makeHarness() {
+		const create = vi.fn<(parentUuid: string | null, name: string) => Promise<Dir>>()
+		const upload = vi.fn<(parentUuid: string | null, transferId: string, file: File, runId?: string) => Promise<SdkFile>>()
+		const fail = vi.fn<(id: string, count: number, error?: ErrorDTO, skippedBytes?: number) => void>()
+		const deps: RunDirectoryUploadDeps = {
+			createDirectory: { createDirectory: create, patchListing: vi.fn() },
+			upload: { upload, store: useTransfersStore.getState(), patchCreated: vi.fn() },
+			heic: { convert: { transform: vi.fn() }, readPreference: vi.fn<() => Promise<boolean>>().mockResolvedValue(false) },
+			batches: { ...uploadBatchControl, fail }
+		}
+
+		create.mockImplementation((_parentUuid, name) => Promise.resolve(dirNamed(name)))
+		upload.mockResolvedValue(mockSdkFile())
+
+		return { deps, create, upload, fail }
+	}
+
+	beforeEach(() => {
+		useTransfersStore.setState({ transfers: [], uploadBatches: {}, batchSpeedSamples: {} })
+	})
+
+	it("leaves Icon\\r out of a picked directory without counting it", async () => {
+		const result = await collectDirectoryUploads({ kind: "files", files: [mockRelFile("pics/Icon\r"), mockRelFile("pics/a.jpg")] })
+
+		expect(result.files.map(entry => entry.relPath)).toEqual(["pics/a.jpg"])
+		expect(result.dirs).toEqual(["pics"])
+		expect(result.skipped).toBe(0)
+	})
+
+	it("leaves Icon\\r out of a dropped directory without counting it", async () => {
+		const root = mockDirEntry(
+			"pics",
+			mockDirectoryReader([mockFileEntry("Icon\r", mockBrowserFile("Icon\r")), mockFileEntry("a.jpg", mockBrowserFile("a.jpg"))])
+		)
+
+		const result = await collectDirectoryUploads({
+			kind: "entries",
+			entries: [root, mockFileEntry("Icon\r", mockBrowserFile("Icon\r"))]
+		})
+
+		expect(result.files.map(entry => entry.relPath)).toEqual(["pics/a.jpg"])
+		expect(result.skipped).toBe(0)
+	})
+
+	it("creates and uploads under the encoded names, keeping the local paths", async () => {
+		const h = makeHarness()
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: "target",
+			dirs: ["a:b", "a:b/c?"],
+			files: [{ file: mockBrowserFile("x:y.txt"), relPath: "a:b/c?/x:y.txt" }],
+			remoteNames: new Map([
+				["a:b", "a：b"],
+				["c?", "c？"],
+				["x:y.txt", "x：y.txt"]
+			])
+		})
+
+		expect(h.create.mock.calls.map(call => call[1])).toEqual(["a：b", "c？"])
+		expect(h.upload).toHaveBeenCalledExactlyOnceWith(
+			testUuid("c？"),
+			expect.any(String),
+			expect.objectContaining({ name: "x：y.txt" }),
+			expect.any(String)
+		)
+		expect(h.fail).not.toHaveBeenCalled()
+	})
+
+	it("claims a directory's encoded name, so a local name equal to it waits for its create", async () => {
+		const h = makeHarness()
+		let releaseFirst: () => void = () => undefined
+
+		h.create.mockImplementationOnce(
+			(_parentUuid, name) =>
+				new Promise(resolve => {
+					releaseFirst = () => {
+						resolve(dirNamed(name))
+					}
+				})
+		)
+
+		const promise = runDirectoryUpload(h.deps, {
+			rootParentUuid: null,
+			dirs: ["x:y", "x：y"],
+			files: [],
+			remoteNames: new Map([["x:y", "x：y"]])
+		})
+
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(h.create).toHaveBeenCalledExactlyOnceWith(null, "x：y")
+
+		releaseFirst()
+		await promise
+
+		expect(h.create.mock.calls.map(call => call[1])).toEqual(["x：y", "x：y"])
+	})
+
+	it("fails everything under a directory that could not be created with that directory's reason", async () => {
+		const h = makeHarness()
+		h.create.mockResolvedValueOnce(dirNamed("a")).mockRejectedValueOnce(sdkDto("InvalidName"))
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: "target",
+			dirs: ["a", "a/bad", "a/bad/deep"],
+			files: [{ file: mockBrowserFile("f.txt", 10), relPath: "a/bad/deep/f.txt" }]
+		})
+
+		expect(h.fail).toHaveBeenCalledTimes(3)
+		expect(h.fail.mock.calls.every(call => call[2]?.kind === "InvalidName")).toBe(true)
+	})
+
+	it("drops a directory whose junk is left out and whose names are encoded, end to end", async () => {
+		createDirectory.mockImplementation((_parentUuid, name) => Promise.resolve(dirNamed(name)))
+		uploadFile.mockResolvedValue(mockSdkFile())
+
+		const root = mockDirEntry(
+			"a:b",
+			mockDirectoryReader([mockFileEntry("Icon\r", mockBrowserFile("Icon\r")), mockFileEntry("c:d.txt", mockBrowserFile("c:d.txt"))])
+		)
+
+		await startDirectoryUpload({ kind: "entries", entries: [root] }, null)
+
+		expect(createDirectory).toHaveBeenCalledExactlyOnceWith(null, "a：b")
+		// Each name is resolved once: the top level's with the plan, the rest after the walk.
+		expect(uploadNames.mock.calls).toEqual([[["a:b"]], [["c:d.txt"]]])
+		expect(uploadFile).toHaveBeenCalledExactlyOnceWith(
+			testUuid("a：b"),
+			expect.any(String),
+			expect.objectContaining({ name: "c：d.txt" }),
+			expect.any(String)
+		)
+		expect(toastSuccess).toHaveBeenCalledOnce()
+		expect(toastError).not.toHaveBeenCalled()
+		expect(useTransfersStore.getState().transfers).toEqual([expect.objectContaining({ name: "a:b", status: "done", size: 64 })])
 	})
 })

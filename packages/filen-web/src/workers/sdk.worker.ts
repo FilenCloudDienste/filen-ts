@@ -10,6 +10,7 @@ import {
 	archiveFormatOfName,
 	archiveMaxLevel,
 	EntryNameErrorJS,
+	encodeName,
 	parseName,
 	type Client,
 	type CachePageState,
@@ -88,7 +89,7 @@ import {
 } from "@filen/sdk-rs"
 import { isOfflineReadable, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { readLocalRange } from "@/workers/localRead"
-import { InFlight, isUuid, nameCollisionKey, run, runTimeout } from "@filen/shared"
+import { InFlight, isUuid, nameCollisionKey, resolveUploadName, run, runTimeout, type SdkNameRules, type UploadName } from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX, SHARED_DIRECTORY_NOT_FOUND } from "@/lib/sdk/errors"
 import {
 	compressReportToDTO,
@@ -1626,6 +1627,26 @@ const videoIndex = new VideoIndexEngine({
 
 let videoIndexUnsubscribe: (() => void) | null = null
 
+// The wasm name rules, null for a refused name. Its error is freed here: nothing reads it.
+function nameOrNull(check: (name: string) => string, name: string): string | null {
+	try {
+		return check(name)
+	} catch (e) {
+		if (!(e instanceof EntryNameErrorJS)) {
+			throw e
+		}
+
+		e.free()
+
+		return null
+	}
+}
+
+const SDK_NAME_RULES: SdkNameRules = {
+	parse: name => nameOrNull(parseName, name),
+	encode: name => nameOrNull(encodeName, name)
+}
+
 const api = {
 	// The desktop offline store's stored file uuids (workers/offlineFiles.ts).
 	...offlineFilesApi,
@@ -2523,6 +2544,10 @@ const api = {
 				return kind
 			}
 		})
+	},
+	// The name each picked or dropped entry uploads under (@filen/shared resolveUploadName): one call for a whole pick.
+	uploadNames(names: string[]): UploadName[] {
+		return names.map(name => resolveUploadName(name, SDK_NAME_RULES))
 	},
 	// ── Preview ──────────────────────────────────────────────────────────────
 	// Whole-buffer fetch for the preview overlay (image/pdf/docx/text/code/markdown — never the

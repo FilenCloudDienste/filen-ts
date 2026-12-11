@@ -60,7 +60,7 @@ export const errors = {
 	Conversion: "Something went wrong while processing your data.",
 	/** Fires when the SDK rejects a file/directory name (rename, create directory, new text file, move-picker create, upload). The SDK collapses several distinct causes into this one kind, so this message summarises the whole rule set instead of naming one cause; it replaces the raw, English-only detail string that surfaced through labelFirst before */
 	InvalidName:
-		"That name can't be used. A name can't contain \\ / : * ? \" < > |, can't start or end with a space, can't end with a dot, and must be 255 bytes or shorter.",
+		"That name can't be used. A name can't contain \\ / : * ? \" < > | or control characters, can't start with a space or end with a space or dot, can't be a reserved device name such as CON, and must be 255 bytes or shorter.",
 	/** Fires when an archive being listed or extracted turns out to be damaged or not what its format claims; shown wherever the archive job reports */
 	ArchiveCorrupt: "This archive is damaged.",
 	/** Fires when an archive uses a format or feature (e.g. a compression method) the extractor can't read; shown wherever the archive job reports */

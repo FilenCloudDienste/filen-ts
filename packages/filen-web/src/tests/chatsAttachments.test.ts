@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { File as SdkFile, Dir, FilePublicLink, DirPublicLinkRW, UserInfo } from "@filen/sdk-rs"
+import type { UploadName } from "@filen/shared"
+import { fakeUploadNames } from "@/tests/support/uploadNames"
 
 // Mock boundary matching upload.test.ts: the real sdk client/query client modules import a Vite
 // `?worker` / touch an OPFS-backed persister, unresolvable/unwanted under node vitest.
@@ -12,7 +14,8 @@ const {
 	getDirectoryLinkStatus,
 	createFileLink,
 	createDirectoryLink,
-	getUserInfo
+	getUserInfo,
+	uploadNames
 } = vi.hoisted(() => ({
 	createDirectory: vi.fn<(parentUuid: string | null, name: string) => Promise<Dir>>(),
 	findDirectoryUuid: vi.fn<(parentUuid: string | null, name: string) => Promise<string | undefined>>(),
@@ -21,7 +24,8 @@ const {
 	getDirectoryLinkStatus: vi.fn<(dir: unknown) => Promise<DirPublicLinkRW | undefined>>(),
 	createFileLink: vi.fn<(file: unknown) => Promise<FilePublicLink>>(),
 	createDirectoryLink: vi.fn<(dir: unknown, onProgress: unknown, onItems: unknown) => Promise<DirPublicLinkRW>>(),
-	getUserInfo: vi.fn<() => Promise<UserInfo>>()
+	getUserInfo: vi.fn<() => Promise<UserInfo>>(),
+	uploadNames: vi.fn<(names: string[]) => Promise<UploadName[]>>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
@@ -34,6 +38,7 @@ vi.mock("@/lib/sdk/client", () => ({
 		createFileLink,
 		createDirectoryLink,
 		getUserInfo,
+		uploadNames,
 		setProgressSink: vi.fn()
 	}
 }))
@@ -145,8 +150,21 @@ afterEach(() => {
 })
 
 describe("preflightAttachments", () => {
+	beforeEach(() => {
+		uploadNames.mockImplementation(fakeUploadNames)
+	})
+
+	it("leaves Icon\\r out and names a refused name by its encoding, in the same call as the quota read", async () => {
+		const files = await preflightAttachments([mockBrowserFile("Icon\r", 1), mockBrowserFile("a:b.jpg", 1_024)])
+
+		expect(uploadNames).toHaveBeenCalledExactlyOnceWith(["Icon\r", "a:b.jpg"])
+		expect(files.map(file => [file.name, file.size])).toEqual([["a：b.jpg", 1_024]])
+	})
+
 	it("passes a pick that fits the cached account without an account read", async () => {
-		expect(await preflightAttachments([mockBrowserFile("a.jpg", 1_024), mockBrowserFile("b.jpg", 1_024)])).toBe(true)
+		const files = [mockBrowserFile("a.jpg", 1_024), mockBrowserFile("b.jpg", 1_024)]
+
+		expect(await preflightAttachments(files)).toEqual(files)
 		expect(getUserInfo).not.toHaveBeenCalled()
 		expect(toastError).not.toHaveBeenCalled()
 	})
@@ -156,7 +174,7 @@ describe("preflightAttachments", () => {
 		queryClient.setQueryData(ACCOUNT_QUERY_KEY, { storageUsed: 1_000n, maxStorage: 2_500n })
 		getUserInfo.mockResolvedValueOnce(testUserInfo({ storageUsed: 1_000n, maxStorage: 2_500n }))
 
-		expect(await preflightAttachments([mockBrowserFile("a.jpg", 1_024), mockBrowserFile("b.jpg", 1_024)])).toBe(false)
+		expect(await preflightAttachments([mockBrowserFile("a.jpg", 1_024), mockBrowserFile("b.jpg", 1_024)])).toEqual([])
 		expect(getUserInfo).toHaveBeenCalledOnce()
 		// On the storage-full dialog every refusal shows, not a toast.
 		expect(useReminderStore.getState().storageFullDetail).toContain(formatBytes(2_048))

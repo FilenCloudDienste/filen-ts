@@ -19,7 +19,7 @@ const { state, preflightAttachments, uploadAttachment, toastError, navigate, del
 	// Pro follows the subscriptions (isProAccount, the backend's isUserPro), never the account's isPremium flag:
 	// the default here is a subscriber whose isPremium is false, as it is for every subscription-only account.
 	state: { isOnline: true, subs: [{ activated: true }] as { activated: boolean }[], isPremium: false },
-	preflightAttachments: vi.fn<(files: File[]) => Promise<boolean>>(() => Promise.resolve(true)),
+	preflightAttachments: vi.fn<(files: File[]) => Promise<File[]>>(files => Promise.resolve(files)),
 	uploadAttachment: vi.fn<(file: File) => Promise<{ status: "success"; url: string }>>(),
 	toastError: vi.fn()
 }))

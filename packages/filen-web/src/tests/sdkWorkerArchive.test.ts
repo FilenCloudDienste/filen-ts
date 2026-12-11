@@ -125,7 +125,7 @@ vi.mock("@filen/sdk-rs", () => {
 		PauseSignal,
 		EntryNameErrorJS,
 		parseName: (name: string) => {
-			if (name === "a:b") {
+			if (name.includes(":")) {
 				throw new EntryNameErrorJS("ForbiddenChar")
 			}
 
@@ -134,6 +134,13 @@ vi.mock("@filen/sdk-rs", () => {
 			}
 
 			return name
+		},
+		encodeName: (name: string) => {
+			if (name === "a:b") {
+				return "a：b"
+			}
+
+			throw new EntryNameErrorJS("TooLong")
 		},
 		UnauthClient: { from_config: () => ({ free: vi.fn(), fromStringified: () => fakeClient }) },
 		...helpers
@@ -724,6 +731,15 @@ describe("sdk worker archives", () => {
 	it("tells why the SDK refuses each name, and rethrows anything but a name error", async () => {
 		await expect(api.itemNameErrors(["photos.zip", "a:b"])).resolves.toEqual([null, "ForbiddenChar"])
 		await expect(api.itemNameErrors(["boom"])).rejects.toThrow("wasm gone")
+	})
+
+	it("tells each upload name: kept, encoded, skipped, or with none that fits", async () => {
+		await expect(api.uploadNames(["photos.zip", "a:b", "Icon\r"])).resolves.toEqual([
+			{ kind: "name", name: "photos.zip" },
+			{ kind: "name", name: "a：b" },
+			{ kind: "skip" }
+		])
+		await expect(api.uploadNames(["a:b:c"])).resolves.toEqual([{ kind: "invalid" }])
 	})
 })
 

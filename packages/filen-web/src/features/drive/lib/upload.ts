@@ -44,6 +44,7 @@ import { addAccountStorageUsed, ensureUploadQuota } from "@/features/drive/lib/q
 import { claimUploadName } from "@/features/drive/lib/uploadClaims"
 import { findNameConflicts, namesHeldIn, resolveNames, withClaims } from "@/features/drive/lib/nameConflicts"
 import { askNameConflicts } from "@/features/drive/lib/nameConflictAsk"
+import { fileNamed, namedForUpload } from "@/features/drive/lib/uploadNames"
 
 // Injected collaborators so a single upload attempt is unit-testable without a worker or a query
 // client — mirrors runCreateDirectory's shape (features/drive/lib/createDirectory.ts). `store` needs `remove`
@@ -474,11 +475,7 @@ export interface UploadRename {
 // conversion failed uploads as it is, its check having been for the converted name. Blob parts are referenced, never
 // copied.
 export function withUploadName(file: File, rename: UploadRename | undefined): File {
-	if (rename?.from !== file.name) {
-		return file
-	}
-
-	return new File([file], rename.to, { type: file.type, lastModified: file.lastModified })
+	return rename?.from === file.name ? fileNamed(file, rename.to) : file
 }
 
 // One file of a batch: the name it uploads under, and the release of its name's claim (uploadClaims.ts).
@@ -492,19 +489,29 @@ interface PlannedUpload {
 // (its listing from the cache, read once when none is current) and what other uploads of this tab are about to create
 // there, and against each other: the files clashing with nothing start at once, the others once the user answered the
 // conflict prompt for them (Replace makes a new version, Keep both a numbered name, Skip leaves one out). Without a
-// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts. `origin`
-// is how a re-run started (retryActions.ts).
-export async function startUploads(files: File[], parentUuid: string | null, origin?: RetryOrigin): Promise<void> {
-	if (files.length === 0 || refuseOffline()) {
+// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts. A name the
+// SDK refuses uploads under its encoded form, and the OS's junk is left out (uploadNames.ts). `origin` is how a re-run
+// started (retryActions.ts).
+export async function startUploads(picked: File[], parentUuid: string | null, origin?: RetryOrigin): Promise<void> {
+	if (picked.length === 0 || refuseOffline()) {
 		return
 	}
 
-	const convertHeic = await heicUploadConversionEnabled(defaultHeicUploadDeps, files)
+	// The names, the conversion preference and the target's names are read together.
+	const [files, convertHeic, held] = await Promise.all([
+		namedForUpload(picked),
+		heicUploadConversionEnabled(defaultHeicUploadDeps, picked),
+		namesHeldIn(parentUuid)
+	])
+
+	if (files.length === 0) {
+		return
+	}
+
 	const candidates = files.map(file => ({
 		name: convertHeic && isHeicUploadCandidate(file) ? renameToJpg(file.name) : file.name,
 		isDirectory: false
 	}))
-	const held = await namesHeldIn(parentUuid)
 	// Synchronous from the claims read to the claims made: no other check can pass in between.
 	const conflicts = held === null ? [] : findNameConflicts(candidates, withClaims(held, parentUuid))
 	const releases = candidates.map(candidate => claimUploadName(parentUuid, candidate.name, "file"))

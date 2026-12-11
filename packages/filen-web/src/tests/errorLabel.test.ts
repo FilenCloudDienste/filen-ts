@@ -22,7 +22,7 @@ describe("errorLabel", () => {
 		}
 
 		expect(errorLabel(dto)).toBe(
-			"That name can't be used. A name can't contain \\ / : * ? \" < > |, can't start or end with a space, can't end with a dot, and must be 255 bytes or shorter."
+			"That name can't be used. A name can't contain \\ / : * ? \" < > | or control characters, can't start with a space or end with a space or dot, can't be a reserved device name such as CON, and must be 255 bytes or shorter."
 		)
 	})
 
