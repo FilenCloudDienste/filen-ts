@@ -1,5 +1,5 @@
 import { test, expect } from "./fixtures"
-import { SW_DOWNLOAD_PREFIX, SW_MSG_LOGOUT } from "@/lib/sw/protocol"
+import { SW_DOWNLOAD_PREFIX, SW_MSG_LOGOUT, SW_MSG_REREGISTER } from "@/lib/sw/protocol"
 import { bootTo } from "./helpers/listing"
 import { FIXTURE_FILES, openFixtureRows } from "./helpers/fixtures"
 import { waitForSwReady } from "./helpers/sw"
@@ -202,36 +202,63 @@ test("image/video/audio previews stream over the SW's inline route: range-seekab
 
 	// ---- a resolved stream that fails MID-CONSUMPTION (network drop, an SW-side decrypt abort, a
 	// lifecycle hiccup) — never just a registration failure — must still recover, not strand the
-	// browser's own broken-media state on screen. The service worker dropping every registration (its
-	// logout message with refuse false, what a worker restart amounts to: a plain logout would also refuse
-	// this tab's session handover for a while, as after a real sign-out, and fail the audio leg below)
-	// and reloading the same stream reproduces exactly
-	// that: handleDownload (sw.ts) 404s an id it no longer holds, and the stream the element was given is
-	// the one that fails, as in production. The player moves to MediaSource fed by the remux worker over
+	// browser's own broken-media state on screen. A worker restart the page cannot heal reproduces exactly
+	// that: the worker drops every registration (its logout message with refuse false; a plain logout
+	// would also refuse this tab's session handover for a while, as after a real sign-out, and fail the
+	// audio leg below), and this page answers the worker's re-register request for the video as one that
+	// lost it too, so handleDownload (sw.ts) 404s the reloaded stream and the stream the element was given
+	// is the one that fails, as in production. The player moves to MediaSource fed by the remux worker over
 	// the SDK worker's range port (never a whole-file buffer), so the element's source becomes a
 	// MediaSource object URL. ----
-	await video.evaluate(async (el, logoutType) => {
-		const controller = navigator.serviceWorker.controller
+	await video.evaluate(
+		async (el, { logoutType, reregisterType, prefix }) => {
+			const controller = navigator.serviceWorker.controller
 
-		if (controller === null) {
-			throw new Error("no controlling service worker")
-		}
+			if (controller === null) {
+				throw new Error("no controlling service worker")
+			}
 
-		const channel = new MessageChannel()
-		const acked = new Promise(resolve => {
-			channel.port1.onmessage = resolve
-		})
+			const videoEl = el as HTMLVideoElement
+			const id = decodeURIComponent(new URL(videoEl.currentSrc).pathname.slice(prefix.length))
 
-		controller.postMessage({ type: logoutType, refuse: false }, [channel.port2])
-		await acked
+			// Ahead of the app's own listener (capture at the target): the page cannot register this id again.
+			navigator.serviceWorker.addEventListener(
+				"message",
+				(event: MessageEvent) => {
+					const data: unknown = event.data
+					const port = event.ports[0]
 
-		// The same stream (the worker routes by path), past Chromium's media cache, which would otherwise
-		// replay this small, fully buffered clip without asking the worker again.
-		const videoEl = el as HTMLVideoElement
+					if (
+						typeof data === "object" &&
+						data !== null &&
+						"type" in data &&
+						data.type === reregisterType &&
+						"id" in data &&
+						data.id === id &&
+						port !== undefined
+					) {
+						event.stopImmediatePropagation()
+						port.postMessage({ state: "unknown" })
+					}
+				},
+				{ capture: true }
+			)
 
-		videoEl.src = `${videoEl.currentSrc}?reload`
-		videoEl.load()
-	}, SW_MSG_LOGOUT)
+			const channel = new MessageChannel()
+			const acked = new Promise(resolve => {
+				channel.port1.onmessage = resolve
+			})
+
+			controller.postMessage({ type: logoutType, refuse: false }, [channel.port2])
+			await acked
+
+			// The same stream (the worker routes by path), past Chromium's media cache, which would otherwise
+			// replay this small, fully buffered clip without asking the worker again.
+			videoEl.src = `${videoEl.currentSrc}?reload`
+			videoEl.load()
+		},
+		{ logoutType: SW_MSG_LOGOUT, reregisterType: SW_MSG_REREGISTER, prefix: SW_DOWNLOAD_PREFIX }
+	)
 
 	// Caught per attempt: expect.poll awaits its callback OUTSIDE the try it retries on, so an element
 	// detached mid-poll throws straight out of the poll instead of being retried.
