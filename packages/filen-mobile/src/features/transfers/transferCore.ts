@@ -532,6 +532,7 @@ export async function uploadCore(
 				errors: []
 			}
 
+			// Names inside are the SDK's: a caller would need the upload-name rule (uploadNames.ts) applied there too.
 			await authedSdkClient.uploadDirRecursively(
 				normalizeFilePathForSdk(localFileOrDir.uri),
 				{

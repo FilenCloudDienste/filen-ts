@@ -40,9 +40,11 @@ vi.mock("@/lib/imageConversion", () => ({
 	isHeicFile: (uri: string) => /\.heic$/i.test(uri)
 }))
 
-vi.mock("@filen/sdk-rs", () => ({
-	AnyNormalDir: class {}
-}))
+vi.mock("@filen/sdk-rs", async () => {
+	const { parseName, encodeName } = await import("@/tests/mocks/sdkName")
+
+	return { AnyNormalDir: class {}, parseName, encodeName }
+})
 
 vi.mock("@/lib/documentPicker", () => ({
 	pickDocuments: mockPickDocuments
@@ -322,6 +324,32 @@ describe("useDriveUpload reportTransferResults wiring (C2)", () => {
 		// ...and the toast reports 1 succeeded / 1 failed — the abort appears in neither.
 		expect(mockAlertsNormal).toHaveBeenCalledTimes(1)
 		expect(mockAlertsNormal).toHaveBeenCalledWith('upload_complete_with_failures:{"count":1,"failed":1}')
+	})
+
+	it("uploads a name the SDK refuses under its encoded form and leaves Icon\\r out, counting it nowhere", async () => {
+		primePicker(["file:///document/a.bin", "file:///document/b.bin"])
+		mockPickDocuments.mockResolvedValue({
+			canceled: false,
+			documents: [
+				{ uri: "file:///document/a.bin", name: "Icon\r", lastModified: 1000, mimeType: "application/octet-stream" },
+				{ uri: "file:///document/b.bin", name: "a:b.txt", lastModified: 1000, mimeType: "text/plain" }
+			]
+		})
+		mockTransfersUpload.mockResolvedValue(uploadOk)
+
+		const { uploadFiles } = useDriveUpload({
+			parent,
+			drivePath,
+			t
+		})
+
+		await uploadFiles()
+
+		expect(mockTransfersUpload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "a：b.txt" }))
+		expect(mockAlertsNormal).toHaveBeenCalledExactlyOnceWith('upload_complete:{"count":1}')
+		expect(mockAlertsError).not.toHaveBeenCalled()
+		// The junk's picked copy goes too.
+		expect(fs.has("file:///document/a.bin")).toBe(false)
 	})
 
 	it("a batch that won't fit is refused before any transfer: one error, no upload, picked files gone", async () => {

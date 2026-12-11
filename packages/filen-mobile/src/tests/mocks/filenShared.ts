@@ -131,5 +131,8 @@ export const {
 	isSyncableContextTag,
 	classifyParentLookup,
 	filesByNameKey,
-	vanishedFileVerdict
+	vanishedFileVerdict,
+	canonicalUploadName,
+	isOsJunkName,
+	resolveUploadName
 } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")

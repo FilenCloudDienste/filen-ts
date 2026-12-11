@@ -26,6 +26,7 @@ import ListRow from "@/components/ui/listRow"
 import Text from "@/components/ui/text"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import logger from "@/lib/logger"
+import { uploadNameOrOwn } from "@/lib/uploadNames"
 import { isIncomingShareLoading, incomingShareAction } from "@/features/incomingShare/utils"
 
 type UploadableSharePayload = ResolvedSharePayload & {
@@ -308,11 +309,16 @@ function IncomingShare() {
 							}
 						})
 
-						return await transfers.upload({
-							localFileOrDir: asset.file,
-							parent: remoteDir,
-							name: asset.name
-						})
+						// A name the SDK refuses uploads encoded; the OS's junk is left out.
+						const name = uploadNameOrOwn(asset.name)
+
+						return name === null
+							? null
+							: await transfers.upload({
+									localFileOrDir: asset.file,
+									parent: remoteDir,
+									name
+								})
 					})
 				)
 			})

@@ -9,6 +9,9 @@
 
 import { vi } from "vitest"
 
+// The SDK's name rules (uploadNames.ts), shaped like filen-rs fs/name.
+export { parseName, encodeName } from "@/tests/mocks/sdkName"
+
 function taggedVariant(tag: string) {
 	return class {
 		tag = tag

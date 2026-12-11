@@ -25,6 +25,7 @@ import { unwrapFileMeta, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import { useDrivePreviewStore } from "@/stores/useDrivePreview.store"
 import type { DrivePath } from "@/hooks/useDrivePath"
 import logger from "@/lib/logger"
+import { uploadNameOrOwn } from "@/lib/uploadNames"
 
 // Convert a picked HEIC/HEIF asset to JPG when the global option is on, adjusting the
 // upload name + mime to match. Returns the file to upload plus the converted tmp file
@@ -234,7 +235,13 @@ export function useDriveUpload({
 								throw new Error("Asset file does not exist")
 							}
 
-							const { name, mime, created, modified } = describe(asset)
+							const { name: pickedName, mime, created, modified } = describe(asset)
+							// A name the SDK refuses uploads encoded; the OS's junk is left out, counted like an abort.
+							const name = uploadNameOrOwn(pickedName)
+
+							if (name === null) {
+								return null
+							}
 
 							const convert = () =>
 								maybeConvertHeicForUpload({

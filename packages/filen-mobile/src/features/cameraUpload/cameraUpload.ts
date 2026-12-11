@@ -3,7 +3,8 @@ import * as MediaLibraryLegacy from "expo-media-library/legacy"
 import { AppState, Platform } from "react-native"
 import logger from "@/lib/logger"
 import auth from "@/lib/auth"
-import { type FileWithPath, AnyNormalDir, AnyNormalDir_Tags, NonRootDir_Tags, parseName, encodeName } from "@filen/sdk-rs"
+import { type FileWithPath, AnyNormalDir, AnyNormalDir_Tags, NonRootDir_Tags } from "@filen/sdk-rs"
+import { canonicalRemoteName } from "@/lib/uploadNames"
 import { normalizeModificationTimestampForComparison } from "@/lib/utils"
 import { type UnwrapFileMetaResult, unwrapFileMeta, unwrapDirMeta, unwrappedDirIntoDriveItem } from "@/lib/sdkUnwrap"
 import { normalizeFilePathForExpo, stripUriFragmentAndQuery } from "@/lib/paths"
@@ -49,57 +50,6 @@ import {
 	withReleasedSharedObjectRetry,
 	CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY
 } from "@/features/cameraUpload/cameraUploadHelpers"
-
-// Canonical remote name for everything camera upload sends to or compares against the SDK.
-//
-// The SDK validates every entry name (filen-rs fs/name.rs) and REJECTS the Windows-unsafe set
-// outright, so a raw album title like "2024: Japan" failed createDir on every pass and the
-// album never synced. The mapping happens here, at one choke point, under one invariant: the
-// upload name, the local dedup tree key, and the remote listing key (which carries the name
-// exactly as STORED) must all derive from the same canonical string — any asymmetry means a
-// local key that never matches its remote counterpart, which re-uploads the asset on every
-// sync pass, forever.
-//
-// parseName first, encodeName only on rejection:
-//   - parseName returns the NFC form the SDK stores for every name it ACCEPTS. For the ASCII
-//     names cameras produce that is byte-identity, so every currently-synced asset keeps its
-//     exact dedup key (no re-uploads from this change). It also passes VALID names containing
-//     fullwidth characters (routine in CJK album titles) through untouched — encodeName would
-//     quote-escape those and needlessly migrate their folders.
-//   - encodeName (reversible rclone-style encoding, NFC input) handles only names the SDK
-//     rejects (":" → "：" etc). Its output is itself a valid name and is stored verbatim, so
-//     the round trip through the remote listing is byte-exact.
-//   - null = no usable name exists (empty, or the encoding exceeds the 255-byte name limit);
-//     callers surface and skip, like the missing-filename path.
-//
-// Both are pure, deterministic, synchronous Rust calls; the memo keeps the per-asset FFI hop
-// off the eval hot path (the map grows with the number of distinct names in the user's
-// library and lives for the process).
-const canonicalRemoteNameCache = new Map<string, string | null>()
-
-export function canonicalRemoteName(name: string): string | null {
-	const cached = canonicalRemoteNameCache.get(name)
-
-	if (cached !== undefined) {
-		return cached
-	}
-
-	let canonical: string | null
-
-	try {
-		canonical = parseName(name)
-	} catch {
-		try {
-			canonical = encodeName(name)
-		} catch {
-			canonical = null
-		}
-	}
-
-	canonicalRemoteNameCache.set(name, canonical)
-
-	return canonical
-}
 
 // Which iOS Photos version getUri() resolves (Android ignores the option). Pinned to what the
 // pipeline has always uploaded, because expo-media-library 58 moved the default for VIDEOS from the

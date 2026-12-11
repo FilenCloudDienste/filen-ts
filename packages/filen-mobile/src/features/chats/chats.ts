@@ -21,6 +21,7 @@ import useChatsStore, { applyChatMessagePatch, type ChatMessagePatch } from "@/f
 import logger from "@/lib/logger"
 import { uploadQuotaRefusal } from "@/features/transfers/quota"
 import { toSignalOpts } from "@/lib/signals"
+import { uploadNameOrOwn } from "@/lib/uploadNames"
 
 // Deferred so the chat _layout redirect doesn't fire while the removed chat is still on screen,
 // which janks the navigation stack.
@@ -549,7 +550,14 @@ class Chats {
 							throw new Error("Asset file does not exist")
 						}
 
-						const assetNameParsed = FileSystem.Paths.parse(asset.name)
+						// A name the SDK refuses uploads encoded; the OS's junk is left out.
+						const name = uploadNameOrOwn(asset.name)
+
+						if (name === null) {
+							return []
+						}
+
+						const assetNameParsed = FileSystem.Paths.parse(name)
 						const uploadResult = await transfers.upload({
 							localFileOrDir: assetFile,
 							parent,

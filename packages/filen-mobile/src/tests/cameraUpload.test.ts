@@ -113,12 +113,12 @@ vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 import cameraUploadState from "@/features/cameraUpload/cameraUploadState"
 import cameraUpload, {
 	type Config,
-	canonicalRemoteName,
 	MAX_BACKGROUND_UPLOAD_ABORTS,
 	MAX_UPLOAD_FAILURES,
 	POWER_RESYNC_DELAY_MS,
 	withConfigDefaults
 } from "@/features/cameraUpload/cameraUpload"
+import { canonicalRemoteName } from "@/lib/uploadNames"
 import { listCameraUploadRemote, remoteListingPosition } from "@/features/cameraUpload/remoteListing"
 import { InFlight } from "@filen/shared"
 import { AppState, Platform } from "react-native"

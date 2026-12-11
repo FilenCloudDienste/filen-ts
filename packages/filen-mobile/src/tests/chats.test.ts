@@ -71,7 +71,8 @@ vi.mock("@/features/chats/queries/useChatMessages.query", () => ({
 	chatMessagesQueryIsActive: mockChatMessagesQueryIsActive
 }))
 
-vi.mock("@filen/sdk-rs", () => ({
+vi.mock("@filen/sdk-rs", async () => ({
+	...(await import("@/tests/mocks/sdkName")),
 	ChatTypingType: { Up: 0, Down: 1 },
 	AnyNormalDir: {
 		Dir: class {
@@ -1581,6 +1582,25 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 		expect(drive.enablePublicLink).toHaveBeenCalledExactlyOnceWith({ item, knownAbsent: true })
 		expect(makeDriveItemPublicLink).toHaveBeenCalledWith({ item, linkUuid: "link-uuid" })
 		expect(fs.has(assetUri)).toBe(false)
+	})
+
+	it("uploads a name the SDK refuses under its encoding and leaves Icon\\r out", async () => {
+		const junkUri = "file:///cache/icon"
+		const assetUri = "file:///cache/a.txt"
+
+		fs.set(junkUri, new Uint8Array([1]))
+		fs.set(assetUri, new Uint8Array([1, 2, 3]))
+		vi.spyOn(chats, "getChatUploadsDirectory").mockResolvedValueOnce({ uuid: "uploads-uuid" } as never)
+		vi.mocked(transfers.upload).mockResolvedValueOnce({ files: [] } as never)
+
+		const links = await chats.uploadAssetsAndGenerateLinks([
+			{ uri: junkUri, name: "Icon\r" },
+			{ uri: assetUri, name: "a:b.txt" }
+		])
+
+		expect(links).toEqual([])
+		expect(transfers.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: expect.stringMatching(/^a：b\.\d+\.txt$/) }))
+		expect(fs.has(junkUri)).toBe(false)
 	})
 
 	it("deletes every staged pick when the chat-uploads directory lookup throws", async () => {
