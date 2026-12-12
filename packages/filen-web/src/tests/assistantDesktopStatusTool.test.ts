@@ -30,8 +30,12 @@ function pair(overrides: Partial<DesktopSyncPair> & Pick<DesktopSyncPair, "id" |
 		progress: null,
 		transfers: [],
 		lastSyncedAt: null,
+		retrying: false,
+		retryId: 0,
+		retryOutcome: null,
+		problemsRevision: null,
 		lastError: null,
-		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 		degraded: { local: null, remote: null },
 		stage: null,
 		halted: null,
@@ -53,7 +57,7 @@ const work = pair({
 	phase: "syncing",
 	progress: { done: 12, total: 40 },
 	lastError: "Permission denied: report.docx",
-	issues: { conflicts: 2, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 1 }
+	issues: { conflicts: 2, heldDeletions: 0, unsyncable: 2, unsyncableUnlisted: 2, skippedSymlinks: 0, failed: 1 }
 })
 const photos = pair({ id: "legacy:photos", name: "Photos", localRoot: "/Users/me/Pictures", remoteRoot: "remote-photos" })
 
@@ -142,7 +146,8 @@ describe("get_desktop_status", () => {
 				remote: "Work (cloud)",
 				state: "syncing",
 				progress: "12/40",
-				issues: { conflicts: 2, failed: 1 },
+				// How many unsyncable items the problems leave out is no news to the assistant.
+				issues: { conflicts: 2, unsyncable: 2, failed: 1 },
 				error: "Permission denied: report.docx"
 			}),
 			expect.objectContaining({ handle: "s2", name: "Photos", remote: "not loaded", lastSynced: "never this session" })

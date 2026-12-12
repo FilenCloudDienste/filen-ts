@@ -252,10 +252,72 @@ export const sync = {
 	issuesEmptyDescription: "Conflicts, held deletions and items that can't be synced show up here.",
 	/** Issues — the last pass's error */
 	issuesLastError: "Last error",
-	/** Issues — items that failed in the last pass */
-	issuesFailed_one: "{{count}} item failed in the last sync. Filen tries it again in the next one.",
-	/** Issues — items that failed in the last pass */
-	issuesFailed_other: "{{count}} items failed in the last sync. Filen tries them again in the next one.",
+	/** Issues — section listing what is wrong with the pair, as far as its syncs have met */
+	problemsTitle: "Problems",
+	/** Issues — the pair has more problems than Filen keeps track of, so not all are listed */
+	problemsMore: "and more that aren't listed",
+	/** Issues — copy the listed problems */
+	problemsCopy: "Copy",
+	/** Toast — the listed problems were copied */
+	problemsCopied: "Problems copied to clipboard",
+	/** Toast — a retry's sync ended and no problem is left */
+	retryResolved: "All problems resolved.",
+	/** Toast — a retry's sync ended with problems left */
+	retryRemaining: "Retry finished. Some issues still need attention.",
+	/** Toast — a retry's sync stopped early */
+	retryFailed: "The retry couldn't finish.",
+	/** Problems — cause: the operating system denies access to the item; the engine's own words follow */
+	problemCauseAccessDenied: "This device denies access to it.",
+	/** Problems — cause: another program has the file open (Windows); the engine's own words follow */
+	problemCauseFileInUse: "Another app has it open.",
+	/** Problems — cause: Windows refused to replace, move or delete the item: access denied or open in another program; the engine's own words follow */
+	problemCauseWriteRefused: "Windows refused to change it: access is denied, or another app has it open.",
+	/** Problems — cause: the disk is read-only; the engine's own words follow */
+	problemCauseReadOnlyDisk: "The disk is read-only.",
+	/** Problems — cause: the file changed while it was synced, three times running or more; the engine's own words follow */
+	problemCauseFileChanging: "It kept changing while Filen synced it.",
+	/** Problems — cause: a link that leads nowhere, or back onto a directory above it; the engine's own words follow */
+	problemCauseLinkUnusable: "It's a link that leads nowhere, or back to a directory above it.",
+	/** Problems — cause: writing was refused as a link on its path leads outside the pair's local directory; the engine's own words follow */
+	problemCauseOutsideLink: "A link on its path leads outside the synced directory, so Filen didn't write it.",
+	/** Problems — cause: a local name the cloud cannot store; the engine's own words follow */
+	problemCauseNameNotAllowed: "Its name isn't allowed in the cloud.",
+	/** Problems — cause: another item in the same directory has the same name but for its case; the engine's own words follow */
+	problemCauseNameCollision: "Another item in its directory has the same name except for case.",
+	/** Problems — cause: a cloud name this device cannot store; the engine's own words follow */
+	problemCauseNameUnusableHere: "Its cloud name can't be stored on this device.",
+	/** Problems — cause: a cloud item that cannot be read, placed or named; the engine's own words follow */
+	problemCauseRemoteItemUnreadable: "The cloud item can't be read.",
+	/** Problems — cause: the cloud content does not match its checksum; the engine's own words follow */
+	problemCauseContentMismatch: "Its cloud content doesn't match its stored checksum.",
+	/** Problems — cause: the server answered but failed this item; the engine's own words follow */
+	problemCauseServerError: "The server couldn't process it.",
+	/** Problems — cause: a line of an ignore file is not a pattern and is skipped; the engine's own words follow */
+	problemCauseIgnoreLineInvalid: "A line of this ignore file isn't a valid pattern, so it's skipped.",
+	/** Problems — cause: an ignore file cannot be used, so nothing it applies to is synced; the engine's own words follow */
+	problemCauseIgnoreFileUnusable: "This ignore file can't be used, so nothing it applies to is synced.",
+	/** Problems — cause: the pair's local directory is missing or cannot be read; the engine's own words follow */
+	problemCauseSyncFolderUnavailable: "The directory on this device is missing or can't be read.",
+	/** Problems — cause: the pair's cloud directory is gone or in the trash; the engine's own words follow */
+	problemCauseCloudFolderMissing: "The cloud directory is gone or in the trash.",
+	/** Problems — cause: the local disk is full; the engine's own words follow */
+	problemCauseDeviceFull: "This device's disk is full.",
+	/** Problems — cause: the account's storage is full; the engine's own words follow */
+	problemCauseAccountFull: "Your cloud storage is full.",
+	/** Problems — cause: the server could not be reached or is unavailable; the engine's own words follow */
+	problemCauseServerUnreachable: "The server can't be reached.",
+	/** Problems — cause: the server's certificate was rejected; the engine's own words follow */
+	problemCauseCertificateRejected: "The server's certificate was rejected.",
+	/** Problems — cause: the server no longer accepts this session; the engine's own words follow */
+	problemCauseSignedOut: "The server no longer accepts this session.",
+	/** Problems — cause: the account's drive lock could not be taken (another device is changing the drive), or was lost; the engine's own words follow */
+	problemCauseDriveBusy: "Another device was changing your drive.",
+	/** Problems — cause: the cloud listing is not ready yet; the engine's own words follow */
+	problemCauseCloudLoading: "The cloud listing isn't ready yet.",
+	/** Problems — cause: the sync engine itself failed; the engine's own words follow */
+	problemCauseInternal: "The sync engine failed.",
+	/** Problems — cause: nothing more specific is known; the engine's own words follow; the engine's own words follow */
+	problemCauseUnknown: "Something went wrong.",
 	/** Issues — conflicts section */
 	issuesConflictsTitle: "Conflicts",
 	/** Issues — retry every item that failed */

@@ -67,8 +67,12 @@ function runtimeOf(id: string, halted: NativePairRuntime["halted"]): NativePairR
 		progress: null,
 		transfers: [],
 		lastSyncedAt: null,
+		retrying: false,
+		retryId: 0,
+		retryOutcome: null,
+		problemsRevision: null,
 		lastError: null,
-		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 		degraded: { local: null, remote: null },
 		stage: null,
 		halted,
@@ -1127,6 +1131,46 @@ describe("registerSyncIpc", () => {
 		expect(store.get()).toMatchObject({ importNote: null, pairs: [{ info: [] }] })
 	})
 
+	it("lists a pair's problems without the verbatim prefix of Windows paths", async () => {
+		const { invoke, argsOf } = setup({
+			pairs: [shellPair()],
+			answers: {
+				problems: () => ({
+					total: 1,
+					more: false,
+					revision: "2",
+					entries: [
+						{
+							key: "k",
+							relPath: "\\\\?\\C:\\link",
+							cause: "linkUnusable",
+							detail: "loops back onto \\\\?\\C:\\Users",
+							retryPending: false
+						}
+					]
+				})
+			}
+		})
+
+		expect(await invoke("problems", "7", 0, 50)).toEqual({
+			ok: true,
+			value: {
+				total: 1,
+				more: false,
+				revision: "2",
+				entries: [
+					{ key: "k", relPath: "C:\\link", cause: "linkUnusable", detail: "loops back onto C:\\Users", retryPending: false }
+				]
+			}
+		})
+		expect(argsOf("problems")).toEqual([{ pairId: "7", offset: 0, limit: 50 }])
+
+		// The engine's whole page in one read, for Copy; past that the page asks for more than there can be.
+		await invoke("problems", "7", 0, 1000)
+		expect(argsOf("problems").at(-1)).toEqual({ pairId: "7", offset: 0, limit: 1000 })
+		await expect(invoke("problems", "7", 0, 1001)).rejects.toThrow("invalid sync payload")
+	})
+
 	it("retries every failed path of a pair, and lists its unsyncable paths and skipped symlinks from the last pass", async () => {
 		const { invoke, argsOf } = setup({
 			pairs: [shellPair()],
@@ -1290,6 +1334,31 @@ describe("registerSyncIpc", () => {
 		await service.nativeEvent({ t: "overview", pairs: [] }, "1")
 		await vi.advanceTimersByTimeAsync(OVERVIEW_PUSH_INTERVAL_MS)
 		expect(sent).toHaveLength(2)
+	})
+
+	it("tells the pages of a retry before it answers, not a throttle's wait later", async () => {
+		vi.useFakeTimers()
+
+		// The host posts the retry's state before it answers, as its feed does.
+		const context = setup({
+			pairs: [shellPair()],
+			answers: {
+				retryAll: async () => {
+					await context.service.nativeEvent({ t: "overview", pairs: [{ ...runtimeOf("7", null), retrying: true }] }, "1")
+
+					return null
+				}
+			}
+		})
+		const overviews = () => context.sent.filter(([channel]) => channel === CHANNELS.syncOverview)
+
+		context.subscribe(true)
+		await vi.advanceTimersByTimeAsync(0)
+		expect(overviews()).toHaveLength(1)
+
+		expect(await context.invoke("retryAll", "7")).toEqual({ ok: true, value: null })
+		expect(overviews()).toHaveLength(2)
+		expect(overviews()[1]?.[1]).toMatchObject({ pairs: [{ id: "7", retrying: true }] })
 	})
 
 	it("numbers activity and keeps it per pair", async () => {

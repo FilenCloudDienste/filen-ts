@@ -41,7 +41,9 @@ function pairRow(
 	pair: DesktopSyncPair,
 	{ handle, remote, timeZone }: { handle: string; remote: string | null; timeZone: string | undefined }
 ): Record<string, unknown> {
-	const issues = nonZero({ ...pair.issues })
+	// How many unsyncable items the problems leave out is the app's own bookkeeping for its total.
+	const { unsyncableUnlisted: _, ...counts } = pair.issues
+	const issues = nonZero(counts)
 
 	return {
 		handle,

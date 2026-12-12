@@ -630,11 +630,16 @@ function syncPair(fields: Partial<DesktopSyncPair> & Pick<DesktopSyncPair, "id" 
 		progress: null,
 		transfers: [],
 		lastSyncedAt: null,
+		retrying: false,
+		retryId: 0,
+		retryOutcome: null,
+		problemsRevision: null,
 		lastError: null,
 		issues: {
 			conflicts: 0,
 			heldDeletions: 0,
 			unsyncable: 0,
+			unsyncableUnlisted: 0,
 			skippedSymlinks: 0,
 			failed: 0
 		},
@@ -678,6 +683,7 @@ const DESKTOP: DesktopState = {
 					conflicts: 2,
 					heldDeletions: 0,
 					unsyncable: 0,
+					unsyncableUnlisted: 0,
 					skippedSymlinks: 0,
 					failed: 1
 				}

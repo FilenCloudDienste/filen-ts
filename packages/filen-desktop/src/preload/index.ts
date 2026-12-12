@@ -538,6 +538,7 @@ const bridge: DesktopBridge = {
 		restoreDeletions: (pairId, passToken) => syncInvoke("restoreDeletions", pairId, passToken),
 		retryPath: (pairId, relPath) => syncInvoke("retryPath", pairId, relPath),
 		retryAll: pairId => syncInvoke("retryAll", pairId),
+		problems: (pairId, offset, limit) => syncInvoke("problems", pairId, offset, limit),
 		unsyncablePaths: (pairId, offset, limit) => syncInvoke("unsyncablePaths", pairId, offset, limit),
 		skippedSymlinks: (pairId, offset, limit) => syncInvoke("skippedSymlinks", pairId, offset, limit),
 		ignoredPaths: (pairId, offset, limit) => syncInvoke("ignoredPaths", pairId, offset, limit),

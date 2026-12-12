@@ -10,7 +10,7 @@ import { stripVerbatim, stripVerbatimIn } from "../../shared/verbatimPath.ts"
 import { shellPairId } from "./mirror.ts"
 import type { ShellPair } from "./store.ts"
 
-const NO_ISSUES = { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 }
+const NO_ISSUES = { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 }
 const NOT_DEGRADED: DesktopSyncPair["degraded"] = { local: null, remote: null }
 
 // The watchers' reasons with their paths as Windows shows them; the same object while neither has one.
@@ -91,6 +91,10 @@ export function mergeOverview(
 				transfers: entry?.transfers ?? [],
 				lastSyncedAt: entry?.lastSyncedAt ?? null,
 				lastError: entry?.lastError === undefined || entry.lastError === null ? null : stripVerbatimIn(entry.lastError),
+				retrying: entry?.retrying ?? false,
+				retryId: entry?.retryId ?? 0,
+				retryOutcome: entry?.retryOutcome ?? null,
+				problemsRevision: entry?.problemsRevision ?? null,
 				issues: entry?.issues ?? NO_ISSUES,
 				degraded: displayDegraded(entry?.degraded),
 				stage: entry?.stage ?? null,

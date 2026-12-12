@@ -542,11 +542,15 @@ export interface DesktopSyncTransfer {
 	retry?: TransferRetryState
 }
 
-// `skippedSymlinks` is no issue (see DesktopSyncSkippedSymlink), so no part of `unsyncable`.
+// `skippedSymlinks` is no issue (see DesktopSyncSkippedSymlink), so no part of `unsyncable`. `failed` is how many
+// problems the engine remembers of the pair (see `problems`), which include the `unsyncable` items but for
+// `unsyncableUnlisted` of them: those that failed again and again under a directory that failed in the same sync, whose
+// problem covers them.
 export interface DesktopSyncIssueCounts {
 	conflicts: number
 	heldDeletions: number
 	unsyncable: number
+	unsyncableUnlisted: number
 	skippedSymlinks: number
 	failed: number
 }
@@ -566,6 +570,17 @@ export interface DesktopSyncPair {
 	// Epoch ms of the last completed pass this run saw.
 	lastSyncedAt: number | null
 	lastError: string | null
+	// A pass that retryAll asked for has yet to end.
+	retrying: boolean
+	// Names the last retry asked for, another for each (0 before one): `retryOutcome` is that retry's, so a page tells
+	// each outcome once, also one whose retry it never saw running.
+	retryId: number
+	// How the last retry went once its pass ended; null while one runs, and for one that ended without a pass (a pause,
+	// a stopped watch).
+	retryOutcome: DesktopSyncRetryOutcome | null
+	// Another on every change to the pair's problems: pages read under different ones do not add up to the list. Null
+	// before they were first counted.
+	problemsRevision: string | null
 	issues: DesktopSyncIssueCounts
 	// Why a watcher no longer hears every change as it happens, null while it does; the periodic passes cover it. The
 	// local reason stays for the life of the watch, the remote one clears once the subscription is back.
@@ -691,6 +706,61 @@ export interface DesktopSyncIgnored {
 	pattern: string
 	tracked: boolean
 }
+
+// Why something is wrong with a pair, as the engine classifies it (its SyncProblemCause).
+export const DESKTOP_SYNC_PROBLEM_CAUSES = [
+	"accessDenied",
+	"fileInUse",
+	"writeRefused",
+	"readOnlyDisk",
+	"fileChanging",
+	"linkUnusable",
+	"outsideLink",
+	"nameNotAllowed",
+	"nameCollision",
+	"nameUnusableHere",
+	"remoteItemUnreadable",
+	"contentMismatch",
+	"serverError",
+	"ignoreLineInvalid",
+	"ignoreFileUnusable",
+	"syncFolderUnavailable",
+	"cloudFolderMissing",
+	"deviceFull",
+	"accountFull",
+	"serverUnreachable",
+	"certificateRejected",
+	"signedOut",
+	"driveBusy",
+	"cloudLoading",
+	"internal",
+	"unknown"
+] as const
+
+export type DesktopSyncProblemCause = (typeof DESKTOP_SYNC_PROBLEM_CAUSES)[number]
+
+// One thing the engine remembers is wrong with a pair, across passes and restarts, until a pass sees it ended. `key`
+// names it for as long as it is the same thing; `relPath` is "" for the pair as a whole. `detail` is the error in the
+// engine's own words, in English. `retryPending`: a retry was asked for that no pass has got to yet.
+export interface DesktopSyncProblem {
+	key: string
+	relPath: string
+	cause: DesktopSyncProblemCause
+	detail: string
+	retryPending: boolean
+}
+
+// A page of a pair's problems. `more`: the engine remembers no more than 10,000 of a pair, and there are more.
+// `revision` changes with every change to the problems: pages of different revisions do not add up to the list.
+export interface DesktopSyncProblemPage extends DesktopSyncEntries<DesktopSyncProblem> {
+	more: boolean
+	revision: string
+}
+
+// The most one `problems` read returns (the engine's page limit): Copy reads them in one go.
+export const DESKTOP_SYNC_PROBLEMS_KEPT = 1000
+
+export type DesktopSyncRetryOutcome = "resolved" | "remaining" | "failed"
 
 export type DesktopSyncPlanPage =
 	| { list: "actions" | "held"; total: number; entries: DesktopSyncPlanAction[] }
@@ -919,6 +989,8 @@ export interface DesktopSync {
 	retryPath(pairId: string, relPath: string): Promise<DesktopSyncResult<null>>
 	// Every path that kept failing is tried again on a pass that starts now.
 	retryAll(pairId: string): Promise<DesktopSyncResult<null>>
+	// What the engine remembers is wrong with the pair, the pair's own problems first (`issues.failed` counts them).
+	problems(pairId: string, offset: number, limit: number): Promise<DesktopSyncResult<DesktopSyncProblemPage>>
 	// From the last pass this run saw; null before one, when only a dry run (plan) lists them.
 	unsyncablePaths(
 		pairId: string,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { TransferNetState } from "@filen/sdk-rs"
+import type { SyncFailure, TransferNetState, UnsyncablePath } from "@filen/sdk-rs"
 import { type FromNative, SYNC_TRANSFERS_KEPT } from "../shared/nativeProtocol.ts"
 import {
 	createPairRuntime,
@@ -9,7 +9,8 @@ import {
 	reduceWatchStatus,
 	type PairRuntime
 } from "../native/reducer.ts"
-import { DIVERGED, fakeSdk, pairInfo, passEvent, REMOTE_ROOT, report, sdkErrorValue, syncFailure } from "./nativeFakes.ts"
+import { unlistedUnsyncable } from "../native/plans.ts"
+import { DIVERGED, fakeSdk, pairInfo, passEvent, passFailed, REMOTE_ROOT, report, sdkErrorValue, syncFailure } from "./nativeFakes.ts"
 
 beforeEach(() => {
 	vi.useFakeTimers()
@@ -19,7 +20,10 @@ afterEach(() => {
 	vi.useRealTimers()
 })
 
-function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>) {
+function feed(
+	checkRootGone?: (remoteRoot: string) => Promise<boolean | null>,
+	countProblems?: (pairId: bigint) => Promise<{ total: bigint; revision: bigint }>
+) {
 	const posted: FromNative[] = []
 	const onAuthFailed = vi.fn()
 	const onPassEnded = vi.fn()
@@ -33,7 +37,8 @@ function feed(checkRootGone?: (remoteRoot: string) => Promise<boolean | null>) {
 		onPassEnded,
 		onReachable,
 		onUnreachable,
-		...(checkRootGone === undefined ? {} : { checkRootGone })
+		...(checkRootGone === undefined ? {} : { checkRootGone }),
+		...(countProblems === undefined ? {} : { countProblems })
 	})
 
 	return {
@@ -245,7 +250,7 @@ describe("reduceEvents", () => {
 	})
 
 	it("PassCompleted sets issue counts", async () => {
-		const { runtime, of } = feed()
+		const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n }))
 
 		runtime.setPairs([pairInfo()])
 		runtime.subscribe(true)
@@ -277,7 +282,7 @@ describe("reduceEvents", () => {
 				2000n
 			)
 		])
-		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
 
 		expect(of("overview").at(-1)).toMatchObject({
 			pairs: [
@@ -287,9 +292,9 @@ describe("reduceEvents", () => {
 					transfers: [],
 					lastSyncedAt: 2000,
 					lastError: null,
-					// The report's conflicts are its pass's; the held count comes from the host. A directory symlink is no
-					// unsyncable path, counted over all of them, its list or not.
-					issues: { conflicts: 0, heldDeletions: 3, unsyncable: 3, skippedSymlinks: 2, failed: 1 }
+					// The report's conflicts are its pass's; the held count and the problems come from the host. A directory
+					// symlink is no unsyncable path, counted over all of them, its list or not.
+					issues: { conflicts: 0, heldDeletions: 3, unsyncable: 3, unsyncableUnlisted: 0, skippedSymlinks: 2, failed: 1 }
 				}
 			]
 		})
@@ -476,8 +481,7 @@ describe("reduceEvents", () => {
 	it("asks for attention for a refusal and for paths that failed or cannot be synced", async () => {
 		for (const fields of [
 			{ refused: fakeSdk.RefuseReason.LocalCollision },
-			{ unsyncable: [{ relPath: "a", reason: { tag: "LocalNameCollision" as const } }], unsyncableTotal: 1n },
-			{ failuresTotal: 1n }
+			{ unsyncable: [{ relPath: "a", reason: { tag: "LocalNameCollision" as const } }], unsyncableTotal: 1n }
 		]) {
 			const { runtime, of } = feed()
 
@@ -488,6 +492,14 @@ describe("reduceEvents", () => {
 
 			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 		}
+
+		// A problem the engine remembers, counted once the host asked.
+		const problems = feed(undefined, () => Promise.resolve({ total: 1n, revision: 1n }))
+
+		problems.runtime.setPairs([pairInfo()])
+		problems.runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(problems.of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 
 		const { runtime, of } = feed()
 
@@ -516,7 +528,7 @@ describe("reduceEvents", () => {
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
-		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { unsyncable: 0, skippedSymlinks: 1 } }] })
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 1 } }] })
 		expect(of("aggregate")).toEqual([])
 	})
 
@@ -533,7 +545,9 @@ describe("reduceEvents", () => {
 			})
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { unsyncable: 0, skippedSymlinks: 2500 } }] })
+		expect(of("overview").at(-1)).toMatchObject({
+			pairs: [{ issues: { unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 2500 } }]
+		})
 		expect(of("aggregate")).toEqual([])
 
 		runtime.events([
@@ -543,29 +557,25 @@ describe("reduceEvents", () => {
 			})
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { unsyncable: 3, skippedSymlinks: 2497 } }] })
+		expect(of("overview").at(-1)).toMatchObject({
+			pairs: [{ issues: { unsyncable: 3, unsyncableUnlisted: 0, skippedSymlinks: 2497 } }]
+		})
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "attention", syncing: false }])
 	})
 
 	it("an offline pass, halted or failing to lock, raises no attention for the failures it reports", async () => {
 		for (const fields of [
-			{
-				halted: fakeSdk.HaltReason.RemoteUnavailable,
-				passFailure: syncFailure(fakeSdk.ErrorKind.Server, "offline"),
-				failuresTotal: 2n
-			},
-			{ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock"), failuresTotal: 1n }
+			{ halted: fakeSdk.HaltReason.RemoteUnavailable, passFailure: syncFailure(fakeSdk.ErrorKind.Server, "offline") },
+			{ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock") }
 		]) {
-			const { runtime, of } = feed()
+			const { runtime, of } = feed(undefined, () => Promise.resolve({ total: 2n, revision: 1n }))
 
 			runtime.setPairs([pairInfo()])
 			runtime.subscribe(true)
 			runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report(fields) } })])
-			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
 
-			expect(of("overview").at(-1)).toMatchObject({
-				pairs: [{ halted: "offline", issues: { failed: Number(fields.failuresTotal) } }]
-			})
+			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", issues: { failed: 2 } }] })
 			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 		}
 	})
@@ -1204,5 +1214,445 @@ describe("degraded watchers", () => {
 		runtime.setPairs([pairInfo({ watchStatus: status({ local: "inotify limit" }) })])
 
 		expect(log.warn.mock.calls).toEqual([["sync: pair 1 local watching degraded: inotify limit"]])
+	})
+})
+
+describe("a retry", () => {
+	const PASS = { tag: "PassStarted", inner: { mode: 0 } } as Parameters<typeof passEvent>[0]
+	const DONE: Parameters<typeof passEvent>[0] = { tag: "PassCompleted", inner: { report: report() } }
+	const failed = (kind: number) => passFailed(kind, "no")
+
+	// A feed whose pair 1 has `left` problems when counted, with pass 4 in flight.
+	function retried(left = 0n, listed = pairInfo({ id: 1n })) {
+		const counted = { total: left }
+		const countProblems = vi.fn(() => Promise.resolve({ total: counted.total, revision: 7n }))
+		const { runtime, of } = feed(undefined, countProblems)
+
+		runtime.setPairs([listed])
+		runtime.subscribe(true)
+		runtime.events([passEvent(PASS, 1n, 1000n, 4n)])
+
+		// The pair as posted after what came in, and the counts that settled.
+		const state = async () => {
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+			const last = of("overview").at(-1)
+			const pair = last?.t === "overview" ? last.pairs[0] : undefined
+
+			return { retrying: pair?.retrying, outcome: pair?.retryOutcome }
+		}
+
+		// Retry all as the host runs it: asked for, then the pass requestPass named, if given (null: none could be asked
+		// for). Its id.
+		const retry = (pass?: bigint | null) => {
+			const id = runtime.retryAsked("1") ?? 0
+
+			if (pass !== undefined) {
+				runtime.retryPass("1", id, pass)
+			}
+
+			return id
+		}
+
+		return { runtime, of, state, counted, countProblems, retry }
+	}
+
+	it("is told at once, before the engine names its pass", () => {
+		const { of, retry } = retried()
+
+		retry()
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ retrying: true, retryOutcome: null }] })
+	})
+
+	it("ends with the first pass to end whose id is the one requestPass named or later, gaps between them", async () => {
+		const { runtime, state, retry } = retried()
+
+		const id = retry()
+		runtime.events([passEvent(DONE, 1n, 1000n, 4n)])
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+		runtime.retryPass("1", id, 6n)
+		runtime.events([passEvent(PASS, 1n, 1000n, 5n), passEvent(DONE, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+		runtime.events([passEvent(PASS, 1n, 1000n, 9n), passEvent(DONE, 1n, 1000n, 9n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("ends at once when its pass ended before requestPass answered", async () => {
+		const { runtime, state, countProblems, retry } = retried(2n)
+
+		const id = retry()
+		runtime.events([passEvent(DONE, 1n, 1000n, 4n), passEvent(PASS, 1n, 1000n, 6n), passEvent(DONE, 1n, 1000n, 6n)])
+		countProblems.mockClear()
+		runtime.retryPass("1", id, 5n)
+		expect(countProblems).toHaveBeenCalledWith(1n)
+		expect(await state()).toEqual({ retrying: false, outcome: "remaining" })
+	})
+
+	it("says whether problems are left from a count made after its pass ended", async () => {
+		const { runtime, state, counted, countProblems, retry } = retried(3n)
+
+		retry(5n)
+		await state()
+		counted.total = 0n
+		countProblems.mockClear()
+		runtime.events([passEvent(PASS, 1n, 1000n, 5n), passEvent(DONE, 1n, 1000n, 5n)])
+		expect(countProblems).toHaveBeenCalledTimes(1)
+		expect(await state()).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("says nothing of a pass whose problems could not be counted", async () => {
+		const { runtime, state, countProblems, retry } = retried()
+
+		retry(5n)
+		countProblems.mockRejectedValue(new Error("closed"))
+		runtime.events([passEvent(DONE, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("ends as failed with a failed pass, not with one whose cloud listing was not ready", async () => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.events([passEvent(failed(fakeSdk.ErrorKind.StaleState), 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+		runtime.events([passEvent(failed(fakeSdk.ErrorKind.Io), 1n, 1000n, 6n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "failed" })
+	})
+
+	it("is not served by a pass whose cloud listing was not ready before requestPass answered", async () => {
+		const { runtime, state, retry } = retried()
+
+		const id = retry()
+		runtime.events([passEvent(failed(fakeSdk.ErrorKind.StaleState), 1n, 1000n, 5n)])
+		runtime.retryPass("1", id, 5n)
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+	})
+
+	it.each([
+		[
+			"could not take the drive lock",
+			{ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock", "", fakeSdk.SyncFailureStep.DriveLock), interrupted: 3n }
+		],
+		["was refused", { refused: fakeSdk.RefuseReason.RemoteCollision }],
+		// Cancelled by a pause while it ran, or stopped at the store: it did not get to every item.
+		["gave up actions it planned", { interrupted: 2n }]
+	])("ends as failed with a pass that %s", async (_name, fields) => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report(fields) } }, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "failed" })
+	})
+
+	it("is not served by a pass that found the pair paused", async () => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ paused: true }) } }, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+	})
+
+	it("ends with a pause, without a word on it", async () => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.setPairs([pairInfo({ id: 1n, paused: true })])
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+		runtime.setPairs([pairInfo({ id: 1n })])
+		runtime.events([passEvent(DONE, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("does not start waiting for a pair the pair list shows paused", async () => {
+		const { runtime, state, retry } = retried()
+
+		runtime.setPairs([pairInfo({ id: 1n, paused: true })])
+		retry()
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("stops when no pass could be asked for", async () => {
+		const { state, retry } = retried()
+
+		retry(null)
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("forgets the last one's outcome once another is asked for", async () => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.events([passEvent(failed(fakeSdk.ErrorKind.Io), 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "failed" })
+		retry()
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+	})
+
+	it.each([
+		["stopped", fakeSdk.WatchState.Stopped],
+		["whose pair was removed", fakeSdk.WatchState.PairRemoved]
+	])("ends with a watch %s, which runs no pass", async (_name, watchState) => {
+		const { runtime, state, retry } = retried()
+
+		retry(5n)
+		runtime.watchStatus(1n, { consecutiveFailures: 0, state: watchState })
+		expect(await state()).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("gives each retry an id the outcome is told with, which the overview carries", async () => {
+		const { runtime, of, retry } = retried()
+		const first = retry(5n)
+
+		runtime.events([passEvent(DONE, 1n, 1000n, 5n)])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ retrying: false, retryId: first, retryOutcome: "resolved" }] })
+
+		const second = retry(6n)
+
+		expect(second).toBeGreaterThan(first)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ retrying: true, retryId: second, retryOutcome: null }] })
+	})
+
+	it("keeps the wait of the newest of two retries asked for over each other, whatever order they are answered in", async () => {
+		const { runtime, state } = retried()
+		const older = runtime.retryAsked("1") ?? 0
+		const newer = runtime.retryAsked("1") ?? 0
+
+		// The newer one names a later pass; the older one's answer, smaller, comes after it and changes nothing.
+		runtime.retryPass("1", newer, 7n)
+		runtime.retryPass("1", older, 5n)
+		runtime.events([passEvent(PASS, 1n, 1000n, 5n), passEvent(DONE, 1n, 1000n, 5n)])
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+		runtime.events([passEvent(PASS, 1n, 1000n, 7n), passEvent(DONE, 1n, 1000n, 7n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("keeps the newer retry's wait when the older one could not ask for its pass", async () => {
+		const { runtime, state } = retried()
+		const older = runtime.retryAsked("1") ?? 0
+		const newer = runtime.retryAsked("1") ?? 0
+
+		runtime.retryPass("1", older, null)
+		expect(await state()).toEqual({ retrying: true, outcome: null })
+		runtime.retryPass("1", newer, 6n)
+		runtime.events([passEvent(PASS, 1n, 1000n, 6n), passEvent(DONE, 1n, 1000n, 6n)])
+		expect(await state()).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("asks nothing of a pair no longer listed, and makes it no state", async () => {
+		const { runtime, of, retry } = retried()
+		const id = retry()
+
+		runtime.setPairs([])
+		expect(runtime.retryAsked("1")).toBeNull()
+		runtime.retryPass("1", id, 5n)
+		runtime.setPairs([pairInfo({ id: 1n })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		// Listed again, it starts afresh: no retry runs.
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ retrying: false, retryId: 0, retryOutcome: null }] })
+	})
+})
+
+describe("a pair's problems", () => {
+	function counting() {
+		const counted = { total: 2n, revision: 3n }
+		const countProblems = vi.fn(() => Promise.resolve({ ...counted }))
+		const { runtime, of } = feed(undefined, countProblems)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+
+		return { runtime, of, counted, countProblems }
+	}
+
+	it("are counted again when the host says they changed without an event", async () => {
+		const { runtime, of, counted, countProblems } = counting()
+
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		counted.revision = 9n
+		runtime.problemsChanged("1")
+		runtime.problemsChanged("2")
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(countProblems).toHaveBeenCalledTimes(2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ problemsRevision: "9" }] })
+	})
+
+	it("are counted for a new pair, and again after what can change them, once per report", async () => {
+		const { runtime, of, counted, countProblems } = counting()
+
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(countProblems).toHaveBeenCalledTimes(1)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 2 }, problemsRevision: "3" }] })
+
+		counted.total = 5n
+		counted.revision = 4n
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Planned", inner: { actions: 2n } }),
+			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "a") } }),
+			passEvent({ tag: "PassCompleted", inner: { report: report() } })
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(countProblems).toHaveBeenCalledTimes(2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 5 }, problemsRevision: "4" }] })
+
+		// Nothing that can change them.
+		runtime.events([passEvent({ tag: "Uploading", inner: { relPath: "b" } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(countProblems).toHaveBeenCalledTimes(2)
+
+		runtime.events([passEvent(passFailed(fakeSdk.ErrorKind.Io, "no"))])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(countProblems).toHaveBeenCalledTimes(3)
+	})
+
+	it("keep the newest count when an older one lands after it", async () => {
+		const answers: ((count: { total: bigint; revision: bigint }) => void)[] = []
+		const countProblems = vi.fn(
+			() =>
+				new Promise<{ total: bigint; revision: bigint }>(resolve => {
+					answers.push(resolve)
+				})
+		)
+		const { runtime, of } = feed(undefined, countProblems)
+
+		runtime.setPairs([pairInfo()])
+		runtime.subscribe(true)
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.events([passEvent({ tag: "Planned", inner: { actions: 1n } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(answers).toHaveLength(2)
+
+		answers[1]?.({ total: 4n, revision: 9n })
+		answers[0]?.({ total: 1n, revision: 8n })
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 4 }, problemsRevision: "9" }] })
+	})
+
+	it("are logged and left as they were when they could not be counted", async () => {
+		const { runtime, of, countProblems } = counting()
+
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		countProblems.mockRejectedValue(new Error("closed"))
+		runtime.events([passEvent({ tag: "Planned", inner: { actions: 1n } })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 2 }, problemsRevision: "3" }] })
+	})
+
+	it("count none while an outage's pass retries, and again once it reached the server", async () => {
+		const { runtime, of, counted } = counting()
+
+		runtime.events([passEvent(passFailed(fakeSdk.ErrorKind.Reqwest, "connect"))])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", issues: { failed: 2 } }] })
+		expect(of("aggregate").at(-1)).toMatchObject({ state: "offline" })
+
+		runtime.events([passEvent({ tag: "AwaitingRemote" })])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: null, issues: { failed: 0 } }] })
+
+		counted.total = 1n
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Planned", inner: { actions: 1n } })
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 1 } }] })
+	})
+})
+
+describe("unsyncable items the problems leave out", () => {
+	const step = fakeSdk.SyncFailureStep
+	const cause = fakeSdk.SyncProblemCause
+	const repeated = (relPath: string): UnsyncablePath => ({
+		relPath,
+		reason: { tag: "RepeatedFailure", inner: { attempts: 3, lastError: "denied", cause: cause.AccessDenied, retriesAtMs: 0n } }
+	})
+	const actionFailed = (relPath: string, failureStep: number, failureCause: number = cause.AccessDenied): SyncFailure => ({
+		...syncFailure(fakeSdk.ErrorKind.Io, "denied", relPath, failureStep),
+		cause: failureCause
+	})
+
+	it("are those that failed again and again under a directory that failed in the pass", () => {
+		const unsyncable = [repeated("dir/a"), repeated("dir/sub/b"), repeated("dir/sub/c"), repeated("other/d")]
+		const reported = report({
+			unsyncable,
+			unsyncableTotal: 4n,
+			failures: [actionFailed("dir", step.CreateRemoteDir)],
+			failuresTotal: 1n
+		})
+
+		expect(unlistedUnsyncable(fakeSdk, reported)).toBe(3)
+
+		const state = new Map([["1", createPairRuntime()]])
+
+		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassCompleted", inner: { report: reported } })])
+		expect(state.get("1")?.issues).toMatchObject({ unsyncable: 4, unsyncableUnlisted: 3 })
+	})
+
+	it("are those under a path that failed again and again itself, but not the path", () => {
+		const reported = report({ unsyncable: [repeated("dir"), repeated("dir/a"), repeated("dirt")], unsyncableTotal: 3n })
+
+		expect(unlistedUnsyncable(fakeSdk, reported)).toBe(1)
+	})
+
+	it("are none under a failure of the pass's own, of the local read or of a full side", () => {
+		const reported = report({
+			unsyncable: [
+				repeated("a/x"),
+				repeated("b/x"),
+				repeated("c/x"),
+				repeated("d/x"),
+				{ relPath: "e/x", reason: { tag: "LocalNameCollision" } }
+			],
+			unsyncableTotal: 5n,
+			failures: [
+				actionFailed("a", step.LocalScan),
+				actionFailed("b", step.CreateLocalDir, cause.DeviceFull),
+				actionFailed("c", step.CreateRemoteDir, cause.AccountFull),
+				actionFailed("", step.DriveLock),
+				actionFailed("e", step.CreateLocalDir)
+			],
+			failuresTotal: 5n,
+			halted: fakeSdk.HaltReason.LocalStorageFull
+		})
+
+		expect(unlistedUnsyncable(fakeSdk, reported)).toBe(0)
+	})
+
+	it("are counted under a full disk's failure in a pass that did not halt on it, which the engine's database met", () => {
+		const under = [repeated("dir/a"), repeated("dir/b"), repeated("dir/sub/c"), repeated("base/x")]
+
+		for (const halted of [undefined, fakeSdk.HaltReason.RemoteUnavailable]) {
+			const reported = report({
+				unsyncable: under,
+				unsyncableTotal: 4n,
+				failures: [actionFailed("dir", step.CreateLocalDir, cause.DeviceFull)],
+				failuresTotal: 1n,
+				...(halted === undefined ? {} : { halted })
+			})
+
+			expect(unlistedUnsyncable(fakeSdk, reported)).toBe(3)
+		}
+
+		const adopted = report({
+			unsyncable: under,
+			unsyncableTotal: 4n,
+			failures: [actionFailed("base", step.AdoptBaseline, cause.DeviceFull)],
+			failuresTotal: 1n
+		})
+
+		expect(unlistedUnsyncable(fakeSdk, adopted)).toBe(1)
+	})
+
+	it("are counted under an outage's failure too", () => {
+		const reported = report({
+			unsyncable: [repeated("dir/a")],
+			unsyncableTotal: 1n,
+			failures: [actionFailed("dir", step.MoveRemote, cause.ServerUnreachable)],
+			failuresTotal: 1n
+		})
+
+		expect(unlistedUnsyncable(fakeSdk, reported)).toBe(1)
 	})
 })

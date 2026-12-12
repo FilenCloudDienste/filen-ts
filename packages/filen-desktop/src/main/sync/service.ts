@@ -21,6 +21,8 @@ import {
 	type DesktopSyncPlan,
 	type DesktopSyncPlanList,
 	type DesktopSyncPlanPage,
+	type DesktopSyncProblem,
+	type DesktopSyncProblemPage,
 	type DesktopSyncPreparation,
 	type DesktopSyncPrepareProgress,
 	type DesktopSyncReplaced,
@@ -143,6 +145,7 @@ export interface SyncService {
 	restoreDeletions(pairId: string, passToken: string): Promise<Result<null>>
 	retryPath(pairId: string, relPath: string): Promise<Result<null>>
 	retryAll(pairId: string): Promise<Result<null>>
+	problems(pairId: string, offset: number, limit: number): Promise<Result<DesktopSyncProblemPage>>
 	unsyncablePaths(pairId: string, offset: number, limit: number): Promise<Result<DesktopSyncEntries<DesktopSyncUnsyncable> | null>>
 	skippedSymlinks(pairId: string, offset: number, limit: number): Promise<Result<DesktopSyncEntries<DesktopSyncSkippedSymlink> | null>>
 	ignoredPaths(pairId: string, offset: number, limit: number): Promise<Result<DesktopSyncEntries<DesktopSyncIgnored>>>
@@ -156,9 +159,14 @@ export interface SyncService {
 	retryHost(): void
 }
 
-// An unsyncable path's detail as the page shows it (engine text may name absolute, verbatim paths).
+// An unsyncable path's detail, and a problem's path and detail, as the page shows them (engine text may name absolute,
+// verbatim paths).
 function plainUnsyncable(entry: DesktopSyncUnsyncable): DesktopSyncUnsyncable {
 	return entry.detail === null ? entry : { ...entry, detail: stripVerbatimIn(entry.detail) }
+}
+
+function plainProblem(entry: DesktopSyncProblem): DesktopSyncProblem {
+	return { ...entry, relPath: stripVerbatimIn(entry.relPath), detail: stripVerbatimIn(entry.detail) }
 }
 
 function fail(code: DesktopSyncErrorCode, message?: string): { ok: false; error: { code: DesktopSyncErrorCode; message?: string } } {
@@ -247,13 +255,17 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		}
 	}
 
+	async function pushOverview(): Promise<void> {
+		const current = await overview()
+
+		for (const page of pages.values()) {
+			page.send(CHANNELS.syncOverview, current)
+		}
+	}
+
 	const schedulePush = pushThrottle(
 		() => {
-			void overview().then(current => {
-				for (const page of pages.values()) {
-					page.send(CHANNELS.syncOverview, current)
-				}
-			})
+			void pushOverview()
 		},
 		OVERVIEW_PUSH_INTERVAL_MS,
 		deps.now,
@@ -1278,7 +1290,23 @@ export function createSyncService(deps: SyncServiceDeps): SyncService {
 		approveDeletions: (pairId, passToken) => engineCall(pairId, "approveDeletions", id => ({ pairId: id, passToken })),
 		restoreDeletions: (pairId, passToken) => engineCall(pairId, "restoreDeletions", id => ({ pairId: id, passToken })),
 		retryPath: (pairId, relPath) => engineCall(pairId, "retryPath", id => ({ pairId: id, relPath })),
-		retryAll: pairId => engineCall(pairId, "retryAll", id => ({ pairId: id })),
+		retryAll: async pairId => {
+			const done = await engineCall(pairId, "retryAll", id => ({ pairId: id }))
+
+			// The host told of the retry before it answered: the pages hear of it now, ahead of this answer, not a
+			// throttle's wait later, so Retry all stays busy from the click to the end of its pass. Should the push fail,
+			// the throttled one the host's message scheduled still follows.
+			if (done.ok && pages.size > 0) {
+				await pushOverview().catch(() => undefined)
+			}
+
+			return done
+		},
+		problems: async (pairId, offset, limit) => {
+			const found = await engineCall(pairId, "problems", id => ({ pairId: id, offset, limit }))
+
+			return found.ok ? { ok: true, value: { ...found.value, entries: found.value.entries.map(plainProblem) } } : found
+		},
 		unsyncablePaths: async (pairId, offset, limit) => {
 			const found = await engineCall(pairId, "unsyncablePaths", id => ({ pairId: id, offset, limit }))
 

@@ -4,6 +4,7 @@ import type {
 	DesktopSyncError,
 	DesktopSyncIgnored,
 	DesktopSyncPlanAction,
+	DesktopSyncProblem,
 	DesktopSyncSkippedSymlink,
 	DesktopSyncUnsyncable
 } from "@filen/shared/desktop"
@@ -13,9 +14,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { EntryRow } from "@/features/desktop/components/entryRow"
 import { SettingsBlock } from "@/features/settings/components/settingsLayout"
 import type { PagedEntries } from "@/features/sync/hooks/usePagedEntries"
-import { ACTION_KIND_KEY } from "@/features/sync/lib/syncStatus.logic"
+import { ACTION_KIND_KEY, problemPath } from "@/features/sync/lib/syncStatus.logic"
 import { syncErrorLabel } from "@/features/sync/lib/syncActions"
-import { UNSYNCABLE_REASON_KEY } from "@/features/sync/lib/syncErrors.logic"
+import { PROBLEM_CAUSE_KEY, UNSYNCABLE_REASON_KEY } from "@/features/sync/lib/syncErrors.logic"
 
 // The rows of the Sync section's path lists (plan lists, issues, ignored paths), built on EntryRow.
 
@@ -50,6 +51,18 @@ export function UnsyncableEntry({ entry, children }: { entry: DesktopSyncUnsynca
 		>
 			{children}
 		</EntryRow>
+	)
+}
+
+// The cause in a few words, then the engine's own, whole and selectable so it can be copied into a report.
+export function ProblemEntry({ problem }: { problem: DesktopSyncProblem }) {
+	const { t } = useTranslation("sync")
+
+	return (
+		<EntryRow
+			path={problemPath(problem.relPath)}
+			detail={`${t(PROBLEM_CAUSE_KEY[problem.cause])} ${problem.detail}`}
+		/>
 	)
 }
 

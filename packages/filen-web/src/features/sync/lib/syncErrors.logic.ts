@@ -1,6 +1,7 @@
 import type {
 	DesktopSyncError,
 	DesktopSyncErrorCode,
+	DesktopSyncProblemCause,
 	DesktopSyncRootProblem,
 	DesktopSyncRootWarning,
 	DesktopSyncUnsyncableReason
@@ -63,6 +64,35 @@ export const UNSYNCABLE_REASON_KEY: Record<DesktopSyncUnsyncableReason, SyncKey>
 	localNameCollision: "unsyncableLocalNameCollision",
 	remoteNameCollision: "unsyncableRemoteNameCollision",
 	remoteContentHashMismatch: "unsyncableRemoteContentHashMismatch"
+}
+
+export const PROBLEM_CAUSE_KEY: Record<DesktopSyncProblemCause, SyncKey> = {
+	accessDenied: "problemCauseAccessDenied",
+	fileInUse: "problemCauseFileInUse",
+	writeRefused: "problemCauseWriteRefused",
+	readOnlyDisk: "problemCauseReadOnlyDisk",
+	fileChanging: "problemCauseFileChanging",
+	linkUnusable: "problemCauseLinkUnusable",
+	outsideLink: "problemCauseOutsideLink",
+	nameNotAllowed: "problemCauseNameNotAllowed",
+	nameCollision: "problemCauseNameCollision",
+	nameUnusableHere: "problemCauseNameUnusableHere",
+	remoteItemUnreadable: "problemCauseRemoteItemUnreadable",
+	contentMismatch: "problemCauseContentMismatch",
+	serverError: "problemCauseServerError",
+	ignoreLineInvalid: "problemCauseIgnoreLineInvalid",
+	ignoreFileUnusable: "problemCauseIgnoreFileUnusable",
+	syncFolderUnavailable: "problemCauseSyncFolderUnavailable",
+	cloudFolderMissing: "problemCauseCloudFolderMissing",
+	deviceFull: "problemCauseDeviceFull",
+	accountFull: "problemCauseAccountFull",
+	serverUnreachable: "problemCauseServerUnreachable",
+	certificateRejected: "problemCauseCertificateRejected",
+	signedOut: "problemCauseSignedOut",
+	driveBusy: "problemCauseDriveBusy",
+	cloudLoading: "problemCauseCloudLoading",
+	internal: "problemCauseInternal",
+	unknown: "problemCauseUnknown"
 }
 
 export function syncErrorKey(error: DesktopSyncError): SyncKey {

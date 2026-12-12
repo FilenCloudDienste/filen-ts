@@ -27,6 +27,7 @@ import {
 	toAction,
 	toConflict,
 	toIgnored,
+	toProblem,
 	toScanGap,
 	toSkippedSymlink,
 	toSummary,
@@ -138,6 +139,9 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 	const preparing = new Map<string, ManagedAbortController>()
 	// Per conflict reason, the resolutions that can clear it: fixed for the addon, so asked for once per reason.
 	const allowed = new Map<ConflictReason, DesktopSyncResolution[]>()
+	// Per pair, the Retry all under way: one asked for meanwhile (another window, a script) joins it, so no two wait for
+	// their passes over each other.
+	const retries = new Map<string, Promise<null>>()
 
 	function resolutionsFor(reason: ConflictReason): DesktopSyncResolution[] {
 		let names = allowed.get(reason)
@@ -370,6 +374,49 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 		return { id: info.id, info }
 	}
 
+	// Whether the engine has the pair paused now; false when it cannot say.
+	async function pausedNow(id: bigint): Promise<boolean> {
+		try {
+			return (await engine.listPairs()).some(info => info.id === id && info.paused)
+		} catch {
+			return false
+		}
+	}
+
+	// Clears every failure streak of the pair and asks for a pass, which the pages follow to its end.
+	async function retryAll(pairId: string): Promise<null> {
+		const { id, info } = held(pairId)
+		// The pages show the retry from the click on, before the engine names the pass that serves it.
+		const retryId = watched.has(pairId) && !info.paused ? feed.retryAsked(pairId) : null
+		let cleared = false
+
+		try {
+			await engine.retryAll(id)
+			cleared = true
+			// Every problem is marked for retry.
+			feed.problemsChanged(pairId)
+
+			// A pause can land while the failures are cleared, and its pair list ends the wait: the engine refuses a
+			// paused pair's request, and the pass after the resume serves the retry.
+			if (retryId !== null && feed.pair(pairId)?.paused !== true) {
+				feed.retryPass(pairId, retryId, await engine.requestPass(id))
+			}
+		} catch (error) {
+			if (retryId !== null) {
+				feed.retryPass(pairId, retryId, null)
+			}
+
+			// The pause landed after the feed's pair list was read, so the engine refused the request.
+			if (cleared && (await pausedNow(id))) {
+				return null
+			}
+
+			throw error
+		}
+
+		return null
+	}
+
 	async function watch(id: bigint): Promise<void> {
 		await engine.watchPair(id, undefined)
 		watched.add(id.toString())
@@ -505,6 +552,8 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 				syncMode(sdk, mode),
 				backlog === "adoptDestination" ? sdk.Backlog.AdoptDestination : sdk.Backlog.Propagate
 			)
+			// What the old mode met may no longer be a problem, and no pass says so until one runs.
+			feed.problemsChanged(pairId)
 
 			return changed()
 		},
@@ -650,6 +699,8 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 			const { id, info } = held(pairId)
 
 			await engine.retryPath(id, relPath)
+			// The problem is marked for retry.
+			feed.problemsChanged(pairId)
 
 			// The engine runs no pass for it: without one the path waits for the next change or the safety net.
 			if (watched.has(pairId) && !info.paused) {
@@ -658,16 +709,27 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 
 			return null
 		},
-		retryAll: async ({ pairId }) => {
-			const { id, info } = held(pairId)
+		retryAll: ({ pairId }) => {
+			let retry = retries.get(pairId)
 
-			await engine.retryAll(id)
-
-			if (watched.has(pairId) && !info.paused) {
-				await engine.requestPass(id)
+			if (retry === undefined) {
+				retry = retryAll(pairId).finally(() => {
+					retries.delete(pairId)
+				})
+				retries.set(pairId, retry)
 			}
 
-			return null
+			return retry
+		},
+		problems: async ({ pairId, offset, limit }) => {
+			const page = await engine.listProblems(held(pairId).id, undefined, BigInt(offset), BigInt(limit))
+
+			return {
+				total: Number(page.total),
+				more: page.more,
+				revision: page.revision.toString(),
+				entries: page.problems.map(known => toProblem(sdk, known))
+			}
 		},
 		// A page the report lists is read from it; past it, from a dry run (see `pagers`).
 		unsyncablePaths: async ({ pairId, offset, limit }) => {

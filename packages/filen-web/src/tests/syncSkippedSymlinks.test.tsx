@@ -20,7 +20,14 @@ const skippedSymlinks = vi.fn((_pairId: string, _offset: number, _limit: number)
 	})
 )
 
-const NO_ISSUES: DesktopSyncIssueCounts = { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 }
+const NO_ISSUES: DesktopSyncIssueCounts = {
+	conflicts: 0,
+	heldDeletions: 0,
+	unsyncable: 0,
+	unsyncableUnlisted: 0,
+	skippedSymlinks: 0,
+	failed: 0
+}
 
 const store = {
 	overview: {

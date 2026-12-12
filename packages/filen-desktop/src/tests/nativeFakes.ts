@@ -25,6 +25,8 @@ import type {
 	RcloneStats,
 	SyncConflictPage,
 	SyncConflictResolved,
+	SyncEventMessage,
+	SyncKnownProblem,
 	SyncPairInfo,
 	SyncPairParams,
 	SyncPairPrepareCallback,
@@ -33,6 +35,8 @@ import type {
 	SyncPassReport,
 	SyncPlanSummary,
 	SyncFailure,
+	SyncProblemCause,
+	SyncProblemPage,
 	SyncRefusal,
 	SyncSurveyLoop,
 	UnsyncablePath
@@ -128,8 +132,63 @@ export const fakeSdk = {
 	RefuseReason: { RemoteCollision: 0, LocalCollision: 1 },
 	TransferDirection: { Upload: 0, Download: 1 },
 	WatchState: { Running: 0, Paused: 1, Stopped: 2, PairRemoved: 3 },
-	SyncFailureStep: { DriveLock: 9, RecordOutcome: 12, LocalScan: 13, UntrackIgnored: 17, Restore: 19, Pass: 22, Upload: 0 },
+	SyncFailureStep: {
+		Upload: 0,
+		Download: 1,
+		CreateRemoteDir: 2,
+		CreateLocalDir: 3,
+		MoveRemote: 4,
+		MoveLocal: 5,
+		TrashRemote: 6,
+		DeleteLocal: 7,
+		AdoptBaseline: 8,
+		DriveLock: 9,
+		ReadPlan: 10,
+		RecordWritten: 11,
+		RecordOutcome: 12,
+		LocalScan: 13,
+		IgnoreRules: 14,
+		ForgetMismatch: 15,
+		ForgetFailures: 16,
+		UntrackIgnored: 17,
+		FirstPass: 18,
+		Restore: 19,
+		EndRestore: 20,
+		RecordConflict: 21,
+		Pass: 22,
+		Watch: 23,
+		ProtectedLinks: 24
+	},
 	ServeProtocol: { Webdav: 0, S3: 1, Ftp: 2, Sftp: 3, Http: 4, Restic: 5, Nfs: 6 },
+	// nativeFakeSdk.test.ts holds these to the typings' numbers.
+	SyncProblemCause: {
+		AccessDenied: 0,
+		FileInUse: 1,
+		WriteRefused: 2,
+		ReadOnlyDisk: 3,
+		FileChanging: 4,
+		LinkUnusable: 5,
+		OutsideLink: 6,
+		NameNotAllowed: 7,
+		NameCollision: 8,
+		NameUnusableHere: 9,
+		RemoteItemUnreadable: 10,
+		ContentMismatch: 11,
+		ServerError: 12,
+		IgnoreLineInvalid: 13,
+		IgnoreFileUnusable: 14,
+		SyncFolderUnavailable: 15,
+		CloudFolderMissing: 16,
+		DeviceFull: 17,
+		AccountFull: 18,
+		ServerUnreachable: 19,
+		CertificateRejected: 20,
+		SignedOut: 21,
+		DriveBusy: 22,
+		CloudLoading: 23,
+		Internal: 24,
+		Unknown: 25
+	},
 	FilenSdkError: {
 		hasInner: (error: unknown) => error instanceof FakeThrown,
 		getInner: (error: FakeThrown) => error.inner
@@ -155,9 +214,10 @@ export function sdkErrorValue(kind: number, message = ""): FilenSdkError {
 	return new FakeInner(kind, message, undefined) as unknown as FilenSdkError
 }
 
-// A pass's typed failure at `relPath` ("" for the pass), its error of `kind` saying `message`.
-export function syncFailure(kind: number, message = "", relPath = ""): SyncFailure {
-	return { relPath, step: 22, cause: 0, error: sdkErrorValue(kind, message), isWorded: false } as unknown as SyncFailure
+// A pass's typed failure at `relPath` ("" for the pass), its error of `kind` saying `message`; by default a pass that
+// failed outright.
+export function syncFailure(kind: number, message = "", relPath = "", step: number = fakeSdk.SyncFailureStep.Pass): SyncFailure {
+	return { relPath, step, cause: 0, error: sdkErrorValue(kind, message), isWorded: false } as unknown as SyncFailure
 }
 
 // An SDK error as the real one reads: its Display and its inner message.
@@ -168,6 +228,37 @@ export function readErrorValue(display: string, inner?: string): FilenSdkError {
 		innerMessage: () => inner,
 		message: () => display
 	} as unknown as FilenSdkError
+}
+
+// A problem the engine remembers: an item's, the pair's own for relPath "".
+export function knownProblem(
+	relPath: string,
+	cause: SyncProblemCause,
+	detail: string,
+	overrides: Partial<SyncKnownProblem> = {}
+): SyncKnownProblem {
+	return {
+		key: `problem:${relPath}:${String(cause)}`,
+		problem: {
+			cause,
+			subject: relPath === "" ? 0 : 1,
+			relPath,
+			outlook: 0,
+			retry: 2,
+			ignorable: relPath !== "",
+			holdsDeletions: false,
+			detail
+		},
+		firstSeenMs: 1000n,
+		attempts: 1,
+		retryPending: false,
+		...overrides
+	}
+}
+
+// A pass that failed outright.
+export function passFailed(kind: number, message: string): SyncEventMessage {
+	return { tag: "PassFailed", inner: { error: sdkErrorValue(kind, message), cause: 25 } }
 }
 
 // What the SDK's rclone module throws when it refuses.
@@ -279,8 +370,8 @@ export function pairInfo(overrides: Partial<SyncPairInfo> = {}): SyncPairInfo {
 	} as SyncPairInfo
 }
 
-export function passEvent(event: SyncPassEvent["event"], pairId = 1n, at = 1000n): SyncPassEvent {
-	return { pairId, passId: 1n, emittedAtMs: at, event }
+export function passEvent(event: SyncPassEvent["event"], pairId = 1n, at = 1000n, passId = 1n): SyncPassEvent {
+	return { pairId, passId, emittedAtMs: at, event }
 }
 
 export function report(overrides: Partial<SyncPassReport> = {}): SyncPassReport {
@@ -389,7 +480,8 @@ export function fakePreparation(survey: Partial<SyncPairSurvey> = {}, loops: Syn
 
 // An engine whose pairs live in memory; every call resolves unless a test replaces it.
 export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
-	const state = { pairs }
+	// `nextPass`: the id requestPass names next; ids only go up. `problems` and `revision`: what listProblems reads.
+	const state = { pairs, nextPass: 1n, problems: [] as SyncKnownProblem[], revision: 1n }
 	const engine = {
 		listPairs: vi.fn(() => Promise.resolve(state.pairs.map(pair => ({ ...pair })))),
 		preparePair: vi.fn(
@@ -412,7 +504,12 @@ export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
 			return Promise.resolve()
 		}),
 		watchPair: vi.fn(() => Promise.resolve({})),
-		requestPass: vi.fn(() => Promise.resolve()),
+		// The engine refuses a paused pair's request: the pass after the resume serves it.
+		requestPass: vi.fn((id: bigint) =>
+			state.pairs.some(pair => pair.id === id && pair.paused)
+				? Promise.reject(sdkError(fakeSdk.ErrorKind.InvalidState, `sync pair ${id} is paused: resume it before asking for a pass`))
+				: Promise.resolve(state.nextPass++)
+		),
 		reconfigurePair: vi.fn(() => Promise.resolve()),
 		planPair: vi.fn(() => Promise.resolve(fakePlan([]).handle)),
 		listConflicts: vi.fn((_pairId: bigint, _offset: bigint, _limit: bigint): Promise<SyncConflictPage> =>
@@ -421,6 +518,18 @@ export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
 		resolveConflict: vi.fn((): Promise<SyncConflictResolved> => Promise.resolve({})),
 		conflictResolutions: vi.fn((_reason: ConflictReason): ConflictResolution[] => [0, 1, 2]),
 		lastReport: vi.fn((_pairId: bigint): Promise<SyncPassReport | undefined> => Promise.resolve(undefined)),
+		listProblems: vi.fn(
+			(_pairId: bigint, _cause: SyncProblemCause | undefined, offset: bigint, limit: bigint): Promise<SyncProblemPage> =>
+				Promise.resolve({
+					problems: state.problems.slice(Number(offset), Number(offset + limit)),
+					total: BigInt(state.problems.length),
+					more: false,
+					groups: [],
+					deletionsOnHold: false,
+					revision: state.revision
+				})
+		),
+		getProblem: vi.fn((_pairId: bigint, key: string) => Promise.resolve(state.problems.find(known => known.key === key))),
 		approveDeletions: vi.fn(() => Promise.resolve()),
 		restoreDeletions: vi.fn(() => Promise.resolve()),
 		retryPath: vi.fn(() => Promise.resolve()),

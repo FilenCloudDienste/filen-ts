@@ -1,6 +1,6 @@
 import { type } from "arktype"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { CacheStatusMessage, Dir, PlannedAction, UnsyncablePath } from "@filen/sdk-rs"
+import type { CacheStatusMessage, Dir, PlannedAction, SyncProblemCause, UnsyncablePath } from "@filen/sdk-rs"
 import { createConvergence } from "../native/convergence.ts"
 import { classify } from "../native/errors.ts"
 import { createHostEngine } from "../native/ops.ts"
@@ -14,6 +14,7 @@ import {
 	fakePlan,
 	fakePreparation,
 	fakeSdk,
+	knownProblem,
 	pairInfo,
 	passEvent,
 	REMOTE_ROOT,
@@ -43,7 +44,8 @@ function setup(pairs = [pairInfo()]) {
 		log,
 		onAuthFailed: () => undefined,
 		onPassEnded: () => undefined,
-		onReachable: () => undefined
+		onReachable: () => undefined,
+		countProblems: pairId => fake.engine.listProblems(pairId, undefined, 0n, 0n)
 	})
 	// Every directory the host asks for sits at the top of the drive.
 	const client = {
@@ -462,6 +464,283 @@ describe("native ops", () => {
 		expect(engine.requestPass.mock.calls).toEqual([[1n]])
 	})
 
+	it("says a retry runs from before it is asked for, then waits for the pass the engine names", async () => {
+		const { engine, host, feed, state } = setup()
+		const asked = vi.spyOn(feed, "retryAsked")
+		const passed = vi.spyOn(feed, "retryPass")
+
+		await host.watchAll([], () => undefined)
+		state.nextPass = 7n
+		engine.retryAll.mockImplementationOnce(() => {
+			expect(asked.mock.calls).toEqual([["1"]])
+
+			return Promise.resolve()
+		})
+		await host.ops.retryAll({ pairId: "1" })
+
+		const first = asked.mock.results[0]?.value as number
+
+		expect(passed.mock.calls).toEqual([["1", first, 7n]])
+
+		engine.requestPass.mockRejectedValueOnce(new Error("stopped"))
+		await expect(host.ops.retryAll({ pairId: "1" })).rejects.toThrow("stopped")
+		expect(passed).toHaveBeenLastCalledWith("1", asked.mock.results[1]?.value, null)
+	})
+
+	it("joins a Retry all asked for while one runs on the pair, so the two never wait over each other", async () => {
+		const { engine, host, feed, state } = setup()
+		const asked = vi.spyOn(feed, "retryAsked")
+		let cleared: () => void = () => undefined
+
+		await host.watchAll([], () => undefined)
+		state.nextPass = 7n
+		engine.retryAll.mockImplementationOnce(
+			() =>
+				new Promise<void>(resolve => {
+					cleared = resolve
+				})
+		)
+
+		const first = host.ops.retryAll({ pairId: "1" })
+		const second = host.ops.retryAll({ pairId: "1" })
+
+		cleared()
+		await expect(Promise.all([first, second])).resolves.toEqual([null, null])
+		expect(engine.retryAll).toHaveBeenCalledOnce()
+		expect(engine.requestPass).toHaveBeenCalledOnce()
+		expect(asked).toHaveBeenCalledOnce()
+
+		// Once it answered, the next is a retry of its own.
+		await host.ops.retryAll({ pairId: "1" })
+		expect(engine.retryAll).toHaveBeenCalledTimes(2)
+	})
+
+	it("fails a joined Retry all with the one it joined, and leaves no retry waiting", async () => {
+		const { engine, host, feed, posted } = setup()
+		let refuse: (error: Error) => void = () => undefined
+
+		await host.watchAll([], () => undefined)
+		engine.retryAll.mockImplementationOnce(
+			() =>
+				new Promise<void>((_resolve, reject) => {
+					refuse = reject
+				})
+		)
+
+		const first = host.ops.retryAll({ pairId: "1" })
+		const second = host.ops.retryAll({ pairId: "1" })
+
+		refuse(new Error("store"))
+		await expect(first).rejects.toThrow("store")
+		await expect(second).rejects.toThrow("store")
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("has the problems counted again after what changes them with no event", async () => {
+		const { host, feed } = setup()
+		const changed = vi.spyOn(feed, "problemsChanged")
+
+		await host.watchAll([], () => undefined)
+		await host.ops.retryPath({ pairId: "1", relPath: "a" })
+		expect(changed.mock.calls).toEqual([["1"]])
+		await host.ops.retryAll({ pairId: "1" })
+		expect(changed.mock.calls).toEqual([["1"], ["1"]])
+		await host.ops.setMode({ pairId: "1", mode: "localToRemote", backlog: "propagate" })
+		expect(changed.mock.calls).toEqual([["1"], ["1"], ["1"]])
+	})
+
+	// What the overview last said of the pair's retry.
+	async function retryShown(
+		feed: ReturnType<typeof setup>["feed"],
+		posted: FromNative[]
+	): Promise<{ retrying: boolean | undefined; outcome: string | null | undefined }> {
+		feed.subscribe(true)
+		await vi.advanceTimersByTimeAsync(1000)
+
+		const last = posted.filter(message => message.t === "overview").at(-1)
+		const pair = last?.t === "overview" ? last.pairs[0] : undefined
+
+		return { retrying: pair?.retrying, outcome: pair?.retryOutcome }
+	}
+
+	const STARTED = { tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } } as const
+	const DONE = { tag: "PassCompleted", inner: { report: report() } } as const
+
+	it("ends a retry whose pass ended before requestPass answered, and tells what the pass left", async () => {
+		const { engine, host, feed, posted, state } = setup()
+
+		await host.watchAll([], () => undefined)
+		state.nextPass = 5n
+		state.problems = [knownProblem("a", fakeSdk.SyncProblemCause.AccessDenied, "denied")]
+		// The engine delivers the pass's events before the request answers.
+		engine.requestPass.mockImplementationOnce(() => {
+			feed.events([passEvent(STARTED, 1n, 1000n, 5n), passEvent(DONE, 1n, 1000n, 5n)])
+
+			return Promise.resolve(5n)
+		})
+		await host.ops.retryAll({ pairId: "1" })
+
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: "remaining" })
+	})
+
+	it("is not ended by a pass that ended while the failures were cleared, before the request", async () => {
+		const { engine, host, feed, posted, state } = setup()
+
+		await host.watchAll([], () => undefined)
+		state.nextPass = 6n
+		engine.retryAll.mockImplementationOnce(() => {
+			feed.events([passEvent(STARTED, 1n, 1000n, 5n), passEvent(DONE, 1n, 1000n, 5n)])
+
+			return Promise.resolve()
+		})
+		await host.ops.retryAll({ pairId: "1" })
+		expect(await retryShown(feed, posted)).toEqual({ retrying: true, outcome: null })
+
+		feed.events([passEvent(STARTED, 1n, 1000n, 6n), passEvent(DONE, 1n, 1000n, 6n)])
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("leaves no retry waiting when clearing the failures failed", async () => {
+		const { engine, host, feed, posted } = setup()
+
+		await host.watchAll([], () => undefined)
+		engine.retryAll.mockRejectedValueOnce(new Error("stopped"))
+		await expect(host.ops.retryAll({ pairId: "1" })).rejects.toThrow("stopped")
+
+		expect(engine.requestPass).not.toHaveBeenCalled()
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("asks no pass of a pair a pause stopped while its failures were cleared, and leaves no retry waiting", async () => {
+		const { engine, host, feed, posted } = setup()
+		let cleared: () => void = () => undefined
+
+		await host.watchAll([], () => undefined)
+		engine.retryAll.mockImplementationOnce(
+			() =>
+				new Promise<void>(resolve => {
+					cleared = resolve
+				})
+		)
+
+		const retry = host.ops.retryAll({ pairId: "1" })
+
+		await host.ops.pause({ pairId: "1" })
+		cleared()
+
+		await expect(retry).resolves.toBeNull()
+		expect(engine.requestPass).not.toHaveBeenCalled()
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("waits for the pass it asks for once a pause and a resume came while its failures were cleared", async () => {
+		const { engine, host, feed, posted, state } = setup()
+		let cleared: () => void = () => undefined
+
+		await host.watchAll([], () => undefined)
+		state.nextPass = 6n
+		engine.retryAll.mockImplementationOnce(
+			() =>
+				new Promise<void>(resolve => {
+					cleared = resolve
+				})
+		)
+
+		const retry = host.ops.retryAll({ pairId: "1" })
+
+		await host.ops.pause({ pairId: "1" })
+		await host.ops.resume({ pairId: "1" })
+		cleared()
+
+		await expect(retry).resolves.toBeNull()
+		expect(engine.requestPass).toHaveBeenCalledOnce()
+		expect(await retryShown(feed, posted)).toEqual({ retrying: true, outcome: null })
+
+		feed.events([passEvent(STARTED, 1n, 1000n, 6n), passEvent(DONE, 1n, 1000n, 6n)])
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: "resolved" })
+	})
+
+	it("still fails a retry whose failures could not be cleared on a pair the engine holds paused", async () => {
+		const { engine, host, feed, posted } = setup()
+
+		await host.watchAll([], () => undefined)
+		// The pause reaches the engine, not yet the feed's pair list.
+		await engine.pausePair(1n)
+		engine.retryAll.mockRejectedValueOnce(new Error("store"))
+
+		await expect(host.ops.retryAll({ pairId: "1" })).rejects.toThrow("store")
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("ends a retry without error when the engine refuses its pass for a pause the pair list did not show yet", async () => {
+		const { engine, host, feed, posted } = setup()
+
+		await host.watchAll([], () => undefined)
+		// The pause lands in the engine while the failures are cleared, before any pair list read shows it.
+		engine.retryAll.mockImplementationOnce(() => engine.pausePair(1n))
+
+		await expect(host.ops.retryAll({ pairId: "1" })).resolves.toBeNull()
+		expect(engine.requestPass).toHaveBeenCalledOnce()
+		expect(await retryShown(feed, posted)).toEqual({ retrying: false, outcome: null })
+	})
+
+	it("says no retry waits for a pass of a paused or unwatched pair, which none runs", async () => {
+		const { host, feed } = setup([pairInfo({ id: 1n }), pairInfo({ id: 2n, localRoot: "/b", paused: true })])
+		const asked = vi.spyOn(feed, "retryAsked")
+		const passed = vi.spyOn(feed, "retryPass")
+
+		await host.refreshPairs()
+		await host.ops.retryAll({ pairId: "1" })
+		await host.watchAll([], () => undefined)
+		await host.ops.retryAll({ pairId: "2" })
+		expect(asked).not.toHaveBeenCalled()
+		expect(passed).not.toHaveBeenCalled()
+	})
+
+	it("lists what the engine remembers is wrong with a pair, a page at a time", async () => {
+		const { engine, host, state } = setup()
+
+		await host.refreshPairs()
+		await expect(host.ops.problems({ pairId: "1", offset: 0, limit: 10 })).resolves.toEqual({
+			total: 0,
+			more: false,
+			revision: "1",
+			entries: []
+		})
+
+		state.problems = [
+			knownProblem("", fakeSdk.SyncProblemCause.ServerUnreachable, "connect: timed out"),
+			knownProblem("a/b.txt", fakeSdk.SyncProblemCause.AccessDenied, "a/b.txt: denied", { retryPending: true })
+		]
+		state.revision = 4n
+		await expect(host.ops.problems({ pairId: "1", offset: 1, limit: 10 })).resolves.toEqual({
+			total: 2,
+			more: false,
+			revision: "4",
+			entries: [
+				{
+					key: `problem:a/b.txt:${String(fakeSdk.SyncProblemCause.AccessDenied)}`,
+					relPath: "a/b.txt",
+					cause: "accessDenied",
+					detail: "a/b.txt: denied",
+					retryPending: true
+				}
+			]
+		})
+		expect(engine.listProblems).toHaveBeenLastCalledWith(1n, undefined, 1n, 10n)
+	})
+
+	it("names a cause an addon newer than its typings sends unknown", async () => {
+		const { host, state } = setup()
+
+		await host.refreshPairs()
+		state.problems = [knownProblem("a", 99 as SyncProblemCause, "new")]
+
+		const page = await host.ops.problems({ pairId: "1", offset: 0, limit: 10 })
+
+		expect(page.entries[0]?.cause).toBe("unknown")
+	})
+
 	it("asks for a pass after a path's retry of a running pair only", async () => {
 		const { engine, host } = setup([pairInfo({ id: 1n }), pairInfo({ id: 2n, localRoot: "/b", paused: true })])
 
@@ -696,7 +975,7 @@ describe("native ops", () => {
 		// The report counts them all: a pass runs no dry run.
 		expect(engine.planPair).not.toHaveBeenCalled()
 		expect(posted.filter(message => message.t === "overview").at(-1)).toMatchObject({
-			pairs: [{ issues: { unsyncable: 10, skippedSymlinks: 2490 } }]
+			pairs: [{ issues: { unsyncable: 10, unsyncableUnlisted: 0, skippedSymlinks: 2490 } }]
 		})
 
 		const issue = (index: number) => ({ relPath: `i${String(index)}`, reason: "localNameCollision", detail: null })

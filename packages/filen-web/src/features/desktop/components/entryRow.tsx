@@ -2,7 +2,7 @@ import type { ReactNode } from "react"
 import { MiddleEllipsis } from "@/components/middleEllipsis"
 
 // A path row in a SettingsGroup's panel rhythm: the path first, middle-truncated so its file name stays readable,
-// what happens to it under it, and its actions beside.
+// what happens to it under it in full, and its actions beside.
 export function EntryRow({ path, detail, children }: { path: string; detail?: ReactNode; children?: ReactNode }) {
 	return (
 		<div
@@ -17,7 +17,7 @@ export function EntryRow({ path, detail, children }: { path: string; detail?: Re
 					value={path}
 					className="text-sm font-medium"
 				/>
-				{detail === undefined ? null : <p className="truncate text-xs text-muted-foreground">{detail}</p>}
+				{detail === undefined ? null : <p className="text-xs wrap-anywhere text-muted-foreground select-text">{detail}</p>}
 			</div>
 			{children === undefined ? null : <div className="flex shrink-0 flex-wrap items-center gap-1.5">{children}</div>}
 		</div>

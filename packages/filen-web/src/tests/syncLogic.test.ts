@@ -65,8 +65,12 @@ const PAIR: DesktopSyncPair = {
 	progress: null,
 	transfers: [],
 	lastSyncedAt: null,
+	retrying: false,
+	retryId: 0,
+	retryOutcome: null,
+	problemsRevision: null,
 	lastError: null,
-	issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+	issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 	degraded: { local: null, remote: null },
 	review: null,
 	notices: [],
@@ -229,7 +233,6 @@ describe("sync copy", () => {
 	it("ships both plural forms of every counted string", () => {
 		for (const base of [
 			"detailIssues",
-			"issuesFailed",
 			"heldApproveBody",
 			"heldRestoreBody",
 			"reviewActions",
@@ -284,9 +287,34 @@ describe("aggregateSyncState", () => {
 		expect(aggregateSyncState(overview([PAIR, { ...PAIR, id: "2", phase: "paused" }]))).toBe("idle")
 		// A skipped directory symlink is no issue.
 		expect(aggregateSyncState(overview([{ ...PAIR, issues: { ...PAIR.issues, skippedSymlinks: 3 } }]))).toBe("idle")
-		expect(issueTotal({ conflicts: 1, heldDeletions: 0, unsyncable: 2, skippedSymlinks: 5, failed: 0 })).toBe(3)
+		expect(issueTotal({ conflicts: 1, heldDeletions: 0, unsyncable: 2, unsyncableUnlisted: 0, skippedSymlinks: 5, failed: 0 })).toBe(3)
 		expect(aggregateSyncState(overview([{ ...PAIR, phase: "offline", halted: "offline", lastError: "connect" }]))).toBe("idle")
 		expect(aggregateSyncState(overview([{ ...PAIR, phase: "preparing", holds: ["cloudListingSlow"] }]))).toBe("idle")
+	})
+
+	it("counts an unsyncable item once, though the engine's problems include it", () => {
+		const issues = { conflicts: 1, heldDeletions: 2, unsyncable: 3, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 5 }
+
+		// Five problems, three of them the unsyncable items.
+		expect(issueTotal(issues)).toBe(8)
+		// Problems left out (an outage's retry) or not counted yet: the unsyncable items still count.
+		expect(issueTotal({ ...issues, failed: 0 })).toBe(6)
+		// Offline, as before: the failures are the outage's, the unsyncable items count.
+		expect(
+			pairNeedsAttention({ ...PAIR, phase: "offline", halted: "offline", issues: { ...issues, conflicts: 0, heldDeletions: 0 } })
+		).toBe(true)
+		expect(pairNeedsAttention({ ...PAIR, phase: "offline", halted: "offline", issues: { ...PAIR.issues, failed: 4 } })).toBe(false)
+	})
+
+	it("counts the unsyncable items the problems leave out on top of them", () => {
+		// A directory failed, and the three items under it that failed again and again are no problems of their own.
+		const issues = { conflicts: 0, heldDeletions: 0, unsyncable: 3, unsyncableUnlisted: 3, skippedSymlinks: 0, failed: 1 }
+
+		expect(issueTotal(issues)).toBe(4)
+		// One of them is listed as well.
+		expect(issueTotal({ ...issues, unsyncable: 4, failed: 2 })).toBe(5)
+		// Problems not counted yet: the unsyncable items alone.
+		expect(issueTotal({ ...issues, failed: 0 })).toBe(3)
 	})
 
 	it("asks for attention for a refusal and a hold that waits for the user", () => {

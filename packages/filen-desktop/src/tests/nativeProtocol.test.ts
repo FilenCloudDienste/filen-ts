@@ -37,8 +37,12 @@ const runtime = {
 	progress: { done: 1, total: 4 },
 	transfers: [{ relPath: "a.txt", direction: "upload", bytes: 10, total: 20 }],
 	lastSyncedAt: null,
+	retrying: false,
+	retryId: 0,
+	retryOutcome: null,
+	problemsRevision: null,
 	lastError: null,
-	issues: { conflicts: 0, heldDeletions: 2, unsyncable: 0, skippedSymlinks: 1, failed: 0 },
+	issues: { conflicts: 0, heldDeletions: 2, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 1, failed: 0 },
 	degraded: { local: null, remote: null },
 	stage: null,
 	halted: null,
@@ -172,6 +176,7 @@ const ARGS: { [K in NativeOp]: unknown } = {
 	restoreDeletions: { pairId: "1", passToken: "token" },
 	retryPath: { pairId: "1", relPath: "d/a.txt" },
 	retryAll: { pairId: "1" },
+	problems: { pairId: "1", offset: 0, limit: 1 },
 	unsyncablePaths: { pairId: "1", offset: 0, limit: 1000 },
 	skippedSymlinks: { pairId: "1", offset: 0, limit: 1000 },
 	setMigratedGuard: { pairId: "1" },
@@ -570,6 +575,16 @@ describe("opResult", () => {
 				entries: [{ relPath: "a", local: "file", remote: null }]
 			})
 		).toBe(false)
+
+		const problem = { key: "k", relPath: "", cause: "serverUnreachable", detail: "timed out", retryPending: false }
+		const problems = (entry: Record<string, unknown>, page: Record<string, unknown> = {}) =>
+			accepts(opResult("problems"), { total: 1, more: false, revision: "3", entries: [entry], ...page })
+
+		expect(problems(problem)).toBe(true)
+		expect(problems({ ...problem, cause: "somethingNew" })).toBe(false)
+		expect(problems({ ...problem, message: "x" })).toBe(false)
+		expect(problems(problem, { revision: 3 })).toBe(false)
+		expect(problems(problem, { more: undefined })).toBe(false)
 	})
 })
 

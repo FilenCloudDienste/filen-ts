@@ -4,8 +4,12 @@ import type {
 	PlannedAction,
 	PlannedConflict,
 	PlannedNodeKind,
+	SyncFailure,
+	SyncFailureStep,
 	SyncGuardReason,
+	SyncKnownProblem,
 	SyncPassReport,
+	SyncProblemCause,
 	SyncPlanSummary,
 	SyncScanGap,
 	UnsyncablePath
@@ -20,6 +24,8 @@ import type {
 	DesktopSyncPlanList,
 	DesktopSyncPlanPage,
 	DesktopSyncRefusal,
+	DesktopSyncProblem,
+	DesktopSyncProblemCause,
 	DesktopSyncScanGap,
 	DesktopSyncSkippedSymlink,
 	DesktopSyncUnsyncable,
@@ -189,6 +195,60 @@ export function toUnsyncable(path: IssuePath): DesktopSyncUnsyncable {
 	return { relPath: clipPath(path.relPath), reason: UNSYNCABLE_REASONS[path.reason.tag], detail: detail === null ? null : clip(detail) }
 }
 
+// By the enum's member names, so a cause a newer SDK adds fails the typecheck here.
+const PROBLEM_CAUSES: Record<keyof typeof SyncProblemCause, DesktopSyncProblemCause> = {
+	AccessDenied: "accessDenied",
+	FileInUse: "fileInUse",
+	WriteRefused: "writeRefused",
+	ReadOnlyDisk: "readOnlyDisk",
+	FileChanging: "fileChanging",
+	LinkUnusable: "linkUnusable",
+	OutsideLink: "outsideLink",
+	NameNotAllowed: "nameNotAllowed",
+	NameCollision: "nameCollision",
+	NameUnusableHere: "nameUnusableHere",
+	RemoteItemUnreadable: "remoteItemUnreadable",
+	ContentMismatch: "contentMismatch",
+	ServerError: "serverError",
+	IgnoreLineInvalid: "ignoreLineInvalid",
+	IgnoreFileUnusable: "ignoreFileUnusable",
+	SyncFolderUnavailable: "syncFolderUnavailable",
+	CloudFolderMissing: "cloudFolderMissing",
+	DeviceFull: "deviceFull",
+	AccountFull: "accountFull",
+	ServerUnreachable: "serverUnreachable",
+	CertificateRejected: "certificateRejected",
+	SignedOut: "signedOut",
+	DriveBusy: "driveBusy",
+	CloudLoading: "cloudLoading",
+	Internal: "internal",
+	Unknown: "unknown"
+}
+
+// The addon owns the enum's numbers, so the cause is found by its member's name. One an addon newer than these
+// typings sends is "unknown".
+export function problemCause(sdk: NativeSdk, cause: SyncProblemCause): DesktopSyncProblemCause {
+	for (const [name, value] of Object.entries(sdk.SyncProblemCause)) {
+		if (value === cause && Object.hasOwn(PROBLEM_CAUSES, name)) {
+			return PROBLEM_CAUSES[name as keyof typeof SyncProblemCause]
+		}
+	}
+
+	return "unknown"
+}
+
+export function toProblem(sdk: NativeSdk, known: SyncKnownProblem): DesktopSyncProblem {
+	const { problem } = known
+
+	return {
+		key: clip(known.key),
+		relPath: clipPath(problem.relPath),
+		cause: problemCause(sdk, problem.cause),
+		detail: clip(problem.detail),
+		retryPending: known.retryPending
+	}
+}
+
 // The engine reports the target relative to the root.
 export function toSkippedSymlink(path: SymlinkPath): DesktopSyncSkippedSymlink {
 	return { relPath: clipPath(path.relPath), target: clipPath(path.reason.inner.target) }
@@ -224,6 +284,61 @@ export function reportSplit(report: SyncPassReport): UnsyncableSplit {
 		unsyncable: count(report.unsyncableTotal - report.unsyncableLocalAliasTotal),
 		skippedSymlinks: count(report.unsyncableLocalAliasTotal)
 	}
+}
+
+// How many of a report's unsyncable issues are none of the problems the engine lists for its pass, mirroring sdk-rs's
+// listing of them (`ReadProblems::list_failures` in filen-sdk-rs/src/sync_engine/problem/mod.rs, as of 0.5.50): a path
+// that failed again and again (`RepeatedFailure`) is left out under a directory that failed in the pass, whose problem
+// covers it. Failed there means an action that failed, also for an outage, or a path failing again and again itself;
+// not one whose failure halted the pass on a full side, which the engine keeps apart (`pass_halt` in
+// sync_engine/apply/mod.rs: an error of kind MaxStorageReached, or an IO error of a full disk or quota). A failure for
+// a full account (AccountFull) always halts. One for a full disk (DeviceFull) halts too, except when the engine's own
+// database found the disk full, which fails only its path: both are IO errors to JS, so the report's halt
+// (LocalStorageFull) tells them apart. Every other issue is listed, at most merged with another one at its path; a
+// LocalAlias is no issue. The engine reads its own lists whole, the host only the report's first ENGINE_PAGE failures
+// and unsyncable paths: what is past them counts as listed.
+export function unlistedUnsyncable(sdk: NativeSdk, report: SyncPassReport): number {
+	const repeated = report.unsyncable.filter(path => path.reason.tag === "RepeatedFailure")
+
+	if (repeated.length === 0) {
+		return 0
+	}
+
+	const steps = sdk.SyncFailureStep
+	const actionSteps = new Set<SyncFailureStep>([
+		steps.Upload,
+		steps.Download,
+		steps.CreateRemoteDir,
+		steps.CreateLocalDir,
+		steps.MoveRemote,
+		steps.MoveLocal,
+		steps.TrashRemote,
+		steps.DeleteLocal,
+		steps.AdoptBaseline
+	])
+	const failed = new Set(repeated.map(path => path.relPath))
+	const diskFull = report.halted === sdk.HaltReason.LocalStorageFull
+	const fullSide = (failure: SyncFailure) =>
+		failure.cause === sdk.SyncProblemCause.AccountFull || (diskFull && failure.cause === sdk.SyncProblemCause.DeviceFull)
+
+	for (const failure of report.failures) {
+		if (actionSteps.has(failure.step) && !fullSide(failure)) {
+			failed.add(failure.relPath)
+		}
+	}
+
+	return repeated.filter(path => properAncestors(path.relPath).some(ancestor => failed.has(ancestor))).length
+}
+
+// `a/b/c`'s `a` and `a/b`: never the pair's root, as the engine walks them.
+function properAncestors(relPath: string): string[] {
+	const found: string[] = []
+
+	for (let at = relPath.indexOf("/"); at !== -1; at = relPath.indexOf("/", at + 1)) {
+		found.push(relPath.slice(0, at))
+	}
+
+	return found
 }
 
 // The split of the paths a report lists.

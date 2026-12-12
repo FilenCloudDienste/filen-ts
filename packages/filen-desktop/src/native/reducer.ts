@@ -3,6 +3,7 @@ import type {
 	DesktopSyncHalt,
 	DesktopSyncIssueCounts,
 	DesktopSyncRefusal,
+	DesktopSyncRetryOutcome,
 	DesktopSyncStage,
 	DesktopSyncTransfer
 } from "@filen/shared/desktop"
@@ -16,8 +17,8 @@ import {
 import { transferRetryStateOf } from "@filen/shared/transferRetry"
 import { stripVerbatimIn } from "../shared/verbatimPath.ts"
 import { modeName, type NativeSdk } from "./addon.ts"
-import { actionFailureText, clip, clipPath, failureText } from "./errors.ts"
-import { refusal, reportSplit } from "./plans.ts"
+import { actionFailureText, classify, clip, clipPath, failureText } from "./errors.ts"
+import { refusal, reportSplit, unlistedUnsyncable } from "./plans.ts"
 
 // How often at most the host reports what changed: overview pushes stay at 4 Hz however fast the engine emits.
 export const FEED_INTERVAL_MS = 250
@@ -56,6 +57,19 @@ export interface PairRuntime {
 	rootGeneration: number
 	// A pass ended since the host started: until then a watch's clean status is its start's, not a pass's.
 	passEnded: boolean
+	// The highest id of a pass that ended, and whether it failed. Ids only go up. A pass that found the pair paused did
+	// nothing, and one that only found the cloud listing unfinished is tried again: neither counts.
+	lastEnded: bigint
+	lastEndedFailed: boolean
+	// The retry of every failure that runs, null while none does: "asked" until requestPass names the first pass that
+	// serves it, then that pass's id, then "settling" while the problems it left are counted.
+	retry: "asked" | bigint | "settling" | null
+	// The id of the last retry asked for (0 before one), which `retry` and `retryOutcome` are of.
+	retryId: number
+	// How the last retry that ran its pass went; null from a new retry on.
+	retryOutcome: DesktopSyncRetryOutcome | null
+	// The revision of the pair's problems last counted; null before.
+	problemsRevision: string | null
 }
 
 export interface PairDegraded {
@@ -89,7 +103,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 				? null
 				: failureText(sdk, info.lastPassFailure),
 		// Conflicts are the engine's held ones (RuntimeFeed.conflicts), the rest the last pass's counts.
-		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 		degraded: degradedOf(status),
 		pending: null,
 		stage: null,
@@ -98,7 +112,13 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		refused: null,
 		rootDeleted: false,
 		rootGeneration: 0,
-		passEnded: false
+		passEnded: false,
+		lastEnded: 0n,
+		lastEndedFailed: false,
+		retry: null,
+		retryId: 0,
+		retryOutcome: null,
+		problemsRevision: null
 	}
 }
 
@@ -110,6 +130,8 @@ export interface Reduced {
 	// The passes that ended, with the report of each that completed and whether it reached the server (null when its
 	// end does not say). `failedKind`: the error kind of a pass that failed.
 	ended: { pairId: bigint; report: SyncPassReport | null; reached: boolean | null; failedKind?: ErrorKind }[]
+	// The pairs whose retry's pass ended without failing: the problems it left say how it went.
+	settling: string[]
 }
 
 // The server could not be reached, or not trusted, at the pair's last word on it.
@@ -198,6 +220,29 @@ function begin(runtime: PairRuntime, activity: NativeActivity[], entry: NativeAc
 	runtime.done++
 }
 
+// The pass that serves the retry ended: one that failed says so at once, otherwise the problems it left decide.
+function endRetry(runtime: PairRuntime, failed: boolean): void {
+	runtime.retry = failed ? null : "settling"
+	runtime.retryOutcome = failed ? "failed" : null
+}
+
+// A pass ended. requestPass's id is the first that serves the retry: the first pass to end with that id or a later one
+// does. Whether the retry now waits for its count.
+function passEnded(runtime: PairRuntime, passId: bigint, failed: boolean): boolean {
+	if (passId > runtime.lastEnded) {
+		runtime.lastEnded = passId
+		runtime.lastEndedFailed = failed
+	}
+
+	if (typeof runtime.retry !== "bigint" || passId < runtime.retry) {
+		return false
+	}
+
+	endRetry(runtime, failed)
+
+	return !failed
+}
+
 function endPass(runtime: PairRuntime): void {
 	runtime.syncing = false
 	runtime.planned = null
@@ -217,9 +262,10 @@ function started(runtime: PairRuntime, transfer: DesktopSyncTransfer): void {
 	]
 }
 
-// A pass tries the server again: its own end says how it went. The failures the offline pass reported were the
-// outage's, no attention while offline, so they leave with it. AwaitingRemote comes before PassStarted: the first
-// marks the retry, the second finds the halt already cleared and keeps the mark.
+// A pass tries the server again: its own end says how it went. The problems of the offline pass were the outage's, no
+// attention while offline, so they leave with it until the pass reached the server and they are counted again.
+// AwaitingRemote comes before PassStarted: the first marks the retry, the second finds the halt already cleared and
+// keeps the mark.
 function retrying(runtime: PairRuntime): void {
 	runtime.retryingOffline ||= runtime.halted === "offline"
 
@@ -230,14 +276,18 @@ function retrying(runtime: PairRuntime): void {
 	}
 }
 
+// The events after which the engine's list of a pair's problems can differ.
+const PROBLEMS_CHANGE = new Set<SyncPassEvent["event"]["tag"]>(["Planned", "ActionFailed", "PassCompleted", "PassFailed"])
+
 // Folds a chunk of engine events into the pairs' runtime. Progress only updates the transfer it belongs to: it never
 // becomes activity, and what reaches main is the coalesced state.
 export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, events: readonly SyncPassEvent[]): Reduced {
 	const activity: NativeActivity[] = []
 	const ended: Reduced["ended"] = []
+	const settling: string[] = []
 	let authFailed = false
 
-	for (const { pairId: id, emittedAtMs, event } of events) {
+	for (const { pairId: id, passId, emittedAtMs, event } of events) {
 		const pairId = id.toString()
 		const at = Number(emittedAtMs)
 		let runtime = state.get(pairId)
@@ -376,6 +426,17 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 
 				finishPending(runtime, activity)
 				endPass(runtime)
+
+				// A pass that found the pair paused did nothing: the one after the resume serves a retry. One that failed, was
+				// refused, or gave up actions it planned (it could not take the drive lock, was cancelled by a pause or stopped
+				// at the store) did not get to everything the retry asked for: it could not finish.
+				if (
+					!report.paused &&
+					passEnded(runtime, passId, report.passFailure !== undefined || report.refused !== undefined || report.interrupted > 0n)
+				) {
+					settling.push(pairId)
+				}
+
 				runtime.passEnded = true
 				runtime.retryingOffline = false
 				runtime.lastSyncedAt = at
@@ -389,13 +450,14 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				}
 
 				// A report's conflicts are the ones its pass planned: none for a pass that read nothing (paused, a
-				// wake with nothing announced), so not the count held. The host reads that one after it. Its list keeps
-				// the first 1000 unsyncable paths; its counts cover them all.
+				// wake with nothing announced), so not the count held. The host reads that one after it, and the problems
+				// the engine remembers too. Its list keeps the first 1000 unsyncable paths; its counts cover them all.
 				runtime.issues = {
 					conflicts: runtime.issues.conflicts,
 					heldDeletions: Number(report.heldDeletions),
 					...reportSplit(report),
-					failed: Number(report.failuresTotal)
+					unsyncableUnlisted: unlistedUnsyncable(sdk, report),
+					failed: runtime.issues.failed
 				}
 				authFailed ||=
 					report.passFailure?.error.kind() === sdk.ErrorKind.Unauthenticated || report.halted === sdk.HaltReason.Unauthenticated
@@ -422,6 +484,10 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 					break
 				}
 
+				if (passEnded(runtime, passId, true)) {
+					settling.push(pairId)
+				}
+
 				// Its kind decides again: an unreachable server is offline through `halted`.
 				runtime.retryingOffline = false
 				// The event carries no isWorded: a pass that fails outright returns its own error, never one it words (those
@@ -441,7 +507,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 		}
 	}
 
-	return { changed: events.length > 0, activity, authFailed, ended }
+	return { changed: events.length > 0, activity, authFailed, ended, settling }
 }
 
 // A watch's status, published after every pass and when it starts or ends. `reached`: whether the server was reached,
@@ -479,6 +545,11 @@ export function reduceWatchStatus(
 
 	if (status.state === sdk.WatchState.Stopped || status.state === sdk.WatchState.PairRemoved) {
 		endPass(runtime)
+
+		// The watch runs no pass to serve a retry. One whose pass ended is told all the same.
+		if (runtime.retry !== "settling") {
+			runtime.retry = null
+		}
 	}
 
 	return { authFailed: failureKind === sdk.ErrorKind.Unauthenticated, reached }
@@ -497,6 +568,10 @@ export function runtimeOf(sdk: NativeSdk, info: SyncPairInfo, runtime: PairRunti
 		transfers: runtime.transfers.map(transfer => ({ ...transfer })),
 		lastSyncedAt: runtime.lastSyncedAt,
 		lastError: runtime.lastError,
+		retrying: runtime.retry !== null,
+		retryId: runtime.retryId,
+		retryOutcome: runtime.retryOutcome,
+		problemsRevision: runtime.problemsRevision,
 		issues: runtime.issues,
 		degraded: runtime.degraded,
 		stage: runtime.stage,
@@ -530,6 +605,14 @@ export interface RuntimeFeed {
 	rootsDeleted(roots: readonly string[]): void
 	// The user resumed the pair: its next InvalidState failure checks the cloud directory again, checked or not.
 	resumed(pairId: string): void
+	// A retry of the pair's failures is asked for, before retryAll: the pages show it from now on. Its id, which
+	// `retryPass` names; null for a pair not listed.
+	retryAsked(pairId: string): number | null
+	// The first pass id that serves retry `retryId` (requestPass's), or null when it could not ask for one. Nothing for
+	// a retry a newer one replaced.
+	retryPass(pairId: string, retryId: number, pass: bigint | null): void
+	// The engine's problems of the pair changed with no event to say so (a retry marked them, the mode changed).
+	problemsChanged(pairId: string): void
 	watchStatus(pairId: bigint, status: WatchStatus): void
 	subscribe(on: boolean): void
 	stop(): void
@@ -549,6 +632,8 @@ export function createRuntimeFeed(
 		onUnreachable?(): void
 		// Whether a pair's cloud directory is gone; null when the check failed.
 		checkRootGone?(remoteRoot: string): Promise<boolean | null>
+		// How many problems the engine remembers of the pair (listProblems with no page), and their revision.
+		countProblems?(pairId: bigint): Promise<{ total: bigint; revision: bigint }>
 		log: { info(message: string): void; warn(message: string): void }
 	},
 	intervalMs = FEED_INTERVAL_MS
@@ -567,6 +652,14 @@ export function createRuntimeFeed(
 	let outage = false
 	// The pairs whose cloud directory was checked since their last pass that read it, or is being checked.
 	const rootChecked = new Set<string>()
+	// The pairs whose problems the next flush counts again: a pass met or ended some, or the pair is new.
+	const recount = new Set<string>()
+	// Per pair, the last count asked for: an older answer that lands after it is dropped.
+	const problemReads = new Map<string, number>()
+	let problemRead = 0
+	// The last retry id given out, of any pair. From the clock, so a restarted host's ids do not repeat one a page has
+	// told the outcome of.
+	let retryIds = Date.now()
 
 	function reachedServer(pairId: string, reached: boolean | null): void {
 		if (reached === false) {
@@ -645,9 +738,68 @@ export function createRuntimeFeed(
 			})
 	}
 
+	// Into `issues.failed`, from memory: the engine waits for no pass. The total, or null when it could not be counted.
+	async function countProblems(pairId: string): Promise<number | null> {
+		if (deps.countProblems === undefined) {
+			return null
+		}
+
+		const read = ++problemRead
+
+		problemReads.set(pairId, read)
+
+		let counted: { total: bigint; revision: bigint }
+
+		try {
+			counted = await deps.countProblems(BigInt(pairId))
+		} catch (error) {
+			const failure = classify(sdk, error)
+
+			deps.log.warn(`sync: problems not counted: ${failure === "unauthenticated" ? failure : failure.code}`)
+
+			return null
+		}
+
+		const runtime = state.get(pairId)
+
+		if (!stopped && runtime !== undefined && problemReads.get(pairId) === read) {
+			// What a pass retrying after an outage still lists is the outage's until it reaches the server (see `retrying`).
+			runtime.issues = { ...runtime.issues, failed: runtime.retryingOffline ? 0 : Number(counted.total) }
+			runtime.problemsRevision = counted.revision.toString()
+			dirty = true
+			schedule()
+		}
+
+		return Number(counted.total)
+	}
+
+	// The retry's pass ended without failing: none left is resolved. A count read after that end, so none it could
+	// leave out.
+	function settleRetry(pairId: string): void {
+		const runtime = state.get(pairId)
+		const retryId = runtime?.retryId
+
+		void countProblems(pairId).then(total => {
+			if (runtime !== undefined && state.get(pairId) === runtime && runtime.retryId === retryId && runtime.retry === "settling") {
+				runtime.retry = null
+				runtime.retryOutcome = total === null ? null : total === 0 ? "resolved" : "remaining"
+				dirty = true
+				schedule()
+			}
+		})
+	}
+
 	function schedule(): void {
 		if (!stopped) {
 			timer ??= setTimeout(flush, intervalMs)
+		}
+	}
+
+	// A retry's start and its pass, at once: the page hears of them before the call that asked for the retry answers.
+	function flushNow(): void {
+		if (!stopped) {
+			clearTimeout(timer)
+			flush()
 		}
 	}
 
@@ -685,6 +837,14 @@ export function createRuntimeFeed(
 
 	function flush(): void {
 		timer = undefined
+
+		for (const pairId of recount) {
+			if (infos.has(pairId)) {
+				void countProblems(pairId)
+			}
+		}
+
+		recount.clear()
 
 		if (activity.length > 0) {
 			deps.post({ t: "activity", entries: activity })
@@ -751,6 +911,16 @@ export function createRuntimeFeed(
 
 				infos.set(pairId, info)
 
+				if (!known) {
+					recount.add(pairId)
+				}
+
+				// A pause ends a retry's wait without a word on it: the pass that would serve it runs after the resume. One
+				// whose pass ended is told all the same.
+				if (info.paused && runtimeFor(pairId).retry !== "settling") {
+					runtimeFor(pairId).retry = null
+				}
+
 				// A pair's stored last pass is its word until a pass of its own speaks.
 				if (!known && unreachable(runtimeFor(pairId).halted)) {
 					reachedServer(pairId, false)
@@ -767,6 +937,12 @@ export function createRuntimeFeed(
 			for (const pairId of rootChecked) {
 				if (!infos.has(pairId)) {
 					rootChecked.delete(pairId)
+				}
+			}
+
+			for (const pairId of problemReads.keys()) {
+				if (!infos.has(pairId)) {
+					problemReads.delete(pairId)
 				}
 			}
 
@@ -788,6 +964,17 @@ export function createRuntimeFeed(
 		},
 		events: events => {
 			const reduced = reduceEvents(sdk, state, events)
+
+			// What a pass meets is listed by its Planned and ActionFailed, and what ended is gone by its end.
+			for (const { pairId, event } of events) {
+				if (PROBLEMS_CHANGE.has(event.tag)) {
+					recount.add(pairId.toString())
+				}
+			}
+
+			for (const pairId of reduced.settling) {
+				settleRetry(pairId)
+			}
 
 			if (reduced.activity.length > 0) {
 				activity.push(...reduced.activity)
@@ -823,6 +1010,52 @@ export function createRuntimeFeed(
 		rootsDeleted: markRootsDeleted,
 		resumed: pairId => {
 			rootChecked.delete(pairId)
+		},
+		retryAsked: pairId => {
+			if (!infos.has(pairId)) {
+				return null
+			}
+
+			const runtime = runtimeFor(pairId)
+
+			runtime.retryId = ++retryIds
+			runtime.retry = infos.get(pairId)?.paused === true ? null : "asked"
+			runtime.retryOutcome = null
+			dirty = true
+			flushNow()
+
+			return runtime.retryId
+		},
+		retryPass: (pairId, retryId, pass) => {
+			const runtime = state.get(pairId)
+
+			// A removed pair has none, and a newer retry replaced this one's wait.
+			if (runtime === undefined || runtime.retryId !== retryId) {
+				return
+			}
+
+			// A paused pair runs no pass to end the wait, so one that the pair list shows paused waits for none.
+			if (pass === null || infos.get(pairId)?.paused === true) {
+				runtime.retry = null
+			} else if (runtime.lastEnded >= pass) {
+				// Its pass already ended: its events can come before requestPass answers.
+				endRetry(runtime, runtime.lastEndedFailed)
+
+				if (!runtime.lastEndedFailed) {
+					settleRetry(pairId)
+				}
+			} else {
+				runtime.retry = pass
+			}
+
+			dirty = true
+			flushNow()
+		},
+		problemsChanged: pairId => {
+			if (infos.has(pairId)) {
+				recount.add(pairId)
+				schedule()
+			}
 		},
 		watchStatus: (pairId, status) => {
 			const runtime = runtimeFor(pairId.toString())

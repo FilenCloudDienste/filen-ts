@@ -24,6 +24,7 @@ export type NativeSdk = Pick<
 	| "CacheStatusMessage_Tags"
 	| "ResyncProgressMessage_Tags"
 	| "SyncRefusal_Tags"
+	| "SyncProblemCause"
 	| "WatchState"
 	| "ServeProtocol"
 	| "defaultSyncIgnorePatterns"

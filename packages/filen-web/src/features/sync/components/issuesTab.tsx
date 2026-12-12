@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { useShallow } from "zustand/shallow"
@@ -7,10 +7,13 @@ import type {
 	DesktopSyncHalt,
 	DesktopSyncHeldConflict,
 	DesktopSyncHeldDeletions,
+	DesktopSyncProblem,
 	DesktopSyncRefusal,
+	DesktopSyncRetryOutcome,
 	DesktopSyncResolution,
 	DesktopSyncUnsyncable
 } from "@filen/shared/desktop"
+import { DESKTOP_SYNC_PROBLEMS_KEPT } from "@filen/shared/desktop"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { EmptyMessage } from "@/components/emptyMessage"
@@ -19,6 +22,7 @@ import { SettingsBlock, SettingsGroup } from "@/features/settings/components/set
 import { type PagedEntries, usePagedEntries } from "@/features/sync/hooks/usePagedEntries"
 import { useSyncRead } from "@/features/sync/hooks/useSyncRead"
 import { syncApi, useSyncStore } from "@/features/sync/lib/syncStore"
+import { copyText } from "@/lib/copyText"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
 import {
 	bulkResolutions,
@@ -30,11 +34,12 @@ import {
 	HALT_KEY,
 	HELD_REASON_KEY,
 	isRootRuleFile,
+	problemPath,
 	REFUSAL_KEY,
 	SCAN_GAP_KEY
 } from "@/features/sync/lib/syncStatus.logic"
 import { EntryRow } from "@/features/desktop/components/entryRow"
-import { ActionEntry, PagedFooter, SyncReadError, UnsyncableEntry } from "@/features/sync/components/syncEntryRows"
+import { ActionEntry, PagedFooter, ProblemEntry, SyncReadError, UnsyncableEntry } from "@/features/sync/components/syncEntryRows"
 import { PlannedEntries } from "@/features/sync/components/plannedEntries"
 import { SkippedSymlinksSection } from "@/features/sync/components/skippedSymlinksSection"
 
@@ -425,10 +430,12 @@ function HeldSection({ pairId, count, paused }: { pairId: string; count: number;
 	)
 }
 
-// Clears every path's failure record; the shell asks for a pass, which tries them all again.
+// Clears every path's failure record; the shell asks for a pass, which tries them all again. Busy until that pass ends.
 function RetryAllButton({ pairId }: { pairId: string }) {
 	const { t } = useTranslation("sync")
-	const [pending, setPending] = useState(false)
+	const [asking, setAsking] = useState(false)
+	const retrying = useSyncStore(state => state.overview?.pairs.find(pair => pair.id === pairId)?.retrying ?? false)
+	const pending = asking || retrying
 
 	return (
 		<Button
@@ -436,9 +443,9 @@ function RetryAllButton({ pairId }: { pairId: string }) {
 			size="sm"
 			disabled={pending}
 			onClick={() => {
-				setPending(true)
+				setAsking(true)
 				void runSyncAction(() => syncApi().retryAll(pairId)).finally(() => {
-					setPending(false)
+					setAsking(false)
 				})
 			}}
 		>
@@ -547,18 +554,151 @@ function UnsyncableSection({ pairId, count, lastSyncedAt }: { pairId: string; co
 	)
 }
 
+// Tells how a retry went once its pass ended, while the tab shows: once per retry, also one whose run the page never saw
+// (the overview pushes at most a few times a second). An outcome already there when the tab showed the pair is no news.
+// One that ended without a pass (a pause, the watch stopped) has no outcome, and says nothing of what is left.
+function useRetryOutcome(pairId: string, retryId: number, outcome: DesktopSyncRetryOutcome | null): void {
+	const { t } = useTranslation("sync")
+	// The pair shown and its last retry told, or there when it showed; null for none.
+	const told = useRef<{ pairId: string; retryId: number | null } | null>(null)
+
+	const follow = useEffectEvent(() => {
+		if (told.current?.pairId !== pairId) {
+			told.current = { pairId, retryId: outcome === null ? null : retryId }
+
+			return
+		}
+
+		if (outcome === null || told.current.retryId === retryId) {
+			return
+		}
+
+		told.current = { pairId, retryId }
+
+		switch (outcome) {
+			case "resolved":
+				toast.success(t("retryResolved"))
+
+				break
+
+			case "remaining":
+				toast.warning(t("retryRemaining"))
+
+				break
+
+			case "failed":
+				toast.error(t("retryFailed"))
+
+				break
+		}
+	})
+
+	useEffect(() => {
+		follow()
+	}, [pairId, retryId, outcome])
+}
+
+// What the engine remembers is wrong with the pair, the cause in a few words and the engine's own. Pages of different
+// revisions do not add up to the list: read again in place whenever the overview's revision changes, and whenever a page
+// is of another revision than the first page read with it, under that page's.
+function ProblemsSection({ pairId, revision }: { pairId: string; revision: string | null }) {
+	const { t } = useTranslation(["sync", "common"])
+	const [copying, setCopying] = useState(false)
+	// Whether the engine has more than it keeps of the pair, as the last page read said.
+	const [more, setMore] = useState(false)
+	// A revision a page found that the overview had not told yet, with the overview's then and the version the list is
+	// read under for it: it gives way to the overview's next unless that tells the same revision.
+	const [found, setFound] = useState<{ overview: string | null; read: string; version: string } | null>(null)
+	// The revision of the first page of what is read now.
+	const first = useRef<string | null>(null)
+	// Counts the reads: only the last one started is the list's, as the list drops the result of any read before it.
+	const reads = useRef(0)
+	// Counts the times the list was read again under a revision it was already read under.
+	const rereads = useRef(0)
+	const applies = found !== null && (found.overview === revision || found.read === revision)
+	const readRevision = applies ? found.read : (revision ?? "")
+	const paged = usePagedEntries<DesktopSyncProblem>(
+		pairId,
+		async (offset, limit) => {
+			const call = ++reads.current
+			const read = await syncApi().problems(pairId, offset, limit)
+
+			// A read started since: this one is dropped, and its first page is not the one read with the next pages.
+			if (!read.ok || call !== reads.current) {
+				return read
+			}
+
+			setMore(read.value.more)
+
+			if (offset === 0) {
+				first.current = read.value.revision
+			} else if (read.value.revision !== first.current) {
+				// Not the rest of the pages read before it: none of it is shown, and the list is read again from the start.
+				// Under the revision it is read under already, only a version of its own reads it again.
+				const version =
+					read.value.revision === readRevision ? `${read.value.revision}#${String(++rereads.current)}` : read.value.revision
+
+				setFound({ overview: revision, read: read.value.revision, version })
+
+				return { ok: true, value: { ...read.value, entries: [] } }
+			}
+
+			return read
+		},
+		applies ? found.version : (revision ?? "")
+	)
+
+	// Up to the first 1000, the pages not shown yet too, in one read so the lines are of one revision. None left by
+	// then leaves the clipboard alone.
+	async function copy(): Promise<void> {
+		const read = await runSyncAction(() => syncApi().problems(pairId, 0, DESKTOP_SYNC_PROBLEMS_KEPT))
+
+		if (read !== null && read.value.entries.length > 0) {
+			await copyText(
+				read.value.entries.map(problem => `${problemPath(problem.relPath)}: ${problem.detail}`).join("\n"),
+				t("problemsCopied")
+			)
+		}
+	}
+
+	return (
+		<SettingsGroup title={t("problemsTitle")}>
+			{paged.entries.map((problem, index) => (
+				<ProblemEntry
+					key={index}
+					problem={problem}
+				/>
+			))}
+			<PagedFooter paged={paged} />
+			{more && !paged.hasMore ? <SettingsBlock className="text-sm text-muted-foreground">{t("problemsMore")}</SettingsBlock> : null}
+			<SettingsBlock className="flex flex-wrap justify-end gap-2">
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={copying || paged.entries.length === 0}
+					onClick={() => {
+						setCopying(true)
+						void copy().finally(() => {
+							setCopying(false)
+						})
+					}}
+				>
+					{t("problemsCopy")}
+				</Button>
+				<RetryAllButton pairId={pairId} />
+			</SettingsBlock>
+		</SettingsGroup>
+	)
+}
+
 function LastError({
 	lastError,
-	failed,
 	halted,
-	refused,
-	pairId
+	refused
 }: {
 	lastError: string | null
-	failed: number
 	halted: DesktopSyncHalt | null
 	refused: DesktopSyncRefusal | null
-	pairId: string
 }) {
 	const { t } = useTranslation("sync")
 
@@ -571,19 +711,13 @@ function LastError({
 				</SettingsBlock>
 			)}
 			{lastError === null ? null : (
-				<SettingsBlock className="font-mono text-xs break-words whitespace-pre-wrap">{lastError}</SettingsBlock>
-			)}
-			{failed === 0 ? null : (
-				<SettingsBlock className="flex flex-col gap-2 text-sm text-muted-foreground @md:flex-row @md:items-center">
-					<span className="flex-1">{t("issuesFailed", { count: failed })}</span>
-					<RetryAllButton pairId={pairId} />
-				</SettingsBlock>
+				<SettingsBlock className="font-mono text-xs break-words whitespace-pre-wrap select-text">{lastError}</SettingsBlock>
 			)}
 		</SettingsGroup>
 	)
 }
 
-// What the pair needs the user for: the last error (and why a pass held back or was refused), conflicts, held
+// What the pair needs the user for: the last error (and why a pass held back or was refused), problems, conflicts, held
 // deletions with what held them, unsyncable items; below them the skipped symlinks, which are none. Each section
 // reads its list only while its count says there is something to list.
 export function IssuesTab({ pairId }: { pairId: string }) {
@@ -602,10 +736,15 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 				halted: pair?.halted ?? null,
 				refused: pair?.refused ?? null,
 				paused: pair?.paused ?? false,
-				lastSyncedAt: pair?.lastSyncedAt ?? null
+				lastSyncedAt: pair?.lastSyncedAt ?? null,
+				retryId: pair?.retryId ?? 0,
+				retryOutcome: pair?.retryOutcome ?? null,
+				problemsRevision: pair?.problemsRevision ?? null
 			}
 		})
 	)
+
+	useRetryOutcome(pairId, issues.retryId, issues.retryOutcome)
 
 	const skipped =
 		issues.skippedSymlinks > 0 ? (
@@ -642,15 +781,20 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 
 	return (
 		<div className="flex flex-col gap-8">
-			{issues.lastError === null && issues.failed === 0 && issues.halted === null && issues.refused === null ? null : (
+			{issues.lastError === null && issues.halted === null && issues.refused === null ? null : (
 				<LastError
-					pairId={pairId}
 					lastError={issues.lastError}
-					failed={issues.failed}
 					halted={issues.halted}
 					refused={issues.refused}
 				/>
 			)}
+			{issues.failed > 0 ? (
+				<ProblemsSection
+					key={pairId}
+					pairId={pairId}
+					revision={issues.problemsRevision}
+				/>
+			) : null}
 			{issues.conflicts > 0 ? (
 				<ConflictsSection
 					pairId={pairId}

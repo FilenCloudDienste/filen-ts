@@ -1,6 +1,7 @@
 import { type, type Type } from "arktype"
 import path from "node:path"
 import {
+	DESKTOP_SYNC_PROBLEM_CAUSES,
 	type DesktopMountsError,
 	type DesktopMountsErrorCode,
 	type DesktopMountsRole,
@@ -30,6 +31,9 @@ import {
 	type DesktopSyncPlanPage,
 	type DesktopSyncPlanSummary,
 	type DesktopSyncResolution,
+	type DesktopSyncProblem,
+	type DesktopSyncProblemPage,
+	type DesktopSyncRetryOutcome,
 	type DesktopSyncScanGap,
 	type DesktopSyncSkippedSymlink,
 	type DesktopSyncStage,
@@ -64,6 +68,9 @@ const noNul = (value: string): boolean => !value.includes("\0")
 
 // The engine's u64 pair id.
 export const pairIdSchema = type(/^(?:0|[1-9]\d{0,19})$/)
+
+// The engine's u64 revision of a pair's problems.
+const revisionSchema = type(/^(?:0|[1-9]\d{0,19})$/)
 
 // A sync pair's cloud directory uuid as the SDK accepts it: created by another client, it need not be RFC 4122. In any
 // case, as `string.uuid` accepted it before, so no record stored then is dropped.
@@ -191,6 +198,7 @@ const issueCountsSchema = pinned<DesktopSyncIssueCounts>()(
 		conflicts: countSchema,
 		heldDeletions: countSchema,
 		unsyncable: countSchema,
+		unsyncableUnlisted: countSchema,
 		skippedSymlinks: countSchema,
 		failed: countSchema,
 		"+": "reject"
@@ -211,6 +219,8 @@ const stageSchema = pinned<DesktopSyncStage>()(
 
 const refusalSchema = type("'remoteCollision' | 'localCollision'")
 
+const retryOutcomeSchema = pinned<DesktopSyncRetryOutcome>()(type("'resolved' | 'remaining' | 'failed'"))
+
 // A pair plus what the host knows live about it.
 const nativePairRuntimeSchema = type({
 	...pairFields,
@@ -219,6 +229,10 @@ const nativePairRuntimeSchema = type({
 	transfers: transferSchema.array().atMostLength(SYNC_TRANSFERS_KEPT),
 	lastSyncedAt: countSchema.or("null"),
 	lastError: textSchema.or("null"),
+	retrying: "boolean",
+	retryId: countSchema,
+	retryOutcome: retryOutcomeSchema.or("null"),
+	problemsRevision: revisionSchema.or("null"),
 	issues: issueCountsSchema,
 	degraded: type({ local: textSchema.or("null"), remote: textSchema.or("null"), "+": "reject" }),
 	stage: stageSchema.or("null"),
@@ -332,6 +346,21 @@ const planPageSchema = pinned<DesktopSyncPlanPage>()(
 		{ list: "'skippedSymlinks'", total: countSchema, entries: skippedSymlinkSchema.array(), "+": "reject" },
 		{ list: "'ignored'", total: countSchema, entries: ignoredSchema.array(), "+": "reject" }
 	)
+)
+
+const problemSchema = pinned<DesktopSyncProblem>()(
+	type({
+		key: textSchema,
+		relPath: relPathSchema,
+		cause: type.enumerated(...DESKTOP_SYNC_PROBLEM_CAUSES),
+		detail: textSchema,
+		retryPending: "boolean",
+		"+": "reject"
+	})
+)
+
+const problemPageSchema = pinned<DesktopSyncProblemPage>()(
+	type({ total: countSchema, more: "boolean", revision: revisionSchema, entries: problemSchema.array(), "+": "reject" })
 )
 
 const scanGapSchema = pinned<DesktopSyncScanGap>()(
@@ -508,6 +537,8 @@ export const SYNC_OPS = {
 	retryPath: { args: type({ pairId: pairIdSchema, relPath: relPathArgSchema, "+": "reject" }), result: done },
 	// Clears every failure streak, then asks for a pass.
 	retryAll: { args: pairArgs, result: done },
+	// What the engine remembers is wrong with the pair, read from memory.
+	problems: { args: pageArgs, result: problemPageSchema },
 	// From the last pass's report (the first 1000); null before this host saw one.
 	unsyncablePaths: {
 		args: pageArgs,

@@ -116,6 +116,7 @@ export const SYNC_CALLS = [
 	"restoreDeletions",
 	"retryPath",
 	"retryAll",
+	"problems",
 	"unsyncablePaths",
 	"skippedSymlinks",
 	"ignoredPaths",

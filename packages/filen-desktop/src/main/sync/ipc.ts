@@ -1,4 +1,5 @@
 import { type } from "arktype"
+import { DESKTOP_SYNC_PROBLEMS_KEPT } from "@filen/shared/desktop"
 import { CHANNELS, type SyncCall, syncChannel } from "../../shared/channels.ts"
 import {
 	countSchema,
@@ -22,6 +23,8 @@ import { infoNoticeSchema, noticeSchema, pairNameSchema } from "./store.ts"
 const pairIdSchema = type(/^(?:0|[1-9]\d{0,19}|(?:legacy|remote):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)
 // A page shows at most this many entries at once.
 const limitSchema = type("1 <= number.integer <= 200")
+// Problems are read whole for Copy: as many as the engine gives in one read, so all of one revision.
+const problemsLimitSchema = type.number.divisibleBy(1).atLeast(1).atMost(DESKTOP_SYNC_PROBLEMS_KEPT)
 // localRoot.ts createRootTokens: 128 bits as hex.
 export const rootIdSchema = type(/^[0-9a-f]{32}$/)
 const nameSchema = pairNameSchema.narrow(name => name.trim().length > 0)
@@ -81,6 +84,7 @@ const CALLS: Record<SyncCall, CheckedCall<SyncService>> = {
 	restoreDeletions: call(type([pairIdSchema, passTokenSchema]), (service, _page, args) => service.restoreDeletions(...args)),
 	retryPath: call(type([pairIdSchema, relPathArgSchema]), (service, _page, args) => service.retryPath(...args)),
 	retryAll: call(one, (service, _page, [pairId]) => service.retryAll(pairId)),
+	problems: call(type([pairIdSchema, countSchema, problemsLimitSchema]), (service, _page, args) => service.problems(...args)),
 	unsyncablePaths: call(type([pairIdSchema, countSchema, limitSchema]), (service, _page, args) => service.unsyncablePaths(...args)),
 	skippedSymlinks: call(type([pairIdSchema, countSchema, limitSchema]), (service, _page, args) => service.skippedSymlinks(...args)),
 	ignoredPaths: call(type([pairIdSchema, countSchema, limitSchema]), (service, _page, args) => service.ignoredPaths(...args)),

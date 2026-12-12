@@ -17,7 +17,7 @@ const { api, store } = vi.hoisted(() => ({
 			pairs: [
 				{
 					id: "pair-1",
-					issues: { conflicts: 0, heldDeletions: 2, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
+					issues: { conflicts: 0, heldDeletions: 2, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 					lastError: null,
 					halted: null,
 					refused: null,

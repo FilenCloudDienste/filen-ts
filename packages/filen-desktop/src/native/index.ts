@@ -365,6 +365,13 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				}
 
 				return gone
+			},
+			countProblems: async pairId => {
+				if (engine === null) {
+					throw new Error("the sync engine is not open")
+				}
+
+				return engine.listProblems(pairId, undefined, 0n, 0n)
 			}
 		})
 		const convergence = createConvergence(roots => {

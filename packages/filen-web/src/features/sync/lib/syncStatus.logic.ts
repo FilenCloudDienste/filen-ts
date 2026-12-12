@@ -27,9 +27,15 @@ export type SyncAggregate = "idle" | "syncing" | "attention"
 
 const ATTENTION_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["error", "review", "waitingForRoot", "remoteRootDeleted"])
 
-// Skipped symlinks are no issue.
+// Skipped symlinks are no issue. The engine's problems (`failed`) include the unsyncable items but the unlisted ones, so
+// each counts once. While the problems are left out (an outage's) or not counted yet, the unsyncable items alone count.
 export function issueTotal(issues: DesktopSyncIssueCounts): number {
-	return issues.conflicts + issues.heldDeletions + issues.unsyncable + issues.failed
+	return issues.conflicts + issues.heldDeletions + Math.max(issues.unsyncable, issues.failed + issues.unsyncableUnlisted)
+}
+
+// A problem's path as a row and Copy show it: "" is the pair as a whole, shown as its root.
+export function problemPath(relPath: string): string {
+	return relPath.length === 0 ? "/" : relPath
 }
 
 // Being offline never is: the pair syncs again once the server is back, and what failed in that pass is the outage's.
