@@ -1054,6 +1054,8 @@
 	"transfers_progress_few": "{{count}} přenosy · {{percent}} % · {{speed}}",
 	"transfers_progress_one": "{{count}} přenos · {{percent}} % · {{speed}}",
 	"transfers_progress_other": "{{count}} přenosů · {{percent}} % · {{speed}}",
+	"transfers_status_retrying": "Opakování…",
+	"transfers_status_waiting_for_network": "Čekání na připojení…",
 	"trash": "Koš",
 	"trash_emptied": "Koš vyprázdněn",
 	"trash_is_empty": "Koš je prázdný",

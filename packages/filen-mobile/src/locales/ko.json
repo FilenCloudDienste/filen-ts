@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "완료된 항목 지우기",
 	"transfers_progress_one": "전송 {{count}}개 · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "전송 {{count}}개 · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "재시도 중…",
+	"transfers_status_waiting_for_network": "연결 대기 중…",
 	"trash": "휴지통",
 	"trash_emptied": "휴지통 비워짐",
 	"trash_is_empty": "휴지통이 비어 있습니다",

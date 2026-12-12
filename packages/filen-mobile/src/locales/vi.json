@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Xoá các mục đã xong",
 	"transfers_progress_one": "{{count}} lượt truyền tải · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} lượt truyền tải · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Đang thử lại…",
+	"transfers_status_waiting_for_network": "Đang chờ kết nối…",
 	"trash": "Thùng rác",
 	"trash_emptied": "Đã dọn sạch thùng rác",
 	"trash_is_empty": "Thùng rác trống",

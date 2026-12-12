@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Befejezettek törlése",
 	"transfers_progress_one": "{{count}} átvitel · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} átvitel · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Újrapróbálkozás…",
+	"transfers_status_waiting_for_network": "Várakozás a kapcsolatra…",
 	"trash": "Lomtárba",
 	"trash_emptied": "Kuka kiürítve",
 	"trash_is_empty": "A lomtár üres",

@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Clear finished",
 	"transfers_progress_one": "{{count}} transfer · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} transfers · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Retrying…",
+	"transfers_status_waiting_for_network": "Waiting for connection…",
 	"trash": "Trash",
 	"trash_emptied": "Trash emptied",
 	"trash_is_empty": "Trash is empty",

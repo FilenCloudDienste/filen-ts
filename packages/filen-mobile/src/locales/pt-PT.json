@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Limpar concluídas",
 	"transfers_progress_one": "{{count}} transferência · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} transferências · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "A tentar novamente…",
+	"transfers_status_waiting_for_network": "A aguardar ligação…",
 	"trash": "Mover para o lixo",
 	"trash_emptied": "Lixo esvaziado",
 	"trash_is_empty": "O lixo está vazio",

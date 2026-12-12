@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Ryd fuldførte",
 	"transfers_progress_one": "{{count}} overførsel · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} overførsler · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Prøver igen…",
+	"transfers_status_waiting_for_network": "Venter på forbindelse…",
 	"trash": "Papirkurv",
 	"trash_emptied": "Papirkurv tømt",
 	"trash_is_empty": "Papirkurven er tom",

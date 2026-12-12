@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "पूर्ण हुए साफ़ करें",
 	"transfers_progress_one": "{{count}} स्थानांतरण · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} स्थानांतरण · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "फिर से कोशिश की जा रही है…",
+	"transfers_status_waiting_for_network": "कनेक्शन की प्रतीक्षा की जा रही है…",
 	"trash": "ट्रैश",
 	"trash_emptied": "ट्रैश खाली किया गया",
 	"trash_is_empty": "ट्रैश खाली है",
