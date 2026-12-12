@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "完了分をクリア",
 	"transfers_progress_one": "{{count}}件の転送 · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}}件の転送 · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "再試行中…",
+	"transfers_status_waiting_for_network": "接続を待機中…",
 	"trash": "ゴミ箱",
 	"trash_emptied": "ゴミ箱を空にしました",
 	"trash_is_empty": "ゴミ箱は空です",

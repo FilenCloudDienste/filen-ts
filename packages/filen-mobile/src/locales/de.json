@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Abgeschlossene löschen",
 	"transfers_progress_one": "{{count}} Übertragung · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} Übertragungen · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Neuer Versuch…",
+	"transfers_status_waiting_for_network": "Warte auf Verbindung…",
 	"trash": "Papierkorb",
 	"trash_emptied": "Papierkorb geleert",
 	"trash_is_empty": "Papierkorb ist leer",

@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Voltooide wissen",
 	"transfers_progress_one": "{{count}} overdracht · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} overdrachten · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Opnieuw proberen…",
+	"transfers_status_waiting_for_network": "Wachten op verbinding…",
 	"trash": "Prullenbak",
 	"trash_emptied": "Prullenbak geleegd",
 	"trash_is_empty": "De prullenbak is leeg",

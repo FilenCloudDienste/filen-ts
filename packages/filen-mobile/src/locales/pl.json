@@ -1085,6 +1085,8 @@
 	"transfers_progress_many": "{{count}} transferów · {{percent}}% · {{speed}}",
 	"transfers_progress_one": "{{count}} transfer · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} transferów · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Ponawianie…",
+	"transfers_status_waiting_for_network": "Oczekiwanie na połączenie…",
 	"trash": "Do kosza",
 	"trash_emptied": "Kosz opróżniony",
 	"trash_is_empty": "Kosz jest pusty",

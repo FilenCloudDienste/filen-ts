@@ -1054,6 +1054,8 @@
 	"transfers_progress_few": "{{count}} transferuri · {{percent}}% · {{speed}}",
 	"transfers_progress_one": "{{count}} transfer · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} transferuri · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Se reîncearcă…",
+	"transfers_status_waiting_for_network": "Se așteaptă conexiunea…",
 	"trash": "Coș de gunoi",
 	"trash_emptied": "Coș de gunoi golit",
 	"trash_is_empty": "Coșul de gunoi este gol",

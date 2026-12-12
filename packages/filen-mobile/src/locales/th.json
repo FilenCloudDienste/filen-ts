@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "ล้างรายการที่เสร็จสิ้น",
 	"transfers_progress_one": "การถ่ายโอน {{count}} รายการ · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "การถ่ายโอน {{count}} รายการ · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "กำลังลองใหม่…",
+	"transfers_status_waiting_for_network": "กำลังรอการเชื่อมต่อ…",
 	"trash": "ถังขยะ",
 	"trash_emptied": "ล้างถังขยะแล้ว",
 	"trash_is_empty": "ถังขยะว่างเปล่า",
