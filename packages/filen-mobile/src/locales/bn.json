@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "সম্পন্নগুলো মুছুন",
 	"transfers_progress_one": "{{count}}টি স্থানান্তর · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}}টি স্থানান্তর · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "আবার চেষ্টা করা হচ্ছে…",
+	"transfers_status_waiting_for_network": "সংযোগের অপেক্ষায়…",
 	"trash": "ট্র্যাশ",
 	"trash_emptied": "ট্র্যাশ খালি করা হয়েছে",
 	"trash_is_empty": "ট্র্যাশ খালি",

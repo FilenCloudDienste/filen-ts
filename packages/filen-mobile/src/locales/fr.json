@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Effacer les terminés",
 	"transfers_progress_one": "{{count}} transfert · {{percent}} % · {{speed}}",
 	"transfers_progress_other": "{{count}} transferts · {{percent}} % · {{speed}}",
+	"transfers_status_retrying": "Nouvelle tentative…",
+	"transfers_status_waiting_for_network": "En attente de connexion…",
 	"trash": "Mettre à la corbeille",
 	"trash_emptied": "Corbeille vidée",
 	"trash_is_empty": "La corbeille est vide",

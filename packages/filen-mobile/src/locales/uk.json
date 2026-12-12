@@ -1085,6 +1085,8 @@
 	"transfers_progress_many": "{{count}} передач · {{percent}}% · {{speed}}",
 	"transfers_progress_one": "{{count}} передача · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} передач · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Повторна спроба…",
+	"transfers_status_waiting_for_network": "Очікування з’єднання…",
 	"trash": "Кошик",
 	"trash_emptied": "Кошик очищено",
 	"trash_is_empty": "Кошик порожній",

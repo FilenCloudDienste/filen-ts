@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Borrar finalizados",
 	"transfers_progress_one": "{{count}} transferencia · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} transferencias · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Reintentando…",
+	"transfers_status_waiting_for_network": "Esperando conexión…",
 	"trash": "Papelera",
 	"trash_emptied": "Papelera vaciada",
 	"trash_is_empty": "La papelera está vacía",

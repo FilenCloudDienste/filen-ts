@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Cancella completati",
 	"transfers_progress_one": "{{count}} trasferimento · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} trasferimenti · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "Nuovo tentativo…",
+	"transfers_status_waiting_for_network": "In attesa di connessione…",
 	"trash": "Cestino",
 	"trash_emptied": "Cestino svuotato",
 	"trash_is_empty": "Il cestino è vuoto",

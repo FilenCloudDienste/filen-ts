@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "清除已完成",
 	"transfers_progress_one": "{{count}} 个传输 · {{percent}}% · {{speed}}",
 	"transfers_progress_other": "{{count}} 个传输 · {{percent}}% · {{speed}}",
+	"transfers_status_retrying": "正在重试…",
+	"transfers_status_waiting_for_network": "正在等待连接…",
 	"trash": "回收站",
 	"trash_emptied": "回收站已清空",
 	"trash_is_empty": "回收站为空",

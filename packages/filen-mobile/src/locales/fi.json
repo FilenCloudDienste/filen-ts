@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Tyhjennä valmiit",
 	"transfers_progress_one": "{{count}} siirto · {{percent}} % · {{speed}}",
 	"transfers_progress_other": "{{count}} siirtoa · {{percent}} % · {{speed}}",
+	"transfers_status_retrying": "Yritetään uudelleen…",
+	"transfers_status_waiting_for_network": "Odotetaan yhteyttä…",
 	"trash": "Roskakori",
 	"trash_emptied": "Roskakori tyhjennetty",
 	"trash_is_empty": "Roskakori on tyhjä",

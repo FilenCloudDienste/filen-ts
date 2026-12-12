@@ -1023,6 +1023,8 @@
 	"transfers_clear_finished": "Rensa slutförda",
 	"transfers_progress_one": "{{count}} överföring · {{percent}} % · {{speed}}",
 	"transfers_progress_other": "{{count}} överföringar · {{percent}} % · {{speed}}",
+	"transfers_status_retrying": "Försöker igen…",
+	"transfers_status_waiting_for_network": "Väntar på anslutning…",
 	"trash": "Papperskorg",
 	"trash_emptied": "Papperskorgen tömd",
 	"trash_is_empty": "Papperskorgen är tom",
