@@ -323,9 +323,21 @@ test.describe("downloads", () => {
 			rows: [row]
 		} = await openFixtureRows(page, "download-cancel")
 
-		// The first chunks stream, every later one fails: the download dies partway through.
+		// The first chunks stream, every later one is refused: the download dies partway through. A refusal (a 4xx other
+		// than 404, 408 and 429) is final for the SDK; a network failure is not, as it retries a transfer's chunks for up
+		// to 15 minutes. The CORS header makes it an answer: without it the worker's fetch rejects, a lost transport.
 		await routeChunkRequests(page, async (route, index) => {
-			await (index <= 3 ? route.continue() : route.abort("failed")).catch(() => undefined)
+			if (index <= 3 || route.request().method() === "OPTIONS") {
+				await route.continue().catch(() => undefined)
+
+				return
+			}
+
+			const origin = (await route.request().headerValue("origin")) ?? "*"
+
+			await route
+				.fulfill({ status: 403, headers: { "access-control-allow-origin": origin }, contentType: "text/plain", body: "refused" })
+				.catch(() => undefined)
 		})
 		await row.click()
 
