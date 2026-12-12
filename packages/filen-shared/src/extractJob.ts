@@ -1,4 +1,5 @@
 import { ITEM_COUNT_KEYS, ZERO_ITEM_COUNTS, toItemCounts, type CopyCountsInput, type CopyJobCounts } from "./copyJob"
+import type { TransferRetryState } from "./transferRetry"
 import {
 	EMPTY_CAPPED_LIST,
 	REPORT_LIST_CAP,
@@ -233,6 +234,7 @@ export interface ExtractJob<TItem, TDir, TError> {
 	pausing: boolean
 	paused: boolean
 	cancelling: boolean
+	retryState: TransferRetryState | null
 	archiveBytes: number
 	bytesRead: number
 	counts: CopyJobCounts
@@ -290,6 +292,7 @@ export function createExtractJob<TItem, TDir, TError>(id: string, init: ExtractJ
 		pausing: false,
 		paused: false,
 		cancelling: false,
+		retryState: null,
 		archiveBytes: 0,
 		bytesRead: 0,
 		counts: ZERO_ITEM_COUNTS,

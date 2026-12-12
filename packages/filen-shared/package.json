@@ -56,7 +56,8 @@
 		"./inlineContentType": "./src/inlineContentType.ts",
 		"./executables": "./src/executables.ts",
 		"./fileExtensions": "./src/fileExtensions.ts",
-		"./driveKeepBoth": "./src/driveKeepBoth.ts"
+		"./driveKeepBoth": "./src/driveKeepBoth.ts",
+		"./transferRetry": "./src/transferRetry.ts"
 	},
 	"scripts": {
 		"typecheck": "pnpm run \"/^typecheck:/\"",

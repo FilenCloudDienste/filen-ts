@@ -24,10 +24,17 @@ import {
 
 describe("jobRunFlags", () => {
 	it("maps each run state onto one flag", () => {
-		expect(jobRunFlags("running")).toEqual({ pausing: false, paused: false, cancelling: false })
-		expect(jobRunFlags("pausing")).toEqual({ pausing: true, paused: false, cancelling: false })
-		expect(jobRunFlags("paused")).toEqual({ pausing: false, paused: true, cancelling: false })
-		expect(jobRunFlags("cancelling")).toEqual({ pausing: false, paused: false, cancelling: true })
+		expect(jobRunFlags("running")).toEqual({ pausing: false, paused: false, cancelling: false, retryState: null })
+		expect(jobRunFlags("pausing")).toEqual({ pausing: true, paused: false, cancelling: false, retryState: null })
+		expect(jobRunFlags("paused")).toEqual({ pausing: false, paused: true, cancelling: false, retryState: null })
+		expect(jobRunFlags("cancelling")).toEqual({ pausing: false, paused: false, cancelling: true, retryState: null })
+		expect(jobRunFlags("retrying")).toEqual({ pausing: false, paused: false, cancelling: false, retryState: "retrying" })
+		expect(jobRunFlags("waitingForNetwork")).toEqual({
+			pausing: false,
+			paused: false,
+			cancelling: false,
+			retryState: "waitingForNetwork"
+		})
 	})
 
 	it("hands out one object per state", () => {

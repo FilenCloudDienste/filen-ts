@@ -5,6 +5,7 @@ import type { AssistantGenerateRequest, AssistantGenerateResult } from "./assist
 import type { DesktopLockAfterSeconds } from "./desktopLock"
 import type { DesktopShellStringsPayload } from "./desktopShellStrings"
 import type { TransferPerformanceChoice } from "./transferPresets"
+import type { TransferRetryState } from "./transferRetry"
 
 export type DesktopPlatform = "darwin" | "win32" | "linux"
 
@@ -385,6 +386,9 @@ export interface DesktopBridge {
 	// The page saw the network come back (`online`): the sync engine's socket reconnects now instead of waiting out
 	// its backoff.
 	networkOnline(): void
+	// The page's interface went down (`offline`): the native host's transfers wait for the network instead of spending
+	// their retries.
+	networkOffline(): void
 }
 
 // Directory sync. Pair ids are the engine's ids as decimal strings; a pair the engine does not hold yet (its local
@@ -521,11 +525,13 @@ export interface DesktopSyncReview {
 	summary: DesktopSyncPlanSummary | null
 }
 
+// `retry`: where it stands on the network while the SDK holds it; absent while it moves.
 export interface DesktopSyncTransfer {
 	relPath: string
 	direction: "upload" | "download"
 	bytes: number
 	total: number
+	retry?: TransferRetryState
 }
 
 // `skippedSymlinks` is no issue (see DesktopSyncSkippedSymlink), so no part of `unsyncable`.
@@ -1354,12 +1360,16 @@ export interface DesktopTransfer {
 	startedAt: number
 	revealable: boolean
 	itemUuid?: string
+	// Where it stands on the network while the SDK holds it (TransferRetryState); absent while it moves.
+	retry?: TransferRetryState
 }
 
+// `retry`: the row's retry state, sent with each of its figures (absent: none).
 export interface DesktopTransferProgress {
 	id: string
 	size: number
 	bytes: number
+	retry?: TransferRetryState
 }
 
 // "completedWithErrors": a directory transfer that ended with failed or skipped entries.

@@ -354,6 +354,20 @@ describe("reachability: request volume", () => {
 })
 
 describe("reachability: network interface", () => {
+	it("reports the interface state as last set, null before the first report", () => {
+		const { reachability } = setup()
+
+		expect(reachability.getInterfaceConnected()).toBeNull()
+
+		reachability.setInterface(false, null)
+
+		expect(reachability.getInterfaceConnected()).toBe(false)
+
+		reachability.setInterface(true, null)
+
+		expect(reachability.getInterfaceConnected()).toBe(true)
+	})
+
 	it("goes offline with no interface without a request, clears the certificate state, and probes when it returns", async () => {
 		const { reachability, probe, connectionTrust, flips } = setup()
 

@@ -1,4 +1,5 @@
 import { toPlanTotals, type CopyJobTotals, type CopyTotalsInput } from "./copyJob"
+import type { TransferRetryState } from "./transferRetry"
 import {
 	EMPTY_CAPPED_LIST,
 	appendCapped,
@@ -156,6 +157,7 @@ export interface CompressJob<TArchive, TError> {
 	pausing: boolean
 	paused: boolean
 	cancelling: boolean
+	retryState: TransferRetryState | null
 	scan: { sourcesDone: number; sourcesTotal: number }
 	totals: CopyJobTotals
 	counts: CompressJobCounts
@@ -210,6 +212,7 @@ export function createCompressJob<TArchive, TError>(id: string, init: CompressJo
 		pausing: false,
 		paused: false,
 		cancelling: false,
+		retryState: null,
 		scan: { sourcesDone: 0, sourcesTotal: 0 },
 		totals: { dirs: 0, files: 0, bytes: 0 },
 		counts: ZERO_COUNTS,

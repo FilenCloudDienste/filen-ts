@@ -1,4 +1,5 @@
 import { freeBytes, type StorageCounters } from "./storageQuota"
+import type { TransferRetryState } from "./transferRetry"
 
 // Pure state for one copy job. The SDK's bigint progress is narrowed to numbers here, so nothing
 // downstream renders or compares a bigint. Each app's adapter maps its own SDK surface onto the inputs
@@ -78,6 +79,8 @@ export interface CopyUpdateInput<TFailure> {
 	pausing: boolean
 	paused: boolean
 	cancelling: boolean
+	// Running, while its transfers are held on the network.
+	retryState: TransferRetryState | null
 	scan: { sourcesDone: bigint; sourcesTotal: bigint }
 	totals: CopyTotalsInput
 	counts: CopyCountsInput
@@ -120,6 +123,7 @@ export interface CopyJob<TItem, TFailure, TRetryable, TError> {
 	pausing: boolean
 	paused: boolean
 	cancelling: boolean
+	retryState: TransferRetryState | null
 	scan: { sourcesDone: number; sourcesTotal: number }
 	totals: CopyJobTotals
 	counts: CopyJobCounts
@@ -184,6 +188,7 @@ export function createCopyJob<TItem, TFailure, TRetryable, TError>(
 		pausing: false,
 		paused: false,
 		cancelling: false,
+		retryState: null,
 		scan: { sourcesDone: 0, sourcesTotal: 0 },
 		totals: { dirs: 0, files: 0, bytes: 0 },
 		counts: ZERO_ITEM_COUNTS,
@@ -235,6 +240,7 @@ export function applyCopyUpdate<TFailure, TJob extends CopyJob<unknown, TFailure
 		pausing: update.pausing,
 		paused: update.paused,
 		cancelling: update.cancelling,
+		retryState: update.retryState,
 		scan: { sourcesDone: Number(update.scan.sourcesDone), sourcesTotal: Number(update.scan.sourcesTotal) },
 		totals: toPlanTotals(update.totals),
 		counts: toItemCounts(update.counts),

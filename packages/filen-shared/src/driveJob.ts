@@ -1,4 +1,5 @@
 import { ITEM_COUNT_KEYS, type CopyDestination, type CopyJobCounts } from "./copyJob"
+import type { TransferRetryState } from "./transferRetry"
 
 // What every drive job (copy, compress, extract) shares: its kind, run state, bounded report lists,
 // the sources an archive job removes, and the SDK's one archive slot per page.
@@ -9,19 +10,23 @@ export type ArchiveJobKind = Exclude<DriveJobKind, "copy">
 
 export type JobDestination = CopyDestination
 
-export type JobRunStateInput = "running" | "pausing" | "paused" | "cancelling"
+// "retrying" and "waitingForNetwork" are running, while the job's transfers are held on the network.
+export type JobRunStateInput = "running" | "pausing" | "paused" | "cancelling" | "retrying" | "waitingForNetwork"
 
 export interface JobRunFlags {
 	pausing: boolean
 	paused: boolean
 	cancelling: boolean
+	retryState: TransferRetryState | null
 }
 
 const RUN_FLAGS: { readonly [K in JobRunStateInput]: Readonly<JobRunFlags> } = {
-	running: { pausing: false, paused: false, cancelling: false },
-	pausing: { pausing: true, paused: false, cancelling: false },
-	paused: { pausing: false, paused: true, cancelling: false },
-	cancelling: { pausing: false, paused: false, cancelling: true }
+	running: { pausing: false, paused: false, cancelling: false, retryState: null },
+	pausing: { pausing: true, paused: false, cancelling: false, retryState: null },
+	paused: { pausing: false, paused: true, cancelling: false, retryState: null },
+	cancelling: { pausing: false, paused: false, cancelling: true, retryState: null },
+	retrying: { pausing: false, paused: false, cancelling: false, retryState: "retrying" },
+	waitingForNetwork: { pausing: false, paused: false, cancelling: false, retryState: "waitingForNetwork" }
 }
 
 // A shared object per state: callers spread it, so nothing is allocated per update.

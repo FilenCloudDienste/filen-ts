@@ -76,6 +76,7 @@ function update(overrides: Partial<CopyUpdateInput<Failure>> = {}): CopyUpdateIn
 		pausing: false,
 		paused: false,
 		cancelling: false,
+		retryState: null,
 		scan: { sourcesDone: 1n, sourcesTotal: 1n },
 		totals: { dirs: 1n, files: 3n, bytes: 300n },
 		counts: counts(),

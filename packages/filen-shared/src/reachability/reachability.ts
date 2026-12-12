@@ -119,6 +119,11 @@ export class Reachability<Signal extends { readonly aborted: boolean }> {
 		}
 	}
 
+	/** Whether the platform last reported a network interface up, null before the first report. */
+	public getInterfaceConnected(): boolean | null {
+		return this.interfaceConnected
+	}
+
 	/** The interface type as the platform last reported it (mobile: NetInfo's), null before the first report. */
 	public getInterfaceType(): string | null {
 		return this.interfaceType
