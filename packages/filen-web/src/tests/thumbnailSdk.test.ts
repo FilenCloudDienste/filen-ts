@@ -39,6 +39,7 @@ const { releaseAllPreviewWorkers } = await import("@/lib/workers/ownedWorker")
 const { runPreviewDisposers } = await import("@/lib/workers/previewDisposers")
 const { trackSessionEpoch } = await import("@/lib/sdk/sessionEpoch")
 const { setSdkRejectionObserver } = await import("@/lib/sdk/sessionHealth")
+const { setSdkNetworkOnline } = await import("@/lib/sdk/sdkNetwork")
 
 const THUMB = { type: "thumbnail", bytes: new Uint8Array([1]), width: 1, height: 1, fromEmbeddedPreview: false }
 
@@ -52,6 +53,7 @@ function fakeRemote() {
 		cancel: vi.fn(() => Promise.resolve()),
 		setOfflineMode: vi.fn((_offline: boolean) => Promise.resolve()),
 		setOfflineFiles: vi.fn((_uuids: string[]) => Promise.resolve()),
+		setNetworkOnline: vi.fn((_online: boolean) => Promise.resolve()),
 		[RELEASE]: vi.fn()
 	}
 }
@@ -247,5 +249,29 @@ describe("thumbnail SDK offline state", () => {
 
 		expect(remotes[0]?.setOfflineMode.mock.calls).toEqual([[true]])
 		expect(remotes[0]?.setOfflineFiles).not.toHaveBeenCalled()
+	})
+})
+
+describe("thumbnail SDK network state", () => {
+	it("tells a started worker of each change, and a new worker only when it starts offline, before its start", async () => {
+		await thumbnailSdk.makeLinkedThumbnail(FILE, 384, 768, 80)
+
+		expect(remotes[0]?.setNetworkOnline).not.toHaveBeenCalled()
+
+		setSdkNetworkOnline(false)
+
+		expect(remotes[0]?.setNetworkOnline.mock.calls).toEqual([[false]])
+
+		runPreviewDisposers()
+		await thumbnailSdk.makeLinkedThumbnail(FILE, 384, 768, 80)
+
+		const next = remotes.at(-1)
+
+		expect(next?.setNetworkOnline.mock.calls).toEqual([[false]])
+		expect(next?.setNetworkOnline.mock.invocationCallOrder[0]).toBeLessThan(next?.start.mock.invocationCallOrder[0] ?? 0)
+
+		setSdkNetworkOnline(true)
+
+		expect(next?.setNetworkOnline.mock.calls).toEqual([[false], [true]])
 	})
 })

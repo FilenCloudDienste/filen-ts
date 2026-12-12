@@ -29,6 +29,7 @@ import useCopyJobsStore from "@/features/copy/store/useCopyJobs.store"
 import copyRunner from "@/features/copy/copyRunner"
 import { copyFinishedTitle, copyNotesText, copyRowStatus } from "@/features/copy/copyRowText"
 import { stopCopyWithChoice } from "@/features/copy/copyCancel"
+import { retryStateLabelKey } from "@/features/transfers/retryState"
 
 type CopyTransfer = Extract<TTransfer, { type: "copy" }>
 
@@ -258,8 +259,19 @@ const ActiveTransferRow = ({
 							size={20}
 							color={textForeground.color}
 						/>
-					) : (
+					) : transfer.retryState === undefined ? (
 						<Text>{`${clampedRatio(transfer.bytesTransferred, transfer.size, 100).toFixed(0)}%`}</Text>
+					) : (
+						// The state truncates within its bound, so it never squeezes the name column; the percent always shows.
+						<View className="flex-row items-center gap-1 bg-transparent">
+							<Text
+								className="text-muted-foreground max-w-28"
+								numberOfLines={1}
+							>
+								{t(retryStateLabelKey(transfer.retryState))}
+							</Text>
+							<Text className="text-muted-foreground">{`${clampedRatio(transfer.bytesTransferred, transfer.size, 100).toFixed(0)}%`}</Text>
+						</View>
 					)}
 					<Menu
 						type="dropdown"

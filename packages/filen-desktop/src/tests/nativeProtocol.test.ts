@@ -222,6 +222,11 @@ describe("toNativeSchema", () => {
 		expect(accepts(toNativeSchema, { t: "shutdown" })).toBe(true)
 		expect(accepts(toNativeSchema, { t: "reconnectSocket" })).toBe(true)
 		expect(accepts(toNativeSchema, { t: "reconnectSocket", force: true })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "network", online: false })).toBe(true)
+		expect(accepts(toNativeSchema, { t: "network", online: true })).toBe(true)
+		expect(accepts(toNativeSchema, { t: "network" })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "network", online: "false" })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "network", online: true, extra: 1 })).toBe(false)
 		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED })).toBe(true)
 
 		for (const op of Object.keys(NATIVE_OPS) as NativeOp[]) {
@@ -442,6 +447,31 @@ describe("overview transfers", () => {
 		expect(accepts(fromNativeSchema, { t: "overview", pairs: [{ ...runtime, transfers: transfers(SYNC_TRANSFERS_KEPT + 1) }] })).toBe(
 			false
 		)
+	})
+	it("carries a transfer's retry state, and only a known one", () => {
+		const withRetry = (retry: unknown) =>
+			accepts(fromNativeSchema, {
+				t: "overview",
+				pairs: [{ ...runtime, transfers: [{ relPath: "a.txt", direction: "upload", bytes: 0, total: 1, retry }] }]
+			})
+
+		expect(withRetry("retrying")).toBe(true)
+		expect(withRetry("waitingForNetwork")).toBe(true)
+		expect(withRetry("resumed")).toBe(false)
+		expect(withRetry(null)).toBe(false)
+	})
+})
+
+describe("transfer progress events", () => {
+	const progress = (patch: Record<string, unknown>) =>
+		accepts(fromNativeSchema, { t: "transfers", events: [{ k: "progress", id: TRANSFER_ID, size: 10, bytes: 1, ...patch }] })
+
+	it("carries an optional, known retry state", () => {
+		expect(progress({})).toBe(true)
+		expect(progress({ retry: "retrying" })).toBe(true)
+		expect(progress({ retry: "waitingForNetwork" })).toBe(true)
+		expect(progress({ retry: "ended" })).toBe(false)
+		expect(progress({ retry: null })).toBe(false)
 	})
 })
 

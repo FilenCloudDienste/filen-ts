@@ -964,6 +964,92 @@ describe("Transfers", () => {
 				expect(progressSnapshot).toBeDefined()
 			})
 
+			it("onNetworkState sets the row's retry state; bytes keep it, Resumed and Ended clear it", async () => {
+				const file = new FsFile("file:///document/test.txt")
+				fs.set(file.uri, new Uint8Array([1, 2, 3]))
+				const parent = makeParentDir("parent-uuid")
+				const states: (string | undefined)[] = []
+
+				mockSetTransfers.mockImplementation((fn: unknown) => {
+					const next =
+						typeof fn === "function" ? (fn as (prev: unknown[]) => unknown[])(mockTransfersState.transfers) : (fn as unknown[])
+					const row = (next as { type?: string; retryState?: string }[]).find(t => t.type === "uploadFile")
+
+					if (row !== undefined) {
+						states.push(row.retryState)
+					}
+
+					mockTransfersState.transfers = next
+				})
+
+				type Callbacks = { onUpdate: (n: bigint) => void; onNetworkState: (state: { tag: string }) => void }
+
+				mockUploadFile.mockImplementationOnce(async (_opts: unknown, _path: string, callbacks: Callbacks) => {
+					callbacks.onNetworkState({ tag: "WaitingForNetwork" })
+					callbacks.onUpdate(0n)
+					callbacks.onUpdate(16n)
+					callbacks.onNetworkState({ tag: "Retrying" })
+					callbacks.onNetworkState({ tag: "Resumed" })
+					callbacks.onNetworkState({ tag: "Retrying" })
+					callbacks.onNetworkState({ tag: "Ended" })
+
+					return {
+						uuid: "uploaded-file-uuid",
+						parent: { tag: "Uuid", inner: ["parent-uuid"] }
+					}
+				})
+
+				await transfers.upload({
+					localFileOrDir: file,
+					parent
+				})
+
+				expect(states.slice(1, 8)).toEqual([
+					"waitingForNetwork",
+					"waitingForNetwork",
+					"waitingForNetwork",
+					"retrying",
+					undefined,
+					"retrying",
+					undefined
+				])
+			})
+
+			it("onNetworkState writes nothing once the row is gone", async () => {
+				const file = new FsFile("file:///document/test.txt")
+				fs.set(file.uri, new Uint8Array([1, 2, 3]))
+				const parent = makeParentDir("parent-uuid")
+				let writesAfterGone: number | null = null
+
+				mockSetTransfers.mockImplementation((fn: unknown) => {
+					mockTransfersState.transfers =
+						typeof fn === "function" ? (fn as (prev: unknown[]) => unknown[])(mockTransfersState.transfers) : (fn as unknown[])
+				})
+
+				mockUploadFile.mockImplementationOnce(
+					async (_opts: unknown, _path: string, callbacks: { onNetworkState: (state: { tag: string }) => void }) => {
+						mockTransfersState.transfers = []
+
+						const before = mockSetTransfers.mock.calls.length
+
+						callbacks.onNetworkState({ tag: "WaitingForNetwork" })
+						writesAfterGone = mockSetTransfers.mock.calls.length - before
+
+						return {
+							uuid: "uploaded-file-uuid",
+							parent: { tag: "Uuid", inner: ["parent-uuid"] }
+						}
+					}
+				)
+
+				await transfers.upload({
+					localFileOrDir: file,
+					parent
+				})
+
+				expect(writesAfterGone).toBe(0)
+			})
+
 			it("awaitExternalCompletionBeforeMarkingAsFinished defers removal from store until callback resolves", async () => {
 				const file = new FsFile("file:///document/test.txt")
 				fs.set(file.uri, new Uint8Array([1, 2, 3]))

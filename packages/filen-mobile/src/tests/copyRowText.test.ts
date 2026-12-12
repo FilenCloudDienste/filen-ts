@@ -93,6 +93,15 @@ describe("copyRowStatus", () => {
 		expect(copyRowStatus({ ...single, totals: { dirs: 0, files: 2, bytes: 1000 } }, false, realT)).toBe("0 of 2 files · 37%")
 	})
 
+	it("leads with the job's retry state while it runs, never over a pause or a stop", () => {
+		const held = job({ phase: "copyingFiles", retryState: "waitingForNetwork", totals: { dirs: 0, files: 2, bytes: 200 } })
+
+		expect(copyRowStatus(held, false, t)).toMatch(/^transfers_status_waiting_for_network · /u)
+		expect(copyRowStatus(job({ ...held, retryState: "retrying" }), false, t)).toMatch(/^transfers_status_retrying · /u)
+		expect(copyRowStatus(held, true, t)).toBe("copy_paused")
+		expect(copyRowStatus(job({ ...held, cancelling: true }), false, t)).toBe("copy_stopping")
+	})
+
 	it("stopping outranks paused, paused outranks finishing", () => {
 		const finishing = job({ phase: "finishing", totals: { dirs: 0, files: 1, bytes: 10 } })
 

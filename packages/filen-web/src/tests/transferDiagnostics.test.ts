@@ -316,6 +316,28 @@ describe("the shared check", () => {
 		expect(infos()).toEqual([expect.stringMatching(/^moving again id=t1 stalled=\d+$/u)])
 	})
 
+	it("logs the SDK's network state in place of a stall", () => {
+		store().add(row("t1"))
+		store().setProgress("t1", 100)
+		store().setProgressMany({}, { t1: "waitingForNetwork" })
+
+		ticks(4)
+
+		expect(warnings()).toEqual(["waitingForNetwork id=t1 dir=upload size=1000 bytes=100 ms=60000"])
+
+		// A row already logged as held logs each change of its state at the next check.
+		store().setProgressMany({}, { t1: "retrying" })
+		ticks(1)
+		store().setProgressMany({}, { t1: null })
+		ticks(1)
+
+		expect(warnings()).toEqual([
+			"waitingForNetwork id=t1 dir=upload size=1000 bytes=100 ms=60000",
+			"retrying id=t1 dir=upload size=1000 bytes=100",
+			"resumed id=t1 dir=upload size=1000 bytes=100"
+		])
+	})
+
 	it("does not flap on a slow link that reports a chunk every 90 s", () => {
 		store().add(row("t1", { size: 1_000_000 }))
 

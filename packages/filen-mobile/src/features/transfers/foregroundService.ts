@@ -6,7 +6,8 @@ import notifee, {
 	EventType,
 	type Event
 } from "react-native-notify-kit"
-import { formatBytesPerSecond } from "@filen/shared"
+import { formatBytesPerSecond, type TransferRetryState } from "@filen/shared"
+import { retryStateLabelKey } from "@/features/transfers/retryState"
 import i18n from "@/lib/i18n"
 import secureStore from "@/lib/secureStore"
 import { withSystemPresentation } from "@/lib/systemPresentation"
@@ -60,6 +61,8 @@ export type TransferProgressSnapshot = {
 	speed: number
 	// Items being copied when copies are all that runs, else null.
 	copyingItems: number | null
+	// What the running transfers wait on (transfersRetryState), else null.
+	retryState: TransferRetryState | null
 }
 
 export type TransferNotificationContent = {
@@ -69,13 +72,19 @@ export type TransferNotificationContent = {
 }
 
 // Everything the notification shows. Raw progress/speed floats change on nearly every stats tick; this does not.
-export function notificationContent({ count, progress, speed, copyingItems }: TransferProgressSnapshot): TransferNotificationContent {
+export function notificationContent({
+	count,
+	progress,
+	speed,
+	copyingItems,
+	retryState
+}: TransferProgressSnapshot): TransferNotificationContent {
 	const percent = Math.round(progress * 100)
 	const speedText = speed > 0 ? formatBytesPerSecond(speed) : "—"
 	// `count` stays a number so i18next selects the right plural form; `percent` is passed as a
 	// string because i18next's TS types collapse the interpolation overload once a key has 3+
 	// variables and one is numeric — stringifying it keeps the call fully typed.
-	const body =
+	const figures =
 		copyingItems === null
 			? i18n.t("transfers_progress", {
 					count,
@@ -87,6 +96,8 @@ export function notificationContent({ count, progress, speed, copyingItems }: Tr
 					percent: percent.toString(),
 					speed: speedText
 				})
+	// The wait leads; the figures stay.
+	const body = retryState === null ? figures : `${i18n.t(retryStateLabelKey(retryState))} · ${figures}`
 
 	return {
 		body,

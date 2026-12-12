@@ -1,6 +1,7 @@
 import { DOWNLOAD_GONE, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { SW_DOWNLOAD_HEARTBEAT_MS, type SwDownloadStatus } from "@/lib/sw/protocol"
 import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
+import type { TransferRetryState } from "@filen/shared/transferRetry"
 
 // The service worker's side of a browser-streamed download's outcome. The browser's download manager
 // owns the save, so without this the page never learns whether the stream finished, failed or was
@@ -22,10 +23,14 @@ interface Entry {
 	// The browser reads the body: said once, and again to a watcher attaching later. Not `last`, which the heartbeat
 	// repeats.
 	reading: boolean
+	// Where the SDK holds the download on the network, carried by its progress statuses; the SDK's resume clears it.
+	retry: TransferRetryState | null
 }
 
 export interface ReportedStream {
 	progress(bytes: number, total: number | null): void
+	// The SDK's onNetworkState, as a retry state (null: resumed or ended).
+	network(retry: TransferRetryState | null): void
 	// The browser reads the body.
 	reading(): void
 	// `abort` cuts this stream off; called when the page cancels the download.
@@ -33,6 +38,10 @@ export interface ReportedStream {
 	// Whether the page asked for the cancel, so a failure that follows reports as a cancel.
 	readonly cancelRequested: boolean
 	end(outcome: { type: "done" } | { type: "failed"; error: ErrorDTO }): void
+}
+
+function progressStatus(bytes: number, total: number | null, retry: TransferRetryState | null): SwDownloadStatus {
+	return retry === null ? { type: "progress", bytes, total } : { type: "progress", bytes, total, retry }
 }
 
 export class DownloadReporter {
@@ -55,7 +64,8 @@ export class DownloadReporter {
 				cancelRequested: false,
 				aborts: new Set(),
 				heartbeat: null,
-				reading: false
+				reading: false,
+				retry: null
 			}
 			this.entries.set(id, entry)
 			this.evict()
@@ -146,6 +156,9 @@ export class DownloadReporter {
 		const entry = this.entry(id)
 		let abort: (() => void) | null = null
 		let ended = false
+		// This stream's own state: a repeated GET of the id streams beside it, and only the stream that set the shown
+		// state takes it back.
+		let retry: TransferRetryState | null = null
 
 		entry.streams++
 		// The page treats a long silence as a dead worker, so a stream that is alive but stalled (the SDK
@@ -160,12 +173,25 @@ export class DownloadReporter {
 		// The SDK reports every 64 KiB written; each report is a message the page handles on its main thread.
 		const progress = throttle((bytes: number, total: number | null) => {
 			if (!ended) {
-				this.post(id, entry, { type: "progress", bytes, total })
+				this.post(id, entry, progressStatus(bytes, total, retry))
 			}
 		}, PROGRESS_THROTTLE_MS)
 
 		return {
 			progress,
+			network: next => {
+				if (ended || next === retry) {
+					return
+				}
+
+				retry = next
+				entry.retry = next
+
+				// Said at once, with the figures last posted (none yet: nothing moved).
+				const last = entry.last?.type === "progress" ? entry.last : null
+
+				this.post(id, entry, progressStatus(last?.bytes ?? 0, last?.total ?? null, next))
+			},
 			reading: () => {
 				if (!entry.reading) {
 					entry.reading = true
@@ -200,7 +226,20 @@ export class DownloadReporter {
 					entry.completed = true
 				}
 
+				// A state this stream set goes with it: another stream of the id must not go on showing it.
+				const held = retry !== null && entry.retry === retry
+
+				retry = null
+
+				if (held) {
+					entry.retry = null
+				}
+
 				if (entry.streams > 0) {
+					if (held && entry.last?.type === "progress") {
+						this.post(id, entry, progressStatus(entry.last.bytes, entry.last.total, null))
+					}
+
 					return
 				}
 

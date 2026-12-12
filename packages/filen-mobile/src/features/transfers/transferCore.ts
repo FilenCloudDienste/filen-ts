@@ -1,6 +1,6 @@
 import auth from "@/lib/auth"
 import logger from "@/lib/logger"
-import { run, errorMessage } from "@filen/shared"
+import { run, errorMessage, transferRetryStateOf } from "@filen/shared"
 import * as FileSystem from "expo-file-system"
 import { getPreviewType } from "@/lib/previewType"
 import {
@@ -15,7 +15,8 @@ import {
 	type SharedFile,
 	type DownloadError,
 	type UploadError,
-	type FilenSdkErrorInterface
+	type FilenSdkErrorInterface,
+	type TransferNetState
 } from "@filen/sdk-rs"
 import useTransfersStore, { type Transfer, type FinishedTransfer } from "@/features/transfers/store/useTransfers.store"
 import { unwrapDirMeta, unwrapFileMeta, unwrapParentUuid } from "@/lib/sdkUnwrap"
@@ -55,6 +56,42 @@ function patchTransfer<T extends Transfer["type"]>(
 	patch: (transfer: Extract<Transfer, { type: T }>) => Extract<Transfer, { type: T }>
 ): void {
 	useTransfersStore.getState().setTransfers(prev => prev.map(t => (t.id === id && isTransferOfType(t, type) ? patch(t) : t)))
+}
+
+// `transfer` moved by `bytes`. Its retry state stays: other chunks move while one waits, and the SDK says a state once.
+function movedBy<T extends Transfer>(transfer: T, bytes: bigint): T {
+	return { ...transfer, bytesTransferred: transfer.bytesTransferred + Number(bytes) }
+}
+
+// The row's retry state from the SDK's network state: Resumed and Ended clear it.
+function patchRetryState(
+	id: string,
+	type: "uploadDirectory" | "uploadFile" | "downloadDirectory" | "downloadFile",
+	state: TransferNetState
+): void {
+	const retryState = transferRetryStateOf(state.tag) ?? undefined
+	const current = useTransfersStore.getState().transfers.find(t => t.id === id && isTransferOfType(t, type))
+
+	// No row (settled or removed), or nothing new: no write.
+	if (current === undefined || current.retryState === retryState) {
+		return
+	}
+
+	patchTransfer(id, type, t => {
+		if (t.retryState === retryState) {
+			return t
+		}
+
+		const next = { ...t }
+
+		if (retryState === undefined) {
+			delete next.retryState
+		} else {
+			next.retryState = retryState
+		}
+
+		return next
+	})
 }
 
 // Registers pause/resume event listeners on both the per-transfer and global PauseSignals,
@@ -570,11 +607,11 @@ export async function uploadCore(
 						// uploads instead of trusting resolution alone.
 						transferred.errors.push(...errors)
 					},
+					onNetworkState(state) {
+						patchRetryState(id, "uploadDirectory", state)
+					},
 					onUploadUpdate(uploadedDirs, uploadedFiles, uploadedBytes) {
-						patchTransfer(id, "uploadDirectory", t => ({
-							...t,
-							bytesTransferred: t.bytesTransferred + Number(uploadedBytes)
-						}))
+						patchTransfer(id, "uploadDirectory", t => movedBy(t, uploadedBytes))
 
 						for (const uploadedDir of uploadedDirs) {
 							transferred.directories.push(uploadedDir)
@@ -734,10 +771,10 @@ export async function uploadCore(
 			normalizeFilePathForSdk(localFileOrDir.uri),
 			{
 				onUpdate(uploadedBytes) {
-					patchTransfer(id, "uploadFile", t => ({
-						...t,
-						bytesTransferred: t.bytesTransferred + Number(uploadedBytes)
-					}))
+					patchTransfer(id, "uploadFile", t => movedBy(t, uploadedBytes))
+				},
+				onNetworkState(state) {
+					patchRetryState(id, "uploadFile", state)
 				}
 			},
 			ManagedFuture.new({
@@ -973,10 +1010,10 @@ export async function downloadCore(
 						transferred.errors.push(...errors)
 					},
 					onDownloadUpdate(_downloadedDirs, _downloadedFiles, downloadedBytes) {
-						patchTransfer(id, "downloadDirectory", t => ({
-							...t,
-							bytesTransferred: t.bytesTransferred + Number(downloadedBytes)
-						}))
+						patchTransfer(id, "downloadDirectory", t => movedBy(t, downloadedBytes))
+					},
+					onNetworkState(state) {
+						patchRetryState(id, "downloadDirectory", state)
 					},
 					// Required by the callback interface; listing-fetch progress has no reader.
 					onQueryDownloadProgress() {},
@@ -1130,10 +1167,10 @@ export async function downloadCore(
 				normalizeFilePathForSdk(destination.uri),
 				{
 					onUpdate(downloadedBytes) {
-						patchTransfer(id, "downloadFile", t => ({
-							...t,
-							bytesTransferred: t.bytesTransferred + Number(downloadedBytes)
-						}))
+						patchTransfer(id, "downloadFile", t => movedBy(t, downloadedBytes))
+					},
+					onNetworkState(state) {
+						patchRetryState(id, "downloadFile", state)
 					}
 				},
 				ManagedFuture.new({

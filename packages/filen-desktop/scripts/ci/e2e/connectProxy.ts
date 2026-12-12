@@ -30,6 +30,12 @@ export interface Tunnel {
 
 export type Direction = "up" | "down"
 
+// A fault's `host`: one host, or with a trailing "." every host it starts (`ingest.`: all of sdk-rs's ingest hosts,
+// among which its retries rotate).
+export function hostMatches(host: string, pattern: string): boolean {
+	return pattern.endsWith(".") ? host.startsWith(pattern) : host === pattern
+}
+
 export type Fault =
 	// The first `tunnels` tunnels to `host` that relay `bytes` in `direction` after arming are reset there.
 	| { kind: "resetAfter"; host: string; direction: Direction; bytes: number; tunnels: number }
@@ -150,7 +156,7 @@ export async function startConnectProxy(log: (line: string) => void = line => co
 		for (const fault of armed) {
 			const spec = fault.fault
 
-			if (!fault.active || (spec.kind !== "throttle" && spec.host !== entry.tunnel.host)) {
+			if (!fault.active || (spec.kind !== "throttle" && !hostMatches(entry.tunnel.host, spec.host))) {
 				continue
 			}
 
@@ -349,7 +355,7 @@ export async function startConnectProxy(log: (line: string) => void = line => co
 
 			// An open tunnel to the host goes at once.
 			if (fault.kind === "resetAll") {
-				for (const open of [...live.values()].filter(candidate => candidate.tunnel.host === fault.host)) {
+				for (const open of [...live.values()].filter(candidate => hostMatches(candidate.tunnel.host, fault.host))) {
 					entry.fired++
 					reset(open, "reset (resetAll)")
 				}

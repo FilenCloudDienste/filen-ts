@@ -10,7 +10,9 @@ const { health, reconnectSocket, subscribeToSocket, unsubscribeFromSocket } = vi
 	unsubscribeFromSocket: vi.fn<() => void>()
 }))
 
-const { desktop } = vi.hoisted(() => ({ desktop: { bridge: undefined as { networkOnline: () => void } | undefined } }))
+const { desktop } = vi.hoisted(() => ({
+	desktop: { bridge: undefined as { networkOnline: () => void; networkOffline?: () => void } | undefined }
+}))
 
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => desktop.bridge }))
 
@@ -383,7 +385,7 @@ describe("web reachability wiring", () => {
 	it("desktop: tells the native host on an online event while the page's socket is up", async () => {
 		const networkOnline = vi.fn()
 
-		desktop.bridge = { networkOnline }
+		desktop.bridge = { networkOnline, networkOffline: vi.fn() }
 
 		const { socketBridge, socketAuthenticated } = await load()
 
@@ -400,10 +402,46 @@ describe("web reachability wiring", () => {
 		expect(reconnectSocket).not.toHaveBeenCalled()
 	})
 
+	it("feeds the interface state, never the probe's answer, to the page's SDK instances, changes only", async () => {
+		const { onSdkNetworkChange, sdkNetworkIsOnline } = await import("@/lib/sdk/sdkNetwork")
+		const changes: boolean[] = []
+
+		onSdkNetworkChange(online => changes.push(online))
+		health.mockRejectedValue(sdkError("Reqwest"))
+
+		const { onlineManager } = await start()
+
+		// Unreachable, but the interface is up: the SDK stays online.
+		expect(onlineManager.isOnline()).toBe(false)
+		expect(sdkNetworkIsOnline()).toBe(true)
+
+		fire("offline")
+		fire("offline")
+		fire("online")
+
+		expect(changes).toEqual([false, true])
+	})
+
+	it("desktop: tells the native host when the interface goes down", async () => {
+		const networkOffline = vi.fn()
+
+		desktop.bridge = { networkOnline: vi.fn(), networkOffline }
+
+		await start()
+
+		fire("offline")
+
+		expect(networkOffline).toHaveBeenCalledTimes(1)
+
+		fire("online")
+
+		expect(networkOffline).toHaveBeenCalledTimes(1)
+	})
+
 	it("desktop: tells the native host once with the page's socket down", async () => {
 		const networkOnline = vi.fn()
 
-		desktop.bridge = { networkOnline }
+		desktop.bridge = { networkOnline, networkOffline: vi.fn() }
 
 		await start()
 		networkOnline.mockClear()
@@ -417,7 +455,7 @@ describe("web reachability wiring", () => {
 	it("desktop: a return to visible with the page's socket down tells the native host", async () => {
 		const networkOnline = vi.fn()
 
-		desktop.bridge = { networkOnline }
+		desktop.bridge = { networkOnline, networkOffline: vi.fn() }
 
 		await start()
 		networkOnline.mockClear()
@@ -431,7 +469,7 @@ describe("web reachability wiring", () => {
 	it("desktop: tells the native host once on the page's first reachable answer, as a save may have waited since before launch", async () => {
 		const networkOnline = vi.fn()
 
-		desktop.bridge = { networkOnline }
+		desktop.bridge = { networkOnline, networkOffline: vi.fn() }
 
 		const { socketBridge, socketAuthenticated } = await load()
 
@@ -450,7 +488,7 @@ describe("web reachability wiring", () => {
 	it("desktop: tells the native host when the page's socket coming up ends an unreachable answer", async () => {
 		const networkOnline = vi.fn()
 
-		desktop.bridge = { networkOnline }
+		desktop.bridge = { networkOnline, networkOffline: vi.fn() }
 		health.mockRejectedValue(sdkError("Reqwest"))
 
 		const { socketBridge, socketAuthenticated, onlineManager } = await load()

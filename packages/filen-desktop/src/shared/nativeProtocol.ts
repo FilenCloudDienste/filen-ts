@@ -51,6 +51,7 @@ import {
 	markItemVariantValid,
 	OFFLINE_QUERY_MAX
 } from "@filen/shared/desktop"
+import type { TransferRetryState } from "@filen/shared/transferRetry"
 import { DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
 import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
 import { SESSION_BLOB_MAX_LENGTH, TRANSFER_ITEMS_MAX } from "./channels.ts"
@@ -171,8 +172,18 @@ export type NativePair = typeof nativePairSchema.infer
 // chunks by default, the SDK's JsClientConfig.concurrency), so the cap only drops a transfer whose end went unreported.
 export const SYNC_TRANSFERS_KEPT = 16
 
+// Where the SDK holds a transfer on the network (TransferRetryState).
+const retryStateSchema = pinned<TransferRetryState>()(type("'retrying' | 'waitingForNetwork'"))
+
 const transferSchema = pinned<DesktopSyncTransfer>()(
-	type({ relPath: relPathSchema, direction: "'upload' | 'download'", bytes: countSchema, total: countSchema, "+": "reject" })
+	type({
+		relPath: relPathSchema,
+		direction: "'upload' | 'download'",
+		bytes: countSchema,
+		total: countSchema,
+		"retry?": retryStateSchema,
+		"+": "reject"
+	})
 )
 
 const issueCountsSchema = pinned<DesktopSyncIssueCounts>()(
@@ -1102,6 +1113,8 @@ const transferEventSchema = type({
 	id: transferIdSchema,
 	size: countSchema,
 	bytes: countSchema,
+	// Absent while it moves.
+	"retry?": retryStateSchema,
 	"+": "reject"
 }).or({
 	k: "'settled'",
@@ -1206,11 +1219,13 @@ export type NativeCall = { [K in NativeOp]: { t: "call"; id: number; op: K; args
 
 // `overview`: the sync runtime; `mounts`: mounts stats at 1 Hz. `reconnectSocket`: the network may be back, so the
 // client's socket cuts a reconnect backoff short; no reply. `speed`: the user changed the clients' speed, applied live.
+// `network`: whether the device has a network interface, for the SDK's transfers (process-global); no reply.
 export type ToNative =
 	| NativeInit
 	| NativeCall
 	| { t: "subscribe"; overview: boolean; mounts: boolean }
 	| { t: "reconnectSocket" }
+	| { t: "network"; online: boolean }
 	| { t: "speed"; speed: DesktopSpeed }
 	| { t: "notifications"; config: NativeNotificationsConfig }
 	| { t: "notificationsStale" }
@@ -1278,6 +1293,7 @@ export const toNativeSchema = tagged<ToNative>()({
 	call: callSchema.as<NativeCall>(),
 	subscribe: type({ t: "'subscribe'", overview: "boolean", mounts: "boolean", "+": "reject" }),
 	reconnectSocket: type({ t: "'reconnectSocket'", "+": "reject" }),
+	network: type({ t: "'network'", online: "boolean", "+": "reject" }),
 	speed: type({ t: "'speed'", speed: speedSchema, "+": "reject" }),
 	notifications: type({ t: "'notifications'", config: notificationsConfigSchema, "+": "reject" }),
 	notificationsStale: type({ t: "'notificationsStale'", "+": "reject" }),

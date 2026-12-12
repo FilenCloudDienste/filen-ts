@@ -8,7 +8,17 @@ import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import { classifyTransfer, TransferCommitError } from "../native/transferErrors.ts"
-import type { Dir, DirWithPath, File, FileWithPath, JsDirDownloadCallback, ManagedFuture, NonRootItem } from "@filen/sdk-rs"
+import type {
+	Dir,
+	DirWithPath,
+	File,
+	FileWithPath,
+	JsDirDownloadCallback,
+	JsFileDownloadCallback,
+	ManagedFuture,
+	NonRootItem,
+	TransferNetState
+} from "@filen/sdk-rs"
 import { type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
@@ -152,6 +162,49 @@ describe("transfer registry", () => {
 		await round()
 
 		expect(posts).toEqual([{ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 50_000 }] }])
+	})
+
+	it("sends where the SDK holds a transfer on the network with its figures, until bytes move or it resumes", async () => {
+		const { client, registry, posts } = setup()
+
+		registry.start([downloadFile()])
+		await round()
+		posts.length = 0
+
+		const callback = client.last("downloadFileToPath").args[2] as JsFileDownloadCallback
+		const onNetworkState = callback.onNetworkState ?? (() => undefined)
+
+		expect(callback.onNetworkState).toBeTypeOf("function")
+
+		callback.onUpdate(10n)
+		onNetworkState({ tag: "WaitingForNetwork" })
+		await round()
+		expect(posts.at(-1)).toEqual({
+			t: "transfers",
+			events: [{ k: "progress", id: ID, size: 100_000, bytes: 10, retry: "waitingForNetwork" }]
+		})
+
+		// A repeat is no news: nothing to post.
+		posts.length = 0
+		onNetworkState({ tag: "WaitingForNetwork" })
+		await round()
+		expect(posts).toEqual([])
+
+		// Other chunks move while one waits: the state stays until the SDK says it resumed.
+		callback.onUpdate(10n)
+		await round()
+		expect(posts.at(-1)).toEqual({
+			t: "transfers",
+			events: [{ k: "progress", id: ID, size: 100_000, bytes: 20, retry: "waitingForNetwork" }]
+		})
+
+		onNetworkState({ tag: "Retrying", inner: { attempt: 1, nextInMs: 1000n, errorKind: 0 } } as TransferNetState)
+		await round()
+		expect(posts.at(-1)).toMatchObject({ events: [{ k: "progress", bytes: 20, retry: "retrying" }] })
+
+		onNetworkState({ tag: "Resumed" })
+		await round()
+		expect(posts.at(-1)).toEqual({ t: "transfers", events: [{ k: "progress", id: ID, size: 100_000, bytes: 20 }] })
 	})
 
 	it("posts nothing while idle", async () => {

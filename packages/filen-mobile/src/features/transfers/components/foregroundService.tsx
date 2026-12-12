@@ -9,6 +9,7 @@ import foregroundService, {
 import useTransfersStore, { type TransfersStore } from "@/features/transfers/store/useTransfers.store"
 import { useSecureStore } from "@/lib/secureStore"
 import { copyingItemCount } from "@/features/copy/copyRowText"
+import { transfersRetryState } from "@/features/transfers/retryState"
 import useAppStore from "@/stores/useApp.store"
 import { router } from "@/lib/router"
 import { isUnlockedForeground, onUnlockedForegroundChange } from "@/lib/unlockedForeground"
@@ -18,7 +19,8 @@ function snapshotOf(state: TransfersStore): TransferProgressSnapshot {
 		count: state.transfers.length,
 		progress: state.stats.progress,
 		speed: state.stats.speed,
-		copyingItems: copyingItemCount(state.transfers)
+		copyingItems: copyingItemCount(state.transfers),
+		retryState: transfersRetryState(state.transfers)
 	}
 }
 
@@ -70,6 +72,7 @@ function ForegroundService() {
 		let lastProgress = -1
 		let lastSpeed = -1
 		let lastCopyingItems: number | null = null
+		let lastRetryState: TransferProgressSnapshot["retryState"] = null
 		let inFlight: Promise<void> = Promise.resolve()
 		let pendingStart: AbortController | null = null
 
@@ -105,7 +108,7 @@ function ForegroundService() {
 
 		const handle = (state: TransfersStore) => {
 			const snapshot = snapshotOf(state)
-			const { count, progress, speed, copyingItems } = snapshot
+			const { count, progress, speed, copyingItems, retryState } = snapshot
 
 			if (count > 0 && lastCount === 0) {
 				attemptStart(snapshot)
@@ -118,7 +121,11 @@ function ForegroundService() {
 				inFlight = inFlight.then(() => foregroundService.stop()).catch(err => logger.error("transfers-fgs", "Foreground service stop failed", { error: err }))
 			} else if (
 				count > 0 &&
-				(count !== lastCount || progress !== lastProgress || speed !== lastSpeed || copyingItems !== lastCopyingItems)
+				(count !== lastCount ||
+					progress !== lastProgress ||
+					speed !== lastSpeed ||
+					copyingItems !== lastCopyingItems ||
+					retryState !== lastRetryState)
 			) {
 				inFlight = inFlight.then(() => foregroundService.update(snapshot)).catch(err => logger.warn("transfers-fgs", "Foreground service update failed", { error: err }))
 			}
@@ -127,6 +134,7 @@ function ForegroundService() {
 			lastProgress = progress
 			lastSpeed = speed
 			lastCopyingItems = copyingItems
+			lastRetryState = retryState
 		}
 
 		handle(useTransfersStore.getState())

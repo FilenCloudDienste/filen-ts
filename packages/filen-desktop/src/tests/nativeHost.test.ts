@@ -18,6 +18,7 @@ const hoisted = vi.hoisted(() => ({
 	addonFails: false,
 	client: null as unknown,
 	transfersClient: null as unknown,
+	network: (() => undefined) as (online: boolean) => void,
 	open: (() => new Promise(() => undefined)) as () => Promise<unknown>
 }))
 
@@ -30,7 +31,7 @@ vi.mock("../native/addon.ts", async () => {
 				throw new Error("dlopen failed")
 			}
 
-			return { ...fakes.fakeSdk, ...fakes.fakeTransferSdk }
+			return { ...fakes.fakeSdk, ...fakes.fakeTransferSdk, setNetworkOnline: (online: boolean) => hoisted.network(online) }
 		}
 	}
 })
@@ -93,6 +94,7 @@ beforeEach(() => {
 	logged = []
 	offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), "native-host-offline-"))
 	hoisted.addonFails = false
+	hoisted.network = () => undefined
 	hoisted.client = new FakeTransferClient()
 	hoisted.transfersClient = new FakeTransferClient()
 	hoisted.open = () => new Promise(() => undefined)
@@ -220,6 +222,30 @@ describe("native host", () => {
 
 		expect(host.posts).toEqual([])
 		expect(logged).toEqual(["rejected a malformed message"])
+	})
+
+	it("keeps the network state sent before init and applies it once the addon loads, then forwards every one", async () => {
+		const setNetworkOnline = vi.fn()
+
+		hoisted.client = new FakeTransferClient()
+		hoisted.network = setNetworkOnline
+
+		const host = setup()
+
+		host.send({ t: "network", online: false })
+
+		expect(setNetworkOnline).not.toHaveBeenCalled()
+
+		host.send(init())
+		await vi.waitFor(() => {
+			expect(setNetworkOnline.mock.calls).toEqual([[false]])
+		})
+
+		// The SDK may have flipped itself online after a probe: main's word goes through, repeat or not.
+		host.send({ t: "network", online: false })
+		host.send({ t: "network", online: true })
+
+		expect(setNetworkOnline.mock.calls).toEqual([[false], [false], [true]])
 	})
 
 	it("ignores a second init", async () => {

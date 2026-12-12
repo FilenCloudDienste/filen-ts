@@ -191,6 +191,8 @@ export function copyUpdateInput(update: CopyUpdate, events: CopyUpdateEvents<Cop
 		pausing: update.runState === RunState.Pausing,
 		paused: update.runState === RunState.Paused,
 		cancelling: update.runState === RunState.Cancelling,
+		retryState:
+			update.runState === RunState.WaitingForNetwork ? "waitingForNetwork" : update.runState === RunState.Retrying ? "retrying" : null,
 		scan: update.scan,
 		totals: update.totals,
 		counts: update.counts,

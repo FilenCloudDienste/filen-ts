@@ -5,7 +5,8 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
-import { parseAuthority, startConnectProxy, type ConnectProxy } from "../../scripts/ci/e2e/connectProxy.ts"
+import { hostMatches, parseAuthority, startConnectProxy, type ConnectProxy } from "../../scripts/ci/e2e/connectProxy.ts"
+import { grantWindow } from "../../scripts/ci/e2e/driveLock.ts"
 import { nothingSeen } from "../../scripts/ci/e2e/extraPair.ts"
 import { lockScript } from "../../scripts/ci/e2e/fileLock.ts"
 import {
@@ -20,6 +21,7 @@ import {
 	allIdle,
 	firstNewTunnel,
 	listingRetried,
+	outageTiming,
 	proxyLaunch,
 	sdkSocket,
 	startedClean,
@@ -280,6 +282,28 @@ describe("e2e CONNECT proxy", () => {
 		expect(fault.fired).toBe(1)
 	})
 
+	it("matches a fault's host exactly, or by prefix when it ends in a dot", () => {
+		expect(hostMatches("ingest.filen.io", "ingest.filen.io")).toBe(true)
+		expect(hostMatches("ingest.filen-3.net", "ingest.filen.io")).toBe(false)
+		expect(hostMatches("ingest.filen-3.net", "ingest.")).toBe(true)
+		expect(hostMatches("ingest.filen.io", "ingest.")).toBe(true)
+		expect(hostMatches("egest.filen.io", "ingest.")).toBe(false)
+		expect(hostMatches("gateway.filen.io", "egest.")).toBe(false)
+	})
+
+	it("resets every tunnel to a host prefix while armed", async () => {
+		const port = await echoServer()
+		const via = await proxy()
+		const fault = via.arm({ kind: "resetAll", host: "127." })
+		const fresh = await tunnel(via, port)
+		const freshRead = readUntil(fresh, 10)
+
+		fresh.write("0123456789")
+		expect((await freshRead).end).not.toBe("complete")
+		expect(fault.fired).toBe(1)
+		fault.disarm()
+	})
+
 	it("resets every tunnel to the host while armed, open and new, and none once disarmed", async () => {
 		const port = await echoServer()
 		const via = await proxy()
@@ -386,6 +410,16 @@ describe("e2e CONNECT proxy", () => {
 		expect(firstNewTunnel(tunnels, "ingest.filen.io", 1000)).toBe(1200)
 		expect(firstNewTunnel(tunnels, "ingest.filen.io", 1300)).toBeNull()
 		expect(firstNewTunnel(tunnels, "egest.filen.io", 0)).toBeNull()
+		// sdk-rs's retries rotate among the ingest hosts: any of them starts it.
+		expect(firstNewTunnel([...tunnels, { host: "ingest.filen-2.net", openedAt: 1100 }], "ingest.", 1000)).toBe(1100)
+	})
+
+	it("times F6's upload from the lift: the longest retry pause plus a minute, or a minute from a later drive-write", () => {
+		const lifted = 1_000_000
+		const timing = outageTiming(lifted)
+
+		expect(grantWindow("", timing)).toEqual({ end: lifted + 90_000, grant: null, waiting: false })
+		expect(timing.windowMs).toBe(60_000)
 	})
 
 	it("lets P14's first edit wait for every pair's first pass of the launch", () => {

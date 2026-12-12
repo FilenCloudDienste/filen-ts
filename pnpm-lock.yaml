@@ -178,7 +178,7 @@ packageExtensionsChecksum: sha256-WvolJfSGQJYPVAY/Wpe3uAn8qrVKdv44J+fDoGbIHAw=
 patchedDependencies:
   '@blazejkustra/react-native-alert@1.1.1': e949eaee37f063c5208ac3caae1ef519d37b4692d7592ac914c2fd26b5cfbae4
   '@expo/dom-webview@58.0.2': 174f9b0c4f5122b5bf78771e236f2a48ae6a7349dd700b726c3a9e775c411921
-  '@filen/sdk-rs@0.5.47': 8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e
+  '@filen/sdk-rs@0.5.50': 8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e
   '@react-native-menu/menu@2.3.6': 0282158c96727cda431801160d7e90bca604e750b9cbdba193e5feb5cb295469
   '@shopify/flash-list@2.3.3': 4b848b6ef2a088880fae7be52cdccf3b4eedaa31e193e609b471c4e2397bf815
   '@wllama/wllama@3.8.1': bac6c3dcc6089774f199f36f59a0579762a384be2acd80b97b9633c032a67737
@@ -296,8 +296,8 @@ importers:
         specifier: workspace:*
         version: link:../filen-releases
       '@filen/sdk-rs':
-        specifier: 0.5.47
-        version: 0.5.47(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
+        specifier: 0.5.50
+        version: 0.5.50(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
       '@filen/shared':
         specifier: workspace:*
         version: link:../filen-shared
@@ -404,8 +404,8 @@ importers:
         specifier: ^15.1.1
         version: 15.1.1(expo-font@58.0.12(expo@58.1.0)(react-native@0.88.1(@babel/core@7.29.16(supports-color@8.1.1))(@react-native/metro-config@0.88.1(@babel/core@7.29.16(supports-color@8.1.1))(supports-color@8.1.1))(@types/react@19.3.3)(react@19.3.0)(supports-color@8.1.1))(react@19.3.0))(react-native@0.88.1(@babel/core@7.29.16(supports-color@8.1.1))(@react-native/metro-config@0.88.1(@babel/core@7.29.16(supports-color@8.1.1))(supports-color@8.1.1))(@types/react@19.3.3)(react@19.3.0)(supports-color@8.1.1))(react@19.3.0)
       '@filen/sdk-rs':
-        specifier: 0.5.47
-        version: 0.5.47(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
+        specifier: 0.5.50
+        version: 0.5.50(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
       '@filen/shared':
         specifier: workspace:*
         version: link:../filen-shared
@@ -1203,8 +1203,8 @@ importers:
         specifier: workspace:*
         version: link:../filen-office
       '@filen/sdk-rs':
-        specifier: 0.5.47
-        version: 0.5.47(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
+        specifier: 0.5.50
+        version: 0.5.50(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)
       '@filen/shared':
         specifier: workspace:*
         version: link:../filen-shared
@@ -2957,46 +2957,46 @@ packages:
     resolution: {integrity: sha512-EbxYllZ7/ozONVZd425cm4XnolfW+AmSFT5aP7Jdno6oc3WrYQcHz2CO20z/2rwWwYgztmV2PXvYH+BQ8YFjqg==}
     hasBin: true
 
-  '@filen/sdk-rs-darwin-arm64@0.5.47':
-    resolution: {integrity: sha512-8kxXw0DhgIAVb3kxbY40US6q18FsIg0FKoBSc1lnS0wD/QbeWmDhGvca4NNBatWxDnu/Cm+JNZDVq4NIC0UcwA==}
+  '@filen/sdk-rs-darwin-arm64@0.5.50':
+    resolution: {integrity: sha512-hweanNIfTjK4ZiqWPvubDp200LGDo3Z5lkYwGai/++MHS/QqUYA0+Y7ocT3E0/NSq7b8x7UCbAgWT2LH8CTEkg==}
     engines: {node: '>=23'}
     cpu: [arm64]
     os: [darwin]
 
-  '@filen/sdk-rs-darwin-x64@0.5.47':
-    resolution: {integrity: sha512-IerRmz8icQuKSl9lRD7afDJaDzTwdhaplZzClF0ukvnu2lzeohglxyNzz4NARrd9lhXXrASBFkpdRD1FIO51jQ==}
+  '@filen/sdk-rs-darwin-x64@0.5.50':
+    resolution: {integrity: sha512-4qHfJoIKmdRHfTjeU8Y8xtPdGg2RIlA3v03c55bhticpQs0CCvY5O1UblMBgOtNt1MeOwCfUOsFeFHjVC6VJww==}
     engines: {node: '>=23'}
     cpu: [x64]
     os: [darwin]
 
-  '@filen/sdk-rs-linux-arm64-gnu@0.5.47':
-    resolution: {integrity: sha512-GtKkKMteRRuPBFcpAXZVLjlETwZspqmOsRC6ATAh4gnUmy9ZDtV0w0qAs+lEXzjifkekHXsBwRwPo/5/lknPbA==}
+  '@filen/sdk-rs-linux-arm64-gnu@0.5.50':
+    resolution: {integrity: sha512-i3TzhoCJ/3KJRZLWpoz0AIycJJ1G0Eg5Xnj7IvYSzvVGtFyJrbz7M/Odda2YO4DQPkG087iWfwtih++YqB4j1g==}
     engines: {node: '>=23'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@filen/sdk-rs-linux-x64-gnu@0.5.47':
-    resolution: {integrity: sha512-SBg24VU503ZPE9xaGX6fKUWTmE2jFsWWsSJK2fadRjkxpTMn1CmofGhZtlDzSiy88IwP5ScmuvNDQMFNx+3vLQ==}
+  '@filen/sdk-rs-linux-x64-gnu@0.5.50':
+    resolution: {integrity: sha512-tK8b5WlSok0QWIkwAYj5Goag5XfNpKfNUMxf1i4xJ9wuXYSJ62RKAPjI3ziGFV/vBNN/lrjpB7wfBBktp71EnA==}
     engines: {node: '>=23'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@filen/sdk-rs-win32-arm64-msvc@0.5.47':
-    resolution: {integrity: sha512-HGDh9CUdR/ySbTHqZJyFr0oX2FeTSPZEDlsfp8/1drUqdg0cQ/iEylBfhCTCKKT/LsztP6zFqP8RpGKd/AXUCg==}
+  '@filen/sdk-rs-win32-arm64-msvc@0.5.50':
+    resolution: {integrity: sha512-bBwBwe/KhlTbE6n47ju/t3IgHfbgpncmgjm4JtQ0fwv+mxlaqcHjQoj35PAAyhZdXnt8o9qsSz7PmLovekWUVA==}
     engines: {node: '>=23'}
     cpu: [arm64]
     os: [win32]
 
-  '@filen/sdk-rs-win32-x64-msvc@0.5.47':
-    resolution: {integrity: sha512-3nDmmYPALuEz4fycIHeGQ0fkscKLd3gt3m5zkz1XZFLNKDoNrdhj1NKL6t+J2Key5y5dhIN/Ko47rpJXbM+pEg==}
+  '@filen/sdk-rs-win32-x64-msvc@0.5.50':
+    resolution: {integrity: sha512-v2MqJYc43pJdYX9IWqTFTdhgTDE+ljGHY3YEFkyc5MSq1Fjo1eWmbj42CuWn5mAEwVFqY+VfBfcARjGvOGboWQ==}
     engines: {node: '>=23'}
     cpu: [x64]
     os: [win32]
 
-  '@filen/sdk-rs@0.5.47':
-    resolution: {integrity: sha512-/afvdaFWDwwLxOt/LrB7owGLKnPoxOPnhKT8TT1FoJUlWV9TgLESjhJzzssiyKuHx2BrHIYzE5R/pvhjtJ/89w==}
+  '@filen/sdk-rs@0.5.50':
+    resolution: {integrity: sha512-b56D3wY3jQwFZDy3kDBxqqEvTSHlcoMPwzmWmCVbpZgfNLTC6i80LDkonDDHlLMuimuhngPIbkGp0rcacru7EA==}
     engines: {node: '>=23'}
 
   '@floating-ui/core@1.8.0':
@@ -13560,34 +13560,34 @@ snapshots:
       chalk: 4.1.2
       js-yaml: 4.3.2
 
-  '@filen/sdk-rs-darwin-arm64@0.5.47':
+  '@filen/sdk-rs-darwin-arm64@0.5.50':
     optional: true
 
-  '@filen/sdk-rs-darwin-x64@0.5.47':
+  '@filen/sdk-rs-darwin-x64@0.5.50':
     optional: true
 
-  '@filen/sdk-rs-linux-arm64-gnu@0.5.47':
+  '@filen/sdk-rs-linux-arm64-gnu@0.5.50':
     optional: true
 
-  '@filen/sdk-rs-linux-x64-gnu@0.5.47':
+  '@filen/sdk-rs-linux-x64-gnu@0.5.50':
     optional: true
 
-  '@filen/sdk-rs-win32-arm64-msvc@0.5.47':
+  '@filen/sdk-rs-win32-arm64-msvc@0.5.50':
     optional: true
 
-  '@filen/sdk-rs-win32-x64-msvc@0.5.47':
+  '@filen/sdk-rs-win32-x64-msvc@0.5.50':
     optional: true
 
-  '@filen/sdk-rs@0.5.47(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)':
+  '@filen/sdk-rs@0.5.50(patch_hash=8eca943c7af42b13271f9663a30cedb769f5ee87fba8b1a7b767b6a4bbdbff4e)':
     dependencies:
       uniffi-bindgen-react-native: https://codeload.github.com/Enduriel/uniffi-bindgen-react-native/tar.gz/e0282ad3eb972eaea74225dcc06247b7a67204dd
     optionalDependencies:
-      '@filen/sdk-rs-darwin-arm64': 0.5.47
-      '@filen/sdk-rs-darwin-x64': 0.5.47
-      '@filen/sdk-rs-linux-arm64-gnu': 0.5.47
-      '@filen/sdk-rs-linux-x64-gnu': 0.5.47
-      '@filen/sdk-rs-win32-arm64-msvc': 0.5.47
-      '@filen/sdk-rs-win32-x64-msvc': 0.5.47
+      '@filen/sdk-rs-darwin-arm64': 0.5.50
+      '@filen/sdk-rs-darwin-x64': 0.5.50
+      '@filen/sdk-rs-linux-arm64-gnu': 0.5.50
+      '@filen/sdk-rs-linux-x64-gnu': 0.5.50
+      '@filen/sdk-rs-win32-arm64-msvc': 0.5.50
+      '@filen/sdk-rs-win32-x64-msvc': 0.5.50
 
   '@floating-ui/core@1.8.0':
     dependencies:

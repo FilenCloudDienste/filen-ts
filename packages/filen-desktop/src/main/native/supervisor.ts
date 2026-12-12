@@ -146,6 +146,9 @@ export interface NativeSupervisor {
 	// The network may be back (a wake from sleep, the page going online): a running host's socket cuts a reconnect
 	// backoff short. Never starts a host.
 	reconnectSocket(): void
+	// Whether the device has a network interface (the page's, or net.isOnline() with no window): a running host's
+	// transfers wait for it instead of spending their retries, a later start is told when offline. Never starts a host.
+	setNetworkOnline(online: boolean): void
 	// The user changed the clients' speed: a running host applies it at once, a later start is built with it. Never
 	// starts a host.
 	setSpeed(speed: DesktopSpeed): void
@@ -228,6 +231,8 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let latestSpeed: DesktopSpeed | null = null
 	// The last notifications config set; none sent while null.
 	let notifications: NativeNotificationsConfig | null = null
+	// The last network state set; the host starts online.
+	let networkOnline = true
 	const readyWaiters = new Set<(ready: boolean) => void>()
 
 	function setState(next: DesktopSyncHostState): void {
@@ -501,6 +506,10 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		if (notifications !== null) {
 			send(child, { t: "notifications", config: notifications })
 		}
+
+		if (!networkOnline) {
+			send(child, { t: "network", online: false })
+		}
 	}
 
 	function pipeLines(stream: NodeJS.ReadableStream | null, write: (message: string) => void): void {
@@ -773,6 +782,17 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 		reconnectSocket: () => {
 			if (current?.ready === true && !current.revoked) {
 				send(current, { t: "reconnectSocket" })
+			}
+		},
+		setNetworkOnline: online => {
+			if (online === networkOnline) {
+				return
+			}
+
+			networkOnline = online
+
+			if (current !== null) {
+				send(current, { t: "network", online })
 			}
 		},
 		setSpeed: speed => {

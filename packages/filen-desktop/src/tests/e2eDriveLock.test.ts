@@ -27,7 +27,6 @@ import {
 	outputSince,
 	passFailedAt,
 	releaseStopped,
-	residualBackoff,
 	textLockLog
 } from "../../scripts/ci/e2e/driveLock.ts"
 import { hostWindow } from "../../scripts/ci/e2e/awaitCloud.ts"
@@ -225,9 +224,6 @@ describe("e2e drive-write in N's log", () => {
 		'native: 2026-11-03T12:49:13.886735Z  WARN acquire_lock{resource="drive-write"}: filen_sdk_rs::sync::lock: Attempt 7/60: lock request for resource drive-write failed, retrying in 2s: Error of kind Reqwest'
 	const running = (at: string, ms: number) =>
 		`native: ${at}  WARN filen_sdk_rs::obs: operation still running op_target=filen_sdk_rs::sync::lock op_name="acquire_lock" op_fields= elapsed_ms=${String(ms)}`
-	const backoff = (at: string, s: number) =>
-		`native: ${at}  WARN filen_sdk_rs::sync_engine::watch: sync pair 2: 3 consecutive failure(s); waiting ${String(s)}s before the next pass`
-
 	const poll = (at: string, id: number) =>
 		`native: ${at}  INFO http_request{endpoint=v3/user/lock request_id=${String(id)}}: filen_sdk_rs::auth::http::logging: close time.busy=139µs time.idle=103ms`
 	const pollFailed = (at: string, id: number) =>
@@ -424,21 +420,6 @@ describe("e2e drive-write in N's log", () => {
 		expect(
 			driveWriteWaiting([running("2026-12-01T09:10:05.768090Z", 44_067), grant("2026-12-01T09:11:18.728674Z", "117s")].join("\n"))
 		).toBe(false)
-	})
-
-	it("takes what the last pass backoff before a moment still had to run, within a cap", () => {
-		const at = Date.parse("2026-11-03T12:57:12.000Z")
-		const output = [backoff("2026-11-03T12:56:59.000000Z", 8), backoff("2026-11-03T12:57:03.497000Z", 16)].join("\n")
-
-		expect(residualBackoff(output, "2", at, 60_000)).toBe(7497)
-		expect(residualBackoff(output, "2", at, 5000)).toBe(5000)
-		// Another pair's backoff is not this one's.
-		expect(residualBackoff(output, "1", at, 60_000)).toBe(0)
-		expect(residualBackoff(output, "12", at, 60_000)).toBe(0)
-		// Logged after the moment: not yet a backoff then.
-		expect(residualBackoff(backoff("2026-11-03T12:57:13.000000Z", 32), "2", at, 60_000)).toBe(0)
-		expect(residualBackoff(backoff("2026-11-03T12:50:00.000000Z", 32), "2", at, 60_000)).toBe(0)
-		expect(residualBackoff("", "2", at, 60_000)).toBe(0)
 	})
 
 	it("finds a pair's first failed pass logged within a window", () => {

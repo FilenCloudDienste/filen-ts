@@ -22,6 +22,11 @@ const { mocks, callOrder, capturedNetInfoListeners, capturedChangeHandlers } = v
 			refresh: vi.fn(async () => ({ isConnected: true, type: "wifi" }) as object),
 			setEventListener: vi.fn(),
 			setOnline: vi.fn(),
+			startSdkNetworkFeed: vi.fn(() => {
+				callOrder.push("startSdkNetworkFeed")
+
+				return unsubscribe
+			}),
 			unsubscribe,
 			reachability: {
 				setInterface: vi.fn(),
@@ -72,6 +77,7 @@ vi.mock("react-native", () => ({
 }))
 
 vi.mock("@/lib/reachability", () => ({ default: mocks.reachability }))
+vi.mock("@/lib/sdkNetwork", () => ({ startSdkNetworkFeed: mocks.startSdkNetworkFeed }))
 
 import "@/queries/onlineStatus"
 
@@ -79,7 +85,8 @@ import "@/queries/onlineStatus"
 const initCalls = {
 	configure: [...mocks.configure.mock.calls] as unknown[][],
 	setEventListener: [...mocks.setEventListener.mock.calls] as unknown[][],
-	start: mocks.reachability.start.mock.calls.length
+	start: mocks.reachability.start.mock.calls.length,
+	sdkNetworkFeed: [...mocks.startSdkNetworkFeed.mock.calls] as unknown[][]
 }
 
 function emitAppState(nextState: string): void {
@@ -109,6 +116,13 @@ describe("onlineStatus NetInfo configuration", () => {
 		expect(configureIndex).not.toBe(-1)
 		expect(subscribeIndex).not.toBe(-1)
 		expect(configureIndex).toBeLessThan(subscribeIndex)
+	})
+})
+
+describe("onlineStatus SDK network feed", () => {
+	it("feeds the SDK from reachability's interface state, before the first NetInfo report", () => {
+		expect(initCalls.sdkNetworkFeed).toEqual([[mocks.reachability]])
+		expect(callOrder.indexOf("startSdkNetworkFeed")).toBeLessThan(callOrder.indexOf("addEventListener"))
 	})
 })
 

@@ -472,6 +472,59 @@ describe("a watched service-worker download", () => {
 		expect(settled).toBe(true)
 	})
 
+	it("puts the worker's retry state on the row, changes only, cleared when the worker drops it", async () => {
+		let report: (status: SwDownloadStatus) => void = () => undefined
+		const sw = fakeServiceWorker(
+			() => ({ ok: true }),
+			send => {
+				report = send
+			}
+		)
+		stubWindow()
+		stubServiceWorkerReady(sw)
+
+		const { triggerSwDownload } = await freshModule()
+		const { useTransfersStore } = await import("@/features/transfers/store/useTransfersStore")
+		const row = () => useTransfersStore.getState().transfers.find(transfer => transfer.id === "transfer-1")
+
+		useTransfersStore.setState({ transfers: [], speedSamples: [], rowSpeedSamples: {} })
+		useTransfersStore.getState().add({
+			id: "transfer-1",
+			direction: "download",
+			name: "report.pdf",
+			size: 1_024,
+			bytesTransferred: 0,
+			status: "downloading",
+			parentUuid: null,
+			startedAt: 0
+		})
+
+		const running = triggerSwDownload(testFile(), save, "transfer-1", bytes => {
+			useTransfersStore.getState().setProgress("transfer-1", bytes)
+		})
+
+		await vi.waitFor(() => {
+			expect(sw.watches).toEqual(["abc-123"])
+		})
+		report({ type: "progress", bytes: 512, total: 1_024, retry: "waitingForNetwork" })
+
+		expect(row()).toMatchObject({ bytesTransferred: 512, retryState: "waitingForNetwork" })
+
+		const before = useTransfersStore.getState().transfers
+
+		// A heartbeat repeating it writes nothing.
+		report({ type: "progress", bytes: 512, total: 1_024, retry: "waitingForNetwork" })
+
+		expect(useTransfersStore.getState().transfers).toBe(before)
+
+		report({ type: "progress", bytes: 600, total: 1_024 })
+
+		expect(row()?.retryState).toBeUndefined()
+
+		report({ type: "done" })
+		await running
+	})
+
 	it("rejects with the worker's own error, kind and label intact", async () => {
 		const error = { species: "sdk" as const, kind: "Io", message: "chunk failed", label: "Network error" }
 		const sw = fakeServiceWorker(

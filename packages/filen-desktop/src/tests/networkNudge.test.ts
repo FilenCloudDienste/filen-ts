@@ -14,7 +14,7 @@ describe("createNetworkNudge", () => {
 		const online = [false, false, true, true, false, true]
 		const isOnline = vi.fn(() => online.shift() ?? true)
 		const nudge = vi.fn()
-		const watch = createNetworkNudge({ isOnline, nudge })
+		const watch = createNetworkNudge({ isOnline, nudge, setOnline: vi.fn() })
 
 		// Baseline: offline, no nudge for it.
 		watch.setWatching(true)
@@ -38,7 +38,7 @@ describe("createNetworkNudge", () => {
 		const online = [false, true, true]
 		const isOnline = vi.fn(() => online.shift() ?? true)
 		const nudge = vi.fn()
-		const watch = createNetworkNudge({ isOnline, nudge })
+		const watch = createNetworkNudge({ isOnline, nudge, setOnline: vi.fn() })
 
 		watch.setWatching(true)
 		watch.setWatching(false)
@@ -50,7 +50,7 @@ describe("createNetworkNudge", () => {
 
 	it("a resume nudges now and once more after the repeat delay", () => {
 		const nudge = vi.fn()
-		const watch = createNetworkNudge({ isOnline: () => true, nudge })
+		const watch = createNetworkNudge({ isOnline: () => true, nudge, setOnline: vi.fn() })
 
 		watch.resumed()
 		expect(nudge).toHaveBeenCalledTimes(1)
@@ -62,7 +62,7 @@ describe("createNetworkNudge", () => {
 
 	it("a second resume replaces the pending repeat", () => {
 		const nudge = vi.fn()
-		const watch = createNetworkNudge({ isOnline: () => true, nudge })
+		const watch = createNetworkNudge({ isOnline: () => true, nudge, setOnline: vi.fn() })
 
 		watch.resumed()
 		vi.advanceTimersByTime(5000)
@@ -77,7 +77,7 @@ describe("createNetworkNudge", () => {
 	it("stop ends the poll and the pending repeat for good", () => {
 		const isOnline = vi.fn(() => false)
 		const nudge = vi.fn()
-		const watch = createNetworkNudge({ isOnline, nudge })
+		const watch = createNetworkNudge({ isOnline, nudge, setOnline: vi.fn() })
 
 		watch.setWatching(true)
 		watch.resumed()
@@ -95,11 +95,25 @@ describe("createNetworkNudge", () => {
 
 	it("watching twice keeps one poll", () => {
 		const isOnline = vi.fn(() => true)
-		const watch = createNetworkNudge({ isOnline, nudge: vi.fn() })
+		const watch = createNetworkNudge({ isOnline, nudge: vi.fn(), setOnline: vi.fn() })
 
 		watch.setWatching(true)
 		watch.setWatching(true)
 		vi.advanceTimersByTime(NET_POLL_MS)
 		expect(isOnline).toHaveBeenCalledTimes(2)
+	})
+
+	it("tells setOnline the baseline and each flip, never a repeat", () => {
+		const online = [false, false, true, true, false]
+		const isOnline = vi.fn(() => online.shift() ?? false)
+		const setOnline = vi.fn()
+		const watch = createNetworkNudge({ isOnline, nudge: vi.fn(), setOnline })
+
+		watch.setWatching(true)
+		expect(setOnline.mock.calls).toEqual([[false]])
+
+		vi.advanceTimersByTime(NET_POLL_MS * 4)
+		expect(setOnline.mock.calls).toEqual([[false], [true], [false]])
+		watch.stop()
 	})
 })

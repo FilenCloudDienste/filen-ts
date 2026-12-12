@@ -4,7 +4,7 @@ import { ClockIcon, DownloadIcon, FolderSyncIcon, HardDriveIcon, UploadIcon } fr
 import { clampedRatio } from "@filen/shared"
 import type { ExternalTransferRow, ExternalTransferSource } from "@/features/transfers/lib/externalTransfers.logic"
 import { ProgressGlyph, TRANSFER_ROW_CLASS } from "@/features/transfers/components/transferRow"
-import { activeStatusLabelKey, steadyEtaSeconds } from "@/features/transfers/components/transferRow.logic"
+import { activeStatusLabelKey, retryStatusLabelKey, steadyEtaSeconds } from "@/features/transfers/components/transferRow.logic"
 import { useRunningDetails } from "@/features/transfers/hooks/useTransferFigures"
 import { orderAttributes } from "@/features/transfers/hooks/useGroupMoves"
 import type { TransferGroup } from "@/features/transfers/lib/order"
@@ -119,8 +119,8 @@ export function ExternalTransferRowView({ row, group }: { row: ExternalTransferR
 			<ProgressGlyph
 				label={name}
 				progress={percent}
-				valueText={t(activeStatusLabelKey(row.direction))}
-				stalled={false}
+				valueText={t(activeStatusLabelKey(row.direction, false, false, row.retry))}
+				stalled={row.retry !== null}
 				icon={
 					<FileTypeIcon
 						iconKey={fileIconKey(name)}
@@ -128,7 +128,7 @@ export function ExternalTransferRowView({ row, group }: { row: ExternalTransferR
 					/>
 				}
 				badge={<DirectionIcon />}
-				badgeClassName="bg-primary text-primary-foreground"
+				badgeClassName={row.retry === null ? "bg-primary text-primary-foreground" : "bg-muted-foreground text-background"}
 			/>
 			<div className="min-w-0 flex-1">
 				<p
@@ -138,6 +138,7 @@ export function ExternalTransferRowView({ row, group }: { row: ExternalTransferR
 					{name}
 				</p>
 				<p className="truncate text-xs text-muted-foreground tabular-nums">
+					{row.retry === null ? null : `${t(retryStatusLabelKey(row.retry))} · `}
 					{
 						runningDetails({
 							transferred: row.bytes,

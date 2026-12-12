@@ -17,6 +17,7 @@ export const CHANNELS = {
 	windowState: "window:state",
 	showWindow: "window:show",
 	networkOnline: "app:network-online",
+	networkOffline: "app:network-offline",
 	sessionGet: "session:get",
 	sessionSet: "session:set",
 	sessionClear: "session:clear",

@@ -1,4 +1,4 @@
-import type { SyncRefusal } from "@filen/sdk-rs"
+import type { SyncFailure, SyncRefusal } from "@filen/sdk-rs"
 import type { DesktopSyncErrorCode } from "@filen/shared/desktop"
 import { type NativeError, TEXT_MAX } from "../shared/nativeProtocol.ts"
 import type { NativeSdk } from "./addon.ts"
@@ -6,6 +6,49 @@ import type { NativeSdk } from "./addon.ts"
 // An engine message or path past the protocol's text limit would fail main's validation and restart the host.
 export function clip(text: string): string {
 	return text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text
+}
+
+// An error the engine words itself (filen-rs FailureLine: a halt, a scan or rules error, the store's failures) reads
+// as its words alone, which only its debug text tells apart: its Display adds the "Error of kind" wrapper.
+// Temporary: replace the debug-text match once the SDK exposes whether a failure is worded as a typed field.
+const WORDED =
+	/^FilenSdkError \{ kind: \w+, inner: Some\((?:Scan|Rules|NotRecorded|MismatchesNotForgotten|FailuresNotForgotten|Halted|RecordNotWritten|UnreadPlan)\b/u
+
+type FailureError = SyncFailure["error"]
+
+// Its words, for an error the engine words itself; null for any other.
+function wordedLine(error: FailureError): string | null {
+	return WORDED.test(error.toDebugString()) ? (error.innerMessage() ?? error.toString()) : null
+}
+
+// An action's failure as its ActionFailed event said it before failures were typed: the error's own text, its path
+// shown apart.
+export function actionFailureText(failure: Pick<SyncFailure, "error">): string {
+	return clip(wordedLine(failure.error) ?? failure.error.toString())
+}
+
+// A pass's failure as one line, the text the pair showed before failures were typed (the SDK's SyncFailure Display).
+export function failureText(sdk: Pick<NativeSdk, "SyncFailureStep">, failure: Pick<SyncFailure, "relPath" | "step" | "error">): string {
+	const worded = wordedLine(failure.error)
+
+	if (worded !== null) {
+		return clip(worded)
+	}
+
+	const error = failure.error.toString()
+
+	switch (failure.step) {
+		case sdk.SyncFailureStep.DriveLock:
+			return clip(`failed to acquire the drive lock: ${error}`)
+		case sdk.SyncFailureStep.RecordOutcome:
+			return clip(`recording this pass's path outcomes: ${error}`)
+		case sdk.SyncFailureStep.UntrackIgnored:
+			return clip(`untracking ignored paths: ${error}`)
+		case sdk.SyncFailureStep.Restore:
+			return clip(`the held deletions were not restored, since ${error}; they stay held`)
+		default:
+			return clip(failure.relPath === "" ? error : `${failure.relPath}: ${error}`)
+	}
 }
 
 // A path the engine reports, which main refuses with a NUL in it: a remote name may hold one, so it is shown as U+FFFD.

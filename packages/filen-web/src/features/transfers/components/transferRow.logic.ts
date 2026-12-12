@@ -6,7 +6,7 @@ import {
 	type TransferDirection
 } from "@/features/transfers/store/useTransfersStore"
 import { fileIconKey, type FileIconKey } from "@/features/drive/lib/icon.logic"
-import { clampedRatio, type DriveJobKind } from "@filen/shared"
+import { clampedRatio, type DriveJobKind, type TransferRetryState } from "@filen/shared"
 
 // Per-row value fed straight into <Progress value={...}> (Base UI's 0-max range, max defaults to
 // 100 — see ui/progress.tsx), scaled 0-100 same as useTransfersAggregate's own percent.
@@ -34,6 +34,8 @@ export type TransfersActiveKey =
 	| "transfersStatusExtracting"
 	| "transfersStatusPaused"
 	| "transfersStatusWaitingForSlot"
+	| "transfersStatusRetrying"
+	| "transfersStatusWaitingForNetwork"
 
 export type TransfersFinishedKey =
 	| "transfersStatusUploaded"
@@ -47,14 +49,24 @@ export type TransfersFinishedKey =
 // An active row's status word, direction-aware. `paused` overrides direction: a suspended-in-place
 // transfer (see Transfer["paused"]) isn't currently moving bytes, so it gets its own label instead of
 // claiming to still be uploading/downloading (mirrors mobile's swap to a pause glyph in place of the
-// live percentage). `waiting` is an archive job queued behind the page's one archive slot.
-export function activeStatusLabelKey(direction: TransferDirection, paused = false, waiting = false): TransfersActiveKey {
+// live percentage). `waiting` is an archive job queued behind the page's one archive slot. `retry`: where the SDK holds
+// it on the network.
+export function activeStatusLabelKey(
+	direction: TransferDirection,
+	paused = false,
+	waiting = false,
+	retry: TransferRetryState | null = null
+): TransfersActiveKey {
 	if (paused) {
 		return "transfersStatusPaused"
 	}
 
 	if (waiting) {
 		return "transfersStatusWaitingForSlot"
+	}
+
+	if (retry !== null) {
+		return retryStatusLabelKey(retry)
 	}
 
 	switch (direction) {
@@ -69,6 +81,11 @@ export function activeStatusLabelKey(direction: TransferDirection, paused = fals
 		case "extract":
 			return "transfersStatusExtracting"
 	}
+}
+
+// What leads a held transfer's running figures.
+export function retryStatusLabelKey(retry: TransferRetryState): "transfersStatusRetrying" | "transfersStatusWaitingForNetwork" {
+	return retry === "waitingForNetwork" ? "transfersStatusWaitingForNetwork" : "transfersStatusRetrying"
 }
 
 // A finished row's status word: what happened, in the transfer's own direction. A job that finished

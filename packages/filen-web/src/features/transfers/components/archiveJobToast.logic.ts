@@ -3,6 +3,7 @@ import { isExtractTrashPending, type CompressJob, type ExtractJob } from "@/feat
 import { RESULT_TOAST_MS, RESULT_TOAST_WITH_PROBLEMS_MS } from "@/lib/toastDurations"
 import { type ErrorDTO } from "@/lib/sdk/errors"
 import type { NamespaceKey } from "@/lib/i18n"
+import { retryStatusLabelKey } from "@/features/transfers/components/transferRow.logic"
 
 // Pure reads of a compress or extract job for its progress card, the copy card's siblings
 // (copyJobToast.logic.ts), so what the card says is testable without rendering.
@@ -74,6 +75,8 @@ export type ArchiveJobStatusKey =
 	| "transfersStatusDone"
 	| "transfersStatusPaused"
 	| "transfersStatusWaitingForSlot"
+	| "transfersStatusRetrying"
+	| "transfersStatusWaitingForNetwork"
 	| "transfersCopyPhaseCancelling"
 	| "transfersCopyPhasePausing"
 	| "transfersCopyPhaseScanning"
@@ -129,6 +132,10 @@ function runStateStatus(job: ArchiveJob): ArchiveJobKeyStatus | undefined {
 
 	if (job.pausing) {
 		return { kind: "key", key: "transfersCopyPhasePausing" }
+	}
+
+	if (job.retryState !== null) {
+		return { kind: "key", key: retryStatusLabelKey(job.retryState) }
 	}
 
 	return job.phase === "waitingForWorker" ? { kind: "key", key: "transfersStatusWaitingForSlot" } : undefined

@@ -672,6 +672,42 @@ describe("createNativeSupervisor", () => {
 		expect(last().sent.at(-1)).toEqual({ t: "notificationsStale" })
 	})
 
+	it("sends the network state to a running host on change only", async () => {
+		const { supervisor, last } = harness()
+		const network = () => last().sent.filter(message => message.t === "network")
+
+		// Online is what the host starts with: a start sends nothing for it.
+		supervisor.ensure("launch")
+		await settle()
+		expect(network()).toEqual([])
+
+		supervisor.setNetworkOnline(false)
+		supervisor.setNetworkOnline(false)
+		supervisor.setNetworkOnline(true)
+		expect(network()).toEqual([
+			{ t: "network", online: false },
+			{ t: "network", online: true }
+		])
+	})
+
+	it("starts a host offline right after its init when the network went before the start", async () => {
+		const { supervisor, forks, deps, last } = harness()
+
+		deps.demand.mockResolvedValue(false)
+		supervisor.setNetworkOnline(false)
+		await settle()
+		expect(forks).toHaveLength(0)
+
+		deps.demand.mockResolvedValue(true)
+		supervisor.ensure("launch")
+		await settle()
+
+		const sent = last().sent.map(message => message.t)
+
+		expect(sent[0]).toBe("init")
+		expect(last().sent.filter(message => message.t === "network")).toEqual([{ t: "network", online: false }])
+	})
+
 	it("passes the host's notifications on", async () => {
 		const { supervisor, deps, last } = harness()
 		const notification = { t: "notification", target: { kind: "chat", chat: "c" }, title: "Peer", body: "hi" } as const

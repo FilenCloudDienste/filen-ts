@@ -216,7 +216,7 @@ describe("uploadFileFromPort as a transfer", () => {
 
 		await expect(upload).resolves.toEqual({ uuid: "made" })
 		expect(paused).toBe(true)
-		expect(sink).toHaveBeenLastCalledWith({ "export-1": 2 * 1024 * 1024 })
+		expect(sink).toHaveBeenLastCalledWith({ "export-1": 2 * 1024 * 1024 }, {})
 	})
 
 	it("is cancelled by cancelTransfer: the managed future aborts and the upload rejects", async () => {

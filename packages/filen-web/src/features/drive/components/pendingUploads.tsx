@@ -6,7 +6,7 @@ import { ArrowUpIcon, FilesIcon, XIcon } from "lucide-react"
 import { cn, formatBytesFixed, isWaitingForArchiveSlot } from "@filen/shared"
 import { isDriveJobDirection, transferById, useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
-import { activeStatusLabelKey, transferProgress } from "@/features/transfers/components/transferRow.logic"
+import { activeStatusLabelKey, retryStatusLabelKey, transferProgress } from "@/features/transfers/components/transferRow.logic"
 import { TransferIcon } from "@/features/transfers/components/transferIcon"
 import { useRunningDetails, useTransferRate, type RunningDetails } from "@/features/transfers/hooks/useTransferFigures"
 import { orderAttributes, useGroupMoves } from "@/features/transfers/hooks/useGroupMoves"
@@ -320,6 +320,13 @@ function PendingTransferCell({
 			etaSeconds: rate?.etaSeconds ?? null,
 			bytesPerSecond: rate?.bytesPerSecond ?? null
 		})
+
+		// Held on the network: the state leads the figures, and stands alone where they are cut short.
+		if (transfer.retryState !== undefined) {
+			const status = t(retryStatusLabelKey(transfer.retryState))
+
+			details = { full: [status, details.full].join(" · "), percent: status, medium: status, short: status }
+		}
 	}
 
 	return (

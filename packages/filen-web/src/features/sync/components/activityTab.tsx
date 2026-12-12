@@ -13,6 +13,7 @@ import { fileIconKey } from "@/features/drive/lib/icon.logic"
 import { syncApi, useSyncStore } from "@/features/sync/lib/syncStore"
 import { ACTIVITY_KIND_KEY, ACTIVITY_KIND_TONE, ACTIVITY_LIMIT, mergeActivity, type ActivityTone } from "@/features/sync/lib/activity.logic"
 import { pathBasename, pathParent } from "@/features/sync/lib/syncStatus.logic"
+import { retryStatusLabelKey } from "@/features/transfers/components/transferRow.logic"
 
 const TONE_ICON: Record<ActivityTone, { icon: typeof HistoryIcon; className: string }> = {
 	normal: { icon: CircleCheckIcon, className: "text-muted-foreground" },
@@ -56,6 +57,7 @@ const NOW_SYNCING_SHOWN = 3
 
 function NowSyncing({ pairId }: { pairId: string }) {
 	const { t } = useTranslation("sync")
+	const { t: tTransfers } = useTranslation("transfers")
 	const transfers = useSyncStore(
 		useShallow(state => state.overview?.pairs.find(pair => pair.id === pairId)?.transfers.slice(0, NOW_SYNCING_SHOWN) ?? [])
 	)
@@ -89,11 +91,12 @@ function NowSyncing({ pairId }: { pairId: string }) {
 							<span className={PARENT_COLUMN_CLASS}>{pathParent(transfer.relPath)}</span>
 							<Icon
 								aria-hidden="true"
-								className="size-3.5 shrink-0 text-primary"
+								className={cn("size-3.5 shrink-0", transfer.retry === undefined ? "text-primary" : "text-muted-foreground")}
 							/>
-							<span
-								className={TRAILING_COLUMN_CLASS}
-							>{`${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}`}</span>
+							<span className={TRAILING_COLUMN_CLASS}>
+								{transfer.retry === undefined ? null : `${tTransfers(retryStatusLabelKey(transfer.retry))} · `}
+								{`${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}`}
+							</span>
 						</li>
 					)
 				})}

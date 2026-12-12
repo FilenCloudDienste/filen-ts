@@ -512,6 +512,28 @@ describe("transfers service: downloads", () => {
 		expect(sent).toEqual([[{ t: "snapshot", transfers: [expect.objectContaining({ id, bytes: 6, paused: true }) as unknown] }]])
 	})
 
+	it("forwards a row's retry state with its figures and keeps it for a late snapshot until it clears", async () => {
+		const { service, page, sent, host } = setup({ downloadDirectory: FIXED })
+		const [id = ""] = started(await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin: "page" }))
+
+		service.subscribe(page, true)
+		sent.length = 0
+		host([{ k: "progress", id, size: 10, bytes: 4, retry: "waitingForNetwork" }])
+		expect(sent).toEqual([[{ t: "progress", updates: [{ id, size: 10, bytes: 4, retry: "waitingForNetwork" }] }]])
+
+		const other = { id: 8, send: vi.fn() }
+
+		service.subscribe(other, true)
+		expect(other.send).toHaveBeenCalledWith(expect.anything(), [
+			{ t: "snapshot", transfers: [expect.objectContaining({ id, retry: "waitingForNetwork" }) as unknown] }
+		])
+		service.subscribe(other, false)
+
+		host([{ k: "progress", id, size: 10, bytes: 5 }])
+		expect(sent.at(-1)).toEqual([{ t: "progress", updates: [{ id, size: 10, bytes: 5 }] }])
+		expect(service.list()[0]).not.toHaveProperty("retry")
+	})
+
 	it("pageGone stops sends to that page", async () => {
 		const { service, page, sent } = setup({ downloadDirectory: FIXED })
 

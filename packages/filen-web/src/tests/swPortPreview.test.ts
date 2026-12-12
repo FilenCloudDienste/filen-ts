@@ -23,6 +23,7 @@ import {
 
 vi.mock("@filen/sdk-rs/service-worker/sdk-rs.js", () => ({
 	default: () => Promise.resolve(),
+	setNetworkOnline: () => undefined,
 	fromStringified: () => ({ free: () => undefined })
 }))
 

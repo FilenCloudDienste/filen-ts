@@ -1433,7 +1433,19 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				if (event.k === "progress") {
 					row.transfer.size = event.size
 					row.transfer.bytes = event.bytes
-					updates.push({ id: event.id, size: event.size, bytes: event.bytes })
+
+					if (event.retry === undefined) {
+						delete row.transfer.retry
+					} else {
+						row.transfer.retry = event.retry
+					}
+
+					updates.push({
+						id: event.id,
+						size: event.size,
+						bytes: event.bytes,
+						...(event.retry === undefined ? {} : { retry: event.retry })
+					})
 					row.watch?.onProgress?.(event.id, event.bytes, event.size)
 				} else {
 					settled.push(settle(row, event.outcome, event.error, event))

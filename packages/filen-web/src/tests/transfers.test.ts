@@ -66,6 +66,7 @@ describe("buildTransfersDisplayList", () => {
 			bytes: 1,
 			total: 2,
 			speed: null,
+			retry: null,
 			source: { kind: "sync", pairId: "p", name: "Pair" }
 		}
 		const queued: ExternalTransferRow = { kind: "queued", id: "mounts:queued", count: 2, source: { kind: "mounts", role: "drive" } }

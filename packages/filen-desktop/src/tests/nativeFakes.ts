@@ -32,6 +32,7 @@ import type {
 	SyncPassEvent,
 	SyncPassReport,
 	SyncPlanSummary,
+	SyncFailure,
 	SyncRefusal,
 	SyncSurveyLoop,
 	UnsyncablePath
@@ -70,6 +71,15 @@ class FakeInner {
 
 	message(): string {
 		return `Error of kind ${String(this.#kind)}: ${this.#message}`
+	}
+
+	// Its Display: the tests' message stands for it.
+	toString(): string {
+		return this.#message
+	}
+
+	toDebugString(): string {
+		return `FilenSdkError { kind: Kind${String(this.#kind)}, inner: Some(Custom(${JSON.stringify(this.#message)})), context: None }`
 	}
 
 	syncRefusal(): SyncRefusal | undefined {
@@ -115,6 +125,7 @@ export const fakeSdk = {
 	RefuseReason: { RemoteCollision: 0, LocalCollision: 1 },
 	TransferDirection: { Upload: 0, Download: 1 },
 	WatchState: { Running: 0, Paused: 1, Stopped: 2, PairRemoved: 3 },
+	SyncFailureStep: { DriveLock: 9, RecordOutcome: 12, LocalScan: 13, UntrackIgnored: 17, Restore: 19, Pass: 22, Upload: 0 },
 	ServeProtocol: { Webdav: 0, S3: 1, Ftp: 2, Sftp: 3, Http: 4, Restic: 5, Nfs: 6 },
 	FilenSdkError: {
 		hasInner: (error: unknown) => error instanceof FakeThrown,
@@ -139,6 +150,22 @@ export function sdkError(kind: number, message = "", refusal?: SyncRefusal): Err
 // What a transfer callback hands over: the FilenSdkError itself, not thrown.
 export function sdkErrorValue(kind: number, message = ""): FilenSdkError {
 	return new FakeInner(kind, message, undefined) as unknown as FilenSdkError
+}
+
+// A pass's typed failure at `relPath` ("" for the pass), its error of `kind` saying `message`.
+export function syncFailure(kind: number, message = "", relPath = ""): SyncFailure {
+	return { relPath, step: 22, cause: 0, error: sdkErrorValue(kind, message) } as unknown as SyncFailure
+}
+
+// An SDK error as the real one reads: its Display, its debug text and its inner message.
+export function readErrorValue(display: string, debug: string, inner?: string): FilenSdkError {
+	return {
+		kind: () => fakeSdk.ErrorKind.Io,
+		toString: () => display,
+		toDebugString: () => debug,
+		innerMessage: () => inner,
+		message: () => display
+	} as unknown as FilenSdkError
 }
 
 // What the SDK's rclone module throws when it refuses.
@@ -276,8 +303,10 @@ export function report(overrides: Partial<SyncPassReport> = {}): SyncPassReport 
 		ignored: [],
 		ignoredTotal: 0n,
 		deferredPaths: 0n,
-		errors: [],
-		errorsTotal: 0n,
+		failures: [],
+		failuresTotal: 0n,
+		problems: [],
+		problemsTotal: 0n,
 		quarantined: [],
 		quarantinedTotal: 0n,
 		paused: false,

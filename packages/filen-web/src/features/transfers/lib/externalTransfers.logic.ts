@@ -6,6 +6,7 @@ import type {
 	DesktopServe,
 	DesktopSyncPair
 } from "@filen/shared/desktop"
+import type { TransferRetryState } from "@filen/shared"
 
 // Transfers the desktop app runs outside this page: its sync engine's and its rclone's (the network drive and the
 // servers). They are listed live beside the page's own and never enter the transfers store: they have no controls,
@@ -26,6 +27,8 @@ export interface ExternalTransfer {
 	total: number
 	// Bytes per second; null where the source reports none (sync).
 	speed: number | null
+	// Where the SDK holds a sync transfer on the network; rclone's never are.
+	retry: TransferRetryState | null
 	source: ExternalTransferSource
 }
 
@@ -52,6 +55,7 @@ export function syncTransferRows(pairs: readonly DesktopSyncPair[] | undefined):
 				bytes: transfer.bytes,
 				total: transfer.total,
 				speed: null,
+				retry: transfer.retry ?? null,
 				source: { kind: "sync", pairId: pair.id, name: pair.name }
 			})
 		}
@@ -121,6 +125,7 @@ export function mountsTransferRows(stats: DesktopMountsStats | null, attribution
 			bytes: transfer.bytes,
 			total: transfer.total,
 			speed: transfer.speed,
+			retry: null,
 			source: { kind: "mounts", role: attribution.transfers }
 		})
 	}

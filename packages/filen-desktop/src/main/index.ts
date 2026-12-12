@@ -748,6 +748,9 @@ const networkNudge = createNetworkNudge({
 	nudge: () => {
 		nativeSupervisor.reconnectSocket()
 		openInAppService.networkBack()
+	},
+	setOnline: online => {
+		nativeSupervisor.setNetworkOnline(online)
 	}
 })
 
@@ -3158,8 +3161,15 @@ if (!instanceLock.held) {
 
 	ipcMain.on(CHANNELS.networkOnline, event => {
 		if (isTrusted(event.senderFrame)) {
+			nativeSupervisor.setNetworkOnline(true)
 			nativeSupervisor.reconnectSocket()
 			openInAppService.networkBack()
+		}
+	})
+
+	ipcMain.on(CHANNELS.networkOffline, event => {
+		if (isTrusted(event.senderFrame)) {
+			nativeSupervisor.setNetworkOnline(false)
 		}
 	})
 

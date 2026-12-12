@@ -562,17 +562,6 @@ export function planTiming(since: number, timeoutMs: number): GrantTiming {
 	return { since, untilGrantMs: timeoutMs, windowMs: timeoutMs, capMs: HEAVY_WAIT_MS, minMs: timeoutMs }
 }
 
-// How much of a pass backoff of pair `pairId` logged before `at` was still to run then (ms, 0 when none), at most `capMs`.
-export function residualBackoff(output: string, pairId: string, at: number, capMs: number): number {
-	const ends = matches(output, PASS_BACKOFF)
-		.filter(match => match[2] === pairId)
-		.map(match => ({ logged: Date.parse(match[1] ?? ""), ends: Date.parse(match[1] ?? "") + Number(match[3]) * 1000 }))
-		.filter(backoff => backoff.logged <= at)
-		.map(backoff => backoff.ends)
-
-	return Math.min(capMs, Math.max(0, ...ends.map(end => end - at)))
-}
-
 // When the first pass of pair `pairId` that failed within [from, to] was logged (epoch ms), or null.
 export function passFailedAt(output: string, pairId: string, from: number, to: number): number | null {
 	return (

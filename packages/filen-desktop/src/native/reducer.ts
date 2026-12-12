@@ -13,9 +13,10 @@ import {
 	type NativePairRuntime,
 	SYNC_TRANSFERS_KEPT
 } from "../shared/nativeProtocol.ts"
+import { transferRetryStateOf } from "@filen/shared/transferRetry"
 import { stripVerbatimIn } from "../shared/verbatimPath.ts"
 import { modeName, type NativeSdk } from "./addon.ts"
-import { clip, clipPath } from "./errors.ts"
+import { actionFailureText, clip, clipPath, failureText } from "./errors.ts"
 import { refusal, reportSplit } from "./plans.ts"
 
 // How often at most the host reports what changed: overview pushes stay at 4 Hz however fast the engine emits.
@@ -84,15 +85,15 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		lastSyncedAt: info?.lastPassCompletedAtMs === undefined ? null : Number(info.lastPassCompletedAtMs),
 		// A pass that only found the cloud listing unfinished is not ready yet, no error.
 		lastError:
-			info?.lastPassError === undefined || (sdk !== undefined && info.lastPassErrorKind === sdk.ErrorKind.StaleState)
+			info?.lastPassFailure === undefined || sdk === undefined || info.lastPassFailure.error.kind() === sdk.ErrorKind.StaleState
 				? null
-				: clip(info.lastPassError),
+				: failureText(sdk, info.lastPassFailure),
 		// Conflicts are the engine's held ones (RuntimeFeed.conflicts), the rest the last pass's counts.
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, skippedSymlinks: 0, failed: 0 },
 		degraded: degradedOf(status),
 		pending: null,
 		stage: null,
-		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassErrorKind),
+		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassFailure?.error.kind()),
 		retryingOffline: false,
 		refused: null,
 		rootDeleted: false,
@@ -115,7 +116,7 @@ export interface Reduced {
 // A pass that read the cloud directory whole: not paused (it read nothing), not failed and not halted. It clears a
 // deleted root and re-arms its check.
 function readCloudDirectory(report: SyncPassReport): boolean {
-	return report.passError === undefined && report.halted === undefined && !report.paused
+	return report.passFailure === undefined && report.halted === undefined && !report.paused
 }
 
 function unreachable(halted: DesktopSyncHalt | null): boolean {
@@ -154,7 +155,7 @@ function connectionHalt(sdk: NativeSdk, kind: ErrorKind | undefined): DesktopSyn
 
 // A pass's halt: an unverified certificate first, then the engine's reason, then an unreachable server whatever halted.
 function passHalt(sdk: NativeSdk, report: SyncPassReport): DesktopSyncHalt | null {
-	const connection = connectionHalt(sdk, report.passErrorKind)
+	const connection = connectionHalt(sdk, report.passFailure?.error.kind())
 
 	return connection === "certificateUnverified" ? connection : (halt(sdk, report.halted) ?? connection)
 }
@@ -178,7 +179,7 @@ function applied(report: SyncPassReport): boolean {
 			report.remotelyTrashed +
 			report.movedRemote +
 			report.movedLocal +
-			report.errorsTotal >
+			report.failuresTotal >
 		0n
 	)
 }
@@ -305,6 +306,23 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 
 				break
 			}
+			case "NetworkState": {
+				const relPath = clipPath(event.inner.relPath)
+				const direction = event.inner.direction === sdk.TransferDirection.Upload ? "upload" : "download"
+				const transfer = runtime.transfers.find(entry => entry.relPath === relPath && entry.direction === direction)
+				const retry = transferRetryStateOf(event.inner.state.tag)
+
+				// Only a transfer still listed has a row to show it on.
+				if (transfer !== undefined) {
+					if (retry === null) {
+						delete transfer.retry
+					} else {
+						transfer.retry = retry
+					}
+				}
+
+				break
+			}
 			case "CreatingRemoteDir":
 			case "CreatingLocalDir":
 			case "TrashingRemote":
@@ -330,7 +348,8 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				activity.push({ pairId, at, kind: "binned", relPath: clipPath(event.inner.relPath), to: clipPath(event.inner.binPath) })
 				break
 			case "ActionFailed": {
-				const relPath = clipPath(event.inner.relPath)
+				const { failure } = event.inner
+				const relPath = clipPath(failure.relPath)
 
 				if (runtime.pending?.relPath === relPath) {
 					runtime.pending = null
@@ -338,7 +357,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 
 				runtime.transfers = runtime.transfers.filter(entry => entry.relPath !== relPath)
 
-				activity.push({ pairId, at, kind: "failed", relPath, detail: clip(event.inner.error) })
+				activity.push({ pairId, at, kind: "failed", relPath, detail: actionFailureText(failure) })
 				break
 			}
 			case "Conflict":
@@ -352,9 +371,6 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.pending = null
 				runtime.transfers = []
 				break
-			case "Refused":
-				// Its reason is the report's `refused`.
-				break
 			case "PassCompleted": {
 				const { report } = event.inner
 
@@ -363,7 +379,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				runtime.passEnded = true
 				runtime.retryingOffline = false
 				runtime.lastSyncedAt = at
-				runtime.lastError = report.passError === undefined ? null : clip(report.passError)
+				runtime.lastError = report.passFailure === undefined ? null : failureText(sdk, report.passFailure)
 				runtime.halted = passHalt(sdk, report)
 				runtime.refused = refusal(sdk, report.refused)
 
@@ -379,25 +395,28 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 					conflicts: runtime.issues.conflicts,
 					heldDeletions: Number(report.heldDeletions),
 					...reportSplit(report),
-					failed: Number(report.errorsTotal)
+					failed: Number(report.failuresTotal)
 				}
-				authFailed ||= report.passErrorKind === sdk.ErrorKind.Unauthenticated || report.halted === sdk.HaltReason.Unauthenticated
+				authFailed ||=
+					report.passFailure?.error.kind() === sdk.ErrorKind.Unauthenticated || report.halted === sdk.HaltReason.Unauthenticated
 				ended.push({ pairId: id, report, reached: !unreachable(runtime.halted) })
 
 				// A safety-net pass that found nothing to do is no news.
-				if (applied(report) || report.passError !== undefined) {
+				if (applied(report) || report.passFailure !== undefined) {
 					activity.push({ pairId, at, kind: "passCompleted" })
 				}
 
 				break
 			}
-			case "PassFailed":
+			case "PassFailed": {
+				const kind = event.inner.error.kind()
+
 				endPass(runtime)
 				runtime.passEnded = true
 
 				// The cloud listing did not finish in time: not ready yet. The engine tries again on its own, and the pair
 				// keeps waiting for the cloud until a pass starts.
-				if (event.inner.kind === sdk.ErrorKind.StaleState) {
+				if (kind === sdk.ErrorKind.StaleState) {
 					runtime.stage = { kind: "waitingForCloud" }
 					ended.push({ pairId: id, report: null, reached: null })
 					break
@@ -405,12 +424,13 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 
 				// Its kind decides again: an unreachable server is offline through `halted`.
 				runtime.retryingOffline = false
-				runtime.lastError = clip(event.inner.error)
-				runtime.halted = connectionHalt(sdk, event.inner.kind)
-				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted), failedKind: event.inner.kind })
-				authFailed ||= event.inner.kind === sdk.ErrorKind.Unauthenticated
+				runtime.lastError = failureText(sdk, { relPath: "", step: sdk.SyncFailureStep.Pass, error: event.inner.error })
+				runtime.halted = connectionHalt(sdk, kind)
+				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted), failedKind: kind })
+				authFailed ||= kind === sdk.ErrorKind.Unauthenticated
 				activity.push({ pairId, at, kind: "passFailed", detail: runtime.lastError })
 				break
+			}
 		}
 	}
 
@@ -432,12 +452,14 @@ export function reduceWatchStatus(
 
 	// A cloud listing that did not finish in time is not ready yet, no error.
 	let reached: boolean | null = null
+	const failure = status.lastFailure
+	const failureKind = failure?.error.kind()
 
-	if (status.lastError !== undefined && status.lastErrorKind !== sdk.ErrorKind.StaleState) {
-		runtime.lastError = clip(status.lastError)
-		runtime.halted = connectionHalt(sdk, status.lastErrorKind) ?? runtime.halted
+	if (failure !== undefined && failureKind !== sdk.ErrorKind.StaleState) {
+		runtime.lastError = failureText(sdk, failure)
+		runtime.halted = connectionHalt(sdk, failureKind) ?? runtime.halted
 		reached = !unreachable(runtime.halted)
-	} else if (status.consecutiveFailures === 0 && status.lastError === undefined && runtime.passEnded) {
+	} else if (status.consecutiveFailures === 0 && failure === undefined && runtime.passEnded) {
 		runtime.retryingOffline = false
 
 		// The engine can publish a status still carrying the previous failure just before the clean one: the outage is over.
@@ -452,7 +474,7 @@ export function reduceWatchStatus(
 		endPass(runtime)
 	}
 
-	return { authFailed: status.lastErrorKind === sdk.ErrorKind.Unauthenticated, reached }
+	return { authFailed: failureKind === sdk.ErrorKind.Unauthenticated, reached }
 }
 
 export function runtimeOf(sdk: NativeSdk, info: SyncPairInfo, runtime: PairRuntime): NativePairRuntime {

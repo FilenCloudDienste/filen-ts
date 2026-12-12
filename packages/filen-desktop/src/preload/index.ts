@@ -743,6 +743,9 @@ const bridge: DesktopBridge = {
 	showWindow: () => {
 		ipcRenderer.send(CHANNELS.showWindow)
 	},
+	networkOffline: () => {
+		ipcRenderer.send(CHANNELS.networkOffline)
+	},
 	networkOnline: () => {
 		ipcRenderer.send(CHANNELS.networkOnline)
 	}

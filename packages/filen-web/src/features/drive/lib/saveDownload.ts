@@ -1,5 +1,6 @@
 import type { AnyFile, AnyItemWithContext } from "@filen/sdk-rs"
 import { isAbortError } from "@filen/shared"
+import { transferById, useTransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
 import { sdkApi } from "@/lib/sdk/client"
 import {
@@ -604,6 +605,14 @@ async function startWatchedSwDownload(
 			if (status.type === "progress") {
 				armStall()
 				onProgress(status.bytes, status.total)
+
+				const next = status.retry ?? null
+				const store = useTransfersStore.getState()
+
+				// Changes only, against the row's own state: the worker repeats its status while it streams.
+				if (next !== (transferById(store.transfers, transferId)?.retryState ?? null)) {
+					store.setProgressMany({}, { [transferId]: next })
+				}
 
 				return
 			}

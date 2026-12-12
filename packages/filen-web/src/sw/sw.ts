@@ -3,11 +3,13 @@ declare const self: ServiceWorkerGlobalScope
 
 import initSdk, {
 	fromStringified,
+	setNetworkOnline,
 	type Client as SwClient,
 	type StringifiedClient as SwStringifiedClient,
 	type JsClientConfig as SwClientConfig,
 	type AnyFile as SwAnyFile,
-	type AnyItemWithContext as SwZipItem
+	type AnyItemWithContext as SwZipItem,
+	type TransferNetState as SwTransferNetState
 } from "@filen/sdk-rs/service-worker/sdk-rs.js"
 import {
 	SW_PROTOCOL_VERSION,
@@ -58,6 +60,7 @@ import { contentDispositionAttachment } from "@/lib/filename"
 import { log } from "@/lib/log"
 import { createLogCap, heldBackLine, logId } from "@/lib/sw/logCap"
 import { BLOCK_BYTES } from "@filen/shared/videos"
+import { transferRetryStateOf } from "@filen/shared/transferRetry"
 import { rangePortReader, type RangePortReader } from "@/lib/media/rangePort"
 import { parseRange, previewPieceBytes, previewServedEnd, type ByteRange } from "@/sw/range"
 
@@ -278,7 +281,14 @@ const reporter = new DownloadReporter(MAX_PENDING_DOWNLOADS)
 // and compiles anew after a failure.
 function ensureSdkInit(): Promise<void> {
 	if (sdkReady === null) {
-		const attempt = initSdk().then(() => undefined)
+		const attempt = initSdk().then(() => {
+			sdkStarted = true
+
+			// The SDK starts online; a worker started offline says so.
+			if (!navigator.onLine) {
+				setNetworkOnline(false)
+			}
+		})
 
 		sdkReady = attempt
 		attempt.catch(() => {
@@ -290,6 +300,19 @@ function ensureSdkInit(): Promise<void> {
 
 	return sdkReady
 }
+
+// The interface state, read by the worker itself (no page may be open): offline, a download's failed requests wait for
+// the network instead of spending their retries.
+let sdkStarted = false
+
+function networkChanged(): void {
+	if (sdkStarted) {
+		setNetworkOnline(navigator.onLine)
+	}
+}
+
+self.addEventListener("online", networkChanged)
+self.addEventListener("offline", networkChanged)
 
 // One worker serves every tab of the origin, so a handover (another tab's or a reloaded tab's INIT_CLIENT)
 // or a logout can replace the Client while a stream still borrows it. Freeing it then either throws
@@ -568,6 +591,9 @@ function streamFileRange(
 						? {
 								progress: (bytes: bigint) => {
 									stream.progress(Number(bytes), total)
+								},
+								onNetworkState: (state: SwTransferNetState) => {
+									stream.network(transferRetryStateOf(state.type))
 								}
 							}
 						: {}),

@@ -1,5 +1,5 @@
 import { onlineManager } from "@tanstack/react-query"
-import { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "@filen/shared"
+import { isNetworkClassErrorKind, isTlsVerificationErrorKind, sdkNetworkOnline } from "@filen/shared"
 import { Reachability } from "@filen/shared/reachability"
 import { connectionTrust } from "@/lib/connectionTrust"
 import { desktopBridge } from "@/lib/desktop"
@@ -7,6 +7,7 @@ import { log } from "@/lib/log"
 import { whenBootReady } from "@/lib/sdk/boot"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { isProbeCallPending, probeGateway } from "@/lib/sdk/reachabilityProbe"
+import { setSdkNetworkOnline } from "@/lib/sdk/sdkNetwork"
 import { setSdkRejectionObserver } from "@/lib/sdk/sessionHealth"
 import { socketBridge, wakeSocket } from "@/lib/sdk/socket"
 import { currentSocketEpoch, subscribeSocketLive } from "@/lib/sdk/socketSession"
@@ -68,6 +69,19 @@ export function startReachability(): void {
 	}
 
 	started = true
+
+	// The interface state, never the probe's answer, reaches the page's SDK instances and the desktop app's native
+	// host: offline, their failed transfers wait for the network instead of spending their retries. A return reaches
+	// the desktop app as the network coming back (setNetworkBack below).
+	reachability.subscribeInterface(() => {
+		const online = sdkNetworkOnline(reachability.getInterfaceConnected())
+
+		setSdkNetworkOnline(online)
+
+		if (!online) {
+			desktopBridge()?.networkOffline()
+		}
+	})
 
 	// Before the hooks, so a page load sends no reconnect and no native-host nudge. The page's socket waiting out a
 	// backoff tries now; the desktop app hears of the network whatever the page's socket did, and of the page's first

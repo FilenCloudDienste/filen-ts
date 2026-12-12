@@ -1,4 +1,5 @@
 import type { DesktopTransferError } from "@filen/shared/desktop"
+import type { TransferRetryState } from "@filen/shared"
 import { log } from "@/lib/log"
 import { errorLogKey, errorLogText, type ErrorDTO } from "@/lib/sdk/errors"
 import {
@@ -56,6 +57,8 @@ interface Watch {
 	held: boolean
 	// Went back to 0 (a retried write): not a row waiting its turn.
 	restarted: boolean
+	// Its retry state at the last check: a change of a row logged as stalled is logged too.
+	retryState: TransferRetryState | undefined
 	tick: number
 }
 
@@ -285,6 +288,7 @@ function tick(): void {
 				threshold: STALL_MS,
 				held,
 				restarted: false,
+				retryState: transfer.retryState,
 				tick: tickNumber
 			}
 
@@ -292,6 +296,16 @@ function tick(): void {
 		}
 
 		watch.tick = tickNumber
+
+		if (transfer.retryState !== watch.retryState) {
+			if (watch.stalled) {
+				stalls.push(
+					`${transfer.retryState ?? "resumed"} id=${transfer.id} dir=${transfer.direction} size=${String(transfer.size)} bytes=${String(bytes)}`
+				)
+			}
+
+			watch.retryState = transfer.retryState
+		}
 
 		// A pause or a resume changes what the queue can do: its clock starts again. Staying paused does not.
 		if (held !== watch.held) {
@@ -354,8 +368,9 @@ function tick(): void {
 
 		if (!watch.stalled && now - watch.changedAt >= watch.threshold) {
 			watch.stalled = true
-			// Every byte acknowledged: what remains is the finalize (the drive lock, upload/done), not the transfer.
-			const what = transfer.size > 0 && bytes >= transfer.size ? "finalizing" : "stalled"
+			// Held by the SDK on the network: its state says why. Every byte acknowledged: what remains is the finalize
+			// (the drive lock, upload/done), not the transfer.
+			const what = transfer.retryState ?? (transfer.size > 0 && bytes >= transfer.size ? "finalizing" : "stalled")
 
 			stalls.push(
 				`${what} id=${transfer.id} dir=${transfer.direction} size=${String(transfer.size)} bytes=${String(bytes)} ms=${String(now - watch.changedAt)}`

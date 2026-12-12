@@ -87,7 +87,7 @@ function isMigratedGuard(guard: DeleteGuardState | undefined): boolean {
 function settled(report: SyncPassReport): boolean {
 	return (
 		report.heldDeletions === 0n &&
-		report.passError === undefined &&
+		report.passFailure === undefined &&
 		report.refused === undefined &&
 		!report.paused &&
 		report.interrupted === 0n

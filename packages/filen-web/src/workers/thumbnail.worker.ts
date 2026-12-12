@@ -13,6 +13,7 @@ import {
 	clientFromStringified,
 	exposeWithErrorDTOs,
 	initSdk,
+	setSdkNetworkOnline,
 	startThreadPool,
 	type SdkThumbnailResult
 } from "@/workers/sdkRuntime"
@@ -228,6 +229,10 @@ const api = {
 	...offlineFilesApi,
 	setOfflineMode(mode: boolean): void {
 		offline.mode = mode
+	},
+	// Whether the page has a network interface (lib/sdk/sdkNetwork.ts).
+	setNetworkOnline(online: boolean): void {
+		setSdkNetworkOnline(online)
 	},
 	// Instantiates the SDK, from the SDK worker's compiled module when the page has it, with a small rayon pool: it
 	// only decrypts and hashes the chunks the decodes read, and the SDK spawns its decode workers itself.

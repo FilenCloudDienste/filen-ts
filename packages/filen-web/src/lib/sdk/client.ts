@@ -6,6 +6,7 @@ import { installOwedLocksHandoff, onLockEvent } from "@/lib/sdk/owedLocks"
 import { installCachePageState } from "@/lib/sdk/cachePageState"
 import { watchSessionHealth } from "@/lib/sdk/sessionHealth"
 import { trackSessionEpoch } from "@/lib/sdk/sessionEpoch"
+import { onSdkNetworkChange } from "@/lib/sdk/sdkNetwork"
 import { log } from "@/lib/log"
 
 // rayon pool sizing: every core but two, which stay free for the UI thread and the SDK's single
@@ -40,6 +41,10 @@ installOwedLocksHandoff()
 // The page's lifecycle, for the SDK's search cache shared by the account's tabs (lib/sdk/cachePageState.ts).
 installCachePageState(state => {
 	void remote.setCachePageState(state)
+})
+// The SDK starts online: only changes are sent.
+onSdkNetworkChange(online => {
+	void remote.setNetworkOnline(online)
 })
 
 // Every call's rejection also reaches the session check (lib/sdk/sessionHealth.ts), so an API key the server no

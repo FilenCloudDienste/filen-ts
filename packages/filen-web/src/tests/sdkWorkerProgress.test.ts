@@ -29,7 +29,8 @@ const { exposed, fakeClient, fakeUnauth } = vi.hoisted(() => {
 						managedFuture: { abortSignal?: AbortSignal }
 					}) => Promise<unknown>
 				>(),
-			downloadFileToWriter: vi.fn<(params: { progress: BytesProgress }) => Promise<void>>(),
+			downloadFileToWriter:
+				vi.fn<(params: { progress: BytesProgress; onNetworkState?: (state: { type: string }) => void }) => Promise<void>>(),
 			downloadItemsToZip: vi.fn<(items: unknown, writer: unknown, progress: ZipProgress, managedFuture: unknown) => Promise<void>>(),
 			free: vi.fn()
 		}
@@ -46,6 +47,7 @@ vi.mock("@filen/sdk-rs", () => {
 	return {
 		default: vi.fn(),
 		initThreadPool: vi.fn(),
+		setNetworkOnline: vi.fn(),
 		PauseSignal,
 		UnauthClient: { from_config: () => ({ free: vi.fn(), fromStringified: () => fakeClient }) }
 	}
@@ -113,7 +115,7 @@ describe("sdk worker progress channel", () => {
 		})
 
 		await vi.waitFor(() => {
-			expect(sink).toHaveBeenCalledExactlyOnceWith({ t1: 50 })
+			expect(sink).toHaveBeenCalledExactlyOnceWith({ t1: 50 }, {})
 		})
 		// Still waiting on the page's answer.
 		expect(returned).toBe(false)
@@ -124,6 +126,31 @@ describe("sdk worker progress channel", () => {
 		vi.advanceTimersByTime(1000)
 
 		expect(sink).toHaveBeenCalledTimes(1)
+	})
+
+	it("carries a transfer's network states in the same batches, the latest per transfer", async () => {
+		fakeClient.downloadFileToWriter.mockImplementation(params => {
+			chunks(params.progress, 3)
+			params.onNetworkState?.({ type: "retrying" })
+			params.onNetworkState?.({ type: "waitingForNetwork" })
+
+			return Promise.resolve()
+		})
+
+		await api.downloadFileToWriter(FILE, "t1", WRITER)
+
+		expect(sink).toHaveBeenCalledExactlyOnceWith({ t1: 3 }, { t1: "waitingForNetwork" })
+
+		sink.mockClear()
+		fakeClient.downloadFileToWriter.mockImplementation(params => {
+			params.onNetworkState?.({ type: "resumed" })
+
+			return Promise.resolve()
+		})
+
+		await api.downloadFileToWriter(FILE, "t1", WRITER)
+
+		expect(sink).toHaveBeenCalledExactlyOnceWith({}, { t1: null })
 	})
 
 	it("batches every transfer in flight, posting at the throttle cadence while they run", async () => {
@@ -156,12 +183,12 @@ describe("sdk worker progress channel", () => {
 
 		vi.advanceTimersByTime(100)
 
-		expect(sink).toHaveBeenCalledExactlyOnceWith({ a: 1, b: 2 })
+		expect(sink).toHaveBeenCalledExactlyOnceWith({ a: 1, b: 2 }, {})
 
 		release()
 
 		await expect(first).resolves.toEqual({ uuid: "a" })
-		expect(sink).toHaveBeenLastCalledWith({ a: 3 })
+		expect(sink).toHaveBeenLastCalledWith({ a: 3 }, {})
 	})
 
 	// Its settle counts its last bytes itself (settleRunFile), so a finished run file costs no post of its own.

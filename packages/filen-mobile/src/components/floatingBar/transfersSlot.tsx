@@ -11,6 +11,7 @@ import { PressableScale } from "@/components/ui/pressables"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import AnimatedProgressBar from "@/components/floatingBar/animatedProgressBar"
 import { copyingItemCount } from "@/features/copy/copyRowText"
+import { retryStateLabelKey, transfersRetryState } from "@/features/transfers/retryState"
 
 /**
  * Returns true when at least one transfer is actively making progress
@@ -22,10 +23,12 @@ export function anyActiveTransfer(transfers: Transfer[]): boolean {
 }
 
 const SpeedDisplay = () => {
-	const { speed, hasActive } = useTransfersStore(
+	const { t } = useTranslation()
+	const { speed, hasActive, retryState } = useTransfersStore(
 		useShallow(s => ({
 			speed: s.stats.speed,
-			hasActive: anyActiveTransfer(s.transfers)
+			hasActive: anyActiveTransfer(s.transfers),
+			retryState: transfersRetryState(s.transfers)
 		}))
 	)
 	const textForeground = useResolveClassNames("text-foreground")
@@ -38,6 +41,18 @@ const SpeedDisplay = () => {
 				color={textForeground.color}
 				style={{ flexShrink: 0 }}
 			/>
+		)
+	}
+
+	// Nothing moves while the SDK holds a transfer on the network: say why instead of spinning.
+	if (speed === 0 && retryState !== null) {
+		return (
+			<Text
+				className="text-xs shrink-0 text-muted-foreground"
+				numberOfLines={1}
+			>
+				{t(retryStateLabelKey(retryState))}
+			</Text>
 		)
 	}
 

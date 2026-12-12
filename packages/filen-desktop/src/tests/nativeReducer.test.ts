@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { TransferNetState } from "@filen/sdk-rs"
 import { type FromNative, SYNC_TRANSFERS_KEPT } from "../shared/nativeProtocol.ts"
 import {
 	createPairRuntime,
@@ -8,7 +9,7 @@ import {
 	reduceWatchStatus,
 	type PairRuntime
 } from "../native/reducer.ts"
-import { DIVERGED, fakeSdk, pairInfo, passEvent, REMOTE_ROOT, report } from "./nativeFakes.ts"
+import { DIVERGED, fakeSdk, pairInfo, passEvent, REMOTE_ROOT, report, sdkErrorValue, syncFailure } from "./nativeFakes.ts"
 
 beforeEach(() => {
 	vi.useFakeTimers()
@@ -119,7 +120,7 @@ describe("reduceEvents", () => {
 			progress("f15", 10n, 20n),
 			progress("f14", 20n, 20n),
 			progress("late.bin", 5n, 5n, fakeSdk.TransferDirection.Download),
-			passEvent({ tag: "ActionFailed", inner: { relPath: "f13", error: "denied" } }),
+			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "f13") } }),
 			// Begun again: one entry, in front.
 			passEvent({ tag: "Uploading", inner: { relPath: "f12" } })
 		])
@@ -137,6 +138,41 @@ describe("reduceEvents", () => {
 
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "Interrupted", inner: { actions: 3n } })])
 		expect(transfers()).toEqual([])
+	})
+
+	it("shows where the SDK holds a listed transfer on the network until it resumes, moving or not", () => {
+		const state = new Map<string, PairRuntime>()
+		const upload = fakeSdk.TransferDirection.Upload
+		const network = (relPath: string, netState: TransferNetState) =>
+			passEvent({ tag: "NetworkState", inner: { relPath, direction: upload, state: netState } })
+		const progress = (bytes: bigint) =>
+			passEvent({ tag: "Progress", inner: { relPath: "a.bin", direction: upload, bytes, total: 100n } })
+		const retrying: TransferNetState = {
+			tag: "Retrying",
+			inner: { attempt: 1, nextInMs: 1000n, errorKind: fakeSdk.ErrorKind.Reqwest }
+		} as TransferNetState
+		const transfer = () => state.get("1")?.transfers.find(entry => entry.relPath === "a.bin")
+
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Uploading", inner: { relPath: "a.bin" } }),
+			progress(10n),
+			network("a.bin", retrying),
+			// Not listed: nothing to show it on.
+			network("gone.bin", { tag: "WaitingForNetwork" })
+		])
+		expect(transfer()?.retry).toBe("retrying")
+		expect(state.get("1")?.transfers.some(entry => entry.relPath === "gone.bin")).toBe(false)
+
+		reduceEvents(fakeSdk, state, [network("a.bin", { tag: "WaitingForNetwork" })])
+		expect(transfer()?.retry).toBe("waitingForNetwork")
+
+		// Other chunks move while one waits: still held until the SDK says it resumed.
+		reduceEvents(fakeSdk, state, [progress(20n)])
+		expect(transfer()).toEqual({ relPath: "a.bin", direction: "upload", bytes: 20, total: 100, retry: "waitingForNetwork" })
+
+		reduceEvents(fakeSdk, state, [network("a.bin", retrying), network("a.bin", { tag: "Resumed" })])
+		expect(transfer()?.retry).toBeUndefined()
 	})
 
 	it("pushes no overview while main is not subscribed, but always activity and the aggregate", async () => {
@@ -157,20 +193,21 @@ describe("reduceEvents", () => {
 	it("PassFailed Unauthenticated sets authFailed", async () => {
 		const state = new Map<string, PairRuntime>()
 		const failed = reduceEvents(fakeSdk, state, [
-			passEvent({ tag: "PassFailed", inner: { error: "401", kind: fakeSdk.ErrorKind.Unauthenticated } })
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Unauthenticated, "401"), cause: 0 } })
 		])
 
 		expect(failed.authFailed).toBe(true)
 		expect(failed.activity).toEqual([{ pairId: "1", at: 1000, kind: "passFailed", detail: "401" }])
 		expect(state.get("1")?.lastError).toBe("401")
 		expect(
-			reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "offline", kind: fakeSdk.ErrorKind.Server } })])
-				.authFailed
+			reduceEvents(fakeSdk, state, [
+				passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Server, "offline"), cause: 0 } })
+			]).authFailed
 		).toBe(false)
 
 		const { runtime, onAuthFailed } = feed()
 
-		runtime.watchStatus(1n, { consecutiveFailures: 1, lastError: "401", lastErrorKind: fakeSdk.ErrorKind.Unauthenticated, state: 0 })
+		runtime.watchStatus(1n, { consecutiveFailures: 1, lastFailure: syncFailure(fakeSdk.ErrorKind.Unauthenticated, "401"), state: 0 })
 		expect(onAuthFailed).toHaveBeenCalledOnce()
 	})
 
@@ -217,7 +254,7 @@ describe("reduceEvents", () => {
 			passEvent({ tag: "Planned", inner: { actions: 2n } }),
 			passEvent({ tag: "Uploading", inner: { relPath: "a.txt" } }),
 			passEvent({ tag: "Downloading", inner: { relPath: "b.txt" } }),
-			passEvent({ tag: "ActionFailed", inner: { relPath: "b.txt", error: "denied" } }),
+			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "b.txt") } }),
 			passEvent(
 				{
 					tag: "PassCompleted",
@@ -232,7 +269,7 @@ describe("reduceEvents", () => {
 							],
 							unsyncableTotal: 5n,
 							unsyncableLocalAliasTotal: 2n,
-							errorsTotal: 1n
+							failuresTotal: 1n
 						})
 					}
 				},
@@ -298,7 +335,7 @@ describe("reduceEvents", () => {
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "AwaitingRemote" })])
 
 		const reduced = reduceEvents(fakeSdk, state, [
-			passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })
 		])
 
 		expect(reduced.activity).toEqual([])
@@ -310,13 +347,12 @@ describe("reduceEvents", () => {
 
 		reduceWatchStatus(fakeSdk, runtime, {
 			consecutiveFailures: 3,
-			lastError: "stale",
-			lastErrorKind: fakeSdk.ErrorKind.StaleState,
+			lastFailure: syncFailure(fakeSdk.ErrorKind.StaleState, "stale"),
 			state: 0
 		})
 		reduceEvents(fakeSdk, state, [
 			passEvent({ tag: "AwaitingRemote" }),
-			passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })
 		])
 		expect(state.get("1")).toMatchObject({ lastError: null, stage: { kind: "waitingForCloud" } })
 
@@ -324,11 +360,17 @@ describe("reduceEvents", () => {
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } })])
 		expect(state.get("1")?.stage).toBeNull()
 
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })])
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "denied", kind: fakeSdk.ErrorKind.Io } })])
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })
+		])
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Io, "denied"), cause: 0 } })
+		])
 		expect(state.get("1")).toMatchObject({ stage: null, lastError: "denied" })
 
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })])
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })
+		])
 		reduceWatchStatus(fakeSdk, runtime, { consecutiveFailures: 0, state: fakeSdk.WatchState.Stopped })
 		expect(runtime.stage).toBeNull()
 	})
@@ -340,9 +382,9 @@ describe("reduceEvents", () => {
 		runtime.subscribe(true)
 		runtime.events([
 			passEvent({ tag: "AwaitingRemote" }),
-			passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })
 		])
-		runtime.watchStatus(1n, { consecutiveFailures: 1, lastError: "stale", lastErrorKind: fakeSdk.ErrorKind.StaleState, state: 0 })
+		runtime.watchStatus(1n, { consecutiveFailures: 1, lastFailure: syncFailure(fakeSdk.ErrorKind.StaleState, "stale"), state: 0 })
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ stage: { kind: "waitingForCloud" }, lastError: null, syncing: false }] })
@@ -386,7 +428,7 @@ describe("reduceEvents", () => {
 		runtime.subscribe(true)
 		runtime.events([
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
-			passEvent({ tag: "PassFailed", inner: { error: "registering sync root", kind: fakeSdk.ErrorKind.Reqwest } })
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "registering sync root"), cause: 0 } })
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
@@ -399,7 +441,9 @@ describe("reduceEvents", () => {
 		const completed = (halted: number | undefined) =>
 			passEvent({
 				tag: "PassCompleted",
-				inner: { report: report({ halted, passError: halted === undefined ? undefined : "halted" }) }
+				inner: {
+					report: report(halted === undefined ? {} : { halted, passFailure: syncFailure(fakeSdk.ErrorKind.Server, "halted") })
+				}
 			})
 
 		runtime.setPairs([pairInfo()])
@@ -412,7 +456,7 @@ describe("reduceEvents", () => {
 		expect(of("passEnded")).toEqual([{ t: "passEnded", pairId: "1" }])
 		expect(onPassEnded).toHaveBeenCalledWith(1n, expect.objectContaining({ halted: fakeSdk.HaltReason.RemoteUnavailable }))
 
-		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
+		runtime.events([passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "connect"), cause: 0 } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
@@ -433,7 +477,7 @@ describe("reduceEvents", () => {
 		for (const fields of [
 			{ refused: fakeSdk.RefuseReason.LocalCollision },
 			{ unsyncable: [{ relPath: "a", reason: { tag: "LocalNameCollision" as const } }], unsyncableTotal: 1n },
-			{ errorsTotal: 1n }
+			{ failuresTotal: 1n }
 		]) {
 			const { runtime, of } = feed()
 
@@ -505,8 +549,12 @@ describe("reduceEvents", () => {
 
 	it("an offline pass, halted or failing to lock, raises no attention for the failures it reports", async () => {
 		for (const fields of [
-			{ halted: fakeSdk.HaltReason.RemoteUnavailable, passError: "offline", errorsTotal: 2n },
-			{ passError: "lock", passErrorKind: fakeSdk.ErrorKind.Reqwest, errorsTotal: 1n }
+			{
+				halted: fakeSdk.HaltReason.RemoteUnavailable,
+				passFailure: syncFailure(fakeSdk.ErrorKind.Server, "offline"),
+				failuresTotal: 2n
+			},
+			{ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock"), failuresTotal: 1n }
 		]) {
 			const { runtime, of } = feed()
 
@@ -515,7 +563,9 @@ describe("reduceEvents", () => {
 			runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report(fields) } })])
 			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 
-			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", issues: { failed: Number(fields.errorsTotal) } }] })
+			expect(of("overview").at(-1)).toMatchObject({
+				pairs: [{ halted: "offline", issues: { failed: Number(fields.failuresTotal) } }]
+			})
 			expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 		}
 	})
@@ -530,7 +580,7 @@ describe("reduceEvents", () => {
 		runtime.events([
 			passEvent({
 				tag: "PassCompleted",
-				inner: { report: report({ halted: fakeSdk.HaltReason.RemoteUnavailable, passError: "certificate", passErrorKind: tls }) }
+				inner: { report: report({ halted: fakeSdk.HaltReason.RemoteUnavailable, passFailure: syncFailure(tls, "certificate") }) }
 			})
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
@@ -539,14 +589,14 @@ describe("reduceEvents", () => {
 
 		const state = new Map([["1", createPairRuntime()]])
 
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "certificate", kind: tls } })])
+		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(tls, "certificate"), cause: 0 } })])
 		expect(state.get("1")).toMatchObject({ halted: "certificateUnverified", lastError: "certificate" })
 
 		const watched = createPairRuntime()
 
-		reduceWatchStatus(fakeSdk, watched, { consecutiveFailures: 1, lastError: "certificate", lastErrorKind: tls, state: 0 })
+		reduceWatchStatus(fakeSdk, watched, { consecutiveFailures: 1, lastFailure: syncFailure(tls, "certificate"), state: 0 })
 		expect(watched).toMatchObject({ halted: "certificateUnverified", lastError: "certificate" })
-		expect(createPairRuntime(pairInfo({ lastPassError: "certificate", lastPassErrorKind: tls }), fakeSdk).halted).toBe(
+		expect(createPairRuntime(pairInfo({ lastPassFailure: syncFailure(tls, "certificate") }), fakeSdk).halted).toBe(
 			"certificateUnverified"
 		)
 	})
@@ -554,7 +604,9 @@ describe("reduceEvents", () => {
 	it("the pass that tries the server again is no longer offline", () => {
 		const state = new Map([["1", createPairRuntime()]])
 
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "connect"), cause: 0 } })
+		])
 		expect(state.get("1")).toMatchObject({ halted: "offline", lastError: "connect" })
 
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } })])
@@ -569,7 +621,7 @@ describe("reduceEvents", () => {
 		runtime.events([
 			passEvent({
 				tag: "PassCompleted",
-				inner: { report: report({ passError: "lock", passErrorKind: fakeSdk.ErrorKind.Reqwest, errorsTotal: 2n }) }
+				inner: { report: report({ passFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "lock"), failuresTotal: 2n }) }
 			})
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
@@ -585,7 +637,7 @@ describe("reduceEvents", () => {
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 
 		// Still unreachable: offline again.
-		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })])
+		runtime.events([passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "connect"), cause: 0 } })])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ halted: "offline", lastError: "connect" }] })
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
@@ -594,29 +646,31 @@ describe("reduceEvents", () => {
 	it("a wait for the cloud listing keeps a halt or error that is not offline", () => {
 		const state = new Map([["1", createPairRuntime()]])
 
-		reduceEvents(fakeSdk, state, [passEvent({ tag: "PassFailed", inner: { error: "boom", kind: fakeSdk.ErrorKind.Server } })])
+		reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Server, "boom"), cause: 0 } })
+		])
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "AwaitingRemote" })])
 		expect(state.get("1")).toMatchObject({ halted: null, lastError: "boom", stage: { kind: "waitingForCloud" } })
 	})
 
 	it("a watch reporting an unfinished cloud listing is no error, an unreachable server is offline", () => {
 		const runtime = createPairRuntime()
-		const status = { consecutiveFailures: 1, lastError: "stale", lastErrorKind: fakeSdk.ErrorKind.StaleState, state: 0 }
+		const status = { consecutiveFailures: 1, lastFailure: syncFailure(fakeSdk.ErrorKind.StaleState, "stale"), state: 0 }
 
 		reduceWatchStatus(fakeSdk, runtime, status)
 		expect(runtime).toMatchObject({ lastError: null, halted: null })
 
-		reduceWatchStatus(fakeSdk, runtime, { ...status, lastError: "connect", lastErrorKind: fakeSdk.ErrorKind.Reqwest })
+		reduceWatchStatus(fakeSdk, runtime, { ...status, lastFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect") })
 		expect(runtime).toMatchObject({ lastError: "connect", halted: "offline" })
 
 		expect(
-			createPairRuntime(pairInfo({ lastPassError: "stale", lastPassErrorKind: fakeSdk.ErrorKind.StaleState }), fakeSdk).lastError
+			createPairRuntime(pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.StaleState, "stale") }), fakeSdk).lastError
 		).toBeNull()
 	})
 
 	it("a clean status after a stale one that still carries the outage is no longer offline", () => {
 		const state = new Map([
-			["1", createPairRuntime(pairInfo({ lastPassError: "connect", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest }), fakeSdk)]
+			["1", createPairRuntime(pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect") }), fakeSdk)]
 		])
 		const runtime = state.get("1") ?? createPairRuntime()
 
@@ -628,8 +682,7 @@ describe("reduceEvents", () => {
 		// The engine publishes the subscription grant before the pass's health, so one status still carries the outage.
 		reduceWatchStatus(fakeSdk, runtime, {
 			consecutiveFailures: 4,
-			lastError: "connect",
-			lastErrorKind: fakeSdk.ErrorKind.Reqwest,
+			lastFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect"),
 			state: fakeSdk.WatchState.Running
 		})
 		reduceWatchStatus(fakeSdk, runtime, { consecutiveFailures: 0, state: fakeSdk.WatchState.Running })
@@ -638,7 +691,7 @@ describe("reduceEvents", () => {
 	})
 
 	it("a watch's clean status at its start keeps the error carried from before", () => {
-		const runtime = createPairRuntime(pairInfo({ lastPassError: "connect", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest }), fakeSdk)
+		const runtime = createPairRuntime(pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect") }), fakeSdk)
 
 		reduceWatchStatus(fakeSdk, runtime, { consecutiveFailures: 0, state: fakeSdk.WatchState.Running })
 
@@ -656,14 +709,14 @@ describe("reduceEvents", () => {
 	})
 
 	it("a pair last failing offline at open shows as offline", () => {
-		expect(createPairRuntime(pairInfo({ lastPassError: "x", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest }), fakeSdk).halted).toBe(
+		expect(createPairRuntime(pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "x") }), fakeSdk).halted).toBe(
 			"offline"
 		)
 	})
 })
 
 describe("offline aggregate", () => {
-	const offline = () => passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } })
+	const offline = () => passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "connect"), cause: 0 } })
 	const retry = () => [passEvent({ tag: "AwaitingRemote" }), passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } })]
 
 	it("is offline while every running pair is, through the retry passes of the outage", async () => {
@@ -730,7 +783,8 @@ describe("offline aggregate", () => {
 })
 
 describe("reaching the server again", () => {
-	const offline = (pairId = 1n) => passEvent({ tag: "PassFailed", inner: { error: "connect", kind: fakeSdk.ErrorKind.Reqwest } }, pairId)
+	const offline = (pairId = 1n) =>
+		passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.Reqwest, "connect"), cause: 0 } }, pairId)
 	const online = (pairId = 1n) => passEvent({ tag: "PassCompleted", inner: { report: report() } }, pairId)
 
 	it("reports an offline pair reaching the server once", () => {
@@ -741,7 +795,7 @@ describe("reaching the server again", () => {
 		expect(onReachable).not.toHaveBeenCalled()
 
 		runtime.events([offline(), offline()])
-		runtime.watchStatus(1n, { consecutiveFailures: 2, lastError: "connect", lastErrorKind: fakeSdk.ErrorKind.Reqwest, state: 0 })
+		runtime.watchStatus(1n, { consecutiveFailures: 2, lastFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect"), state: 0 })
 		expect(onReachable).not.toHaveBeenCalled()
 
 		runtime.events([online()])
@@ -751,7 +805,7 @@ describe("reaching the server again", () => {
 
 		// A retry is no verdict; a pass that cannot tell (the cloud listing not ready) is none either.
 		runtime.events([offline(), passEvent({ tag: "AwaitingRemote" })])
-		runtime.events([passEvent({ tag: "PassFailed", inner: { error: "stale", kind: fakeSdk.ErrorKind.StaleState } })])
+		runtime.events([passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.StaleState, "stale"), cause: 0 } })])
 		expect(onReachable).toHaveBeenCalledOnce()
 
 		runtime.events([online()])
@@ -788,14 +842,14 @@ describe("reaching the server again", () => {
 
 		const stored = feed()
 
-		stored.runtime.setPairs([pairInfo({ lastPassError: "connect", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest })])
+		stored.runtime.setPairs([pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect") })])
 		expect(stored.onUnreachable).toHaveBeenCalledOnce()
 	})
 
 	it("counts a pair stored offline, and not a pair removed while offline", () => {
 		const { runtime, onReachable } = feed()
 
-		runtime.setPairs([pairInfo({ lastPassError: "connect", lastPassErrorKind: fakeSdk.ErrorKind.Reqwest })])
+		runtime.setPairs([pairInfo({ lastPassFailure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect") })])
 		runtime.setPairs([pairInfo()])
 		runtime.events([online()])
 		expect(onReachable).toHaveBeenCalledOnce()
@@ -809,7 +863,10 @@ describe("reaching the server again", () => {
 
 	it("an unverified certificate is no way back", () => {
 		const { runtime, onReachable } = feed()
-		const tls = passEvent({ tag: "PassFailed", inner: { error: "certificate", kind: fakeSdk.ErrorKind.TlsVerification } })
+		const tls = passEvent({
+			tag: "PassFailed",
+			inner: { error: sdkErrorValue(fakeSdk.ErrorKind.TlsVerification, "certificate"), cause: 0 }
+		})
 
 		runtime.setPairs([pairInfo()])
 		runtime.events([offline(), tls])
@@ -821,7 +878,8 @@ describe("reaching the server again", () => {
 })
 
 describe("a deleted cloud directory", () => {
-	const failed = (kind: number) => passEvent({ tag: "PassFailed", inner: { error: "registering sync root", kind } })
+	const failed = (kind: number) =>
+		passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(kind, "registering sync root"), cause: 0 } })
 
 	it("shows a pair whose cloud directory was deleted, asking for attention", async () => {
 		const { runtime, of } = feed()
@@ -855,7 +913,9 @@ describe("a deleted cloud directory", () => {
 		runtime.events([failed(fakeSdk.ErrorKind.InvalidState)])
 		await shows("remoteRootDeleted")
 
-		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report({ passError: "x" }) } })])
+		runtime.events([
+			passEvent({ tag: "PassCompleted", inner: { report: report({ passFailure: syncFailure(fakeSdk.ErrorKind.Server, "x") }) } })
+		])
 		await shows("remoteRootDeleted")
 
 		runtime.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
@@ -937,7 +997,7 @@ describe("a deleted cloud directory", () => {
 		offline.runtime.setPairs([pairInfo(), pairInfo({ id: 2n, paused: true })])
 		offline.runtime.events([
 			failed(fakeSdk.ErrorKind.Reqwest),
-			passEvent({ tag: "PassFailed", inner: { error: "x", kind: fakeSdk.ErrorKind.InvalidState } }, 2n)
+			passEvent({ tag: "PassFailed", inner: { error: sdkErrorValue(fakeSdk.ErrorKind.InvalidState, "x"), cause: 0 } }, 2n)
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(never).not.toHaveBeenCalled()

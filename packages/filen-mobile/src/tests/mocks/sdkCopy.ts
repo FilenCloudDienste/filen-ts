@@ -31,7 +31,9 @@ export enum RunState {
 	Running,
 	Pausing,
 	Paused,
-	Cancelling
+	Cancelling,
+	Retrying,
+	WaitingForNetwork
 }
 
 export enum SkipReason_Tags {

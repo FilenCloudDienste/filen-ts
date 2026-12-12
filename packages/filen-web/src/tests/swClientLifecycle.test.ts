@@ -32,6 +32,7 @@ const sdk = vi.hoisted(() => ({
 
 vi.mock("@filen/sdk-rs/service-worker/sdk-rs.js", () => ({
 	default: () => sdk.init.current(),
+	setNetworkOnline: () => undefined,
 	fromStringified: () => {
 		let finish: () => void = () => undefined
 		const streamDone = new Promise<void>(resolve => {

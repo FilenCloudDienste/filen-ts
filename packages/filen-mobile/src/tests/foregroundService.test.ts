@@ -129,7 +129,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.requestPermission).not.toHaveBeenCalled()
 		expect(mockNotifee.displayNotification).toHaveBeenCalledWith(
@@ -148,7 +148,7 @@ describe("foregroundService", () => {
 
 		expect(fgs.isRunning()).toBe(false)
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(fgs.isRunning()).toBe(true)
 
@@ -162,7 +162,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await expect(fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })).rejects.toThrow()
+		await expect(fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })).rejects.toThrow()
 
 		expect(fgs.isRunning()).toBe(false)
 	})
@@ -174,7 +174,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
 		expect(fgs.isRunning()).toBe(false)
@@ -186,7 +186,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.requestPermission).toHaveBeenCalledTimes(1)
 		expect(mockNotifee.displayNotification).toHaveBeenCalledWith(
@@ -205,7 +205,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.5, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockSecureStoreGet).toHaveBeenCalledWith("transfersForegroundServiceEnabled")
 		expect(mockNotifee.registerForegroundService).not.toHaveBeenCalled()
@@ -219,7 +219,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 	})
@@ -230,7 +230,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 	})
@@ -240,8 +240,8 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
-		await fgs.start({ count: 2, progress: 0.1, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
+		await fgs.start({ count: 2, progress: 0.1, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.requestPermission).not.toHaveBeenCalled()
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
@@ -253,8 +253,8 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.requestPermission).toHaveBeenCalledTimes(1)
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
@@ -273,7 +273,7 @@ describe("foregroundService", () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		const controller = new AbortController()
-		const startPromise = fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null }, controller.signal)
+		const startPromise = fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null }, controller.signal)
 
 		controller.abort()
 		resolveRequest?.({ authorizationStatus: 2 })
@@ -291,7 +291,7 @@ describe("foregroundService", () => {
 		const controller = new AbortController()
 		controller.abort()
 
-		await fgs.start({ count: 1, progress: 0.5, speed: 512, copyingItems: null }, controller.signal)
+		await fgs.start({ count: 1, progress: 0.5, speed: 512, copyingItems: null, retryState: null }, controller.signal)
 
 		expect(mockNotifee.registerForegroundService).not.toHaveBeenCalled()
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
@@ -300,7 +300,7 @@ describe("foregroundService", () => {
 	it("update before successful start is a no-op", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.update({ count: 1, progress: 0.5, speed: 0, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.5, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
 	})
@@ -308,12 +308,12 @@ describe("foregroundService", () => {
 	it("update after successful start calls displayNotification with the new progress payload", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
 
 		vi.clearAllMocks()
 		mockFormatBytesPerSecond.mockImplementation((speed: number) => `${speed}B/s`)
 
-		await fgs.update({ count: 3, progress: 0.75, speed: 2048, copyingItems: null })
+		await fgs.update({ count: 3, progress: 0.75, speed: 2048, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 		expect(mockNotifee.displayNotification).toHaveBeenCalledWith(
@@ -335,7 +335,7 @@ describe("foregroundService", () => {
 	it("stop after successful start calls stopForegroundService once", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 		await fgs.stop()
 		await fgs.stop()
 
@@ -347,7 +347,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(fgs.isRunning()).toBe(true)
 
@@ -361,7 +361,7 @@ describe("foregroundService", () => {
 	it("TC-11: update clears running when displayNotification rejects, so the host can re-arm start()", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
 
 		expect(fgs.isRunning()).toBe(true)
 
@@ -369,7 +369,7 @@ describe("foregroundService", () => {
 		// app is backgrounded. update() must self-heal by clearing `running` rather than throwing.
 		mockNotifee.displayNotification.mockRejectedValueOnce(new Error("service not live"))
 
-		await expect(fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null })).resolves.toBeUndefined()
+		await expect(fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null })).resolves.toBeUndefined()
 
 		expect(fgs.isRunning()).toBe(false)
 	})
@@ -377,7 +377,7 @@ describe("foregroundService", () => {
 	it("TC-12: the OS timing the foreground service out clears running, so no start is issued from the background", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
 
 		expect(fgs.isRunning()).toBe(true)
 
@@ -396,7 +396,7 @@ describe("foregroundService", () => {
 		// the timeout, since each further update would ask notifee to start a fresh service.
 		mockNotifee.displayNotification.mockClear()
 
-		await fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
 	})
@@ -404,7 +404,7 @@ describe("foregroundService", () => {
 	it("TC-12: the timeout is also observed while backgrounded, where it actually fires", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
 
 		const onBackgroundEvent = mockNotifee.onBackgroundEvent.mock.calls[0]?.[0] as (event: { type: number }) => Promise<void>
 
@@ -420,7 +420,7 @@ describe("foregroundService", () => {
 	it("TC-12: unrelated notifee events leave the mirror alone", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 512, copyingItems: null, retryState: null })
 
 		const onForegroundEvent = mockNotifee.onForegroundEvent.mock.calls[0]?.[0] as (event: { type: number }) => void
 
@@ -435,12 +435,12 @@ describe("foregroundService", () => {
 	it("says what is being copied when copies are all that runs", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 2, progress: 0.43, speed: 2048, copyingItems: 12 })
+		await fgs.start({ count: 2, progress: 0.43, speed: 2048, copyingItems: 12, retryState: null })
 
 		expect(mockT).toHaveBeenCalledWith("copying_progress", { count: 12, percent: "43", speed: "2048B/s" })
 		expect(mockNotifee.displayNotification).toHaveBeenLastCalledWith(expect.objectContaining({ body: "copying_progress" }))
 
-		await fgs.update({ count: 3, progress: 0.5, speed: 2048, copyingItems: null })
+		await fgs.update({ count: 3, progress: 0.5, speed: 2048, copyingItems: null, retryState: null })
 
 		expect(mockT).toHaveBeenLastCalledWith("transfers_progress", { count: 3, percent: "50", speed: "2048B/s" })
 		expect(mockNotifee.displayNotification).toHaveBeenLastCalledWith(expect.objectContaining({ body: "transfers_progress" }))
@@ -502,7 +502,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.requestPermission).toHaveBeenCalledTimes(1)
 		expect(mockNotifee.displayNotification).toHaveBeenCalledWith(
@@ -527,7 +527,7 @@ describe("foregroundService", () => {
 	it("display sets progress.current to clamped percent and indeterminate false when ratio > 0", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 2, progress: 0.6, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 2, progress: 0.6, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 
@@ -543,7 +543,7 @@ describe("foregroundService", () => {
 	it("display sets indeterminate true when count > 0 and ratio is 0", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 3, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 3, progress: 0, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 
@@ -558,7 +558,7 @@ describe("foregroundService", () => {
 	it("display uses em-dash speedText and does not call formatBytesPerSecond when speed is zero", async () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.5, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.5, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockFormatBytesPerSecond).not.toHaveBeenCalled()
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
@@ -569,7 +569,7 @@ describe("foregroundService", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.5, speed: 512, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.5, speed: 512, copyingItems: null, retryState: null })
 
 		expect(mockFormatBytesPerSecond).toHaveBeenCalledWith(512)
 	})
@@ -598,7 +598,7 @@ describe("foregroundService", () => {
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
 		await fgs.init()
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
 		await fgs.stop()
 		await fgs.openSettings()
 
@@ -632,14 +632,14 @@ describe("notification dedupe", () => {
 	it("notificationContent derives the displayed percent, body and indeterminate flag", async () => {
 		const { notificationContent } = await import("@/features/transfers/foregroundService")
 
-		expect(notificationContent({ count: 2, progress: 0.426, speed: 2048, copyingItems: null })).toEqual({
+		expect(notificationContent({ count: 2, progress: 0.426, speed: 2048, copyingItems: null, retryState: null })).toEqual({
 			body: "transfers_progress",
 			percent: 43,
 			indeterminate: false
 		})
 		expect(mockT).toHaveBeenLastCalledWith("transfers_progress", { count: 2, percent: "43", speed: "2048B/s" })
 
-		expect(notificationContent({ count: 1, progress: 0, speed: 0, copyingItems: 5 })).toEqual({
+		expect(notificationContent({ count: 1, progress: 0, speed: 0, copyingItems: 5, retryState: null })).toEqual({
 			body: "copying_progress",
 			percent: 0,
 			indeterminate: true
@@ -647,10 +647,23 @@ describe("notification dedupe", () => {
 		expect(mockT).toHaveBeenLastCalledWith("copying_progress", { count: 5, percent: "0", speed: "—" })
 
 		// Rounds to 0 but is not indeterminate: only an exact 0 ratio is.
-		expect(notificationContent({ count: 1, progress: 0.004, speed: 0, copyingItems: null })).toMatchObject({
+		expect(notificationContent({ count: 1, progress: 0.004, speed: 0, copyingItems: null, retryState: null })).toMatchObject({
 			percent: 0,
 			indeterminate: false
 		})
+	})
+
+	it("notificationContent leads with what the transfers wait on and keeps the figures", async () => {
+		const { notificationContent } = await import("@/features/transfers/foregroundService")
+
+		expect(notificationContent({ count: 2, progress: 0.5, speed: 0, copyingItems: null, retryState: "waitingForNetwork" })).toEqual({
+			body: "transfers_status_waiting_for_network · transfers_progress",
+			percent: 50,
+			indeterminate: false
+		})
+		expect(notificationContent({ count: 1, progress: 0.5, speed: 0, copyingItems: null, retryState: "retrying" }).body).toBe(
+			"transfers_status_retrying · transfers_progress"
+		)
 	})
 
 	it("update skips a re-post whose rendered content is unchanged", async () => {
@@ -659,28 +672,28 @@ describe("notification dedupe", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.251, speed: 2048, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.251, speed: 2048, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 
 		// Raw floats moved, but the percent and one-decimal speed text did not.
-		await fgs.update({ count: 1, progress: 0.2512, speed: 2049, copyingItems: null })
-		await fgs.update({ count: 1, progress: 0.2534, speed: 2050, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.2512, speed: 2049, copyingItems: null, retryState: null })
+		await fgs.update({ count: 1, progress: 0.2534, speed: 2050, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(1)
 
 		// The speed text changes.
-		await fgs.update({ count: 1, progress: 0.2534, speed: 4096, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.2534, speed: 4096, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(2)
 
 		// The percent changes.
-		await fgs.update({ count: 1, progress: 0.26, speed: 4096, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.26, speed: 4096, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(3)
 
 		// The count changes.
-		await fgs.update({ count: 2, progress: 0.26, speed: 4096, copyingItems: null })
+		await fgs.update({ count: 2, progress: 0.26, speed: 4096, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(4)
 		expect(mockNotifee.displayNotification).toHaveBeenLastCalledWith(
@@ -696,8 +709,8 @@ describe("notification dedupe", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null })
-		await fgs.update({ count: 1, progress: 0.001, speed: 0, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null })
+		await fgs.update({ count: 1, progress: 0.001, speed: 0, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(2)
 		expect(mockNotifee.displayNotification).toHaveBeenLastCalledWith(
@@ -711,7 +724,7 @@ describe("notification dedupe", () => {
 		interpolateT()
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
-		const snapshot = { count: 1, progress: 0.5, speed: 1024, copyingItems: null }
+		const snapshot = { count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null }
 
 		await fgs.start(snapshot)
 		await fgs.stop()
@@ -738,15 +751,15 @@ describe("notification dedupe", () => {
 
 		const { default: fgs } = await import("@/features/transfers/foregroundService")
 
-		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.25, speed: 1024, copyingItems: null, retryState: null })
 
 		mockNotifee.displayNotification.mockRejectedValueOnce(new Error("service not live"))
 
-		await fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null })
+		await fgs.update({ count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(fgs.isRunning()).toBe(false)
 
-		await fgs.start({ count: 1, progress: 0.5, speed: 1024, copyingItems: null })
+		await fgs.start({ count: 1, progress: 0.5, speed: 1024, copyingItems: null, retryState: null })
 
 		expect(mockNotifee.displayNotification).toHaveBeenCalledTimes(3)
 		expect(fgs.isRunning()).toBe(true)

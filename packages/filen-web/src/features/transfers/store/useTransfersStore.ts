@@ -3,7 +3,7 @@ import { create } from "zustand"
 import { useShallow } from "zustand/shallow"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { DriveItem } from "@/features/drive/lib/item"
-import { clampedRatio, type DriveJobKind } from "@filen/shared"
+import { clampedRatio, type DriveJobKind, type TransferRetryState } from "@filen/shared"
 import type { DesktopTransferProgress } from "@filen/shared/desktop"
 import { withoutKey } from "@/lib/utils"
 
@@ -82,6 +82,10 @@ export interface Transfer {
 	// When it failed on the network with a source to run again from; lib/autoRestart.ts restarts it once Filen is
 	// reachable again.
 	networkFailedAt?: number
+	// An active row the SDK holds on the network (sending a failed request again, or waiting for the device's
+	// network): cleared by the SDK's resume or end and by its settle, never by bytes (other chunks move while one waits,
+	// and the SDK says a state only once).
+	retryState?: TransferRetryState
 }
 
 // What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
@@ -601,7 +605,8 @@ export interface TransfersStore {
 	setProgress: (id: string, bytesTransferred: number) => void
 	// setProgress for every transfer one progress batch of the SDK worker names (progressChannel.ts), in
 	// one update: rows, and the files of directory runs.
-	setProgressMany: (bytesById: Readonly<Record<string, number>>) => void
+	// `statesById`: the retry states the batch carries (null clears one).
+	setProgressMany: (bytesById: Readonly<Record<string, number>>, statesById?: Readonly<Record<string, TransferRetryState | null>>) => void
 	// Updates a transfer's total size after add() — every upload and single-file download already
 	// knows its size upfront (the source File/DriveItem carries it), but a zip transfer's total isn't
 	// known until the SDK's own progress callback reports it, and can keep growing as the recursive
@@ -801,7 +806,9 @@ function settleState(state: TransfersData, id: string, status: TerminalStatus, e
 		return state
 	}
 
-	draft.replace(position, error === undefined ? { ...target, status } : { ...target, status, error })
+	const settled = withRetryState(target, undefined)
+
+	draft.replace(position, error === undefined ? { ...settled, status } : { ...settled, status, error })
 	rowsMovedAt.delete(id)
 
 	// Only the first settle of an active row counts toward its run.
@@ -999,8 +1006,9 @@ function applyNativeProgressState(state: TransfersData, updates: readonly Deskto
 		moved += rowMoved
 		rowSpeedSamples[update.id] = appendSample(rowSpeedSamples[update.id], now, update.bytes)
 
-		if (target.bytesTransferred !== update.bytes || target.size !== update.size) {
-			draft.replace(position, { ...target, size: update.size, bytesTransferred: update.bytes })
+		// The host sends a row's retry state with each of its figures: none is none.
+		if (target.bytesTransferred !== update.bytes || target.size !== update.size || target.retryState !== update.retry) {
+			draft.replace(position, withRetryState({ ...target, size: update.size, bytesTransferred: update.bytes }, update.retry))
 
 			if (target.bytesTransferred !== update.bytes) {
 				rowsMovedAt.set(update.id, now)
@@ -1137,9 +1145,61 @@ interface RunFile {
 	bytesTransferred: number
 	startedAt: number
 	movedAt: number
+	retryState?: TransferRetryState
 }
 
 const runFiles = new Map<string, RunFile>()
+
+// `row` with `state` as its retry state; the same row when that changes nothing.
+function withRetryState(row: Transfer, state: TransferRetryState | undefined): Transfer {
+	if (row.retryState === state) {
+		return row
+	}
+
+	const next = { ...row }
+
+	if (state === undefined) {
+		delete next.retryState
+	} else {
+		next.retryState = state
+	}
+
+	return next
+}
+
+// What a directory run's row shows of its files on the way: waiting for the network over retrying.
+function runRetryState(batchId: string): TransferRetryState | undefined {
+	let state: TransferRetryState | undefined
+
+	for (const file of runFiles.values()) {
+		if (file.batchId !== batchId || file.retryState === undefined) {
+			continue
+		}
+
+		if (file.retryState === "waitingForNetwork") {
+			return file.retryState
+		}
+
+		state = file.retryState
+	}
+
+	return state
+}
+
+function syncRunRetryState(draft: RowsDraft, batchId: string): void {
+	const position = draft.position(batchId)
+	const row = draft.rows[position]
+
+	if (row === undefined || !isActiveTransfer(row.status)) {
+		return
+	}
+
+	const next = withRetryState(row, runRetryState(batchId))
+
+	if (next !== row) {
+		draft.replace(position, next)
+	}
+}
 
 // A directory run's file still on its way, for the diagnostics log.
 export function runFileOf(id: string): Readonly<RunFile> | undefined {
@@ -1213,13 +1273,15 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 	setProgress: (id, bytesTransferred) => {
 		get().setProgressMany({ [id]: bytesTransferred })
 	},
-	setProgressMany: bytesById => {
+	setProgressMany: (bytesById, statesById) => {
 		set(state => {
 			const draft = new RowsDraft(state.transfers)
 			const now = Date.now()
 			let rowSpeedSamples: Record<string, SpeedSample[]> | undefined
 			// Per run: the bytes it moved (a restart moves none) and how far its total went, either way.
 			const runs = new Map<string, { moved: number; delta: number }>()
+			// Runs whose files' retry states changed.
+			const retryRuns = new Set<string>()
 			let moved = 0
 			let reported = false
 
@@ -1267,9 +1329,8 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 					continue
 				}
 
-				draft.replace(position, { ...target, bytesTransferred })
-
 				if (bytesTransferred !== target.bytesTransferred) {
+					draft.replace(position, { ...target, bytesTransferred })
 					rowsMovedAt.set(id, now)
 				}
 
@@ -1292,8 +1353,44 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 				}
 			}
 
+			for (const id in statesById) {
+				const retryState = statesById[id] ?? undefined
+				const file = runFiles.get(id)
+
+				if (file !== undefined) {
+					if (file.retryState !== retryState) {
+						if (retryState === undefined) {
+							delete file.retryState
+						} else {
+							file.retryState = retryState
+						}
+
+						retryRuns.add(file.batchId)
+					}
+
+					continue
+				}
+
+				const position = draft.position(id)
+				const target = draft.rows[position]
+
+				if (target === undefined || !isActiveTransfer(target.status)) {
+					continue
+				}
+
+				const next = withRetryState(target, retryState)
+
+				if (next !== target) {
+					draft.replace(position, next)
+				}
+			}
+
+			for (const batchId of retryRuns) {
+				syncRunRetryState(draft, batchId)
+			}
+
 			if (!reported) {
-				return state
+				return draft.changed ? draft.result() : state
 			}
 
 			const update: Partial<TransfersStore> = {
@@ -1575,6 +1672,10 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 		set(state => {
 			const batch = state.uploadBatches[file.batchId]
 			const draft = new RowsDraft(state.transfers)
+
+			if (file.retryState !== undefined) {
+				syncRunRetryState(draft, file.batchId)
+			}
 			let uploadBatches = state.uploadBatches
 			let evicted: string[] = []
 			const samples: Partial<TransfersStore> = {}

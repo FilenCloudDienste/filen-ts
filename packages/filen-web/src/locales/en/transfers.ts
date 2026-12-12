@@ -86,6 +86,10 @@ export const transfers = {
 	transfersStatusExtracting: "Extracting",
 	/** Transfer row and job card — status of an archive job queued behind another: the browser tab runs one archive job (compress, extract or archive listing) at a time */
 	transfersStatusWaitingForSlot: "Waiting for another archive job",
+	/** Transfer row, job card and sync transfer — leads the running figures while the transfer sends a failed request again */
+	transfersStatusRetrying: "Retrying…",
+	/** Transfer row, job card and sync transfer — leads the running figures while the device has no network and the transfer waits for it */
+	transfersStatusWaitingForNetwork: "Waiting for connection…",
 	/** Transfer row — status label once a transfer finished, where no direction-specific word applies */
 	transfersStatusDone: "Done",
 	/** Transfer row — status label once an upload finished */

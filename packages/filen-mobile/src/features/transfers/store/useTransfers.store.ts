@@ -3,7 +3,7 @@ import * as FileSystem from "expo-file-system"
 import type { AnyNormalDir, FilenSdkErrorInterface, UploadError, DownloadError, NonRootItem } from "@filen/sdk-rs"
 import type { DriveItem } from "@/types"
 import type { CopyJobGlyph } from "@/features/copy/copyAdapter"
-import { clampedRatio } from "@filen/shared"
+import { clampedRatio, type TransferRetryState } from "@filen/shared"
 
 type UploadErrors = {
 	upload: UploadError[]
@@ -25,6 +25,10 @@ export type Transfer = {
 	bytesTransferred: number
 	startedAt: number
 	paused: boolean
+	// The SDK holds it on the network (retrying a request, or waiting for the device's network): cleared by the SDK's
+	// resume or end, never by bytes (other chunks move while one waits); a settled transfer leaves the list with it.
+	// A copy row takes its job's.
+	retryState?: TransferRetryState
 	abort: () => void
 	pause: () => void
 	resume: () => void

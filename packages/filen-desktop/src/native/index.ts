@@ -153,6 +153,8 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 	let offline: { engine: OfflineEngine; ops: OfflineOpHandlers; sdk: OfflineSdk } | null = null
 	let subscribed = false
 	let mountsSubscribed = false
+	// Main's word on the device's network (`network`): the SDK starts online.
+	let networkOnline = true
 	let revoked = false
 	const plans = createPlanRegistry()
 	const abort = new AbortController()
@@ -226,6 +228,13 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 	}
 
+	// Process-global: both clients' transfers hear it. An addon that predates it (a development override) hears nothing.
+	function applyNetwork(addon: NativeSdk): void {
+		if (typeof addon.setNetworkOnline === "function") {
+			addon.setNetworkOnline(networkOnline)
+		}
+	}
+
 	async function init(message: NativeInit): Promise<void> {
 		phase = "starting"
 
@@ -242,6 +251,10 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		}
 
 		sdk = addon
+
+		if (!networkOnline) {
+			applyNetwork(addon)
+		}
 
 		const clients = clientsFromSession(addon, message.session, message.logLevel, message.speed)
 
@@ -601,6 +614,16 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			case "reconnectSocket":
 				reconnectSocket()
 				reachability.nudged()
+
+				return
+			// Kept until init loaded the addon, then applied to it. Always forwarded: the SDK may have flipped itself online
+			// after a probe answered, so main's word is never a repeat to it.
+			case "network":
+				networkOnline = message.online
+
+				if (sdk !== null) {
+					applyNetwork(sdk)
+				}
 
 				return
 			// Before init built the clients there is nothing to apply it to: main sends it only after init.

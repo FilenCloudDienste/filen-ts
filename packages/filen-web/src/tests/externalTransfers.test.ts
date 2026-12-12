@@ -87,8 +87,17 @@ describe("syncTransferRows", () => {
 			bytes: 1,
 			total: 2,
 			speed: null,
+			retry: null,
 			source: { kind: "sync", pairId: "1", name: "Documents" }
 		})
+	})
+
+	it("carries a sync transfer's retry state", () => {
+		const rows = syncTransferRows([
+			pair("1", "Documents", [{ relPath: "a", direction: "upload", bytes: 1, total: 2, retry: "waitingForNetwork" }])
+		])
+
+		expect(rows[0]?.retry).toBe("waitingForNetwork")
 	})
 
 	it("is empty without an overview (a browser)", () => {
@@ -135,6 +144,7 @@ describe("mountsTransferRows", () => {
 				bytes: 10,
 				total: 40,
 				speed: 5,
+				retry: null,
 				source: { kind: "mounts", role: null }
 			},
 			{
@@ -145,6 +155,7 @@ describe("mountsTransferRows", () => {
 				bytes: 0,
 				total: 0,
 				speed: 0,
+				retry: null,
 				source: { kind: "mounts", role: null }
 			},
 			{ kind: "queued", id: "mounts:queued", count: 3, source: { kind: "mounts", role: "drive" } }

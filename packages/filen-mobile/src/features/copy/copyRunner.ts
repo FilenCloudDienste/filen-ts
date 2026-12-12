@@ -514,7 +514,26 @@ class CopyRunner {
 			const size = job.totals.bytes
 			const bytesTransferred = copyJobShownBytes(job)
 
-			useTransfersStore.getState().setTransfers(prev => prev.map(t => (t.id === id ? { ...t, size, bytesTransferred } : t)))
+			// The job's retry state rides on its row, so the floating bar and the notification follow it.
+			const retryState = job.retryState ?? undefined
+
+			useTransfersStore.getState().setTransfers(prev =>
+				prev.map(t => {
+					if (t.id !== id) {
+						return t
+					}
+
+					const next = { ...t, size, bytesTransferred }
+
+					if (retryState === undefined) {
+						delete next.retryState
+					} else {
+						next.retryState = retryState
+					}
+
+					return next
+				})
+			)
 		}
 
 		const callback: CopyItemsCallback = {

@@ -3,6 +3,7 @@ import {
 	copyJobGlyph,
 	createCopyJob as createSharedCopyJob,
 	isCopyJobRunning,
+	transferRetryStateOf,
 	type CopyJob as SharedCopyJob,
 	type CopyReportInput,
 	type CopyUpdateEvents,
@@ -118,6 +119,7 @@ export function copyUpdateInput(update: CopyUpdateDTO): CopyUpdateInput<CopyJobF
 		pausing: runState === "pausing",
 		paused: runState === "paused",
 		cancelling: runState === "cancelling",
+		retryState: transferRetryStateOf(runState),
 		events: classifyEvents(events)
 	}
 }

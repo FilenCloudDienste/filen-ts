@@ -5,18 +5,9 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { DesktopLockStatus } from "@filen/shared/desktop"
 import { errorMessage, fail, runBounded, waitFor } from "../../support.ts"
 import { desktop, unlockThroughScreen } from "../app.ts"
-import { type ConnectProxy, type Fault, startConnectProxy, type Tunnel } from "../connectProxy.ts"
-import { awaitCloud, hostWindow } from "../awaitCloud.ts"
-import {
-	editTiming,
-	fileLockLog,
-	HEAVY_WAIT_MS,
-	lockWaitNote,
-	outputMark,
-	outputSince,
-	passFailedAt,
-	residualBackoff
-} from "../driveLock.ts"
+import { type ConnectProxy, type Fault, hostMatches, startConnectProxy, type Tunnel } from "../connectProxy.ts"
+import { awaitCloud } from "../awaitCloud.ts"
+import { editTiming, fileLockLog, type GrantTiming, HEAVY_WAIT_MS, outputMark, outputSince, passFailedAt } from "../driveLock.ts"
 import { nothingSeen, pairOf, sha256, sha256File, syncNow, waitPair, watchPairs, type PairWatch } from "../extraPair.ts"
 import { seededBytes } from "../fixtures.ts"
 import type { LaunchExtra } from "../launch.ts"
@@ -46,6 +37,7 @@ import { type Chain, firstPassesDone, type Moment, moment } from "./common.ts"
 //                      pass a syncNow asked for (the cache catches up over HTTP), and once tunnels go through again the socket is back within its proxy
 //                      backoff (60 s at most) and the report clears; the drive reads a file; never offline, no attention
 //   P15 faults         through the same proxy, one at a time, each must fire:
+//                      Ingest and egest match every host of theirs (`ingest.`, `egest.`): sdk-rs rotates among them on retry.
 //                      F1 the first 2 ingest tunnels reset after 512 KiB up; F2 the same on egest, down (sdk-rs speaks
 //                      HTTP/1.1 and moves 1 MiB chunks concurrently, one per tunnel, so the reset lands mid-chunk; the
 //                      cloud file found on syncNow);
@@ -53,11 +45,9 @@ import { type Chain, firstPassesDone, type Moment, moment } from "./common.ts"
 //                      seeded files): retried, every seeded file on disk, no attention; F4 everything throttled to
 //                      256 KiB/s with an 8 MiB upload; F5 the gateway's first reply bytes held 20 s; F6 every ingest
 //                      tunnel reset for 60 s from N's first new one.
-//                      F1-F5 never offline, never error or attention, the file byte for byte; F6 a pass of the pair
-//                      failed during the outage (main.log: sdk-rs retries a pass's chunk requests for about 30 s, so the
-//                      pair reports offline only between passes, which sampling may miss), no error or attention, back online
-//                      within 60 s of the end of the outage, N at drive-write again within its leftover pass backoff
-//                      plus the lock's cap, and the file uploaded within 60 s of that
+//                      F1-F6 never offline, never error or attention, the file byte for byte; F6 also no failed pass
+//                      (sdk-rs retries a transfer's chunks for 15 minutes, at most 30 s apart), and the file uploaded
+//                      within 30 s plus 60 s of the lift, or 60 s of a drive-write N took again after it
 // Every upload's window starts when N gets the account's drive-write, not when the file is written: every deep entry of
 // a run (and of an overlapping one) shares the lock and it has no queue, so N's wait for it can be a chain of other
 // clients' holds (each up to 90 s, PASS_LOCK_MAX_HOLD, or a lease another entry's lost network left for its 60 s TTL),
@@ -69,8 +59,9 @@ import { type Chain, firstPassesDone, type Moment, moment } from "./common.ts"
 const MIB = 1024 * 1024
 const KIB = 1024
 const GATEWAY = "gateway.filen.io"
-const INGEST = "ingest.filen.io"
-const EGEST = "egest.filen.io"
+// Every ingest and egest host (hostMatches).
+const INGEST = "ingest."
+const EGEST = "egest."
 const SOCKET = "socket.filen.io"
 // Below one 1 MiB chunk: a tunnel often carries a single chunk.
 const RESET_BYTES = 512 * KIB
@@ -79,9 +70,8 @@ const EDIT_MS = 60_000
 const FAULT_MS = 3 * 60 * 1000
 const OUTAGE_MS = 60_000
 const RECOVER_MS = 60_000
-// The most of a pass backoff the engine may still have to sleep at F6's lift (sdk-rs doubles it from 2 s per failed pass,
-// each of which retries its chunk requests for about 30 s first).
-const BACKOFF_CAP_MS = 60_000
+// sdk-rs's longest pause between two tries of a transfer's chunk.
+const RETRY_BACKOFF_CAP_MS = 30_000
 // F3's seeded files: enough small ones that the pair root's `dir/download` reply is tens of KiB, far above any other
 // reply the SDK gets from the gateway (lock, messageIds, `v3/dir`, user and keys), so only that listing is reset.
 const F3_FILES = 128
@@ -334,7 +324,9 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 
 		await findings.check("P14 the proxy carried gateway, ingest and egest", () => {
 			const hosts = proxy.hosts()
-			const missing = [GATEWAY, INGEST, EGEST].filter(host => !hosts.includes(`${host}:443`))
+			const missing = [GATEWAY, INGEST, EGEST].filter(
+				host => !proxy.tunnels().some(tunnel => tunnel.port === 443 && hostMatches(tunnel.host, host))
+			)
 
 			if (missing.length > 0) {
 				fail(`no tunnel to ${missing.join(", ")}; tunnels: ${hosts.join(", ")}`)
@@ -478,7 +470,7 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 		)
 
 		await findings.check(
-			"P15 F6 every ingest tunnel reset for 60 s: a pass fails, no error or attention; back online within 60 s, the file uploaded within 60 s of N's next drive-write",
+			"P15 F6 every ingest tunnel reset for 60 s: no pass fails, never offline, error or attention; the file uploaded within 90 s of the lift",
 			async () => {
 				sampler.reset()
 
@@ -500,13 +492,13 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 						// N's pass waiting for the lock (up to HEAVY_WAIT_MS) before any upload, and an idle tunnel's reset fails
 						// nothing.
 						outageAt = await waitFor(
-							`a new ${INGEST} tunnel`,
+							`a new ${INGEST}* tunnel`,
 							HEAVY_WAIT_MS,
 							() => firstNewTunnel(proxy.tunnels(), INGEST, armedAt),
 							500
 						)
 
-						reached = `N reached ${INGEST} ${String(Math.round((outageAt - armedAt) / 1000))} s after the edit`
+						reached = `N reached ${INGEST}* ${String(Math.round((outageAt - armedAt) / 1000))} s after the edit`
 
 						// The outage lasts its whole minute either way: it is the fault.
 						await sleep(Math.max(0, outageAt + OUTAGE_MS - Date.now()))
@@ -515,63 +507,32 @@ export async function runProxyChecks(chain: Chain, options: ProxyCheckOptions): 
 					}
 
 					const lifted = Date.now()
-					const outage = outputSince(chain.appOutput, mark)
-					// The outage failed a pass of the pair: logged as its watch backs off, the pair named by its id.
-					const failedAt = passFailedAt(outage, pair.id, outageAt, lifted)
-					// What the pair's pass backoff still had to run at the lift (the last one logged before it).
-					const backoff = residualBackoff(outage, pair.id, lifted, BACKOFF_CAP_MS)
-
-					findings.info(
-						"P15 F6 a pair sampled offline during the outage",
-						watching.seen().offline ?? `none in a sample every ${seconds(0, POLL_MS)}`
-					)
-					const recovered = await sampler.watch(RECOVER_MS, sample => sample.offline === 0 && sample.errors === 0)
-					// N's next try after the lift: a drive-write grant. The outage fails the pass, which ends it and lets the lock
-					// go, so the retry takes the lock again; a hold of another client (a lease its lost network left included)
-					// delays it up to HEAVY_WAIT_MS. A new ingest tunnel does not show N took the lock again. The upload is timed
-					// from N's latest grant (awaitCloud's host window).
-					const tryCapMs = backoff + HEAVY_WAIT_MS
-					const tried = await hostWindow(
-						fileLockLog(chain.appOutput, mark),
-						{ since: lifted, untilGrantMs: tryCapMs, windowMs: RECOVER_MS, capMs: tryCapMs },
-						async remainingMs => ((await inCloud(name, remainingMs)) ? true : null),
-						UPLOAD_CLOUD_POLL_MS
-					)
-					const uploadedAt = tried.value === null ? null : tried.at
-					const { window } = tried
-					const retried = window.grant
+					// The pass rides the outage out: its next try after the lift lands. A pass lets drive-write go while its
+					// chunks wait and takes it again to commit, so a drive-write after the lift opens the window again.
+					const { at, window } = await awaitCloud({
+						what: `${name} in the cloud`,
+						via: { host: fileLockLog(chain.appOutput, mark), timing: outageTiming(lifted) },
+						probe: async remainingMs => ((await inCloud(name, remainingMs)) ? true : null),
+						pollMs: UPLOAD_CLOUD_POLL_MS
+					})
+					const failedAt = passFailedAt(outputSince(chain.appOutput, mark), pair.id, outageAt, Date.now())
 					const seen = await watching.stop()
-					const timing = `residual backoff ${seconds(0, backoff)}; from the lift to N's latest drive-write ${retried === null ? "never" : seconds(lifted, retried)}`
 
 					if (armed.fired === 0) {
 						fail("the fault never fired")
 					}
 
-					if (failedAt === null) {
-						fail(`no failed pass of ${pair.name} (pair ${pair.id}) logged during the outage`)
-					}
-
-					if (recovered.hit === null) {
-						fail(`not back online within 60 s of the lift: ${describeSample(recovered.last)}`)
-					}
-
-					if (uploadedAt === null && retried === null) {
-						fail(
-							`N did not get drive-write within ${seconds(0, tryCapMs)} of the lift (${timing}): ${lockWaitNote(outputSince(chain.appOutput, mark))}`
-						)
-					}
-
-					if (uploadedAt === null) {
-						fail(
-							`${name} not uploaded within 60 s of N's latest try (${timing}): ${describeSample(recovered.last)}${tried.infra === null ? "" : `; last infra error: ${tried.infra}`}`
-						)
+					if (failedAt !== null) {
+						fail(`a pass of ${pair.name} (pair ${pair.id}) failed ${seconds(outageAt, failedAt)} into the outage`)
 					}
 
 					if ((await cloud.sha256Of(`${options.editCloudDir}/${name}`)) !== sha256(content)) {
 						fail(`${name} in the cloud differs from the local file`)
 					}
 
-					return `fired ${String(armed.fired)}x; ${reached}; a pass failed ${seconds(outageAt, failedAt)} into the outage; back online ${seconds(lifted, recovered.hit.at)} after the lift; ${timing}; uploaded ${retried === null ? `${seconds(lifted, uploadedAt)} after the lift, before a grant was seen` : `${seconds(retried, uploadedAt)} after it`}; ${nothingSeen(seen, ["error", "attention"])}`
+					const grant = window?.grant ?? null
+
+					return `fired ${String(armed.fired)}x; ${reached}; uploaded ${seconds(lifted, at)} after the lift${grant === null ? "" : `, ${seconds(grant, at)} after N's drive-write ${seconds(lifted, grant)} after it`}; ${nothingSeen(seen, ["offline", "error", "attention"])}`
 				} finally {
 					// Idempotent: also ends the loop when a wait or a cloud call above throws.
 					await watching.stop()
@@ -663,11 +624,17 @@ export function listingRetried(
 	)
 }
 
-// When the first tunnel to `host` opened after `since`; null before one did.
+// When the first tunnel to `host` (hostMatches) opened after `since`; null before one did.
 export function firstNewTunnel(tunnels: readonly Pick<Tunnel, "host" | "openedAt">[], host: string, since: number): number | null {
-	const opened = tunnels.filter(tunnel => tunnel.host === host && tunnel.openedAt > since).map(tunnel => tunnel.openedAt)
+	const opened = tunnels.filter(tunnel => hostMatches(tunnel.host, host) && tunnel.openedAt > since).map(tunnel => tunnel.openedAt)
 
 	return opened.length === 0 ? null : Math.min(...opened)
+}
+
+// F6's upload after the lift: sdk-rs's longest retry pause, then RECOVER_MS; or RECOVER_MS from a drive-write N took
+// again (to commit) within HEAVY_WAIT_MS of the lift.
+export function outageTiming(lifted: number): GrantTiming {
+	return { since: lifted, untilGrantMs: RETRY_BACKOFF_CAP_MS + RECOVER_MS, windowMs: RECOVER_MS, capMs: HEAVY_WAIT_MS }
 }
 
 export function tunnelsPerHost(proxy: Pick<ConnectProxy, "tunnels">): string {

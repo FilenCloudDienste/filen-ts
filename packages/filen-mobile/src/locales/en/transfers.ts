@@ -34,6 +34,10 @@ export const transfers = {
 	transfers_progress_one: "{{count}} transfer · {{percent}}% · {{speed}}",
 	/** Android foreground-service notification body while transfers run (plural). {{count}} is the transfer count, {{percent}} the overall progress, {{speed}} the human-readable speed */
 	transfers_progress_other: "{{count}} transfers · {{percent}}% · {{speed}}",
+	/** Transfer row status, notification and floating-bar lead while the transfer sends a failed request again; the progress follows it */
+	transfers_status_retrying: "Retrying…",
+	/** Transfer row status, notification and floating-bar lead while the transfer waits for the device to get a network; the progress follows it */
+	transfers_status_waiting_for_network: "Waiting for connection…",
 	/** Finished-transfer row outcome label shown when a transfer completed successfully */
 	transfer_completed: "Completed",
 	/** Finished-transfer row outcome label: directory transfer resolved but {{count}} entries failed (singular) */

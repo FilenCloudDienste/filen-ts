@@ -33,6 +33,8 @@ export type NativeSdk = Pick<
 	| "rcloneForceUnmount"
 	| "rcloneRecoverStale"
 	| "rcloneStopUnder"
+	| "setNetworkOnline"
+	| "SyncFailureStep"
 >
 
 export type SyncEngine = sdk.JsSyncEngine

@@ -145,3 +145,12 @@ export enum DriveEvent_Tags {
 	DeleteAll = "DeleteAll",
 	DeleteVersioned = "DeleteVersioned"
 }
+
+export enum TransferNetState_Tags {
+	Retrying = "Retrying",
+	WaitingForNetwork = "WaitingForNetwork",
+	Resumed = "Resumed",
+	Ended = "Ended"
+}
+
+export const setNetworkOnline = vi.fn()

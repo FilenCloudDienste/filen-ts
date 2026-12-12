@@ -1,6 +1,7 @@
 import * as Comlink from "comlink"
 import init, {
 	initThreadPool,
+	setNetworkOnline,
 	UnauthClient,
 	type Client,
 	type JsClientConfig,
@@ -25,6 +26,26 @@ export function startThreadPool(threads: number): Promise<Result<unknown>> {
 // compile; without one the wasm is fetched beside this worker, where the runtime's thread workers fetch it too.
 export async function initSdk(module: WebAssembly.Module | null): Promise<void> {
 	await init({ module_or_path: module ?? new URL("sdk-rs_bg.wasm", self.location.href) })
+
+	sdkStarted = true
+
+	// The SDK starts online; only a page that reported otherwise before the start needs telling.
+	if (!networkOnline) {
+		setNetworkOnline(false)
+	}
+}
+
+let sdkStarted = false
+let networkOnline = true
+
+// The page's interface state (lib/sdk/sdkNetwork.ts), kept until the SDK started: transfers that fail while it is
+// down wait for the network instead of spending their retries.
+export function setSdkNetworkOnline(online: boolean): void {
+	networkOnline = online
+
+	if (sdkStarted) {
+		setNetworkOnline(online)
+	}
 }
 
 // The module this worker's SDK was instantiated from (wasm-bindgen keeps it on its init function), null before init.

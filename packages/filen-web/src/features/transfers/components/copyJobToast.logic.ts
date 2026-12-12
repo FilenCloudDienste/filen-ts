@@ -3,6 +3,7 @@ import { isCopyTrashPending, type CopyJob } from "@/features/drive/lib/copy.logi
 import { RESULT_TOAST_MS, RESULT_TOAST_WITH_PROBLEMS_MS } from "@/lib/toastDurations"
 import { type ErrorDTO } from "@/lib/sdk/errors"
 import type { NamespaceKey } from "@/lib/i18n"
+import { retryStatusLabelKey } from "@/features/transfers/components/transferRow.logic"
 
 // Pure reads of a copy job for its progress card, so what the card says is testable without rendering.
 
@@ -43,6 +44,8 @@ export function copyJobTitle(job: CopyJob): CopyJobTitle {
 export type CopyJobStatusKey =
 	| "transfersStatusDone"
 	| "transfersStatusPaused"
+	| "transfersStatusRetrying"
+	| "transfersStatusWaitingForNetwork"
 	| "transfersCopyFailedItems"
 	| "transfersCopyPhaseCancelling"
 	| "transfersCopyPhasePausing"
@@ -117,6 +120,10 @@ function runningStatus(job: CopyJob): CopyJobStatus {
 
 	if (job.pausing) {
 		return { kind: "key", key: "transfersCopyPhasePausing" }
+	}
+
+	if (job.retryState !== null) {
+		return { kind: "key", key: retryStatusLabelKey(job.retryState) }
 	}
 
 	switch (job.phase) {

@@ -29,6 +29,7 @@ export function rowOf(transfer: DesktopTransfer, batch: UploadBatchRef | undefin
 		startedAt: transfer.startedAt,
 		native: true,
 		...(transfer.revealable ? { revealable: true as const } : {}),
+		...(transfer.retry === undefined ? {} : { retryState: transfer.retry }),
 		...(transfer.origin === "offline" ? { offline: true as const } : {}),
 		...(transfer.origin === "offline" && transfer.itemUuid !== undefined ? { offlineItem: transfer.itemUuid } : {}),
 		...(batch === undefined ? {} : { batch })

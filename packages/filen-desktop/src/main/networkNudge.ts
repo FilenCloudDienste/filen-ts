@@ -1,6 +1,7 @@
 // Electron's `net.isOnline()` has no change event. With no window (so no page reachability) and the native host
 // running, main polls it and nudges the host's socket when the network returns, instead of leaving it to its backoff.
-// A wake nudges at once and once more later, since the network often comes up only after the resume.
+// A wake nudges at once and once more later, since the network often comes up only after the resume. Every reading,
+// the baseline included, also goes to setOnline (the host's transfers wait while offline); it drops repeats itself.
 
 export const NET_POLL_MS = 5000
 export const RESUME_REPEAT_MS = 10_000
@@ -8,6 +9,7 @@ export const RESUME_REPEAT_MS = 10_000
 export interface NetworkNudgeDeps {
 	isOnline(): boolean
 	nudge(): void
+	setOnline(online: boolean): void
 }
 
 export interface NetworkNudge {
@@ -45,8 +47,13 @@ export function createNetworkNudge(deps: NetworkNudgeDeps): NetworkNudge {
 			}
 
 			last = deps.isOnline()
+			deps.setOnline(last)
 			poll = setInterval(() => {
 				const online = deps.isOnline()
+
+				if (online !== last) {
+					deps.setOnline(online)
+				}
 
 				if (online && !last) {
 					deps.nudge()

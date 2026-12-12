@@ -14,6 +14,7 @@ import { EarlyCancels } from "@/workers/earlyCancels"
 import { getAppliedTransferConfig } from "@/features/settings/lib/transferConfig"
 import { SDK_THUMBNAIL_DECODES } from "@/features/drive/lib/thumbnails.logic"
 import { log } from "@/lib/log"
+import { onSdkNetworkChange, sdkNetworkIsOnline } from "@/lib/sdk/sdkNetwork"
 
 // Every thumbnail decode of the page runs in an SDK instance of its own, in its own worker (thumbnail.worker.ts),
 // never in the SDK worker: wasm memory never shrinks, and decodes grow it by up to their memory budget each, which
@@ -88,6 +89,12 @@ function prepare(handle: WorkerHandle<ThumbnailWorkerApi>): Prepared {
 
 	const remote = import.meta.env.VITE_E2E === "1" ? trackWorkerCalls(handle.remote, LABEL) : handle.remote
 	const startedAt = performance.now()
+
+	// Ahead of the start (Comlink keeps the order); the SDK starts online.
+	if (!sdkNetworkIsOnline()) {
+		postNetwork(remote, false)
+	}
+
 	const ready = (async () => {
 		const module = await sdkApi.wasmModule().catch((e: unknown) => {
 			log.warn(LABEL, "the SDK worker's module is unavailable; compiling", e)
@@ -114,6 +121,20 @@ function prepare(handle: WorkerHandle<ThumbnailWorkerApi>): Prepared {
 
 	return state
 }
+
+function postNetwork(remote: Remote, online: boolean): void {
+	remote.setNetworkOnline(online).catch((e: unknown) => {
+		log.debug(LABEL, "network state not posted", e)
+	})
+}
+
+onSdkNetworkChange(online => {
+	const state = live === null ? undefined : prepared.get(live)
+
+	if (state !== undefined) {
+		postNetwork(state.remote, online)
+	}
+})
 
 function posted(call: Promise<void>): void {
 	call.catch((e: unknown) => {

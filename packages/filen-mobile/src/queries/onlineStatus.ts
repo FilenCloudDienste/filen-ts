@@ -4,6 +4,7 @@ import { AppState } from "react-native"
 import { NETINFO_CONFIG } from "@/constants"
 import reachability from "@/lib/reachability"
 import logger from "@/lib/logger"
+import { startSdkNetworkFeed } from "@/lib/sdkNetwork"
 
 // NetInfo.configure MUST run before the first NetInfo.addEventListener anywhere in the app:
 // configure() tears down NetInfo's internal state — severing every existing subscription ("calling
@@ -14,6 +15,9 @@ import logger from "@/lib/logger"
 // permanently "offline" until the process died. Keeping configure and the subscription in this one
 // module makes the ordering impossible to break from the outside.
 NetInfo.configure(NETINFO_CONFIG)
+
+// Before the first interface report, so the SDK hears it too.
+startSdkNetworkFeed(reachability)
 
 // NetInfo reports the interface; whether Filen answers is the SDK probe's (lib/reachability.ts).
 // Both meet in reachability.isOnline(), which is what onlineManager (and useIsOnline) reads.

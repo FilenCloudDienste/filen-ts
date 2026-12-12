@@ -20,7 +20,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import type { DesktopTransferResult } from "@filen/shared/desktop"
-import { formatBytes, formatBytesFixed, isJobRunning, isWaitingForArchiveSlot, cn } from "@filen/shared"
+import { formatBytes, formatBytesFixed, isJobRunning, isWaitingForArchiveSlot, cn, type TransferRetryState } from "@filen/shared"
 import {
 	isActiveTransfer,
 	isDirectoryRunRow,
@@ -35,7 +35,8 @@ import {
 	activeStatusLabelKey,
 	finishedStatusLabelKey,
 	jobDetailsLabelKey,
-	offersNativeReveal
+	offersNativeReveal,
+	retryStatusLabelKey
 } from "@/features/transfers/components/transferRow.logic"
 import { errorDtoOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { desktopBridge } from "@/lib/desktop"
@@ -95,13 +96,15 @@ function TransferGlyph({
 	progress,
 	icon,
 	trashing,
-	waiting
+	waiting,
+	retry
 }: {
 	transfer: Transfer
 	progress: number
 	icon: ReactNode
 	trashing: boolean
 	waiting: boolean
+	retry: TransferRetryState | null
 }) {
 	const { t } = useTranslation("transfers")
 	const active = isActiveTransfer(transfer.status)
@@ -123,11 +126,11 @@ function TransferGlyph({
 		<ProgressGlyph
 			label={transfer.name}
 			progress={active ? progress : null}
-			valueText={t(activeStatusLabelKey(transfer.direction, transfer.paused, waiting))}
-			stalled={transfer.paused || trashing}
+			valueText={t(activeStatusLabelKey(transfer.direction, transfer.paused, waiting, retry))}
+			stalled={transfer.paused || trashing || retry !== null}
 			icon={icon}
 			badge={badge}
-			badgeClassName={badgeTone(transfer, trashing)}
+			badgeClassName={badgeTone(transfer, trashing || retry !== null)}
 		/>
 	)
 }
@@ -212,12 +215,13 @@ export function ProgressGlyph({
 // Solid fills only: the badge sits over the ring and the icon, where a translucent one reads as a smudge.
 // Running and done are the strong fill; a stalled state (paused, moving to the trash, finished with
 // some items failed) the quieter one; a failure the destructive one.
-function badgeTone(transfer: Transfer, trashing: boolean): string {
+// `held`: moving to the trash, or held on the network.
+function badgeTone(transfer: Transfer, held: boolean): string {
 	if (transfer.status === "error") {
 		return "bg-destructive text-white"
 	}
 
-	if (trashing || transfer.paused || transfer.status === "completedWithErrors") {
+	if (held || transfer.paused || transfer.status === "completedWithErrors") {
 		return "bg-muted-foreground text-background"
 	}
 
@@ -268,6 +272,9 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 
 		return job !== undefined && isWaitingForArchiveSlot(job)
 	})
+	// Where the SDK holds it on the network: a drive job's off its job.
+	const jobRetry = useDriveJobsStore(state => (isJob ? (state.jobs[transfer.id]?.retryState ?? null) : null))
+	const retry = active ? (transfer.retryState ?? jobRetry) : null
 	// What "Show in directory" opens: a landed upload's file or a job's own result (its archive, or the
 	// first item it created), which the runners also set as the row's item.
 	const jobItem = useDriveJobsStore(state => {
@@ -306,6 +313,7 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 		details = [t("transfersRowScanning", { count: runFiles.files }), formatBytesFixed(runFiles.bytes)]
 	} else if (active) {
 		details = [
+			retry === null ? null : t(retryStatusLabelKey(retry)),
 			runFiles === null ? null : t("transfersRowFilesProgress", { done: runFiles.settled, count: runFiles.files }),
 			runningDetails({
 				transferred: transfer.bytesTransferred,
@@ -350,6 +358,7 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 				icon={icon}
 				trashing={trashing}
 				waiting={waiting}
+				retry={retry}
 			/>
 			<div className="min-w-0 flex-1">
 				<p className="truncate text-sm font-medium">{transfer.name}</p>

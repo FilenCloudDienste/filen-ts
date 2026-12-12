@@ -1,5 +1,6 @@
 import path from "node:path"
 import type * as Napi from "@filen/sdk-rs"
+import { transferRetryStateOf, type TransferRetryState } from "@filen/shared/transferRetry"
 import { DESKTOP_OFFLINE_UUID_RE, type DesktopSdkRef, type DesktopTransferError, type DesktopTransferOutcome } from "@filen/shared/desktop"
 import { SdkShapeError, ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
@@ -95,6 +96,9 @@ interface Entry {
 	readonly abort: AbortController
 	size: number
 	bytes: number
+	// Where the SDK holds it on the network (onNetworkState), sent with its figures; only the SDK's resume or end clears
+	// it (other chunks move while one waits).
+	retry: TransferRetryState | null
 	// Directory transfers: counts only, never the items.
 	files: DirectoryFiles | null
 	// Directory downloads: the files the scan found, which done + failed must reach.
@@ -272,7 +276,8 @@ export function createTransferRegistry(
 				k: "progress",
 				id: entry.id,
 				size: entry.size,
-				bytes: entry.bytes
+				bytes: entry.bytes,
+				...(entry.retry === null ? {} : { retry: entry.retry })
 			})
 		}
 
@@ -298,6 +303,18 @@ export function createTransferRegistry(
 	function addBytes(entry: Entry, delta: bigint): void {
 		entry.bytes += Number(delta)
 		touch(entry)
+	}
+
+	// The SDK's onNetworkState for `entry`: changes only.
+	function netState(entry: Entry): (state: Napi.TransferNetState) => void {
+		return state => {
+			const retry = transferRetryStateOf(state.tag)
+
+			if (retry !== entry.retry) {
+				entry.retry = retry
+				touch(entry)
+			}
+		}
 	}
 
 	function resize(entry: Entry, size: number): void {
@@ -544,7 +561,12 @@ export function createTransferRegistry(
 			const offlineFile = deps.offlineFile
 
 			if (stored === null || offlineFile === null || !(await copyStored(entry, offlineFile, stored.uuid, stored.size, staging))) {
-				await client.downloadFileToPath(file, staging, { onUpdate: delta => addBytes(entry, delta) }, entry.future)
+				await client.downloadFileToPath(
+					file,
+					staging,
+					{ onUpdate: delta => addBytes(entry, delta), onNetworkState: netState(entry) },
+					entry.future
+				)
 			}
 		})
 	}
@@ -669,7 +691,8 @@ export function createTransferRegistry(
 						files,
 						errors.map(error => ({ path: error.path, error: error.error }))
 					)
-				}
+				},
+				onNetworkState: netState(entry)
 			},
 			target,
 			entry.future
@@ -809,7 +832,7 @@ export function createTransferRegistry(
 						noExifOverride: false
 					},
 					spec.path,
-					{ onUpdate: delta => addBytes(entry, delta) },
+					{ onUpdate: delta => addBytes(entry, delta), onNetworkState: netState(entry) },
 					entry.future
 				)
 
@@ -902,6 +925,7 @@ export function createTransferRegistry(
 					resumed: new Set(),
 					size: 0,
 					bytes: 0,
+					retry: null,
 					files: null,
 					scanTotal: null,
 					dirty: false,

@@ -1,4 +1,5 @@
 import type { ErrorDTO } from "@/lib/sdk/errors"
+import type { TransferRetryState } from "@filen/shared/transferRetry"
 
 // Single source of truth for the service worker's own contract — the version it reports at
 // `/__sw/version` (bump on any change to sw.ts's runtime behavior, never on app/feature versioning)
@@ -162,8 +163,9 @@ export const SW_MSG_CANCEL_DOWNLOAD = "FILEN_SW_CANCEL_DOWNLOAD"
 // What the SW reports on a watched download's port. `total` is null while unknown (a zip's grows as the
 // SDK walks its items). A cancel, from the page or the browser's own download UI, is a failure of kind
 // "Cancelled".
+// `retry`: where the SDK holds the download on the network; absent while it moves.
 export type SwDownloadStatus =
-	| { type: "progress"; bytes: number; total: number | null }
+	| { type: "progress"; bytes: number; total: number | null; retry?: TransferRetryState }
 	| { type: "reading" }
 	| { type: "done" }
 	| { type: "failed"; error: ErrorDTO }

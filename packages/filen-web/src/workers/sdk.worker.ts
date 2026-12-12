@@ -66,6 +66,7 @@ import {
 	type AddTagToNoteResponse,
 	type EmbeddedPreviewResult,
 	type ManagedFuture,
+	type TransferNetState,
 	type SocketEvent,
 	type ListenerHandle,
 	type Chat,
@@ -89,7 +90,18 @@ import {
 } from "@filen/sdk-rs"
 import { isOfflineReadable, offlineFilesApi, suspendOfflineFile } from "@/workers/offlineFiles"
 import { readLocalRange } from "@/workers/localRead"
-import { InFlight, isUuid, nameCollisionKey, resolveUploadName, run, runTimeout, type SdkNameRules, type UploadName } from "@filen/shared"
+import {
+	InFlight,
+	isUuid,
+	nameCollisionKey,
+	resolveUploadName,
+	run,
+	runTimeout,
+	transferRetryStateOf,
+	type SdkNameRules,
+	type TransferRetryState,
+	type UploadName
+} from "@filen/shared"
 import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX, SHARED_DIRECTORY_NOT_FOUND } from "@/lib/sdk/errors"
 import {
 	compressReportToDTO,
@@ -162,7 +174,14 @@ import { readAudioMetadata as parseAudioMetadata, type AudioMetadataDeps, type A
 import { createMemorySink, toRawPreviewResult, type RawPreviewResult } from "@/features/preview/lib/rawPreview.logic"
 import { probeSource, probeVideo, type ProbeTier, type VideoProbe } from "@filen/shared/videos"
 import { asByteStream } from "@/lib/media/imageSniff"
-import { clientFromStringified, compiledSdkModule, exposeWithErrorDTOs, initSdk, startThreadPool } from "@/workers/sdkRuntime"
+import {
+	clientFromStringified,
+	compiledSdkModule,
+	exposeWithErrorDTOs,
+	initSdk,
+	setSdkNetworkOnline,
+	startThreadPool
+} from "@/workers/sdkRuntime"
 import { EarlyCancels } from "@/workers/earlyCancels"
 import { exposeRangePort } from "@/lib/media/rangePort"
 import { serveFileSyncRange } from "@/lib/media/syncRangeServe"
@@ -375,9 +394,11 @@ async function withTransferControls<T>(transferId: string, fn: (managedFuture: M
 // lot posted every PROGRESS_THROTTLE_MS, which the page applies in one store write. An op awaits the post
 // carrying its own last count before it returns, so its final bytes are in the store before it settles: the
 // sink's port and this worker's own are different channels, with no order between them. A directory run's
-// file is the exception (see uploadFile).
-let progressSink: ((bytesById: Record<string, number>) => unknown) | undefined
+// file is the exception (see uploadFile). A transfer's retry states (the SDK's onNetworkState, changes only) ride the
+// same posts: the latest per id, null once it moves again.
+let progressSink: ((bytesById: Record<string, number>, statesById: Record<string, TransferRetryState | null>) => unknown) | undefined
 let pendingProgress = new Map<string, number>()
+let pendingStates = new Map<string, TransferRetryState | null>()
 let progressTimer: ReturnType<typeof setTimeout> | undefined
 let progressPosted: Promise<unknown> = Promise.resolve()
 
@@ -388,15 +409,17 @@ function postProgress(): Promise<unknown> {
 		progressTimer = undefined
 	}
 
-	if (pendingProgress.size === 0 || progressSink === undefined) {
+	if ((pendingProgress.size === 0 && pendingStates.size === 0) || progressSink === undefined) {
 		return progressPosted
 	}
 
 	const bytesById = Object.fromEntries(pendingProgress)
+	const statesById = Object.fromEntries(pendingStates)
 
 	pendingProgress = new Map()
+	pendingStates = new Map()
 	// The page may be gone: nothing is waiting for its answer then.
-	progressPosted = Promise.resolve(progressSink(bytesById)).catch(() => undefined)
+	progressPosted = Promise.resolve(progressSink(bytesById, statesById)).catch(() => undefined)
 
 	return progressPosted
 }
@@ -409,10 +432,25 @@ function progressTo(transferId: string): (bytes: bigint) => void {
 		}
 
 		pendingProgress.set(transferId, Number(bytes))
+		scheduleProgress()
+	}
+}
 
-		progressTimer ??= setTimeout(() => {
-			void postProgress()
-		}, PROGRESS_THROTTLE_MS)
+function scheduleProgress(): void {
+	progressTimer ??= setTimeout(() => {
+		void postProgress()
+	}, PROGRESS_THROTTLE_MS)
+}
+
+// The `onNetworkState` an op hands the SDK for `transferId`.
+function netStateTo(transferId: string): (state: TransferNetState) => void {
+	return state => {
+		if (progressSink === undefined) {
+			return
+		}
+
+		pendingStates.set(transferId, transferRetryStateOf(state.type))
+		scheduleProgress()
 	}
 }
 
@@ -1962,6 +2000,7 @@ const api = {
 					knownSize: file.size > 0 ? file.size : undefined,
 					...(file.type ? { mime: file.type } : {}),
 					progress,
+					onNetworkState: netStateTo(transferId),
 					managedFuture
 				})
 			} finally {
@@ -1971,6 +2010,7 @@ const api = {
 					await postProgress()
 				} else {
 					pendingProgress.delete(transferId)
+					pendingStates.delete(transferId)
 				}
 			}
 		}
@@ -2051,7 +2091,7 @@ const api = {
 				knownSize: size !== undefined && size > 0 ? size : undefined,
 				...(mime ? { mime } : {}),
 				...uploadTimes(options),
-				...(transferId === undefined ? {} : { progress: progressTo(transferId) }),
+				...(transferId === undefined ? {} : { progress: progressTo(transferId), onNetworkState: netStateTo(transferId) }),
 				managedFuture
 			})
 
@@ -2205,7 +2245,13 @@ const api = {
 
 		await withTransferControls(transferId, async managedFuture => {
 			try {
-				await c.downloadFileToWriter({ file, writer, progress: progressTo(transferId), managedFuture })
+				await c.downloadFileToWriter({
+					file,
+					writer,
+					progress: progressTo(transferId),
+					onNetworkState: netStateTo(transferId),
+					managedFuture
+				})
 			} finally {
 				await postProgress()
 			}
@@ -2250,8 +2296,12 @@ const api = {
 		)
 	},
 	// The page's one progress sink (see postProgress), registered once before its first transfer.
-	setProgressSink(sink: (bytesById: Record<string, number>) => unknown): void {
+	setProgressSink(sink: (bytesById: Record<string, number>, statesById: Record<string, TransferRetryState | null>) => unknown): void {
 		progressSink = sink
+	},
+	// Whether the page has a network interface (lib/sdk/sdkNetwork.ts).
+	setNetworkOnline(online: boolean): void {
+		setSdkNetworkOnline(online)
 	},
 	// ── Transfer control ─────────────────────────────────────────────────────
 	// A directory upload's run: one stop and pause for all of its files, opened before the first of them so

@@ -18,7 +18,8 @@ import {
 	passEvent,
 	REMOTE_ROOT,
 	report,
-	sdkError
+	sdkError,
+	syncFailure
 } from "./nativeFakes.ts"
 
 beforeEach(() => {
@@ -790,7 +791,7 @@ describe("native ops", () => {
 				unsyncableTotal: 4n,
 				guard: { tag: "RestoreUnfinished", inner: { deletions: 2n } },
 				scanGaps: [
-					{ relPath: "locked", cause: { tag: "Unreadable", inner: { kind: "PermissionDenied" } } },
+					{ relPath: "locked", cause: { tag: "Unreadable", inner: { kind: "PermissionDenied", cause: 0 } } },
 					{ relPath: "busy", cause: { tag: "ChangedDuringScan" } }
 				],
 				scanGapsTotal: 140n
@@ -917,7 +918,7 @@ describe("native ops", () => {
 		state.pairs = state.pairs.map(pair => ({ ...pair, firstPassCompleted: true }))
 		await host.passEnded(1n, report({ heldDeletions: 3n }))
 		await host.passEnded(1n, null)
-		await host.passEnded(1n, report({ passError: "x" }))
+		await host.passEnded(1n, report({ passFailure: syncFailure(fakeSdk.ErrorKind.Server, "x") }))
 		expect(engine.setDeleteGuard).toHaveBeenCalledOnce()
 
 		await host.passEnded(1n, report())

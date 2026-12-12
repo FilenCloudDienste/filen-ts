@@ -3,6 +3,7 @@ import { copyJobPercent, copyJobRate, formatBytesPerSecond } from "@filen/shared
 import type { CopyJob } from "@/features/copy/copyAdapter"
 import { getCopyJob } from "@/features/copy/store/useCopyJobs.store"
 import type { FinishedTransfer, Transfer } from "@/features/transfers/store/useTransfers.store"
+import { retryStateLabelKey } from "@/features/transfers/retryState"
 
 // The items being copied when copies are all that runs, for the floating bar and the Android
 // notification; null when anything else runs too (or nothing does).
@@ -24,8 +25,15 @@ export function copyingItemCount(transfers: readonly Transfer[]): number | null 
 	return items
 }
 
-// A running copy's state line: one text, no second icon.
+// A running copy's state line: one text, no second icon. A job held on the network leads with that.
 export function copyRowStatus(job: CopyJob | undefined, rowPaused: boolean, t: TFunction): string {
+	const text = copyRowText(job, rowPaused, t)
+	const held = job !== undefined && !rowPaused && !job.paused && !job.cancelling && job.cancelRequest === null
+
+	return held && job.retryState !== null ? `${t(retryStateLabelKey(job.retryState))} · ${text}` : text
+}
+
+function copyRowText(job: CopyJob | undefined, rowPaused: boolean, t: TFunction): string {
 	if (!job) {
 		return t("copy_preparing")
 	}
