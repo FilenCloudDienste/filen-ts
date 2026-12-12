@@ -31,7 +31,16 @@ const { exposed, fakeClient, fakeUnauth } = vi.hoisted(() => {
 				>(),
 			downloadFileToWriter:
 				vi.fn<(params: { progress: BytesProgress; onNetworkState?: (state: { type: string }) => void }) => Promise<void>>(),
-			downloadItemsToZip: vi.fn<(items: unknown, writer: unknown, progress: ZipProgress, managedFuture: unknown) => Promise<void>>(),
+			downloadItemsToZip:
+				vi.fn<
+					(
+						items: unknown,
+						writer: unknown,
+						progress: ZipProgress,
+						managedFuture: unknown,
+						onNetworkState?: (state: { type: string }) => void
+					) => Promise<void>
+				>(),
 			free: vi.fn()
 		}
 	}
@@ -151,6 +160,34 @@ describe("sdk worker progress channel", () => {
 		await api.downloadFileToWriter(FILE, "t1", WRITER)
 
 		expect(sink).toHaveBeenCalledExactlyOnceWith({}, { t1: null })
+	})
+
+	it("carries a zip's network states in the same batches, posted before the op returns", async () => {
+		const onProgress = vi.fn<ZipProgress>()
+
+		fakeClient.downloadItemsToZip.mockImplementation((_items, _writer, progress, _managedFuture, onNetworkState) => {
+			progress(1n, 10n, 0n, 2n)
+			onNetworkState?.({ type: "retrying" })
+			onNetworkState?.({ type: "waitingForNetwork" })
+
+			return Promise.resolve()
+		})
+
+		await api.downloadItemsToZip([] as AnyItemWithContext[], "z1", WRITER, onProgress)
+
+		// Its bytes go to its own progress callback; only its state rides the sink.
+		expect(sink).toHaveBeenCalledExactlyOnceWith({}, { z1: "waitingForNetwork" })
+
+		sink.mockClear()
+		fakeClient.downloadItemsToZip.mockImplementation((_items, _writer, _progress, _managedFuture, onNetworkState) => {
+			onNetworkState?.({ type: "ended" })
+
+			return Promise.resolve()
+		})
+
+		await api.downloadItemsToZip([] as AnyItemWithContext[], "z1", WRITER, onProgress)
+
+		expect(sink).toHaveBeenCalledExactlyOnceWith({}, { z1: null })
 	})
 
 	it("batches every transfer in flight, posting at the throttle cadence while they run", async () => {

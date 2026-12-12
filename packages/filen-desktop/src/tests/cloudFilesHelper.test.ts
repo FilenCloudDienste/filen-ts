@@ -43,7 +43,7 @@ function setup(
 	const warns: string[] = []
 	const events: CloudFilesEvent[] = []
 	const spawned: { file: string; args: string[] }[] = []
-	const state = { keepAlive: options.keepAlive ?? false, replays: 0 }
+	const state = { keepAlive: options.keepAlive ?? false, replays: 0, online: true, runningChanges: 0 }
 	const helper = createCloudFilesHelper({
 		command: () => ({ file: "C:\\app\\filen-cloud-files.exe", args: ["--state-dir", "C:\\state"] }),
 		spawn: (file, args) => {
@@ -68,7 +68,11 @@ function setup(
 		},
 		onEvent: event => events.push(event),
 		log: { info: message => infos.push(message), warn: message => warns.push(message) },
-		now: () => Date.now()
+		now: () => Date.now(),
+		networkOnline: () => state.online,
+		runningChanged: () => {
+			state.runningChanges++
+		}
 	})
 
 	return { helper, procs, infos, warns, events, spawned, state }
@@ -143,11 +147,13 @@ describe("createCloudFilesHelper", () => {
 		expect(helper.running()).toBe(false)
 		await expect(helper.call({ t: "listRoots" })).resolves.toEqual({ roots: [] })
 		expect(spawned).toEqual([{ file: "C:\\app\\filen-cloud-files.exe", args: ["--state-dir", "C:\\state"] }])
-		expect(procs[0]?.requests).toEqual([{ t: "listRoots", id: 1 }])
+		// The hello's network state takes the first id.
+		expect(procs[0]?.network).toEqual([{ t: "network", id: 1, online: true }])
+		expect(procs[0]?.requests).toEqual([{ t: "listRoots", id: 2 }])
 		expect(helper.running()).toBe(true)
 	})
 
-	it("numbers requests from 1 and sends one at a time", async () => {
+	it("numbers requests after the hello's network state and sends one at a time", async () => {
 		let release: (() => void) | null = null
 		const { helper, procs } = setup({
 			responder: (request, proc) => {
@@ -184,7 +190,7 @@ describe("createCloudFilesHelper", () => {
 		release!()
 		await expect(unregister).resolves.toMatchObject({ unregistered: true })
 		await expect(state).resolves.toMatchObject({ state: "idle" })
-		expect(procs[0]?.requests.map(request => request.id)).toEqual([1, 2])
+		expect(procs[0]?.requests.map(request => request.id)).toEqual([2, 3])
 	})
 
 	it("rejects an error reply with its code and the helper's message, redacted", async () => {
@@ -781,6 +787,166 @@ describe("createCloudFilesHelper", () => {
 
 		await expect(helper.call({ t: "getState" })).resolves.toMatchObject({ state: "idle" })
 		expect(procs).toHaveLength(6)
+	})
+})
+
+describe("createCloudFilesHelper's network state", () => {
+	it("tells a helper the state right after its hello, before the request", async () => {
+		const { helper, procs, state } = setup()
+
+		state.online = false
+		await helper.call({ t: "getState" })
+
+		expect(procs[0]?.network).toEqual([{ t: "network", id: 1, online: false }])
+		expect(procs[0]?.requests).toEqual([{ t: "getState", id: 2 }])
+	})
+
+	it("never starts a helper for a change, and tells the one started later the state then", async () => {
+		const { helper, procs, spawned, state } = setup()
+
+		state.online = false
+		helper.networkChanged()
+		await settle()
+		expect(spawned).toEqual([])
+		expect(helper.running()).toBe(false)
+
+		await helper.call({ t: "listRoots" })
+		expect(procs[0]?.network.map(request => request["online"])).toEqual([false])
+	})
+
+	it("sends a change at once, outside the queue, and only a change", async () => {
+		const { helper, procs, state, warns } = setup({
+			responder: (request, proc) => (request.t === "getState" ? { stall: true } : defaultResponder(request, proc))
+		})
+		const stalled = helper.call({ t: "getState" }).catch(() => undefined)
+
+		await settle()
+		expect(procs[0]?.requests.map(request => request.t)).toEqual(["getState"])
+
+		state.online = false
+		helper.networkChanged()
+		helper.networkChanged()
+		state.online = true
+		helper.networkChanged()
+		helper.networkChanged()
+		await settle()
+
+		expect(procs[0]?.network.map(request => [request.id, request["online"]])).toEqual([
+			[1, true],
+			[3, false],
+			[4, true]
+		])
+		// Their replies came while the getState waited: theirs, never its.
+		expect(warns.filter(line => line.includes("no waiting request"))).toEqual([])
+
+		const proc = procs[0]
+
+		proc?.writeEvent({
+			t: "reply",
+			id: 2,
+			ok: true,
+			value: { state: "idle", userId: null, root: null, watching: false, pendingUploads: null }
+		})
+		await stalled
+		expect(warns).toEqual([])
+	})
+
+	it("tells a restarted helper after its hello, whatever the one before was told", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const replayed: (number | undefined)[] = []
+		const { helper, procs, state } = setup({
+			keepAlive: true,
+			replay: async call => {
+				// The new helper was told before the replay's first request.
+				replayed.push(procs.at(-1)?.network.length)
+				await call({ t: "listRoots" })
+			}
+		})
+
+		await helper.call({ t: "getState" })
+		state.online = false
+		helper.networkChanged()
+		await settle()
+		procs[0]?.exit(1)
+		await settle()
+		await vi.advanceTimersByTimeAsync(1000)
+		await settle()
+
+		expect(procs).toHaveLength(2)
+		expect(procs[0]?.network.map(request => request["online"])).toEqual([true, false])
+		expect(procs[1]?.network.map(request => request["online"])).toEqual([false])
+		expect(replayed).toEqual([1])
+		expect(procs[1]?.requests.map(request => request.t)).toEqual(["listRoots"])
+	})
+
+	it("stops telling a helper that predates network, across its restarts", async () => {
+		const { helper, procs, state, infos, warns } = setup({
+			spawn: () => {
+				const proc = new FakeHelperProcess()
+
+				proc.networkAnswer = { error: { code: "unknownMessage", message: "no request named network" } }
+
+				return proc
+			}
+		})
+
+		await helper.call({ t: "getState" })
+		state.online = false
+		helper.networkChanged()
+		await helper.idle()
+		await helper.call({ t: "getState" })
+
+		expect(procs).toHaveLength(2)
+		expect(procs[0]?.network).toHaveLength(1)
+		expect(procs[1]?.network).toEqual([])
+		expect(infos).toContain("cloud-files: the helper predates network; not telling it the network state")
+		expect(warns).toEqual([])
+	})
+
+	it("warns of a network refusal other than unknownMessage and keeps the helper", async () => {
+		const { helper, procs, warns } = setup({
+			spawn: () => {
+				const proc = new FakeHelperProcess()
+
+				proc.networkAnswer = { error: { code: "invalidMessage", message: "bad" } }
+
+				return proc
+			}
+		})
+
+		await helper.call({ t: "getState" })
+		expect(warns).toEqual(["cloud-files: network refused: invalidMessage"])
+		expect(procs[0]?.kills).toBe(0)
+	})
+
+	it("only warns of a network reply value that is not {}, keeping the helper and its request", async () => {
+		const { helper, procs, warns } = setup({
+			spawn: () => {
+				const proc = new FakeHelperProcess()
+
+				proc.networkAnswer = { value: { online: true } }
+
+				return proc
+			}
+		})
+
+		await expect(helper.call({ t: "getState" })).resolves.toMatchObject({ state: "idle" })
+		await settle()
+		expect(warns).toEqual(["cloud-files: malformed network reply; ignored"])
+		expect(procs[0]?.kills).toBe(0)
+		expect(helper.running()).toBe(true)
+	})
+
+	it("tells main whenever a helper starts or goes away", async () => {
+		const { helper, procs, state } = setup()
+
+		await helper.call({ t: "getState" })
+		expect(state.runningChanges).toBe(1)
+		procs[0]?.exit(3)
+		await settle()
+		expect(state.runningChanges).toBe(2)
+		expect(helper.running()).toBe(false)
 	})
 })
 

@@ -512,7 +512,10 @@ function handleZipDownload(event: FetchEvent, id: string, pending: PendingZipDow
 				(bytesWritten, totalBytes) => {
 					stream.progress(Number(bytesWritten), Number(totalBytes))
 				},
-				{}
+				{},
+				(state: SwTransferNetState) => {
+					stream.network(transferRetryStateOf(state.type))
+				}
 			),
 		{ stream, cancelledByBrowser: watched.cancelledByBrowser }
 	)

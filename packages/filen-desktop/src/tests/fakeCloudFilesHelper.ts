@@ -42,6 +42,13 @@ function fail(id: number, code: string, message: string): void {
 }
 
 function handle(request: { t: string; id: number; userId?: string; root?: string }): void {
+	// Answered by the reader, as the helper does: never a request of its own, so never counted.
+	if (request.t === "network") {
+		reply(request.id, {})
+
+		return
+	}
+
 	if (answered >= crashAfter) {
 		exit(3)
 

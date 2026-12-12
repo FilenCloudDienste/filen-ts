@@ -8,6 +8,8 @@ import {
 	SW_MSG_INIT_CLIENT,
 	SW_MSG_REGISTER_DOWNLOAD,
 	SW_MSG_REGISTER_PREVIEW,
+	SW_MSG_REGISTER_ZIP_DOWNLOAD,
+	SW_MSG_WATCH_DOWNLOAD,
 	SW_MSG_LOG,
 	SW_MSG_REREGISTER,
 	SW_MSG_STREAM_GONE,
@@ -27,7 +29,9 @@ vi.mock("@/lib/log", async () => await vi.importActual("@/lib/log"))
 const sdk = vi.hoisted(() => ({
 	streamError: null as Error | null,
 	// A stream the test settles by hand.
-	deferred: null as PromiseWithResolvers<undefined> | null
+	deferred: null as PromiseWithResolvers<undefined> | null,
+	// The onNetworkState the last zip stream was handed.
+	zipNet: undefined as ((state: { type: string }) => void) | undefined
 }))
 
 vi.mock("@filen/sdk-rs/service-worker/sdk-rs.js", () => ({
@@ -36,7 +40,18 @@ vi.mock("@filen/sdk-rs/service-worker/sdk-rs.js", () => ({
 	fromStringified: () => ({
 		free: () => undefined,
 		downloadFileToWriter: () =>
-			sdk.deferred?.promise ?? (sdk.streamError === null ? Promise.resolve() : Promise.reject(sdk.streamError))
+			sdk.deferred?.promise ?? (sdk.streamError === null ? Promise.resolve() : Promise.reject(sdk.streamError)),
+		downloadItemsToZip: (
+			_items: unknown,
+			_writer: unknown,
+			_progress: unknown,
+			_managedFuture: unknown,
+			onNetworkState?: (state: { type: string }) => void
+		) => {
+			sdk.zipNet = onNetworkState
+
+			return sdk.deferred?.promise ?? Promise.resolve()
+		}
 	})
 }))
 
@@ -156,7 +171,43 @@ async function registerPreview(id: string, size = 1_000): Promise<void> {
 beforeEach(async () => {
 	sdk.streamError = null
 	sdk.deferred = null
+	sdk.zipNet = undefined
 	await loadSw()
+})
+
+describe("sw.ts zip downloads", () => {
+	it("tells the page's watcher where the SDK holds a zip on the network, and when it moves again", async () => {
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		await message({ type: SW_MSG_REGISTER_ZIP_DOWNLOAD, id: "z1", items: [], name: "a.zip" })
+
+		const statuses: unknown[] = []
+
+		listeners.get("message")?.({
+			data: { type: SW_MSG_WATCH_DOWNLOAD, id: "z1" },
+			ports: [{ postMessage: (status: unknown) => void statuses.push(status), close: () => undefined }],
+			waitUntil: () => undefined
+		})
+
+		sdk.deferred = Promise.withResolvers()
+
+		const response = await answer("z1")
+
+		expect(response?.status).toBe(200)
+		await vi.waitFor(() => {
+			expect(sdk.zipNet).toBeTypeOf("function")
+		})
+
+		sdk.zipNet?.({ type: "waitingForNetwork" })
+
+		expect(statuses.at(-1)).toMatchObject({ type: "progress", retry: "waitingForNetwork" })
+
+		sdk.zipNet?.({ type: "resumed" })
+
+		expect(statuses.at(-1)).toMatchObject({ type: "progress" })
+		expect(statuses.at(-1)).not.toHaveProperty("retry")
+
+		sdk.deferred.resolve(undefined)
+	})
 })
 
 describe("sw.ts instance", () => {

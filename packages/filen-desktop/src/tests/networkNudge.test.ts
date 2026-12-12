@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createNetworkNudge, NET_POLL_MS, RESUME_REPEAT_MS } from "../main/networkNudge.ts"
+import { createNetworkNudge, createNetworkState, NET_POLL_MS, RESUME_REPEAT_MS } from "../main/networkNudge.ts"
 
 describe("createNetworkNudge", () => {
 	beforeEach(() => {
@@ -115,5 +115,42 @@ describe("createNetworkNudge", () => {
 		vi.advanceTimersByTime(NET_POLL_MS * 4)
 		expect(setOnline.mock.calls).toEqual([[false], [true], [false]])
 		watch.stop()
+	})
+})
+
+describe("createNetworkState", () => {
+	it("starts online and hands each change, and only a change, to both the host and the helper", () => {
+		const host: boolean[] = []
+		const helper: boolean[] = []
+		const state = createNetworkState(online => {
+			host.push(online)
+			helper.push(online)
+		})
+
+		expect(state.online()).toBe(true)
+		state.set(true)
+		state.set(false)
+		state.set(false)
+		expect(state.online()).toBe(false)
+		state.set(true)
+		expect(host).toEqual([false, true])
+		expect(helper).toEqual([false, true])
+	})
+
+	it("takes the poll's readings and the page's events as one source", () => {
+		vi.useFakeTimers()
+
+		const changes: boolean[] = []
+		const state = createNetworkState(online => changes.push(online))
+		const readings = [false, false, true]
+		const watch = createNetworkNudge({ isOnline: () => readings.shift() ?? true, nudge: vi.fn(), setOnline: state.set })
+
+		// The page went offline before the window closed: the poll's offline baseline repeats it.
+		state.set(false)
+		watch.setWatching(true)
+		vi.advanceTimersByTime(NET_POLL_MS * 2)
+		watch.stop()
+		expect(changes).toEqual([false, true])
+		expect(state.online()).toBe(true)
 	})
 })

@@ -63,8 +63,12 @@ export class FakeHelperProcess implements HelperProcessLike {
 	readonly stdout = new PassThrough()
 	readonly stderr = new PassThrough()
 	readonly requests: FakeRequest[] = []
-	// Raw request lines, as written.
+	// Raw request lines, as written; network lines are only in `network`.
 	readonly rawLines: string[] = []
+	// The network requests, which the helper's reader answers itself, never behind a request in hand: answered {}
+	// unless `networkAnswer` says otherwise (an older helper's unknownMessage, say), and kept out of `requests`.
+	readonly network: FakeRequest[] = []
+	networkAnswer: FakeAnswer | null = null
 	kills = 0
 	exited: number | null | undefined = undefined
 	private readonly exitListeners: ((code: number | null) => void)[] = []
@@ -112,10 +116,19 @@ export class FakeHelperProcess implements HelperProcessLike {
 	}
 
 	private receive(line: string): void {
-		this.rawLines.push(line)
-
 		const request = JSON.parse(line) as FakeRequest
 
+		if (request.t === "network") {
+			this.network.push(request)
+
+			if (this.exited === undefined && this.kills === 0) {
+				this.answer(request, this.networkAnswer ?? { value: {} })
+			}
+
+			return
+		}
+
+		this.rawLines.push(line)
 		this.requests.push(request)
 
 		// A killed process answers nothing more, though its exit is reported later.
@@ -123,8 +136,10 @@ export class FakeHelperProcess implements HelperProcessLike {
 			return
 		}
 
-		const answer = this.responder(request, this)
+		this.answer(request, this.responder(request, this))
+	}
 
+	private answer(request: FakeRequest, answer: FakeAnswer): void {
 		if ("value" in answer) {
 			this.writeLine(JSON.stringify({ t: "reply", id: request.id, ok: true, value: answer.value }))
 		} else if ("error" in answer) {

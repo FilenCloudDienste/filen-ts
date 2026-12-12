@@ -10,7 +10,7 @@ import { pinned, tagged } from "../../../shared/schema.ts"
 // unregister's `hold`, and the phase `held` and listRoots' `held` that only a root it held reports), and for a request
 // only a parent that knows it sends (identify; abandon, whose reply alone carries `abandoned` and the error notHeld). A
 // helper that predates hold answers an unregister with `hold` invalidMessage and an abandon unknownMessage, changing
-// nothing either way.
+// nothing either way. `network` too is only sent by a parent that knows it; an older helper answers it unknownMessage.
 export const CLOUD_FILES_PROTOCOL = 1
 
 // The longest line main reads from the helper, in bytes. The helper's longest is far shorter: its lists stop at 1000
@@ -187,6 +187,16 @@ export type CloudFilesRequest =
 	| { t: "identify"; path: string }
 
 export type CloudFilesOp = CloudFilesRequest["t"]
+
+// Whether the device has a network interface, for the helper's transfers to wait while offline. The helper's reader
+// answers it at once (value `{}`), never behind the request in hand, so it is sent outside the queue of requests.
+export interface CloudFilesNetworkRequest {
+	t: "network"
+	online: boolean
+}
+
+// The value of a network reply.
+export const NETWORK_VALUE_SCHEMA = type({ "+": "reject" })
 
 // `held`: a root an unregister with `hold` held, served to the helper's own uploads alone when it is served, registered
 // and not served otherwise (pendingUploads null).
@@ -604,7 +614,7 @@ export function parseHelperLine(text: string): ParsedLine {
 }
 
 // A request's line, without its newline: `t` and `id` first, then the request's fields.
-export function requestLine(id: number, request: CloudFilesRequest): string {
+export function requestLine(id: number, request: CloudFilesRequest | CloudFilesNetworkRequest): string {
 	const { t, ...fields } = request
 
 	return JSON.stringify({ t, id, ...fields })

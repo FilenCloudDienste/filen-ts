@@ -298,7 +298,9 @@ describe("stopBeforeQuit", () => {
 			replay: () => Promise.resolve(),
 			onEvent: () => undefined,
 			log: { info: () => undefined, warn: () => undefined },
-			now: () => Date.now()
+			now: () => Date.now(),
+			networkOnline: () => true,
+			runningChanged: () => undefined
 		})
 		// An unregister in flight, as a sign-out's teardown leaves one.
 		const pending = helper.call({ t: "unregister", userId: "42", deleteHydrated: true }).catch(() => undefined)

@@ -4,27 +4,19 @@ import { actionFailureText, failureText } from "../native/errors.ts"
 import { fakeSdk, readErrorValue } from "./nativeFakes.ts"
 
 // The texts the pair showed before failures were typed (sdk-rs 0.5.47's passError, ActionFailed, PassFailed and the
-// watch's lastError strings), from the same errors as 0.5.50 hands them over.
+// watch's lastError strings), from the same errors as 0.5.51 hands them over, isWorded set as it sets it.
 const STEP = fakeSdk.SyncFailureStep
 
-const plain = readErrorValue(
-	"Error of kind Reqwest: context: uploading chunk 3, error: connection reset",
-	'FilenSdkError { kind: Reqwest, inner: Some(reqwest::Error { kind: Request }), context: Some("uploading chunk 3") }',
-	"connection reset"
-)
-const halted = readErrorValue(
-	"Error of kind Reqwest: error: the remote could not be reached",
-	"FilenSdkError { kind: Reqwest, inner: Some(Halted { reason: RemoteUnavailable, cause: Unreachable, error: None }), context: None }",
-	"the remote could not be reached"
-)
+const plain = readErrorValue("Error of kind Reqwest: context: uploading chunk 3, error: connection reset", "connection reset")
+const halted = readErrorValue("Error of kind Reqwest: error: the remote could not be reached", "the remote could not be reached")
 const unrecorded = readErrorValue(
 	"Error of kind Database: error: a record of work already done could not be written",
-	"FilenSdkError { kind: Database, inner: Some(RecordNotWritten { cause: Store, error: FilenSdkError }), context: None }",
 	"a record of work already done could not be written"
 )
 
-function failure(step: number, error: SyncFailure["error"], relPath = ""): SyncFailure {
-	return { relPath, step, cause: 0, error } as unknown as SyncFailure
+// `isWorded` as the SDK sets it: the engine words the error itself.
+function failure(step: number, error: SyncFailure["error"], relPath = "", isWorded = false): SyncFailure {
+	return { relPath, step, cause: 0, error, isWorded } as unknown as SyncFailure
 }
 
 describe("failureText", () => {
@@ -41,8 +33,10 @@ describe("failureText", () => {
 	})
 
 	it("reads a halt and a store failure as their own words", () => {
-		expect(failureText(fakeSdk, failure(STEP.Upload, halted, "a/b.txt"))).toBe("the remote could not be reached")
-		expect(failureText(fakeSdk, failure(STEP.RecordOutcome, unrecorded))).toBe("a record of work already done could not be written")
+		expect(failureText(fakeSdk, failure(STEP.Upload, halted, "a/b.txt", true))).toBe("the remote could not be reached")
+		expect(failureText(fakeSdk, failure(STEP.RecordOutcome, unrecorded, "", true))).toBe(
+			"a record of work already done could not be written"
+		)
 	})
 
 	it("words the store's steps as the SDK does", () => {
@@ -70,11 +64,11 @@ describe("actionFailureText", () => {
 	})
 
 	it("is the words of an error the engine words itself", () => {
-		expect(actionFailureText(failure(STEP.LocalScan, halted, "a"))).toBe("the remote could not be reached")
+		expect(actionFailureText(failure(STEP.LocalScan, halted, "a", true))).toBe("the remote could not be reached")
 	})
 })
 
-// Every error the engine words itself: its debug text names the words, its Display wraps them, its inner message is them.
+// Every error the engine words itself (isWorded): its Display wraps the words, its inner message is them.
 const WORDED_KINDS = [
 	['Scan(Io { path: "a" })', "local scan: a: permission denied"],
 	["Rules(Parse { level: User })", "the user ignore patterns could not be read: line 3"],
@@ -90,16 +84,22 @@ const WORDED_KINDS = [
 ] as const
 
 describe("worded failures", () => {
-	it.each(WORDED_KINDS)("reads %s as its words alone, at any step and path", (inner, line) => {
-		const error = readErrorValue(
-			`Error of kind Io: error: ${line}`,
-			`FilenSdkError { kind: Io, inner: Some(${inner}), context: None }`,
-			line
-		)
+	it.each(WORDED_KINDS)("reads %s as its words alone, at any step and path", (_kind, line) => {
+		const error = readErrorValue(`Error of kind Io: error: ${line}`, line)
 
-		expect(failureText(fakeSdk, failure(STEP.Pass, error))).toBe(line)
-		expect(failureText(fakeSdk, failure(STEP.DriveLock, error))).toBe(line)
-		expect(failureText(fakeSdk, failure(STEP.LocalScan, error, "a"))).toBe(line)
-		expect(actionFailureText(failure(STEP.Upload, error, "a"))).toBe(line)
+		expect(failureText(fakeSdk, failure(STEP.Pass, error, "", true))).toBe(line)
+		expect(failureText(fakeSdk, failure(STEP.DriveLock, error, "", true))).toBe(line)
+		expect(failureText(fakeSdk, failure(STEP.LocalScan, error, "a", true))).toBe(line)
+		expect(actionFailureText(failure(STEP.Upload, error, "a", true))).toBe(line)
+	})
+
+	it("reads the same error as its Display when the SDK does not mark it worded (one held inside another)", () => {
+		const error = readErrorValue("Error of kind Io: error: the local disk is full", "the local disk is full")
+
+		expect(failureText(fakeSdk, failure(STEP.DriveLock, error))).toBe(
+			"failed to acquire the drive lock: Error of kind Io: error: the local disk is full"
+		)
+		expect(failureText(fakeSdk, failure(STEP.Upload, error, "a"))).toBe("a: Error of kind Io: error: the local disk is full")
+		expect(actionFailureText(failure(STEP.Upload, error, "a"))).toBe("Error of kind Io: error: the local disk is full")
 	})
 })

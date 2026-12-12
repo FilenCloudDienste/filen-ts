@@ -4,12 +4,14 @@ import { type } from "arktype"
 import { describe, expect, it } from "vitest"
 import {
 	appPathProblem,
+	type CloudFilesNetworkRequest,
 	type CloudFilesOp,
 	type CloudFilesRequest,
 	commandLabelProblem,
 	displayNameProblem,
 	iconPathProblem,
 	isUserId,
+	NETWORK_VALUE_SCHEMA,
 	OP_VALUE_SCHEMAS,
 	parseHelperLine,
 	requestLine
@@ -25,7 +27,7 @@ const FIXTURE = new URL("fixtures/cloudFilesProtocol.v1.jsonl", import.meta.url)
 const HELPER_FIXTURE = new URL("../../filen-rs/filen-cloud-files/tests/fixtures/protocol/v1.jsonl", import.meta.url)
 
 // The copy's SHA-256: a copy that changes without it fails, so every new copy is one made on purpose.
-const FIXTURE_SHA256 = "a7737135b77431411fa5f0a0cd7d5ea7f5115715151eb3e38c57995549930820"
+const FIXTURE_SHA256 = "e3b89a36e9ed913b94f09ae0eece4d09b690d5314e3700f2c6f33d5d730a7956"
 
 interface GoldenLine {
 	case: string
@@ -96,7 +98,10 @@ const REFUSED_CASES = [
 	"identify unknown field",
 	"hold not a bool",
 	"abandon without deleteHydrated",
-	"abandon unknown field"
+	"abandon unknown field",
+	"network without online",
+	"network online not a boolean",
+	"network unknown field"
 ]
 
 // The golden registers' display names and icon paths, by whether the helper takes them.
@@ -153,6 +158,9 @@ const REPLY_OPS: Record<string, CloudFilesOp> = {
 	"reply identify root": "identify"
 }
 
+// The golden network reply, whose request is sent outside the ops' queue.
+const NETWORK_REPLY = "reply network"
+
 function lineText(line: unknown): string {
 	return typeof line === "string" ? line : JSON.stringify(line)
 }
@@ -180,12 +188,18 @@ describe("the helper's golden lines", () => {
 			expect(parsed.message).toMatchObject({ t: "reply", ok: true })
 			expect(OP_VALUE_SCHEMAS[op]((parsed.message as { value: unknown }).value)).not.toBeInstanceOf(type.errors)
 		}
+
+		if (golden.case === NETWORK_REPLY) {
+			expect(parsed.message).toMatchObject({ t: "reply", ok: true })
+			expect(NETWORK_VALUE_SCHEMA((parsed.message as { value: unknown }).value)).not.toBeInstanceOf(type.errors)
+		}
 	})
 
 	it("checks every golden reply value against its op", () => {
 		const replies = OUT.filter(line => (line.line as { t: string }).t === "reply" && (line.line as { ok: boolean }).ok)
 
-		expect(replies.map(line => line.case).sort()).toEqual(Object.keys(REPLY_OPS).sort())
+		expect(replies.map(line => line.case).sort()).toEqual([...Object.keys(REPLY_OPS), NETWORK_REPLY].sort())
+		expect(NETWORK_VALUE_SCHEMA({ online: true })).toBeInstanceOf(type.errors)
 	})
 
 	it("refuses a kept report whose id is not 16 lowercase hex digits", () => {
@@ -355,7 +369,7 @@ describe("the helper's golden lines", () => {
 		"writes in line %s as the helper reads it",
 		(_name, golden) => {
 			const { t, id, ...fields } = golden.line as { t: string; id: number }
-			const request = { t, ...fields } as CloudFilesRequest
+			const request = { t, ...fields } as CloudFilesRequest | CloudFilesNetworkRequest
 
 			expect(JSON.parse(requestLine(id, request))).toEqual(golden.line)
 			expect(Object.keys(JSON.parse(requestLine(id, request)) as object).slice(0, 2)).toEqual(["t", "id"])

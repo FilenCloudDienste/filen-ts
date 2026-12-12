@@ -67,7 +67,9 @@ function run(
 			},
 			log,
 			now: () => Date.now(),
-			helloTimeoutMs: 20_000
+			helloTimeoutMs: 20_000,
+			networkOnline: () => true,
+			runningChanged: () => undefined
 		},
 		root: "C:\\Users\\u\\Filen",
 		branding: { displayName: "Filen", icon: null },

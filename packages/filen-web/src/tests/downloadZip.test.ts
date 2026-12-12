@@ -11,6 +11,10 @@ const { downloadItemsToZip } = vi.hoisted(() => ({ downloadItemsToZip: vi.fn() }
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { downloadItemsToZip } }))
 
+const { openProgressChannel } = vi.hoisted(() => ({ openProgressChannel: vi.fn() }))
+
+vi.mock("@/features/transfers/lib/progressChannel", () => ({ openProgressChannel }))
+
 const { saveDownloadMock, isPickerCancelledMock, triggerSwZipDownloadMock } = vi.hoisted(() => ({
 	saveDownloadMock: vi.fn(),
 	isPickerCancelledMock: vi.fn(),
@@ -545,6 +549,9 @@ describe("defaultZipDownloadDeps.downloadZip — fsa branch", () => {
 
 		expect(written).toEqual([new Uint8Array([1, 2, 3])])
 		expect(onProgress).toHaveBeenCalledWith(3n, 3n, 1n, 1n)
+		// The zip's retry states reach its row through the worker's one progress channel, opened ahead of the op.
+		expect(openProgressChannel).toHaveBeenCalled()
+		expect(openProgressChannel.mock.invocationCallOrder[0]).toBeLessThan(downloadItemsToZip.mock.invocationCallOrder.at(-1) ?? 0)
 		expect(sinkAbort).not.toHaveBeenCalled()
 		expect(remove).not.toHaveBeenCalled()
 	})

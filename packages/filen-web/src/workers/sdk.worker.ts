@@ -2262,7 +2262,8 @@ const api = {
 	// downloadFileToWriter exactly, so cancelTransfer/pauseTransfer/resumeTransfer reach a zip transfer by
 	// its transferId with no changes of their own. Positional args, not an options object (downloadItemsToZip's own
 	// wasm signature, unlike downloadFileToWriter's single-object DownloadFileStreamParams); progress
-	// is still a plain-fn-wrapped proxy — a raw proxy object is serde-rejected.
+	// is still a plain-fn-wrapped proxy — a raw proxy object is serde-rejected. Its retry states (the trailing
+	// onNetworkState) ride the page's one progress sink, as a file download's do.
 	async downloadItemsToZip(
 		items: AnyItemWithContext[],
 		transferId: string,
@@ -2275,9 +2276,11 @@ const api = {
 			const { progress, finish } = throttledProgress(onProgress)
 
 			try {
-				await c.downloadItemsToZip(items, writer, progress, managedFuture)
+				await c.downloadItemsToZip(items, writer, progress, managedFuture, netStateTo(transferId))
 			} finally {
 				finish()
+				// Its last retry state lands before it settles, as a file download's does.
+				await postProgress()
 			}
 		})
 	},

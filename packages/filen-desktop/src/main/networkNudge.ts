@@ -82,3 +82,26 @@ export function createNetworkNudge(deps: NetworkNudgeDeps): NetworkNudge {
 		}
 	}
 }
+
+// Main's one network state (the page's online and offline events, or net.isOnline() with no window), starting online:
+// every change, and only a change, goes to `changed`, which tells both the native host and the Cloud Files helper.
+export interface NetworkState {
+	online(): boolean
+	set(online: boolean): void
+}
+
+export function createNetworkState(changed: (online: boolean) => void): NetworkState {
+	let current = true
+
+	return {
+		online: () => current,
+		set: online => {
+			if (online === current) {
+				return
+			}
+
+			current = online
+			changed(online)
+		}
+	}
+}

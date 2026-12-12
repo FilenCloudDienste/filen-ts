@@ -112,3 +112,9 @@
 {"case":"reply abandon","dir":"out","line":{"t":"reply","id":10,"ok":true,"value":{"unregistered":true,"deletedHydrated":3,"kept":[{"path":"a\\b.txt.incomplete","reason":"incomplete"},{"path":"new.txt","reason":"notUploaded"}],"keptCount":2,"keptIn":"C:\\Users\\u\\Filen (not synced 2026-11-12)","rootRemoved":false,"keyDeleted":true,"dataDeleted":true,"keptId":"00000000000000ab","abandoned":{"incomplete":[{"path":"a\\b.txt.incomplete","from":"a\\b.txt","size":3145728,"onDisk":69632,"modified":4096}],"incompleteCount":1,"manifest":"Incomplete files.txt","dropped":12,"pendingOperations":1}}}}
 {"case":"reply error notHeld","dir":"out","line":{"t":"reply","id":10,"ok":false,"error":{"code":"notHeld","message":"the root is not held; an unregister with hold holds it"}}}
 {"case":"reply abandon nothing to list","dir":"out","line":{"t":"reply","id":10,"ok":true,"value":{"unregistered":true,"deletedHydrated":3,"kept":[{"path":"a\\b.txt","reason":"modified"},{"path":"new.txt","reason":"notUploaded"}],"keptCount":2,"keptIn":"C:\\Users\\u\\Filen (not synced 2026-11-12)","rootRemoved":false,"keyDeleted":true,"dataDeleted":true,"abandoned":{"incomplete":[],"incompleteCount":0,"manifest":null,"dropped":0,"pendingOperations":null}}}}
+{"case":"network online","dir":"in","line":{"t":"network","id":94,"online":true},"expect":{"t":"network"}}
+{"case":"network offline","dir":"in","line":{"t":"network","id":95,"online":false},"expect":{"t":"network"}}
+{"case":"network without online","dir":"in","line":{"t":"network","id":96},"expect":{"code":"invalidMessage","id":96}}
+{"case":"network online not a boolean","dir":"in","line":{"t":"network","id":97,"online":"yes"},"expect":{"code":"invalidMessage","id":97}}
+{"case":"network unknown field","dir":"in","line":{"t":"network","id":98,"online":true,"metered":false},"expect":{"code":"invalidMessage","id":98}}
+{"case":"reply network","dir":"out","line":{"t":"reply","id":94,"ok":true,"value":{}}}

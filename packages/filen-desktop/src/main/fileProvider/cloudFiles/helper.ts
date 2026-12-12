@@ -17,6 +17,7 @@ import {
 	MAX_IN_LINE_BYTES,
 	MAX_OUT_LINE_BYTES,
 	MAX_REQUEST_ID,
+	NETWORK_VALUE_SCHEMA,
 	OP_VALUE_SCHEMAS,
 	parseHelperLine,
 	requestLine
@@ -77,6 +78,10 @@ export interface CloudFilesHelperDeps {
 	log: { info(message: string): void; warn(message: string): void }
 	now(): number
 	helloTimeoutMs?: number
+	// Whether the device has a network interface (main's one network state), sent after every hello.
+	networkOnline(): boolean
+	// The helper started or went away: running() changed.
+	runningChanged(): void
 }
 
 export interface CloudFilesHelper {
@@ -89,6 +94,9 @@ export interface CloudFilesHelper {
 	stop(): Promise<void>
 	// Starts over after a crash loop or a refusal to start.
 	retry(): void
+	// The network state changed: a running helper is told at once, outside the queue of requests; one not running is
+	// never started for it, and is told after its hello.
+	networkChanged(): void
 }
 
 // How long a killed helper may take to exit before main stops waiting for it: TerminateProcess ends a process at once,
@@ -230,6 +238,10 @@ interface Child {
 	done: boolean
 	// The code of the fatal line it wrote, if any.
 	fatal: string | null
+	// The network state last sent to it, null before the first.
+	networkSent: boolean | null
+	// The ids of its network requests not answered yet: their replies are no request's in `inFlight`.
+	networkIds: Set<number>
 	hello: { resolve(): void; reject(error: CloudFilesError): void; timer: NodeJS.Timeout } | null
 	exited: Promise<void>
 	markExited(): void
@@ -272,6 +284,59 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 	let quitId: number | null = null
 	// The alreadyRunning refusals since the last hello.
 	let busyRefusals = 0
+	// A helper answered `network` unknownMessage: it predates the message, so none is sent again.
+	let networkUnknown = false
+
+	function takeId(): number {
+		const id = nextId
+
+		nextId = nextId >= MAX_REQUEST_ID ? 1 : nextId + 1
+
+		return id
+	}
+
+	// Tells `target` the network state unless it already has it; never waits for or times its reply.
+	function sendNetwork(target: Child): void {
+		const online = deps.networkOnline()
+
+		if (networkUnknown || stopped || !target.ready || target.done || target.killed || target.networkSent === online) {
+			return
+		}
+
+		const id = takeId()
+
+		target.networkSent = online
+		target.networkIds.add(id)
+		target.proc.stdin.write(`${requestLine(id, { t: "network", online })}\n`)
+	}
+
+	function settleNetwork(
+		target: Child,
+		id: number,
+		outcome: { ok: true; value: unknown } | { ok: false; code: string; message: string }
+	): void {
+		target.networkIds.delete(id)
+
+		if (outcome.ok) {
+			// Advisory: an odd value is no reason to stop a helper serving the root or the request in hand.
+			if (NETWORK_VALUE_SCHEMA(outcome.value) instanceof type.errors) {
+				warn("cloud-files: malformed network reply; ignored")
+			}
+
+			return
+		}
+
+		if (outcome.code === "unknownMessage") {
+			if (!networkUnknown) {
+				networkUnknown = true
+				info("cloud-files: the helper predates network; not telling it the network state")
+			}
+
+			return
+		}
+
+		warn(`cloud-files: network refused: ${outcome.code}`)
+	}
 
 	function kill(target: Child, expected: boolean): void {
 		target.expected ||= expected
@@ -306,6 +371,12 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 	}
 
 	function settle(target: Child, id: number, outcome: { ok: true; value: unknown } | { ok: false; code: string; message: string }): void {
+		if (target.networkIds.has(id)) {
+			settleNetwork(target, id, outcome)
+
+			return
+		}
+
 		if (inFlight?.child !== target || inFlight.id !== id) {
 			// The answer to stop()'s shutdown, which nothing waits for.
 			if (id !== quitId) {
@@ -394,6 +465,8 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 				target.hello.resolve()
 				target.hello = null
 				info(`cloud-files: helper started (Cloud Files build ${message.build ?? "unknown"})`)
+				// Before anything the hello's waiter sends (the replay among it): the state as it is now.
+				sendNetwork(target)
 
 				return
 			case "fatal":
@@ -446,6 +519,7 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 
 		if (child === target) {
 			child = null
+			deps.runningChanged()
 		}
 
 		const fatal =
@@ -552,6 +626,8 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 			idle: false,
 			done: false,
 			fatal: null,
+			networkSent: null,
+			networkIds: new Set(),
 			hello: null,
 			exited: new Promise(resolve => {
 				markExited = resolve
@@ -562,6 +638,7 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 		}
 
 		child = target
+		deps.runningChanged()
 
 		const stdout = createLineSplitter(
 			MAX_OUT_LINE_BYTES,
@@ -637,10 +714,7 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 			return Promise.reject(new CloudFilesError("payloadTooLarge", "local"))
 		}
 
-		const id = nextId
-
-		nextId = nextId >= MAX_REQUEST_ID ? 1 : nextId + 1
-
+		const id = takeId()
 		const line = requestLine(id, request)
 
 		if (Buffer.byteLength(line, "utf8") > MAX_IN_LINE_BYTES) {
@@ -786,9 +860,8 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 			target.idle = true
 
 			if (target.ready) {
-				const id = nextId
+				const id = takeId()
 
-				nextId = nextId >= MAX_REQUEST_ID ? 1 : nextId + 1
 				quitId = id
 				target.proc.stdin.write(`${requestLine(id, { t: "shutdown" })}\n`)
 			}
@@ -801,6 +874,11 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 			stuck = null
 			busyRefusals = 0
 			crashes.reset()
+		},
+		networkChanged: () => {
+			if (child !== null) {
+				sendNetwork(child)
+			}
 		}
 	}
 }

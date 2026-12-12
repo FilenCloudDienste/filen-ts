@@ -8,31 +8,25 @@ export function clip(text: string): string {
 	return text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text
 }
 
-// An error the engine words itself (filen-rs FailureLine: a halt, a scan or rules error, the store's failures) reads
-// as its words alone, which only its debug text tells apart: its Display adds the "Error of kind" wrapper.
-// Temporary: replace the debug-text match once the SDK exposes whether a failure is worded as a typed field.
-const WORDED =
-	/^FilenSdkError \{ kind: \w+, inner: Some\((?:Scan|Rules|NotRecorded|MismatchesNotForgotten|FailuresNotForgotten|Halted|RecordNotWritten|UnreadPlan)\b/u
-
-type FailureError = SyncFailure["error"]
-
-// Its words, for an error the engine words itself; null for any other.
-function wordedLine(error: FailureError): string | null {
-	return WORDED.test(error.toDebugString()) ? (error.innerMessage() ?? error.toString()) : null
+// A failure the engine words itself (a halt, a scan or rules error, the store's failures) reads as its error's words
+// alone; any other as its error's Display.
+function errorText(failure: Pick<SyncFailure, "error" | "isWorded">): string {
+	return failure.isWorded ? (failure.error.innerMessage() ?? failure.error.toString()) : failure.error.toString()
 }
 
 // An action's failure as its ActionFailed event said it before failures were typed: the error's own text, its path
 // shown apart.
-export function actionFailureText(failure: Pick<SyncFailure, "error">): string {
-	return clip(wordedLine(failure.error) ?? failure.error.toString())
+export function actionFailureText(failure: Pick<SyncFailure, "error" | "isWorded">): string {
+	return clip(errorText(failure))
 }
 
 // A pass's failure as one line, the text the pair showed before failures were typed (the SDK's SyncFailure Display).
-export function failureText(sdk: Pick<NativeSdk, "SyncFailureStep">, failure: Pick<SyncFailure, "relPath" | "step" | "error">): string {
-	const worded = wordedLine(failure.error)
-
-	if (worded !== null) {
-		return clip(worded)
+export function failureText(
+	sdk: Pick<NativeSdk, "SyncFailureStep">,
+	failure: Pick<SyncFailure, "relPath" | "step" | "error" | "isWorded">
+): string {
+	if (failure.isWorded) {
+		return clip(errorText(failure))
 	}
 
 	const error = failure.error.toString()

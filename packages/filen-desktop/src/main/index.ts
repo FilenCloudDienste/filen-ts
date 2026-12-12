@@ -169,7 +169,7 @@ import { nodeKind, readSnapshot, unlinkFile } from "./openInApp/decide.ts"
 import { deferredJournal, openJournal } from "./openInApp/journal.ts"
 import { registerOpenInAppIpc } from "./openInApp/ipc.ts"
 import { createOpenInAppService, moveIntoDirectory } from "./openInApp/service.ts"
-import { createNetworkNudge } from "./networkNudge.ts"
+import { createNetworkNudge, createNetworkState } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
 import { classifyNavigation, isTrustedSender } from "./navigation.ts"
@@ -742,21 +742,25 @@ const { fuseInstaller } = fuseContext
 // environment.
 let hostProxy: HostProxy | null = null
 
-// Lazy closures: the supervisor is declared below.
+// Lazy closures: the supervisor and the Cloud Files addon are declared below. The one network state feeds both the
+// native host and a running Cloud Files helper.
+const networkState = createNetworkState(online => {
+	nativeSupervisor.setNetworkOnline(online)
+	cloudFiles?.networkChanged()
+})
 const networkNudge = createNetworkNudge({
 	isOnline: () => net.isOnline(),
 	nudge: () => {
 		nativeSupervisor.reconnectSocket()
 		openInAppService.networkBack()
 	},
-	setOnline: online => {
-		nativeSupervisor.setNetworkOnline(online)
-	}
+	setOnline: networkState.set
 })
 
-// With no window the page's reachability is gone; main watches the network itself while the host runs.
+// With no window the page's reachability is gone; main watches the network itself while the host or the Cloud Files
+// helper runs.
 function watchNetwork(): void {
-	networkNudge.setWatching(mainWindow === null && nativeSupervisor.state().state === "running")
+	networkNudge.setWatching(mainWindow === null && (nativeSupervisor.state().state === "running" || cloudFiles?.active() === true))
 }
 
 const nativeSupervisor = createNativeSupervisor({
@@ -1484,7 +1488,9 @@ function cloudFilesAddon(): CloudFilesAddon {
 			}),
 			spawn: (file, args) => spawnHelperProcess(file, args, cloudFilesHelperEnvironment(process.env, { packaged: app.isPackaged })),
 			log: { info, warn },
-			now: Date.now
+			now: Date.now,
+			networkOnline: networkState.online,
+			runningChanged: watchNetwork
 		},
 		root: cloudFilesPaths.root,
 		branding: { displayName: CLOUD_FILES_DISPLAY_NAME, icon: cloudFilesIcon(fileProviderContext, warn) },
@@ -3161,7 +3167,7 @@ if (!instanceLock.held) {
 
 	ipcMain.on(CHANNELS.networkOnline, event => {
 		if (isTrusted(event.senderFrame)) {
-			nativeSupervisor.setNetworkOnline(true)
+			networkState.set(true)
 			nativeSupervisor.reconnectSocket()
 			openInAppService.networkBack()
 		}
@@ -3169,7 +3175,7 @@ if (!instanceLock.held) {
 
 	ipcMain.on(CHANNELS.networkOffline, event => {
 		if (isTrusted(event.senderFrame)) {
-			nativeSupervisor.setNetworkOnline(false)
+			networkState.set(false)
 		}
 	})
 

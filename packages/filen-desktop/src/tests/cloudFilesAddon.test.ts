@@ -56,6 +56,7 @@ function setup(
 		real?: boolean
 		branding?: CloudFilesAddonDeps["branding"]
 		explorerCommands?: CloudFilesAddonDeps["explorerCommands"]
+		network?: { online: boolean }
 	} = {}
 ) {
 	const procs: FakeHelperProcess[] = []
@@ -97,7 +98,9 @@ function setup(
 			},
 			log: { info, warn: message => warns.push(message) },
 			now: () => Date.now(),
-			helloTimeoutMs: 20_000
+			helloTimeoutMs: 20_000,
+			networkOnline: () => options.network?.online ?? true,
+			runningChanged: () => undefined
 		},
 		root: ROOT,
 		branding: options.branding ?? { displayName: "Filen", icon: ICON },
@@ -190,8 +193,9 @@ describe("createCloudFilesAddon", () => {
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "user@example.com" })
 
 		expect(procs[0]?.requests).toEqual([
-			{ t: "listRoots", id: 1 },
-			{ t: "register", id: 2, root: ROOT, userId: "42", dataDir: `${BASE}\\42`, ...BRANDING }
+			// Id 1 is the hello's network state.
+			{ t: "listRoots", id: 2 },
+			{ t: "register", id: 3, root: ROOT, userId: "42", dataDir: `${BASE}\\42`, ...BRANDING }
 		])
 	})
 
@@ -202,7 +206,7 @@ describe("createCloudFilesAddon", () => {
 
 		expect(procs[0]?.requests[1]).toEqual({
 			t: "register",
-			id: 2,
+			id: 3,
 			root: ROOT,
 			userId: "42",
 			dataDir: `${BASE}\\42`,
@@ -228,7 +232,7 @@ describe("createCloudFilesAddon", () => {
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		expect(procs[0]?.requests[3]).toEqual({
 			t: "register",
-			id: 4,
+			id: 5,
 			root: ROOT,
 			userId: "42",
 			dataDir: `${BASE}\\42`,
@@ -1141,6 +1145,24 @@ describe("createCloudFilesAddon over real pipes", () => {
 	}, 30_000)
 })
 
+describe("networkChanged", () => {
+	it("tells a running helper, starts none, and tells a later one after its hello", async () => {
+		const network = { online: true }
+		const { addon, procs } = setup({ network })
+
+		network.online = false
+		addon.networkChanged()
+		await settle()
+		expect(procs).toHaveLength(0)
+
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		network.online = true
+		addon.networkChanged()
+		await settle()
+		expect(procs[0]?.network.map(request => request["online"])).toEqual([false, true])
+	})
+})
+
 describe("identify", () => {
 	const FILE = {
 		kind: "file",
@@ -1165,7 +1187,7 @@ describe("identify", () => {
 
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		await expect(addon.identify(`${ROOT}\\a\\b.txt`)).resolves.toEqual(FILE)
-		expect(procs[0]?.requests.at(-1)).toEqual({ t: "identify", id: 3, path: `${ROOT}\\a\\b.txt` })
+		expect(procs[0]?.requests.at(-1)).toEqual({ t: "identify", id: 4, path: `${ROOT}\\a\\b.txt` })
 	})
 
 	it("rejects with the helper's code", async () => {

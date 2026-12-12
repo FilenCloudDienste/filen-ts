@@ -424,7 +424,14 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 
 				// Its kind decides again: an unreachable server is offline through `halted`.
 				runtime.retryingOffline = false
-				runtime.lastError = failureText(sdk, { relPath: "", step: sdk.SyncFailureStep.Pass, error: event.inner.error })
+				// The event carries no isWorded: a pass that fails outright returns its own error, never one it words (those
+				// are a report's failures, which reach PassCompleted).
+				runtime.lastError = failureText(sdk, {
+					relPath: "",
+					step: sdk.SyncFailureStep.Pass,
+					error: event.inner.error,
+					isWorded: false
+				})
 				runtime.halted = connectionHalt(sdk, kind)
 				ended.push({ pairId: id, report: null, reached: !unreachable(runtime.halted), failedKind: kind })
 				authFailed ||= kind === sdk.ErrorKind.Unauthenticated

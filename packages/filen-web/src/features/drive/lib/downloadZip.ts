@@ -18,6 +18,7 @@ import {
 import { useTransfersStore, type RetryOrigin, type TransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { settleTransferFailure, toastDownloadFailed, type DownloadOutcome } from "@/features/transfers/lib/settle"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
+import { openProgressChannel } from "@/features/transfers/lib/progressChannel"
 
 // DI mirror of RunDownloadDeps (download.ts) for the zip path — one archive, one transfer row, one
 // save dialog. No `cancel` field: cancelTransfer/setTransferPaused (features/transfers/lib/control.ts) already
@@ -108,6 +109,9 @@ function downloadZipViaFsa(
 	save: FsaSaveTarget,
 	onProgress: (bytesWritten: bigint, totalBytes: bigint, itemsProcessed: bigint, totalItems: bigint) => void
 ): Promise<void> {
+	// Its retry states reach the row through the worker's one progress channel.
+	openProgressChannel()
+
 	// A retried write (pipeToPickedFile) zips again from 0.
 	return pipeToPickedFile(save, transferred => sdkApi.downloadItemsToZip(items, transferId, transferred, Comlink.proxy(onProgress)), {
 		transferId,

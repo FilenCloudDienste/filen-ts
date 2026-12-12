@@ -78,10 +78,6 @@ class FakeInner {
 		return this.#message
 	}
 
-	toDebugString(): string {
-		return `FilenSdkError { kind: Kind${String(this.#kind)}, inner: Some(Custom(${JSON.stringify(this.#message)})), context: None }`
-	}
-
 	syncRefusal(): SyncRefusal | undefined {
 		return this.#refusal
 	}
@@ -154,15 +150,14 @@ export function sdkErrorValue(kind: number, message = ""): FilenSdkError {
 
 // A pass's typed failure at `relPath` ("" for the pass), its error of `kind` saying `message`.
 export function syncFailure(kind: number, message = "", relPath = ""): SyncFailure {
-	return { relPath, step: 22, cause: 0, error: sdkErrorValue(kind, message) } as unknown as SyncFailure
+	return { relPath, step: 22, cause: 0, error: sdkErrorValue(kind, message), isWorded: false } as unknown as SyncFailure
 }
 
-// An SDK error as the real one reads: its Display, its debug text and its inner message.
-export function readErrorValue(display: string, debug: string, inner?: string): FilenSdkError {
+// An SDK error as the real one reads: its Display and its inner message.
+export function readErrorValue(display: string, inner?: string): FilenSdkError {
 	return {
 		kind: () => fakeSdk.ErrorKind.Io,
 		toString: () => display,
-		toDebugString: () => debug,
 		innerMessage: () => inner,
 		message: () => display
 	} as unknown as FilenSdkError
