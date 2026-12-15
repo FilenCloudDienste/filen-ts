@@ -519,6 +519,24 @@ export const settings = {
 	transfer_custom_concurrency_message: "How many pieces of a file transfer at once (1–{{max}}). Fewer is steadier on slow or unstable connections.",
 	/** Advanced → Transfers — error when the custom pieces count is not a whole number in range; {{max}} is the largest allowed number */
 	transfer_custom_concurrency_invalid: "Enter a whole number from 1 to {{max}}.",
+	/** Advanced → Transfers — last option of the files at once and limit pickers; reveals a field for the user's own value */
+	transfer_custom: "Custom",
+	/** Advanced → Transfers — title of the row holding the field for a custom number of files at once */
+	transfer_files_at_once_custom: "Custom files at once",
+	/** Advanced → Transfers — subtitle of the custom files at once row; {{max}} is the largest allowed number */
+	transfer_files_at_once_custom_description: "A whole number from 1 to {{max}}",
+	/** Advanced → Transfers — unit after the custom files at once field, for the number in it ({{count}} is not shown) */
+	transfer_files_at_once_unit_one: "file",
+	/** Advanced → Transfers — unit after the custom files at once field, for the number in it ({{count}} is not shown) */
+	transfer_files_at_once_unit_other: "files",
+	/** Advanced → Transfers — button on the bar above the iOS number pad that saves a custom value and closes the keyboard */
+	transfer_field_done: "Done",
+	/** Advanced → Transfers — title of the row holding the field for a custom upload limit */
+	upload_limit_custom: "Custom upload limit",
+	/** Advanced → Transfers — title of the row holding the field for a custom download limit */
+	download_limit_custom: "Custom download limit",
+	/** Advanced → Transfers — subtitle of a custom limit row; {{min}} and {{max}} are the allowed range in MB/s */
+	transfer_limit_custom_description: "From {{min}} to {{max}} MB/s, one decimal",
 
 	// ── Third party notices (thirdPartyNotices.tsx / thirdPartyNotice.tsx) ─────
 	/** More → row opening the third-party attribution list, and its screen title */

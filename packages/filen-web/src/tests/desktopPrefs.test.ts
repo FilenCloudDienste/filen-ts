@@ -2,9 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { createElement } from "react"
+import { createElement, Fragment, type ReactNode } from "react"
 import type { DesktopDownloadDirectoryChoice, DesktopPrefs } from "@filen/shared/desktop"
 import "@/lib/i18n"
+import { settings as EN_SETTINGS } from "@/locales/en/settings"
 
 const PREFS: DesktopPrefs = {
 	minimizeToTray: false,
@@ -38,25 +39,32 @@ vi.mock("@/features/settings/components/settingRows", async importOriginal => ({
 		id,
 		options,
 		value,
-		onChange
+		onChange,
+		children
 	}: {
 		id: string
 		options: { value: string; label: string; disabled?: boolean }[]
 		value: string | undefined
 		onChange: (value: string) => void
+		children?: ReactNode
 	}) =>
 		createElement(
-			"select",
-			{
-				id,
-				value,
-				onChange: (event: { target: { value: string } }) => {
-					onChange(event.target.value)
-				}
-			},
-			options.map(option =>
-				createElement("option", { key: option.value, value: option.value, disabled: option.disabled }, option.label)
-			)
+			Fragment,
+			null,
+			createElement(
+				"select",
+				{
+					id,
+					value,
+					onChange: (event: { target: { value: string } }) => {
+						onChange(event.target.value)
+					}
+				},
+				options.map(option =>
+					createElement("option", { key: option.value, value: option.value, disabled: option.disabled }, option.label)
+				)
+			),
+			children
 		)
 }))
 
@@ -185,13 +193,62 @@ describe("transfer cards", () => {
 		expect(select("desktop-speed-sync-speed").value).toBe("balanced")
 	})
 
-	it("keeps a stored limit that is not on the list", () => {
+	it("shows a stored limit that is not on the list as Custom, in MB/s", () => {
 		renderCards({ ...PREFS, speed: { ...PREFS.speed, sync: { ...PREFS.speed.sync, uploadKbps: 1500 } } })
 
 		const upload = select("desktop-speed-sync-upload")
 
-		expect(upload.value).toBe("1500")
-		expect(Array.from(upload.options, option => option.textContent)).toContain("1500 KB/s")
+		expect(upload.value).toBe("custom")
+		expect(Array.from(upload.options, option => option.textContent)).toEqual([
+			"Unlimited",
+			"1 MB/s",
+			"2 MB/s",
+			"5 MB/s",
+			"10 MB/s",
+			"25 MB/s",
+			"50 MB/s",
+			"Custom"
+		])
+		expect(screen.getByRole<HTMLInputElement>("textbox", { name: EN_SETTINGS.settingsTransferUploadLimitCustomField }).value).toBe(
+			"1.5"
+		)
+	})
+
+	it("stores a custom limit and a custom files at once on either card, the other card unchanged", async () => {
+		renderCards()
+
+		fireEvent.change(select("desktop-speed-sync-download"), { target: { value: "custom" } })
+
+		const field = screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferDownloadLimitCustomField })
+
+		fireEvent.change(field, { target: { value: "2.5" } })
+		fireEvent.keyDown(field, { key: "Enter" })
+
+		await waitFor(() => {
+			expect(prefs.set).toHaveBeenCalledWith({
+				speed: { transfers: PREFS.speed.transfers, sync: { ...PREFS.speed.sync, downloadKbps: 2560 } }
+			})
+		})
+		// A Sync change leaves this page's client alone.
+		expect(applyTransferConfig).not.toHaveBeenCalled()
+
+		const transfersGroup = screen.getAllByRole("radiogroup")[0]
+
+		if (transfersGroup === undefined) {
+			throw new Error("no Transfers files at once")
+		}
+
+		fireEvent.click(within(transfersGroup).getByRole("radio", { name: EN_SETTINGS.settingsTransferCustom }))
+
+		const files = screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferFilesAtOnceCustomField })
+
+		fireEvent.change(files, { target: { value: "42" } })
+		fireEvent.blur(files)
+
+		await waitFor(() => {
+			expect(useDesktopPrefs.getState().prefs?.filesAtOnce).toEqual({ transfers: 42 })
+		})
+		expect(prefs.set).toHaveBeenLastCalledWith({ filesAtOnce: { transfers: 42 } })
 	})
 
 	it("stores a Transfers limit with the Sync card unchanged, and sets it on this page's client", async () => {
@@ -258,6 +315,43 @@ describe("transfer cards", () => {
 		})
 		expect(useDesktopPrefs.getState().prefs).toEqual(PREFS)
 		expect(applyTransferConfig).not.toHaveBeenCalled()
+	})
+
+	it("goes back to what is stored when main refuses a custom value", async () => {
+		renderCards()
+		prefs.set.mockRejectedValue(new Error("invalid prefs"))
+
+		fireEvent.change(select("desktop-speed-sync-download"), { target: { value: "custom" } })
+
+		const limit = screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferDownloadLimitCustomField })
+
+		fireEvent.change(limit, { target: { value: "2.5" } })
+		fireEvent.keyDown(limit, { key: "Enter" })
+
+		// The stored Unlimited no longer reads as Custom.
+		await waitFor(() => {
+			expect(select("desktop-speed-sync-download").value).toBe("0")
+		})
+		expect(screen.queryByRole("textbox", { name: EN_SETTINGS.settingsTransferDownloadLimitCustomField })).toBeNull()
+
+		const transfersGroup = screen.getAllByRole("radiogroup")[0]
+
+		if (transfersGroup === undefined) {
+			throw new Error("no Transfers files at once")
+		}
+
+		fireEvent.click(within(transfersGroup).getByRole("radio", { name: EN_SETTINGS.settingsTransferCustom }))
+
+		const files = screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferFilesAtOnceCustomField })
+
+		fireEvent.change(files, { target: { value: "42" } })
+		fireEvent.keyDown(files, { key: "Enter" })
+
+		await waitFor(() => {
+			expect(within(transfersGroup).getByRole("radio", { name: "Auto (3)" }).getAttribute("aria-checked")).toBe("true")
+		})
+		expect(screen.queryByRole("textbox", { name: EN_SETTINGS.settingsTransferFilesAtOnceCustomField })).toBeNull()
+		expect(useDesktopPrefs.getState().prefs).toEqual(PREFS)
 	})
 })
 

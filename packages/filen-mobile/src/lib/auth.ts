@@ -11,6 +11,7 @@ import {
 	getResolvedTransferConfig,
 	buildJsClientConfig,
 	bandwidthKbpsToSdkArg,
+	uploadLimitForConfig,
 	resolveTransferValues,
 	DEFAULT_RESOLVED_TRANSFER_CONFIG
 } from "@/features/settings/transferConfig"
@@ -301,7 +302,7 @@ class Auth {
 	public async applyBandwidthLimits(uploadKbps: number | null | undefined, downloadKbps: number | null | undefined): Promise<void> {
 		this.jsClientBaseConfig = {
 			...this.jsClientBaseConfig,
-			uploadBandwidthKilobytesPerSec: uploadKbps ?? undefined,
+			uploadBandwidthKilobytesPerSec: uploadLimitForConfig(uploadKbps),
 			downloadBandwidthKilobytesPerSec: downloadKbps ?? undefined
 		}
 
@@ -626,6 +627,14 @@ class Auth {
 		} catch (e) {
 			return classifyReachabilityProbeError(e)
 		}
+	}
+
+	/**
+	 * Whether this process holds a signed-in session that is not being logged out: false from the first moment of a
+	 * logout (before any wipe), so a late settings write cannot outlive it.
+	 */
+	public isSessionActive(): boolean {
+		return this.logoutPromise === null && this.lastStringifiedClient !== null
 	}
 
 	public async logout(): Promise<void> {

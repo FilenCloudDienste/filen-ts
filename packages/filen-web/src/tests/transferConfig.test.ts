@@ -182,10 +182,21 @@ describe("transfer preferences: get/set", () => {
 	})
 
 	// A newer build may store a value this one does not offer: only that field is lost, never the preset.
-	it("reads a files-at-once value off the list as Auto, keeping the rest", async () => {
+	it("reads a custom files-at-once value up to 100, and one out of range as Auto, keeping the rest", async () => {
 		kvStore.set("settings.transferConfig.v1", { preset: "maximum", customConcurrency: 12, filesAtOnce: 20, uploadKbps: 2048 })
 
-		await expect(getTransferPreferences()).resolves.toEqual({ preset: "maximum", customConcurrency: 12, uploadKbps: 2048 })
+		await expect(getTransferPreferences()).resolves.toEqual({
+			preset: "maximum",
+			customConcurrency: 12,
+			filesAtOnce: 20,
+			uploadKbps: 2048
+		})
+
+		for (const filesAtOnce of [0, 101, 2.5, "5"]) {
+			kvStore.set("settings.transferConfig.v1", { preset: "maximum", customConcurrency: 12, filesAtOnce, uploadKbps: 2048 })
+
+			await expect(getTransferPreferences()).resolves.toEqual({ preset: "maximum", customConcurrency: 12, uploadKbps: 2048 })
+		}
 	})
 
 	it("clamps a limit or custom count out of range, and leaves out one that is no number", async () => {
@@ -197,7 +208,7 @@ describe("transfer preferences: get/set", () => {
 			future: true
 		})
 
-		await expect(getTransferPreferences()).resolves.toEqual({ preset: "custom", customConcurrency: 160, uploadKbps: 10_000_000 })
+		await expect(getTransferPreferences()).resolves.toEqual({ preset: "custom", customConcurrency: 160, uploadKbps: 10_240_000 })
 	})
 
 	it("falls back to the default for a preset it does not know", async () => {

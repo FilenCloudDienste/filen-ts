@@ -371,6 +371,21 @@ afterEach(() => {
 })
 
 describe("auth.logout", () => {
+	it("ends the session from the first moment of a logout, before any teardown settles", async () => {
+		authInternals().lastStringifiedClient = { userId: 1 }
+
+		expect(auth.isSessionActive()).toBe(true)
+
+		const promise = auth.logout()
+
+		expect(auth.isSessionActive()).toBe(false)
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		expect(auth.isSessionActive()).toBe(false)
+	})
+
 	it("runs the teardown in the documented phase order", async () => {
 		const promise = auth.logout()
 

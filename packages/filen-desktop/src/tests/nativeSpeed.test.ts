@@ -71,17 +71,18 @@ describe("createSpeedApplier", () => {
 		const sync = speedClient()
 		const transfers = speedClient()
 		const applier = createSpeedApplier({ sync, transfers }, NATIVE_SPEED, { warn: vi.fn() })
-		const next = { ...NATIVE_SPEED, filesAtOnce: { sync: 3, transfers: 10 } }
+		// A Custom value off the segments.
+		const next = { ...NATIVE_SPEED, filesAtOnce: { sync: 3, transfers: 42 } }
 
 		await applier.apply(next)
 		await applier.apply(next)
 
-		expect(transfers.setMaxConcurrentFiles).toHaveBeenCalledExactlyOnceWith(10)
+		expect(transfers.setMaxConcurrentFiles).toHaveBeenCalledExactlyOnceWith(42)
 		expect(transfers.setConcurrency).not.toHaveBeenCalled()
 		expect(transfers.setBandwidthLimits).not.toHaveBeenCalled()
 		expect(sync.setMaxConcurrentFiles).not.toHaveBeenCalled()
 
-		await applier.apply({ ...NATIVE_SPEED, filesAtOnce: { sync: 0, transfers: 10 } })
+		await applier.apply({ ...NATIVE_SPEED, filesAtOnce: { sync: 0, transfers: 42 } })
 		expect(sync.setMaxConcurrentFiles).toHaveBeenCalledExactlyOnceWith(0)
 	})
 

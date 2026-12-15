@@ -16,7 +16,7 @@ vi.mock("@/lib/secureStore", () => ({
 	useSecureStore: vi.fn()
 }))
 
-import { FULL_CHUNK_BYTES } from "@filen/shared"
+import { FULL_CHUNK_BYTES, TRANSFER_KBPS_MAX, parseFilesAtOnceInput, parseTransferLimitMbpsInput } from "@filen/shared"
 import {
 	resolveTransferValues,
 	getResolvedTransferConfig,
@@ -30,6 +30,8 @@ import {
 	transferLimitLabel,
 	storedLimitToKbps,
 	kbpsToStoredLimit,
+	normalizeKbps,
+	uploadLimitForConfig,
 	TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY,
 	DEFAULT_RESOLVED_TRANSFER_CONFIG,
 	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY,
@@ -213,11 +215,39 @@ describe("transferConfig — getResolvedTransferConfig", () => {
 
 		expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(5)
 
-		for (const junk of [null, 4, "3", 0]) {
+		for (const junk of [null, "3", 0, 101, 2.5]) {
 			storeValues[TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY] = junk
 
 			expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(0)
 		}
+	})
+
+	it("reads a custom files-at-once value from 1 to 100 verbatim", async () => {
+		storeValues[TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY] = "balanced"
+
+		for (const value of [1, 4, 7, 42, 100]) {
+			storeValues[TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY] = value
+
+			expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(value)
+		}
+	})
+
+	it("reads custom limits verbatim up to TRANSFER_KBPS_MAX, and clamps or drops anything else", async () => {
+		storeValues[TRANSFER_UPLOAD_LIMIT_KBPS_SECURE_STORE_KEY] = 1536
+		storeValues[TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY] = TRANSFER_KBPS_MAX
+
+		let resolved = await getResolvedTransferConfig()
+
+		expect(resolved.uploadKbps).toBe(1536)
+		expect(resolved.downloadKbps).toBe(10_240_000)
+
+		storeValues[TRANSFER_UPLOAD_LIMIT_KBPS_SECURE_STORE_KEY] = TRANSFER_KBPS_MAX + 1
+		storeValues[TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY] = 0
+
+		resolved = await getResolvedTransferConfig()
+
+		expect(resolved.uploadKbps).toBe(TRANSFER_KBPS_MAX)
+		expect(resolved.downloadKbps).toBeUndefined()
 	})
 
 	it("falls back to balanced for an unknown stored preset string", async () => {
@@ -260,11 +290,71 @@ describe("transferConfig — helpers", () => {
 		expect(bandwidthKbpsToSdkArg(5120)).toBe(5120)
 	})
 
-	it("transferLimitLabel renders unlimited, MB/s (1024-based) and an off-list KB/s value", () => {
+	it("transferLimitLabel renders unlimited, whole MB/s for a listed limit and one decimal for a custom one", () => {
 		expect(transferLimitLabel(null, "Unlimited")).toBe("Unlimited")
 		expect(transferLimitLabel(1024, "Unlimited")).toBe("1 MB/s")
 		expect(transferLimitLabel(51200, "Unlimited")).toBe("50 MB/s")
-		expect(transferLimitLabel(1500, "Unlimited")).toBe("1500 KB/s")
+		// An off-list value an older build stored shows as its custom MB/s.
+		expect(transferLimitLabel(1500, "Unlimited")).toBe("1.5 MB/s")
+		expect(transferLimitLabel(1536, "Unlimited")).toBe("1.5 MB/s")
+		expect(transferLimitLabel(TRANSFER_KBPS_MAX, "Unlimited")).toBe("10000 MB/s")
+		// A tiny stored limit never reads as unlimited.
+		expect(transferLimitLabel(20, "Unlimited")).toBe("0.1 MB/s")
+	})
+
+	it("normalizeKbps keeps whole KB/s within 1..TRANSFER_KBPS_MAX", () => {
+		expect(normalizeKbps(102)).toBe(102)
+		expect(normalizeKbps(1536.7)).toBe(1536)
+		expect(normalizeKbps(TRANSFER_KBPS_MAX * 2)).toBe(TRANSFER_KBPS_MAX)
+
+		for (const junk of [null, undefined, 0, 0.5, -5, Number.NaN, Number.POSITIVE_INFINITY, "1024"]) {
+			expect(normalizeKbps(junk)).toBeUndefined()
+		}
+	})
+
+	it("builds the client with unlimited as undefined and an upload limit at least the SDK floor", () => {
+		expect(uploadLimitForConfig(null)).toBeUndefined()
+		expect(uploadLimitForConfig(undefined)).toBeUndefined()
+		expect(uploadLimitForConfig(0)).toBeUndefined()
+		expect(uploadLimitForConfig(8)).toBe(16)
+		expect(uploadLimitForConfig(102)).toBe(102)
+		expect(buildJsClientConfig({ ...DEFAULT_RESOLVED_TRANSFER_CONFIG, uploadKbps: 8 }).uploadBandwidthKilobytesPerSec).toBe(16)
+	})
+
+	it("round-trips a typed custom limit through the store and back to its field (one decimal)", () => {
+		for (const [typed, kbps, mbps] of [
+			["1.5", 1536, "1.5 MB/s"],
+			["0,1", 102, "0.1 MB/s"],
+			["2.0", 2048, "2 MB/s"],
+			["10000", TRANSFER_KBPS_MAX, "10000 MB/s"]
+		] as const) {
+			const stored = kbpsToStoredLimit(parseTransferLimitMbpsInput(typed) ?? -1)
+
+			expect(stored).toBe(kbps)
+			expect(transferLimitLabel(stored, "Unlimited")).toBe(mbps)
+		}
+	})
+
+	it("clamps a typed custom limit to 0.1..10,000 MB/s and a typed files value to 1..100", () => {
+		expect(parseTransferLimitMbpsInput("20000")).toBe(TRANSFER_KBPS_MAX)
+		expect(parseFilesAtOnceInput("500")).toBe(100)
+		expect(parseFilesAtOnceInput("7")).toBe(7)
+	})
+
+	it("reverts a typed value that is no valid number", () => {
+		for (const junk of ["", "abc", "-1", "1e3", "0.05", "1,000"]) {
+			expect(parseTransferLimitMbpsInput(junk)).toBeUndefined()
+		}
+
+		for (const junk of ["", "abc", "-1", "0"]) {
+			expect(parseFilesAtOnceInput(junk)).toBeUndefined()
+		}
+	})
+
+	it("stores a typed limit of 0 as null (unlimited)", () => {
+		for (const typed of ["0", "0.0"]) {
+			expect(kbpsToStoredLimit(parseTransferLimitMbpsInput(typed) ?? -1)).toBeNull()
+		}
 	})
 
 	it("maps the stored null (unlimited) to the shared 0 and back", () => {

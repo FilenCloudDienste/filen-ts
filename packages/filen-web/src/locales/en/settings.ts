@@ -289,8 +289,18 @@ export const settings = {
 	settingsTransferLimitUnlimited: "Unlimited",
 	/** Upload or download limit option; {{value}} is a whole number of megabytes per second */
 	settingsTransferLimitMbps: "{{value}} MB/s",
-	/** Upload or download limit option stored by an older version; {{value}} is a whole number of kilobytes per second */
-	settingsTransferLimitKbps: "{{value}} KB/s",
+	/** Last Files at once segment and last upload or download limit option: reveals a field for a number of the user's own */
+	settingsTransferCustom: "Custom",
+	/** Accessible name of the field the Custom Files at once segment reveals */
+	settingsTransferFilesAtOnceCustomField: "Custom number of files at once",
+	/** Unit after the field the Custom Files at once segment reveals: the number typed is a count of files */
+	settingsTransferFilesAtOnceUnit: "files",
+	/** Accessible name of the field the Custom upload limit option reveals */
+	settingsTransferUploadLimitCustomField: "Custom upload limit in MB/s",
+	/** Accessible name of the field the Custom download limit option reveals */
+	settingsTransferDownloadLimitCustomField: "Custom download limit in MB/s",
+	/** Unit after the field the Custom upload or download limit option reveals: megabytes per second */
+	settingsTransferLimitUnitMbps: "MB/s",
 	/** Button that opens the Transfers card's collapsed section of finer settings */
 	settingsTransferAdvanced: "Advanced",
 	/** Placeholder of the empty Parallel pieces per file input: the chosen speed decides */

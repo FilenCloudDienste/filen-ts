@@ -27,10 +27,11 @@ export function SpeedSettings() {
 	const prefs = useDesktopPrefs(state => state.prefs)
 	const [pending, setPending] = useState(false)
 
-	async function change(card: DesktopTransferCard, next: TransferSettingsChange): Promise<void> {
+	// Resolves to whether main stored the change.
+	async function change(card: DesktopTransferCard, next: TransferSettingsChange): Promise<boolean> {
 		// The card's controls only render once the prefs loaded.
 		if (prefs === null) {
-			return
+			return false
 		}
 
 		setPending(true)
@@ -41,7 +42,7 @@ export function SpeedSettings() {
 			toast.error(t("settingsDesktopSaveFailed"))
 			setPending(false)
 
-			return
+			return false
 		}
 
 		setPending(false)
@@ -55,6 +56,8 @@ export function SpeedSettings() {
 				toast.error(t("settingsAdvancedTransferApplyFailed"))
 			}
 		}
+
+		return true
 	}
 
 	return (
@@ -68,9 +71,7 @@ export function SpeedSettings() {
 						value={prefs === null ? undefined : desktopTransferSettingsValue(prefs, card)}
 						idPrefix={`desktop-speed-${card}`}
 						disabled={pending}
-						onChange={next => {
-							void change(card, next)
-						}}
+						onChange={next => change(card, next)}
 					/>
 				</SettingsGroup>
 			))}

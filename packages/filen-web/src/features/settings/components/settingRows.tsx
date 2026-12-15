@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import type { AppHelpId } from "@filen/shared/assistant"
 import { Switch } from "@/components/ui/switch"
@@ -88,6 +88,8 @@ interface SettingsSelectRowProps<V extends string> {
 	disabled: boolean
 	helpId?: AppHelpId | undefined
 	onChange: (value: V) => void
+	// Shown after the select, e.g. a field the chosen option reveals.
+	children?: ReactNode
 }
 
 // A settings row whose select picks the preference its label names.
@@ -99,7 +101,8 @@ function SettingsSelectRow<V extends string>({
 	value,
 	disabled,
 	helpId,
-	onChange
+	onChange,
+	children
 }: SettingsSelectRowProps<V>) {
 	return (
 		<SettingsRow
@@ -114,36 +117,39 @@ function SettingsSelectRow<V extends string>({
 					className="min-h-8 w-36"
 				/>
 			) : (
-				<Select
-					items={options}
-					value={value}
-					disabled={disabled}
-					onValueChange={next => {
-						if (next !== null) {
-							onChange(next)
-						}
-					}}
-				>
-					<SelectTrigger
-						id={id}
-						className="min-w-36"
+				<>
+					<Select
+						items={options}
+						value={value}
+						disabled={disabled}
+						onValueChange={next => {
+							if (next !== null) {
+								onChange(next)
+							}
+						}}
 					>
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectGroup>
-							{options.map(option => (
-								<SelectItem
-									key={option.value}
-									value={option.value}
-									disabled={option.disabled === true}
-								>
-									{option.label}
-								</SelectItem>
-							))}
-						</SelectGroup>
-					</SelectContent>
-				</Select>
+						<SelectTrigger
+							id={id}
+							className="min-w-36"
+						>
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							<SelectGroup>
+								{options.map(option => (
+									<SelectItem
+										key={option.value}
+										value={option.value}
+										disabled={option.disabled === true}
+									>
+										{option.label}
+									</SelectItem>
+								))}
+							</SelectGroup>
+						</SelectContent>
+					</Select>
+					{children}
+				</>
 			)}
 		</SettingsRow>
 	)

@@ -1,6 +1,6 @@
-import { SettingsScrollView } from "@/components/ui/settingsScrollView"
+import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { ScreenBody } from "@/components/ui/safeAreaView"
-import { Group } from "@/components/ui/settingsGroup"
+import { Group, type Button } from "@/components/ui/settingsGroup"
 import { Fragment, useState, useEffect } from "react"
 import { Platform, AppState } from "react-native"
 import useDismissStack from "@/hooks/useDismissStack"
@@ -11,9 +11,17 @@ import {
 	TRANSFER_PERFORMANCE_PRESETS,
 	MOBILE_CUSTOM_CONCURRENCY_MAX,
 	FILES_AT_ONCE_OVERRIDES,
+	FILES_AT_ONCE_MAX,
+	TRANSFER_LIMIT_MBPS_MIN,
+	TRANSFER_LIMIT_MBPS_MAX,
 	mobileTransferValues,
 	filesAtOnceOf,
 	normalizeFilesAtOnce,
+	isFilesAtOncePreset,
+	parseFilesAtOnceInput,
+	isTransferLimitPreset,
+	transferLimitMbps,
+	parseTransferLimitMbpsInput,
 	transferLimitOptions,
 	type TransferPerformancePreset,
 	type TransferPerformanceChoice,
@@ -65,9 +73,19 @@ import {
 	useDownloadLimitKbps,
 	useFilesAtOnce
 } from "@/features/settings/transferConfig"
+import { useCustomChoice, CustomNumberField } from "@/features/settings/components/customNumberField"
+import View, { KeyboardAwareScrollView } from "@/components/ui/view"
 import { PIP_ENABLED_SECURE_STORE_KEY, DEFAULT_PIP_ENABLED, HAPTICS_ENABLED_SECURE_STORE_KEY, DEFAULT_HAPTICS_ENABLED } from "@/constants"
 
 const SIZE_LOADING_PLACEHOLDER = "…"
+
+const mbpsUnit = (): string => "MB/s"
+
+// Unlimited plus the listed limits; any other stored limit shows as Custom.
+const LIMIT_PRESETS_KBPS = transferLimitOptions(0)
+
+// Lines a Custom field's row up with the titles of the icon rows above it.
+const FIELD_ROW_LEADING = <View className="bg-transparent w-[22px]" />
 
 // The sweeps delete live .filendl partials and staging files if allowed to race a
 // download/sync — gate on every store that can put one in flight. fileCache preview
@@ -143,6 +161,7 @@ async function confirmAndRun(options: {
 
 function Advanced() {
 	const dismiss = useDismissStack()
+	const insets = useSafeAreaInsets()
 	const { t } = useTranslation()
 
 	const cacheSizesQuery = useCacheSizesQuery()
@@ -206,6 +225,9 @@ function Advanced() {
 
 	const [filesAtOnceRaw, setFilesAtOnce] = useFilesAtOnce()
 	const filesAtOnce = normalizeFilesAtOnce(filesAtOnceRaw)
+	const filesAtOnceCustom = useCustomChoice(filesAtOnce, isFilesAtOncePreset)
+	const uploadLimitCustom = useCustomChoice(storedLimitToKbps(uploadLimitKbps), isTransferLimitPreset)
+	const downloadLimitCustom = useCustomChoice(storedLimitToKbps(downloadLimitKbps), isTransferLimitPreset)
 
 	const presetLabels: Record<TransferPerformancePreset, string> = {
 		slowConnection: t("transfer_preset_slow_connection"),
@@ -280,25 +302,102 @@ function Advanced() {
 
 	const bandwidthLabel = (stored: number | null): string => transferLimitLabel(stored, t("transfer_limit_unlimited"))
 
-	// A stored limit off the list stays offered (and is never rewritten) until another is picked.
-	const showBandwidthPicker = (current: number | null, apply: (next: number | null) => void): void => {
+	const applyUploadLimit = (kbps: number): void => {
+		const next = kbpsToStoredLimit(kbps)
+
+		if (next === uploadLimitKbps) {
+			return
+		}
+
+		setUploadLimitKbps(next)
+
+		void auth.applyBandwidthLimits(next, downloadLimitKbps)
+	}
+
+	const applyDownloadLimit = (kbps: number): void => {
+		const next = kbpsToStoredLimit(kbps)
+
+		if (next === downloadLimitKbps) {
+			return
+		}
+
+		setDownloadLimitKbps(next)
+
+		void auth.applyBandwidthLimits(uploadLimitKbps, next)
+	}
+
+	// A stored limit off the list shows as Custom and is never rewritten until another is picked or typed.
+	const showBandwidthPicker = (current: number, custom: ReturnType<typeof useCustomChoice>, apply: (kbps: number) => void): void => {
 		actionSheet.show({
-			buttons: transferLimitOptions(storedLimitToKbps(current)).map(kbps => {
-				const value = kbpsToStoredLimit(kbps)
-
-				return {
-					title: currentLabel(bandwidthLabel(value), value === current),
+			buttons: [
+				...LIMIT_PRESETS_KBPS.map(kbps => ({
+					title: currentLabel(bandwidthLabel(kbpsToStoredLimit(kbps)), kbps === current && !custom.active),
 					onPress: () => {
-						if (value === current) {
-							return
-						}
+						custom.close()
+						apply(kbps)
+					}
+				})),
+				{
+					title: currentLabel(t("transfer_custom"), custom.active),
+					onPress: () => {
+						const remembered = custom.open()
 
-						apply(value)
+						if (remembered !== undefined) {
+							apply(remembered)
+						}
 					}
 				}
-			})
+			]
 		})
 	}
+
+	// The same MB/s as shown keeps the stored KB/s, which an older build may have set off the tenths.
+	const commitLimit = (current: number, custom: ReturnType<typeof useCustomChoice>, apply: (kbps: number) => void, kbps: number): void => {
+		custom.committed(kbps)
+
+		if (transferLimitMbps(kbps) !== transferLimitMbps(current)) {
+			apply(kbps)
+		}
+	}
+
+	const limitFieldRow = (
+		key: string,
+		title: string,
+		current: number,
+		custom: ReturnType<typeof useCustomChoice>,
+		apply: (kbps: number) => void
+	): Button[] =>
+		custom.active
+			? [
+					{
+						leading: FIELD_ROW_LEADING,
+						title,
+						subTitle: t("transfer_limit_custom_description", {
+							min: TRANSFER_LIMIT_MBPS_MIN.toLocaleString(),
+							max: TRANSFER_LIMIT_MBPS_MAX.toLocaleString()
+						}),
+						rightItem: {
+							type: "custom",
+							value: (
+								<CustomNumberField
+									key={key}
+									label={title}
+									unitFor={mbpsUnit}
+									shown={custom.custom === undefined ? "" : String(transferLimitMbps(custom.custom))}
+									placeholder={`${TRANSFER_LIMIT_MBPS_MIN}–${TRANSFER_LIMIT_MBPS_MAX}`}
+									keyboardType="decimal-pad"
+									focusRequest={custom.focusRequest}
+									parse={parseTransferLimitMbpsInput}
+									onValue={kbps => {
+										commitLimit(current, custom, apply, kbps)
+									}}
+									onLeave={custom.left}
+								/>
+							)
+						}
+					}
+				]
+			: []
 
 	const showSpeedPicker = (): void => {
 		// Custom is shown on the row but never offered: it is set through Parallel pieces per file.
@@ -316,22 +415,39 @@ function Advanced() {
 		})
 	}
 
+	const applyFilesAtOnce = (next: FilesAtOnceOverride | undefined): void => {
+		if (next === filesAtOnce) {
+			return
+		}
+
+		setFilesAtOnce(next ?? null)
+
+		void auth.applyFilesAtOnce(transferChoice, next)
+	}
+
 	const showFilesAtOncePicker = (): void => {
 		const options: (FilesAtOnceOverride | undefined)[] = [undefined, ...FILES_AT_ONCE_OVERRIDES]
 
 		actionSheet.show({
-			buttons: options.map(option => ({
-				title: currentLabel(filesAtOnceLabel(option), option === filesAtOnce),
-				onPress: () => {
-					if (option === filesAtOnce) {
-						return
+			buttons: [
+				...options.map(option => ({
+					title: currentLabel(filesAtOnceLabel(option), option === filesAtOnce && !filesAtOnceCustom.active),
+					onPress: () => {
+						filesAtOnceCustom.close()
+						applyFilesAtOnce(option)
 					}
+				})),
+				{
+					title: currentLabel(t("transfer_custom"), filesAtOnceCustom.active),
+					onPress: () => {
+						const remembered = filesAtOnceCustom.open()
 
-					setFilesAtOnce(option ?? null)
-
-					void auth.applyFilesAtOnce(transferChoice, option)
+						if (remembered !== undefined) {
+							applyFilesAtOnce(remembered)
+						}
+					}
 				}
-			}))
+			]
 		})
 	}
 
@@ -428,7 +544,19 @@ function Advanced() {
 				onDismiss={dismiss}
 			/>
 			<ScreenBody>
-				<SettingsScrollView>
+				{/* Keyboard-aware on both platforms (contentInset on iOS, a clipping view on Android edge-to-edge), so a
+				Custom field is scrolled clear of the number pad. */}
+				<KeyboardAwareScrollView
+					className="bg-transparent flex-1"
+					contentInsetAdjustmentBehavior="automatic"
+					contentContainerClassName="px-4 gap-4"
+					showsHorizontalScrollIndicator={false}
+					contentContainerStyle={{
+						paddingBottom: insets.bottom
+					}}
+					keyboardDismissMode="on-drag"
+					bottomOffset={16}
+				>
 					<Group
 						buttons={[
 							{
@@ -553,6 +681,35 @@ function Advanced() {
 								},
 								onPress: showFilesAtOncePicker
 							},
+							...(filesAtOnceCustom.active
+								? [
+										{
+											leading: FIELD_ROW_LEADING,
+											title: t("transfer_files_at_once_custom"),
+											subTitle: t("transfer_files_at_once_custom_description", { max: FILES_AT_ONCE_MAX }),
+											rightItem: {
+												type: "custom",
+												value: (
+													<CustomNumberField
+														key="filesAtOnce"
+														label={t("transfer_files_at_once_custom")}
+														unitFor={value => t("transfer_files_at_once_unit", { count: value ?? 0 })}
+														shown={filesAtOnceCustom.custom === undefined ? "" : String(filesAtOnceCustom.custom)}
+														placeholder={`1–${FILES_AT_ONCE_MAX}`}
+														keyboardType="number-pad"
+														focusRequest={filesAtOnceCustom.focusRequest}
+														parse={parseFilesAtOnceInput}
+														onValue={value => {
+															filesAtOnceCustom.committed(value)
+															applyFilesAtOnce(value)
+														}}
+														onLeave={filesAtOnceCustom.left}
+													/>
+												)
+											}
+										} satisfies Button
+									]
+								: []),
 							{
 								icon: "cloud-upload-outline",
 								title: t("upload_limit"),
@@ -562,13 +719,16 @@ function Advanced() {
 									value: bandwidthLabel(uploadLimitKbps)
 								},
 								onPress: () => {
-									showBandwidthPicker(uploadLimitKbps, next => {
-										setUploadLimitKbps(next)
-
-										void auth.applyBandwidthLimits(next, downloadLimitKbps)
-									})
+									showBandwidthPicker(storedLimitToKbps(uploadLimitKbps), uploadLimitCustom, applyUploadLimit)
 								}
 							},
+							...limitFieldRow(
+								"uploadLimit",
+								t("upload_limit_custom"),
+								storedLimitToKbps(uploadLimitKbps),
+								uploadLimitCustom,
+								applyUploadLimit
+							),
 							{
 								icon: "cloud-download-outline",
 								title: t("download_limit"),
@@ -578,13 +738,16 @@ function Advanced() {
 									value: bandwidthLabel(downloadLimitKbps)
 								},
 								onPress: () => {
-									showBandwidthPicker(downloadLimitKbps, next => {
-										setDownloadLimitKbps(next)
-
-										void auth.applyBandwidthLimits(uploadLimitKbps, next)
-									})
+									showBandwidthPicker(storedLimitToKbps(downloadLimitKbps), downloadLimitCustom, applyDownloadLimit)
 								}
 							},
+							...limitFieldRow(
+								"downloadLimit",
+								t("download_limit_custom"),
+								storedLimitToKbps(downloadLimitKbps),
+								downloadLimitCustom,
+								applyDownloadLimit
+							),
 							{
 								icon: "layers-outline",
 								title: t("transfer_pieces_per_file"),
@@ -777,7 +940,7 @@ function Advanced() {
 							}
 						]}
 					/>
-				</SettingsScrollView>
+				</KeyboardAwareScrollView>
 			</ScreenBody>
 		</Fragment>
 	)

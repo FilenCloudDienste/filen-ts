@@ -954,8 +954,12 @@ describe("createCloudFilesHelper's network state", () => {
 		helper.maxConcurrentFilesChanged()
 		helper.maxConcurrentFilesChanged()
 		await settle()
+		// A Custom value off the segments.
+		state.max = 100
+		helper.maxConcurrentFilesChanged()
+		await settle()
 
-		expect(procs[0]?.maxConcurrentFiles.map(request => request["max"])).toEqual([6, 0])
+		expect(procs[0]?.maxConcurrentFiles.map(request => request["max"])).toEqual([6, 0, 100])
 	})
 
 	it("never starts a helper for a cap change, and tells every restarted helper the cap again", async () => {

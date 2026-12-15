@@ -39,7 +39,12 @@ describe("createFilesAtOnceFile", () => {
 		sidecar.set(0)
 		await settle()
 		expect(file.text()).toBe('{"maxConcurrentFiles":0}')
-		expect(file.writes).toBe(2)
+
+		// A Custom value off the segments, up to 100.
+		sidecar.set(77)
+		await settle()
+		expect(file.text()).toBe('{"maxConcurrentFiles":77}')
+		expect(file.writes).toBe(3)
 	})
 
 	it("writes only on change, leaving a file that already holds the cap", async () => {

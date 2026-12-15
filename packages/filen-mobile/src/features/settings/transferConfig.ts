@@ -11,7 +11,9 @@ import {
 	mobileTransferValues,
 	filesAtOnceOf,
 	normalizeFilesAtOnce,
-	transferLimitDisplay,
+	transferLimitMbps,
+	uploadKbpsForSdk,
+	TRANSFER_KBPS_MAX,
 	type FilesAtOnceOverride
 } from "@filen/shared"
 
@@ -104,8 +106,16 @@ export function parseCustomConcurrency(input: string): number | null {
 	return value >= 1 && value <= MOBILE_CUSTOM_CONCURRENCY_MAX ? value : null
 }
 
-function normalizeKbps(value: unknown): number | undefined {
-	return typeof value === "number" && value > 0 ? value : undefined
+// A stored limit in whole KB/s, at most TRANSFER_KBPS_MAX; null (unlimited) or anything below 1 KB/s is no limit.
+export function normalizeKbps(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.min(TRANSFER_KBPS_MAX, Math.floor(value)) : undefined
+}
+
+// An upload limit as a client is built with it: undefined for unlimited, else at least the SDK's floor.
+export function uploadLimitForConfig(kbps: number | null | undefined): number | undefined {
+	const sdkKbps = uploadKbpsForSdk(kbps ?? 0)
+
+	return sdkKbps === 0 ? undefined : sdkKbps
 }
 
 // Non-reactive one-shot read for boot/auth (mirrors theme.ts getInitialThemeSetting).
@@ -131,7 +141,7 @@ export function buildJsClientConfig(resolved: ResolvedTransferConfig): JsClientC
 	return {
 		concurrency: resolved.concurrency,
 		rateLimitPerSec: SDK_RATE_LIMIT_PER_SEC,
-		uploadBandwidthKilobytesPerSec: resolved.uploadKbps,
+		uploadBandwidthKilobytesPerSec: uploadLimitForConfig(resolved.uploadKbps),
 		downloadBandwidthKilobytesPerSec: resolved.downloadKbps,
 		logLevel: LogLevel.Info,
 		fileIoMemoryBudget: resolved.fileIoMemoryBudget,
@@ -172,22 +182,11 @@ export function kbpsToStoredLimit(kbps: number): number | null {
 	return kbps === 0 ? null : kbps
 }
 
+// MB/s with at most one decimal (a listed limit is a whole number), as a Custom field shows it.
 export function transferLimitLabel(stored: number | null, unlimitedLabel: string): string {
-	const display = transferLimitDisplay(storedLimitToKbps(stored))
+	const mbps = transferLimitMbps(storedLimitToKbps(stored))
 
-	switch (display.kind) {
-		case "unlimited": {
-			return unlimitedLabel
-		}
-
-		case "mbps": {
-			return `${display.value} MB/s`
-		}
-
-		case "kbps": {
-			return `${display.value} KB/s`
-		}
-	}
+	return mbps === 0 ? unlimitedLabel : `${mbps} MB/s`
 }
 
 export function useTransferPerformanceChoice(): [

@@ -7,7 +7,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react"
 // Each Advanced row writes one locally stored setting: a failed write must say so, and the restart note
 // (archive memory; the transfer preset applies at once) is only for a value that was stored. The row primitives are stubbed down to one button that fires the
 // change, so the rows' own write handling is what runs.
-const { setHeic, setDotFilen, setTransfer, setArchive, refetch, applyTransferConfig, remember, forgetHandoff } = vi.hoisted(() => ({
+const { setHeic, setDotFilen, setTransfer, setArchive, refetch, applyTransferConfig, remember, forgetHandoff, saves } = vi.hoisted(() => ({
 	setHeic: vi.fn<(next: boolean) => Promise<void>>(),
 	setDotFilen: vi.fn<(next: boolean) => Promise<void>>(),
 	setTransfer: vi.fn<(next: unknown) => Promise<void>>(),
@@ -15,7 +15,9 @@ const { setHeic, setDotFilen, setTransfer, setArchive, refetch, applyTransferCon
 	refetch: vi.fn(),
 	applyTransferConfig: vi.fn<(config: unknown) => Promise<void>>(),
 	remember: vi.fn(),
-	forgetHandoff: vi.fn()
+	forgetHandoff: vi.fn(),
+	// What the Transfers card's onChange resolved to, per change: whether the change was stored.
+	saves: [] as Promise<boolean>[]
 }))
 
 const CHOSEN_CONFIG = { concurrency: 160, fileIoMemoryBudget: 1, rateLimitPerSec: 640 }
@@ -34,13 +36,17 @@ vi.mock("@/features/settings/lib/transferConfig", () => ({
 	})
 }))
 vi.mock("@/features/settings/components/transfers/transferSettingsCard", () => ({
-	TransferSettingsCard: ({ onChange }: { onChange: (change: { kind: "customConcurrency"; customConcurrency: number }) => void }) =>
+	TransferSettingsCard: ({
+		onChange
+	}: {
+		onChange: (change: { kind: "customConcurrency"; customConcurrency: number }) => Promise<boolean>
+	}) =>
 		createElement(
 			"button",
 			{
 				type: "button",
 				onClick: () => {
-					onChange({ kind: "customConcurrency", customConcurrency: 2 })
+					saves.push(onChange({ kind: "customConcurrency", customConcurrency: 2 }))
 				}
 			},
 			"change"
@@ -114,6 +120,8 @@ async function change(): Promise<void> {
 }
 
 beforeEach(() => {
+	saves.length = 0
+
 	for (const set of [setHeic, setDotFilen, setTransfer, setArchive]) {
 		set.mockResolvedValue(undefined)
 	}
@@ -162,6 +170,7 @@ describe("the transfer preset row's live apply", () => {
 		expect(applyTransferConfig).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG)
 		expect(toastError).not.toHaveBeenCalled()
 		expect(toastInfo).not.toHaveBeenCalled()
+		await expect(saves[0]).resolves.toBe(true)
 	})
 
 	it("applies nothing when the preset was not stored", async () => {
@@ -173,6 +182,9 @@ describe("the transfer preset row's live apply", () => {
 		expect(applyTransferConfig).not.toHaveBeenCalled()
 		expect(remember).not.toHaveBeenCalled()
 		expect(forgetHandoff).not.toHaveBeenCalled()
+		// The card is told, so a custom value goes back to what is stored; the toast still says so.
+		await expect(saves[0]).resolves.toBe(false)
+		expect(toastError).toHaveBeenCalledExactlyOnceWith(EN_SETTINGS.settingsDocumentsSaveFailed)
 	})
 
 	it("says when the running client did not take it", async () => {
@@ -182,6 +194,8 @@ describe("the transfer preset row's live apply", () => {
 		await change()
 
 		expect(toastError).toHaveBeenCalledExactlyOnceWith(EN_SETTINGS.settingsAdvancedTransferApplyFailed)
+		// Stored, so the card keeps it: it runs from the next load.
+		await expect(saves[0]).resolves.toBe(true)
 	})
 
 	// The handoffs get only a config the client runs, so a retry of the same value applies and is then handed over.

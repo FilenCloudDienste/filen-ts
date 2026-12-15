@@ -77,8 +77,8 @@ function wholeWithin(value: unknown, min: number, max: number): number | undefin
 	return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : undefined
 }
 
-// The preferences a stored record holds: a files-at-once value off the list is Auto, a limit or custom count out of
-// range is clamped into it, and anything that is no number is left out.
+// The preferences a stored record holds: a files-at-once value that is no whole number from 1 to FILES_AT_ONCE_MAX is
+// Auto, a limit or custom count out of range is clamped into it, and anything that is no number is left out.
 export function readTransferPreferences(stored: StoredTransferPreferences): TransferPreferences {
 	const prefs: TransferPreferences = { preset: stored.preset }
 	const customConcurrency = wholeWithin(stored.customConcurrency, 1, DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX)

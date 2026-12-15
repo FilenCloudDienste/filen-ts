@@ -107,7 +107,8 @@ describe("speed", () => {
 		expect(prefsPatchSchema({ speed: { sync: speed.sync } })).toBeInstanceOf(type.errors)
 		expect(prefsPatchSchema({ speed: { ...speed, sync: { ...speed.sync, preset: "turbo" } } })).toBeInstanceOf(type.errors)
 		expect(prefsPatchSchema({ speed: { ...speed, sync: { ...speed.sync, uploadKbps: -5 } } })).toBeInstanceOf(type.errors)
-		expect(prefsPatchSchema({ speed: { ...speed, sync: { ...speed.sync, uploadKbps: 10_000_001 } } })).toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ speed: { ...speed, sync: { ...speed.sync, uploadKbps: 10_240_000 } } })).not.toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ speed: { ...speed, sync: { ...speed.sync, uploadKbps: 10_240_001 } } })).toBeInstanceOf(type.errors)
 	})
 
 	it("reads a stored speed, and an invalid one as the defaults", () => {
@@ -146,8 +147,13 @@ describe("filesAtOnce", () => {
 			speed,
 			filesAtOnce: { transfers: 5 }
 		})
+		expect(parsePrefs(JSON.stringify({ speed, filesAtOnce: { transfers: 4, sync: 100 } }))).toEqual({
+			...DEFAULT_PREFS,
+			speed,
+			filesAtOnce: { transfers: 4, sync: 100 }
+		})
 
-		for (const filesAtOnce of [{ transfers: 4 }, { sync: 0 }, { transfers: "5" }, { mounts: 1 }, 3, null]) {
+		for (const filesAtOnce of [{ transfers: 101 }, { sync: 0 }, { sync: 2.5 }, { transfers: "5" }, { mounts: 1 }, 3, null]) {
 			expect(parsePrefs(JSON.stringify({ speed, filesAtOnce })), JSON.stringify(filesAtOnce)).toEqual({ ...DEFAULT_PREFS, speed })
 		}
 	})
@@ -162,17 +168,33 @@ describe("filesAtOnce", () => {
 		expect(prefsPatchSchema(stored)).toEqual(stored)
 	})
 
-	it("the page sets either card's override or Auto, nothing else", () => {
+	it("is dropped alone, as Auto, by a build that offered only the segments", () => {
+		// What such a build checks the key against: the five segment numbers.
+		const segments = type({ "transfers?": "1 | 2 | 3 | 5 | 10", "sync?": "1 | 2 | 3 | 5 | 10", "+": "reject" })
+		const older = prefsPatchSchema.omit("filesAtOnce").merge({ "filesAtOnce?": segments })
+		const custom = { transfers: { ...speed.transfers, uploadKbps: 2560, downloadKbps: 102 }, sync: speed.sync }
+		const stored = { speed: custom, filesAtOnce: { transfers: 42, sync: 1 } }
+		const kept = Object.entries(stored).filter(([key, value]) => !(older({ [key]: value }) instanceof type.errors))
+
+		expect(kept.map(([key]) => key)).toEqual(["speed"])
+		expect(parsePrefs(JSON.stringify(stored))).toEqual({ ...DEFAULT_PREFS, ...stored })
+	})
+
+	it("the page sets either card's override from 1 to 100 or Auto, nothing else", () => {
 		expect(prefsPatchSchema({ filesAtOnce: { transfers: 10 } })).toEqual({ filesAtOnce: { transfers: 10 } })
 		expect(prefsPatchSchema({ filesAtOnce: {} })).toEqual({ filesAtOnce: {} })
-		expect(prefsPatchSchema({ filesAtOnce: { sync: 6 } })).toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ filesAtOnce: { sync: 6, transfers: 100 } })).toEqual({ filesAtOnce: { sync: 6, transfers: 100 } })
+		expect(prefsPatchSchema({ filesAtOnce: { sync: 0 } })).toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ filesAtOnce: { sync: 101 } })).toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ filesAtOnce: { sync: 1.5 } })).toBeInstanceOf(type.errors)
 		expect(prefsPatchSchema({ filesAtOnce: { transfers: 1, extra: 1 } })).toBeInstanceOf(type.errors)
 	})
 
 	it("resolves each card's cap: the override, else the preset's own, custom on Auto 3", () => {
-		const prefs = { ...DEFAULT_PREFS, speed, filesAtOnce: { sync: 10 as const } }
+		const prefs = { ...DEFAULT_PREFS, speed, filesAtOnce: { sync: 10 } }
 
 		expect(nativeSpeedOf(prefs).filesAtOnce).toEqual({ sync: 10, transfers: 0 })
+		expect(nativeSpeedOf({ ...prefs, filesAtOnce: { sync: 77, transfers: 100 } }).filesAtOnce).toEqual({ sync: 77, transfers: 100 })
 		expect(transfersFilesAtOnce(prefs)).toBe(0)
 		expect(transfersFilesAtOnce({ ...prefs, filesAtOnce: { transfers: 1 } })).toBe(1)
 		expect(transfersFilesAtOnce({ ...prefs, speed: { ...speed, transfers: { ...speed.transfers, preset: "custom" } } })).toBe(3)

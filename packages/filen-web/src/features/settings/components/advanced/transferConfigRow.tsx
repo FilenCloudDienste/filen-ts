@@ -22,10 +22,11 @@ function TransferConfigRow() {
 	const query = useTransferPreferencesQuery()
 	const prefs = query.data
 
-	// Applied only once stored, so the running client never differs from what the next load builds.
-	async function apply(next: TransferPreferences): Promise<void> {
+	// Applied only once stored, so the running client never differs from what the next load builds. Resolves to whether
+	// the preferences were stored (a client that cannot apply them yet still runs them from the next load).
+	async function apply(next: TransferPreferences): Promise<boolean> {
 		if (!(await saveSetting(() => setTransferPreferences(next)))) {
-			return
+			return false
 		}
 
 		void query.refetch()
@@ -37,12 +38,14 @@ function TransferConfigRow() {
 		} catch {
 			toast.error(t("settingsAdvancedTransferApplyFailed"))
 
-			return
+			return true
 		}
 
 		// Only a config the client runs is handed to the service worker's and thumbnail worker's clients.
 		rememberAppliedTransferConfig(config, next.preset)
 		forgetSwClientHandoff()
+
+		return true
 	}
 
 	return (
@@ -52,12 +55,10 @@ function TransferConfigRow() {
 			filesAtOnceHelpId="filesAtOnce"
 			piecesHelpId="transferChunks"
 			disabled={query.isFetching}
-			onChange={change => {
+			onChange={change =>
 				// The card's controls only render once prefs loaded.
-				if (prefs !== undefined) {
-					void apply(withTransferChange(prefs, change))
-				}
-			}}
+				prefs === undefined ? Promise.resolve(false) : apply(withTransferChange(prefs, change))
+			}
 		/>
 	)
 }

@@ -2,13 +2,22 @@ import { describe, it, expect } from "vitest"
 import {
 	CUSTOM_AUTO_FILES_AT_ONCE,
 	DEFAULT_TRANSFER_PERFORMANCE_PRESET,
+	FILES_AT_ONCE_MAX,
 	FILES_AT_ONCE_OVERRIDES,
 	PRESET_FILES_AT_ONCE,
 	TRANSFER_KBPS_MAX,
+	TRANSFER_LIMIT_MBPS_MAX,
+	TRANSFER_LIMIT_MBPS_MIN,
 	TRANSFER_LIMIT_OPTIONS_KBPS,
 	UPLOAD_KBPS_FLOOR,
 	filesAtOnceOf,
+	isFilesAtOncePreset,
+	isTransferLimitPreset,
 	normalizeFilesAtOnce,
+	parseFilesAtOnceInput,
+	parseTransferLimitMbpsInput,
+	transferLimitKbpsOfMbps,
+	transferLimitMbps,
 	transferLimitDisplay,
 	transferLimitOptions,
 	uploadKbpsForSdk,
@@ -112,13 +121,33 @@ describe("files at once", () => {
 		expect(filesAtOnceOf("custom", 5)).toBe(5)
 	})
 
-	it("keeps only the offered overrides when normalizing", () => {
-		for (const value of FILES_AT_ONCE_OVERRIDES) {
+	it("keeps any whole number from 1 to 100 when normalizing, a stored segment value as it is", () => {
+		expect(FILES_AT_ONCE_MAX).toBe(100)
+
+		for (const value of [...FILES_AT_ONCE_OVERRIDES, 4, 7, 99, 100]) {
 			expect(normalizeFilesAtOnce(value)).toBe(value)
 		}
 
-		for (const value of [0, 4, "3", Number.NaN, 2.5, -1, null, undefined, {}]) {
+		for (const value of [0, 101, "3", Number.NaN, Number.POSITIVE_INFINITY, 2.5, -1, null, undefined, {}]) {
 			expect(normalizeFilesAtOnce(value)).toBeUndefined()
+		}
+	})
+
+	it("tells a segment value from a custom one", () => {
+		expect(FILES_AT_ONCE_OVERRIDES.every(isFilesAtOncePreset)).toBe(true)
+		expect([4, 6, 100].some(isFilesAtOncePreset)).toBe(false)
+	})
+
+	it("reads a typed custom value rounded and clamped, and rejects junk", () => {
+		expect(parseFilesAtOnceInput("7")).toBe(7)
+		expect(parseFilesAtOnceInput(" 42 ")).toBe(42)
+		expect(parseFilesAtOnceInput("7.6")).toBe(8)
+		expect(parseFilesAtOnceInput("7,4")).toBe(7)
+		expect(parseFilesAtOnceInput("1.0")).toBe(1)
+		expect(parseFilesAtOnceInput("500")).toBe(100)
+
+		for (const text of ["", " ", "0", "0.9", "-3", "+3", "1e2", "abc", "3x", "1.2.3", ".", "1,000", "7.25"]) {
+			expect(parseFilesAtOnceInput(text), text).toBeUndefined()
 		}
 	})
 })
@@ -177,7 +206,68 @@ describe("transfer limits", () => {
 		expect(Object.isFrozen(transferLimitDisplay(0))).toBe(true)
 	})
 
-	it("caps a limit at 10,000,000 KB/s", () => {
-		expect(TRANSFER_KBPS_MAX).toBe(10_000_000)
+	it("caps a limit at 10,000 MB/s, 10,240,000 KB/s", () => {
+		expect(TRANSFER_KBPS_MAX).toBe(10_240_000)
+		expect(TRANSFER_KBPS_MAX).toBe(TRANSFER_LIMIT_MBPS_MAX * 1024)
+	})
+
+	it("tells a listed limit or unlimited from a custom one", () => {
+		for (const kbps of [0, ...TRANSFER_LIMIT_OPTIONS_KBPS, 1024.4]) {
+			expect(isTransferLimitPreset(kbps)).toBe(true)
+		}
+
+		for (const kbps of [1, 500, 1500, 3000, TRANSFER_KBPS_MAX]) {
+			expect(isTransferLimitPreset(kbps)).toBe(false)
+		}
+	})
+
+	it("converts MB/s with one decimal to KB/s and back", () => {
+		expect(TRANSFER_LIMIT_MBPS_MIN).toBe(0.1)
+		expect(TRANSFER_LIMIT_MBPS_MAX).toBe(10_000)
+		expect(transferLimitKbpsOfMbps(1)).toBe(1024)
+		expect(transferLimitKbpsOfMbps(2.5)).toBe(2560)
+		expect(transferLimitKbpsOfMbps(0.1)).toBe(102)
+		expect(transferLimitKbpsOfMbps(1.26)).toBe(1331)
+		expect(transferLimitMbps(0)).toBe(0)
+		expect(transferLimitMbps(2560)).toBe(2.5)
+		expect(transferLimitMbps(3000)).toBe(2.9)
+
+		// Every one-decimal value reads back as itself.
+		for (let tenths = 1; tenths <= 100_000; tenths += 7) {
+			const mbps = tenths / 10
+
+			expect(transferLimitMbps(transferLimitKbpsOfMbps(mbps))).toBe(mbps)
+		}
+	})
+
+	it("clamps a converted limit to 0.1 MB/s and to 10,000 MB/s, read back exactly", () => {
+		expect(transferLimitKbpsOfMbps(0)).toBe(102)
+		expect(transferLimitKbpsOfMbps(0.04)).toBe(102)
+		expect(transferLimitKbpsOfMbps(TRANSFER_LIMIT_MBPS_MAX)).toBe(TRANSFER_KBPS_MAX)
+		expect(transferLimitKbpsOfMbps(50_000)).toBe(TRANSFER_KBPS_MAX)
+		expect(transferLimitMbps(TRANSFER_KBPS_MAX)).toBe(TRANSFER_LIMIT_MBPS_MAX)
+		// A small limit an older build stored reads as the smallest custom value, and the SDK still floors an upload.
+		expect(transferLimitMbps(8)).toBe(0.1)
+		expect(uploadKbpsForSdk(8)).toBe(UPLOAD_KBPS_FLOOR)
+		expect(uploadKbpsForSdk(transferLimitKbpsOfMbps(0.1))).toBe(102)
+	})
+
+	it("reads a typed limit in MB/s, with a point or a comma, and rejects junk", () => {
+		expect(parseTransferLimitMbpsInput("2.5")).toBe(2560)
+		expect(parseTransferLimitMbpsInput("2,5")).toBe(2560)
+		expect(parseTransferLimitMbpsInput(" 12 ")).toBe(12_288)
+		expect(parseTransferLimitMbpsInput(".5")).toBe(512)
+		expect(parseTransferLimitMbpsInput("0.1")).toBe(102)
+		expect(parseTransferLimitMbpsInput("99999")).toBe(TRANSFER_KBPS_MAX)
+
+		for (const text of ["", "-1", "1e3", "fast", "2.5 MB/s", "Infinity", "NaN", "1,000", "0.05", "2.55"]) {
+			expect(parseTransferLimitMbpsInput(text), text).toBeUndefined()
+		}
+	})
+
+	it("reads a typed 0 as unlimited", () => {
+		for (const text of ["0", "0.0", "0,0", ".0", "00"]) {
+			expect(parseTransferLimitMbpsInput(text), text).toBe(0)
+		}
 	})
 })

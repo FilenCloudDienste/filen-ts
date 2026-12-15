@@ -105,10 +105,14 @@ export const PRESET_FILES_AT_ONCE: Record<TransferPerformancePreset, number> = {
 // The files-at-once cap of a custom choice left on Auto.
 export const CUSTOM_AUTO_FILES_AT_ONCE = 3
 
-// The numbers a user can pick for Files at once; undefined stands for Auto (the choice's own cap).
+// The numbers the Files at once segments offer; undefined stands for Auto (the choice's own cap). A Custom value can be
+// any whole number from 1 to FILES_AT_ONCE_MAX.
 export const FILES_AT_ONCE_OVERRIDES = [1, 2, 3, 5, 10] as const
 
-export type FilesAtOnceOverride = (typeof FILES_AT_ONCE_OVERRIDES)[number]
+export const FILES_AT_ONCE_MAX = 100
+
+// A files-at-once override: a whole number from 1 to FILES_AT_ONCE_MAX.
+export type FilesAtOnceOverride = number
 
 // The cap a choice runs with: the override when one is set, else the preset's own (custom: CUSTOM_AUTO_FILES_AT_ONCE).
 export function filesAtOnceOf(choice: TransferPerformanceChoice, override: FilesAtOnceOverride | undefined): number {
@@ -119,17 +123,41 @@ export function filesAtOnceOf(choice: TransferPerformanceChoice, override: Files
 	return choice === "custom" ? CUSTOM_AUTO_FILES_AT_ONCE : PRESET_FILES_AT_ONCE[choice]
 }
 
-// A stored override checked by hand (for stores no schema checks): one of FILES_AT_ONCE_OVERRIDES, anything else Auto.
+// A stored override checked by hand (for stores no schema checks): a whole number from 1 to FILES_AT_ONCE_MAX, anything
+// else Auto.
 export function normalizeFilesAtOnce(value: unknown): FilesAtOnceOverride | undefined {
-	return (FILES_AT_ONCE_OVERRIDES as readonly unknown[]).includes(value) ? (value as FilesAtOnceOverride) : undefined
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= FILES_AT_ONCE_MAX ? value : undefined
+}
+
+// Whether an override has a segment of its own; any other is shown as Custom.
+export function isFilesAtOncePreset(value: FilesAtOnceOverride): boolean {
+	return (FILES_AT_ONCE_OVERRIDES as readonly number[]).includes(value)
+}
+
+// A number as typed into a field: digits with at most one decimal digit after a point or comma. Anything else (empty, a
+// sign, an exponent, a word, a thousands separator, a second decimal digit) is undefined.
+function parseTypedNumber(text: string): number | undefined {
+	const trimmed = text.trim()
+
+	return /^(?:\d+(?:[.,]\d?)?|[.,]\d)$/.test(trimmed) ? Number(trimmed.replace(",", ".")) : undefined
+}
+
+// A Custom files-at-once value as typed: rounded to a whole number and clamped to at most FILES_AT_ONCE_MAX; undefined
+// when it is no number or below 1.
+export function parseFilesAtOnceInput(text: string): FilesAtOnceOverride | undefined {
+	const value = parseTypedNumber(text)
+
+	return value === undefined || value < 1 ? undefined : Math.min(FILES_AT_ONCE_MAX, Math.round(value))
 }
 
 // The upload and download limits offered, in KB/s (1, 2, 5, 10, 25 and 50 MB/s); 0, unlimited, comes first and is kept
 // out of this list.
 export const TRANSFER_LIMIT_OPTIONS_KBPS = [1024, 2048, 5120, 10240, 25600, 51200] as const
 
-// The highest bandwidth limit a client stores, in KB/s.
-export const TRANSFER_KBPS_MAX = 10_000_000
+// The highest bandwidth limit a client stores: TRANSFER_LIMIT_MBPS_MAX in KB/s. Desktop 4.0.2 accepted at most
+// 10,000,000; rolled back to it, a stored limit above that resets the whole speed pref to its defaults.
+export const TRANSFER_LIMIT_MBPS_MAX = 10_000
+export const TRANSFER_KBPS_MAX = TRANSFER_LIMIT_MBPS_MAX * 1024
 
 // The SDK refuses an upload limit below this at construction (its live setter clamps it up), so a client built with
 // one gets at least this.
@@ -164,6 +192,47 @@ export function transferLimitOptions(stored: number): readonly number[] {
 	return index === -1
 		? [...TRANSFER_LIMIT_OPTIONS, whole]
 		: [...TRANSFER_LIMIT_OPTIONS.slice(0, index), whole, ...TRANSFER_LIMIT_OPTIONS.slice(index)]
+}
+
+// A Custom limit is typed in MB/s with one decimal, from TRANSFER_LIMIT_MBPS_MIN to TRANSFER_LIMIT_MBPS_MAX, and stored in
+// KB/s (MB/s * 1024, rounded).
+export const TRANSFER_LIMIT_MBPS_MIN = 0.1
+
+function oneDecimal(value: number): number {
+	return Math.round(value * 10) / 10
+}
+
+// Whether a limit is unlimited or one of TRANSFER_LIMIT_OPTIONS_KBPS; any other is shown as Custom.
+export function isTransferLimitPreset(kbps: number): boolean {
+	return TRANSFER_LIMIT_OPTIONS.includes(wholeKbps(kbps))
+}
+
+// A limit in MB/s with one decimal, as a Custom field shows it: 0 for unlimited, at least TRANSFER_LIMIT_MBPS_MIN for
+// any other, so a small limit an older build stored never reads as 0.
+export function transferLimitMbps(kbps: number): number {
+	const whole = wholeKbps(kbps)
+
+	return whole === 0 ? 0 : Math.max(TRANSFER_LIMIT_MBPS_MIN, oneDecimal(whole / 1024))
+}
+
+// A limit in MB/s as stored: rounded to one decimal, clamped to TRANSFER_LIMIT_MBPS_MIN..TRANSFER_LIMIT_MBPS_MAX, in
+// KB/s.
+export function transferLimitKbpsOfMbps(mbps: number): number {
+	const clamped = Math.min(TRANSFER_LIMIT_MBPS_MAX, Math.max(TRANSFER_LIMIT_MBPS_MIN, oneDecimal(mbps)))
+
+	return Math.round(clamped * 1024)
+}
+
+// A Custom limit as typed in MB/s, in KB/s as stored (transferLimitKbpsOfMbps): 0 is unlimited, and undefined when it
+// is no number.
+export function parseTransferLimitMbpsInput(text: string): number | undefined {
+	const value = parseTypedNumber(text)
+
+	if (value === undefined) {
+		return undefined
+	}
+
+	return value === 0 ? 0 : transferLimitKbpsOfMbps(value)
 }
 
 // How a limit reads, for each app to format with its own strings: unlimited, whole MB/s, or KB/s.

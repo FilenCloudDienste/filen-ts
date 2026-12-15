@@ -5,7 +5,7 @@ import { type AtomicFile, readStoreFile } from "./atomicFile.ts"
 import {
 	DEFAULT_TRANSFER_PERFORMANCE_PRESET,
 	DESKTOP_WEB_TRANSFER_PRESET_VALUES,
-	FILES_AT_ONCE_OVERRIDES,
+	FILES_AT_ONCE_MAX,
 	filesAtOnceOf
 } from "@filen/shared/transferPresets"
 import { absolutePathSchema, type NativeSpeed, speedSchema } from "../shared/nativeProtocol.ts"
@@ -34,7 +34,9 @@ export const DEFAULT_PREFS: DesktopPrefs = {
 	filesAtOnce: {}
 }
 
-const filesAtOnceOverrideSchema = type.enumerated(...FILES_AT_ONCE_OVERRIDES)
+// A segment's number or a Custom one. A build that offered only the segments drops a Custom value (only this key) and
+// runs Auto.
+const filesAtOnceOverrideSchema = type.number.divisibleBy(1).atLeast(1).atMost(FILES_AT_ONCE_MAX)
 
 // What the renderer may send: known fields only, each optional. It may reset the download directory to "ask", never
 // set a path: only main's own directory picker does (`setDownloadDirectory`).
