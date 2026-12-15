@@ -645,7 +645,15 @@ const bridge: DesktopBridge = {
 		},
 		reveal: id => transfersInvoke("reveal", id),
 		open: id => transfersInvoke("open", id),
-		chooseDownloadDirectory: () => transfersInvoke("chooseDownloadDirectory")
+		chooseDownloadDirectory: () => transfersInvoke("chooseDownloadDirectory"),
+		takeTurn: (id, paused) => transfersInvoke("takeTurn", id, paused),
+		// Fire and forget, as cancel: main gives every turn of a page that went away back itself.
+		releaseTurn: id => {
+			transfersInvoke("releaseTurn", id).catch(() => undefined)
+		},
+		pauseTurn: (id, paused) => {
+			transfersInvoke("pauseTurn", id, paused).catch(() => undefined)
+		}
 	},
 	offline: {
 		mark: items => offlineInvoke("mark", items),

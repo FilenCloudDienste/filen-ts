@@ -227,7 +227,7 @@ describe.skipIf(skipped !== null)(`the napi transfer surface${skipped === null ?
 
 		controller.abort()
 
-		return { abortSignal: controller.signal(), pauseSignal: new addon.PauseSignal() }
+		return { abortSignal: controller.signal(), pauseSignal: new addon.PauseSignal(), interactive: undefined }
 	}
 
 	// A call that converted its arguments rejects Cancelled; one that did not throws or rejects something else.
@@ -483,7 +483,8 @@ for (const [index, file] of input.files.entries()) {
 	try {
 		await client.downloadFileToPath(file, path.join(input.out, "electron-" + index), undefined, {
 			abortSignal: controller.signal(),
-			pauseSignal: new sdk.PauseSignal()
+			pauseSignal: new sdk.PauseSignal(),
+			interactive: undefined
 		})
 		outcomes.push("resolved")
 	} catch (error) {

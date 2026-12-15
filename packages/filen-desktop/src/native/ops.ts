@@ -280,7 +280,7 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 							ctx.onPrepareProgress(requestId, boundedCount(progress.entries))
 						}
 					},
-			{ abortSignal: controller.signal(), pauseSignal: undefined }
+			{ abortSignal: controller.signal(), pauseSignal: undefined, interactive: undefined }
 		)
 
 		try {

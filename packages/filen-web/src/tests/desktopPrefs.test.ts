@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { createElement } from "react"
 import type { DesktopDownloadDirectoryChoice, DesktopPrefs } from "@filen/shared/desktop"
 import "@/lib/i18n"
@@ -25,11 +25,48 @@ const PREFS: DesktopPrefs = {
 const prefs = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn() }))
 const transfers = vi.hoisted(() => ({ chooseDownloadDirectory: vi.fn<() => Promise<DesktopDownloadDirectoryChoice>>() }))
 
+const applyTransferConfig = vi.hoisted(() => vi.fn<(config: unknown) => Promise<void>>())
+const forgetSwClientHandoff = vi.hoisted(() => vi.fn())
+
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ prefs, transfers }) }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { applyTransferConfig } }))
+vi.mock("@/features/drive/lib/saveDownload", () => ({ forgetSwClientHandoff }))
+// Selects stubbed down to native ones so their options can be read and picked; the rest runs as shipped.
+vi.mock("@/features/settings/components/settingRows", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/settings/components/settingRows")>()),
+	SettingsSelectRow: ({
+		id,
+		options,
+		value,
+		onChange
+	}: {
+		id: string
+		options: { value: string; label: string; disabled?: boolean }[]
+		value: string | undefined
+		onChange: (value: string) => void
+	}) =>
+		createElement(
+			"select",
+			{
+				id,
+				value,
+				onChange: (event: { target: { value: string } }) => {
+					onChange(event.target.value)
+				}
+			},
+			options.map(option =>
+				createElement("option", { key: option.value, value: option.value, disabled: option.disabled }, option.label)
+			)
+		)
+}))
 
 const { loadDesktopPrefs, setDesktopPref, useDesktopPrefs } = await import("@/features/desktop/lib/prefs")
 const { DownloadDirectorySettings } = await import("@/features/desktop/components/downloadDirectorySettings")
 const { SpeedSettings } = await import("@/features/desktop/components/speedSettings")
+const { applyDesktopPageTransferConfig, desktopPageTransferConfig, setDesktopPageFilesCap } =
+	await import("@/features/desktop/lib/transferPrefs")
+const { buildJsClientConfig, getAppliedTransferConfig, rememberAppliedTransferConfig } =
+	await import("@/features/settings/lib/transferConfig")
 
 afterEach(() => {
 	cleanup()
@@ -124,52 +161,183 @@ describe("download directory row", () => {
 	})
 })
 
-describe("speed group", () => {
-	function renderGroup() {
-		useDesktopPrefs.setState({ prefs: PREFS })
+describe("transfer cards", () => {
+	function renderCards(stored: DesktopPrefs = PREFS) {
+		useDesktopPrefs.setState({ prefs: stored })
 		prefs.set.mockReset()
+		prefs.set.mockImplementation((patch: Partial<DesktopPrefs>) => Promise.resolve({ ...stored, ...patch }))
+		applyTransferConfig.mockReset()
+		applyTransferConfig.mockResolvedValue(undefined)
+		forgetSwClientHandoff.mockClear()
+		rememberAppliedTransferConfig(desktopPageTransferConfig(stored).config, stored.speed.transfers.preset)
 		render(createElement(SpeedSettings))
 	}
 
-	it("shows each client as its own group with its preset and limits, and the note", () => {
-		renderGroup()
+	function select(id: string): HTMLSelectElement {
+		return document.getElementById(id) as HTMLSelectElement
+	}
 
-		expect(screen.getByRole("heading", { name: "Sync speed" })).toBeTruthy()
-		expect(screen.getByRole("heading", { name: "Uploads & downloads speed" })).toBeTruthy()
-		expect(screen.getAllByText("Performance")).toHaveLength(2)
-		expect(screen.getAllByText("KB/s")).toHaveLength(4)
-		expect(screen.getByText("0 = unlimited. Applies at once.")).toBeTruthy()
-		expect((document.getElementById("desktop-speed-transfers-upload") as HTMLInputElement).value).toBe("0")
+	it("shows Transfers first, then Sync, each a card of its own", () => {
+		renderCards()
+
+		expect(screen.getAllByRole("heading").map(heading => heading.textContent)).toEqual(["Transfers", "Sync"])
+		expect(select("desktop-speed-transfers-speed").value).toBe("balanced")
+		expect(select("desktop-speed-sync-speed").value).toBe("balanced")
 	})
 
-	it("stores a limit for its own client on Enter, the other client unchanged", async () => {
-		renderGroup()
-		prefs.set.mockImplementation((patch: Partial<DesktopPrefs>) => Promise.resolve({ ...PREFS, ...patch }))
+	it("keeps a stored limit that is not on the list", () => {
+		renderCards({ ...PREFS, speed: { ...PREFS.speed, sync: { ...PREFS.speed.sync, uploadKbps: 1500 } } })
 
-		const input = document.getElementById("desktop-speed-transfers-download") as HTMLInputElement
+		const upload = select("desktop-speed-sync-upload")
 
-		fireEvent.change(input, { target: { value: "2500" } })
-		fireEvent.keyDown(input, { key: "Enter" })
+		expect(upload.value).toBe("1500")
+		expect(Array.from(upload.options, option => option.textContent)).toContain("1500 KB/s")
+	})
+
+	it("stores a Transfers limit with the Sync card unchanged, and sets it on this page's client", async () => {
+		renderCards()
+
+		fireEvent.change(select("desktop-speed-transfers-download"), { target: { value: "2048" } })
 
 		await waitFor(() => {
-			expect(useDesktopPrefs.getState().prefs?.speed.transfers.downloadKbps).toBe(2500)
+			expect(applyTransferConfig).toHaveBeenCalledTimes(1)
 		})
 		expect(prefs.set).toHaveBeenCalledWith({
-			speed: { sync: PREFS.speed.sync, transfers: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 2500 } }
+			speed: { sync: PREFS.speed.sync, transfers: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 2048 } }
+		})
+		expect(applyTransferConfig.mock.calls[0]?.[0]).toMatchObject({ downloadBandwidthKilobytesPerSec: 2048 })
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(1)
+		expect(getAppliedTransferConfig()).toMatchObject({ downloadBandwidthKilobytesPerSec: 2048 })
+	})
+
+	it("sends both cards' files at once, and a Sync change leaves this page's client alone", async () => {
+		renderCards({ ...PREFS, filesAtOnce: { transfers: 5 } })
+
+		const sync = screen.getAllByRole("radiogroup")[1]
+
+		if (sync === undefined) {
+			throw new Error("no Sync files at once")
+		}
+
+		fireEvent.click(within(sync).getByRole("radio", { name: "2" }))
+
+		await waitFor(() => {
+			expect(useDesktopPrefs.getState().prefs?.filesAtOnce).toEqual({ transfers: 5, sync: 2 })
+		})
+		expect(prefs.set).toHaveBeenCalledWith({ filesAtOnce: { transfers: 5, sync: 2 } })
+		expect(applyTransferConfig).not.toHaveBeenCalled()
+	})
+
+	it("drops the override when a card goes back to Auto, keeping the other card's", async () => {
+		renderCards({ ...PREFS, filesAtOnce: { transfers: 5, sync: 2 } })
+
+		const transfersGroup = screen.getAllByRole("radiogroup")[0]
+
+		if (transfersGroup === undefined) {
+			throw new Error("no Transfers files at once")
+		}
+
+		fireEvent.click(within(transfersGroup).getByRole("radio", { name: "Auto (3)" }))
+
+		await waitFor(() => {
+			expect(useDesktopPrefs.getState().prefs?.filesAtOnce).toEqual({ sync: 2 })
+		})
+		expect(prefs.set).toHaveBeenCalledWith({ filesAtOnce: { sync: 2 } })
+		// The page client stays uncapped: the host's turns hold the Transfers card's files at once.
+		expect(applyTransferConfig).not.toHaveBeenCalled()
+	})
+
+	it("keeps the prefs and tells when main refuses the change", async () => {
+		renderCards()
+		prefs.set.mockRejectedValueOnce(new Error("invalid prefs"))
+
+		fireEvent.change(select("desktop-speed-transfers-speed"), { target: { value: "maximum" } })
+
+		await waitFor(() => {
+			expect(select("desktop-speed-transfers-speed").disabled).toBe(false)
+		})
+		expect(useDesktopPrefs.getState().prefs).toEqual(PREFS)
+		expect(applyTransferConfig).not.toHaveBeenCalled()
+	})
+})
+
+describe("page client transfer config", () => {
+	it("is built from the Transfers card's preset and full limits, uncapped as the host's turns cap its uploads", () => {
+		const { config, preset } = desktopPageTransferConfig({
+			...PREFS,
+			speed: { ...PREFS.speed, transfers: { preset: "custom", customConcurrency: 7, uploadKbps: 10, downloadKbps: 1500 } },
+			filesAtOnce: { transfers: 10, sync: 1 }
+		})
+
+		expect(preset).toBe("custom")
+		expect(config).toEqual({
+			...buildJsClientConfig({ preset: "custom", customConcurrency: 7, filesAtOnce: 10, uploadKbps: 10, downloadKbps: 1500 }),
+			maxConcurrentFiles: 0
+		})
+		expect(config).toMatchObject({ maxConcurrentFiles: 0, uploadBandwidthKilobytesPerSec: 16, downloadBandwidthKilobytesPerSec: 1500 })
+	})
+
+	it("is the default preset when the prefs could not be read", () => {
+		expect(desktopPageTransferConfig(null)).toEqual({
+			config: { ...buildJsClientConfig({ preset: "balanced" }), maxConcurrentFiles: 0 },
+			preset: "balanced"
 		})
 	})
 
-	it("stores nothing for a value that is no whole number in range, and shows the stored one again", () => {
-		renderGroup()
+	it("holds the Transfers card's files at once on the page client while the host has failed, and lifts it after", async () => {
+		applyTransferConfig.mockReset()
+		applyTransferConfig.mockResolvedValue(undefined)
+		useDesktopPrefs.setState({ prefs: { ...PREFS, filesAtOnce: { transfers: 5 } } })
 
-		const input = document.getElementById("desktop-speed-sync-upload") as HTMLInputElement
+		await setDesktopPageFilesCap(true)
+		expect(applyTransferConfig.mock.calls.at(-1)?.[0]).toMatchObject({ maxConcurrentFiles: 5 })
+		expect(getAppliedTransferConfig()).toMatchObject({ maxConcurrentFiles: 5 })
 
-		for (const value of ["-1", "1.5", "abc", "10000001", "", "0"]) {
-			fireEvent.change(input, { target: { value } })
-			fireEvent.blur(input)
-		}
+		await setDesktopPageFilesCap(false)
+		expect(applyTransferConfig.mock.calls.at(-1)?.[0]).toMatchObject({ maxConcurrentFiles: 0 })
+		expect(desktopPageTransferConfig(PREFS).config.maxConcurrentFiles).toBe(0)
+		useDesktopPrefs.setState({ prefs: PREFS })
+	})
 
-		expect(prefs.set).not.toHaveBeenCalled()
-		expect(input.value).toBe("0")
+	it("applies nothing again while the config is unchanged", async () => {
+		applyTransferConfig.mockReset()
+		applyTransferConfig.mockResolvedValue(undefined)
+		forgetSwClientHandoff.mockClear()
+		rememberAppliedTransferConfig(desktopPageTransferConfig(PREFS).config, "balanced")
+
+		await applyDesktopPageTransferConfig(PREFS)
+		await applyDesktopPageTransferConfig({ ...PREFS, speed: { ...PREFS.speed, sync: { ...PREFS.speed.sync, preset: "maximum" } } })
+
+		expect(applyTransferConfig).not.toHaveBeenCalled()
+		expect(forgetSwClientHandoff).not.toHaveBeenCalled()
+
+		const faster = { ...PREFS, speed: { ...PREFS.speed, transfers: { ...PREFS.speed.transfers, preset: "maximum" as const } } }
+
+		await applyDesktopPageTransferConfig(faster)
+		await applyDesktopPageTransferConfig(faster)
+
+		expect(applyTransferConfig).toHaveBeenCalledTimes(1)
+		expect(forgetSwClientHandoff).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps the running config when the client refuses, so the same change is tried again", async () => {
+		applyTransferConfig.mockReset()
+		applyTransferConfig.mockRejectedValueOnce(new Error("InvalidState")).mockResolvedValue(undefined)
+		forgetSwClientHandoff.mockClear()
+
+		const running = desktopPageTransferConfig(PREFS).config
+		const faster = { ...PREFS, speed: { ...PREFS.speed, transfers: { ...PREFS.speed.transfers, preset: "maximum" as const } } }
+
+		rememberAppliedTransferConfig(running, "balanced")
+
+		await expect(applyDesktopPageTransferConfig(faster)).rejects.toThrow("InvalidState")
+		expect(getAppliedTransferConfig()).toEqual(running)
+		expect(forgetSwClientHandoff).not.toHaveBeenCalled()
+
+		await applyDesktopPageTransferConfig(faster)
+
+		expect(applyTransferConfig).toHaveBeenCalledTimes(2)
+		expect(getAppliedTransferConfig()).toEqual(desktopPageTransferConfig(faster).config)
+		expect(forgetSwClientHandoff).toHaveBeenCalledOnce()
 	})
 })

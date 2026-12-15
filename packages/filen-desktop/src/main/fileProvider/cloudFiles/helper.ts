@@ -9,6 +9,7 @@ import { redact } from "../../redact.ts"
 import { serialQueue } from "../../../shared/serial.ts"
 import { CloudFilesError, FATAL_EXIT_CODES, replyError } from "./errors.ts"
 import {
+	type CloudFilesAdvisoryRequest,
 	type CloudFilesEvent,
 	type CloudFilesOp,
 	type CloudFilesOpValue,
@@ -80,6 +81,8 @@ export interface CloudFilesHelperDeps {
 	helloTimeoutMs?: number
 	// Whether the device has a network interface (main's one network state), sent after every hello.
 	networkOnline(): boolean
+	// The files-at-once cap of the helper's transfers (the Transfers card's; 0 = no cap), sent after every hello.
+	maxConcurrentFiles(): number
 	// The helper started or went away: running() changed.
 	runningChanged(): void
 }
@@ -97,6 +100,8 @@ export interface CloudFilesHelper {
 	// The network state changed: a running helper is told at once, outside the queue of requests; one not running is
 	// never started for it, and is told after its hello.
 	networkChanged(): void
+	// The files-at-once cap may have changed: told like the network state, only when it differs from what it has.
+	maxConcurrentFilesChanged(): void
 }
 
 // How long a killed helper may take to exit before main stops waiting for it: TerminateProcess ends a process at once,
@@ -238,10 +243,11 @@ interface Child {
 	done: boolean
 	// The code of the fatal line it wrote, if any.
 	fatal: string | null
-	// The network state last sent to it, null before the first.
+	// The network state and files-at-once cap last sent to it, null before the first.
 	networkSent: boolean | null
-	// The ids of its network requests not answered yet: their replies are no request's in `inFlight`.
-	networkIds: Set<number>
+	maxConcurrentFilesSent: number | null
+	// Its network and maxConcurrentFiles requests not answered yet, by id: their replies are no request's in `inFlight`.
+	advisoryIds: Map<number, CloudFilesAdvisoryRequest["t"]>
 	hello: { resolve(): void; reject(error: CloudFilesError): void; timer: NodeJS.Timeout } | null
 	exited: Promise<void>
 	markExited(): void
@@ -254,6 +260,12 @@ interface InFlight {
 	resolve(value: unknown): void
 	reject(error: CloudFilesError): void
 	timer: NodeJS.Timeout | undefined
+}
+
+// What each advisory request tells the helper, for the log.
+const ADVISORY_WHAT: Record<CloudFilesAdvisoryRequest["t"], string> = {
+	network: "the network state",
+	maxConcurrentFiles: "the files-at-once cap"
 }
 
 function unavailable(): CloudFilesError {
@@ -284,8 +296,8 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 	let quitId: number | null = null
 	// The alreadyRunning refusals since the last hello.
 	let busyRefusals = 0
-	// A helper answered `network` unknownMessage: it predates the message, so none is sent again.
-	let networkUnknown = false
+	// The advisory messages a helper answered unknownMessage: it predates them, so none is sent again.
+	const advisoryUnknown = new Set<CloudFilesAdvisoryRequest["t"]>()
 
 	function takeId(): number {
 		const id = nextId
@@ -295,47 +307,62 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 		return id
 	}
 
-	// Tells `target` the network state unless it already has it; never waits for or times its reply.
+	// Whether `target` may be told something outside the queue: it said hello, is not going away and knows `t`.
+	function advisable(target: Child, t: CloudFilesAdvisoryRequest["t"]): boolean {
+		return !advisoryUnknown.has(t) && !stopped && target.ready && !target.done && !target.killed
+	}
+
+	// Writes an advisory request; never waits for or times its reply.
+	function sendAdvisory(target: Child, request: CloudFilesAdvisoryRequest): void {
+		const id = takeId()
+
+		target.advisoryIds.set(id, request.t)
+		target.proc.stdin.write(`${requestLine(id, request)}\n`)
+	}
+
+	// Tells `target` the network state unless it already has it.
 	function sendNetwork(target: Child): void {
 		const online = deps.networkOnline()
 
-		if (networkUnknown || stopped || !target.ready || target.done || target.killed || target.networkSent === online) {
-			return
+		if (target.networkSent !== online && advisable(target, "network")) {
+			target.networkSent = online
+			sendAdvisory(target, { t: "network", online })
 		}
-
-		const id = takeId()
-
-		target.networkSent = online
-		target.networkIds.add(id)
-		target.proc.stdin.write(`${requestLine(id, { t: "network", online })}\n`)
 	}
 
-	function settleNetwork(
-		target: Child,
-		id: number,
+	// Tells `target` the files-at-once cap unless it already has it.
+	function sendMaxConcurrentFiles(target: Child): void {
+		const max = deps.maxConcurrentFiles()
+
+		if (target.maxConcurrentFilesSent !== max && advisable(target, "maxConcurrentFiles")) {
+			target.maxConcurrentFilesSent = max
+			sendAdvisory(target, { t: "maxConcurrentFiles", max })
+		}
+	}
+
+	function settleAdvisory(
+		t: CloudFilesAdvisoryRequest["t"],
 		outcome: { ok: true; value: unknown } | { ok: false; code: string; message: string }
 	): void {
-		target.networkIds.delete(id)
-
 		if (outcome.ok) {
 			// Advisory: an odd value is no reason to stop a helper serving the root or the request in hand.
 			if (NETWORK_VALUE_SCHEMA(outcome.value) instanceof type.errors) {
-				warn("cloud-files: malformed network reply; ignored")
+				warn(`cloud-files: malformed ${t} reply; ignored`)
 			}
 
 			return
 		}
 
 		if (outcome.code === "unknownMessage") {
-			if (!networkUnknown) {
-				networkUnknown = true
-				info("cloud-files: the helper predates network; not telling it the network state")
+			if (!advisoryUnknown.has(t)) {
+				advisoryUnknown.add(t)
+				info(`cloud-files: the helper predates ${t}; not telling it ${ADVISORY_WHAT[t]}`)
 			}
 
 			return
 		}
 
-		warn(`cloud-files: network refused: ${outcome.code}`)
+		warn(`cloud-files: ${t} refused: ${outcome.code}`)
 	}
 
 	function kill(target: Child, expected: boolean): void {
@@ -371,8 +398,11 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 	}
 
 	function settle(target: Child, id: number, outcome: { ok: true; value: unknown } | { ok: false; code: string; message: string }): void {
-		if (target.networkIds.has(id)) {
-			settleNetwork(target, id, outcome)
+		const advisory = target.advisoryIds.get(id)
+
+		if (advisory !== undefined) {
+			target.advisoryIds.delete(id)
+			settleAdvisory(advisory, outcome)
 
 			return
 		}
@@ -467,6 +497,7 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 				info(`cloud-files: helper started (Cloud Files build ${message.build ?? "unknown"})`)
 				// Before anything the hello's waiter sends (the replay among it): the state as it is now.
 				sendNetwork(target)
+				sendMaxConcurrentFiles(target)
 
 				return
 			case "fatal":
@@ -627,7 +658,8 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 			done: false,
 			fatal: null,
 			networkSent: null,
-			networkIds: new Set(),
+			maxConcurrentFilesSent: null,
+			advisoryIds: new Map(),
 			hello: null,
 			exited: new Promise(resolve => {
 				markExited = resolve
@@ -878,6 +910,11 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 		networkChanged: () => {
 			if (child !== null) {
 				sendNetwork(child)
+			}
+		},
+		maxConcurrentFilesChanged: () => {
+			if (child !== null) {
+				sendMaxConcurrentFiles(child)
 			}
 		}
 	}

@@ -194,6 +194,16 @@ describe("transfers service: downloads", () => {
 		expect(ids[0]).toMatch(UUID)
 	})
 
+	it("marks an open-in-app download interactive, never a page or drag-out one", async () => {
+		const { service, specs } = setup({ downloadDirectory: FIXED })
+
+		for (const origin of ["open", "page", "drag"] as const) {
+			await service.startDownload({ items: [fileItem()], destination: { kind: "prefs" }, origin })
+		}
+
+		expect(specs().map(spec => (spec as { interactive?: true }).interactive)).toEqual([true, undefined, undefined])
+	})
+
 	it("asks with a save dialog for one file when no directory is set and replaces there", async () => {
 		const { service, dialogs, specs } = setup()
 
@@ -1752,5 +1762,66 @@ describe("transfers service: open in app", () => {
 		host([{ k: "settled", id: again, outcome: "done" }])
 
 		expect(listener).toHaveBeenCalledOnce()
+	})
+})
+
+describe("transfers service: file turns", () => {
+	const TURN = "0d3c6b1e-8f4a-4c2d-9b7e-5a1f3e2d4c6b"
+	const TURN2 = "1e4d7c2f-9a5b-4d3e-8c8f-6b2a4f3e5d7c"
+
+	it("gives back a page's turns when it goes, keeps the host in demand while any is held, and drops a stopped host's", async () => {
+		const { service, supervisor, page } = setup()
+
+		service.hostChanged({ state: "running" }, 1)
+		supervisor.callTransfers.mockImplementation((() => Promise.resolve({ ok: true, value: { turn: "held" } })) as never)
+		expect(service.demand("1")).toBe(false)
+
+		await expect(service.takeTurn(page, TURN, false)).resolves.toEqual({ ok: true, value: "held" })
+		await service.takeTurn(page, TURN2, true)
+
+		expect(supervisor.callTransfers).toHaveBeenCalledWith("transfersTakeTurn", { id: TURN, paused: false }, undefined, null)
+		expect(service.turns()).toBe(2)
+		// The host's demand counts them; the quit confirmation (active) does not, as the page counts its own uploads.
+		expect(service.demand("1")).toBe(true)
+		expect(service.active()).toBe(0)
+
+		service.pauseTurn(page, TURN, true)
+		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledWith("transfersPauseTurn", { id: TURN, paused: true })
+
+		service.pageGone(page.id)
+		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledWith("transfersReleaseTurns", { ids: [TURN, TURN2] })
+		expect(service.turns()).toBe(0)
+		expect(service.demand("1")).toBe(false)
+		expect(supervisor.ensure).toHaveBeenCalledWith("file turns released")
+
+		// A turn the stopped host gave goes with it.
+		await service.takeTurn(page, TURN, false)
+		service.hostChanged({ state: "off" }, 1)
+		expect(service.turns()).toBe(0)
+
+		service.hostChanged({ state: "running" }, 2)
+		await service.takeTurn(page, TURN, false)
+		service.signedOut()
+		expect(service.turns()).toBe(0)
+	})
+
+	it("tells the pages while the host has failed, in the snapshot too, and when it runs again", async () => {
+		const { service, page, sent } = setup()
+
+		service.subscribe(page, true)
+		service.hostChanged({ state: "running" }, 1)
+		service.hostChanged({ state: "failed", reason: "crashLoop" }, 1)
+
+		expect(sent.at(-1)).toEqual([{ t: "turns", hostDown: true }])
+		await expect(service.takeTurn(page, TURN, false)).resolves.toEqual({ ok: true, value: "hostDown" })
+
+		service.subscribe(page, true)
+		expect(sent.at(-1)).toEqual([
+			{ t: "snapshot", transfers: [] },
+			{ t: "turns", hostDown: true }
+		])
+
+		service.hostChanged({ state: "running" }, 2)
+		expect(sent.at(-1)).toEqual([{ t: "turns", hostDown: false }])
 	})
 })

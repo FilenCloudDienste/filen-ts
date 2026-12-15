@@ -2092,6 +2092,27 @@ describe("Audio", () => {
 			expect(result[0]!.uuid).toBe("good-uuid")
 		})
 
+		it("reads playlist files as interactive downloads", async () => {
+			const { audio } = await createAudio()
+
+			mockSdkClient.listDir.mockResolvedValueOnce({
+				dirs: [],
+				files: [{ uuid: "playlist-1", meta: { tag: "Decoded", inner: [{ name: "one.json" }] } }]
+			})
+
+			mockSdkClient.downloadFileToBytes.mockResolvedValueOnce(
+				Buffer.from(JSON.stringify({ uuid: "one", name: "One", created: Date.now(), updated: Date.now(), files: [] }), "utf-8")
+			)
+
+			await audio.getPlaylists()
+
+			expect(mockSdkClient.downloadFileToBytes).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.objectContaining({ interactive: true }),
+				undefined
+			)
+		})
+
 		it("skips entries that fail arktype validation", async () => {
 			const { audio } = await createAudio()
 

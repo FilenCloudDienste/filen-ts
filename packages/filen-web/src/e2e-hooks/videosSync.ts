@@ -62,7 +62,7 @@ async function listSyncFiles(dir: string): Promise<File[]> {
 }
 
 async function readText(file: File): Promise<string> {
-	return new TextDecoder().decode(await sdkApi.downloadFileBytes(file, crypto.randomUUID()))
+	return new TextDecoder().decode(await sdkApi.downloadFileBytes(file, crypto.randomUUID(), true))
 }
 
 export async function videosSyncSnapshot(): Promise<VideosSyncSnapshot> {

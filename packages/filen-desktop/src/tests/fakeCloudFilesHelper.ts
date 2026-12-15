@@ -43,7 +43,7 @@ function fail(id: number, code: string, message: string): void {
 
 function handle(request: { t: string; id: number; userId?: string; root?: string }): void {
 	// Answered by the reader, as the helper does: never a request of its own, so never counted.
-	if (request.t === "network") {
+	if (request.t === "network" || request.t === "maxConcurrentFiles") {
 		reply(request.id, {})
 
 		return

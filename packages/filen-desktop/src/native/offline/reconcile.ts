@@ -142,7 +142,7 @@ async function withPass(deps: ReconcileDeps, work: (pass: Pass) => Promise<Recon
 	deps.signal.addEventListener("abort", abort)
 
 	try {
-		return await work({ deps, future: { abortSignal: controller.signal(), pauseSignal: undefined } })
+		return await work({ deps, future: { abortSignal: controller.signal(), pauseSignal: undefined, interactive: undefined } })
 	} finally {
 		deps.signal.removeEventListener("abort", abort)
 	}

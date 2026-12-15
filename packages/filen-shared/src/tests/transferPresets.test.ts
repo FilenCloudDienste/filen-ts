@@ -1,6 +1,17 @@
 import { describe, it, expect } from "vitest"
 import {
+	CUSTOM_AUTO_FILES_AT_ONCE,
 	DEFAULT_TRANSFER_PERFORMANCE_PRESET,
+	FILES_AT_ONCE_OVERRIDES,
+	PRESET_FILES_AT_ONCE,
+	TRANSFER_KBPS_MAX,
+	TRANSFER_LIMIT_OPTIONS_KBPS,
+	UPLOAD_KBPS_FLOOR,
+	filesAtOnceOf,
+	normalizeFilesAtOnce,
+	transferLimitDisplay,
+	transferLimitOptions,
+	uploadKbpsForSdk,
 	DESKTOP_WEB_TRANSFER_PRESET_VALUES,
 	FULL_CHUNK_BYTES,
 	TRANSFER_PRESET_VALUES,
@@ -76,5 +87,97 @@ describe("custom transfer values", () => {
 		expect(clampCustomConcurrency(2.6, 32, 8)).toBe(3)
 		expect(clampCustomConcurrency("x", 32, 8)).toBe(8)
 		expect(clampCustomConcurrency(Number.NaN, 32, 8)).toBe(8)
+	})
+})
+
+describe("files at once", () => {
+	it("caps each preset, with no cap on maximum", () => {
+		expect(PRESET_FILES_AT_ONCE).toEqual({ slowConnection: 1, batterySaver: 2, balanced: 3, performance: 6, maximum: 0 })
+		expect(filesAtOnceOf("slowConnection", undefined)).toBe(1)
+		expect(filesAtOnceOf("batterySaver", undefined)).toBe(2)
+		expect(filesAtOnceOf("balanced", undefined)).toBe(3)
+		expect(filesAtOnceOf("performance", undefined)).toBe(6)
+		expect(filesAtOnceOf("maximum", undefined)).toBe(0)
+	})
+
+	it("caps a custom choice on Auto at 3", () => {
+		expect(CUSTOM_AUTO_FILES_AT_ONCE).toBe(3)
+		expect(filesAtOnceOf("custom", undefined)).toBe(3)
+	})
+
+	it("lets an override win over every choice", () => {
+		expect(FILES_AT_ONCE_OVERRIDES).toEqual([1, 2, 3, 5, 10])
+		expect(filesAtOnceOf("maximum", 1)).toBe(1)
+		expect(filesAtOnceOf("slowConnection", 10)).toBe(10)
+		expect(filesAtOnceOf("custom", 5)).toBe(5)
+	})
+
+	it("keeps only the offered overrides when normalizing", () => {
+		for (const value of FILES_AT_ONCE_OVERRIDES) {
+			expect(normalizeFilesAtOnce(value)).toBe(value)
+		}
+
+		for (const value of [0, 4, "3", Number.NaN, 2.5, -1, null, undefined, {}]) {
+			expect(normalizeFilesAtOnce(value)).toBeUndefined()
+		}
+	})
+})
+
+describe("transfer limits", () => {
+	it("offers unlimited and 1, 2, 5, 10, 25 and 50 MB/s", () => {
+		expect(TRANSFER_LIMIT_OPTIONS_KBPS).toEqual([1024, 2048, 5120, 10240, 25600, 51200])
+		expect(transferLimitOptions(0)).toEqual([0, 1024, 2048, 5120, 10240, 25600, 51200])
+		expect(transferLimitOptions(5120)).toBe(transferLimitOptions(0))
+	})
+
+	it("keeps an off-list stored limit once, in order", () => {
+		expect(transferLimitOptions(3000)).toEqual([0, 1024, 2048, 3000, 5120, 10240, 25600, 51200])
+		expect(transferLimitOptions(500)).toEqual([0, 500, 1024, 2048, 5120, 10240, 25600, 51200])
+		expect(transferLimitOptions(TRANSFER_KBPS_MAX)).toEqual([0, 1024, 2048, 5120, 10240, 25600, 51200, TRANSFER_KBPS_MAX])
+		expect(transferLimitOptions(0)).toHaveLength(7)
+	})
+
+	it("floors a set upload limit at 16 for the SDK and leaves unlimited alone", () => {
+		expect(UPLOAD_KBPS_FLOOR).toBe(16)
+		expect(uploadKbpsForSdk(0)).toBe(0)
+
+		for (let kbps = 1; kbps <= 15; kbps++) {
+			expect(uploadKbpsForSdk(kbps)).toBe(16)
+		}
+
+		expect(uploadKbpsForSdk(16)).toBe(16)
+		expect(uploadKbpsForSdk(1024)).toBe(1024)
+	})
+
+	it("describes a limit as unlimited, whole MB/s or KB/s", () => {
+		expect(transferLimitDisplay(0)).toEqual({ kind: "unlimited" })
+		expect(transferLimitDisplay(1024)).toEqual({ kind: "mbps", value: 1 })
+		expect(transferLimitDisplay(51200)).toEqual({ kind: "mbps", value: 50 })
+		expect(transferLimitDisplay(3000)).toEqual({ kind: "kbps", value: 3000 })
+	})
+
+	it("reads NaN, infinite, negative and sub-1 limits as unlimited and floors fractional ones", () => {
+		const base = transferLimitOptions(0)
+
+		for (const kbps of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5, 0.5]) {
+			expect(transferLimitOptions(kbps)).toBe(base)
+			expect(uploadKbpsForSdk(kbps)).toBe(0)
+			expect(transferLimitDisplay(kbps)).toEqual({ kind: "unlimited" })
+		}
+
+		expect(transferLimitOptions(1024.7)).toBe(base)
+		expect(transferLimitOptions(3000.9)).toEqual([0, 1024, 2048, 3000, 5120, 10240, 25600, 51200])
+		expect(uploadKbpsForSdk(1.5)).toBe(16)
+		expect(uploadKbpsForSdk(2048.9)).toBe(2048)
+		expect(transferLimitDisplay(1024.5)).toEqual({ kind: "mbps", value: 1 })
+		expect(transferLimitDisplay(3000.9)).toEqual({ kind: "kbps", value: 3000 })
+	})
+
+	it("shares a frozen unlimited description", () => {
+		expect(Object.isFrozen(transferLimitDisplay(0))).toBe(true)
+	})
+
+	it("caps a limit at 10,000,000 KB/s", () => {
+		expect(TRANSFER_KBPS_MAX).toBe(10_000_000)
 	})
 })

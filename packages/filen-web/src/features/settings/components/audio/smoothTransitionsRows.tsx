@@ -18,11 +18,11 @@ import {
 	toggleSmoothTransitionsByUser
 } from "@/features/audio/lib/smoothTransitionsUi"
 import { PreferenceToggleRow, SettingsSelectRow } from "@/features/settings/components/settingRows"
+import { settingsSegmentClass } from "@/features/settings/lib/segmentClass"
 import { SettingsBlock, SettingsRow } from "@/features/settings/components/settingsLayout"
 import { Button } from "@/components/ui/button"
 import { Slider } from "@/components/ui/slider"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { cn } from "@filen/shared"
 
 const MANUAL_TRANSITION_OPTIONS = [
 	{ value: "cut", labelKey: "settingsAudioManualSkipCut" },
@@ -101,13 +101,6 @@ function isPreset(seconds: number): boolean {
 	return FADE_SECONDS_PRESETS.some(preset => preset === seconds)
 }
 
-function segmentClass(active: boolean): string {
-	return cn(
-		"flex h-8 min-w-0 flex-1 items-center justify-center rounded-md px-2 text-sm font-medium whitespace-nowrap tabular-nums focus-ring transition-colors outline-none select-none disabled:opacity-50 pointer-coarse:h-11 data-disabled:opacity-50",
-		active ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
-	)
-}
-
 // A slider from wide widths up, segments of the common lengths (one radio group) plus Custom (a slider in a dialog) on
 // a phone. CSS picks one, so a resize never re-renders the page. A dragged length shows at once and is saved when let
 // go (or with each key step).
@@ -154,7 +147,7 @@ function FadeLengthRow({ seconds, disabled }: { seconds: number; disabled: boole
 							key={preset}
 							value={preset}
 							aria-label={t("settingsAudioFadeLengthValue", { count: preset })}
-							className={segmentClass(preset === seconds)}
+							className={settingsSegmentClass(preset === seconds)}
 						>
 							{t("settingsAudioFadeLengthShort", { count: preset })}
 						</RadioPrimitive.Root>
@@ -165,7 +158,7 @@ function FadeLengthRow({ seconds, disabled }: { seconds: number; disabled: boole
 					aria-label={custom ? t("settingsAudioFadeLengthCustomValue", { count: seconds }) : undefined}
 					aria-haspopup="dialog"
 					disabled={disabled}
-					className={segmentClass(custom)}
+					className={settingsSegmentClass(custom)}
 					onClick={() => {
 						setCustomOpen(true)
 					}}

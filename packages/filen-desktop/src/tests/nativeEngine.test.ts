@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { JsClient } from "@filen/sdk-rs"
 import { clientsFromSession } from "../native/client.ts"
 import { openEngine } from "../native/engine.ts"
-import { fakeEngine, fakeSdk, sdkError, SPEED } from "./nativeFakes.ts"
+import { fakeEngine, fakeSdk, NATIVE_SPEED, sdkError } from "./nativeFakes.ts"
 
 const listeners = { cache: { onMessages: () => undefined }, sync: { onEvents: () => undefined, onWatchStatus: () => undefined } }
 
@@ -98,19 +98,19 @@ describe("clientsFromSession", () => {
 	})
 
 	it("refuses a blob that is no session, and keys the SDK cannot parse", () => {
-		expect(clientsFromSession(fakeSdk, "not json", "Info", SPEED)).toBeNull()
+		expect(clientsFromSession(fakeSdk, "not json", "Info", NATIVE_SPEED)).toBeNull()
 
 		const fromStringified = vi.fn(() => {
 			throw sdkError(5)
 		})
 		const sdk = { ...fakeSdk, UnauthJsClient: { fromConfig: () => ({ fromStringified }) } } as unknown as typeof fakeSdk
 
-		expect(clientsFromSession(sdk, blob, "Debug", SPEED)).toBeNull()
+		expect(clientsFromSession(sdk, blob, "Debug", NATIVE_SPEED)).toBeNull()
 		expect(fromStringified).toHaveBeenCalledWith(expect.objectContaining({ userId: 7n }))
 	})
 
 	// One UnauthJsClient's clients share its limiters and budget: each client needs its own.
-	it("builds each client from its own fromConfig call, with its own speed", () => {
+	it("builds each client from its own fromConfig call, with its own speed and files at once", () => {
 		const built: { config: unknown; client: object }[] = []
 		const fromConfig = vi.fn((config: unknown) => ({
 			fromStringified: () => {
@@ -123,8 +123,11 @@ describe("clientsFromSession", () => {
 		}))
 		const sdk = { ...fakeSdk, UnauthJsClient: { fromConfig } } as unknown as typeof fakeSdk
 		const clients = clientsFromSession(sdk, blob, "Info", {
-			sync: { preset: "batterySaver", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 },
-			transfers: { preset: "performance", customConcurrency: 48, uploadKbps: 4, downloadKbps: 900 }
+			speed: {
+				sync: { preset: "batterySaver", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 },
+				transfers: { preset: "performance", customConcurrency: 48, uploadKbps: 4, downloadKbps: 900 }
+			},
+			filesAtOnce: { sync: 2, transfers: 10 }
 		})
 
 		expect(fromConfig).toHaveBeenCalledTimes(2)
@@ -135,7 +138,8 @@ describe("clientsFromSession", () => {
 				rateLimitPerSec: 64,
 				fileIoMemoryBudget: BigInt(8 * 1_048_604),
 				uploadBandwidthKilobytesPerSec: 0,
-				downloadBandwidthKilobytesPerSec: 0
+				downloadBandwidthKilobytesPerSec: 0,
+				maxConcurrentFiles: 2
 			},
 			{
 				logLevel: fakeSdk.LogLevel.Info,
@@ -144,7 +148,8 @@ describe("clientsFromSession", () => {
 				fileIoMemoryBudget: BigInt(64 * 1_048_604),
 				// The SDK refuses an upload limit under 16 KB/s at construction.
 				uploadBandwidthKilobytesPerSec: 16,
-				downloadBandwidthKilobytesPerSec: 900
+				downloadBandwidthKilobytesPerSec: 900,
+				maxConcurrentFiles: 10
 			}
 		])
 		expect(clients?.sync).toBe(built[0]?.client)

@@ -239,25 +239,62 @@ export const settings = {
 
 	// ── Advanced: web transfer limits ────────────────────────────────────────
 	/** Advanced group — scoped explicitly to THIS browser tab's own uploads/downloads, since the same
-	 *  app also serves as the Electron desktop frontend, whose future file-sync/network-drive engine
-	 *  will carry its own separate bandwidth/concurrency settings */
-	settingsAdvancedTransferTitle: "Transfer performance",
+	 *  app also serves as the Electron desktop frontend, whose sync and network drives carry their own settings */
+	settingsAdvancedTransferTitle: "Transfers",
 	settingsAdvancedTransferDescription:
-		"Tune how many transfers Filen runs in parallel and how much memory they may use. Desktop sync and network drives have their own settings.",
-	settingsAdvancedTransferPreset: "Transfer performance",
-	/** Transfer preset: the fewest simultaneous transfers, for slow or unstable connections */
-	settingsAdvancedPresetSlowConnection: "Slow connection",
-	settingsAdvancedPresetBatterySaver: "Battery saver",
+		"How fast Filen uploads and downloads in this browser. Desktop sync and network drives have their own settings.",
+	/** Select row — the transfer preset, one of the named speeds below */
+	settingsAdvancedTransferPreset: "Speed",
+	/** Transfer preset: one file at a time, for slow or unstable connections */
+	settingsAdvancedPresetSlowConnection: "Gentle",
+	/** Transfer preset: two files at a time with little memory */
+	settingsAdvancedPresetBatterySaver: "Light",
 	settingsAdvancedPresetBalanced: "Balanced",
-	settingsAdvancedPresetPerformance: "Performance",
-	settingsAdvancedPresetMaximum: "Maximum",
-	/** Transfer preset: a number of simultaneous chunks the user enters themselves, in the row shown below it */
+	/** Transfer preset: six files at a time, for fast connections */
+	settingsAdvancedPresetPerformance: "Fast",
+	/** Transfer preset: every file at once, as fast as the connection allows */
+	settingsAdvancedPresetMaximum: "Fastest",
+	/** Transfer preset: a number of parallel pieces per file the user entered themselves under Advanced; shown, never picked, in the Speed select */
 	settingsAdvancedPresetCustom: "Custom",
-	/** Number input shown while the transfer preset is Custom: how many file chunks upload or download at once */
-	settingsAdvancedTransferChunks: "Simultaneous chunks",
-	/** Description under Simultaneous chunks, shown while the transfer preset is Custom */
+	/** Number input under the Transfers card's Advanced section: how many pieces (chunks) of each file upload or download at once */
+	settingsAdvancedTransferChunks: "Parallel pieces per file",
+	/** Description under Parallel pieces per file */
 	settingsAdvancedTransferChunksDescription:
-		"How many file chunks upload or download at once. Fewer is steadier on slow or unstable connections.",
+		"How many pieces of each file move at once. Fewer is steadier on slow or unstable connections.",
+	/** Under the Speed select while Gentle is chosen (files at once has its own row, so no file count here) */
+	settingsTransferSpeedDescriptionGentle: "Slow and steady. For slow or unstable connections.",
+	/** Under the Speed select while Light is chosen */
+	settingsTransferSpeedDescriptionLight: "Uses little memory. Easy on battery and older devices.",
+	/** Under the Speed select while Balanced is chosen */
+	settingsTransferSpeedDescriptionBalanced: "Right for most connections.",
+	/** Under the Speed select while Fast is chosen */
+	settingsTransferSpeedDescriptionFast: "For fast, stable connections.",
+	/** Under the Speed select while Fastest is chosen */
+	settingsTransferSpeedDescriptionFastest: "As fast as your connection allows.",
+	/** Under the Speed select while a custom number of parallel pieces is set under Advanced */
+	settingsTransferSpeedDescriptionCustom: "Your own number of parallel pieces per file, set under Advanced.",
+	/** Segmented row: how many files upload or download at the same time */
+	settingsTransferFilesAtOnce: "Files at once",
+	/** Description under Files at once */
+	settingsTransferFilesAtOnceDescription: "How many files upload or download at the same time. The others wait their turn.",
+	/** Files at once segment that follows the chosen speed; {{value}} is the number of files that speed runs at once (a digit, not a plural) */
+	settingsTransferFilesAtOnceAuto: "Auto ({{value}})",
+	/** Files at once segment that follows the chosen speed, while that speed has no limit on files at once */
+	settingsTransferFilesAtOnceAutoNoLimit: "Auto (no limit)",
+	/** Select row — the highest upload speed */
+	settingsTransferUploadLimit: "Upload limit",
+	/** Select row — the highest download speed */
+	settingsTransferDownloadLimit: "Download limit",
+	/** Upload or download limit option: no limit */
+	settingsTransferLimitUnlimited: "Unlimited",
+	/** Upload or download limit option; {{value}} is a whole number of megabytes per second */
+	settingsTransferLimitMbps: "{{value}} MB/s",
+	/** Upload or download limit option stored by an older version; {{value}} is a whole number of kilobytes per second */
+	settingsTransferLimitKbps: "{{value}} KB/s",
+	/** Button that opens the Transfers card's collapsed section of finer settings */
+	settingsTransferAdvanced: "Advanced",
+	/** Placeholder of the empty Parallel pieces per file input: the chosen speed decides */
+	settingsTransferPiecesAutomatic: "Automatic",
 	/** Toast: a stored transfer preset could not be applied to the running client; it applies the next time Filen starts */
 	settingsAdvancedTransferApplyFailed: "Couldn't apply this now. It takes effect the next time Filen starts.",
 	/** Shown after a change to a setting read only at startup (archive memory) */

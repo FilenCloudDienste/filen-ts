@@ -81,7 +81,8 @@ interface SettingsSelectRowProps<V extends string> {
 	label: string
 	description?: string | undefined
 	id: string
-	options: readonly { value: V; label: string }[]
+	// A disabled option shows a stored value that cannot be picked again.
+	options: readonly { value: V; label: string; disabled?: boolean }[]
 	// Undefined while the preference loads; a spinner holds the select's place.
 	value: V | undefined
 	disabled: boolean
@@ -135,6 +136,7 @@ function SettingsSelectRow<V extends string>({
 								<SelectItem
 									key={option.value}
 									value={option.value}
+									disabled={option.disabled === true}
 								>
 									{option.label}
 								</SelectItem>
@@ -151,10 +153,14 @@ interface SettingsNumberRowProps {
 	label: string
 	description?: string | undefined
 	id: string
-	// Undefined while the preference loads; a spinner holds the input's place.
-	value: number | undefined
+	// Undefined while the preference loads; a spinner holds the input's place. Null shows the input empty, with
+	// `emptyPlaceholder`.
+	value: number | null | undefined
 	min: number
 	max: number
+	// Given, the input may be left empty: committed empty, it calls `onClear` (when a number was set).
+	emptyPlaceholder?: string | undefined
+	onClear?: (() => void) | undefined
 	// Shown after the input, e.g. a unit.
 	suffix?: string | undefined
 	disabled: boolean
@@ -173,14 +179,33 @@ function parseWhole(text: string, min: number, max: number): number | null {
 }
 
 // A settings row whose input sets the whole number its label names. A change is committed on Enter or when the input
-// loses focus, only when it is a whole number in range and differs; anything else goes back to the stored value.
-function SettingsNumberRow({ label, description, id, value, min, max, suffix, disabled, helpId, onChange }: SettingsNumberRowProps) {
+// loses focus, only when it is a whole number in range and differs (or empty, where the row allows it); anything else
+// goes back to the stored value.
+function SettingsNumberRow({
+	label,
+	description,
+	id,
+	value,
+	min,
+	max,
+	emptyPlaceholder,
+	onClear,
+	suffix,
+	disabled,
+	helpId,
+	onChange
+}: SettingsNumberRowProps) {
 	// null while the input shows the stored value.
 	const [draft, setDraft] = useState<string | null>(null)
 	const parsed = draft === null ? null : parseWhole(draft, min, max)
+	const cleared = onClear !== undefined && draft?.trim() === ""
 
 	function commit(): void {
-		if (parsed !== null && parsed !== value) {
+		if (cleared) {
+			if (value !== null) {
+				onClear()
+			}
+		} else if (parsed !== null && parsed !== value) {
 			onChange(parsed)
 		}
 
@@ -205,9 +230,10 @@ function SettingsNumberRow({ label, description, id, value, min, max, suffix, di
 						id={id}
 						inputMode="numeric"
 						className="w-28 text-right leading-5 tabular-nums"
-						value={draft ?? String(value)}
+						value={draft ?? (value === null ? "" : String(value))}
+						placeholder={emptyPlaceholder}
 						disabled={disabled}
-						aria-invalid={draft !== null && parsed === null}
+						aria-invalid={draft !== null && parsed === null && !cleared}
 						onChange={event => {
 							setDraft(event.target.value)
 						}}

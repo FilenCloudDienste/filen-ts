@@ -1777,11 +1777,13 @@ export class Audio {
 				const wrappedAbortSignal = signal ? wrapAbortSignalForSdk(signal) : undefined
 
 				try {
+					// The playlists screen waits on it: ahead of bulk transfers, outside the files-at-once cap.
 					const read = await authedSdkClient.downloadFileToBytes(
 						new AnyFile.File(file),
 						{
 							abortSignal: wrappedAbortSignal,
-							pauseSignal: undefined
+							pauseSignal: undefined,
+							interactive: true
 						},
 						toSignalOpts(signal)
 					)
@@ -1960,7 +1962,8 @@ export class Audio {
 				},
 				managedFuture: {
 					abortSignal: wrappedAbortSignal,
-					pauseSignal: undefined
+					pauseSignal: undefined,
+					interactive: undefined
 				}
 			})
 		} finally {

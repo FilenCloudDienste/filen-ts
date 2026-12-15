@@ -107,6 +107,7 @@ import {
 	CLOUD_FILES_EXE
 } from "./fileProvider/cloudFiles/paths.ts"
 import { registerFileProviderIpc } from "./fileProvider/ipc.ts"
+import { createFilesAtOnceFile, FILES_AT_ONCE_FILE_NAME, macAppGroupDir } from "./fileProvider/filesAtOnceFile.ts"
 import { createFileProviderService, runsTranslocated } from "./fileProvider/service.ts"
 import { createFileProviderStore } from "./fileProvider/store.ts"
 import {
@@ -174,7 +175,7 @@ import { notificationOpens, notificationsConfig, notificationTag, showsNotificat
 import { createForegroundRendering } from "./foregroundRendering.ts"
 import { classifyNavigation, isTrustedSender } from "./navigation.ts"
 import { isPermissionAllowed } from "./permissions.ts"
-import { DEFAULT_PREFS, loadPrefs, prefsPatchSchema, type PrefsStore } from "./prefs.ts"
+import { DEFAULT_PREFS, loadPrefs, nativeSpeedOf, prefsPatchSchema, type PrefsStore, transfersFilesAtOnce } from "./prefs.ts"
 import { type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { createSwBypassLog, registerAppProtocol, registerDevProxy } from "./serve.ts"
 import {
@@ -781,7 +782,7 @@ const nativeSupervisor = createNativeSupervisor({
 	holdRemotes: async userId => heldRemotes((await syncStoreFor(userId)).get()),
 	demand: userId =>
 		anyDemand([
-			() => transfersService.active(userId) > 0,
+			() => transfersService.demand(userId),
 			() => openInAppService.waiting(userId) + openInAppService.saving(userId) > 0,
 			() => dragOut.live() > 0,
 			() => offlineService.hasItems(userId),
@@ -792,7 +793,7 @@ const nativeSupervisor = createNativeSupervisor({
 			() => legacyMounts.wanted(userId),
 			() => notificationsDemand(currentPrefs(), isLocked())
 		]),
-	speed: async () => (await prefsLoading).get().speed,
+	speed: async () => nativeSpeedOf((await prefsLoading).get()),
 	log: { info, warn },
 	onMessage: (message, userId) => {
 		if (message.t === "notification") {
@@ -1490,6 +1491,7 @@ function cloudFilesAddon(): CloudFilesAddon {
 			log: { info, warn },
 			now: Date.now,
 			networkOnline: networkState.online,
+			maxConcurrentFiles: () => transfersFilesAtOnce(currentPrefs()),
 			runningChanged: watchNetwork
 		},
 		root: cloudFilesPaths.root,
@@ -1629,6 +1631,26 @@ let updater: Updater | null = null
 
 function currentPrefs() {
 	return prefs?.get() ?? DEFAULT_PREFS
+}
+
+// The Finder extension reads the Transfers card's files-at-once cap from the app group; only a packaged app has the
+// extension and the group's entitlement.
+const filesAtOnceFile =
+	PLATFORM === "darwin" && app.isPackaged
+		? createFilesAtOnceFile({
+				file: atomicFile(path.join(macAppGroupDir(app.getPath("home")), FILES_AT_ONCE_FILE_NAME)),
+				ensureDir: async () => {
+					await mkdir(macAppGroupDir(app.getPath("home")), { recursive: true })
+				},
+				log: { warn }
+			})
+		: null
+
+// The Transfers card's cap reaches the Finder extension and a running Cloud Files helper; each is written or told only
+// when it differs from what it has.
+function applyTransfersFilesAtOnce(): void {
+	filesAtOnceFile?.set(transfersFilesAtOnce(currentPrefs()))
+	cloudFiles?.maxConcurrentFilesChanged()
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -2310,6 +2332,8 @@ function createWindow(): void {
 	window.webContents.on("render-process-gone", (_event, details) => {
 		resetPageState()
 		assistantService.pageGone(contentsId)
+		// Its uploads' file turns at once, whether the page is reloaded, the window recreated or left closed.
+		transfersService.pageGone(contentsId)
 		dragOut.pageGone(contentsId)
 		foregroundRendering.pageGone(contentsId)
 
@@ -3149,9 +3173,11 @@ if (!instanceLock.held) {
 			lockInactivity.rearm()
 		}
 
-		// The host applies only what changed.
-		if (patch.speed !== undefined) {
-			nativeSupervisor.setSpeed(next.speed)
+		// The host applies only what changed. A preset change moves an Auto files-at-once cap too. `speed` and
+		// `filesAtOnce` each arrive whole (both cards), replacing the stored object.
+		if (patch.speed !== undefined || patch.filesAtOnce !== undefined) {
+			nativeSupervisor.setSpeed(nativeSpeedOf(next))
+			applyTransfersFilesAtOnce()
 		}
 
 		applyNotifications()
@@ -3506,6 +3532,8 @@ if (!instanceLock.held) {
 	app.whenReady()
 		.then(async () => {
 			prefs = await prefsLoading
+			// A helper started before the prefs were read was told the default cap.
+			applyTransfersFilesAtOnce()
 			await shellStringsLoading
 			appLock = await appLockLoading
 			applyMenu()

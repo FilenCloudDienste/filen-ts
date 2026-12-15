@@ -1,4 +1,5 @@
 import type { JsClientConfig, StringifiedClient } from "@filen/sdk-rs"
+import type { TransferPerformanceChoice } from "@filen/shared"
 import { sdkApi, threadCount } from "@/lib/sdk/client"
 import { asErrorDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import {
@@ -36,6 +37,10 @@ import {
 	rememberAppliedTransferConfig
 } from "@/features/settings/lib/transferConfig"
 import { getArchivePreferences, buildArchiveClientConfig, DEFAULT_ARCHIVE_PREFERENCES } from "@/features/settings/lib/archiveConfig"
+import { isDesktopApp } from "@/lib/desktop"
+import { installDesktopFileTurns } from "@/features/desktop/lib/fileTurns"
+import { loadDesktopPrefs, useDesktopPrefs } from "@/features/desktop/lib/prefs"
+import { desktopBootTransferConfig } from "@/features/desktop/lib/transferPrefs"
 import { loadOfficeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { loadRibbonCollapsed } from "@/features/office/lib/ribbonSettings"
 import { loadDocxFormattingMarks } from "@/features/preview/lib/docxFormattingMarks"
@@ -111,6 +116,25 @@ function readClientConfig<P, R = JsClientConfig>(name: string, read: () => Promi
 
 		return build(fallback)
 	})
+}
+
+// The page client's transfer config. In the desktop app it is the shell's Transfers card (Settings › Desktop), read
+// once here into the prefs mirror the Desktop page then reuses; the web's own record is the browser's and is not read.
+// Unreadable prefs apply the default preset.
+function readTransferClientConfig(): Promise<{ config: JsClientConfig; preset: TransferPerformanceChoice }> {
+	if (isDesktopApp()) {
+		// Before any upload can start: they take their turns among the host's files at once.
+		installDesktopFileTurns()
+
+		return loadDesktopPrefs().then(() => desktopBootTransferConfig(useDesktopPrefs.getState().prefs))
+	}
+
+	return readClientConfig(
+		"transfer",
+		getTransferPreferences,
+		prefs => ({ config: buildJsClientConfig(prefs), preset: prefs.preset }),
+		DEFAULT_TRANSFER_PREFERENCES
+	)
 }
 
 // Resumes the persisted session into the worker and marks boot ready. Guards observe readiness via whenBootReady() and
@@ -272,20 +296,15 @@ export async function bootSdk(): Promise<void> {
 		// This device's view settings (the editors', the shell's hidden sidebar), read before anything renders (lib/storage/preloadedPreference.ts): a
 		// document opens with them from its first render. Alongside the client config below; never fails boot.
 		const devicePreferences = preloadDevicePreferences()
-		// Apply the persisted Advanced-settings transfer preset and archive codec memory BEFORE the
-		// worker ever builds a client: the wasm surface only accepts concurrency/fileIoMemoryBudget/
-		// rateLimitPerSec/archiveCodecMemBudget at UnauthClient construction time (no live setter — see sdk.worker.ts's
-		// `clientConfig`), so this must land before resumeSession/login's first UnauthClient. Never
+		// Apply the persisted transfer config (Advanced settings; the Desktop page's Transfers card in the desktop app) and archive codec memory BEFORE the
+		// worker ever builds a client: every client is built from it (see sdk.worker.ts's `clientConfig`), and the
+		// archive codec memory has no live setter, so this must land before resumeSession/login's first
+		// UnauthClient. A transfer change later reaches the running client through its live setters. Never
 		// blocks boot on failure — an unreadable preference applies its default, and a failed apply leaves
 		// the worker on wasm's own defaults.
 		try {
 			const [transfer, archive] = await Promise.all([
-				readClientConfig(
-					"transfer",
-					getTransferPreferences,
-					prefs => ({ config: buildJsClientConfig(prefs), preset: prefs.preset }),
-					DEFAULT_TRANSFER_PREFERENCES
-				),
+				readTransferClientConfig(),
 				readClientConfig("archive", getArchivePreferences, buildArchiveClientConfig, DEFAULT_ARCHIVE_PREFERENCES)
 			])
 

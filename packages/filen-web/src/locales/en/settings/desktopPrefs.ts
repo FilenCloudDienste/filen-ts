@@ -32,20 +32,10 @@ export const settingsDesktopPrefs = {
 	settingsDesktopDownloadChooseFailed: "Couldn't change the download directory",
 
 	// ── Speed ─────────────────────────────────────────────────────────────
-	/** Desktop settings — group title: how fast file sync may go (its performance preset and bandwidth limits) */
-	settingsDesktopSpeedSync: "Sync speed",
-	/** Desktop settings — group title: how fast drive uploads and downloads may go (not sync, not the network drive) */
-	settingsDesktopSpeedTransfers: "Uploads & downloads speed",
-	/** Desktop settings, speed groups — select label: the performance preset (Slow connection … Maximum, or Custom) */
-	settingsDesktopSpeedPreset: "Performance",
-	/** Desktop settings, speed groups — input label: the upload bandwidth limit in kilobytes per second */
-	settingsDesktopSpeedUploadLimit: "Upload limit",
-	/** Desktop settings, speed groups — input label: the download bandwidth limit in kilobytes per second */
-	settingsDesktopSpeedDownloadLimit: "Download limit",
-	/** Desktop settings, speed groups — unit after a limit input: kilobytes per second */
-	settingsDesktopSpeedUnit: "KB/s",
-	/** Desktop settings, speed groups — note under them: a limit of 0 means no limit, and changes take effect immediately */
-	settingsDesktopSpeedNote: "0 = unlimited. Applies at once.",
+	/** Desktop settings — group title: the sync engine's transfer settings (speed, files at once, bandwidth limits) */
+	settingsDesktopSpeedSync: "Sync",
+	/** Desktop settings — group title: the transfer settings of drive uploads and downloads (not sync, not the network drive) */
+	settingsDesktopSpeedTransfers: "Transfers",
 
 	// ── App lock: lock after ──────────────────────────────────────────────
 	/** Desktop settings, App lock group — select: how long without use before Filen locks itself */

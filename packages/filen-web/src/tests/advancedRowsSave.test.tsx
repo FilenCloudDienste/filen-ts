@@ -25,8 +25,28 @@ vi.mock("@/features/drive/lib/preferences", () => ({ DEFAULT_SHOW_DOT_FILEN: fal
 vi.mock("@/features/settings/lib/transferConfig", () => ({
 	setTransferPreferences: setTransfer,
 	buildJsClientConfig: (prefs: { preset: string }) => (prefs.preset === "custom" ? CHOSEN_CONFIG : null),
-	rememberAppliedTransferConfig: remember
+	rememberAppliedTransferConfig: remember,
+	transferSettingsValueOf: (prefs: unknown) => prefs,
+	withTransferChange: (prefs: object, change: { customConcurrency: number }) => ({
+		...prefs,
+		preset: "custom",
+		customConcurrency: change.customConcurrency
+	})
 }))
+vi.mock("@/features/settings/components/transfers/transferSettingsCard", () => ({
+	TransferSettingsCard: ({ onChange }: { onChange: (change: { kind: "customConcurrency"; customConcurrency: number }) => void }) =>
+		createElement(
+			"button",
+			{
+				type: "button",
+				onClick: () => {
+					onChange({ kind: "customConcurrency", customConcurrency: 2 })
+				}
+			},
+			"change"
+		)
+}))
+
 vi.mock("@/features/drive/lib/saveDownload", () => ({ forgetSwClientHandoff: forgetHandoff }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { applyTransferConfig } }))
 vi.mock("@/features/settings/lib/archiveConfig", () => ({
@@ -128,7 +148,7 @@ describe.each(ROWS)("the %s row", (_, Row, set, restartNote) => {
 	})
 })
 
-// The transfer preset applies to the running clients once stored: the worker's client through its setters,
+// A Transfers card change applies to the running clients once stored: the worker's client through its setters,
 // the service worker's at the next handoff.
 describe("the transfer preset row's live apply", () => {
 	it("applies the stored preset to the worker's client and the next service worker handoff", async () => {
@@ -136,6 +156,7 @@ describe("the transfer preset row's live apply", () => {
 
 		await change()
 
+		expect(setTransfer).toHaveBeenCalledExactlyOnceWith({ preset: "custom", customConcurrency: 2 })
 		expect(remember).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG, "custom")
 		expect(forgetHandoff).toHaveBeenCalledOnce()
 		expect(applyTransferConfig).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG)
@@ -161,5 +182,24 @@ describe("the transfer preset row's live apply", () => {
 		await change()
 
 		expect(toastError).toHaveBeenCalledExactlyOnceWith(EN_SETTINGS.settingsAdvancedTransferApplyFailed)
+	})
+
+	// The handoffs get only a config the client runs, so a retry of the same value applies and is then handed over.
+	it("hands over nothing the client refused, and the same value retried once it takes it", async () => {
+		applyTransferConfig.mockRejectedValueOnce(new Error("InvalidState"))
+		render(createElement(TransferConfigRow))
+
+		await change()
+
+		expect(applyTransferConfig).toHaveBeenCalledOnce()
+		expect(remember).not.toHaveBeenCalled()
+		expect(forgetHandoff).not.toHaveBeenCalled()
+
+		await change()
+
+		expect(applyTransferConfig).toHaveBeenCalledTimes(2)
+		expect(applyTransferConfig).toHaveBeenLastCalledWith(CHOSEN_CONFIG)
+		expect(remember).toHaveBeenCalledExactlyOnceWith(CHOSEN_CONFIG, "custom")
+		expect(forgetHandoff).toHaveBeenCalledOnce()
 	})
 })

@@ -202,6 +202,15 @@ vi.mock("@/features/settings/fileProvider", () => ({
 	}
 }))
 
+vi.mock("@/features/settings/transferSidecar", () => ({
+	default: {
+		write: vi.fn(),
+		clear: vi.fn(async () => {
+			callLog.push("transferSidecar.clear")
+		})
+	}
+}))
+
 vi.mock("@/lib/sqlite", () => ({
 	default: {
 		clearAsync: vi.fn(async () => {
@@ -1637,5 +1646,96 @@ describe("auth.probeSession", () => {
 
 		expect(await auth.probeSession()).toBe("unknown")
 		expect(probe).not.toHaveBeenCalled()
+	})
+})
+
+describe("auth files at once", () => {
+	type ConfigInternals = { jsClientBaseConfig: { maxConcurrentFiles: number | undefined; concurrency: number | undefined } }
+
+	const internals = () => auth as unknown as ConfigInternals & AuthInternals
+
+	beforeEach(() => {
+		resetAuthClients()
+		internals().jsClientBaseConfig = { ...internals().jsClientBaseConfig, maxConcurrentFiles: 3 }
+	})
+
+	it("builds clients with the resolved cap in their config", async () => {
+		mockFromStringified.mockReturnValue({ toStringified: vi.fn() })
+		mockFromConfig.mockClear()
+
+		await auth.setSdkClients({ apiKey: "ak", maxIoMemoryUsage: auth.maxIoMemoryUsage, maxParallelRequests: auth.maxParallelRequests } as any)
+
+		expect(mockFromConfig).toHaveBeenCalledWith(expect.objectContaining({ maxConcurrentFiles: 3 }))
+	})
+
+	it("sends a changed cap to the live client and the providers' sidecar", async () => {
+		const sidecar = (await import("@/features/settings/transferSidecar")).default
+		const setMaxConcurrentFiles = vi.fn(async () => {})
+
+		internals().authedClient = { setMaxConcurrentFiles }
+
+		await auth.applyFilesAtOnce("balanced", 10)
+
+		expect(setMaxConcurrentFiles).toHaveBeenCalledWith(10)
+		expect(sidecar.write).toHaveBeenCalledWith(10)
+		expect(internals().jsClientBaseConfig.maxConcurrentFiles).toBe(10)
+
+		// Unchanged: nothing is sent, but the sidecar is synced again (it skips an unchanged file and retries a
+		// write that failed).
+		await auth.applyFilesAtOnce("maximum", 10)
+
+		expect(setMaxConcurrentFiles).toHaveBeenCalledTimes(1)
+		expect(sidecar.write).toHaveBeenCalledTimes(2)
+		expect(sidecar.write).toHaveBeenLastCalledWith(10)
+	})
+
+	it("lets Auto follow a preset change, sending 0 for no cap", async () => {
+		const setMaxConcurrentFiles = vi.fn(async () => {})
+
+		internals().authedClient = {
+			setMaxConcurrentFiles,
+			setConcurrency: vi.fn(async () => {}),
+			setFileIoMemoryBudget: vi.fn(async () => {})
+		}
+
+		await auth.applyTransferPerformance("maximum", 8, undefined)
+
+		expect(setMaxConcurrentFiles).toHaveBeenCalledWith(0)
+
+		// An override keeps the cap through a preset change.
+		await auth.applyTransferPerformance("slowConnection", 8, 5)
+
+		expect(setMaxConcurrentFiles).toHaveBeenLastCalledWith(5)
+	})
+
+	it("only updates the config while signed out, and never throws on a failed setter", async () => {
+		const sidecar = (await import("@/features/settings/transferSidecar")).default
+
+		await auth.applyFilesAtOnce("slowConnection", undefined)
+
+		expect(internals().jsClientBaseConfig.maxConcurrentFiles).toBe(1)
+		expect(sidecar.write).not.toHaveBeenCalled()
+
+		internals().authedClient = { setMaxConcurrentFiles: vi.fn(async () => Promise.reject(new Error("gone"))) }
+
+		await expect(auth.applyFilesAtOnce("balanced", undefined)).resolves.toBeUndefined()
+	})
+
+	it("syncTransferSidecar writes the current cap", async () => {
+		const sidecar = (await import("@/features/settings/transferSidecar")).default
+
+		auth.syncTransferSidecar()
+
+		expect(sidecar.write).toHaveBeenCalledWith(3)
+	})
+
+	it("deletes the sidecar at logout, with the other wipes", async () => {
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		expect(callLog).toContain("transferSidecar.clear")
+		expect(callLog.indexOf("transferSidecar.clear")).toBeGreaterThan(callLog.indexOf("offlineSync.cancel"))
 	})
 })

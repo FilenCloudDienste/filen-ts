@@ -4,13 +4,14 @@ import type { JsClientConfig } from "@filen/sdk-rs"
 
 // bootSdk applies the stored transfer preset and archive memory in one config before any client
 // exists; an unreadable preference falls back to its own default without dropping the other.
-const { kvGetJson, setClientConfig } = vi.hoisted(() => ({
+const { kvGetJson, setClientConfig, setFileTurnBroker } = vi.hoisted(() => ({
+	setFileTurnBroker: vi.fn(),
 	kvGetJson: vi.fn<(key: string, schema: Type) => Promise<unknown>>(),
 	setClientConfig: vi.fn<(config: JsClientConfig) => Promise<void>>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { boot: () => Promise.resolve({ ok: true, threads: 2 }), setClientConfig },
+	sdkApi: { boot: () => Promise.resolve({ ok: true, threads: 2 }), setClientConfig, setFileTurnBroker },
 	threadCount: () => 2
 }))
 vi.mock("@/lib/storage/adapter", () => ({ storage: () => Promise.resolve({}), kvGetJson }))
@@ -54,10 +55,30 @@ describe("bootSdk client config", () => {
 			concurrency: 160,
 			fileIoMemoryBudget: 128 * FULL_CHUNK_BYTES,
 			rateLimitPerSec: 640,
+			maxConcurrentFiles: 0,
+			uploadBandwidthKilobytesPerSec: 0,
+			downloadBandwidthKilobytesPerSec: 0,
 			archiveCodecMemBudget: 512 * MIB,
 			archiveRetainedBudget: 48 * MIB
 		})
 		expect(useBootStore.getState().phase).toBe("ready")
+		// A browser hands the SDK worker no file-turn broker: its uploads ask nothing of anyone.
+		expect(setFileTurnBroker).not.toHaveBeenCalled()
+	})
+
+	it("builds the client with the stored files at once and limits", async () => {
+		stored({
+			"settings.transferConfig.v1": { preset: "balanced", filesAtOnce: 5, uploadKbps: 10, downloadKbps: 2048 },
+			"settings.archiveConfig.v1": { codecMemoryMib: 512 }
+		})
+
+		await bootSdk()
+
+		expect(setClientConfig.mock.calls[0]?.[0]).toMatchObject({
+			maxConcurrentFiles: 5,
+			uploadBandwidthKilobytesPerSec: 16,
+			downloadBandwidthKilobytesPerSec: 2048
+		})
 	})
 
 	it("uses each preference's default when nothing is stored", async () => {

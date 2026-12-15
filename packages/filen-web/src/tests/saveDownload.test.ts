@@ -265,12 +265,18 @@ describe("saveDownload — sw branch (no FSA)", () => {
 
 		const { saveDownload } = await freshModule()
 		const { rememberAppliedTransferConfig } = await import("@/features/settings/lib/transferConfig")
-		const applied = buildJsClientConfig({ preset: "maximum" })
+		const applied = buildJsClientConfig({ preset: "maximum", filesAtOnce: 2, uploadKbps: 1024, downloadKbps: 2048 })
 
 		rememberAppliedTransferConfig(applied, "maximum")
 		await saveDownload("report.pdf")
 
 		expect(sw.calls[0]?.payload["config"]).toEqual(applied)
+		// Files at once and the limits travel with it (a zip download is paced by the download limit).
+		expect(sw.calls[0]?.payload["config"]).toMatchObject({
+			maxConcurrentFiles: 2,
+			uploadBandwidthKilobytesPerSec: 1024,
+			downloadBandwidthKilobytesPerSec: 2048
+		})
 	})
 
 	it("inits the sw client and returns a sw target addressed at SW_DOWNLOAD_PREFIX", async () => {

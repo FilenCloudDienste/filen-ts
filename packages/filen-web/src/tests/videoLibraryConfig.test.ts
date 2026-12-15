@@ -195,7 +195,7 @@ describe("library config", () => {
 		const state = await ensureLibraryConfig(eventId)
 
 		expect(activeLibraryRoots(state.doc).map(root => root.dirUuid)).toEqual(["root"])
-		expect(sdkApi.downloadFileBytes).toHaveBeenLastCalledWith(expect.objectContaining({ uuid: good.uuid }), expect.any(String))
+		expect(sdkApi.downloadFileBytes).toHaveBeenLastCalledWith(expect.objectContaining({ uuid: good.uuid }), expect.any(String), true)
 	})
 
 	it("never saves over a head no version of which parses, nor records a watermark for it", async () => {

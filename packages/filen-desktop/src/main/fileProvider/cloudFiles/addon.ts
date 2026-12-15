@@ -144,6 +144,8 @@ export interface CloudFilesAddon extends FileProviderAddon {
 	retry(): void
 	// Main's network state changed: a running helper is told, none is started for it.
 	networkChanged(): void
+	// The Transfers card's files-at-once cap may have changed: told like the network state.
+	maxConcurrentFilesChanged(): void
 	// The drive item at `path` in the root, from the helper's placeholder and cache alone (nothing is downloaded). Rejects
 	// with the helper's code (notInRoot, notFound, notSynced, unknownItem, notServing), and with a local notRegistered
 	// while no register in this run holds the root, without starting a helper.
@@ -765,6 +767,9 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		},
 		networkChanged: () => {
 			helper.networkChanged()
+		},
+		maxConcurrentFilesChanged: () => {
+			helper.maxConcurrentFilesChanged()
 		},
 		// Not behind the addon's queue, so a click waits on none of the addon's own steps. The helper still answers its
 		// requests one at a time, in the order sent: an identify waits for a register or an unregister sent before it.

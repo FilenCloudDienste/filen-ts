@@ -2333,7 +2333,7 @@ export const watchState = new WatchStateEngine({
 					})
 				)
 			).files,
-		download: file => runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID())),
+		download: file => runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID(), true)),
 		upload: ({ parent, bytes, abortToken }) =>
 			runOp(
 				sdkApi.uploadFileBytes(parent, Comlink.transfer(bytes, [bytes.buffer]), WATCH_STATE_FILE_NAME, "application/json", {

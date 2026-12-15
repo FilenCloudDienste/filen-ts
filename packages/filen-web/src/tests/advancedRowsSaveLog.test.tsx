@@ -20,8 +20,24 @@ vi.mock("@/features/drive/lib/preferences", () => ({ DEFAULT_SHOW_DOT_FILEN: fal
 vi.mock("@/features/settings/lib/transferConfig", () => ({
 	setTransferPreferences: setTransfer,
 	buildJsClientConfig: () => ({ concurrency: 1, fileIoMemoryBudget: 1, rateLimitPerSec: 1 }),
-	rememberAppliedTransferConfig: vi.fn()
+	rememberAppliedTransferConfig: vi.fn(),
+	transferSettingsValueOf: (prefs: unknown) => prefs,
+	withTransferChange: (prefs: object) => prefs
 }))
+vi.mock("@/features/settings/components/transfers/transferSettingsCard", () => ({
+	TransferSettingsCard: ({ onChange }: { onChange: (change: { kind: "customConcurrency"; customConcurrency: number }) => void }) =>
+		createElement(
+			"button",
+			{
+				type: "button",
+				onClick: () => {
+					onChange({ kind: "customConcurrency", customConcurrency: 2 })
+				}
+			},
+			"change"
+		)
+}))
+
 vi.mock("@/features/drive/lib/saveDownload", () => ({ forgetSwClientHandoff: vi.fn() }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { applyTransferConfig: () => Promise.resolve() } }))
 vi.mock("@/features/settings/lib/archiveConfig", () => ({

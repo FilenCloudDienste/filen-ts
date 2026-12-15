@@ -48,7 +48,14 @@ const CALLS: Record<TransfersCall, CheckedCall<TransfersService>> = {
 	}),
 	reveal: call(type([transferIdSchema]), (service, _page, [id]) => service.reveal(id)),
 	open: call(type([transferIdSchema]), (service, _page, [id]) => service.open(id)),
-	chooseDownloadDirectory: call(type([]), service => service.chooseDownloadDirectory())
+	chooseDownloadDirectory: call(type([]), service => service.chooseDownloadDirectory()),
+	takeTurn: call(type([transferIdSchema, "boolean"]), (service, page, [id, paused]) => service.takeTurn(page, id, paused)),
+	releaseTurn: call(type([transferIdSchema]), (service, page, [id]) => {
+		service.releaseTurn(page, id)
+	}),
+	pauseTurn: call(type([transferIdSchema, "boolean"]), (service, page, [id, paused]) => {
+		service.pauseTurn(page, id, paused)
+	})
 }
 
 // Every transfers request answers the app's own top-level document only, with arguments checked before the service

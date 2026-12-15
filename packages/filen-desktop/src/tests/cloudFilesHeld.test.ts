@@ -68,6 +68,7 @@ function run(
 			log,
 			now: () => Date.now(),
 			helloTimeoutMs: 20_000,
+			maxConcurrentFiles: () => 3,
 			networkOnline: () => true,
 			runningChanged: () => undefined
 		},

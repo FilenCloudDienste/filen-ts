@@ -43,7 +43,7 @@ function setup(
 	const warns: string[] = []
 	const events: CloudFilesEvent[] = []
 	const spawned: { file: string; args: string[] }[] = []
-	const state = { keepAlive: options.keepAlive ?? false, replays: 0, online: true, runningChanges: 0 }
+	const state = { keepAlive: options.keepAlive ?? false, replays: 0, online: true, max: 3, runningChanges: 0 }
 	const helper = createCloudFilesHelper({
 		command: () => ({ file: "C:\\app\\filen-cloud-files.exe", args: ["--state-dir", "C:\\state"] }),
 		spawn: (file, args) => {
@@ -70,6 +70,7 @@ function setup(
 		log: { info: message => infos.push(message), warn: message => warns.push(message) },
 		now: () => Date.now(),
 		networkOnline: () => state.online,
+		maxConcurrentFiles: () => state.max,
 		runningChanged: () => {
 			state.runningChanges++
 		}
@@ -147,13 +148,14 @@ describe("createCloudFilesHelper", () => {
 		expect(helper.running()).toBe(false)
 		await expect(helper.call({ t: "listRoots" })).resolves.toEqual({ roots: [] })
 		expect(spawned).toEqual([{ file: "C:\\app\\filen-cloud-files.exe", args: ["--state-dir", "C:\\state"] }])
-		// The hello's network state takes the first id.
+		// The hello's network state and files-at-once cap take the first ids.
 		expect(procs[0]?.network).toEqual([{ t: "network", id: 1, online: true }])
-		expect(procs[0]?.requests).toEqual([{ t: "listRoots", id: 2 }])
+		expect(procs[0]?.maxConcurrentFiles).toEqual([{ t: "maxConcurrentFiles", id: 2, max: 3 }])
+		expect(procs[0]?.requests).toEqual([{ t: "listRoots", id: 3 }])
 		expect(helper.running()).toBe(true)
 	})
 
-	it("numbers requests after the hello's network state and sends one at a time", async () => {
+	it("numbers requests after the hello's network state and cap, and sends one at a time", async () => {
 		let release: (() => void) | null = null
 		const { helper, procs } = setup({
 			responder: (request, proc) => {
@@ -190,7 +192,7 @@ describe("createCloudFilesHelper", () => {
 		release!()
 		await expect(unregister).resolves.toMatchObject({ unregistered: true })
 		await expect(state).resolves.toMatchObject({ state: "idle" })
-		expect(procs[0]?.requests.map(request => request.id)).toEqual([2, 3])
+		expect(procs[0]?.requests.map(request => request.id)).toEqual([3, 4])
 	})
 
 	it("rejects an error reply with its code and the helper's message, redacted", async () => {
@@ -798,7 +800,7 @@ describe("createCloudFilesHelper's network state", () => {
 		await helper.call({ t: "getState" })
 
 		expect(procs[0]?.network).toEqual([{ t: "network", id: 1, online: false }])
-		expect(procs[0]?.requests).toEqual([{ t: "getState", id: 2 }])
+		expect(procs[0]?.requests).toEqual([{ t: "getState", id: 3 }])
 	})
 
 	it("never starts a helper for a change, and tells the one started later the state then", async () => {
@@ -833,8 +835,8 @@ describe("createCloudFilesHelper's network state", () => {
 
 		expect(procs[0]?.network.map(request => [request.id, request["online"]])).toEqual([
 			[1, true],
-			[3, false],
-			[4, true]
+			[4, false],
+			[5, true]
 		])
 		// Their replies came while the getState waited: theirs, never its.
 		expect(warns.filter(line => line.includes("no waiting request"))).toEqual([])
@@ -843,7 +845,7 @@ describe("createCloudFilesHelper's network state", () => {
 
 		proc?.writeEvent({
 			t: "reply",
-			id: 2,
+			id: 3,
 			ok: true,
 			value: { state: "idle", userId: null, root: null, watching: false, pendingUploads: null }
 		})
@@ -936,6 +938,88 @@ describe("createCloudFilesHelper's network state", () => {
 		expect(warns).toEqual(["cloud-files: malformed network reply; ignored"])
 		expect(procs[0]?.kills).toBe(0)
 		expect(helper.running()).toBe(true)
+	})
+
+	it("tells a helper the files-at-once cap after its hello, before the request, and a change only", async () => {
+		const { helper, procs, state } = setup()
+
+		state.max = 6
+		await helper.call({ t: "getState" })
+
+		expect(procs[0]?.maxConcurrentFiles).toEqual([{ t: "maxConcurrentFiles", id: 2, max: 6 }])
+		expect(procs[0]?.requests).toEqual([{ t: "getState", id: 3 }])
+
+		helper.maxConcurrentFilesChanged()
+		state.max = 0
+		helper.maxConcurrentFilesChanged()
+		helper.maxConcurrentFilesChanged()
+		await settle()
+
+		expect(procs[0]?.maxConcurrentFiles.map(request => request["max"])).toEqual([6, 0])
+	})
+
+	it("never starts a helper for a cap change, and tells every restarted helper the cap again", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const { helper, procs, spawned, state } = setup({ keepAlive: true })
+
+		state.max = 10
+		helper.maxConcurrentFilesChanged()
+		await settle()
+		expect(spawned).toEqual([])
+
+		await helper.call({ t: "getState" })
+		procs[0]?.exit(1)
+		await settle()
+		await vi.advanceTimersByTimeAsync(1000)
+		await settle()
+
+		expect(procs).toHaveLength(2)
+		expect(procs[0]?.maxConcurrentFiles.map(request => request["max"])).toEqual([10])
+		// The cap is process-wide in the helper and not kept: the same value goes again.
+		expect(procs[1]?.maxConcurrentFiles.map(request => request["max"])).toEqual([10])
+	})
+
+	it("stops telling a helper that predates maxConcurrentFiles, still telling it the network state", async () => {
+		const { helper, procs, state, infos, warns } = setup({
+			spawn: () => {
+				const proc = new FakeHelperProcess()
+
+				proc.maxConcurrentFilesAnswer = { error: { code: "unknownMessage", message: "no request named maxConcurrentFiles" } }
+
+				return proc
+			}
+		})
+
+		await helper.call({ t: "getState" })
+		state.max = 1
+		helper.maxConcurrentFilesChanged()
+		await helper.idle()
+		state.online = false
+		await helper.call({ t: "getState" })
+
+		expect(procs).toHaveLength(2)
+		expect(procs[0]?.maxConcurrentFiles).toHaveLength(1)
+		expect(procs[1]?.maxConcurrentFiles).toEqual([])
+		expect(procs[1]?.network.map(request => request["online"])).toEqual([false])
+		expect(infos).toContain("cloud-files: the helper predates maxConcurrentFiles; not telling it the files-at-once cap")
+		expect(warns).toEqual([])
+	})
+
+	it("warns of a maxConcurrentFiles refusal other than unknownMessage and keeps the helper", async () => {
+		const { helper, procs, warns } = setup({
+			spawn: () => {
+				const proc = new FakeHelperProcess()
+
+				proc.maxConcurrentFilesAnswer = { error: { code: "invalidMessage", message: "bad" } }
+
+				return proc
+			}
+		})
+
+		await helper.call({ t: "getState" })
+		expect(warns).toEqual(["cloud-files: maxConcurrentFiles refused: invalidMessage"])
+		expect(procs[0]?.kills).toBe(0)
 	})
 
 	it("tells main whenever a helper starts or goes away", async () => {

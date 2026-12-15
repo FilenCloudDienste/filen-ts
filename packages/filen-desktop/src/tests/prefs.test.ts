@@ -1,7 +1,7 @@
 import { type } from "arktype"
 import path from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { DEFAULT_PREFS, loadPrefs, parsePrefs, prefsPatchSchema } from "../main/prefs.ts"
+import { DEFAULT_PREFS, loadPrefs, nativeSpeedOf, parsePrefs, prefsPatchSchema, transfersFilesAtOnce } from "../main/prefs.ts"
 import { memoryFile } from "./fileFakes.ts"
 
 describe("parsePrefs", () => {
@@ -65,7 +65,8 @@ describe("parsePrefs", () => {
 			speed: {
 				sync: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 },
 				transfers: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 }
-			}
+			},
+			filesAtOnce: {}
 		})
 	})
 })
@@ -123,6 +124,67 @@ describe("speed", () => {
 
 		await expect(store.set({ speed })).resolves.toEqual({ ...DEFAULT_PREFS, speed })
 		expect(parsePrefs(file.text())).toEqual({ ...DEFAULT_PREFS, speed })
+	})
+})
+
+describe("filesAtOnce", () => {
+	const speed = {
+		sync: { preset: "batterySaver", customConcurrency: 48, uploadKbps: 0, downloadKbps: 500 },
+		transfers: { preset: "maximum", customConcurrency: 48, uploadKbps: 1000, downloadKbps: 0 }
+	} as const
+
+	it("reads an older file without it as Auto, keeping its speed", () => {
+		const prefs = parsePrefs(JSON.stringify({ minimizeToTray: true, speed }))
+
+		expect(prefs).toEqual({ ...DEFAULT_PREFS, minimizeToTray: true, speed, filesAtOnce: {} })
+		expect(nativeSpeedOf(prefs)).toEqual({ speed, filesAtOnce: { sync: 2, transfers: 0 } })
+	})
+
+	it("reads a stored override and resets only an invalid one to Auto", () => {
+		expect(parsePrefs(JSON.stringify({ speed, filesAtOnce: { transfers: 5 } }))).toEqual({
+			...DEFAULT_PREFS,
+			speed,
+			filesAtOnce: { transfers: 5 }
+		})
+
+		for (const filesAtOnce of [{ transfers: 4 }, { sync: 0 }, { transfers: "5" }, { mounts: 1 }, 3, null]) {
+			expect(parsePrefs(JSON.stringify({ speed, filesAtOnce })), JSON.stringify(filesAtOnce)).toEqual({ ...DEFAULT_PREFS, speed })
+		}
+	})
+
+	it("is a key of its own, which a build that predates it drops without touching speed", () => {
+		// What such a build checks each stored key against: everything but filesAtOnce, unknown keys refused.
+		const older = prefsPatchSchema.omit("filesAtOnce")
+		const stored = { speed, filesAtOnce: { transfers: 10, sync: 1 } }
+		const kept = Object.entries(stored).filter(([key, value]) => !(older({ [key]: value }) instanceof type.errors))
+
+		expect(kept.map(([key]) => key)).toEqual(["speed"])
+		expect(prefsPatchSchema(stored)).toEqual(stored)
+	})
+
+	it("the page sets either card's override or Auto, nothing else", () => {
+		expect(prefsPatchSchema({ filesAtOnce: { transfers: 10 } })).toEqual({ filesAtOnce: { transfers: 10 } })
+		expect(prefsPatchSchema({ filesAtOnce: {} })).toEqual({ filesAtOnce: {} })
+		expect(prefsPatchSchema({ filesAtOnce: { sync: 6 } })).toBeInstanceOf(type.errors)
+		expect(prefsPatchSchema({ filesAtOnce: { transfers: 1, extra: 1 } })).toBeInstanceOf(type.errors)
+	})
+
+	it("resolves each card's cap: the override, else the preset's own, custom on Auto 3", () => {
+		const prefs = { ...DEFAULT_PREFS, speed, filesAtOnce: { sync: 10 as const } }
+
+		expect(nativeSpeedOf(prefs).filesAtOnce).toEqual({ sync: 10, transfers: 0 })
+		expect(transfersFilesAtOnce(prefs)).toBe(0)
+		expect(transfersFilesAtOnce({ ...prefs, filesAtOnce: { transfers: 1 } })).toBe(1)
+		expect(transfersFilesAtOnce({ ...prefs, speed: { ...speed, transfers: { ...speed.transfers, preset: "custom" } } })).toBe(3)
+		expect(transfersFilesAtOnce(DEFAULT_PREFS)).toBe(3)
+	})
+
+	it("persists a set override", async () => {
+		const file = memoryFile()
+		const store = await loadPrefs(file, vi.fn())
+
+		await expect(store.set({ filesAtOnce: { transfers: 2 } })).resolves.toEqual({ ...DEFAULT_PREFS, filesAtOnce: { transfers: 2 } })
+		expect(parsePrefs(file.text())).toEqual({ ...DEFAULT_PREFS, filesAtOnce: { transfers: 2 } })
 	})
 })
 

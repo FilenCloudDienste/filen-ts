@@ -99,6 +99,7 @@ function setup(
 			log: { info, warn: message => warns.push(message) },
 			now: () => Date.now(),
 			helloTimeoutMs: 20_000,
+			maxConcurrentFiles: () => 3,
 			networkOnline: () => options.network?.online ?? true,
 			runningChanged: () => undefined
 		},
@@ -194,8 +195,8 @@ describe("createCloudFilesAddon", () => {
 
 		expect(procs[0]?.requests).toEqual([
 			// Id 1 is the hello's network state.
-			{ t: "listRoots", id: 2 },
-			{ t: "register", id: 3, root: ROOT, userId: "42", dataDir: `${BASE}\\42`, ...BRANDING }
+			{ t: "listRoots", id: 3 },
+			{ t: "register", id: 4, root: ROOT, userId: "42", dataDir: `${BASE}\\42`, ...BRANDING }
 		])
 	})
 
@@ -206,7 +207,7 @@ describe("createCloudFilesAddon", () => {
 
 		expect(procs[0]?.requests[1]).toEqual({
 			t: "register",
-			id: 3,
+			id: 4,
 			root: ROOT,
 			userId: "42",
 			dataDir: `${BASE}\\42`,
@@ -232,7 +233,7 @@ describe("createCloudFilesAddon", () => {
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		expect(procs[0]?.requests[3]).toEqual({
 			t: "register",
-			id: 5,
+			id: 6,
 			root: ROOT,
 			userId: "42",
 			dataDir: `${BASE}\\42`,
@@ -1187,7 +1188,7 @@ describe("identify", () => {
 
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		await expect(addon.identify(`${ROOT}\\a\\b.txt`)).resolves.toEqual(FILE)
-		expect(procs[0]?.requests.at(-1)).toEqual({ t: "identify", id: 4, path: `${ROOT}\\a\\b.txt` })
+		expect(procs[0]?.requests.at(-1)).toEqual({ t: "identify", id: 5, path: `${ROOT}\\a\\b.txt` })
 	})
 
 	it("rejects with the helper's code", async () => {

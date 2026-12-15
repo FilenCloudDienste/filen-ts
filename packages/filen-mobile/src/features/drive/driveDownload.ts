@@ -290,8 +290,9 @@ export async function saveDriveItemToPhotos(item: DriveItem): Promise<void> {
 }
 
 // Stages a single file in a fresh tmp directory and downloads it there. Returns null on abort,
-// throws on failure. The caller owns deleting the staging directory.
-export async function downloadFileItemToTmp(item: DriveItem): Promise<FileSystem.File | null> {
+// throws on failure. The caller owns deleting the staging directory. interactive: the user waits on it (Open
+// with), so it runs ahead of bulk transfers and outside the files-at-once cap; Export stays bulk.
+export async function downloadFileItemToTmp(item: DriveItem, options?: { interactive?: boolean }): Promise<FileSystem.File | null> {
 	if (!item.data.decryptedMeta) {
 		throw new Error("Missing decrypted metadata")
 	}
@@ -299,7 +300,8 @@ export async function downloadFileItemToTmp(item: DriveItem): Promise<FileSystem
 	const destination = newTmpStagedFile(item.data.decryptedMeta.name)
 	const downloadResult = await transfers.download({
 		item,
-		destination
+		destination,
+		interactive: options?.interactive
 	})
 
 	if (!downloadResult) {

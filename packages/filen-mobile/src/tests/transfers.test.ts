@@ -1453,6 +1453,22 @@ describe("Transfers", () => {
 				expect((result && "files" in result ? result.directories : null)).toHaveLength(0)
 			})
 
+			it("marks the SDK download interactive only when asked (Open with / Export)", async () => {
+				const { ManagedFuture } = await import("@filen/sdk-rs")
+
+				await transfers.download({ item: makeFileItem("file-uuid"), destination: new FsFile("file:///document/bulk.txt") })
+
+				expect(vi.mocked(ManagedFuture.new).mock.lastCall?.[0]).toMatchObject({ interactive: undefined })
+
+				await transfers.download({
+					item: makeFileItem("file-uuid"),
+					destination: new FsFile("file:///document/open.txt"),
+					interactive: true
+				})
+
+				expect(vi.mocked(ManagedFuture.new).mock.lastCall?.[0]).toMatchObject({ interactive: true })
+			})
+
 			it("serves file from cache when fileCache has a cached copy", async () => {
 				const cachedFile = new FsFile("file:///document/cached.txt")
 				fs.set(cachedFile.uri, new Uint8Array([9, 8, 7]))

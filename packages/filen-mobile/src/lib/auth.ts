@@ -14,7 +14,7 @@ import {
 	resolveTransferValues,
 	DEFAULT_RESOLVED_TRANSFER_CONFIG
 } from "@/features/settings/transferConfig"
-import type { TransferPerformanceChoice } from "@filen/shared"
+import { filesAtOnceOf, type TransferPerformanceChoice, type FilesAtOnceOverride } from "@filen/shared"
 import secureStore, { useSecureStore } from "@/lib/secureStore"
 import { useEffect, useState } from "react"
 import transfers from "@/features/transfers/transfers"
@@ -22,6 +22,7 @@ import cameraUpload from "@/features/cameraUpload/cameraUpload"
 import cameraUploadState from "@/features/cameraUpload/cameraUploadState"
 import { unregisterBackgroundSync } from "@/features/cameraUpload/backgroundTask"
 import fileProvider from "@/features/settings/fileProvider"
+import transferSidecar from "@/features/settings/transferSidecar"
 import sqlite from "@/lib/sqlite"
 import audio from "@/features/audio/audio"
 import offline from "@/features/offline/offline"
@@ -316,12 +317,16 @@ class Auth {
 	}
 
 	/**
-	 * Apply a transfer performance choice (chunk concurrency + file-IO memory budget) to the LIVE
-	 * authed client, and mirror it into the config later constructions read. The authed and unauthed
-	 * clients share state, so one call covers both. No-op (config-only) when logged out. Never
-	 * throws — a failure just means it applies on the next launch (the caller already persisted it).
+	 * Apply a transfer performance choice (chunk concurrency + file-IO memory budget, and the files-at-once cap
+	 * when it is on Auto) to the LIVE authed client, and mirror it into the config later constructions read. The
+	 * authed and unauthed clients share state, so one call covers both. No-op (config-only) when logged out.
+	 * Never throws — a failure just means it applies on the next launch (the caller already persisted it).
 	 */
-	public async applyTransferPerformance(choice: TransferPerformanceChoice, customConcurrency: number): Promise<void> {
+	public async applyTransferPerformance(
+		choice: TransferPerformanceChoice,
+		customConcurrency: number,
+		filesAtOnce: FilesAtOnceOverride | undefined
+	): Promise<void> {
 		const resolved = resolveTransferValues(choice, customConcurrency)
 
 		this.jsClientBaseConfig = {
@@ -332,7 +337,11 @@ class Auth {
 		this.maxIoMemoryUsage = resolved.maxIoMemoryUsage
 		this.maxParallelRequests = resolved.maxParallelRequests
 
+		const filesAtOnceApplied = this.applyFilesAtOnce(choice, filesAtOnce)
+
 		if (!this.authedClient) {
+			await filesAtOnceApplied
+
 			return
 		}
 
@@ -344,6 +353,47 @@ class Auth {
 		} catch (e) {
 			logger.warn("auth", "applyTransferPerformance failed — will apply on next launch", { err: e, choice, customConcurrency })
 		}
+
+		await filesAtOnceApplied
+	}
+
+	/**
+	 * Apply the files-at-once cap a choice and its override resolve to: mirrored into the config, sent to the LIVE
+	 * authed client when it changed, and synced to the providers' transfers.json. Never throws.
+	 */
+	public async applyFilesAtOnce(choice: TransferPerformanceChoice, filesAtOnce: FilesAtOnceOverride | undefined): Promise<void> {
+		const max = filesAtOnceOf(choice, filesAtOnce)
+		const changed = max !== this.jsClientBaseConfig.maxConcurrentFiles
+
+		this.jsClientBaseConfig = {
+			...this.jsClientBaseConfig,
+			maxConcurrentFiles: max
+		}
+
+		if (!this.authedClient) {
+			return
+		}
+
+		// On every call, not only on a change: it skips an unchanged file and retries a write that failed.
+		this.syncTransferSidecar()
+
+		if (!changed) {
+			return
+		}
+
+		try {
+			await this.authedClient.setMaxConcurrentFiles(max)
+		} catch (e) {
+			logger.warn("auth", "applyFilesAtOnce failed — will apply on next launch", { err: e, max })
+		}
+	}
+
+	/**
+	 * Hand the current files-at-once cap to the File/Documents Provider (transfers.json beside auth.json). Writes
+	 * only when the file holds another value. Called at boot when signed in and on every change; logout deletes it.
+	 */
+	public syncTransferSidecar(): void {
+		transferSidecar.write(this.jsClientBaseConfig.maxConcurrentFiles ?? 0)
 	}
 
 	/**
@@ -725,6 +775,8 @@ class Auth {
 		// leave the rest of the wipe undone.
 		const wipe = await Promise.allSettled([
 			secureStore.clear(),
+			// The providers fall back to their default cap without it.
+			transferSidecar.clear(),
 			sqlite.clearAsync(),
 			offline.clearAll(),
 			fileCache.clear(),
@@ -734,7 +786,7 @@ class Auth {
 			sandboxCache.clear()
 		])
 
-		const WIPE_OPS = ["secureStore", "sqlite", "offline", "fileCache", "rawPreviewCache", "audioCache", "thumbnails", "sandboxCache"]
+		const WIPE_OPS = ["secureStore", "transferSidecar", "sqlite", "offline", "fileCache", "rawPreviewCache", "audioCache", "thumbnails", "sandboxCache"]
 
 		// Logging past this point uses console.error, NOT the logger: logger.purge() above disabled the
 		// logger and wiped its dir, so logger.* is a no-op here (and forcing it would recreate the

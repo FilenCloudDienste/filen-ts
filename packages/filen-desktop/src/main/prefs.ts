@@ -1,9 +1,14 @@
 import { type } from "arktype"
-import type { DesktopClientSpeed, DesktopPrefs } from "@filen/shared/desktop"
+import type { DesktopClientSpeed, DesktopPrefs, DesktopSpeed } from "@filen/shared/desktop"
 import { DEFAULT_DESKTOP_LOCK_AFTER_SECONDS, DESKTOP_LOCK_AFTER_SECONDS } from "@filen/shared/desktopLock"
 import { type AtomicFile, readStoreFile } from "./atomicFile.ts"
-import { DEFAULT_TRANSFER_PERFORMANCE_PRESET, DESKTOP_WEB_TRANSFER_PRESET_VALUES } from "@filen/shared/transferPresets"
-import { absolutePathSchema, speedSchema } from "../shared/nativeProtocol.ts"
+import {
+	DEFAULT_TRANSFER_PERFORMANCE_PRESET,
+	DESKTOP_WEB_TRANSFER_PRESET_VALUES,
+	FILES_AT_ONCE_OVERRIDES,
+	filesAtOnceOf
+} from "@filen/shared/transferPresets"
+import { absolutePathSchema, type NativeSpeed, speedSchema } from "../shared/nativeProtocol.ts"
 import { serialQueue } from "../shared/serial.ts"
 
 const DEFAULT_CLIENT_SPEED: DesktopClientSpeed = {
@@ -24,8 +29,12 @@ export const DEFAULT_PREFS: DesktopPrefs = {
 	// Silent unless the user opts in: notifications carry no sound by default.
 	notificationSound: false,
 	downloadDirectory: null,
-	speed: { sync: DEFAULT_CLIENT_SPEED, transfers: DEFAULT_CLIENT_SPEED }
+	speed: { sync: DEFAULT_CLIENT_SPEED, transfers: DEFAULT_CLIENT_SPEED },
+	// Auto for both: each follows its speed preset.
+	filesAtOnce: {}
 }
+
+const filesAtOnceOverrideSchema = type.enumerated(...FILES_AT_ONCE_OVERRIDES)
 
 // What the renderer may send: known fields only, each optional. It may reset the download directory to "ask", never
 // set a path: only main's own directory picker does (`setDownloadDirectory`).
@@ -40,6 +49,9 @@ export const prefsPatchSchema = type({
 	"notificationSound?": "boolean",
 	"downloadDirectory?": "null",
 	"speed?": speedSchema,
+	// A key of its own, not part of `speed`: an older build drops it (it reads keys one by one) and keeps the speed. The
+	// page sends both cards' overrides together: a patch replaces the whole object, as it does `speed`.
+	"filesAtOnce?": type({ "transfers?": filesAtOnceOverrideSchema, "sync?": filesAtOnceOverrideSchema, "+": "reject" }),
 	"+": "reject"
 })
 
@@ -82,6 +94,24 @@ export function parsePrefs(data: string | null): DesktopPrefs {
 	}
 
 	return prefs
+}
+
+// The files-at-once cap of one client: its override, else its preset's own.
+function clientFilesAtOnce(prefs: DesktopPrefs, name: keyof DesktopSpeed): number {
+	return filesAtOnceOf(prefs.speed[name].preset, prefs.filesAtOnce?.[name])
+}
+
+// What the native host's clients run with, resolved: the host never sees an override.
+export function nativeSpeedOf(prefs: DesktopPrefs): NativeSpeed {
+	return {
+		speed: prefs.speed,
+		filesAtOnce: { sync: clientFilesAtOnce(prefs, "sync"), transfers: clientFilesAtOnce(prefs, "transfers") }
+	}
+}
+
+// The Transfers card's cap, which the Cloud Files helper and the Finder extension also run with.
+export function transfersFilesAtOnce(prefs: DesktopPrefs): number {
+	return clientFilesAtOnce(prefs, "transfers")
 }
 
 export interface PrefsStore {

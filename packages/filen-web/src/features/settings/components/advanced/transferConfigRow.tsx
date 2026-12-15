@@ -4,19 +4,19 @@ import { saveSetting } from "@/lib/saveSetting"
 import { useTransferPreferencesQuery } from "@/features/settings/queries/preferences"
 import {
 	buildJsClientConfig,
-	customConcurrencyOf,
 	rememberAppliedTransferConfig,
 	setTransferPreferences,
+	transferSettingsValueOf,
+	withTransferChange,
 	type TransferPreferences
 } from "@/features/settings/lib/transferConfig"
 import { forgetSwClientHandoff } from "@/features/drive/lib/saveDownload"
 import { sdkApi } from "@/lib/sdk/client"
-import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared"
-import { SettingsNumberRow, SettingsSelectRow } from "@/features/settings/components/settingRows"
-import { PRESET_LABEL_KEYS } from "@/features/settings/lib/presetLabels"
+import { TransferSettingsCard } from "@/features/settings/components/transfers/transferSettingsCard"
 
-// Advanced → transfer performance preset, or a custom chunk count in a row under it while Custom is chosen, applied at once (see transferConfig.ts); the wasm client has no
-// bandwidth limiter at all.
+// Advanced → Transfers: this page's own client (and the service worker's, at its next handoff), bound to the stored
+// preferences and applied at once (see transferConfig.ts): speed, files at once, the bandwidth limits and the custom
+// count of parallel pieces.
 function TransferConfigRow() {
 	const { t } = useTranslation("settings")
 	const query = useTransferPreferencesQuery()
@@ -32,47 +32,33 @@ function TransferConfigRow() {
 
 		const config = buildJsClientConfig(next)
 
-		rememberAppliedTransferConfig(config, next.preset)
-		forgetSwClientHandoff()
-
 		try {
 			await sdkApi.applyTransferConfig(config)
 		} catch {
 			toast.error(t("settingsAdvancedTransferApplyFailed"))
+
+			return
 		}
+
+		// Only a config the client runs is handed to the service worker's and thumbnail worker's clients.
+		rememberAppliedTransferConfig(config, next.preset)
+		forgetSwClientHandoff()
 	}
 
 	return (
-		<>
-			<SettingsSelectRow
-				label={t("settingsAdvancedTransferPreset")}
-				id="advanced-transfer-preset"
-				options={TRANSFER_PERFORMANCE_CHOICES.map(preset => ({ value: preset, label: t(PRESET_LABEL_KEYS[preset]) }))}
-				value={prefs?.preset}
-				disabled={query.isFetching}
-				onChange={preset => {
-					// The select only renders once prefs loaded.
-					if (prefs !== undefined) {
-						void apply({ ...prefs, preset })
-					}
-				}}
-			/>
-			{prefs?.preset === "custom" ? (
-				<SettingsNumberRow
-					label={t("settingsAdvancedTransferChunks")}
-					description={t("settingsAdvancedTransferChunksDescription")}
-					id="advanced-transfer-chunks"
-					helpId="transferChunks"
-					value={customConcurrencyOf(prefs)}
-					min={1}
-					max={DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX}
-					disabled={query.isFetching}
-					onChange={customConcurrency => {
-						void apply({ ...prefs, customConcurrency })
-					}}
-				/>
-			) : null}
-		</>
+		<TransferSettingsCard
+			value={prefs === undefined ? undefined : transferSettingsValueOf(prefs)}
+			idPrefix="advanced-transfer"
+			filesAtOnceHelpId="filesAtOnce"
+			piecesHelpId="transferChunks"
+			disabled={query.isFetching}
+			onChange={change => {
+				// The card's controls only render once prefs loaded.
+				if (prefs !== undefined) {
+					void apply(withTransferChange(prefs, change))
+				}
+			}}
+		/>
 	)
 }
 

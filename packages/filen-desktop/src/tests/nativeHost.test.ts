@@ -10,7 +10,7 @@ import { type HostPort, startHost } from "../native/index.ts"
 import { createOfflineEngine } from "../native/offline/engine.ts"
 import type { FromNative, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath } from "../shared/offlineLayout.ts"
-import { FakeTransferClient, fakeEngine, fakeSdk, sdkError, SPEED } from "./nativeFakes.ts"
+import { FakeTransferClient, fakeEngine, fakeSdk, sdkError, FILES_AT_ONCE, SPEED } from "./nativeFakes.ts"
 import { FakeOfflineClient, listingOf, napiDir, napiFile, offlineSdk, wasmDir, wasmFile, wasmRef } from "./offlineFakes.ts"
 
 // The host's message loop (native/index.ts) on an injected port: its addon, client and engine are controlled here.
@@ -53,6 +53,7 @@ function init(overrides: Record<string, unknown> = {}) {
 		holdRemotes: [],
 		macAddonPath: null,
 		speed: SPEED,
+		filesAtOnce: FILES_AT_ONCE,
 		offlineDir: offlineDir,
 		openCopiesDir: path.resolve("open-copies"),
 		...overrides
@@ -117,7 +118,8 @@ function withSetters<T extends object>(client: T) {
 		setConcurrency: vi.fn(() => Promise.resolve()),
 		setRequestRateLimit: vi.fn(() => Promise.resolve()),
 		setFileIoMemoryBudget: vi.fn(() => Promise.resolve()),
-		setBandwidthLimits: vi.fn(() => Promise.resolve())
+		setBandwidthLimits: vi.fn(() => Promise.resolve()),
+		setMaxConcurrentFiles: vi.fn(() => Promise.resolve())
 	})
 }
 
@@ -200,11 +202,15 @@ describe("native host", () => {
 		host.send(init())
 		host.send({
 			t: "speed",
-			speed: { ...SPEED, transfers: { preset: "maximum", customConcurrency: 48, uploadKbps: 8, downloadKbps: 2000 } }
+			speed: { ...SPEED, transfers: { preset: "maximum", customConcurrency: 48, uploadKbps: 8, downloadKbps: 2000 } },
+			filesAtOnce: { ...FILES_AT_ONCE, transfers: 0 }
 		})
 		await vi.waitFor(() => {
 			expect(transfers.setBandwidthLimits).toHaveBeenCalled()
 		})
+
+		expect(transfers.setMaxConcurrentFiles).toHaveBeenCalledWith(0)
+		expect(sync.setMaxConcurrentFiles).not.toHaveBeenCalled()
 
 		expect(transfers.setConcurrency).toHaveBeenCalledWith(160)
 		expect(transfers.setRequestRateLimit).toHaveBeenCalledWith(640)
@@ -217,8 +223,12 @@ describe("native host", () => {
 	it("ignores a speed change before init, and drops a malformed one", () => {
 		const host = setup()
 
-		host.send({ t: "speed", speed: SPEED })
-		host.send({ t: "speed", speed: { ...SPEED, sync: { preset: "turbo", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 } } })
+		host.send({ t: "speed", speed: SPEED, filesAtOnce: FILES_AT_ONCE })
+		host.send({
+			t: "speed",
+			speed: { ...SPEED, sync: { preset: "turbo", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 } },
+			filesAtOnce: FILES_AT_ONCE
+		})
 
 		expect(host.posts).toEqual([])
 		expect(logged).toEqual(["rejected a malformed message"])

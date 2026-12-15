@@ -15,6 +15,7 @@ import { defaultUploadDeps, invalidateUploadedDirectorySizes, landUpload, newUpl
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { errorDtoOf, rowOf, uploadParentOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { logNativeTransferFailure } from "@/features/transfers/lib/diagnostics"
+import { hostTurnsChanged } from "@/features/desktop/lib/fileTurns"
 import {
 	NATIVE_FAILURE_TOAST_ID,
 	markAutoRestartedNative,
@@ -363,6 +364,9 @@ export function applyNativeEvent(event: DesktopTransferEvent): void {
 			break
 		case "settled":
 			applySettled(event)
+			break
+		case "turns":
+			hostTurnsChanged(event.hostDown)
 			break
 	}
 }

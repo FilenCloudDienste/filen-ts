@@ -172,7 +172,10 @@ export const TRANSFERS_CALLS = [
 	"setPaused",
 	"reveal",
 	"open",
-	"chooseDownloadDirectory"
+	"chooseDownloadDirectory",
+	"takeTurn",
+	"releaseTurn",
+	"pauseTurn"
 ] as const satisfies readonly (keyof DesktopTransfers)[]
 
 export type TransfersCall = (typeof TRANSFERS_CALLS)[number]

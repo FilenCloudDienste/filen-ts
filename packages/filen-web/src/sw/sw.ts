@@ -363,8 +363,9 @@ function releaseClient(client: SwClient): void {
 	}
 }
 
-// `config` is the page's transfer preset (concurrency, memory budget, request rate); a page from before it
-// was sent leaves the SDK's defaults.
+// `config` is the page's transfer config (concurrency, memory budget, request rate, files at once, bandwidth limits;
+// single-file downloads run interactive inside the SDK, zips take the download limit); a page from before it was sent
+// leaves the SDK's defaults.
 async function adoptSwClient(blob: SwStringifiedClient, config: SwClientConfig | undefined): Promise<void> {
 	const epoch = logoutEpoch
 

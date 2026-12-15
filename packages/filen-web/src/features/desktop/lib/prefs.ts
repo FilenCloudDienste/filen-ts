@@ -2,6 +2,7 @@ import { create } from "zustand"
 import type { DesktopPrefs, DesktopPrefsPatch } from "@filen/shared/desktop"
 import { desktopBridge } from "@/lib/desktop"
 import { log } from "@/lib/log"
+import { reconcileDesktopBootFallback } from "@/features/desktop/lib/transferPrefs"
 
 // This page's mirror of the desktop shell's prefs (kept by main in userData). null until read, and always in a
 // browser. Only this page changes them, itself or through main's download directory dialog (chooseDownloadDirectory
@@ -20,6 +21,7 @@ export function loadDesktopPrefs(): Promise<void> {
 	loading ??= bridge.prefs.get().then(
 		prefs => {
 			useDesktopPrefs.setState({ prefs })
+			reconcileDesktopBootFallback(prefs)
 		},
 		(error: unknown) => {
 			loading = null

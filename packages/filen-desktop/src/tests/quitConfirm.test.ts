@@ -299,6 +299,7 @@ describe("stopBeforeQuit", () => {
 			onEvent: () => undefined,
 			log: { info: () => undefined, warn: () => undefined },
 			now: () => Date.now(),
+			maxConcurrentFiles: () => 3,
 			networkOnline: () => true,
 			runningChanged: () => undefined
 		})

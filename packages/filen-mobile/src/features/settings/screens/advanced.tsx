@@ -10,9 +10,14 @@ import {
 	formatBytes,
 	TRANSFER_PERFORMANCE_PRESETS,
 	MOBILE_CUSTOM_CONCURRENCY_MAX,
+	FILES_AT_ONCE_OVERRIDES,
 	mobileTransferValues,
+	filesAtOnceOf,
+	normalizeFilesAtOnce,
+	transferLimitOptions,
 	type TransferPerformancePreset,
-	type TransferPerformanceChoice
+	type TransferPerformanceChoice,
+	type FilesAtOnceOverride
 } from "@filen/shared"
 import SettingsHeader from "@/components/ui/settingsHeader"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
@@ -48,15 +53,17 @@ import logger from "@/lib/logger"
 import auth from "@/lib/auth"
 import { actionSheet } from "@/providers/actionSheet.provider"
 import {
-	TRANSFER_BANDWIDTH_PRESETS_KBPS,
-	kbpsToMbLabel,
+	transferLimitLabel,
+	storedLimitToKbps,
+	kbpsToStoredLimit,
 	normalizeTransferChoice,
 	normalizeCustomConcurrency,
 	parseCustomConcurrency,
 	useTransferPerformanceChoice,
 	useCustomConcurrency,
 	useUploadLimitKbps,
-	useDownloadLimitKbps
+	useDownloadLimitKbps,
+	useFilesAtOnce
 } from "@/features/settings/transferConfig"
 import { PIP_ENABLED_SECURE_STORE_KEY, DEFAULT_PIP_ENABLED, HAPTICS_ENABLED_SECURE_STORE_KEY, DEFAULT_HAPTICS_ENABLED } from "@/constants"
 
@@ -197,6 +204,9 @@ function Advanced() {
 	const [uploadLimitKbps, setUploadLimitKbps] = useUploadLimitKbps()
 	const [downloadLimitKbps, setDownloadLimitKbps] = useDownloadLimitKbps()
 
+	const [filesAtOnceRaw, setFilesAtOnce] = useFilesAtOnce()
+	const filesAtOnce = normalizeFilesAtOnce(filesAtOnceRaw)
+
 	const presetLabels: Record<TransferPerformancePreset, string> = {
 		slowConnection: t("transfer_preset_slow_connection"),
 		batterySaver: t("transfer_preset_battery_saver"),
@@ -205,13 +215,26 @@ function Advanced() {
 		maximum: t("transfer_preset_maximum")
 	}
 
-	const choiceLabel = (choice: TransferPerformanceChoice): string =>
-		choice === "custom" ? t("transfer_preset_custom_value", { value: customConcurrency }) : presetLabels[choice]
+	const speedDescriptions: Record<TransferPerformanceChoice, string> = {
+		slowConnection: t("transfer_speed_description_slow_connection"),
+		batterySaver: t("transfer_speed_description_battery_saver"),
+		balanced: t("transfer_speed_description_balanced"),
+		performance: t("transfer_speed_description_performance"),
+		maximum: t("transfer_speed_description_maximum"),
+		custom: t("transfer_speed_description_custom")
+	}
+
+	const autoFilesAtOnce = filesAtOnceOf(transferChoice, undefined)
+	const autoFilesAtOnceLabel =
+		autoFilesAtOnce === 0 ? t("transfer_files_at_once_auto_no_limit") : t("transfer_files_at_once_auto", { value: autoFilesAtOnce })
+
+	const filesAtOnceLabel = (override: FilesAtOnceOverride | undefined): string =>
+		override === undefined ? autoFilesAtOnceLabel : String(override)
 
 	const applyTransferChoice = (choice: TransferPerformanceChoice, custom: number): void => {
 		setTransferChoice(choice)
 
-		void auth.applyTransferPerformance(choice, custom)
+		void auth.applyTransferPerformance(choice, custom, filesAtOnce)
 	}
 
 	const promptCustomConcurrency = async (): Promise<void> => {
@@ -253,22 +276,86 @@ function Advanced() {
 		applyTransferChoice("custom", value)
 	}
 
-	const bandwidthLabel = (kbps: number | null): string => (kbps === null ? t("transfer_limit_unlimited") : kbpsToMbLabel(kbps))
+	const currentLabel = (label: string, isCurrent: boolean): string => (isCurrent ? `${label} (${t("current")})` : label)
 
+	const bandwidthLabel = (stored: number | null): string => transferLimitLabel(stored, t("transfer_limit_unlimited"))
+
+	// A stored limit off the list stays offered (and is never rewritten) until another is picked.
 	const showBandwidthPicker = (current: number | null, apply: (next: number | null) => void): void => {
-		const options: (number | null)[] = [null, ...TRANSFER_BANDWIDTH_PRESETS_KBPS]
-
 		actionSheet.show({
-			buttons: options.map(value => ({
-				title: value === current ? `${bandwidthLabel(value)} (${t("current")})` : bandwidthLabel(value),
+			buttons: transferLimitOptions(storedLimitToKbps(current)).map(kbps => {
+				const value = kbpsToStoredLimit(kbps)
+
+				return {
+					title: currentLabel(bandwidthLabel(value), value === current),
+					onPress: () => {
+						if (value === current) {
+							return
+						}
+
+						apply(value)
+					}
+				}
+			})
+		})
+	}
+
+	const showSpeedPicker = (): void => {
+		// Custom is shown on the row but never offered: it is set through Parallel pieces per file.
+		actionSheet.show({
+			buttons: TRANSFER_PERFORMANCE_PRESETS.map(preset => ({
+				title: currentLabel(presetLabels[preset], preset === transferChoice),
 				onPress: () => {
-					if (value === current) {
+					if (preset === transferChoice) {
 						return
 					}
 
-					apply(value)
+					applyTransferChoice(preset, customConcurrency)
 				}
 			}))
+		})
+	}
+
+	const showFilesAtOncePicker = (): void => {
+		const options: (FilesAtOnceOverride | undefined)[] = [undefined, ...FILES_AT_ONCE_OVERRIDES]
+
+		actionSheet.show({
+			buttons: options.map(option => ({
+				title: currentLabel(filesAtOnceLabel(option), option === filesAtOnce),
+				onPress: () => {
+					if (option === filesAtOnce) {
+						return
+					}
+
+					setFilesAtOnce(option ?? null)
+
+					void auth.applyFilesAtOnce(transferChoice, option)
+				}
+			}))
+		})
+	}
+
+	const showPiecesPicker = (): void => {
+		actionSheet.show({
+			buttons: [
+				{
+					title: currentLabel(t("transfer_pieces_automatic"), transferChoice !== "custom"),
+					onPress: () => {
+						// Automatic goes back to Balanced; the custom count stays stored for the next Custom.
+						if (transferChoice !== "custom") {
+							return
+						}
+
+						applyTransferChoice("balanced", customConcurrency)
+					}
+				},
+				{
+					title: transferChoice === "custom" ? currentLabel(String(customConcurrency), true) : t("transfer_preset_custom"),
+					onPress: () => {
+						void promptCustomConcurrency()
+					}
+				}
+			]
 		})
 	}
 
@@ -447,6 +534,26 @@ function Advanced() {
 					<Group
 						buttons={[
 							{
+								icon: "speedometer-outline",
+								title: t("transfer_performance"),
+								subTitle: speedDescriptions[transferChoice],
+								rightItem: {
+									type: "text",
+									value: transferChoice === "custom" ? t("transfer_speed_custom") : presetLabels[transferChoice]
+								},
+								onPress: showSpeedPicker
+							},
+							{
+								icon: "documents-outline",
+								title: t("transfer_files_at_once"),
+								subTitle: t("transfer_files_at_once_description"),
+								rightItem: {
+									type: "text",
+									value: filesAtOnceLabel(filesAtOnce)
+								},
+								onPress: showFilesAtOncePicker
+							},
+							{
 								icon: "cloud-upload-outline",
 								title: t("upload_limit"),
 								subTitle: t("upload_limit_description"),
@@ -479,41 +586,14 @@ function Advanced() {
 								}
 							},
 							{
-								icon: "speedometer-outline",
-								title: t("transfer_performance"),
-								subTitle: t("transfer_performance_description"),
+								icon: "layers-outline",
+								title: t("transfer_pieces_per_file"),
+								subTitle: t("transfer_pieces_per_file_description"),
 								rightItem: {
 									type: "text",
-									value: choiceLabel(transferChoice)
+									value: transferChoice === "custom" ? String(customConcurrency) : t("transfer_pieces_automatic")
 								},
-								onPress: () => {
-									actionSheet.show({
-										buttons: [
-											...TRANSFER_PERFORMANCE_PRESETS.map(preset => ({
-												title:
-													preset === transferChoice
-														? `${presetLabels[preset]} (${t("current")})`
-														: presetLabels[preset],
-												onPress: () => {
-													if (preset === transferChoice) {
-														return
-													}
-
-													applyTransferChoice(preset, customConcurrency)
-												}
-											})),
-											{
-												title:
-													transferChoice === "custom"
-														? `${choiceLabel("custom")} (${t("current")})`
-														: t("transfer_preset_custom"),
-												onPress: () => {
-													void promptCustomConcurrency()
-												}
-											}
-										]
-									})
-								}
+								onPress: showPiecesPicker
 							}
 						]}
 					/>

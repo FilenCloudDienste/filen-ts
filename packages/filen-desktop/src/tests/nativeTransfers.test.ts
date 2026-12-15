@@ -39,6 +39,7 @@ import {
 	REMOTE_ROOT,
 	sdkError,
 	sdkErrorValue,
+	FILES_AT_ONCE,
 	SPEED,
 	wasmDir,
 	wasmFile
@@ -251,9 +252,21 @@ describe("transfer registry", () => {
 
 		const future = futureOf(client.last("downloadFileToPath"))
 
-		expect(Object.keys(future).sort()).toEqual(["abortSignal", "pauseSignal"])
+		expect(Object.keys(future).sort()).toEqual(["abortSignal", "interactive", "pauseSignal"])
 		expect(future.abortSignal).toBeInstanceOf(FakeManagedAbortSignal)
 		expect(future.pauseSignal).toBeInstanceOf(FakePauseSignal)
+	})
+
+	it("marks only an interactive downloadFile's managedFuture interactive", async () => {
+		const open = setup()
+		const page = setup()
+
+		open.registry.start([{ ...downloadFile(), interactive: true }])
+		page.registry.start([downloadFile()])
+		await flush()
+
+		expect(futureOf(open.client.last("downloadFileToPath")).interactive).toBe(true)
+		expect(futureOf(page.client.last("downloadFileToPath")).interactive).toBeUndefined()
 	})
 
 	it("cancel aborts the controller and settles cancelled", async () => {
@@ -1697,6 +1710,7 @@ describe("native host", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
+			filesAtOnce: FILES_AT_ONCE,
 			offlineDir,
 			openCopiesDir: path.join(offlineDir, "open-copies")
 		})

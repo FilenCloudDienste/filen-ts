@@ -1,13 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { type } from "arktype"
-import {
-	DESKTOP_SPEED_KBPS_MAX,
-	type DesktopMountsError,
-	type DesktopMountsStats,
-	type DesktopTransferError,
-	type DesktopVfsTuning
-} from "@filen/shared/desktop"
-import { SPEED } from "./nativeFakes.ts"
+import { type DesktopMountsError, type DesktopMountsStats, type DesktopTransferError, type DesktopVfsTuning } from "@filen/shared/desktop"
+import { TRANSFER_KBPS_MAX } from "@filen/shared/transferPresets"
+import { FILES_AT_ONCE, SPEED } from "./nativeFakes.ts"
 import {
 	fromNativeSchema,
 	isOfflineOp,
@@ -127,6 +122,9 @@ const TRANSFER_ARGS = {
 	transfersPause: { ids: [TRANSFER_ID], paused: true },
 	transfersListTree: { listingId: LISTING_ID, items: [{ ref: DIR_REF, name: "d" }], maxEntries: 2000 },
 	transfersReleaseTree: { listingId: LISTING_ID },
+	transfersTakeTurn: { id: TRANSFER_ID, paused: false },
+	transfersReleaseTurns: { ids: [TRANSFER_ID] },
+	transfersPauseTurn: { id: TRANSFER_ID, paused: true },
 	transfersOpenResolve: { stableUuid: LISTING_ID, openedUuid: TRANSFER_ID },
 	transfersFreeName: { parent: DIR_REF, name: "a.txt", style: "editedCopy" }
 }
@@ -200,6 +198,7 @@ describe("toNativeSchema", () => {
 				holdRemotes: [UUID],
 				macAddonPath: "/app/native/filen-mac.node",
 				speed: SPEED,
+				filesAtOnce: FILES_AT_ONCE,
 				offlineDir: "/data/offline/1",
 				openCopiesDir: "/data/open-copies"
 			})
@@ -214,6 +213,7 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: null,
 				speed: SPEED,
+				filesAtOnce: FILES_AT_ONCE,
 				offlineDir: "/data/offline/1",
 				openCopiesDir: "/data/open-copies"
 			})
@@ -227,7 +227,7 @@ describe("toNativeSchema", () => {
 		expect(accepts(toNativeSchema, { t: "network" })).toBe(false)
 		expect(accepts(toNativeSchema, { t: "network", online: "false" })).toBe(false)
 		expect(accepts(toNativeSchema, { t: "network", online: true, extra: 1 })).toBe(false)
-		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED })).toBe(true)
+		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED, filesAtOnce: FILES_AT_ONCE })).toBe(true)
 
 		for (const op of Object.keys(NATIVE_OPS) as NativeOp[]) {
 			expect(accepts(toNativeSchema, call(op, ARGS[op])), op).toBe(true)
@@ -266,6 +266,7 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: null,
 				speed: SPEED,
+				filesAtOnce: FILES_AT_ONCE,
 				offlineDir: "/data/offline/1",
 				openCopiesDir: "/data/open-copies"
 			})
@@ -280,6 +281,7 @@ describe("toNativeSchema", () => {
 				holdRemotes: ["/x"],
 				macAddonPath: null,
 				speed: SPEED,
+				filesAtOnce: FILES_AT_ONCE,
 				offlineDir: "/data/offline/1",
 				openCopiesDir: "/data/open-copies"
 			})
@@ -298,6 +300,7 @@ describe("toNativeSchema", () => {
 				holdRemotes: [],
 				macAddonPath: "",
 				speed: SPEED,
+				filesAtOnce: FILES_AT_ONCE,
 				offlineDir: "/data/offline/1",
 				openCopiesDir: "/data/open-copies"
 			})
@@ -306,10 +309,10 @@ describe("toNativeSchema", () => {
 
 	it("speed takes an offered preset and whole KB/s from 0 to the maximum, both clients, nothing else", () => {
 		const speed = (sync: unknown, transfers: unknown = SPEED.transfers) =>
-			accepts(toNativeSchema, { t: "speed", speed: { sync, transfers } })
+			accepts(toNativeSchema, { t: "speed", speed: { sync, transfers }, filesAtOnce: FILES_AT_ONCE })
 		const client = (overrides: Record<string, unknown>) => ({ ...SPEED.sync, ...overrides })
 
-		expect(speed(client({ preset: "maximum", customConcurrency: 48, uploadKbps: DESKTOP_SPEED_KBPS_MAX, downloadKbps: 1 }))).toBe(true)
+		expect(speed(client({ preset: "maximum", customConcurrency: 48, uploadKbps: TRANSFER_KBPS_MAX, downloadKbps: 1 }))).toBe(true)
 		expect(speed(client({ preset: "turbo" }))).toBe(false)
 		expect(speed(client({ preset: "custom", customConcurrency: 1 }))).toBe(true)
 		expect(speed(client({ customConcurrency: 0 }))).toBe(false)
@@ -317,12 +320,12 @@ describe("toNativeSchema", () => {
 		expect(speed(client({ customConcurrency: 2.5 }))).toBe(false)
 		expect(speed(client({ uploadKbps: -1 }))).toBe(false)
 		expect(speed(client({ uploadKbps: 1.5 }))).toBe(false)
-		expect(speed(client({ downloadKbps: DESKTOP_SPEED_KBPS_MAX + 1 }))).toBe(false)
+		expect(speed(client({ downloadKbps: TRANSFER_KBPS_MAX + 1 }))).toBe(false)
 		expect(speed(client({ downloadKbps: "0" }))).toBe(false)
 		expect(speed(client({ extra: 1 }))).toBe(false)
-		expect(accepts(toNativeSchema, { t: "speed", speed: { sync: SPEED.sync } })).toBe(false)
-		expect(accepts(toNativeSchema, { t: "speed", speed: { ...SPEED, mounts: SPEED.sync } })).toBe(false)
-		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED, extra: 1 })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "speed", speed: { sync: SPEED.sync }, filesAtOnce: FILES_AT_ONCE })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "speed", speed: { ...SPEED, mounts: SPEED.sync }, filesAtOnce: FILES_AT_ONCE })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED, filesAtOnce: FILES_AT_ONCE, extra: 1 })).toBe(false)
 
 		const { speed: _omitted, ...withoutSpeed } = {
 			t: "init",
@@ -333,11 +336,42 @@ describe("toNativeSchema", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
+			filesAtOnce: FILES_AT_ONCE,
 			offlineDir: "/data/offline/1",
 			openCopiesDir: "/data/open-copies"
 		}
 
 		expect(accepts(toNativeSchema, withoutSpeed)).toBe(false)
+	})
+
+	it("speed and init carry both clients' resolved files-at-once caps, whole numbers from 0 to 2^32 - 1", () => {
+		const speed = (filesAtOnce: unknown) => accepts(toNativeSchema, { t: "speed", speed: SPEED, filesAtOnce })
+		const init = {
+			t: "init",
+			addonPath: "/a",
+			dir: "/d",
+			session: "{}",
+			logLevel: "Info",
+			holdRemotes: [],
+			macAddonPath: null,
+			speed: SPEED,
+			filesAtOnce: FILES_AT_ONCE,
+			offlineDir: "/data/offline/1",
+			openCopiesDir: "/data/open-copies"
+		}
+		const { filesAtOnce: _omitted, ...withoutFilesAtOnce } = init
+
+		expect(speed({ sync: 0, transfers: 10 })).toBe(true)
+		expect(speed({ sync: 0xffff_ffff, transfers: 1 })).toBe(true)
+		expect(speed({ sync: 2 ** 32, transfers: 1 })).toBe(false)
+		expect(speed({ sync: -1, transfers: 1 })).toBe(false)
+		expect(speed({ sync: 1.5, transfers: 1 })).toBe(false)
+		expect(speed({ sync: 3 })).toBe(false)
+		expect(speed({ ...FILES_AT_ONCE, mounts: 3 })).toBe(false)
+		expect(accepts(toNativeSchema, { t: "speed", speed: SPEED })).toBe(false)
+		expect(accepts(toNativeSchema, init)).toBe(true)
+		expect(accepts(toNativeSchema, withoutFilesAtOnce)).toBe(false)
+		expect(accepts(toNativeSchema, { ...init, filesAtOnce: { sync: "3", transfers: 3 } })).toBe(false)
 	})
 
 	it("init requires the offline and open-copies directories", () => {
@@ -350,6 +384,7 @@ describe("toNativeSchema", () => {
 			holdRemotes: [],
 			macAddonPath: null,
 			speed: SPEED,
+			filesAtOnce: FILES_AT_ONCE,
 			offlineDir: "/data/offline/1",
 			openCopiesDir: "/data/open-copies"
 		}
@@ -663,6 +698,19 @@ describe("transfers", () => {
 
 		expect(spec("downloadDirectory", { offline: true })).toBe(false)
 		expect(spec("downloadListed", { offline: true })).toBe(false)
+	})
+
+	it("only downloadFile takes interactive: true, and nothing else there", () => {
+		expect(spec("downloadFile", { interactive: true })).toBe(true)
+		expect(spec("downloadFile", { interactive: true, offline: true })).toBe(true)
+
+		for (const interactive of [false, "true", 1, null]) {
+			expect(spec("downloadFile", { interactive }), String(interactive)).toBe(false)
+		}
+
+		for (const t of ["downloadDirectory", "downloadListed", "downloadStored", "uploadFile"] as const) {
+			expect(spec(t, { interactive: true }), t).toBe(false)
+		}
 	})
 
 	it("rejects a relative path, a NUL in a path, an unknown key, a non-uuid id", () => {

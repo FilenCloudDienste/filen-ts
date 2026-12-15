@@ -214,6 +214,7 @@ import { noteFoundDir, resolveParentDir as resolveParentDirFrom } from "@/worker
 import { VideoIndexEngine, type IndexRootConfig } from "@/workers/videoIndex/engine"
 import { opfsCatalogStore, opfsSnapshotStore } from "@/workers/videoIndex/snapshotStore"
 import { dirName } from "@/workers/videoIndex/rootIndex.logic"
+import { type FileTurnBroker, forwardTurnPause, setFileTurnBroker, takeFileTurn } from "@/workers/fileTurns"
 import type {
 	TitleArtCandidates,
 	VideoCorrectionTarget,
@@ -711,13 +712,16 @@ function linkThumbSweeper(tab: string): StoreCapSweeper {
 	return sweeper
 }
 
-// One range of a file's decrypted bytes, read through `c`.
+// One range of a file's decrypted bytes, read through `c`. `interactive`: a read someone waits on (a preview, a
+// stream, a probe, a thumbnail), which takes no file place and is never paced; false for an export, which queues
+// and is paced like any download.
 type FileRangeRead = (
 	c: Pick<Client, "downloadFileToWriter">,
 	file: AnyFile,
 	start: number,
 	end: number,
 	signal: AbortSignal,
+	interactive: boolean,
 	progress?: PreviewProgress
 ) => Promise<Uint8Array>
 
@@ -731,6 +735,7 @@ async function readFileRange(
 	start: number,
 	end: number,
 	signal: AbortSignal,
+	interactive: boolean,
 	progress?: PreviewProgress
 ): Promise<Uint8Array> {
 	if (isOfflineReadable(file.uuid)) {
@@ -773,7 +778,7 @@ async function readFileRange(
 		}
 	}
 
-	return await readRemoteRange(c, file, start, end, signal, progress)
+	return await readRemoteRange(c, file, start, end, signal, interactive, progress)
 }
 
 // One range of a file's decrypted bytes, written straight into a buffer of the known size. `progress`
@@ -784,6 +789,7 @@ async function readRemoteRange(
 	start: number,
 	end: number,
 	signal: AbortSignal,
+	interactive: boolean,
 	progress?: PreviewProgress
 ): Promise<Uint8Array> {
 	const out = new Uint8Array(end - start)
@@ -808,7 +814,7 @@ async function readRemoteRange(
 		writer,
 		start: BigInt(start),
 		end: BigInt(end),
-		managedFuture: { abortSignal: signal }
+		managedFuture: { abortSignal: signal, interactive }
 	})
 
 	return offset === out.length ? out : out.subarray(0, offset)
@@ -824,7 +830,7 @@ function probeWith(
 	tier: ProbeTier,
 	previewToken: string
 ): Promise<VideoProbe | null> {
-	return probeRead(Number(file.size), (start, end, signal) => read(c, file, start, end, signal), tier, previewToken)
+	return probeRead(Number(file.size), (start, end, signal) => read(c, file, start, end, signal, true), tier, previewToken)
 }
 
 // probeWith over any `size`-byte source's range reads.
@@ -891,7 +897,8 @@ function exposeTrackedRangePort(port: MessagePort, read: AbortableReadRange, lif
 
 function fileReadClient(read: FileRangeRead, c: () => Pick<Client, "downloadFileToWriter">, release?: () => void): FileReadClient {
 	return {
-		readRange: (file, start, end, signal) => read(c(), file, start, end, signal),
+		// The range port, editors' sources and streams: all interactive.
+		readRange: (file, start, end, signal) => read(c(), file, start, end, signal, true),
 		release: () => {
 			release?.()
 		}
@@ -1983,10 +1990,14 @@ const api = {
 	// same as downloadFileToWriter's own.
 	// A file of a directory upload's run (`runId`) shares the run's stop and pause (openTransferRun), so the
 	// run's row stops or pauses every file of it at once, the ones not started yet included.
+	// In the desktop app each file takes its turn among the host's files at once first (workers/fileTurns.ts), once
+	// its parent is resolved, and gives it back when the upload settles.
 	async uploadFile(parentUuid: string | null, transferId: string, file: BrowserFile, runId?: string): Promise<File> {
 		const c = requireClient()
 		const upload = async (managedFuture: ManagedFuture): Promise<File> => {
 			const parent = await resolveNormalDirParent(c, parentUuid)
+			const turn = takeFileTurn(runId ?? transferId, managedFuture)
+			const releaseTurn = turn === null ? null : await turn
 			const progress = progressTo(transferId)
 
 			try {
@@ -2004,6 +2015,8 @@ const api = {
 					managedFuture
 				})
 			} finally {
+				releaseTurn?.()
+
 				// A run file's settle counts its last bytes itself (settleRunFile), so it costs the page no
 				// post of its own; any other upload's last count lands before it returns.
 				if (runId === undefined) {
@@ -2062,13 +2075,15 @@ const api = {
 	// writer knows it up front; the rest as uploadFileBytes's.
 	// `options.transferId` makes it a transfer row, as uploadFile: its byte progress goes through the page's progress
 	// sink, and cancelTransfer/pauseTransfer/resumeTransfer reach it (a paused upload stops pulling; the writer waits
-	// for requests, its heartbeat keeping the port open).
+	// for requests, its heartbeat keeping the port open). `options.fileTurn` (with a transferId; a video export's): in the
+	// desktop app the upload first takes its turn among the host's files at once, as uploadFile; an editor's save,
+	// which the user waits on, takes none.
 	async uploadFileFromPort(
 		parentUuid: string | null,
 		name: string,
 		mime: string,
 		port: MessagePort,
-		options?: UploadOptions & { size?: number; transferId?: string }
+		options?: UploadOptions & { size?: number; transferId?: string; fileTurn?: boolean }
 	): Promise<File> {
 		const reader = savePortReader(port)
 		const control = uploadControl(options)
@@ -2112,13 +2127,18 @@ const api = {
 
 							cancelled = () => control.aborted() || transferSignal?.aborted === true
 
+							const future = {
+								...managedFuture,
+								abortSignal:
+									transferSignal === undefined ? control.signal : AbortSignal.any([control.signal, transferSignal])
+							}
+							const turn = options?.fileTurn === true ? takeFileTurn(transferId, future) : null
+							const releaseTurn = turn === null ? null : await turn
+
 							try {
-								return await upload({
-									...managedFuture,
-									abortSignal:
-										transferSignal === undefined ? control.signal : AbortSignal.any([control.signal, transferSignal])
-								})
+								return await upload(future)
 							} finally {
+								releaseTurn?.()
 								await postProgress()
 							}
 						})
@@ -2202,7 +2222,9 @@ const api = {
 						close: end,
 						abort: reason => forward.abort(reason)
 					}),
-					managedFuture: { abortSignal: control.signal }
+					// Interactive, so it takes no file place: at a files-at-once cap the upload it feeds could otherwise
+					// wait on a place this download holds.
+					managedFuture: { abortSignal: control.signal, interactive: true }
 				})
 				.then(end)
 
@@ -2319,9 +2341,11 @@ const api = {
 	},
 	pauseTransfer(id: string): void {
 		transferControls.get(id)?.pause.pause()
+		forwardTurnPause(id, true)
 	},
 	resumeTransfer(id: string): void {
 		transferControls.get(id)?.pause.resume()
+		forwardTurnPause(id, false)
 	},
 	// ── Copy ─────────────────────────────────────────────────────────────────
 	// The SDK owns the whole job (scan, concurrency, retries, share/link propagation) and resolves with
@@ -2608,15 +2632,16 @@ const api = {
 	// whose whole-file Vec would permanently grow the SDK's shared wasm heap (capped at 1 GiB) by the
 	// file size; the buffer crosses back to the caller via Comlink.transfer (never structured-cloned). Previews are ephemeral reads, not transfers — no
 	// transfers-store row — so this gets its own previewAborts registry rather than reusing
-	// transferControls (no pause concept for a one-shot buffered fetch either).
-	async downloadFileBytes(file: AnyFile, previewToken: string): Promise<Uint8Array> {
+	// transferControls (no pause concept for a one-shot buffered fetch either). `interactive`: true for a read the
+	// user waits on (a preview, a thumbnail, app data), false for an export (Download as), which queues like a download.
+	async downloadFileBytes(file: AnyFile, previewToken: string, interactive: boolean): Promise<Uint8Array> {
 		const c = requireClient()
 		const controller = new AbortController()
 		const progress: PreviewProgress = { received: 0, total: Number(file.size) }
 		registerPreviewAbort(previewToken, controller)
 		previewProgress.set(previewToken, progress)
 		try {
-			const bytes = await readFileRange(c, file, 0, progress.total, controller.signal, progress)
+			const bytes = await readFileRange(c, file, 0, progress.total, controller.signal, interactive, progress)
 			return Comlink.transfer(bytes, [bytes.buffer])
 		} finally {
 			previewAborts.delete(previewToken)
@@ -2630,7 +2655,7 @@ const api = {
 		const controller = new AbortController()
 		registerPreviewAbort(previewToken, controller)
 		try {
-			const bytes = await readFileRange(c, file, start, end, controller.signal)
+			const bytes = await readFileRange(c, file, start, end, controller.signal, true)
 			return Comlink.transfer(bytes, [bytes.buffer])
 		} finally {
 			if (previewAborts.get(previewToken) === controller) {
@@ -2957,15 +2982,15 @@ const api = {
 	// Whole-buffer fetch for the unauth preview overlay's documents and images — the anon mirror of
 	// downloadFileBytes above, same previewAborts registry keyed by the same token so
 	// cancelPreviewDownload reaches it unchanged. Video and audio never come here: they stream through
-	// openLinkedRangePortAnon (the service worker's route or MediaSource).
-	async downloadLinkedFileBytesAnon(file: AnyFile, previewToken: string): Promise<Uint8Array> {
+	// openLinkedRangePortAnon (the service worker's route or MediaSource). `interactive` as downloadFileBytes's.
+	async downloadLinkedFileBytesAnon(file: AnyFile, previewToken: string, interactive: boolean): Promise<Uint8Array> {
 		return withLinkedUnauth(async unauth => {
 			const controller = new AbortController()
 			const progress: PreviewProgress = { received: 0, total: Number(file.size) }
 			registerPreviewAbort(previewToken, controller)
 			previewProgress.set(previewToken, progress)
 			try {
-				const bytes = await readRemoteRange(unauth, file, 0, progress.total, controller.signal, progress)
+				const bytes = await readRemoteRange(unauth, file, 0, progress.total, controller.signal, interactive, progress)
 				return Comlink.transfer(bytes, [bytes.buffer])
 			} finally {
 				previewAborts.delete(previewToken)
@@ -2979,7 +3004,7 @@ const api = {
 			const controller = new AbortController()
 			registerPreviewAbort(previewToken, controller)
 			try {
-				const bytes = await readRemoteRange(unauth, file, start, end, controller.signal)
+				const bytes = await readRemoteRange(unauth, file, start, end, controller.signal, true)
 				return Comlink.transfer(bytes, [bytes.buffer])
 			} finally {
 				if (previewAborts.get(previewToken) === controller) {
@@ -3460,7 +3485,7 @@ const api = {
 		const c = requireClient()
 
 		return runAudioMetadata(uuid, previewToken, options.skipCover === true, makeThumbnail, deps =>
-			parseAudioMetadata(Number(file.size), mime, (start, end) => readFileRange(c, file, start, end, deps.signal), deps)
+			parseAudioMetadata(Number(file.size), mime, (start, end) => readFileRange(c, file, start, end, deps.signal, true), deps)
 		)
 	},
 	// ── Video probe ──────────────────────────────────────────────────────────
@@ -3941,6 +3966,11 @@ const api = {
 		}
 	},
 	// Registered once by lib/sdk/client.ts before any client exists; attaches to a live client too.
+	// Desktop app only: the host's files-at-once turns for uploadFile (workers/fileTurns.ts), registered by
+	// lib/sdk/client.ts before any upload.
+	setFileTurnBroker(broker: FileTurnBroker): void {
+		setFileTurnBroker(broker)
+	},
 	setLockSink(sink: (event: LockEvent) => void): void {
 		lockSink = sink
 		if (client !== null) {
@@ -3977,9 +4007,9 @@ const api = {
 	setClientConfig(config: JsClientConfig): void {
 		clientConfig = config
 	},
-	// A transfer preset the user just chose: merged into the config later clients are built with, and set
-	// on the signed-in client at once. Transfers already running keep the width they fan out to; their
-	// chunks go through the new limits.
+	// Transfer settings the user just chose: merged into the config later clients are built with, and set
+	// on the signed-in client at once (public-link clients share its state). Transfers already running keep the
+	// width they fan out to; their chunks go through the new limits.
 	async applyTransferConfig(config: TransferClientConfig): Promise<void> {
 		clientConfig = { ...clientConfig, ...config }
 
@@ -3993,7 +4023,9 @@ const api = {
 			await Promise.all([
 				current.setConcurrency(config.concurrency),
 				current.setRequestRateLimit(config.rateLimitPerSec),
-				current.setFileIoMemoryBudget(BigInt(config.fileIoMemoryBudget))
+				current.setFileIoMemoryBudget(BigInt(config.fileIoMemoryBudget)),
+				current.setMaxConcurrentFiles(config.maxConcurrentFiles),
+				current.setBandwidthLimits(config.uploadBandwidthKilobytesPerSec, config.downloadBandwidthKilobytesPerSec)
 			])
 		})
 

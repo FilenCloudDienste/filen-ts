@@ -11,7 +11,7 @@ interface WriterParams {
 	writer: WritableStream<Uint8Array>
 	start: bigint
 	end: bigint
-	managedFuture: { abortSignal: AbortSignal }
+	managedFuture: { abortSignal: AbortSignal; interactive?: boolean }
 }
 
 const { exposed, fakeClient, fakeUnauth } = vi.hoisted(() => {
@@ -77,18 +77,23 @@ describe("sdk worker whole-buffer preview reads", () => {
 	it("streams the whole file range into one buffer", async () => {
 		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[1, 2], [3, 4], [5]]))
 
-		const bytes = await api.downloadFileBytes(fileOf(5), "p1")
+		const bytes = await api.downloadFileBytes(fileOf(5), "p1", true)
 
 		expect(Array.from(bytes)).toEqual([1, 2, 3, 4, 5])
 		expect(fakeClient.downloadFileToWriter).toHaveBeenCalledTimes(1)
-		expect(fakeClient.downloadFileToWriter.mock.calls[0]?.[0]).toMatchObject({ start: 0n, end: 5n })
+		// Read interactive: no file place, never paced behind transfers.
+		expect(fakeClient.downloadFileToWriter.mock.calls[0]?.[0]).toMatchObject({
+			start: 0n,
+			end: 5n,
+			managedFuture: { interactive: true }
+		})
 		expect(fakeClient.downloadFile).not.toHaveBeenCalled()
 	})
 
 	it("returns an empty buffer for a 0-byte file", async () => {
 		fakeClient.downloadFileToWriter.mockImplementation(params => writeFrames(params, []))
 
-		const bytes = await api.downloadFileBytes(fileOf(0), "p2")
+		const bytes = await api.downloadFileBytes(fileOf(0), "p2", true)
 
 		expect(bytes.length).toBe(0)
 	})
@@ -106,7 +111,7 @@ describe("sdk worker whole-buffer preview reads", () => {
 			})
 		})
 
-		const pending = api.downloadFileBytes(fileOf(3), "p3")
+		const pending = api.downloadFileBytes(fileOf(3), "p3", true)
 
 		await api.cancelPreviewDownload("p3")
 
@@ -117,7 +122,7 @@ describe("sdk worker whole-buffer preview reads", () => {
 	it("streams the anon read through the linked unauth client and frees it", async () => {
 		fakeUnauth.downloadFileToWriter.mockImplementation(params => writeFrames(params, [[9, 8, 7]]))
 
-		const bytes = await api.downloadLinkedFileBytesAnon(fileOf(3), "p4")
+		const bytes = await api.downloadLinkedFileBytesAnon(fileOf(3), "p4", true)
 
 		expect(Array.from(bytes)).toEqual([9, 8, 7])
 		expect(fakeUnauth.downloadFileToWriter.mock.calls[0]?.[0]).toMatchObject({ start: 0n, end: 3n })
@@ -176,7 +181,7 @@ describe("sdk worker whole-buffer preview reads", () => {
 			await w.close()
 		})
 
-		const pending = api.downloadLinkedFileBytesAnon(fileOf(4), "p7")
+		const pending = api.downloadLinkedFileBytesAnon(fileOf(4), "p7", true)
 
 		await vi.waitFor(() => {
 			expect(signal).toBeDefined()
@@ -274,7 +279,7 @@ describe("sdk worker preview cancels", () => {
 
 		await api.cancelPreviewDownload("early")
 
-		await expect(api.downloadFileBytes(fileOf(3), "early")).rejects.toThrow("Cancelled")
+		await expect(api.downloadFileBytes(fileOf(3), "early", true)).rejects.toThrow("Cancelled")
 		expect(signals[0]?.aborted).toBe(true)
 	})
 
@@ -312,7 +317,7 @@ describe("sdk worker preview cancels", () => {
 			return hang(params)
 		})
 
-		const read = api.downloadFileBytes(fileOf(10), "thumb")
+		const read = api.downloadFileBytes(fileOf(10), "thumb", true)
 
 		await vi.waitFor(() => {
 			expect(signals).toHaveLength(1)
@@ -332,7 +337,7 @@ describe("sdk worker preview cancels", () => {
 
 		await api.cancelPreviewDownloadIfEarly("unknown", 0)
 
-		await expect(api.downloadFileBytes(fileOf(10), "unknown")).rejects.toThrow("Cancelled")
+		await expect(api.downloadFileBytes(fileOf(10), "unknown", true)).rejects.toThrow("Cancelled")
 		expect(signals[0]?.aborted).toBe(true)
 	})
 })

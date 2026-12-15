@@ -294,7 +294,7 @@ async function readOnePlaylistEntry(file: SdkFile, nextParsed: Map<string, Playl
 		const parsed =
 			known !== undefined
 				? known
-				: parsePlaylist(safeJsonParse(await runOp(sdkApi.downloadFileBytes(base.data, crypto.randomUUID()))))
+				: parsePlaylist(safeJsonParse(await runOp(sdkApi.downloadFileBytes(base.data, crypto.randomUUID(), true))))
 
 		nextParsed.set(base.data.uuid, parsed)
 

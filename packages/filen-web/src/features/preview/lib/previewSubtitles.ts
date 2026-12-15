@@ -64,7 +64,7 @@ export async function loadSidecar(
 
 	try {
 		const bytes = await runOp(
-			access === "anon" ? sdkApi.downloadLinkedFileBytesAnon(file, token) : sdkApi.downloadFileBytes(file, token)
+			access === "anon" ? sdkApi.downloadLinkedFileBytesAnon(file, token, true) : sdkApi.downloadFileBytes(file, token, true)
 		)
 		const text = decodeSubtitleBytes(bytes, { languageHint: subtitle.lang })
 		const cues = text === null ? null : parseSubtitle(text.text, subtitle.format, fps === null ? {} : { fps })

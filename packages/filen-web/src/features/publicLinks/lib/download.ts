@@ -169,7 +169,8 @@ export async function startAnonFileDownload(args: {
 				scope,
 				file.uuid,
 				Number(size),
-				() => sdkApi.downloadLinkedFileBytesAnon(file, transferId),
+				// A save, so not interactive: it queues and is paced like any download.
+				() => sdkApi.downloadLinkedFileBytesAnon(file, transferId, false),
 				{
 					store: false,
 					reserve: true

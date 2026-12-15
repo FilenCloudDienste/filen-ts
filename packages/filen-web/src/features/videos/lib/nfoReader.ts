@@ -79,7 +79,7 @@ async function download(ref: VideoFileRef): Promise<NfoSummary | null> {
 	const summary =
 		Number(file.size) > NFO_MAX_BYTES
 			? null
-			: summarizeNfo(new TextDecoder().decode(await runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID()))))
+			: summarizeNfo(new TextDecoder().decode(await runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID(), true))))
 
 	nfoRecords.put(ref.uuid, { nfo: summary, at: Date.now() })
 

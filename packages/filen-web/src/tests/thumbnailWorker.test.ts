@@ -8,7 +8,7 @@ interface WriterParams {
 	writer: WritableStream<Uint8Array>
 	start: bigint
 	end: bigint
-	managedFuture: { abortSignal: AbortSignal }
+	managedFuture: { abortSignal: AbortSignal; interactive?: boolean }
 }
 
 interface StreamParams {
@@ -171,7 +171,12 @@ describe("thumbnail worker", () => {
 
 		expect(made).toMatchObject({ type: "thumbnail", width: 2, height: 3 })
 		expect(received).toEqual(jpeg)
-		expect(fakeClient.downloadFileToWriter.mock.calls.at(-1)?.[0]).toMatchObject({ start: 100n, end: BigInt(100 + jpeg.length) })
+		// The art read is interactive: no file place, never paced behind transfers.
+		expect(fakeClient.downloadFileToWriter.mock.calls.at(-1)?.[0]).toMatchObject({
+			start: 100n,
+			end: BigInt(100 + jpeg.length),
+			managedFuture: { interactive: true }
+		})
 	})
 
 	it("answers notImage for art bytes that are no image", async () => {

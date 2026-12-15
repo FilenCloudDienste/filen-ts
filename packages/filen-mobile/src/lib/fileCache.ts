@@ -339,9 +339,11 @@ export class FileCache extends DiskCache {
 						item.data.type === "file" ? new AnyFile.File(item.data.data) : new AnyFile.Shared(item.data.data),
 						normalizeFilePathForSdk(file.uri),
 						undefined,
+						// A preview the user waits on: ahead of bulk transfers, outside the files-at-once cap.
 						ManagedFuture.new({
 							pauseSignal: undefined,
-							abortSignal: wrappedSignal
+							abortSignal: wrappedSignal,
+							interactive: true
 						}),
 						toSignalOpts(signal)
 					)

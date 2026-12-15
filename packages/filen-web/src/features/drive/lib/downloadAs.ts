@@ -188,8 +188,11 @@ async function fileBytes(item: DriveItem, context: DownloadAsContext, signal: Ab
 	signal.addEventListener("abort", cancel, { once: true })
 
 	try {
+		// An export: false queues it and paces it like any download (only previews, thumbnails and streams skip that).
 		const bytes = await runOp(
-			context.accessMode === "anon" ? sdkApi.downloadLinkedFileBytesAnon(file, token) : sdkApi.downloadFileBytes(file, token)
+			context.accessMode === "anon"
+				? sdkApi.downloadLinkedFileBytesAnon(file, token, false)
+				: sdkApi.downloadFileBytes(file, token, false)
 		)
 
 		if (signal.aborted) {

@@ -10,7 +10,8 @@ import { pinned, tagged } from "../../../shared/schema.ts"
 // unregister's `hold`, and the phase `held` and listRoots' `held` that only a root it held reports), and for a request
 // only a parent that knows it sends (identify; abandon, whose reply alone carries `abandoned` and the error notHeld). A
 // helper that predates hold answers an unregister with `hold` invalidMessage and an abandon unknownMessage, changing
-// nothing either way. `network` too is only sent by a parent that knows it; an older helper answers it unknownMessage.
+// nothing either way. `network` and `maxConcurrentFiles` too are only sent by a parent that knows them; an older helper
+// answers them unknownMessage.
 export const CLOUD_FILES_PROTOCOL = 1
 
 // The longest line main reads from the helper, in bytes. The helper's longest is far shorter: its lists stop at 1000
@@ -195,7 +196,17 @@ export interface CloudFilesNetworkRequest {
 	online: boolean
 }
 
-// The value of a network reply.
+// The files-at-once cap of the helper's transfers (0 = no cap; at most 2^32 - 1). Process-wide in the helper and not
+// kept across its restarts, so it is sent after every hello; answered at once like `network`, outside the queue.
+export interface CloudFilesMaxConcurrentFilesRequest {
+	t: "maxConcurrentFiles"
+	max: number
+}
+
+// The requests the helper's reader answers at once, outside the queue of requests: main never waits for their replies.
+export type CloudFilesAdvisoryRequest = CloudFilesNetworkRequest | CloudFilesMaxConcurrentFilesRequest
+
+// The value of a network or maxConcurrentFiles reply.
 export const NETWORK_VALUE_SCHEMA = type({ "+": "reject" })
 
 // `held`: a root an unregister with `hold` held, served to the helper's own uploads alone when it is served, registered
@@ -614,7 +625,7 @@ export function parseHelperLine(text: string): ParsedLine {
 }
 
 // A request's line, without its newline: `t` and `id` first, then the request's fields.
-export function requestLine(id: number, request: CloudFilesRequest | CloudFilesNetworkRequest): string {
+export function requestLine(id: number, request: CloudFilesRequest | CloudFilesAdvisoryRequest): string {
 	const { t, ...fields } = request
 
 	return JSON.stringify({ t, id, ...fields })

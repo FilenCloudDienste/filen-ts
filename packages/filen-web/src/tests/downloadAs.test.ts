@@ -221,6 +221,18 @@ describe("Download as ▸ PDF of documents", () => {
 		expect((await downloadedZip()).entries.map(([name]) => name)).toEqual(["a.pdf", "A (2).pdf", "a (3).pdf"])
 	})
 
+	// An export, so its reads are bulk: they queue for a file place and take the bandwidth limits.
+	it("reads its files as bulk downloads, signed in and through a public link", async () => {
+		await startDownloadAs([file("a.docx")], "pdf", CONTEXT)
+
+		expect(mocks.sdk.downloadFileBytes).toHaveBeenLastCalledWith(expect.anything(), expect.any(String), false)
+
+		mocks.sdk.downloadLinkedFileBytesAnon.mockResolvedValue(ZIP.slice())
+		await startDownloadAs([file("a.docx")], "pdf", { accessMode: "anon", cacheScope: null })
+
+		expect(mocks.sdk.downloadLinkedFileBytesAnon).toHaveBeenLastCalledWith(expect.anything(), expect.any(String), false)
+	})
+
 	it("reuses the buffer an open preview holds instead of downloading the file again, and hands the worker a copy", async () => {
 		const held = ZIP.slice()
 

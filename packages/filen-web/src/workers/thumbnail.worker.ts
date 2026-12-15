@@ -336,7 +336,8 @@ const api = {
 					writer,
 					start: BigInt(range.offset),
 					end: BigInt(range.offset + range.size),
-					managedFuture
+					// A thumbnail's read: no file place, never paced.
+					managedFuture: { ...managedFuture, interactive: true }
 				})
 			)
 		} finally {

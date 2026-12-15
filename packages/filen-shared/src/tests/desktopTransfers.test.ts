@@ -61,7 +61,10 @@ describe("desktop transfers contract", () => {
 			chooseDownloadDirectory: () =>
 				Promise.resolve({
 					status: "canceled" as const
-				})
+				}),
+			takeTurn: () => unavailable(),
+			releaseTurn: () => undefined,
+			pauseTurn: () => undefined
 		} satisfies DesktopTransfers
 
 		expectTypeOf(stub).toExtend<DesktopTransfers>()

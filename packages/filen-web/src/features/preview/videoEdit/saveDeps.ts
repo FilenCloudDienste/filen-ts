@@ -13,6 +13,7 @@ import type { VideoSaveDeps } from "@/features/preview/videoEdit/save"
 import { runOp } from "@/lib/actions/outcome"
 import { isAppleMobile } from "@/lib/appleMobile"
 import { holdForegroundRendering } from "@/lib/desktop"
+import { waitingForFileTurn } from "@/features/desktop/lib/fileTurns"
 import { playbackCapabilities } from "@/lib/media/playback/capabilities"
 import { createScreenWakeLock } from "@/lib/media/wakeLock"
 import { sdkApi } from "@/lib/sdk/client"
@@ -42,6 +43,7 @@ export function videoSaveDeps(): VideoSaveDeps {
 		checkQuota: checkUploadQuota,
 		transfers: useTransfersStore.getState(),
 		isPaused: id => transferById(useTransfersStore.getState().transfers, id)?.paused === true,
+		waitingForTurn: waitingForFileTurn,
 		uploadedBytes: id => transferById(useTransfersStore.getState().transfers, id)?.bytesTransferred ?? 0,
 		cancelTransfer,
 		rebaseWatchState: params => watchState.rebaseEdited(params),

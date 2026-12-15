@@ -1,7 +1,6 @@
 import { type, type Type } from "arktype"
 import path from "node:path"
 import {
-	DESKTOP_SPEED_KBPS_MAX,
 	type DesktopMountsError,
 	type DesktopMountsErrorCode,
 	type DesktopMountsRole,
@@ -43,6 +42,7 @@ import {
 	type DesktopSpeed,
 	type DesktopOfflineSearchWithin,
 	type DesktopTransferError,
+	type DesktopFileTurn,
 	type DesktopTransferKind,
 	type DesktopVfsTuning,
 	DESKTOP_OFFLINE_PATH_MAX,
@@ -53,7 +53,7 @@ import {
 } from "@filen/shared/desktop"
 import type { TransferRetryState } from "@filen/shared/transferRetry"
 import { DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
-import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
+import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_KBPS_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared/transferPresets"
 import { SESSION_BLOB_MAX_LENGTH, TRANSFER_ITEMS_MAX } from "./channels.ts"
 import { pinned, tagged } from "./schema.ts"
 
@@ -729,6 +729,11 @@ export const listingIdSchema = type("string.uuid")
 
 const transferIdsArgs = type({ ids: transferIdSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX), "+": "reject" })
 
+const turnArgs = type({ id: transferIdSchema, paused: "boolean", "+": "reject" })
+
+// What the host answers a take: all of a page's but hostDown, which only main knows.
+export type HostFileTurn = Exclude<DesktopFileTurn, "hostDown">
+
 // An absolute local path on the host's platform.
 export const absolutePathSchema = localPathSchema.narrow(value => path.isAbsolute(value))
 
@@ -808,6 +813,8 @@ const transferSpecSchema = type.or(
 		conflict: transferConflictSchema,
 		// The offline store holds the file: the host copies its own stored copy, else downloads it.
 		"offline?": "true",
+		// Open-in-app: the SDK runs it ahead of bulk transfers and outside the files-at-once cap.
+		"interactive?": "true",
 		"+": "reject"
 	},
 	{ id: transferIdSchema, t: "'downloadDirectory'", dir: sdkRefSchema, path: absolutePathSchema, "+": "reject" },
@@ -928,6 +935,15 @@ export const TRANSFER_OPS = {
 		)
 	},
 	transfersReleaseTree: { args: type({ listingId: listingIdSchema, "+": "reject" }), result: done },
+	// A turn among the transfers client's files at once for one of the page's uploads (takeFileTurn), by a uuid the
+	// page picked: answered once had, once released before that (or given back by the host's stop), or at once by an
+	// addon without turns. Held until released or the host stops; `paused` holds no place, and a resume takes one at once.
+	transfersTakeTurn: {
+		args: turnArgs,
+		result: type({ turn: pinned<HostFileTurn>()(type("'held' | 'released' | 'unsupported'")), "+": "reject" })
+	},
+	transfersReleaseTurns: { args: transferIdsArgs, result: done },
+	transfersPauseTurn: { args: turnArgs, result: done },
 	// Where an open copy's file is now, by its lineage: the head (same as opened, or newer) with its current name, size,
 	// modification time (ms) and parent, or gone. A gone head is fileGone; parentGone is a live head whose directory is gone or trashed.
 	transfersOpenResolve: {
@@ -1162,7 +1178,7 @@ const opSchema = type.enumerated(...(Object.keys(NATIVE_OPS) as NativeOp[]))
 
 export const callIdSchema = countSchema
 
-const kbpsSchema = type.number.divisibleBy(1).atLeast(0).atMost(DESKTOP_SPEED_KBPS_MAX)
+const kbpsSchema = type.number.divisibleBy(1).atLeast(0).atMost(TRANSFER_KBPS_MAX)
 
 const clientSpeedSchema = pinned<DesktopClientSpeed>()(
 	type({
@@ -1176,6 +1192,24 @@ const clientSpeedSchema = pinned<DesktopClientSpeed>()(
 
 // Both clients' speed, as main stores it and the host applies it.
 export const speedSchema = pinned<DesktopSpeed>()(type({ sync: clientSpeedSchema, transfers: clientSpeedSchema, "+": "reject" }))
+
+// The files-at-once cap each client runs with, as main resolves it from the prefs (filesAtOnceOf); 0 is no cap. The host
+// never sees an override or Auto.
+export interface NativeFilesAtOnce {
+	sync: number
+	transfers: number
+}
+
+// The SDK takes the cap as a u32.
+const filesAtOnceCapSchema = type.number.divisibleBy(1).atLeast(0).atMost(0xffff_ffff)
+
+const filesAtOnceSchema = pinned<NativeFilesAtOnce>()(type({ sync: filesAtOnceCapSchema, transfers: filesAtOnceCapSchema, "+": "reject" }))
+
+// What both clients run with: their speed and their files-at-once cap, always sent together.
+export interface NativeSpeed {
+	speed: DesktopSpeed
+	filesAtOnce: NativeFilesAtOnce
+}
 
 export interface NativeInit {
 	t: "init"
@@ -1191,6 +1225,7 @@ export interface NativeInit {
 	macAddonPath: string | null
 	// What both clients are built with; later changes come as `speed`.
 	speed: DesktopSpeed
+	filesAtOnce: NativeFilesAtOnce
 	// The user's offline store directory, which main created.
 	offlineDir: string
 	// The open-copies root: downloadStored writes only into its session directories.
@@ -1218,7 +1253,8 @@ export type NativeNotificationTarget = { kind: "chat"; chat: string } | { kind: 
 export type NativeCall = { [K in NativeOp]: { t: "call"; id: number; op: K; args: NativeOpArgs<K> } }[NativeOp]
 
 // `overview`: the sync runtime; `mounts`: mounts stats at 1 Hz. `reconnectSocket`: the network may be back, so the
-// client's socket cuts a reconnect backoff short; no reply. `speed`: the user changed the clients' speed, applied live.
+// client's socket cuts a reconnect backoff short; no reply. `speed`: the user changed the clients' speed or files at
+// once, applied live.
 // `network`: whether the device has a network interface, for the SDK's transfers (process-global); no reply.
 export type ToNative =
 	| NativeInit
@@ -1226,7 +1262,7 @@ export type ToNative =
 	| { t: "subscribe"; overview: boolean; mounts: boolean }
 	| { t: "reconnectSocket" }
 	| { t: "network"; online: boolean }
-	| { t: "speed"; speed: DesktopSpeed }
+	| { t: "speed"; speed: DesktopSpeed; filesAtOnce: NativeFilesAtOnce }
 	| { t: "notifications"; config: NativeNotificationsConfig }
 	| { t: "notificationsStale" }
 	| { t: "shutdown" }
@@ -1241,6 +1277,7 @@ const initSchema = pinned<NativeInit>()(
 		holdRemotes: sdkUuidSchema.array(),
 		macAddonPath: localPathSchema.or("null"),
 		speed: speedSchema,
+		filesAtOnce: filesAtOnceSchema,
 		offlineDir: localPathSchema,
 		openCopiesDir: localPathSchema,
 		"+": "reject"
@@ -1294,7 +1331,7 @@ export const toNativeSchema = tagged<ToNative>()({
 	subscribe: type({ t: "'subscribe'", overview: "boolean", mounts: "boolean", "+": "reject" }),
 	reconnectSocket: type({ t: "'reconnectSocket'", "+": "reject" }),
 	network: type({ t: "'network'", online: "boolean", "+": "reject" }),
-	speed: type({ t: "'speed'", speed: speedSchema, "+": "reject" }),
+	speed: type({ t: "'speed'", speed: speedSchema, filesAtOnce: filesAtOnceSchema, "+": "reject" }),
 	notifications: type({ t: "'notifications'", config: notificationsConfigSchema, "+": "reject" }),
 	notificationsStale: type({ t: "'notificationsStale'", "+": "reject" }),
 	shutdown: type({ t: "'shutdown'", "+": "reject" })

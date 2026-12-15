@@ -135,6 +135,12 @@ const setup = {
 				// above already proved a pre-init secureStore read is safe.
 				await auth.loadTransferConfig()
 
+				// The providers read the files-at-once cap from transfers.json; a fresh login reaches here through the
+				// reload. Written only when the file holds another value.
+				if (stringifiedClient) {
+					auth.syncTransferSidecar()
+				}
+
 				// Rebuild the disk-derived thumbnail availability Set (sync, once-per-process). Unconditional:
 				// not auth-gated (filenames are uuids, no decrypted data) and safe in headless background
 				// setups — the once-flag makes the foreground re-run free, and generate paths keep it coherent.

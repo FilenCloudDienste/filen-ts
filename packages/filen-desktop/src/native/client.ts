@@ -1,7 +1,6 @@
 import type { JsClient } from "@filen/sdk-rs"
-import type { DesktopSpeed } from "@filen/shared/desktop"
 import { parseSessionBlob } from "@filen/shared/session"
-import type { NativeInit } from "../shared/nativeProtocol.ts"
+import type { NativeInit, NativeSpeed } from "../shared/nativeProtocol.ts"
 import type { NativeSdk } from "./addon.ts"
 import { speedConfig } from "./speed.ts"
 
@@ -14,7 +13,7 @@ export function clientsFromSession(
 	sdk: NativeSdk,
 	blob: string,
 	logLevel: NativeInit["logLevel"],
-	speed: DesktopSpeed
+	{ speed, filesAtOnce }: NativeSpeed
 ): { sync: JsClient; transfers: JsClient } | null {
 	const session = parseSessionBlob(blob)
 
@@ -26,8 +25,11 @@ export function clientsFromSession(
 
 	try {
 		return {
-			sync: sdk.UnauthJsClient.fromConfig({ logLevel: level, ...speedConfig(speed.sync) }).fromStringified(session),
-			transfers: sdk.UnauthJsClient.fromConfig({ logLevel: level, ...speedConfig(speed.transfers) }).fromStringified(session)
+			sync: sdk.UnauthJsClient.fromConfig({ logLevel: level, ...speedConfig(speed.sync, filesAtOnce.sync) }).fromStringified(session),
+			transfers: sdk.UnauthJsClient.fromConfig({
+				logLevel: level,
+				...speedConfig(speed.transfers, filesAtOnce.transfers)
+			}).fromStringified(session)
 		}
 	} catch {
 		return null

@@ -115,7 +115,7 @@ export interface ThumbByteReaders {
 export const DRIVE_THUMB_READERS: ThumbByteReaders = {
 	access: "authed",
 	heldScope: previewCacheScope("authed", undefined),
-	downloadFileBytes: (file, token) => sdkApi.downloadFileBytes(file, token),
+	downloadFileBytes: (file, token) => sdkApi.downloadFileBytes(file, token, true),
 	readFileBytesRange: (file, start, end, token) => sdkApi.readFileBytesRange(file, start, end, token),
 	readVideoProbe: (file, uuid, tier, token) => sdkApi.readVideoProbe(file, uuid, tier, token),
 	openRangePort: (port, file, token) => sdkApi.openRangePort(port, file, token),

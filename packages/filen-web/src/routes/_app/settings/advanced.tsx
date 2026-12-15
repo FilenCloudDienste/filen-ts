@@ -34,13 +34,16 @@ function AdvancedPage() {
 			icon={SlidersHorizontalIcon}
 			title={t("settingsSectionAdvanced")}
 		>
-			<SettingsGroup
-				title={t("settingsAdvancedTransferTitle")}
-				helpId="transfers"
-				description={t("settingsAdvancedTransferDescription")}
-			>
-				<TransferConfigRow />
-			</SettingsGroup>
+			{/* The desktop app sets its transfers under Settings › Desktop. */}
+			{IS_DESKTOP ? null : (
+				<SettingsGroup
+					title={t("settingsAdvancedTransferTitle")}
+					helpId="transfers"
+					description={t("settingsAdvancedTransferDescription")}
+				>
+					<TransferConfigRow />
+				</SettingsGroup>
+			)}
 			<SettingsGroup
 				title={t("settingsAdvancedArchiveTitle")}
 				description={t("settingsAdvancedArchiveDescription")}

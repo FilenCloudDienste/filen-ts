@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline"
 import { type } from "arktype"
-import type { DesktopSpeed, DesktopSyncHostState } from "@filen/shared/desktop"
+import type { DesktopSyncHostState } from "@filen/shared/desktop"
 import { parseSessionBlob } from "@filen/shared/session"
 import type { SessionRead } from "../../shared/channels.ts"
 import {
@@ -10,6 +10,7 @@ import {
 	type NativeNotificationsConfig,
 	type NativeOp,
 	type NativeOpArgs,
+	type NativeSpeed,
 	type OfflineOp,
 	type SyncOp,
 	type ToNative,
@@ -97,8 +98,8 @@ export interface NativeSupervisorDeps {
 	holdRemotes(userId: string): Promise<string[]>
 	// The user has work for the host: sync pairs or mounts, or old ones waiting to be imported.
 	demand(userId: string): Promise<boolean>
-	// The stored speed of the host's clients, read for each start.
-	speed(): Promise<DesktopSpeed>
+	// The stored speed and files-at-once caps of the host's clients, read for each start.
+	speed(): Promise<NativeSpeed>
 	log: { info(message: string): void; warn(message: string): void }
 	onMessage(message: NativeEvent, userId: string): void
 	// A host process of `userId` started or ended: whatever it sent of a round of offline messages is void (a round
@@ -125,12 +126,12 @@ export interface NativeSupervisor {
 	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeResult<K>>
 	// The same for rclone. `timeoutMs` for the calls that wait long (draining an old cache).
 	callMounts<K extends MountsOp>(op: K, args: NativeOpArgs<K>, userId?: string, timeoutMs?: number): Promise<NativeMountsResult<K>>
-	// The same for drive transfers.
+	// The same for drive transfers; `timeoutMs` null for none (rpc.ts).
 	callTransfers<K extends TransfersOp>(
 		op: K,
 		args: NativeOpArgs<K>,
 		userId?: string,
-		timeoutMs?: number
+		timeoutMs?: number | null
 	): Promise<NativeTransfersResult<K>>
 	// A transfers call to a host that is ready now (cancel, pause, release): never starts, waits for or keeps one.
 	callTransfersIfRunning<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, userId?: string): Promise<NativeTransfersResult<K>>
@@ -149,9 +150,9 @@ export interface NativeSupervisor {
 	// Whether the device has a network interface (the page's, or net.isOnline() with no window): a running host's
 	// transfers wait for it instead of spending their retries, a later start is told when offline. Never starts a host.
 	setNetworkOnline(online: boolean): void
-	// The user changed the clients' speed: a running host applies it at once, a later start is built with it. Never
-	// starts a host.
-	setSpeed(speed: DesktopSpeed): void
+	// The user changed the clients' speed or files at once: a running host applies it at once, a later start is built
+	// with it. Never starts a host.
+	setSpeed(speed: NativeSpeed): void
 	// Which chat and contact notifications the host raises, in what words: a running host applies it at once, a later
 	// start right after init. Never starts a host (demand does, through notificationsDemand).
 	setNotifications(config: NativeNotificationsConfig): void
@@ -228,7 +229,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 	let idleTimer: NodeJS.Timeout | undefined
 	let sessionTimer: NodeJS.Timeout | undefined
 	// The last speed set, newer than a stored one a start read before it.
-	let latestSpeed: DesktopSpeed | null = null
+	let latestSpeed: NativeSpeed | null = null
 	// The last notifications config set; none sent while null.
 	let notifications: NativeNotificationsConfig | null = null
 	// The last network state set; the host starts online.
@@ -437,7 +438,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 
 		let dirs: [string, string]
 		let holdRemotes: string[]
-		let storedSpeed: DesktopSpeed
+		let storedSpeed: NativeSpeed
 
 		try {
 			dirs = await Promise.all([deps.dirFor(user.userId), deps.offlineDirFor(user.userId)])
@@ -498,7 +499,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 			logLevel: "Info",
 			holdRemotes,
 			macAddonPath: deps.macAddonPath(),
-			speed: latestSpeed ?? storedSpeed,
+			...(latestSpeed ?? storedSpeed),
 			offlineDir,
 			openCopiesDir: deps.openCopiesDir
 		})
@@ -800,7 +801,7 @@ export function createNativeSupervisor(deps: NativeSupervisorDeps): NativeSuperv
 
 			// The host applies it whenever its clients exist; init, sent first, builds them.
 			if (current !== null) {
-				send(current, { t: "speed", speed })
+				send(current, { t: "speed", ...speed })
 			}
 		},
 		setNotifications: config => {

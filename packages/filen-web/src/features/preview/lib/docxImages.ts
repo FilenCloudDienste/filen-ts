@@ -92,7 +92,7 @@ export async function readDriveFileBytes(item: DriveItem, signal: AbortSignal): 
 	signal.addEventListener("abort", cancel, { once: true })
 
 	try {
-		return await runOp(sdkApi.downloadFileBytes(file, token))
+		return await runOp(sdkApi.downloadFileBytes(file, token, true))
 	} finally {
 		signal.removeEventListener("abort", cancel)
 	}

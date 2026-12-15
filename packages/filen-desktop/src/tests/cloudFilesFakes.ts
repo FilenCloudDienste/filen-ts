@@ -63,12 +63,15 @@ export class FakeHelperProcess implements HelperProcessLike {
 	readonly stdout = new PassThrough()
 	readonly stderr = new PassThrough()
 	readonly requests: FakeRequest[] = []
-	// Raw request lines, as written; network lines are only in `network`.
+	// Raw request lines, as written; network and maxConcurrentFiles lines are only in `network` and `maxConcurrentFiles`.
 	readonly rawLines: string[] = []
 	// The network requests, which the helper's reader answers itself, never behind a request in hand: answered {}
 	// unless `networkAnswer` says otherwise (an older helper's unknownMessage, say), and kept out of `requests`.
 	readonly network: FakeRequest[] = []
 	networkAnswer: FakeAnswer | null = null
+	// The maxConcurrentFiles requests, answered by the reader like `network`.
+	readonly maxConcurrentFiles: FakeRequest[] = []
+	maxConcurrentFilesAnswer: FakeAnswer | null = null
 	kills = 0
 	exited: number | null | undefined = undefined
 	private readonly exitListeners: ((code: number | null) => void)[] = []
@@ -118,11 +121,13 @@ export class FakeHelperProcess implements HelperProcessLike {
 	private receive(line: string): void {
 		const request = JSON.parse(line) as FakeRequest
 
-		if (request.t === "network") {
-			this.network.push(request)
+		if (request.t === "network" || request.t === "maxConcurrentFiles") {
+			const network = request.t === "network"
+
+			;(network ? this.network : this.maxConcurrentFiles).push(request)
 
 			if (this.exited === undefined && this.kills === 0) {
-				this.answer(request, this.networkAnswer ?? { value: {} })
+				this.answer(request, (network ? this.networkAnswer : this.maxConcurrentFilesAnswer) ?? { value: {} })
 			}
 
 			return

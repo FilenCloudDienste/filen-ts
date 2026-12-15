@@ -4,7 +4,7 @@
 import type { AssistantGenerateRequest, AssistantGenerateResult } from "./assistant/loop"
 import type { DesktopLockAfterSeconds } from "./desktopLock"
 import type { DesktopShellStringsPayload } from "./desktopShellStrings"
-import type { TransferPerformanceChoice } from "./transferPresets"
+import type { FilesAtOnceOverride, TransferPerformanceChoice } from "./transferPresets"
 import type { TransferRetryState } from "./transferRetry"
 
 export type DesktopPlatform = "darwin" | "win32" | "linux"
@@ -60,8 +60,10 @@ export interface DesktopSessionVault {
 // `contactNotifications` are raised by the native host from its socket, with or without a window;
 // `syncNotifications` covers main's own sync and mount alerts. `notificationSound` lets both play the OS sound.
 // `lockAfterSeconds` applies only while a PIN is set. `downloadDirectory`: where downloads go without asking, null to ask
-// every time; only main's own directory picker sets a path. `speed`: the native host's sync client and its uploads and
-// downloads client, each with its own preset and limits; changes apply to the running host at once.
+// every time; only main's own directory picker sets a path. `speed`: the Transfers card (`transfers`: the page's client
+// and the native host's transfers client) and the Sync card (`sync`: the sync engine's client), each with its own preset
+// and limits; changes apply to the running host at once. `filesAtOnce`: each card's files-at-once override, absent for
+// Auto (the preset's own cap); its own key, so a build that predates it drops only this and keeps `speed`.
 export interface DesktopPrefs {
 	minimizeToTray: boolean
 	startMinimized: boolean
@@ -73,11 +75,18 @@ export interface DesktopPrefs {
 	notificationSound: boolean
 	downloadDirectory: string | null
 	speed: DesktopSpeed
+	filesAtOnce?: DesktopFilesAtOnce
+}
+
+// Each card's files-at-once override (filesAtOnceOf); an absent one is Auto.
+export interface DesktopFilesAtOnce {
+	transfers?: FilesAtOnceOverride
+	sync?: FilesAtOnceOverride
 }
 
 // One SDK client's speed: its preset (concurrency, file-IO budget, request rate), the chunks in flight while the preset
 // is "custom" (kept while another is chosen), and bandwidth limits in KB/s, 0 for unlimited, at most
-// DESKTOP_SPEED_KBPS_MAX.
+// TRANSFER_KBPS_MAX (transferPresets).
 export interface DesktopClientSpeed {
 	preset: TransferPerformanceChoice
 	customConcurrency: number
@@ -85,14 +94,13 @@ export interface DesktopClientSpeed {
 	downloadKbps: number
 }
 
-// `sync`: the sync engine's client; `transfers`: the drive's uploads and downloads (rclone, which serves the network
-// drive, transfers on its own and is limited by neither).
+// `sync`: the sync engine's client; `transfers`: the drive's uploads and downloads, on the page's client and the native
+// host's transfers client, each with the full limits (rclone, which serves the network drive, transfers on its own and
+// is limited by neither).
 export interface DesktopSpeed {
 	sync: DesktopClientSpeed
 	transfers: DesktopClientSpeed
 }
-
-export const DESKTOP_SPEED_KBPS_MAX = 10_000_000
 
 // What the page may change: any pref, except that the download directory can only go back to null (ask every time).
 export type DesktopPrefsPatch = Partial<Omit<DesktopPrefs, "downloadDirectory">> & { downloadDirectory?: null }
@@ -1382,6 +1390,9 @@ export type DesktopTransferEvent =
 	| { t: "progress"; updates: DesktopTransferProgress[] }
 	| { t: "paused"; ids: string[]; paused: boolean }
 	| { t: "settled"; id: string; outcome: DesktopTransferOutcome; error?: DesktopTransferError; uploaded?: DesktopSdkWire }
+	// Whether the host has failed, so file turns cannot be had (takeTurn): sent on each change, and after the snapshot
+	// while it has.
+	| { t: "turns"; hostDown: boolean }
 
 export interface DesktopDownloadItem {
 	kind: DesktopTransferKind
@@ -1407,6 +1418,9 @@ export interface DesktopRetryStart {
 
 export type DesktopDownloadDirectoryChoice = { status: "canceled" } | { status: "chosen"; path: string }
 
+// "hostDown": the host failed, so no turn can be had until it runs again (the page then caps its own client).
+export type DesktopFileTurn = "held" | "released" | "unsupported" | "hostDown"
+
 export interface DesktopTransfers {
 	// To the download directory pref when set, else a save dialog (one file) or a directory picker. `ask`: always the
 	// directory picker ("Download to…").
@@ -1423,6 +1437,14 @@ export interface DesktopTransfers {
 	open(id: string): Promise<DesktopTransferResult<null>>
 	// Main's directory picker for the download directory pref; a chosen path is stored before this resolves.
 	chooseDownloadDirectory(): Promise<DesktopDownloadDirectoryChoice>
+	// A turn among the host's files at once for one of the page's uploads, `id` a uuid the page picks: in line with the
+	// host's own transfers, resolved once had ("held"), once released before ("released"), or at once when the host's
+	// SDK has no turns ("unsupported": the upload goes on without), or while the host has failed ("hostDown", also
+	// pushed as a `turns` event). A turn released or of a page that went away is given back; a paused one holds no
+	// place, and a resumed one goes on at once, past the limit if need be.
+	takeTurn(id: string, paused: boolean): Promise<DesktopTransferResult<DesktopFileTurn>>
+	releaseTurn(id: string): void
+	pauseTurn(id: string, paused: boolean): void
 }
 
 // Drive items kept on this machine for offline use, in the native host's offline store. Same errors as transfers.

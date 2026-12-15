@@ -31,7 +31,7 @@ vi.mock("@/workers/thumbnail.worker.ts?worker", () => ({
 vi.mock("comlink", async importOriginal => ({ ...(await importOriginal<typeof import("comlink")>()), wrap }))
 vi.mock("@/lib/appUpdate", () => ({ recoverIfNewerBuild: vi.fn() }))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi }))
-vi.mock("@/features/settings/lib/transferConfig", () => ({ getAppliedTransferConfig: () => ({ concurrency: 16 }) }))
+vi.mock("@/features/settings/lib/transferConfig", () => ({ getAppliedTransferConfig: () => ({ concurrency: 16, maxConcurrentFiles: 2 }) }))
 
 const { releaseProxy: RELEASE } = await import("comlink")
 const { thumbnailSdk, releaseIdleThumbnailSdk, setThumbnailOfflineSource } = await import("@/lib/sdk/thumbnailSdk")
@@ -91,9 +91,13 @@ describe("thumbnail SDK lifecycle", () => {
 
 		expect(workers).toHaveLength(1)
 		expect(remotes[0]?.start).toHaveBeenCalledOnce()
-		expect(remotes[0]?.start).toHaveBeenCalledWith(null, 2, { concurrency: 16, thumbnailDecodeConcurrency: 3 })
+		expect(remotes[0]?.start).toHaveBeenCalledWith(null, 2, { concurrency: 16, maxConcurrentFiles: 2, thumbnailDecodeConcurrency: 3 })
 		expect(remotes[0]?.adoptSession).toHaveBeenCalledOnce()
-		expect(remotes[0]?.adoptSession).toHaveBeenCalledWith(BLOB, { concurrency: 16, thumbnailDecodeConcurrency: 3 })
+		expect(remotes[0]?.adoptSession).toHaveBeenCalledWith(BLOB, {
+			concurrency: 16,
+			maxConcurrentFiles: 2,
+			thumbnailDecodeConcurrency: 3
+		})
 		expect(remotes[0]?.makeThumbnail).toHaveBeenCalledTimes(2)
 	})
 

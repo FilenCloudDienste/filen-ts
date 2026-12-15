@@ -242,7 +242,7 @@ export interface PreviewSaveDeps {
 		port: MessagePort,
 		name: string,
 		mime: string,
-		options: UploadTimes & { size?: number; transferId?: string }
+		options: UploadTimes & { size?: number; transferId?: string; fileTurn?: boolean }
 	) => Promise<SdkFile>
 	// A Blob the SDK worker streams itself (an edited image): the Blob crosses by reference, its bytes are never copied here.
 	uploadFileBlob?: (parentUuid: string | null, blob: Blob, name: string, mime: string, options: UploadTimes) => Promise<SdkFile>
@@ -292,11 +292,19 @@ function dropUuid(items: DriveItem[], uuid: string): DriveItem[] {
 // What a save uploads: text, bytes, a port a worker writes the file to (never held whole on the page), a Blob, or the
 // file itself with a new Exif Orientation. A port's `size` is exact (the SDK sizes its buffers by it); `quotaBytes`
 // only sizes the storage pre-flight for a port whose size is not known before it is written (an estimate, never
-// handed to the upload). `transferId`: the upload runs as that transfer row's (progress, cancel, pause).
+// handed to the upload). `transferId`: the upload runs as that transfer row's (progress, cancel, pause). `fileTurn`
+// (with a transferId): in the desktop app the upload waits for its turn among the host's files at once (a video
+// export; an editor's save the user waits on takes none).
 export type PreviewSaveContent =
 	| string
 	| Uint8Array
-	| { readonly port: MessagePort; readonly size?: number; readonly quotaBytes?: number; readonly transferId?: string }
+	| {
+			readonly port: MessagePort
+			readonly size?: number
+			readonly quotaBytes?: number
+			readonly transferId?: string
+			readonly fileTurn?: boolean
+	  }
 	| { readonly blob: Blob }
 	| { readonly orientation: Orientation }
 
@@ -461,7 +469,8 @@ function upload(
 	return deps.uploadFileFromPort(parent, Comlink.transfer(content.port, [content.port]), name, mime, {
 		...options,
 		...(content.size === undefined ? {} : { size: content.size }),
-		...(content.transferId === undefined ? {} : { transferId: content.transferId })
+		...(content.transferId === undefined ? {} : { transferId: content.transferId }),
+		...(content.fileTurn === true ? { fileTurn: true } : {})
 	})
 }
 

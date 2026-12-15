@@ -465,7 +465,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			stopper,
 			generation,
 			controller,
-			future: { abortSignal: controller.signal(), pauseSignal: undefined },
+			future: { abortSignal: controller.signal(), pauseSignal: undefined, interactive: undefined },
 			row,
 			offline: false,
 			stop: null,

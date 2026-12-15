@@ -1,12 +1,10 @@
 import type { JsClient, JsClientConfig } from "@filen/sdk-rs"
 import type { DesktopClientSpeed, DesktopSpeed } from "@filen/shared/desktop"
-import { FULL_CHUNK_BYTES, desktopWebTransferValues } from "@filen/shared/transferPresets"
+import { FULL_CHUNK_BYTES, desktopWebTransferValues, uploadKbpsForSdk } from "@filen/shared/transferPresets"
+import type { NativeSpeed } from "../shared/nativeProtocol.ts"
 
-// The host's two clients' speed: each is built with its preset and limits, and a change reaches the running clients
-// through their setters, never a rebuild.
-
-// The SDK clamps a live upload limit below this up to it, but refuses one at construction.
-const UPLOAD_KBPS_FLOOR = 16
+// The host's two clients' speed and files-at-once cap: each is built with its preset, limits and cap, and a change
+// reaches the running clients through their setters, never a rebuild. Each client gets its card's full limits.
 
 // The JsClientConfig fields a client's speed sets, every one present.
 export type SpeedConfig = {
@@ -17,10 +15,12 @@ export type SpeedConfig = {
 			| "fileIoMemoryBudget"
 			| "uploadBandwidthKilobytesPerSec"
 			| "downloadBandwidthKilobytesPerSec"
+			| "maxConcurrentFiles"
 	]-?: Exclude<JsClientConfig[K], undefined>
 }
 
-export function speedConfig(speed: DesktopClientSpeed): SpeedConfig {
+// `filesAtOnce`: the client's resolved cap, 0 for none.
+export function speedConfig(speed: DesktopClientSpeed, filesAtOnce: number): SpeedConfig {
 	const { chunks, concurrency, rateLimitPerSec } = desktopWebTransferValues(speed.preset, speed.customConcurrency)
 
 	return {
@@ -28,8 +28,9 @@ export function speedConfig(speed: DesktopClientSpeed): SpeedConfig {
 		rateLimitPerSec,
 		fileIoMemoryBudget: BigInt(chunks * FULL_CHUNK_BYTES),
 		// 0 is unlimited, at construction as in the setter.
-		uploadBandwidthKilobytesPerSec: speed.uploadKbps === 0 ? 0 : Math.max(speed.uploadKbps, UPLOAD_KBPS_FLOOR),
-		downloadBandwidthKilobytesPerSec: speed.downloadKbps
+		uploadBandwidthKilobytesPerSec: uploadKbpsForSdk(speed.uploadKbps),
+		downloadBandwidthKilobytesPerSec: speed.downloadKbps,
+		maxConcurrentFiles: filesAtOnce
 	}
 }
 
@@ -37,7 +38,8 @@ const SETTERS = [
 	"setRequestRateLimit",
 	"setBandwidthLimits",
 	"setConcurrency",
-	"setFileIoMemoryBudget"
+	"setFileIoMemoryBudget",
+	"setMaxConcurrentFiles"
 ] as const satisfies readonly (keyof JsClient)[]
 
 export type SpeedClient = Pick<JsClient, (typeof SETTERS)[number]>
@@ -57,20 +59,20 @@ function sameSpeed(a: DesktopClientSpeed, b: DesktopClientSpeed): boolean {
 
 export interface SpeedApplier {
 	// Applies what changed since the last call (or construction) to the client it is for; never rejects.
-	apply(speed: DesktopSpeed): Promise<void>
+	apply(next: NativeSpeed): Promise<void>
 }
 
 // `initial`: what the clients were built with. An addon that predates the setters keeps it until the next start,
 // logged once.
 export function createSpeedApplier(
 	clients: { sync: object; transfers: object },
-	initial: DesktopSpeed,
+	initial: NativeSpeed,
 	log: { warn(message: string): void }
 ): SpeedApplier {
-	const applied: DesktopSpeed = { ...initial }
+	const applied: NativeSpeed = { speed: { ...initial.speed }, filesAtOnce: { ...initial.filesAtOnce } }
 	let unsupportedLogged = false
 
-	async function applyTo(name: keyof DesktopSpeed, speed: DesktopClientSpeed): Promise<void> {
+	async function applyTo(name: keyof DesktopSpeed, next: NativeSpeed): Promise<void> {
 		const client = clients[name]
 
 		if (!hasSetters(client)) {
@@ -82,17 +84,29 @@ export function createSpeedApplier(
 			return
 		}
 
-		applied[name] = speed
+		const speed = next.speed[name]
+		const filesAtOnce = next.filesAtOnce[name]
+		const calls: Promise<void>[] = []
 
-		const config = speedConfig(speed)
-		const results = await Promise.allSettled([
-			client.setConcurrency(config.concurrency),
-			client.setRequestRateLimit(config.rateLimitPerSec),
-			client.setFileIoMemoryBudget(config.fileIoMemoryBudget),
-			client.setBandwidthLimits(config.uploadBandwidthKilobytesPerSec, config.downloadBandwidthKilobytesPerSec)
-		])
+		if (!sameSpeed(applied.speed[name], speed)) {
+			const config = speedConfig(speed, filesAtOnce)
 
-		for (const result of results) {
+			calls.push(
+				client.setConcurrency(config.concurrency),
+				client.setRequestRateLimit(config.rateLimitPerSec),
+				client.setFileIoMemoryBudget(config.fileIoMemoryBudget),
+				client.setBandwidthLimits(config.uploadBandwidthKilobytesPerSec, config.downloadBandwidthKilobytesPerSec)
+			)
+		}
+
+		if (applied.filesAtOnce[name] !== filesAtOnce) {
+			calls.push(client.setMaxConcurrentFiles(filesAtOnce))
+		}
+
+		applied.speed[name] = speed
+		applied.filesAtOnce[name] = filesAtOnce
+
+		for (const result of await Promise.allSettled(calls)) {
 			if (result.status === "rejected") {
 				const reason: unknown = result.reason
 
@@ -102,11 +116,13 @@ export function createSpeedApplier(
 	}
 
 	return {
-		apply: async speed => {
+		apply: async next => {
 			await Promise.all(
 				(["sync", "transfers"] as const)
-					.filter(name => !sameSpeed(applied[name], speed[name]))
-					.map(name => applyTo(name, speed[name]))
+					.filter(
+						name => !sameSpeed(applied.speed[name], next.speed[name]) || applied.filesAtOnce[name] !== next.filesAtOnce[name]
+					)
+					.map(name => applyTo(name, next))
 			)
 		}
 	}

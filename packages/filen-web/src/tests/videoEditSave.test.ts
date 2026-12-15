@@ -262,6 +262,7 @@ function harness(
 		checkQuota,
 		transfers: store,
 		isPaused: () => false,
+		waitingForTurn: () => false,
 		uploadedBytes: () => uploads.at(-1)?.bytes ?? 0,
 		cancelTransfer: vi.fn(),
 		rebaseWatchState: rebase,
@@ -370,7 +371,13 @@ describe("startVideoSave", () => {
 		expect(upload?.mime).toBe("video/mp4")
 		expect(upload?.bytes).toBe(3 * 1024 * 1024)
 		// The estimate sizes the pre-flight only: the upload gets no size.
-		expect(upload?.options).toMatchObject({ transferId: handle.id, noExifOverride: true, created: 1_600_000_000_000n })
+		// Queued under the desktop app's files at once, unlike an editor's save.
+		expect(upload?.options).toMatchObject({
+			transferId: handle.id,
+			fileTurn: true,
+			noExifOverride: true,
+			created: 1_600_000_000_000n
+		})
 		expect(upload?.options["size"]).toBeUndefined()
 
 		const [needed] = h.checkQuota.mock.calls[0] as [bigint]
@@ -533,6 +540,38 @@ describe("startVideoSave", () => {
 
 		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
 		expect(h.exporter.cancels).toBeGreaterThan(0)
+	})
+
+	it("calls no stall while the export's upload waits for its turn among the host's files at once", async () => {
+		let waiting = true
+		const h = harness({ exporterOptions: { hang: true }, waitingForTurn: () => waiting })
+		const handle = save(h)
+
+		await vi.waitFor(() => {
+			expect(h.clock.tick).not.toBeNull()
+		})
+
+		const beat = (): void => {
+			h.clock.now += 20_000
+			h.exporter.progress?.({ outputSeconds: 1, outputDuration: 3, bytesWritten: 5, phase: "exporting" })
+			h.clock.tick?.()
+		}
+
+		// Far past the stall window while in line.
+		for (let index = 0; index < 30; index++) beat()
+
+		expect(h.exporter.cancels).toBe(0)
+
+		// Its turn came: a full stall window starts then.
+		waiting = false
+
+		for (let index = 0; index < 6; index++) beat()
+
+		expect(h.exporter.cancels).toBe(0)
+
+		beat()
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
 	})
 
 	it("keeps a committed export alive while the upload finishes over a slow link, by the upload's progress", async () => {

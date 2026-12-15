@@ -44,6 +44,6 @@ export function dotFilenDirectory(name: string): Omit<SyncedFileSdk, "upload"> {
 		knownDir: () => dotFilenSubdirUuid(name),
 		noteSystemFile: noteDotFilenFile,
 		listDirectory: listDotFilenDirectory,
-		download: file => runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID()))
+		download: file => runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID(), true))
 	}
 }

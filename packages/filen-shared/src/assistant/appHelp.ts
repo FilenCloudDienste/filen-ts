@@ -304,6 +304,12 @@ const APP_HELP_ROWS = [
 		descriptionKey: "settings:settingsAdvancedTransferDescription"
 	},
 	{
+		id: "filesAtOnce",
+		section: "advanced",
+		titleKey: "settings:settingsTransferFilesAtOnce",
+		descriptionKey: "settings:settingsTransferFilesAtOnceDescription"
+	},
+	{
 		id: "transferChunks",
 		section: "advanced",
 		titleKey: "settings:settingsAdvancedTransferChunks",

@@ -23,6 +23,9 @@ function setup(senderUrl = APP) {
 		reveal: vi.fn(ok),
 		open: vi.fn(ok),
 		chooseDownloadDirectory: vi.fn(() => Promise.resolve({ status: "canceled" })),
+		takeTurn: vi.fn(ok),
+		releaseTurn: vi.fn(),
+		pauseTurn: vi.fn(),
 		subscribe: vi.fn()
 	}
 	const event: IpcEvent = {
@@ -140,6 +143,27 @@ describe("transfers ipc", () => {
 		expect(service.open).toHaveBeenCalledWith(ID)
 		expect(service.chooseDownloadDirectory).toHaveBeenCalledOnce()
 		await expect(invoke("chooseDownloadDirectory", "/tmp")).rejects.toThrow("invalid transfers payload")
+	})
+
+	it("file turns take a uuid and reach the service as the sending page's", async () => {
+		const { invoke, service } = setup()
+		const page = expect.objectContaining({ id: 3 })
+
+		await invoke("takeTurn", ID, false)
+		await invoke("pauseTurn", ID, true)
+		await invoke("releaseTurn", ID)
+
+		expect(service.takeTurn).toHaveBeenCalledExactlyOnceWith(page, ID, false)
+		expect(service.pauseTurn).toHaveBeenCalledExactlyOnceWith(page, ID, true)
+		expect(service.releaseTurn).toHaveBeenCalledExactlyOnceWith(page, ID)
+
+		const refused = "invalid transfers payload"
+
+		await expect(invoke("takeTurn", "not-a-uuid", false)).rejects.toThrow(refused)
+		await expect(invoke("takeTurn", ID)).rejects.toThrow(refused)
+		await expect(invoke("pauseTurn", ID, "yes")).rejects.toThrow(refused)
+		await expect(invoke("releaseTurn", [ID])).rejects.toThrow(refused)
+		expect(service.takeTurn).toHaveBeenCalledOnce()
 	})
 
 	it("subscribe takes a boolean from a trusted page", () => {

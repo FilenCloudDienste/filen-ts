@@ -79,7 +79,7 @@ async function readBytes(ref: VideoFileRef, token: string, maxBytes: number): Pr
 		return { status: "tooLarge" }
 	}
 
-	return { status: "ok", bytes: await runOp(sdkApi.downloadFileBytes(file, token)) }
+	return { status: "ok", bytes: await runOp(sdkApi.downloadFileBytes(file, token, true)) }
 }
 
 // Reads a player's small sidecars once each and keeps a subtitle file's bytes while it is among the latest: it is

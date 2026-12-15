@@ -471,6 +471,9 @@ export type DownloadParams = {
 	// path, then the branch deletes the destination and copies the now-deleted file onto itself —
 	// destroying the bytes the heal exists to replace (TC-04). Defaults to false.
 	bypassCache?: boolean
+	// When true, a FILE download is one the user waits on (Android's Open with): the SDK runs it ahead of bulk
+	// transfers and outside the files-at-once cap. Defaults to false.
+	interactive?: boolean
 }
 
 // Performs an upload against the SDK with full progress tracking. The two global signals
@@ -928,7 +931,8 @@ export async function downloadCore(
 		awaitExternalCompletionBeforeMarkingAsFinished,
 		signal,
 		preserveDestinationOnStart,
-		bypassCache
+		bypassCache,
+		interactive
 	}: DownloadParams
 ): Promise<
 	| {
@@ -1175,7 +1179,8 @@ export async function downloadCore(
 				},
 				ManagedFuture.new({
 					pauseSignal: compositePauseSignal.getSignal(),
-					abortSignal: wrappedAbortSignal
+					abortSignal: wrappedAbortSignal,
+					interactive
 				}),
 				{
 					signal: compositeAbortSignal

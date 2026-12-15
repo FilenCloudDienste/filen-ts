@@ -256,7 +256,8 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			applyNetwork(addon)
 		}
 
-		const clients = clientsFromSession(addon, message.session, message.logLevel, message.speed)
+		const initialSpeed = { speed: message.speed, filesAtOnce: message.filesAtOnce }
+		const clients = clientsFromSession(addon, message.session, message.logLevel, initialSpeed)
 
 		if (clients === null) {
 			fatal("session")
@@ -268,7 +269,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 
 		client = sessionClient
 		notifier.attach(sessionClient)
-		speed = createSpeedApplier(clients, message.speed, log)
+		speed = createSpeedApplier(clients, initialSpeed, log)
 
 		const offlineClients = offlineBindings(addon, clients.sync, clients.transfers)
 
@@ -628,7 +629,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				return
 			// Before init built the clients there is nothing to apply it to: main sends it only after init.
 			case "speed":
-				void speed?.apply(message.speed)
+				void speed?.apply(message)
 
 				return
 			// Kept until init built the client, then applied to it.

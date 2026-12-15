@@ -469,31 +469,55 @@ export const settings = {
 	download_limit: "Download limit",
 	/** Advanced → Transfers — download speed cap row subtitle */
 	download_limit_description: "Cap how fast files download to save data or battery",
-	/** Advanced → Transfers — performance preset row title */
-	transfer_performance: "Performance",
-	/** Advanced → Transfers — performance preset row subtitle */
-	transfer_performance_description: "How aggressively transfers run — higher uses more battery, memory and data",
+	/** Advanced → Transfers — speed preset row title */
+	transfer_performance: "Speed",
 	/** Advanced → Transfers — bandwidth picker option for no limit */
 	transfer_limit_unlimited: "Unlimited",
-	/** Advanced → Transfers — performance preset: fewest parallel chunks, steadiest on slow or unstable connections */
-	transfer_preset_slow_connection: "Slow connection",
-	/** Advanced → Transfers — performance preset: gentle (few parallel transfers) */
-	transfer_preset_battery_saver: "Battery saver",
-	/** Advanced → Transfers — performance preset: default */
+	/** Advanced → Transfers — speed preset: fewest transfers at once, steadiest on slow or unstable connections */
+	transfer_preset_slow_connection: "Gentle",
+	/** Advanced → Transfers — speed preset: few transfers at once, easy on battery */
+	transfer_preset_battery_saver: "Light",
+	/** Advanced → Transfers — speed preset: default */
 	transfer_preset_balanced: "Balanced",
-	/** Advanced → Transfers — performance preset: faster, heavier */
-	transfer_preset_performance: "Performance",
-	/** Advanced → Transfers — performance preset: most aggressive */
-	transfer_preset_maximum: "Maximum",
-	/** Advanced → Transfers — performance picker option that opens a prompt for a custom number of simultaneous chunks */
+	/** Advanced → Transfers — speed preset: faster, heavier */
+	transfer_preset_performance: "Fast",
+	/** Advanced → Transfers — speed preset: most aggressive */
+	transfer_preset_maximum: "Fastest",
+	/** Advanced → Transfers — speed row value while the user set their own number of parallel pieces per file */
+	transfer_speed_custom: "Custom",
+	/** Advanced → Transfers — speed row subtitle for Gentle */
+	transfer_speed_description_slow_connection: "Fewest transfers at once. Steadiest on slow or unstable connections.",
+	/** Advanced → Transfers — speed row subtitle for Light */
+	transfer_speed_description_battery_saver: "Few transfers at once. Easy on battery and data.",
+	/** Advanced → Transfers — speed row subtitle for Balanced */
+	transfer_speed_description_balanced: "A good mix of speed and battery use.",
+	/** Advanced → Transfers — speed row subtitle for Fast */
+	transfer_speed_description_performance: "More transfers at once. Uses more battery and memory.",
+	/** Advanced → Transfers — speed row subtitle for Fastest */
+	transfer_speed_description_maximum: "As many transfers at once as possible. Uses the most battery, memory and data.",
+	/** Advanced → Transfers — speed row subtitle while the user set their own number of parallel pieces per file */
+	transfer_speed_description_custom: "Your own number of parallel pieces per file.",
+	/** Advanced → Transfers — row title: how many files upload or download at the same time */
+	transfer_files_at_once: "Files at once",
+	/** Advanced → Transfers — files at once row subtitle */
+	transfer_files_at_once_description: "How many files upload or download together. The others wait their turn in order.",
+	/** Advanced → Transfers — files at once option that follows the speed; {{value}} is the number of files it means */
+	transfer_files_at_once_auto: "Auto ({{value}})",
+	/** Advanced → Transfers — files at once option that follows the speed, when that speed has no limit */
+	transfer_files_at_once_auto_no_limit: "Auto (no limit)",
+	/** Advanced → Transfers — row title: how many pieces of one file transfer at the same time */
+	transfer_pieces_per_file: "Parallel pieces per file",
+	/** Advanced → Transfers — parallel pieces per file row subtitle */
+	transfer_pieces_per_file_description: "How many pieces of each file move at once. Automatic follows the speed.",
+	/** Advanced → Transfers — parallel pieces per file option that follows the speed */
+	transfer_pieces_automatic: "Automatic",
+	/** Advanced → Transfers — parallel pieces per file option that opens a prompt for a custom number */
 	transfer_preset_custom: "Custom…",
-	/** Advanced → Transfers — performance row value for the custom choice; {{value}} is the number of simultaneous chunks */
-	transfer_preset_custom_value: "Custom ({{value}})",
-	/** Advanced → Transfers — title of the prompt asking for a custom number of simultaneous file chunks */
-	transfer_custom_concurrency_title: "Simultaneous chunks",
-	/** Advanced → Transfers — body of the custom chunk count prompt; {{max}} is the largest allowed number */
-	transfer_custom_concurrency_message: "How many file chunks transfer at once (1–{{max}}). Fewer is steadier on slow or unstable connections.",
-	/** Advanced → Transfers — error when the custom chunk count is not a whole number in range; {{max}} is the largest allowed number */
+	/** Advanced → Transfers — title of the prompt asking for a custom number of parallel pieces per file */
+	transfer_custom_concurrency_title: "Parallel pieces per file",
+	/** Advanced → Transfers — body of the custom pieces prompt; {{max}} is the largest allowed number */
+	transfer_custom_concurrency_message: "How many pieces of a file transfer at once (1–{{max}}). Fewer is steadier on slow or unstable connections.",
+	/** Advanced → Transfers — error when the custom pieces count is not a whole number in range; {{max}} is the largest allowed number */
 	transfer_custom_concurrency_invalid: "Enter a whole number from 1 to {{max}}.",
 
 	// ── Third party notices (thirdPartyNotices.tsx / thirdPartyNotice.tsx) ─────

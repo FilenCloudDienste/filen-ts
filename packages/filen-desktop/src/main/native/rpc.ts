@@ -47,7 +47,9 @@ type AnyResult = { ok: true; value: unknown } | { ok: false; error: DesktopSyncE
 export interface NativeRpc {
 	call<K extends SyncOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeResult<K>>
 	callMounts<K extends MountsOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeMountsResult<K>>
-	callTransfers<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeTransfersResult<K>>
+	// `timeoutMs` null: no timeout (a page upload's file turn waits in line for as long as the transfers before it take;
+	// the page's release or the host's exit ends the wait).
+	callTransfers<K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number | null): Promise<NativeTransfersResult<K>>
 	callOffline<K extends OfflineOp>(op: K, args: NativeOpArgs<K>, timeoutMs?: number): Promise<NativeOfflineResult<K>>
 	// false: the value is not what the call returns, so the host is broken. A reply nothing waits for (its call timed
 	// out) is dropped.
@@ -59,7 +61,7 @@ export interface NativeRpc {
 interface Waiting {
 	op: NativeOp
 	resolve: (result: AnyResult) => void
-	timer: NodeJS.Timeout
+	timer: NodeJS.Timeout | undefined
 }
 
 // Calls to one host process, matched to replies by id. A call never rejects: a lost host or a timeout is an error
@@ -69,14 +71,17 @@ export function createRpc(send: (call: NativeCall) => void): NativeRpc {
 	const waiting = new Map<number, Waiting>()
 
 	// settle checks the reply against the op, so its result is the op's own.
-	function request(op: NativeOp, args: unknown, timeoutMs: number): Promise<AnyResult> {
+	function request(op: NativeOp, args: unknown, timeoutMs: number | null): Promise<AnyResult> {
 		const id = nextId++
 
 		return new Promise(resolve => {
-			const timer = setTimeout(() => {
-				waiting.delete(id)
-				resolve({ ok: false, error: { code: "timeout" } })
-			}, timeoutMs)
+			const timer =
+				timeoutMs === null
+					? undefined
+					: setTimeout(() => {
+							waiting.delete(id)
+							resolve({ ok: false, error: { code: "timeout" } })
+						}, timeoutMs)
 
 			waiting.set(id, { op, resolve, timer })
 
@@ -95,7 +100,7 @@ export function createRpc(send: (call: NativeCall) => void): NativeRpc {
 			request(op, args, timeoutMs) as Promise<NativeResult<K>>,
 		callMounts: <K extends MountsOp>(op: K, args: NativeOpArgs<K>, timeoutMs = CALL_TIMEOUT_MS) =>
 			request(op, args, timeoutMs) as Promise<NativeMountsResult<K>>,
-		callTransfers: <K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs = CALL_TIMEOUT_MS) =>
+		callTransfers: <K extends TransfersOp>(op: K, args: NativeOpArgs<K>, timeoutMs: number | null = CALL_TIMEOUT_MS) =>
 			request(op, args, timeoutMs) as Promise<NativeTransfersResult<K>>,
 		callOffline: <K extends OfflineOp>(op: K, args: NativeOpArgs<K>, timeoutMs = CALL_TIMEOUT_MS) =>
 			request(op, args, timeoutMs) as Promise<NativeOfflineResult<K>>,

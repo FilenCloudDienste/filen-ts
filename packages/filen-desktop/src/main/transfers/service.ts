@@ -15,6 +15,7 @@ import {
 	type DesktopTransferOrigin,
 	type DesktopTransferOutcome,
 	type DesktopTransferProgress,
+	type DesktopFileTurn,
 	type DesktopTransferResult,
 	type DesktopTransferStart,
 	type DesktopUploadParent
@@ -39,6 +40,7 @@ import { LIST_TREE_TIMEOUT_MS, type NativeTransfersResult } from "../native/rpc.
 import type { Page } from "../pages.ts"
 import type { StagingEntry, StagingJournal } from "./journal.ts"
 import { freeTarget } from "./paths.ts"
+import { createFileTurns } from "./turns.ts"
 
 // Drive transfers on real paths, run by the native host: where downloads go (dialogs, the download directory pref,
 // keep-both names), the rows the page shows, the host's events fanned out per round, and every way a transfer ends
@@ -164,6 +166,16 @@ export interface TransfersService {
 	setPaused(ids: readonly string[], paused: boolean): void
 	list(): DesktopTransfer[]
 	subscribe(page: Page, on: boolean): void
+	// The page's uploads' turns among the host's files at once (turns.ts); a page's own only.
+	takeTurn(page: Page, id: string, paused: boolean): Promise<DesktopTransferResult<DesktopFileTurn>>
+	releaseTurn(page: Page, id: string): void
+	pauseTurn(page: Page, id: string, paused: boolean): void
+	// Turns the pages hold or wait for.
+	turns(): number
+	// Whether `userId`'s host is needed for transfers: rows, listings or file turns (turns are not counted by active(),
+	// as the quit confirmation counts the page's uploads itself).
+	demand(userId: string): boolean
+	// The page reloaded, crashed or closed: its subscription goes and its turns are given back.
 	pageGone(pageId: number): void
 	reveal(id: string): Promise<DesktopTransferResult<null>>
 	open(id: string): Promise<DesktopTransferResult<null>>
@@ -356,6 +368,13 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	// dirname + "\0" + collision key of the names in-flight downloads were given.
 	const reserved = new Set<string>()
 	const pages = new Map<number, Page>()
+	const turns = createFileTurns({
+		supervisor,
+		log,
+		onHostDown: down => {
+			push([{ t: "turns", hostDown: down }])
+		}
+	})
 	let hostRunning = false
 	// Bumped by each sign-out: a start begun before one must not reach the host.
 	let signOuts = 0
@@ -856,7 +875,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				file: item.ref,
 				path: target,
 				conflict: destination.kind === "exact" ? destination.conflict : "keepBoth",
-				...(uuid !== null && storedFileVariant(item.ref) && deps.offline.localPath(uuid) !== null ? { offline: true as const } : {})
+				...(uuid !== null && storedFileVariant(item.ref) && deps.offline.localPath(uuid) !== null
+					? { offline: true as const }
+					: {}),
+				// Open-in-app waits on the user: the SDK runs it ahead of bulk transfers. Drag-out and the page's stay bulk.
+				...(common.origin === "open" ? { interactive: true as const } : {})
 			},
 			row,
 			staging: { id, dir: path.dirname(target), names: [stagingName(id), ...(uuid === null ? [] : [stagingName(uuid)])], tree: false }
@@ -1375,10 +1398,23 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			}
 
 			pages.set(page.id, page)
-			page.send(CHANNELS.transfersEvents, [{ t: "snapshot", transfers: snapshot() }] satisfies DesktopTransferEvent[])
+			page.send(CHANNELS.transfersEvents, [
+				{ t: "snapshot", transfers: snapshot() },
+				...(turns.hostDown() ? [{ t: "turns", hostDown: true } as const] : [])
+			] satisfies DesktopTransferEvent[])
 		},
+		takeTurn: (page, id, paused) => turns.take(page.id, id, paused),
+		releaseTurn: (page, id) => {
+			turns.release(page.id, id)
+		},
+		pauseTurn: (page, id, paused) => {
+			turns.pause(page.id, id, paused)
+		},
+		turns: turns.count,
+		demand: userId => activeOf(userId) > 0 || turns.count() > 0,
 		pageGone: pageId => {
 			pages.delete(pageId)
+			turns.pageGone(pageId)
 		},
 		reveal: async id => {
 			const target = await finishedPath(id)
@@ -1463,6 +1499,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			const was = hostRunning
 
 			hostRunning = state.state === "running"
+			turns.hostChanged(state.state, generation)
 
 			if (!was || hostRunning) {
 				return
@@ -1485,6 +1522,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			const all = [...rows.values()]
 
 			signOuts++
+			turns.signedOut()
 			listings.clear()
 			armListings()
 			finished.clear()

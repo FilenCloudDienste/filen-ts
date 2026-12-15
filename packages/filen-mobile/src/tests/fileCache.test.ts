@@ -565,6 +565,24 @@ describe("FileCache", () => {
 			expect(auth.getSdkClients).not.toHaveBeenCalled()
 		})
 
+		it("downloads previews as interactive (ahead of bulk transfers, outside the files-at-once cap)", async () => {
+			const { ManagedFuture } = await import("@filen/sdk-rs")
+			const cache = await createFileCache()
+			const item = wrapDrive(makeFileItem("interactive-uuid", "interactive.bin"))
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					downloadFileToPath: vi.fn().mockImplementation(async (_anyFile: unknown, path: string) => {
+						fs.set("file://" + path, new Uint8Array([1]))
+					})
+				}
+			} as never)
+
+			await cache.get({ item })
+
+			expect(vi.mocked(ManagedFuture.new)).toHaveBeenCalledWith(expect.objectContaining({ interactive: true }))
+		})
+
 		it("writes the metadata sidecar atomically (temp file + single overwriting move)", async () => {
 			const cache = await createFileCache()
 			const item = wrapDrive(makeFileItem("atomic-uuid", "atomic.bin"))

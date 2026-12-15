@@ -8,7 +8,11 @@ import {
 	FULL_CHUNK_BYTES,
 	MOBILE_CUSTOM_CONCURRENCY_MAX,
 	clampCustomConcurrency,
-	mobileTransferValues
+	mobileTransferValues,
+	filesAtOnceOf,
+	normalizeFilesAtOnce,
+	transferLimitDisplay,
+	type FilesAtOnceOverride
 } from "@filen/shared"
 
 // Holds a TransferPerformanceChoice (a preset name, or "custom").
@@ -17,12 +21,11 @@ export const TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY = "transfers.performan
 export const TRANSFER_CUSTOM_CONCURRENCY_SECURE_STORE_KEY = "transfers.customConcurrency"
 export const TRANSFER_UPLOAD_LIMIT_KBPS_SECURE_STORE_KEY = "transfers.uploadLimitKbps"
 export const TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY = "transfers.downloadLimitKbps"
+// A FilesAtOnceOverride; absent (or null, or anything else) is Auto: the choice's own cap.
+export const TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY = "transfers.filesAtOnce"
 
 // API request-rate governor (requests/sec). Not user-tunable — pinned to today's value.
 export const SDK_RATE_LIMIT_PER_SEC = 128
-
-// 1 / 2 / 5 / 10 / 25 / 50 MB/s in KB/s (1024-based). null = unlimited. All ≥ the SDK's 16 KB/s upload floor.
-export const TRANSFER_BANDWIDTH_PRESETS_KBPS: readonly number[] = [1024, 2048, 5120, 10240, 25600, 51200]
 
 export type ResolvedTransferConfig = {
 	concurrency: number
@@ -31,6 +34,8 @@ export type ResolvedTransferConfig = {
 	maxIoMemoryUsage: number
 	uploadKbps: number | undefined
 	downloadKbps: number | undefined
+	// Files transferring at once, as the SDK takes it (0 = no cap).
+	maxConcurrentFiles: number
 }
 
 // A custom count that was never set (or is unreadable) starts at the default preset's.
@@ -72,7 +77,8 @@ export function resolveTransferValues(choice: TransferPerformanceChoice, customC
 export const DEFAULT_RESOLVED_TRANSFER_CONFIG: ResolvedTransferConfig = {
 	...resolveTransferValues(DEFAULT_TRANSFER_PERFORMANCE_PRESET, DEFAULT_CUSTOM_CONCURRENCY),
 	uploadKbps: undefined,
-	downloadKbps: undefined
+	downloadKbps: undefined,
+	maxConcurrentFiles: filesAtOnceOf(DEFAULT_TRANSFER_PERFORMANCE_PRESET, undefined)
 }
 
 export function normalizeTransferChoice(value: unknown): TransferPerformanceChoice {
@@ -104,17 +110,20 @@ function normalizeKbps(value: unknown): number | undefined {
 
 // Non-reactive one-shot read for boot/auth (mirrors theme.ts getInitialThemeSetting).
 export async function getResolvedTransferConfig(): Promise<ResolvedTransferConfig> {
-	const [choiceRaw, customRaw, uploadRaw, downloadRaw] = await Promise.all([
+	const [choiceRaw, customRaw, uploadRaw, downloadRaw, filesAtOnceRaw] = await Promise.all([
 		secureStore.get<TransferPerformanceChoice>(TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY),
 		secureStore.get<number>(TRANSFER_CUSTOM_CONCURRENCY_SECURE_STORE_KEY),
 		secureStore.get<number | null>(TRANSFER_UPLOAD_LIMIT_KBPS_SECURE_STORE_KEY),
-		secureStore.get<number | null>(TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY)
+		secureStore.get<number | null>(TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY),
+		secureStore.get<FilesAtOnceOverride | null>(TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY)
 	])
+	const choice = normalizeTransferChoice(choiceRaw)
 
 	return {
-		...resolveTransferValues(normalizeTransferChoice(choiceRaw), normalizeCustomConcurrency(customRaw)),
+		...resolveTransferValues(choice, normalizeCustomConcurrency(customRaw)),
 		uploadKbps: normalizeKbps(uploadRaw),
-		downloadKbps: normalizeKbps(downloadRaw)
+		downloadKbps: normalizeKbps(downloadRaw),
+		maxConcurrentFiles: filesAtOnceOf(choice, normalizeFilesAtOnce(filesAtOnceRaw))
 	}
 }
 
@@ -142,7 +151,10 @@ export function buildJsClientConfig(resolved: ResolvedTransferConfig): JsClientC
 		archiveRetainedBudget: undefined,
 		// The SDK's 5 ms default: concurrent calls to a route with a bulk twin go out as one request
 		// (fewer API requests for bulk actions); the first call of a burst is never delayed.
-		batchWindowMs: undefined
+		batchWindowMs: undefined,
+		// The authed client shares this state, so the cap reaches it too; a change applies live
+		// through setMaxConcurrentFiles (auth.applyFilesAtOnce).
+		maxConcurrentFiles: resolved.maxConcurrentFiles
 	}
 }
 
@@ -151,8 +163,31 @@ export function bandwidthKbpsToSdkArg(kbps: number | null | undefined): number {
 	return kbps ?? 0
 }
 
-export function kbpsToMbLabel(kbps: number): string {
-	return `${kbps / 1024} MB/s`
+// Mobile stores an unlimited limit as null; the shared helpers and the SDK take 0. These two are the only crossing.
+export function storedLimitToKbps(stored: number | null): number {
+	return stored ?? 0
+}
+
+export function kbpsToStoredLimit(kbps: number): number | null {
+	return kbps === 0 ? null : kbps
+}
+
+export function transferLimitLabel(stored: number | null, unlimitedLabel: string): string {
+	const display = transferLimitDisplay(storedLimitToKbps(stored))
+
+	switch (display.kind) {
+		case "unlimited": {
+			return unlimitedLabel
+		}
+
+		case "mbps": {
+			return `${display.value} MB/s`
+		}
+
+		case "kbps": {
+			return `${display.value} KB/s`
+		}
+	}
 }
 
 export function useTransferPerformanceChoice(): [
@@ -172,4 +207,8 @@ export function useUploadLimitKbps(): [number | null, (next: number | null | ((p
 
 export function useDownloadLimitKbps(): [number | null, (next: number | null | ((prev: number | null) => number | null)) => void] {
 	return useSecureStore<number | null>(TRANSFER_DOWNLOAD_LIMIT_KBPS_SECURE_STORE_KEY, null)
+}
+
+export function useFilesAtOnce(): [FilesAtOnceOverride | null, (next: FilesAtOnceOverride | null | ((prev: FilesAtOnceOverride | null) => FilesAtOnceOverride | null)) => void] {
+	return useSecureStore<FilesAtOnceOverride | null>(TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY, null)
 }

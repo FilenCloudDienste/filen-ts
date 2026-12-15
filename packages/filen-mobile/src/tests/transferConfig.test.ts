@@ -27,7 +27,10 @@ import {
 	TRANSFER_CUSTOM_CONCURRENCY_SECURE_STORE_KEY,
 	buildJsClientConfig,
 	bandwidthKbpsToSdkArg,
-	kbpsToMbLabel,
+	transferLimitLabel,
+	storedLimitToKbps,
+	kbpsToStoredLimit,
+	TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY,
 	DEFAULT_RESOLVED_TRANSFER_CONFIG,
 	TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY,
 	TRANSFER_UPLOAD_LIMIT_KBPS_SECURE_STORE_KEY,
@@ -189,6 +192,34 @@ describe("transferConfig — getResolvedTransferConfig", () => {
 		expect((await getResolvedTransferConfig()).concurrency).toBe(2)
 	})
 
+	it("resolves files at once from the preset when no override is stored (Auto)", async () => {
+		const caps = { slowConnection: 1, batterySaver: 2, balanced: 3, performance: 6, maximum: 0 } as const
+
+		for (const [preset, cap] of Object.entries(caps)) {
+			storeValues[TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY] = preset
+
+			expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(cap)
+		}
+
+		storeValues[TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY] = "custom"
+
+		expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(3)
+		expect(DEFAULT_RESOLVED_TRANSFER_CONFIG.maxConcurrentFiles).toBe(3)
+	})
+
+	it("lets a stored files-at-once override win over the preset, and treats null or junk as Auto", async () => {
+		storeValues[TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY] = "maximum"
+		storeValues[TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY] = 5
+
+		expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(5)
+
+		for (const junk of [null, 4, "3", 0]) {
+			storeValues[TRANSFER_FILES_AT_ONCE_SECURE_STORE_KEY] = junk
+
+			expect((await getResolvedTransferConfig()).maxConcurrentFiles).toBe(0)
+		}
+	})
+
 	it("falls back to balanced for an unknown stored preset string", async () => {
 		storeValues[TRANSFER_PERFORMANCE_PRESET_SECURE_STORE_KEY] = "turbo"
 
@@ -204,7 +235,8 @@ describe("transferConfig — buildJsClientConfig", () => {
 			maxParallelRequests: 160,
 			maxIoMemoryUsage: 96 * MIB,
 			uploadKbps: 5120,
-			downloadKbps: undefined
+			downloadKbps: undefined,
+			maxConcurrentFiles: 6
 		})
 
 		expect(cfg.concurrency).toBe(160)
@@ -217,6 +249,7 @@ describe("transferConfig — buildJsClientConfig", () => {
 		expect(cfg.archiveCodecMemBudget).toBeUndefined()
 		expect(cfg.archiveJobConcurrency).toBeUndefined()
 		expect(cfg.batchWindowMs).toBeUndefined()
+		expect(cfg.maxConcurrentFiles).toBe(6)
 	})
 })
 
@@ -227,8 +260,17 @@ describe("transferConfig — helpers", () => {
 		expect(bandwidthKbpsToSdkArg(5120)).toBe(5120)
 	})
 
-	it("kbpsToMbLabel renders MB/s (1024-based)", () => {
-		expect(kbpsToMbLabel(1024)).toBe("1 MB/s")
-		expect(kbpsToMbLabel(51200)).toBe("50 MB/s")
+	it("transferLimitLabel renders unlimited, MB/s (1024-based) and an off-list KB/s value", () => {
+		expect(transferLimitLabel(null, "Unlimited")).toBe("Unlimited")
+		expect(transferLimitLabel(1024, "Unlimited")).toBe("1 MB/s")
+		expect(transferLimitLabel(51200, "Unlimited")).toBe("50 MB/s")
+		expect(transferLimitLabel(1500, "Unlimited")).toBe("1500 KB/s")
+	})
+
+	it("maps the stored null (unlimited) to the shared 0 and back", () => {
+		expect(storedLimitToKbps(null)).toBe(0)
+		expect(storedLimitToKbps(2048)).toBe(2048)
+		expect(kbpsToStoredLimit(0)).toBeNull()
+		expect(kbpsToStoredLimit(2048)).toBe(2048)
 	})
 })

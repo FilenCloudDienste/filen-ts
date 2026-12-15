@@ -296,7 +296,7 @@ describe("usePlaylistsQuery request counts", () => {
 		await focus()
 
 		expect(counts()).toEqual({ list: 2, download: 4 })
-		expect(downloadFileBytes).toHaveBeenLastCalledWith(expect.objectContaining({ uuid: EDITED_FILE_UUID }), expect.any(String))
+		expect(downloadFileBytes).toHaveBeenLastCalledWith(expect.objectContaining({ uuid: EDITED_FILE_UUID }), expect.any(String), true)
 	})
 
 	it("a playlist created elsewhere is read on the next focus, not while the list is open", async () => {

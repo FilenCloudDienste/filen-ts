@@ -199,8 +199,9 @@ export function buildOpenWithButton({ item, id, t }: { item: DriveItem; id: stri
 			// Run the download non-blocking: progress + speed already surface in the floating transfer bar
 			// (and the Android notification) via transfers.download, so a full-screen blocking loader would
 			// only freeze the app on large files. The native app chooser opens once the download resolves.
-			// Mirrors Export, but hands the file to ACTION_VIEW instead of the OS share sheet.
-			const result = await run(async () => await downloadFileItemToTmp(item))
+			// Mirrors Export, but hands the file to ACTION_VIEW instead of the OS share sheet, and the user waits
+			// on it: interactive (Export stays bulk).
+			const result = await run(async () => await downloadFileItemToTmp(item, { interactive: true }))
 
 			if (!result.success) {
 				logger.error("drive", "open with download failed", { error: result.error, uuid: item.data.uuid })

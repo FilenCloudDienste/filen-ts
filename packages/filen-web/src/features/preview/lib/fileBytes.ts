@@ -28,7 +28,7 @@ export async function loadDriveFileBytes(
 			previewCacheScope("authed", undefined),
 			item.data.uuid,
 			Number(file.size),
-			() => runOp(sdkApi.downloadFileBytes(file, token)),
+			() => runOp(sdkApi.downloadFileBytes(file, token, true)),
 			{
 				...(signal === undefined ? {} : { signal }),
 				...(options?.cache === false ? { store: false, reserve: false } : {})

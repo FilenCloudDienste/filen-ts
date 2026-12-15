@@ -28,7 +28,8 @@ const {
 	const mockAuth = {
 		isAuthed: vi.fn(),
 		setSdkClients: vi.fn(),
-		loadTransferConfig: vi.fn()
+		loadTransferConfig: vi.fn(),
+		syncTransferSidecar: vi.fn()
 	}
 
 	const mockCache = {
@@ -170,6 +171,26 @@ beforeEach(() => {
 })
 
 describe("setup.setup", () => {
+	it("hands the files-at-once cap to the providers once, after the transfer config loads, when signed in", async () => {
+		mockAuth.isAuthed.mockResolvedValue({ isAuthed: true, stringifiedClient: STRINGIFIED_CLIENT })
+		mockAuth.loadTransferConfig.mockImplementationOnce(async () => {
+			expect(mockAuth.syncTransferSidecar).not.toHaveBeenCalled()
+		})
+
+		await setup.setup()
+
+		expect(mockAuth.syncTransferSidecar).toHaveBeenCalledTimes(1)
+		expect(mockAuth.loadTransferConfig.mock.invocationCallOrder[0]).toBeLessThan(
+			mockAuth.syncTransferSidecar.mock.invocationCallOrder[0] ?? 0
+		)
+	})
+
+	it("leaves the providers' sidecar alone when signed out", async () => {
+		await setup.setup()
+
+		expect(mockAuth.syncTransferSidecar).not.toHaveBeenCalled()
+	})
+
 	// The Files.app hint is the whole point of the reconcile chain, and until
 	// now nothing asserted it fired — both stubs were pinned to false, so the
 	// toast path was never taken by any test.

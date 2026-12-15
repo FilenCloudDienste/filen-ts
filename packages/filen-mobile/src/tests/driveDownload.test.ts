@@ -1810,6 +1810,22 @@ describe("downloadFileItemToTmp", () => {
 		expect(file?.exists).toBe(true)
 	})
 
+	it("downloads in bulk by default (Export) and interactive only when asked (Open with)", async () => {
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.File }) => {
+			destination.writeSync("data")
+
+			return { files: [destination], directories: [] }
+		})
+
+		await downloadFileItemToTmp(makeFileItem({ name: "doc.pdf" }))
+
+		expect(mockTransfersDownload.mock.lastCall?.[0]).toMatchObject({ interactive: undefined })
+
+		await downloadFileItemToTmp(makeFileItem({ name: "doc.pdf" }), { interactive: true })
+
+		expect(mockTransfersDownload.mock.lastCall?.[0]).toMatchObject({ interactive: true })
+	})
+
 	it("returns null when the download is aborted", async () => {
 		mockTransfersDownload.mockResolvedValueOnce(null)
 

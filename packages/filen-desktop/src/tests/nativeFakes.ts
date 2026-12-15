@@ -39,6 +39,7 @@ import type {
 } from "@filen/sdk-rs"
 import type { DesktopSpeed } from "@filen/shared/desktop"
 import type { NativeSdk, SyncEngine } from "../native/addon.ts"
+import type { NativeFilesAtOnce, NativeSpeed } from "../shared/nativeProtocol.ts"
 import type { TransferClient, TransferSdk } from "../native/transfers.ts"
 
 // The speed main sends by default: both clients balanced, unlimited.
@@ -46,6 +47,12 @@ export const SPEED: DesktopSpeed = {
 	sync: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 },
 	transfers: { preset: "balanced", customConcurrency: 48, uploadKbps: 0, downloadKbps: 0 }
 }
+
+// The files-at-once caps of balanced on Auto.
+export const FILES_AT_ONCE: NativeFilesAtOnce = { sync: 3, transfers: 3 }
+
+// What the host's clients run with by default, as the supervisor and the applier take it.
+export const NATIVE_SPEED: NativeSpeed = { speed: SPEED, filesAtOnce: FILES_AT_ONCE }
 
 // The addon's values the host reads, with the napi enums' numbers.
 class FakeInner {
@@ -435,22 +442,41 @@ export function fakeEngine(pairs: SyncPairInfo[] = [pairInfo()]) {
 
 export class FakePauseSignal {
 	#paused = false
+	readonly #listeners = new Set<(paused: boolean) => void>()
 
 	isPaused(): boolean {
 		return this.#paused
 	}
 
 	pause(): void {
-		this.#paused = true
+		this.#set(true)
 	}
 
 	resume(): void {
-		this.#paused = false
+		this.#set(false)
+	}
+
+	// The fake file turns' only: what the SDK sees of a pause.
+	onChange(listener: (paused: boolean) => void): void {
+		this.#listeners.add(listener)
+	}
+
+	#set(paused: boolean): void {
+		if (paused === this.#paused) {
+			return
+		}
+
+		this.#paused = paused
+
+		for (const listener of this.#listeners) {
+			listener(paused)
+		}
 	}
 }
 
 export class FakeManagedAbortSignal {
 	#aborted = false
+	readonly #listeners = new Set<() => void>()
 
 	aborted(): boolean {
 		return this.#aborted
@@ -458,6 +484,114 @@ export class FakeManagedAbortSignal {
 
 	markAborted(): void {
 		this.#aborted = true
+
+		for (const listener of this.#listeners) {
+			listener()
+		}
+	}
+
+	// The fake file turns' only: what the SDK sees of an abort.
+	onAbort(listener: () => void): void {
+		this.#listeners.add(listener)
+	}
+}
+
+// One place of FakeFileTurns, given back once.
+export class FakeFileTurn {
+	released = false
+	readonly giveBack: () => void
+
+	constructor(giveBack: () => void) {
+		this.giveBack = giveBack
+	}
+
+	release(): void {
+		if (!this.released) {
+			this.released = true
+			this.giveBack()
+		}
+	}
+}
+
+// takeFileTurn as the SDK serves it, at `cap` places: turns in call order, a waiting one dropped by its abort (rejecting
+// Cancelled), a held one given back by its release or its abort. A paused turn holds no place: one in line is passed
+// over until resumed, a held one frees its place and takes it back on resume at once, past the cap if need be.
+export class FakeFileTurns {
+	readonly #waiting: { future: ManagedFuture; resolve(turn: FakeFileTurn): void; reject(error: unknown): void }[] = []
+	held = 0
+	readonly given: FakeFileTurn[] = []
+	readonly cap: number
+
+	constructor(cap: number) {
+		this.cap = cap
+	}
+
+	readonly take = (future: ManagedFuture): Promise<FakeFileTurn> =>
+		new Promise((resolve, reject) => {
+			const waiter = { future, resolve, reject }
+			const signal = future.abortSignal as unknown as FakeManagedAbortSignal
+			const pause = future.pauseSignal as unknown as FakePauseSignal | undefined
+
+			this.#waiting.push(waiter)
+			signal.onAbort(() => {
+				const at = this.#waiting.indexOf(waiter)
+
+				if (at >= 0) {
+					this.#waiting.splice(at, 1)
+					reject(sdkError(fakeSdk.ErrorKind.Cancelled))
+				}
+			})
+			pause?.onChange(paused => {
+				if (!paused && this.#waiting.includes(waiter)) {
+					this.#pump()
+				}
+			})
+			this.#pump()
+		})
+
+	#pump(): void {
+		while (this.held < this.cap) {
+			const at = this.#waiting.findIndex(waiter => waiter.future.pauseSignal?.isPaused() !== true)
+			const next = this.#waiting[at]
+
+			if (next === undefined) {
+				return
+			}
+
+			this.#waiting.splice(at, 1)
+			this.held++
+
+			let holding = true
+			const turn = new FakeFileTurn(() => {
+				if (holding) {
+					holding = false
+					this.held--
+					this.#pump()
+				}
+			})
+			const signal = next.future.abortSignal as unknown as FakeManagedAbortSignal
+			const pause = next.future.pauseSignal as unknown as FakePauseSignal | undefined
+
+			signal.onAbort(() => {
+				turn.release()
+			})
+			pause?.onChange(paused => {
+				if (turn.released) {
+					return
+				}
+
+				if (paused && holding) {
+					holding = false
+					this.held--
+					this.#pump()
+				} else if (!paused && !holding) {
+					holding = true
+					this.held++
+				}
+			})
+			this.given.push(turn)
+			next.resolve(turn)
+		}
 	}
 }
 

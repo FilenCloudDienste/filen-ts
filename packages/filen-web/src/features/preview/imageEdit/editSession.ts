@@ -81,7 +81,7 @@ function wholeBytes(item: DriveItem, cacheScope: string | null, signal: AbortSig
 		cacheScope,
 		item.data.uuid,
 		Number(file.size),
-		() => cancellable(signal, token => runOp(sdkApi.downloadFileBytes(file, token))),
+		() => cancellable(signal, token => runOp(sdkApi.downloadFileBytes(file, token, true))),
 		{ signal }
 	)
 }

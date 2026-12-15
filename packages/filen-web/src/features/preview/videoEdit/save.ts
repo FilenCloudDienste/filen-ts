@@ -80,6 +80,8 @@ export interface VideoSaveDeps {
 	checkQuota: (neededBytes: bigint) => Promise<QuotaVerdict>
 	transfers: Pick<TransfersStore, "add" | "settle" | "remove" | "setItem" | "setSize">
 	isPaused: (transferId: string) => boolean
+	// The transfer row's upload waits for its turn among the desktop host's files at once (never in a browser).
+	waitingForTurn: (transferId: string) => boolean
 	// The bytes the transfer row's upload has sent so far.
 	uploadedBytes: (transferId: string) => number
 	cancelTransfer: (transferId: string) => void
@@ -415,8 +417,9 @@ async function runSave(
 				return
 			}
 
-			// A paused row makes no progress by design: its stall window starts over when it resumes.
-			if (deps.isPaused(id)) {
+			// A paused row, or one whose upload waits for its turn, makes no progress by design: its stall window starts
+			// over once it moves again.
+			if (deps.isPaused(id) || deps.waitingForTurn(id)) {
 				liveness.lastAdvance = now
 
 				return
@@ -454,7 +457,8 @@ async function runSave(
 				{ ...deps.saveDeps, checkQuota: deps.checkQuota },
 				{
 					item: own,
-					content: { port: save.port2, quotaBytes: plan.estimateBytes * QUOTA_MARGIN, transferId: id },
+					// Queued with the other transfers under the desktop app's files at once, unlike an editor's save.
+					content: { port: save.port2, quotaBytes: plan.estimateBytes * QUOTA_MARGIN, transferId: id, fileTurn: true },
 					...(copyName === null ? {} : { asNewFile: copyName }),
 					times: editedSaveTimes(item, deps.now()),
 					mime: containerMime(plan.container)

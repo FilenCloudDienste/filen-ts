@@ -155,7 +155,7 @@ function parseBytes(bytes: Uint8Array): LibraryConfigDoc | "newer" | null {
 }
 
 async function readFileDoc(file: SdkFile): Promise<LibraryConfigDoc | "newer" | null> {
-	return parseBytes(await runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID())))
+	return parseBytes(await runOp(sdkApi.downloadFileBytes(file, crypto.randomUUID(), true)))
 }
 
 function isDoc(value: LibraryConfigDoc | "newer" | null): value is LibraryConfigDoc {

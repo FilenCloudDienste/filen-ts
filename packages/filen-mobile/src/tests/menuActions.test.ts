@@ -167,7 +167,8 @@ vi.mock("@/lib/serializer", () => ({
 
 import { buildUndecryptableMenuButtons } from "@/features/drive/components/item/menuActionsUndecryptable"
 import { confirmedDriveAction } from "@/features/drive/components/item/menuActionsShared"
-import { buildDownloadSubButtons, buildExportButton } from "@/features/drive/components/item/menuActionsDownload"
+import { buildDownloadSubButtons, buildExportButton, buildOpenWithButton } from "@/features/drive/components/item/menuActionsDownload"
+import { downloadFileItemToTmp } from "@/features/drive/driveDownload"
 import { Platform } from "react-native"
 import type { DriveItem } from "@/types"
 import type { DrivePath } from "@/hooks/useDrivePath"
@@ -912,5 +913,35 @@ describe("buildExportButton", () => {
 		const btn = buildExportButton({ item: makeFile(null), id: "export", t })
 
 		expect(btn).toBeNull()
+	})
+	// Owner decision: Export is a bulk download; only Android's Open with is interactive.
+	it("downloads in bulk, without asking for an interactive download", async () => {
+		vi.mocked(downloadFileItemToTmp).mockResolvedValueOnce(null)
+
+		const item = makeFile({ name: "file.txt" })
+
+		await buildExportButton({ item, id: "export", t })?.onPress?.()
+
+		expect(vi.mocked(downloadFileItemToTmp)).toHaveBeenCalledWith(item)
+	})
+})
+
+describe("buildOpenWithButton", () => {
+	it("asks for an interactive download on Android (the user waits on it)", async () => {
+		const previousOS = Platform.OS
+
+		Platform.OS = "android"
+
+		try {
+			vi.mocked(downloadFileItemToTmp).mockResolvedValueOnce(null)
+
+			const item = makeFile({ name: "file.txt" })
+
+			await buildOpenWithButton({ item, id: "openWith", t })?.onPress?.()
+
+			expect(vi.mocked(downloadFileItemToTmp)).toHaveBeenCalledWith(item, { interactive: true })
+		} finally {
+			Platform.OS = previousOS
+		}
 	})
 })

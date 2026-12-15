@@ -6,6 +6,7 @@ import { SdkShapeError, ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import {
 	type FromNative,
+	type HostFileTurn,
 	type NativeOpArgs,
 	type NativeOpResult,
 	type NativeTransferEvent,
@@ -33,7 +34,9 @@ import { classifyTransfer, classifyTransferItem, isCancelled, TransferCommitErro
 
 // The napi transfer surface the registry uses. SDK items reach it from sdkShapes, which builds each one for its
 // variant and checks every field; the registry reads only the facts it needs off them (fileFacts).
-export type TransferClient = Pick<Napi.JsClient, (typeof TRANSFER_METHODS)[number]>
+export type TransferClient = Pick<Napi.JsClient, (typeof TRANSFER_METHODS)[number]> &
+	// Absent from an addon older than the file turns: a take is then "unsupported" and the page's upload goes on without.
+	Partial<Pick<Napi.JsClient, "takeFileTurn">>
 
 export interface TransferSdk extends TransferErrorSdk, Pick<typeof Napi, "PauseSignal" | "ManagedAbortController"> {}
 
@@ -47,6 +50,12 @@ export interface TransferRegistry {
 		maxEntries: number
 	}): Promise<{ entries: NativeTreeEntry[] } | { tooMany: number }>
 	releaseTree(listingId: string): void
+	// A turn among the client's files at once for an upload another client runs (the page's), in line with this client's
+	// own transfers: resolves "held" once had, "released" once released or aborted before that, "unsupported" at once
+	// without takeFileTurn. Held until released or abortAll; `paused` holds no place until resumed.
+	takeTurn(id: string, paused: boolean): Promise<HostFileTurn>
+	releaseTurns(ids: readonly string[]): void
+	pauseTurn(id: string, paused: boolean): void
 	// Aborts everything and posts nothing from then on: main's view of the host is the only source of "interrupted".
 	abortAll(): void
 	// Running transfers plus held listings.
@@ -185,6 +194,13 @@ function dirWithContextOf(ref: DesktopSdkRef): Napi.AnyDirWithContext {
 	return ubrnOf(ref.variant, parseEnvelope(ref.value)) as Napi.AnyDirWithContext
 }
 
+// A file turn the page's upload takes: its pause and abort, and the turn once had.
+interface Turn {
+	readonly controller: Napi.ManagedAbortController
+	readonly pause: Napi.PauseSignal
+	held: Napi.FileTurn | null
+}
+
 // A sentinel for a transfer cancelled before its SDK call started.
 class Cancelled extends Error {}
 
@@ -213,6 +229,11 @@ export function createTransferRegistry(
 	const dirty = new Set<Entry>()
 	let settles: NativeTransferEvent[] = []
 	const listings = new Map<string, Listing>()
+	const turns = new Map<string, Turn>()
+	// A turn's last pause state or its release that came before its take: main forwards them as soon as it has them, and
+	// a take that waited for this host to start can arrive after them. Taken by the take (or ended by a release); the
+	// rare one whose take never comes goes with the host.
+	const early = new Map<string, boolean | "released">()
 	// Listings in flight, each with what stops its SDK calls: a release aborts and removes it, so the listing stops and
 	// nothing it found is held.
 	const pendingListings = new Map<string, AbortController>()
@@ -423,6 +444,19 @@ export function createTransferRegistry(
 		entry.abort.abort()
 		wake(entry)
 		entry.waiting?.()
+	}
+
+	// Gives a turn back: at once when had, else its abort drops it from the line (a paused one's abort takes effect on
+	// its resume, so it is resumed after).
+	function giveBack(turn: Turn): void {
+		if (turn.held !== null) {
+			turn.held.release()
+
+			return
+		}
+
+		turn.controller.abort()
+		turn.pause.resume()
 	}
 
 	function ensureRunning(entry: Entry): void {
@@ -920,7 +954,12 @@ export function createTransferRegistry(
 					spec,
 					controller,
 					pause,
-					future: { abortSignal: controller.signal(), pauseSignal: pause },
+					// Open-in-app runs ahead of bulk transfers, outside the files-at-once cap.
+					future: {
+						abortSignal: controller.signal(),
+						pauseSignal: pause,
+						interactive: spec.t === "downloadFile" && spec.interactive === true ? true : undefined
+					},
 					abort: new AbortController(),
 					resumed: new Set(),
 					size: 0,
@@ -1081,8 +1120,92 @@ export function createTransferRegistry(
 			pendingListings.delete(listingId)
 			listings.delete(listingId)
 		},
+		takeTurn: async (id, paused) => {
+			if (closed || turns.has(id)) {
+				throw new Error(closed ? "transfers stopped" : `turn ${id} is already taken`)
+			}
+
+			if (client.takeFileTurn === undefined) {
+				return "unsupported"
+			}
+
+			const before = early.get(id)
+
+			early.delete(id)
+
+			if (before === "released") {
+				return "released"
+			}
+
+			const controller = new sdk.ManagedAbortController()
+			const pause = new sdk.PauseSignal()
+			const turn: Turn = { controller, pause, held: null }
+
+			if (before ?? paused) {
+				pause.pause()
+			}
+
+			turns.set(id, turn)
+
+			let held: Napi.FileTurn
+
+			try {
+				held = await client.takeFileTurn({ abortSignal: controller.signal(), pauseSignal: pause, interactive: undefined })
+			} catch (error) {
+				// Released while in line (by main or abortAll).
+				if (turns.get(id) !== turn) {
+					return "released"
+				}
+
+				turns.delete(id)
+
+				throw error
+			}
+
+			if (turns.get(id) !== turn) {
+				held.release()
+
+				return "released"
+			}
+
+			turn.held = held
+
+			return "held"
+		},
+		releaseTurns: ids => {
+			for (const id of ids) {
+				const turn = turns.get(id)
+
+				if (turn === undefined) {
+					early.set(id, "released")
+				} else {
+					turns.delete(id)
+					giveBack(turn)
+				}
+			}
+		},
+		pauseTurn: (id, paused) => {
+			const pause = turns.get(id)?.pause
+
+			if (pause === undefined) {
+				if (early.get(id) !== "released") {
+					early.set(id, paused)
+				}
+			} else if (paused) {
+				pause.pause()
+			} else {
+				pause.resume()
+			}
+		},
 		abortAll: () => {
 			closed = true
+
+			for (const turn of turns.values()) {
+				giveBack(turn)
+			}
+
+			turns.clear()
+			early.clear()
 
 			if (timer !== null) {
 				clearTimeout(timer)
@@ -1129,6 +1252,17 @@ export function transferOps(registry: TransferRegistry, client: OpenResolveClien
 		transfersListTree: args => registry.listTree(args),
 		transfersReleaseTree: args => {
 			registry.releaseTree(args.listingId)
+
+			return Promise.resolve(null)
+		},
+		transfersTakeTurn: async args => ({ turn: await registry.takeTurn(args.id, args.paused) }),
+		transfersReleaseTurns: args => {
+			registry.releaseTurns(args.ids)
+
+			return Promise.resolve(null)
+		},
+		transfersPauseTurn: args => {
+			registry.pauseTurn(args.id, args.paused)
 
 			return Promise.resolve(null)
 		},

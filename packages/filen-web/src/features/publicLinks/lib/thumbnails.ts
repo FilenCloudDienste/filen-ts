@@ -13,7 +13,7 @@ import { deleteLinkThumbnail, readLinkThumbnail, storeLinkThumbnail } from "@/fe
 export const LINK_THUMB_READERS: ThumbByteReaders = {
 	access: "anon",
 	heldScope: null,
-	downloadFileBytes: (file, token) => sdkApi.downloadLinkedFileBytesAnon(file, token),
+	downloadFileBytes: (file, token) => sdkApi.downloadLinkedFileBytesAnon(file, token, true),
 	readFileBytesRange: (file, start, end, token) => sdkApi.readLinkedFileBytesRangeAnon(file, start, end, token),
 	readVideoProbe: (file, _uuid, tier, token) => sdkApi.readLinkedVideoProbeAnon(file, tier, token),
 	openRangePort: (port, file, token) => sdkApi.openLinkedRangePortAnon(port, file, token),

@@ -1,105 +1,79 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { DESKTOP_SPEED_KBPS_MAX, type DesktopClientSpeed, type DesktopSpeed } from "@filen/shared/desktop"
-import { DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX, TRANSFER_PERFORMANCE_CHOICES } from "@filen/shared"
 import { SettingsGroup } from "@/features/settings/components/settingsLayout"
-import { SettingsNumberRow, SettingsSelectRow } from "@/features/settings/components/settingRows"
-import { PRESET_LABEL_KEYS } from "@/features/settings/lib/presetLabels"
+import { TransferSettingsCard } from "@/features/settings/components/transfers/transferSettingsCard"
+import type { TransferSettingsChange } from "@/features/settings/lib/transferSettings"
 import { setDesktopPref, useDesktopPrefs } from "@/features/desktop/lib/prefs"
+import {
+	applyDesktopPageTransferConfig,
+	desktopTransferPatch,
+	desktopTransferSettingsValue,
+	type DesktopTransferCard
+} from "@/features/desktop/lib/transferPrefs"
 import type { SettingsKey } from "@/lib/i18n"
 
-type SpeedClient = keyof DesktopSpeed
-
-const CLIENTS: readonly { client: SpeedClient; title: SettingsKey }[] = [
-	{ client: "sync", title: "settingsDesktopSpeedSync" },
-	{ client: "transfers", title: "settingsDesktopSpeedTransfers" }
+const CARDS: readonly { card: DesktopTransferCard; title: SettingsKey }[] = [
+	{ card: "transfers", title: "settingsDesktopSpeedTransfers" },
+	{ card: "sync", title: "settingsDesktopSpeedSync" }
 ]
 
-// Settings > Desktop: the shell's two SDK clients, sync and the drive's uploads and downloads, each with its preset and
-// bandwidth limits (the network drive runs on rclone's own transfers, which neither limits). Main stores a change and
-// the running helper applies it at once. The prefs are loaded by the Desktop page.
+// Settings > Desktop: Transfers (the drive's uploads and downloads: this page's client and the native host's transfers
+// client) and Sync (the host's sync client), each a Transfers card of its own (the network drive runs on rclone's own
+// transfers, which neither limits). Main stores a change and the running host applies it at once; a Transfers change is
+// then set on this page's client too. The prefs are loaded by the Desktop page.
 export function SpeedSettings() {
 	const { t } = useTranslation("settings")
-	const speed = useDesktopPrefs(state => state.prefs?.speed)
+	const prefs = useDesktopPrefs(state => state.prefs)
 	const [pending, setPending] = useState(false)
 
-	function change(client: SpeedClient, patch: Partial<DesktopClientSpeed>): void {
-		if (speed === undefined) {
+	async function change(card: DesktopTransferCard, next: TransferSettingsChange): Promise<void> {
+		// The card's controls only render once the prefs loaded.
+		if (prefs === null) {
 			return
 		}
 
 		setPending(true)
-		setDesktopPref({ speed: { ...speed, [client]: { ...speed[client], ...patch } } })
-			.catch(() => {
-				toast.error(t("settingsDesktopSaveFailed"))
-			})
-			.finally(() => {
-				setPending(false)
-			})
+
+		try {
+			await setDesktopPref(desktopTransferPatch(prefs, card, next))
+		} catch {
+			toast.error(t("settingsDesktopSaveFailed"))
+			setPending(false)
+
+			return
+		}
+
+		setPending(false)
+
+		const stored = useDesktopPrefs.getState().prefs
+
+		if (card === "transfers" && stored !== null) {
+			try {
+				await applyDesktopPageTransferConfig(stored)
+			} catch {
+				toast.error(t("settingsAdvancedTransferApplyFailed"))
+			}
+		}
 	}
 
-	const presetOptions = TRANSFER_PERFORMANCE_CHOICES.map(preset => ({ value: preset, label: t(PRESET_LABEL_KEYS[preset]) }))
-
-	// One group per client, its own card: the rows share their labels, the group's title names them.
 	return (
 		<>
-			{CLIENTS.map(({ client, title }) => (
+			{CARDS.map(({ card, title }) => (
 				<SettingsGroup
-					key={client}
+					key={card}
 					title={t(title)}
 				>
-					<SettingsSelectRow
-						label={t("settingsDesktopSpeedPreset")}
-						id={`desktop-speed-${client}-preset`}
-						options={presetOptions}
-						value={speed?.[client].preset}
+					<TransferSettingsCard
+						value={prefs === null ? undefined : desktopTransferSettingsValue(prefs, card)}
+						idPrefix={`desktop-speed-${card}`}
 						disabled={pending}
-						onChange={preset => {
-							change(client, { preset })
-						}}
-					/>
-					{speed?.[client].preset === "custom" ? (
-						<SettingsNumberRow
-							label={t("settingsAdvancedTransferChunks")}
-							description={t("settingsAdvancedTransferChunksDescription")}
-							id={`desktop-speed-${client}-chunks`}
-							value={speed[client].customConcurrency}
-							min={1}
-							max={DESKTOP_WEB_CUSTOM_CONCURRENCY_MAX}
-							disabled={pending}
-							onChange={customConcurrency => {
-								change(client, { customConcurrency })
-							}}
-						/>
-					) : null}
-					<SettingsNumberRow
-						label={t("settingsDesktopSpeedUploadLimit")}
-						id={`desktop-speed-${client}-upload`}
-						value={speed?.[client].uploadKbps}
-						min={0}
-						max={DESKTOP_SPEED_KBPS_MAX}
-						suffix={t("settingsDesktopSpeedUnit")}
-						disabled={pending}
-						onChange={uploadKbps => {
-							change(client, { uploadKbps })
-						}}
-					/>
-					<SettingsNumberRow
-						label={t("settingsDesktopSpeedDownloadLimit")}
-						id={`desktop-speed-${client}-download`}
-						value={speed?.[client].downloadKbps}
-						min={0}
-						max={DESKTOP_SPEED_KBPS_MAX}
-						suffix={t("settingsDesktopSpeedUnit")}
-						disabled={pending}
-						onChange={downloadKbps => {
-							change(client, { downloadKbps })
+						onChange={next => {
+							void change(card, next)
 						}}
 					/>
 				</SettingsGroup>
 			))}
-			<p className="-mt-6 px-5 text-sm text-muted-foreground">{t("settingsDesktopSpeedNote")}</p>
 		</>
 	)
 }
