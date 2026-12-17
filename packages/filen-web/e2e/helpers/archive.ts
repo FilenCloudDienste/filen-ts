@@ -71,18 +71,58 @@ export async function pickSelectOption(page: Page, trigger: Locator, option: str
 
 // ── Menus ───────────────────────────────────────────────────────────────────────────────────────────
 
-// Opens a drive row's "More actions" menu.
-export async function openRowMenu(page: Page, listbox: Locator, name: string): Promise<void> {
-	await rowOf(listbox, name).getByRole("button", { name: "More actions", exact: true }).click()
-	await expect(page.getByRole("menu").first()).toBeVisible()
+// Whether `locator`'s box stays the same for several animation frames in a row (a panel that opens a frame after the
+// click shows as movement here).
+function boxStable(locator: Locator): Promise<boolean> {
+	return locator.evaluate(
+		element =>
+			new Promise<boolean>(resolve => {
+				const first = element.getBoundingClientRect()
+				let frames = 0
+				const next = () => {
+					const box = element.getBoundingClientRect()
+
+					if (box.x !== first.x || box.y !== first.y || box.width !== first.width || box.height !== first.height) {
+						resolve(false)
+					} else if (++frames >= 8) {
+						resolve(true)
+					} else {
+						requestAnimationFrame(next)
+					}
+				}
+
+				requestAnimationFrame(next)
+			})
+	)
 }
 
-// Opens a submenu from its trigger; the tree levels are submenus of submenus, the newest last.
+// Opens a drive row's "More actions" menu. The click also selects the row, which can open the details panel and
+// shift the layout under the menu: returns once the row and the menu hold still.
+export async function openRowMenu(page: Page, listbox: Locator, name: string): Promise<void> {
+	const row = rowOf(listbox, name)
+	const menu = page.getByRole("menu").first()
+
+	await row.getByRole("button", { name: "More actions", exact: true }).click()
+	await expect(menu).toBeVisible()
+	await expect.poll(async () => (await boxStable(row)) && (await boxStable(menu))).toBe(true)
+}
+
+// Activates a menu item from the keyboard, independent of where the pointer rests.
+async function activateMenuItem(page: Page, item: Locator): Promise<void> {
+	await expect(item).toBeEnabled()
+	await item.focus()
+	await page.keyboard.press("Enter")
+}
+
+// Opens a submenu from its trigger; the tree levels are submenus of submenus, the newest last. From the keyboard, so
+// a layout shift that moves the menu from under the pointer cannot close it again.
 export async function openSubmenu(page: Page, name: string): Promise<void> {
-	await page
-		.getByRole("menuitem", { name: menuItemName(name) })
-		.last()
-		.click()
+	const trigger = page.getByRole("menuitem", { name: menuItemName(name) }).last()
+
+	await expect(trigger).toBeVisible()
+	await trigger.focus()
+	await page.keyboard.press("ArrowRight")
+	await expect(trigger).toHaveAttribute("aria-expanded", "true")
 }
 
 // Walks a directory tree submenu ("Copy" or "Extract to") down `path` from the drive root and runs
@@ -335,7 +375,7 @@ export async function openCompressDialog(
 	title: "Compress" | "Save as archive" = "Compress"
 ): Promise<CompressDialogPO> {
 	await openArchiveEntries(page, listbox, names, "Compress")
-	await page.getByRole("menuitem", { name: menuItemName("More options…") }).click()
+	await activateMenuItem(page, page.getByRole("menuitem", { name: menuItemName("More options…") }))
 
 	return waitForCompressDialog(page, title)
 }

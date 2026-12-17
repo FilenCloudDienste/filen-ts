@@ -14,6 +14,8 @@ const ANSWER_TIMEOUT_MS = 60_000
 const EXIT_TIMEOUT_MS = 30_000
 // No lock outlives this, whatever the check does.
 const MAX_HOLD_MS = 20 * 60 * 1000
+// How long the holder keeps trying an open another process's handle refuses (well within START_TIMEOUT_MS).
+const SHARING_RETRY_MS = 15_000
 
 export interface FileLock {
 	readonly path: string
@@ -25,7 +27,21 @@ export interface FileLock {
 
 export function lockScript(file: string, fill: string | null): string {
 	return [
-		`$file = [IO.File]::Open(${psQuote(file)}, '${fill === null ? "Open" : "CreateNew"}', 'ReadWrite', 'None')`,
+		// The sync engine or an antivirus scan may still have the file open: a sharing or lock violation (Win32 32, 33)
+		// is tried again until the deadline, then rethrown.
+		`$deadline = [DateTime]::UtcNow.AddMilliseconds(${String(SHARING_RETRY_MS)})`,
+		"while ($true) {",
+		"\ttry {",
+		`\t\t$file = [IO.File]::Open(${psQuote(file)}, '${fill === null ? "Open" : "CreateNew"}', 'ReadWrite', 'None')`,
+		"\t\tbreak",
+		"\t} catch {",
+		"\t\t$cause = $_.Exception",
+		"\t\tif ($null -ne $cause.InnerException) { $cause = $cause.InnerException }",
+		"\t\t$code = $cause.HResult -band 0xFFFF",
+		"\t\tif (-not ($cause -is [IO.IOException]) -or ($code -ne 32 -and $code -ne 33) -or [DateTime]::UtcNow -ge $deadline) { throw }",
+		"\t\tStart-Sleep -Milliseconds 250",
+		"\t}",
+		"}",
 		...(fill === null
 			? []
 			: [`$bytes = [IO.File]::ReadAllBytes(${psQuote(fill)})`, "$file.Write($bytes, 0, $bytes.Length)", "$file.Flush($true)"]),

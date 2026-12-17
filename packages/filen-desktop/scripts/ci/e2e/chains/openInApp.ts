@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { DesktopOpenAttention } from "@filen/shared/desktop"
 import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
 import { JOURNAL_FILE, openCopiesRoot, TEMP_SESSION_NAME } from "../../../../src/shared/tempLayout.ts"
-import { errorMessage, fail, waitFor } from "../../support.ts"
+import { errorMessage, fail, waitFor, WaitTimeout } from "../../support.ts"
 import type { Arch, Target } from "../../targets.ts"
 import { APP_ORIGIN, clearDialogs, desktop, pageToasts, putOffKeysReminder, SIGN_OUT_TIMEOUT_MS, signOut, within } from "../app.ts"
 import type { CloudEntry } from "../cloud.ts"
@@ -87,6 +87,9 @@ const BOX_TIMEOUT_MS = 60_000
 // After a save that must not upload: how long the cloud is watched.
 const NOTHING_MS = 15_000
 const POLL_MS = 2000
+// How long a save's rename may be refused while another process holds the copy, and how often it is tried.
+const SAVE_RENAME_TIMEOUT_MS = 15_000
+const SAVE_RENAME_POLL_MS = 250
 // How long a page call may hold the chain.
 const PAGE_CALL_TIMEOUT_MS = 30_000
 // One step of the wrap-up that bounds nothing of its own.
@@ -183,12 +186,40 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 			{ pollMs: POLL_MS, describe: () => `the entry: ${json(entry())}` }
 		)
 
-	// The way an app saves safely: the new bytes beside the copy, renamed over it.
-	const save = (text: string) => {
+	// The way an app saves safely: the new bytes beside the copy, renamed over it. On Windows the default app or an
+	// antivirus scan may still hold the copy, so a rename refused as busy is tried again for a while.
+	const save = async (text: string): Promise<void> => {
 		const temp = `${copy}.tmp`
+		let last: unknown = null
 
 		writeFileSync(temp, text)
-		renameSync(temp, copy)
+
+		try {
+			await waitFor(
+				`the rename of ${path.basename(temp)} over the copy`,
+				SAVE_RENAME_TIMEOUT_MS,
+				() => {
+					try {
+						renameSync(temp, copy)
+
+						return true
+					} catch (error) {
+						const code = (error as NodeJS.ErrnoException).code
+
+						if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+							throw error
+						}
+
+						last = error
+
+						return null
+					}
+				},
+				SAVE_RENAME_POLL_MS
+			)
+		} catch (error) {
+			throw error instanceof WaitTimeout && last !== null ? last : error
+		}
 	}
 
 	const listed = async (probeMs?: number): Promise<CloudEntry[]> =>
@@ -412,7 +443,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 			const before = await idOf(FILE)
 			const text = content("o2")
 
-			save(text)
+			await save(text)
 			await lands(FILE, text)
 
 			const names = (await listed()).map(item => item.path)
@@ -436,7 +467,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 			const renamed = await idOf(RENAMED)
 			const text = content("o3")
 
-			save(text)
+			await save(text)
 			await lands(RENAMED, text)
 
 			const names = (await listed()).map(item => item.path)
@@ -470,7 +501,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 				const text = content("o4")
 
-				save(text)
+				await save(text)
 				await lands(EDITED_COPY, text)
 
 				if ((await read(RENAMED)) !== remote) {
@@ -502,7 +533,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 
 				try {
 					notes.push(await block.block(target, await appPids(chain)))
-					save(text)
+					await save(text)
 					await entryIn("waiting")
 
 					if ((await read(EDITED_COPY)) === text) {
@@ -550,7 +581,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 				fail(`${EDITED_COPY} still listed after the trash`)
 			}
 
-			save(text)
+			await save(text)
 
 			const asked = await entryIn("ask", "fileGone")
 
@@ -655,7 +686,7 @@ export async function runOpenInApp(options: OpenInAppOptions): Promise<void> {
 				const text = content("o7")
 
 				await cloud.purgeFiles(cloudDir, name)
-				save(text)
+				await save(text)
 				await entryIn("ask", "fileGone")
 
 				const signedOut = await signOutAnswering(true)

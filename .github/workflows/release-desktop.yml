@@ -395,6 +395,8 @@ jobs:
         timeout-minutes: 10
         run: |
           read -ra apt_net <<< "${APT_NET}"
+          # A third-party source (packages.microsoft.com) failing fails the update; nothing here comes from it.
+          { grep -lsr packages.microsoft.com /etc/apt/sources.list.d --include="*.list" --include="*.sources" || true; } | xargs -r sudo rm -f
           sudo apt-get "${apt_net[@]}" update
           sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends rpm
       - name: Set up pnpm

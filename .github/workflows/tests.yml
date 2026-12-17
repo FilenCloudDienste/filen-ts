@@ -419,6 +419,8 @@ jobs:
       - name: Prepare the display
         run: |
           read -ra apt_net <<< "${APT_NET}"
+          # A third-party source (packages.microsoft.com) failing fails the update; nothing here comes from it.
+          { grep -lsr packages.microsoft.com /etc/apt/sources.list.d --include="*.list" --include="*.sources" || true; } | xargs -r sudo rm -f
           sudo apt-get "${apt_net[@]}" update
           sudo apt-get "${apt_net[@]}" install --yes --no-install-recommends xvfb
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -856,6 +858,9 @@ jobs:
           if [ -d ~/apt-archives ]; then
             sudo find ~/apt-archives -maxdepth 1 -name '*.deb' -exec cp -t /var/cache/apt/archives {} +
           fi
+          # playwright install-deps runs apt-get update: a third-party source (packages.microsoft.com) failing fails it,
+          # and nothing here comes from it.
+          { grep -lsr packages.microsoft.com /etc/apt/sources.list.d --include="*.list" --include="*.sources" || true; } | xargs -r sudo rm -f
           read -ra browsers <<< "${E2E_INSTALL}"
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
             pnpm exec playwright install-deps "${browsers[@]}"
