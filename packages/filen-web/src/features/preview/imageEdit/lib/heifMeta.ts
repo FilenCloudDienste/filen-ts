@@ -490,6 +490,35 @@ export function heifIcc(bytes: Uint8Array): Uint8Array | null {
 	return layout === null ? null : iccFrom(layout)
 }
 
+// The primary item's ispe, swapped by an odd irot (the decoder applies irot/imir); null when it names none.
+function displayedSize(layout: HeifLayout): { width: number; height: number } | null {
+	let width = 0
+	let height = 0
+	let turned = false
+
+	for (const box of propertiesOf(layout, layout.primary)) {
+		if (box.type === BOX_ISPE && box.payload + 12 <= box.end) {
+			width = layout.view.getUint32(box.payload + 4)
+			height = layout.view.getUint32(box.payload + 8)
+		} else if (box.type === BOX_IROT && box.payload < box.end) {
+			turned = (layout.view.getUint8(box.payload) & 1) === 1
+		}
+	}
+
+	if (width === 0 || height === 0) {
+		return null
+	}
+
+	return turned ? { width: height, height: width } : { width, height }
+}
+
+// The displayed size of a HEIF/AVIF file's primary image, from its meta box alone: no metadata is copied.
+export function heifSize(bytes: Uint8Array): { width: number; height: number } | null {
+	const layout = parseLayout(bytes)
+
+	return layout === null ? null : displayedSize(layout)
+}
+
 export interface HeifInfo {
 	mime: "image/avif" | "image/heic"
 	// Displayed size: the primary item's ispe, swapped by an odd irot (the decoder applies irot/imir).
@@ -516,27 +545,16 @@ export function sniffHeif(bytes: Uint8Array): HeifInfo | null {
 	}
 
 	const avif = brands.some(brand => AVIF_BRANDS.has(brand)) || layout.itemTypes.get(layout.primary) === ITEM_AV01
-	let width = 0
-	let height = 0
-	let turned = false
+	const size = displayedSize(layout)
 
-	for (const box of propertiesOf(layout, layout.primary)) {
-		if (box.type === BOX_ISPE && box.payload + 12 <= box.end) {
-			width = layout.view.getUint32(box.payload + 4)
-			height = layout.view.getUint32(box.payload + 8)
-		} else if (box.type === BOX_IROT && box.payload < box.end) {
-			turned = (layout.view.getUint8(box.payload) & 1) === 1
-		}
-	}
-
-	if (width === 0 || height === 0) {
+	if (size === null) {
 		return null
 	}
 
 	return {
 		mime: avif ? "image/avif" : "image/heic",
-		width: turned ? height : width,
-		height: turned ? width : height,
+		width: size.width,
+		height: size.height,
 		hasAlpha: hasAlphaAuxiliary(layout),
 		animated: brands.some(brand => SEQUENCE_BRANDS.has(brand)),
 		icc: iccFrom(layout),

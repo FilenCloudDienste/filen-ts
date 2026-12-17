@@ -1,5 +1,7 @@
 import { PREVIEW_MAX_BYTES } from "@/features/drive/lib/preview.logic"
 import { type RawPreviewResult } from "@/features/preview/lib/rawPreview.logic"
+import { deviceProfile } from "@/lib/deviceProfile"
+import { displayLongSide } from "@/lib/pixelBudget"
 
 // What a preview already loaded this session, so stepping back to a pager slot (or saving a public file
 // that is showing inline) does not fetch it again. Memory only, never persisted. Keys carry the access
@@ -25,11 +27,14 @@ class BoundedLru<T> {
 	private readonly entries = new Map<string, Entry<T>>()
 	private readonly maxEntries: number
 	private readonly maxBytes: number
+	// Releases a value this cache drops (evicted, replaced, deleted, cleared or refused), never one handed over by take.
+	private readonly dispose: ((value: T) => void) | undefined
 	private total = 0
 
-	public constructor(maxEntries: number, maxBytes: number) {
+	public constructor(maxEntries: number, maxBytes: number, dispose?: (value: T) => void) {
 		this.maxEntries = maxEntries
 		this.maxBytes = maxBytes
+		this.dispose = dispose
 	}
 
 	public get(key: string): Entry<T> | undefined {
@@ -47,6 +52,8 @@ class BoundedLru<T> {
 		this.delete(key)
 
 		if (size > this.maxBytes) {
+			this.dispose?.(value)
+
 			return
 		}
 
@@ -65,21 +72,29 @@ class BoundedLru<T> {
 	public take(key: string): Entry<T> | undefined {
 		const entry = this.entries.get(key)
 
-		this.delete(key)
+		if (entry !== undefined) {
+			this.entries.delete(key)
+			this.total -= entry.size
+		}
 
 		return entry
 	}
 
 	public delete(key: string): void {
-		const entry = this.entries.get(key)
+		const entry = this.take(key)
 
 		if (entry !== undefined) {
-			this.entries.delete(key)
-			this.total -= entry.size
+			this.dispose?.(entry.value)
 		}
 	}
 
 	public clear(): void {
+		if (this.dispose !== undefined) {
+			for (const entry of this.entries.values()) {
+				this.dispose(entry.value)
+			}
+		}
+
 		this.entries.clear()
 		this.total = 0
 	}
@@ -98,6 +113,24 @@ class BoundedLru<T> {
 // One budget for both kinds: a RAW's embedded JPEG is small, but it is still memory.
 const loaded = new BoundedLru<Uint8Array | RawPreviewResult>(MAX_ENTRIES, MAX_BYTES)
 const streamIds = new BoundedLru<string>(MAX_STREAM_IDS, 0)
+// Display-size bitmaps of the pictures our own decoders draw (HEIC, QOI, JPEG XL, an EPS preview), so stepping back to
+// one shows it at once instead of decoding it again: at most three, and no more pixels than two 4:3 frames at this
+// device's display long side (about 96 MB on a desktop, 24 MB on a phone). A bitmap dropped from here is closed. Made on
+// first use, once the device profile is known.
+const BITMAP_ENTRIES = 3
+let bitmaps: BoundedLru<ImageBitmap> | null = null
+
+function bitmapCache(): BoundedLru<ImageBitmap> {
+	if (bitmaps === null) {
+		const longSide = displayLongSide(deviceProfile())
+
+		bitmaps = new BoundedLru<ImageBitmap>(BITMAP_ENTRIES, 2 * longSide * Math.round((longSide * 3) / 4), bitmap => {
+			bitmap.close()
+		})
+	}
+
+	return bitmaps
+}
 // Bumped by every clear, so a load that started before it cannot repopulate the cache after it.
 let epoch = 0
 
@@ -281,10 +314,57 @@ export function forgetPreviewStreamId(scope: string | null, uuid: string, conten
 	}
 }
 
+function bitmapKey(scope: string, uuid: string, variant: string): string {
+	return `${scope}:${uuid}:${variant}`
+}
+
+// A display bitmap kept for `variant` (the format and the size it was drawn at), handed over: the caller draws or
+// closes it.
+export function takeDisplayBitmap(scope: string | null, uuid: string, variant: string): ImageBitmap | undefined {
+	return scope === null ? undefined : bitmapCache().take(bitmapKey(scope, uuid, variant))?.value
+}
+
+// Keeps `bitmap` (its ownership passes here) for a later visit; closed at once when it cannot be kept (no scope, a
+// clear since `loadEpoch`, or larger than the whole cache).
+export function keepDisplayBitmap(scope: string | null, uuid: string, variant: string, bitmap: ImageBitmap, loadEpoch: number): void {
+	if (scope === null || loadEpoch !== epoch) {
+		bitmap.close()
+
+		return
+	}
+
+	bitmapCache().set(bitmapKey(scope, uuid, variant), bitmap, bitmap.width * bitmap.height)
+}
+
+// Keeps a copy of what a canvas shows, as keepDisplayBitmap does, for a viewer that drew its bitmap into the canvas
+// (which consumed it) and is going away. The copy is taken when this is called; nothing is kept where the engine cannot
+// make one.
+export function keepDisplayCanvas(scope: string | null, uuid: string, variant: string, canvas: HTMLCanvasElement, loadEpoch: number): void {
+	if (scope === null || loadEpoch !== epoch || canvas.width === 0 || canvas.height === 0) {
+		return
+	}
+
+	let copy: Promise<ImageBitmap>
+
+	try {
+		copy = createImageBitmap(canvas)
+	} catch {
+		return
+	}
+
+	copy.then(
+		bitmap => {
+			keepDisplayBitmap(scope, uuid, variant, bitmap, loadEpoch)
+		},
+		() => undefined
+	)
+}
+
 // On overlay close, on leaving a public link and on logout.
 export function clearPreviewCache(): void {
 	epoch++
 	loaded.clear()
+	bitmaps?.clear()
 	pendingBytes.clear()
 	streamIds.clear()
 }

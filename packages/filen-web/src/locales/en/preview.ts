@@ -152,8 +152,6 @@ export const preview = {
 	previewStreamFailed: "This preview stopped loading. Try again, or download the file.",
 	/** Preview overlay body — a large image this browser cannot stream right now (no inline type it may be served as, or the page has no service worker yet), and too large to load whole */
 	previewTooLargeToShowHere: "This file is too large to show here.",
-	/** Preview overlay body — a HEIC/HEIF image could not be converted for preview (corrupt or unsupported file) */
-	previewTransformFailed: "This image couldn't be converted for preview.",
 	/** Preview overlay body — the browser could not decode an image it received whole (a HEIC this browser normally shows by itself), and the file is too large to convert here instead */
 	previewImageNotDisplayable: "This image can't be displayed in this browser.",
 	/** Preview overlay body — a camera RAW file (.cr2, .nef, .arw, .dng…) embeds no preview image large enough to show, and no thumbnail could be made for it either */

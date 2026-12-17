@@ -6593,7 +6593,6 @@
 		"previewTorrentVersionHybrid": "BitTorrent v1 + v2",
 		"previewTorrentWebSeeds": "Semillas web",
 		"previewTorrentYes": "Sí",
-		"previewTransformFailed": "No se ha podido convertir esta imagen para la vista previa.",
 		"previewUnsavedChangesBody": "Tienes cambios sin guardar en este archivo. ¿Quieres descartarlos?",
 		"previewUnsavedChangesTitle": "Cambios sin guardar",
 		"previewUnsupportedType": "La vista previa aún no está disponible para este tipo de archivo.",

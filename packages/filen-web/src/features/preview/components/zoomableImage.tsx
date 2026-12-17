@@ -322,14 +322,34 @@ export function BlobImage({ blob, alt }: { blob: Blob; alt: string }) {
 
 // A decoded bitmap (our own decoders' output), drawn by a `bitmaprenderer` canvas that takes it over without a copy.
 // `width`×`height` is the bitmap's size, read before it is handed over (a bitmap given to a canvas reads 0×0). The
-// bitmap is the canvas's from then on; one never drawn is closed on unmount.
-export function BitmapImage({ bitmap, width, height, alt }: { bitmap: ImageBitmap; width: number; height: number; alt: string }) {
-	useEffect(
-		() => () => {
+// bitmap is the canvas's from then on; one never drawn is closed on unmount. `onDetach` gets the canvas as it goes (on
+// unmount, or for another bitmap), still showing this one, for a caller that keeps a copy of it.
+export function BitmapImage({
+	bitmap,
+	width,
+	height,
+	alt,
+	onDetach
+}: {
+	bitmap: ImageBitmap
+	width: number
+	height: number
+	alt: string
+	onDetach?: ((canvas: HTMLCanvasElement) => void) | undefined
+}) {
+	const canvasRef = useRef<HTMLCanvasElement | null>(null)
+
+	useEffect(() => {
+		const canvas = canvasRef.current
+
+		return () => {
+			if (canvas !== null && bitmap.width === 0) {
+				onDetach?.(canvas)
+			}
+
 			bitmap.close()
-		},
-		[bitmap]
-	)
+		}
+	}, [bitmap, onDetach])
 
 	const { containerRef, binding } = useZoom({ width, height })
 	const shown = use(ImageShownContext)
@@ -341,6 +361,8 @@ export function BitmapImage({ bitmap, width, height, alt }: { bitmap: ImageBitma
 		>
 			<canvas
 				ref={canvas => {
+					canvasRef.current = canvas
+
 					// Already drawn (a ref attached again): the bitmap is the canvas's and reads 0×0.
 					if (canvas === null || bitmap.width === 0) {
 						return

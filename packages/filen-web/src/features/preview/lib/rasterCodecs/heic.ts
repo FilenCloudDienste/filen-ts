@@ -1,13 +1,16 @@
 import initLibheifBundle from "libheif-js/libheif-wasm/libheif-bundle.mjs"
 import { log } from "@/lib/log"
+import { heifExif, heifIcc } from "@/features/preview/imageEdit/lib/heifMeta"
+import { buildJpeg } from "@/features/preview/imageEdit/lib/jpegMeta"
+import { isRasterBudgetError, RasterBudgetError } from "@/features/preview/lib/rasterCodecs/raster"
 
 // Pure decode (HEIC/HEIF bytes -> RGBA) + encode (RGBA -> JPEG Blob) logic, dependency-injected so
 // runHeicTransform below runs in node against a fake decoder (see heicCodec.test.ts) with no WASM and
 // no OffscreenCanvas involved. rasterDecode.worker.ts is the only real caller: browsers can't decode HEIC/HEIF
 // natively (preview.logic.ts's needsImageTransform), and libheif's decode is a synchronous embind call
 // — running it in place would freeze the tab for as long as a multi-megapixel photo takes to decode.
-// imageViewer.tsx never imports this file directly; rasterDecode.ts is its entry point and owns
-// getting bytes to that worker and a Blob back.
+// Nothing on the page imports this file directly; rasterDecode.ts is its entry point and owns getting
+// bytes to that worker and a result back.
 
 // Matches the old web app's HEIC->JPEG quality. That app reaches JPEG output via a WebP-first path
 // (browser-native encode) with JPEG only as its Safari fallback; this app always emits JPEG, so 0.85 is
@@ -79,7 +82,9 @@ async function getSharedDecoder(getDecoder: HeicTransformDeps["getDecoder"]): Pr
 // Orientation is already applied: libheif bakes the container's own EXIF/orientation transform into the
 // decoded pixels, so nothing downstream ever re-rotates. Only the first top-level image is read — a
 // burst/Live Photo container decodes multiple, but this is a single still preview, not a burst viewer.
-async function decodeHeic(bytes: Uint8Array, lib: HeicDecoderModule): Promise<DecodedHeicImage & { hasAlpha: boolean }> {
+// `maxPixels` refuses a larger image once its size is known, before its pixels are decoded or any frame allocated:
+// decode() only parses the container, the frame is decoded by display().
+async function decodeHeic(bytes: Uint8Array, lib: HeicDecoderModule, maxPixels: number): Promise<DecodedHeicImage & { hasAlpha: boolean }> {
 	const decoder = new lib.HeifDecoder()
 	// decode() can allocate its heif_context before it throws, so both the call and the empty-result
 	// check right after need to stay inside this try — otherwise an undecodable file's context never
@@ -100,6 +105,10 @@ async function decodeHeic(bytes: Uint8Array, lib: HeicDecoderModule): Promise<De
 
 		if (width <= 0 || height <= 0) {
 			throw new Error("invalid HEIC/HEIF image dimensions")
+		}
+
+		if (width * height > maxPixels) {
+			throw new RasterBudgetError(`${String(width)}×${String(height)} is above the pixel budget`)
 		}
 
 		const target = { width, height, data: new Uint8ClampedArray(width * height * 4) }
@@ -170,21 +179,38 @@ export const productionDeps: HeicTransformDeps = {
 	encodeJpeg: encodeJpegReal
 }
 
+// The decoded frame encoded, with the frame's size. The frame is referenced from this call alone, so it can be
+// collected once the encoder has its copy rather than live on through the metadata step after it.
+async function decodeToJpeg(
+	bytes: Uint8Array,
+	lib: HeicDecoderModule,
+	encodeJpeg: HeicTransformDeps["encodeJpeg"]
+): Promise<{ jpeg: Blob; width: number; height: number }> {
+	const decoded = await decodeHeic(bytes, lib, Number.POSITIVE_INFINITY)
+
+	return { jpeg: await encodeJpeg(decoded, JPEG_QUALITY), width: decoded.width, height: decoded.height }
+}
+
 // DI'd core: rasterDecode.worker.ts wires productionDeps for the real path; tests inject fakes so the
 // memoization + error-mapping below run with no WASM/OffscreenCanvas involved. This is also the
 // boundary every failure mode gets normalized at, before a thrown value has any chance to cross the
 // worker's postMessage hop back to its caller (see rasterDecode.worker.test.ts for why that ordering matters).
-// Always full-resolution JPEG, and NOT preview-only: rasterDecode.ts feeds this same worker path both
-// imageViewer.tsx and convert-on-upload (heicUpload.ts's defaultHeicUploadConvertDeps), so JPEG_QUALITY
-// and the always-JPEG rule decide the bytes an upload STORES on the user's drive, not just what a
-// preview shows. The downscaled webp-first encode this once offered behind a maxDimension option is
-// gone — HEIC thumbnails are the SDK's job now (it decodes HEIC itself).
+// Convert-on-upload's encode (heicUpload.ts's defaultHeicUploadConvertDeps): JPEG_QUALITY and the always-JPEG
+// rule decide the bytes an upload STORES on the user's drive. The preview never comes here; it draws the
+// decoded frame as a bitmap (the pool's display path).
+//
+// A canvas encode carries no metadata, so the original's Exif (date taken, GPS, camera) and ICC profile are
+// written back into the JPEG: Exif with Orientation 1 (libheif has already turned the pixels), its IFD1
+// thumbnail dropped and PixelX/YDimension set to the frame's size; the ICC because libheif hands back the
+// samples in the file's own colour space (Display P3 on an iPhone), which no profile would read as sRGB. A
+// file with neither gets the encoder's JPEG as it is.
 export async function runHeicTransform(bytes: Uint8Array, deps: HeicTransformDeps): Promise<Blob> {
 	try {
 		const lib = await getSharedDecoder(deps.getDecoder)
-		const decoded = await decodeHeic(bytes, lib)
+		const meta = metadataOf(bytes)
+		const converted = await decodeToJpeg(bytes, lib, deps.encodeJpeg)
 
-		return await deps.encodeJpeg(decoded, JPEG_QUALITY)
+		return meta === null ? converted.jpeg : await withMetadata(converted, meta)
 	} catch (e) {
 		// Never a throw-through: a WASM abort/trap can reject with a bare string or some other non-Error
 		// shape. Logged here — the only place the raw detail is available — before normalizing to a real
@@ -196,15 +222,59 @@ export async function runHeicTransform(bytes: Uint8Array, deps: HeicTransformDep
 	}
 }
 
+interface HeicMetadata {
+	exif: Uint8Array | null
+	icc: Uint8Array | null
+}
+
+// The container's Exif and ICC; null when it has neither, or they cannot be read (the JPEG then goes without them).
+function metadataOf(bytes: Uint8Array): HeicMetadata | null {
+	try {
+		const exif = heifExif(bytes)
+		const icc = heifIcc(bytes)
+
+		return exif === null && icc === null ? null : { exif, icc }
+	} catch (e) {
+		log.warn("heic-metadata", e)
+
+		return null
+	}
+}
+
+// The converted JPEG with the metadata written in. A failure here costs the metadata, never the conversion: the plain
+// JPEG goes up rather than the original HEIC.
+async function withMetadata(converted: { jpeg: Blob; width: number; height: number }, meta: HeicMetadata): Promise<Blob> {
+	try {
+		const file = buildJpeg(new Uint8Array(await converted.jpeg.arrayBuffer()), {
+			...meta,
+			width: converted.width,
+			height: converted.height
+		})
+
+		return new Blob([file], { type: "image/jpeg" })
+	} catch (e) {
+		log.warn("heic-metadata", e)
+
+		return converted.jpeg
+	}
+}
+
 // The editor's source: the full-resolution RGBA (orientation applied, as above) and whether the image carries an
 // alpha channel, which decides the copy's format. Never the preview's JPEG, which is lossy and drops alpha.
+// `maxPixels` refuses a larger image before its frame is decoded, with a RasterBudgetError that crosses the worker
+// boundary as itself (the pool keeps a worker that only refused).
 export async function runHeicDecodeRgba(
 	bytes: Uint8Array,
-	deps: Pick<HeicTransformDeps, "getDecoder">
+	deps: Pick<HeicTransformDeps, "getDecoder">,
+	maxPixels = Number.POSITIVE_INFINITY
 ): Promise<DecodedHeicImage & { hasAlpha: boolean }> {
 	try {
-		return await decodeHeic(bytes, await getSharedDecoder(deps.getDecoder))
+		return await decodeHeic(bytes, await getSharedDecoder(deps.getDecoder), maxPixels)
 	} catch (e) {
+		if (isRasterBudgetError(e)) {
+			throw e
+		}
+
 		log.error("heic-decode", e)
 
 		throw new Error("heic decode failed", { cause: e })

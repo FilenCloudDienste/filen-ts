@@ -10,15 +10,22 @@ import "@/lib/i18n"
 
 // A HEIC where the browser decodes HEIC itself: the viewer streams it through the service worker like any image, and
 // tells a decode failure from a network one by the worker's delivery acknowledgement. A failure after every byte
-// arrived goes to libheif without retrying the stream; one without it keeps the stream's buffered retry, whose own
-// decode failure then goes to libheif on the bytes it holds.
+// arrived goes to libheif (drawn as a bitmap) without retrying the stream; one without it keeps the stream's buffered
+// retry, whose own decode failure then goes to libheif on the bytes it holds.
 
-const { downloadFileBytes, registerWithSw, transformHeicBytes, probeNativeImage, controller } = vi.hoisted(() => ({
+const { downloadFileBytes, registerWithSw, displayRaster, probeNativeImage, controller } = vi.hoisted(() => ({
 	// Whether the controlling worker speaks this page's protocol (it answers status queries).
 	controller: { current: false },
 	downloadFileBytes: vi.fn<(file: AnyFile, token: string) => Promise<Uint8Array>>(),
 	registerWithSw: vi.fn<(type: string, payload: Record<string, unknown>) => Promise<void>>(),
-	transformHeicBytes: vi.fn<(bytes: Uint8Array) => Promise<Blob>>(),
+	displayRaster:
+		vi.fn<
+			(
+				format: string,
+				bytes: Uint8Array,
+				options: { maxPixels: number; maxLongSide: number | null }
+			) => Promise<{ bitmap: ImageBitmap; width: number; height: number }>
+		>(),
 	probeNativeImage: vi.fn<(format: string) => Promise<boolean>>()
 }))
 
@@ -34,7 +41,13 @@ vi.mock("@/features/drive/lib/saveDownload", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/drive/lib/saveDownload")>()),
 	registerWithSw
 }))
-vi.mock("@/features/preview/lib/rasterDecode", () => ({ transformHeicBytes, transformHeicBytesOwned: transformHeicBytes }))
+// The fake files carry no HEIF header: the viewer reads them as a 64×64 picture.
+vi.mock("@/features/preview/lib/imageSniff/raster", () => ({ rasterHeader: () => ({ width: 64, height: 64 }) }))
+vi.mock("@/features/preview/lib/rasterDecode", () => ({
+	displayRaster,
+	RASTER_BYTES_PER_PIXEL: { heic: 14, qoi: 8, jxl: 70, epsi: 8 },
+	transformHeicBytesOwned: vi.fn()
+}))
 vi.mock("@/lib/nativeImageSupport", () => ({ probeNativeImage }))
 vi.mock("@/lib/sw/register", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/sw/register")>()),
@@ -94,7 +107,8 @@ beforeEach(() => {
 	vi.clearAllMocks()
 	downloadFileBytes.mockImplementation(file => Promise.resolve(new Uint8Array(Number(file.size)).fill(7)))
 	registerWithSw.mockResolvedValue(undefined)
-	transformHeicBytes.mockResolvedValue(new Blob(["jpeg"]))
+	HTMLCanvasElement.prototype.getContext = vi.fn(() => null)
+	displayRaster.mockResolvedValue({ bitmap: { width: 64, height: 64, close: vi.fn() }, width: 64, height: 64 })
 	URL.createObjectURL = vi.fn(() => `blob:test-${String(++objectUrls)}`)
 	URL.revokeObjectURL = vi.fn()
 	refineDeviceProfile({ heicNative: "yes" })
@@ -118,8 +132,8 @@ describe("ImageViewer on a HEIC the browser decodes", () => {
 		fireEvent.error(image)
 
 		await waitFor(() => {
-			expect(transformHeicBytes).toHaveBeenCalledOnce()
-			expect(picture().getAttribute("src")).toMatch(/^blob:/)
+			expect(displayRaster).toHaveBeenCalledOnce()
+			expect(picture().tagName).toBe("CANVAS")
 		})
 		expect(downloadFileBytes).toHaveBeenCalledOnce()
 	})
@@ -143,12 +157,12 @@ describe("ImageViewer on a HEIC the browser decodes", () => {
 		)
 
 		expect(downloadFileBytes).toHaveBeenCalledOnce()
-		expect(transformHeicBytes).not.toHaveBeenCalled()
+		expect(displayRaster).not.toHaveBeenCalled()
 
 		fireEvent.error(buffered)
 
 		await waitFor(() => {
-			expect(transformHeicBytes).toHaveBeenCalledOnce()
+			expect(displayRaster).toHaveBeenCalledOnce()
 		})
 		expect(downloadFileBytes).toHaveBeenCalledOnce()
 	})
@@ -179,8 +193,8 @@ describe("ImageViewer on a HEIC the browser decodes", () => {
 		deliver(id)
 
 		await waitFor(() => {
-			expect(transformHeicBytes).toHaveBeenCalledOnce()
-			expect(picture().getAttribute("src")).toMatch(/^blob:/)
+			expect(displayRaster).toHaveBeenCalledOnce()
+			expect(picture().tagName).toBe("CANVAS")
 		})
 		expect(downloadFileBytes).toHaveBeenCalledOnce()
 	})
@@ -195,7 +209,7 @@ describe("ImageViewer on a HEIC the browser decodes", () => {
 
 		expect(await screen.findByText("This image can't be displayed in this browser.")).toBeDefined()
 		expect(downloadFileBytes).not.toHaveBeenCalled()
-		expect(transformHeicBytes).not.toHaveBeenCalled()
+		expect(displayRaster).not.toHaveBeenCalled()
 	})
 
 	it("waits for the probe on a HEIC opened before it answered, then routes by its answer", async () => {
@@ -219,6 +233,6 @@ describe("ImageViewer on a HEIC the browser decodes", () => {
 
 		await streamed()
 		expect(downloadFileBytes).not.toHaveBeenCalled()
-		expect(transformHeicBytes).not.toHaveBeenCalled()
+		expect(displayRaster).not.toHaveBeenCalled()
 	})
 })

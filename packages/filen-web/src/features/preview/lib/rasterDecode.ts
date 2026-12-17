@@ -2,12 +2,8 @@ import * as Comlink from "comlink"
 import RasterDecodeWorker from "@/features/preview/workers/rasterDecode.worker.ts?worker"
 import type { RasterDecodeWorkerApi } from "@/features/preview/workers/rasterDecode.worker"
 import type { DisplayedRaster } from "@/features/preview/lib/rasterCodecs/display"
-import {
-	isRasterBudgetError,
-	type DecodedRaster,
-	type DisplayRasterFormat,
-	type RasterFormat
-} from "@/features/preview/lib/rasterCodecs/raster"
+import { isRasterBudgetError, type DecodedRaster, type RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
+import { heifSize } from "@/features/preview/imageEdit/lib/heifMeta"
 import { statelessWorker, type WorkerHandle } from "@/lib/workers/ownedWorker"
 import type { IdleResource } from "@/lib/idleResource"
 
@@ -58,17 +54,33 @@ function giveBack(worker: PooledWorker): void {
 	freeWorkers.push(worker)
 }
 
-// `fresh`: a failure other than a budget refusal ends the worker, so the next decode gets a fresh one. A wasm decoder
-// that ran out of memory aborts its module for good, and every later decode in that worker would fail too.
+// What a decode leaves behind in its worker's wasm heap a pixel, which never shrinks: libheif 5.8 bytes (measured with
+// libheif-js 1.23.5 in Node on 8-bit 4:2:0 grid HEICs of 5.5 and 7.9 MP: 5.80 and 5.78 B/px of linear memory), libjxl
+// 61 (below). QOI and EPSI decode in JS and leave nothing.
+const HEAP_BYTES_PER_PIXEL: Readonly<Record<RasterFormat, number>> = { heic: 6, jxl: 61, qoi: 0, epsi: 0 }
+
+// A worker whose heap a decode grew past this is retired once that decode is done, so stepping through pictures does
+// not keep the largest heap alive until the idle timeout: a 12 MP iPhone HEIC (about 70 MiB) keeps its worker warm, a
+// 48 MP one (about 280 MiB) does not. A JPEG XL above about 2.2 MP (61 B/px) retires its worker every time, by
+// design: RAM comes first, and the next one pays a fresh libjxl instantiation.
+const RETIRE_HEAP_BYTES = 128 * 1024 * 1024
+
+function heapOf(format: RasterFormat, width: number, height: number): number {
+	return HEAP_BYTES_PER_PIXEL[format] * width * height
+}
+
+// A failure other than a budget refusal ends the worker, so the next decode gets a fresh one: a wasm decoder that ran
+// out of memory aborts its module for good, and every later decode in that worker would fail too. A success whose
+// `heap` (what it left in the worker's wasm heap) passed RETIRE_HEAP_BYTES ends it too.
 async function onWorker<T>(
 	take: () => Uint8Array,
 	signal: AbortSignal | undefined,
 	run: (remote: Comlink.Remote<RasterDecodeWorkerApi>, bytes: Uint8Array) => Promise<T>,
-	fresh = false
+	heap: (result: T) => number
 ): Promise<T> {
 	const worker = await takeWorker()
-	// Ended once the call has failed, so the caller gets the decoder's own error rather than the worker's end.
-	const broken: { handle: WorkerHandle<RasterDecodeWorkerApi> | null } = { handle: null }
+	// Ended once the call has settled, so the caller gets the decoder's own error rather than the worker's end.
+	const retired: { handle: WorkerHandle<RasterDecodeWorkerApi> | null } = { handle: null }
 
 	try {
 		signal?.throwIfAborted()
@@ -76,63 +88,66 @@ async function onWorker<T>(
 		const bytes = take()
 
 		return await worker.use(handle =>
-			run(handle.remote, Comlink.transfer(bytes, [bytes.buffer])).catch((error: unknown) => {
-				if (fresh && !isRasterBudgetError(error)) {
-					broken.handle = handle
-				}
+			run(handle.remote, Comlink.transfer(bytes, [bytes.buffer])).then(
+				result => {
+					if (heap(result) > RETIRE_HEAP_BYTES) {
+						retired.handle = handle
+					}
 
-				throw error
-			})
+					return result
+				},
+				(error: unknown) => {
+					if (!isRasterBudgetError(error)) {
+						retired.handle = handle
+					}
+
+					throw error
+				}
+			)
 		)
 	} finally {
-		if (broken.handle !== null) {
-			worker.invalidate(broken.handle)
+		if (retired.handle !== null) {
+			worker.invalidate(retired.handle)
 		}
 
 		giveBack(worker)
 	}
 }
 
-async function transferToWorker(take: () => Uint8Array, signal: AbortSignal | undefined): Promise<Blob> {
-	return await onWorker(take, signal, (remote, bytes) => remote.transform(bytes), true)
-}
-
-// The one entry point for both HEIC callers — decode + JPEG re-encode run off the main thread in the
-// workers above, so a multi-megapixel photo (iPhone default) never blocks the tab. Any failure surfaces
-// as a plain rejected Error, which each caller maps to its own outcome.
+// Convert-on-upload's HEIC → JPEG (with the original's Exif and ICC), decoded and encoded off the main thread in the
+// workers above, so a multi-megapixel photo never blocks the tab. heicUpload.ts wires it as
+// defaultHeicUploadConvertDeps.transform: the result is the File an upload STORES once the user's preference is on.
+// Any failure surfaces as a plain rejected Error.
 //
-// Not preview-only: imageViewer.tsx (TransformedImageBytes) renders the Blob, and heicUpload.ts wires
-// transformHeicBytesOwned below as defaultHeicUploadConvertDeps.transform, where maybeConvertHeicUpload
-// turns it into the File that startUploads/runDirectoryUpload actually UPLOAD once the user's
-// convert-on-upload preference is on. Changing the encode (quality, format, any downscale) therefore
-// changes bytes stored on the user's drive, not just pixels on screen.
-//
-// The caller's buffer is never detached: a private copy is what crosses to the worker. The preview
-// keeps its downloaded bytes in state and hands the SAME Uint8Array to every run of its transform
-// effect — StrictMode's double-invoked effect in dev, the Retry button, any later re-run — so
-// transferring the caller's own buffer would leave every run after the first posting a detached
-// buffer (DataCloneError).
-export async function transformHeicBytes(bytes: Uint8Array, signal?: AbortSignal): Promise<Blob> {
-	return await transferToWorker(() => bytes.slice(), signal)
-}
-
-// For a caller whose buffer is freshly read and never used again: it is transferred as is (and
-// detached), sparing a second full copy of the file.
+// The caller's buffer is freshly read and never used again: it is transferred as is (and detached), sparing a second
+// full copy of the file.
 export async function transformHeicBytesOwned(bytes: Uint8Array): Promise<Blob> {
-	return await transferToWorker(() => bytes, undefined)
+	// Read before the buffer is handed over (and detached).
+	const size = heifSize(bytes)
+
+	return await onWorker(
+		() => bytes,
+		undefined,
+		(remote, sent) => remote.transform(sent),
+		() => (size === null ? 0 : heapOf("heic", size.width, size.height))
+	)
 }
 
 // The image editor's HEIC source: full-resolution RGBA (transferred back) and whether it has alpha. A private copy of
-// `bytes` crosses, as for transformHeicBytes: the preview's cache keeps its own.
+// `bytes` crosses: the preview's cache keeps its own.
 export async function decodeHeicRgba(bytes: Uint8Array, signal?: AbortSignal): Promise<DecodedRaster> {
 	return await decodeRasterRgba("heic", bytes, Number.POSITIVE_INFINITY, signal)
 }
 
 // What one pixel of each format costs the worker while it is shown: the decoder's frame plus every copy made of it.
+// The viewers refuse a picture whose header names more pixels than the budget at this rate, before anything is decoded.
+// HEIC: libheif's wasm heap grows by 5.8 bytes a pixel decoding (HEAP_BYTES_PER_PIXEL above: its 4:2:0 frame and the
+// RGBA converted from it), then the RGBA copied out of it and the bitmap (as large as the picture when drawn whole).
 // QOI: its RGBA, then the bitmap. JPEG XL: libjxl's wasm heap grows by 61 bytes a pixel decoding (measured with
 // @jsquash/jxl 1.3.0 in Node on lossy 3 MP and 12 MP images: 60.9 and 61.2 B/px of linear memory), then the RGBA copied
 // out of it and the bitmap.
-export const RASTER_BYTES_PER_PIXEL: Readonly<Record<DisplayRasterFormat, number>> = {
+export const RASTER_BYTES_PER_PIXEL: Readonly<Record<RasterFormat, number>> = {
+	heic: 14,
 	qoi: 8,
 	jxl: 70,
 	// Its grey RGBA, then the bitmap.
@@ -140,7 +155,7 @@ export const RASTER_BYTES_PER_PIXEL: Readonly<Record<DisplayRasterFormat, number
 }
 
 // The whole image as RGBA, decoded off the main thread from a private copy of `bytes`; `maxPixels` refuses a larger
-// one before anything is allocated (a HEIC is decoded at any size).
+// one before its frame is decoded.
 export async function decodeRasterRgba(
 	format: RasterFormat,
 	bytes: Uint8Array,
@@ -151,14 +166,15 @@ export async function decodeRasterRgba(
 		() => bytes.slice(),
 		signal,
 		(remote, copy) => remote.decodeRgba(format, copy, maxPixels),
-		true
+		decoded => heapOf(format, decoded.width, decoded.height)
 	)
 }
 
-// The image as a bitmap to draw, its long side at most `maxLongSide` (null: its own size), decoded off the main thread
-// from a private copy of `bytes`. The caller closes the bitmap (or hands it to a canvas).
+// The image as a bitmap to draw, its long side at most `maxLongSide` (null: its own size) and of at most `maxPixels`
+// pixels, decoded off the main thread from a private copy of `bytes`; a picture larger than `maxPixels` is refused
+// before its frame is decoded. The caller closes the bitmap (or hands it to a canvas).
 export async function displayRaster(
-	format: DisplayRasterFormat,
+	format: RasterFormat,
 	bytes: Uint8Array,
 	options: { readonly maxPixels: number; readonly maxLongSide: number | null; readonly signal?: AbortSignal }
 ): Promise<DisplayedRaster> {
@@ -166,7 +182,7 @@ export async function displayRaster(
 		() => bytes.slice(),
 		options.signal,
 		(remote, copy) => remote.display(format, copy, options.maxPixels, options.maxLongSide),
-		true
+		shown => heapOf(format, shown.width, shown.height)
 	)
 
 	if (options.signal?.aborted === true) {

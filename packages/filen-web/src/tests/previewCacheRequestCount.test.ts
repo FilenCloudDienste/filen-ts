@@ -18,14 +18,14 @@ const {
 	downloadLinkedFileToWriterAnon,
 	cancelPreviewDownload,
 	registerWithSw,
-	transformHeicBytes
+	displayRaster
 } = vi.hoisted(() => ({
 	downloadFileBytes: vi.fn<(file: AnyFile, token: string) => Promise<Uint8Array>>(),
 	downloadLinkedFileBytesAnon: vi.fn<(file: AnyFile, token: string) => Promise<Uint8Array>>(),
 	downloadLinkedFileToWriterAnon: vi.fn<() => Promise<void>>(),
 	cancelPreviewDownload: vi.fn(),
 	registerWithSw: vi.fn<(type: string, payload: Record<string, unknown>) => Promise<void>>(),
-	transformHeicBytes: vi.fn<(bytes: Uint8Array) => Promise<Blob>>()
+	displayRaster: vi.fn<(format: string, bytes: Uint8Array) => Promise<{ bitmap: ImageBitmap; width: number; height: number }>>()
 }))
 
 vi.mock("@/lib/sdk/client", async () => {
@@ -52,7 +52,13 @@ vi.mock("@/features/drive/lib/saveDownload", async importOriginal => ({
 	isFsaAvailable: () => typeof window.showSaveFilePicker === "function",
 	isPickerCancelled: () => false
 }))
-vi.mock("@/features/preview/lib/rasterDecode", () => ({ transformHeicBytes, transformHeicBytesOwned: transformHeicBytes }))
+// The fake files carry no HEIF header: the viewer reads them as a 64×64 picture.
+vi.mock("@/features/preview/lib/imageSniff/raster", () => ({ rasterHeader: () => ({ width: 64, height: 64 }) }))
+vi.mock("@/features/preview/lib/rasterDecode", () => ({
+	displayRaster,
+	RASTER_BYTES_PER_PIXEL: { heic: 14, qoi: 8, jxl: 70, epsi: 8 },
+	transformHeicBytesOwned: vi.fn()
+}))
 
 const createObjectURL = vi.fn<(object: Blob | MediaSource) => string>(() => "blob:test")
 
@@ -72,6 +78,18 @@ registerAllActions()
 
 function makeItem(uuid: LinkedFile["uuid"], name: string, size: number): DriveItem {
 	return linkedFileItem(name, { uuid, size: BigInt(size) })
+}
+
+// A decoded HEIC's bitmap, as a `bitmaprenderer` canvas takes it over (a bitmap drawn reads 0×0).
+function heicBitmap(): { bitmap: ImageBitmap; width: number; height: number } {
+	HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+		transferFromImageBitmap: (bitmap: { width: number; height: number }) => {
+			bitmap.width = 0
+			bitmap.height = 0
+		}
+	})) as unknown as typeof HTMLCanvasElement.prototype.getContext
+
+	return { bitmap: { width: 64, height: 64, close: vi.fn() }, width: 64, height: 64 }
 }
 
 // Every download answers a fresh buffer of the file's own size.
@@ -255,8 +273,13 @@ describe("preview pager revisits", () => {
 		expect(uuidsOf(downloadFileBytes)).toEqual([A.data.uuid, B.data.uuid, A.data.uuid])
 	})
 
-	it("a revisited HEIC reuses its converted JPEG as well as its bytes", async () => {
-		transformHeicBytes.mockResolvedValue(new Blob(["jpeg"]))
+	// The canvas's picture is kept as a display bitmap when the viewer goes: a revisit draws it without a decode.
+	it("a revisited HEIC reuses its bytes and its display bitmap", async () => {
+		displayRaster.mockImplementation(() => Promise.resolve(heicBitmap()))
+		vi.stubGlobal(
+			"createImageBitmap",
+			vi.fn(() => Promise.resolve({ width: 64, height: 64, close: vi.fn() }))
+		)
 
 		const heic = makeItem("eeeeeeee-0000-0000-0000-000000000001", "photo.heic", 10)
 
@@ -264,26 +287,28 @@ describe("preview pager revisits", () => {
 			const view = render(createElement(ImageViewer, { item: heic, alt: "photo" }))
 
 			await waitFor(() => {
-				expect(view.container.querySelector("img")).not.toBeNull()
+				expect(view.container.querySelector("canvas")).not.toBeNull()
 			})
 			view.unmount()
+			// The copy is made as the canvas goes, and lands a tick later.
+			await act(() => Promise.resolve())
 		}
 
 		expect(downloadFileBytes).toHaveBeenCalledTimes(1)
-		expect(transformHeicBytes).toHaveBeenCalledTimes(1)
+		expect(displayRaster).toHaveBeenCalledTimes(1)
 	})
 
-	it("keeps an open HEIC on its converted JPEG when a probe finds the browser shows HEIC itself", async () => {
-		transformHeicBytes.mockResolvedValue(new Blob(["jpeg"]))
+	it("keeps an open HEIC on its decoded picture when a probe finds the browser shows HEIC itself", async () => {
+		displayRaster.mockImplementation(() => Promise.resolve(heicBitmap()))
 
 		const heic = makeItem("eeeeeeee-0000-0000-0000-000000000002", "photo.heic", 10)
 		const view = render(createElement(ImageViewer, { item: heic, alt: "photo" }))
 
 		await waitFor(() => {
-			expect(view.container.querySelector("img")).not.toBeNull()
+			expect(view.container.querySelector("canvas")).not.toBeNull()
 		})
 
-		const shown = view.container.querySelector("img")
+		const shown = view.container.querySelector("canvas")
 		const urls = createObjectURL.mock.calls.length
 
 		try {
@@ -293,7 +318,7 @@ describe("preview pager revisits", () => {
 			})
 
 			// The same picture element, no new object URL: the streamed branch never mounted.
-			expect(view.container.querySelector("img")).toBe(shown)
+			expect(view.container.querySelector("canvas")).toBe(shown)
 			expect(createObjectURL.mock.calls.length).toBe(urls)
 			expect(downloadFileBytes).toHaveBeenCalledTimes(1)
 			expect(registerWithSw).not.toHaveBeenCalled()

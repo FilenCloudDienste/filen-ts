@@ -51,7 +51,7 @@ test("image preview opens, pages with the button and the arrow key, and closes w
 
 // The one live proof of either HEIC path in a real browser: where the boot probe found a native decoder (Safari) the
 // picture streams through the service worker's inline route like any image; elsewhere a real WASM library, lazy-loaded
-// on first HEIC preview, decodes it into a blob. The branch follows the probe's answer read in the page, never the
+// on first HEIC preview, decodes it in the raster pool into a bitmap drawn on a canvas. The branch follows the probe's answer read in the page, never the
 // project name. Also zero CSP violations during either load (the CSP concession this feature could have needed, but
 // didn't).
 test("HEIC preview streams where the browser decodes HEIC itself, and is transformed client-side elsewhere", async ({ page }) => {
@@ -67,17 +67,20 @@ test("HEIC preview streams where the browser decodes HEIC itself, and is transfo
 		rows: [row]
 	} = await openFixtureRows(page, "preview-heic")
 
-	// The WASM decoder is lazy-loaded here for the first time (fetch + compile + decode + a JPEG
-	// re-encode), on top of the worker round trip every buffered preview already pays — a generous
-	// timeout accounts for that, not just the download.
+	// The WASM decoder is lazy-loaded here for the first time (fetch + compile + decode), on top of
+	// the worker round trip every buffered preview already pays — a generous timeout accounts for
+	// that, not just the download.
 	await row.dblclick()
 	const img = page.getByRole("img", { name: nameHeic })
 	await expect(img).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
-	await expect.poll(() => img.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(64)
 
-	const src = await img.getAttribute("src")
-
-	expect(src).toMatch(native ? /^\/sw\/download\// : /^blob:/)
+	if (native) {
+		await expect.poll(() => img.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(64)
+		expect(await img.getAttribute("src")).toMatch(/^\/sw\/download\//)
+	} else {
+		expect(await img.evaluate(element => element.tagName)).toBe("CANVAS")
+		await expect(img).toHaveAttribute("width", "64")
+	}
 
 	await page.keyboard.press("Escape")
 	await expect(img).toHaveCount(0)

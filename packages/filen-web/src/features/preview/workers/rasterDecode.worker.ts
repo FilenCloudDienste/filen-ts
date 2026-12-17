@@ -3,7 +3,7 @@ import * as Comlink from "comlink"
 import { Semaphore } from "@filen/shared"
 import { runHeicDecodeRgba, runHeicTransform, productionDeps } from "@/features/preview/lib/rasterCodecs/heic"
 import { decodeRaster, displayBitmap, type DisplayedRaster } from "@/features/preview/lib/rasterCodecs/display"
-import type { DecodedRaster, DisplayRasterFormat, RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
+import type { DecodedRaster, RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
 
 // Thin glue only — the codec modules own every real step (decode, orientation, freeing WASM handles, encode, error
 // normalization). One of rasterDecode.ts's two pooled workers, each spun up lazily; every call while it lives reuses
@@ -24,21 +24,27 @@ async function locked<T>(run: () => Promise<T>): Promise<T> {
 	}
 }
 
+// `maxPixels` refuses an image larger than that before its frame is decoded (a HEIC once libheif has parsed its
+// container, every other format from its header).
+function decodeWhole(format: RasterFormat, bytes: Uint8Array, maxPixels: number): Promise<DecodedRaster> {
+	return format === "heic" ? runHeicDecodeRgba(bytes, productionDeps, maxPixels) : decodeRaster(format, bytes, maxPixels)
+}
+
 const api = {
+	// Convert-on-upload only: the JPEG an upload stores, with the original's Exif and ICC.
 	transform: (bytes: Uint8Array): Promise<Blob> => locked(() => runHeicTransform(bytes, productionDeps)),
-	// The RGBA frame goes back transferred, never cloned. `maxPixels` bounds the formats decoded by our own code; a
-	// HEIC is decoded at any size, as it always was.
+	// The RGBA frame goes back transferred, never cloned.
 	decodeRgba: (format: RasterFormat, bytes: Uint8Array, maxPixels: number): Promise<DecodedRaster> =>
 		locked(async () => {
-			const decoded =
-				format === "heic" ? await runHeicDecodeRgba(bytes, productionDeps) : await decodeRaster(format, bytes, maxPixels)
+			const decoded = await decodeWhole(format, bytes, maxPixels)
 
 			return Comlink.transfer(decoded, [decoded.data.buffer])
 		}),
-	// The image as a bitmap no longer on its long side than `maxLongSide` (null: at its own size), transferred.
-	display: (format: DisplayRasterFormat, bytes: Uint8Array, maxPixels: number, maxLongSide: number | null): Promise<DisplayedRaster> =>
+	// The image as a bitmap no longer on its long side than `maxLongSide` (null: at its own size) and of at most
+	// `maxPixels` pixels, transferred. Only the bitmap leaves the worker: no encode, and no second decode on the page.
+	display: (format: RasterFormat, bytes: Uint8Array, maxPixels: number, maxLongSide: number | null): Promise<DisplayedRaster> =>
 		locked(async () => {
-			const shown = await displayBitmap(await decodeRaster(format, bytes, maxPixels), maxLongSide)
+			const shown = await displayBitmap(await decodeWhole(format, bytes, maxPixels), maxLongSide, maxPixels)
 
 			return Comlink.transfer(shown, [shown.bitmap])
 		})

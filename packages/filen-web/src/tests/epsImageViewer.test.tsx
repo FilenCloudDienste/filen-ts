@@ -24,7 +24,6 @@ vi.mock("@/lib/mupdf/reader", () => ({ openMupdfReader, mupdfImagePixels: () => 
 vi.mock("@/features/preview/lib/rasterDecode", () => ({
 	displayRaster,
 	RASTER_BYTES_PER_PIXEL: { qoi: 8, jxl: 70, epsi: 8 },
-	transformHeicBytes: vi.fn(),
 	transformHeicBytesOwned: vi.fn()
 }))
 vi.mock("@/features/preview/components/pdfReaderShell", () => ({

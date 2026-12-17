@@ -396,7 +396,7 @@ function writeSegmentHeader(out: Uint8Array, at: number, marker: number, payload
 export function buildJpeg(
 	encoded: Uint8Array,
 	meta: { exif: Uint8Array | null; icc: Uint8Array | null; width: number; height: number }
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
 	const kept: [number, number][] = []
 	const stop = walkJpegSegments(encoded, segment => {
 		if (segment.marker !== MARKER_APP0 && segment.marker !== MARKER_APP1 && segment.marker !== MARKER_APP2) {

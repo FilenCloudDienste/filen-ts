@@ -6593,7 +6593,6 @@
 		"previewTorrentVersionHybrid": "BitTorrent v1 + v2",
 		"previewTorrentWebSeeds": "Web seeds",
 		"previewTorrentYes": "Yes",
-		"previewTransformFailed": "This image couldn't be converted for preview.",
 		"previewUnsavedChangesBody": "You have unsaved changes to this file. Discard them?",
 		"previewUnsavedChangesTitle": "Unsaved changes",
 		"previewUnsupportedType": "Preview isn't available for this file type yet.",

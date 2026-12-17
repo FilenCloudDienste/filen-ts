@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 // rasterDecode.ts's client-side contract: lazily spins up + memoizes a pool of two workers (never
-// at module load), wraps each with Comlink, and forwards transform() calls through it. The worker
+// at module load), wraps each with Comlink, and forwards transform()/decodeRgba() calls through it. The worker
 // itself is rasterDecode.worker.ts, which rasterDecode.worker.test.ts already pins over a real MessageChannel — this
 // file only needs to prove rasterDecode.ts's OWN seam (lazy spin-up, memoization, retry-after-failure,
 // transfer of a private copy, pass-through of the transform result/opts), so both the `?worker` constructor and
@@ -70,7 +70,7 @@ afterEach(() => {
 	vi.useRealTimers()
 })
 
-describe("transformHeicBytes", () => {
+describe("transformHeicBytesOwned", () => {
 	it("spins up the worker lazily — not constructed until the first call", async () => {
 		await freshModule()
 
@@ -78,11 +78,11 @@ describe("transformHeicBytes", () => {
 	})
 
 	it("constructs the worker, wraps it with Comlink, and returns the resolved Blob", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		const blob = new Blob(["jpeg"], { type: "image/jpeg" })
 		transformMock.mockResolvedValue(blob)
 
-		const result = await transformHeicBytes(new Uint8Array([1, 2, 3]))
+		const result = await transformHeicBytesOwned(new Uint8Array([1, 2, 3]))
 
 		expect(WorkerCtor).toHaveBeenCalledTimes(1)
 		expect(wrap).toHaveBeenCalledWith(expect.objectContaining({ fake: "worker-instance" }))
@@ -90,10 +90,10 @@ describe("transformHeicBytes", () => {
 	})
 
 	it("checks for a newer build when the worker fails to start", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		transformMock.mockResolvedValue(new Blob())
 
-		await transformHeicBytes(new Uint8Array([1]))
+		await transformHeicBytesOwned(new Uint8Array([1]))
 
 		const worker = WorkerCtor.mock.results[0]?.value as EventTarget | undefined
 
@@ -103,11 +103,11 @@ describe("transformHeicBytes", () => {
 	})
 
 	it("memoizes the worker across multiple calls — one spin-up for the tab session", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		transformMock.mockResolvedValue(new Blob())
 
-		await transformHeicBytes(new Uint8Array([1]))
-		await transformHeicBytes(new Uint8Array([2]))
+		await transformHeicBytesOwned(new Uint8Array([1]))
+		await transformHeicBytesOwned(new Uint8Array([2]))
 
 		expect(WorkerCtor).toHaveBeenCalledTimes(1)
 		expect(wrap).toHaveBeenCalledTimes(1)
@@ -116,80 +116,48 @@ describe("transformHeicBytes", () => {
 	// The worker call takes bytes and nothing else: the encode-variant option existed only for the old
 	// HEIC thumbnail generator, and thumbnails are the SDK's job now.
 	it("passes nothing beyond the bytes", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		transformMock.mockResolvedValue(new Blob())
 
-		await transformHeicBytes(new Uint8Array([1]))
+		await transformHeicBytesOwned(new Uint8Array([1]))
 
 		expect(transformMock.mock.calls[0]?.[1]).toBeUndefined()
 	})
 
-	it("transfers a private copy of the input, never the caller's own buffer", async () => {
-		const { transformHeicBytes } = await freshModule()
-		transformMock.mockResolvedValue(new Blob())
-		const bytes = new Uint8Array([1, 2, 3])
-
-		await transformHeicBytes(bytes)
-
-		const sent = transformMock.mock.calls[0]?.[0] as Uint8Array
-		expect(sent).not.toBe(bytes)
-		expect(sent.buffer).not.toBe(bytes.buffer)
-		expect(Array.from(sent)).toEqual([1, 2, 3])
-		expect(transferSpy).toHaveBeenCalledWith(sent, [sent.buffer])
-	})
-
-	// The preview hands the SAME Uint8Array to every run of its transform effect (StrictMode's second
-	// run in dev, the Retry button). The fake worker detaches whatever it is sent, the way a real
-	// postMessage transfer does — a second call with the same input must still get through.
-	it("leaves the caller's bytes intact, so the same input can be transformed again", async () => {
-		const { transformHeicBytes } = await freshModule()
-		transformMock.mockImplementation((sent: Uint8Array) => {
-			structuredClone(sent, { transfer: [sent.buffer] })
-
-			return Promise.resolve(new Blob(["jpeg"]))
-		})
-		const bytes = new Uint8Array([1, 2, 3])
-
-		await expect(transformHeicBytes(bytes)).resolves.toBeInstanceOf(Blob)
-		expect(bytes.byteLength).toBe(3)
-		await expect(transformHeicBytes(bytes)).resolves.toBeInstanceOf(Blob)
-		expect(Array.from(bytes)).toEqual([1, 2, 3])
-	})
-
 	it("does not cache a failed spin-up — the next call gets a fresh worker instead of staying broken", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		WorkerCtor.mockImplementationOnce(function FailingWorker() {
 			throw new Error("worker spin-up failed")
 		})
 		transformMock.mockResolvedValue(new Blob())
 
-		await expect(transformHeicBytes(new Uint8Array([1]))).rejects.toThrow("worker spin-up failed")
-		await expect(transformHeicBytes(new Uint8Array([2]))).resolves.toBeInstanceOf(Blob)
+		await expect(transformHeicBytesOwned(new Uint8Array([1]))).rejects.toThrow("worker spin-up failed")
+		await expect(transformHeicBytesOwned(new Uint8Array([2]))).resolves.toBeInstanceOf(Blob)
 
 		expect(WorkerCtor).toHaveBeenCalledTimes(2)
 	})
 
 	it("propagates a transform rejection from the worker without retrying", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		transformMock.mockRejectedValue(new Error("heic transform failed"))
 
-		await expect(transformHeicBytes(new Uint8Array([1]))).rejects.toThrow("heic transform failed")
-		await expect(transformHeicBytes(new Uint8Array([2]))).rejects.toThrow("heic transform failed")
+		await expect(transformHeicBytesOwned(new Uint8Array([1]))).rejects.toThrow("heic transform failed")
+		await expect(transformHeicBytesOwned(new Uint8Array([2]))).rejects.toThrow("heic transform failed")
 		// One worker call per transform: a rejection is surfaced, never retried.
 		expect(transformMock).toHaveBeenCalledTimes(2)
 	})
 
 	// Transform and RGBA decode share one libheif module per worker, and an aborted module fails every later call.
 	it("ends a worker whose transform failed, so the next transform gets a fresh one", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 
 		transformMock.mockRejectedValueOnce(new Error("RuntimeError: Aborted(OOM)"))
 
-		await expect(transformHeicBytes(new Uint8Array([1]))).rejects.toThrow("Aborted(OOM)")
+		await expect(transformHeicBytesOwned(new Uint8Array([1]))).rejects.toThrow("Aborted(OOM)")
 
 		transformMock.mockResolvedValue(new Blob())
 
-		await expect(transformHeicBytes(new Uint8Array([2]))).resolves.toBeInstanceOf(Blob)
+		await expect(transformHeicBytesOwned(new Uint8Array([2]))).resolves.toBeInstanceOf(Blob)
 		expect(terminateMock).toHaveBeenCalledOnce()
 		expect(WorkerCtor).toHaveBeenCalledTimes(2)
 	})
@@ -210,11 +178,11 @@ describe("transformHeicBytes", () => {
 // libheif's wasm heap only ever grows, so an idle worker is torn down rather than kept for the session.
 describe("heic worker lifetime", () => {
 	it("terminates the worker once idle, and spins up a fresh one for the next transform", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		vi.useFakeTimers()
 		transformMock.mockResolvedValue(new Blob())
 
-		await transformHeicBytes(new Uint8Array([1]))
+		await transformHeicBytesOwned(new Uint8Array([1]))
 		await vi.advanceTimersByTimeAsync(29_999)
 
 		expect(terminateMock).not.toHaveBeenCalled()
@@ -224,13 +192,13 @@ describe("heic worker lifetime", () => {
 		expect(releaseMock).toHaveBeenCalledTimes(1)
 		expect(terminateMock).toHaveBeenCalledTimes(1)
 
-		await transformHeicBytes(new Uint8Array([2]))
+		await transformHeicBytesOwned(new Uint8Array([2]))
 
 		expect(WorkerCtor).toHaveBeenCalledTimes(2)
 	})
 
 	it("never idles out while a transform is still running", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		vi.useFakeTimers()
 		let finish: (blob: Blob) => void = () => undefined
 		transformMock.mockImplementation(
@@ -240,7 +208,7 @@ describe("heic worker lifetime", () => {
 				})
 		)
 
-		const running = transformHeicBytes(new Uint8Array([1]))
+		const running = transformHeicBytesOwned(new Uint8Array([1]))
 
 		await vi.advanceTimersByTimeAsync(60_000)
 
@@ -255,10 +223,10 @@ describe("heic worker lifetime", () => {
 
 	// Sign-out does not wait for a decode: the worker holding this account's photo ends at once.
 	it("is terminated at sign-out while busy, and its transform rejects as cancelled", async () => {
-		const { transformHeicBytes, releaseAllPreviewWorkers } = await freshModule()
+		const { transformHeicBytesOwned, releaseAllPreviewWorkers } = await freshModule()
 		transformMock.mockImplementation(() => new Promise<Blob>(() => undefined))
 
-		const running = transformHeicBytes(new Uint8Array([1]))
+		const running = transformHeicBytesOwned(new Uint8Array([1]))
 
 		await vi.waitFor(() => {
 			expect(transformMock).toHaveBeenCalledTimes(1)
@@ -270,8 +238,8 @@ describe("heic worker lifetime", () => {
 	})
 
 	// A preview stepped past while its transform waited for a worker posts nothing at all.
-	it("never posts a transform whose caller went away while it waited", async () => {
-		const { transformHeicBytes } = await freshModule()
+	it("never posts a decode whose caller went away while it waited", async () => {
+		const { transformHeicBytesOwned, decodeHeicRgba } = await freshModule()
 		const finishers: ((blob: Blob) => void)[] = []
 		transformMock.mockImplementation(
 			() =>
@@ -280,9 +248,9 @@ describe("heic worker lifetime", () => {
 				})
 		)
 
-		const busy = [transformHeicBytes(new Uint8Array([1])), transformHeicBytes(new Uint8Array([2]))]
+		const busy = [transformHeicBytesOwned(new Uint8Array([1])), transformHeicBytesOwned(new Uint8Array([2]))]
 		const gone = new AbortController()
-		const waiting = transformHeicBytes(new Uint8Array([3]), gone.signal)
+		const waiting = decodeHeicRgba(new Uint8Array([3]), gone.signal)
 
 		await vi.waitFor(() => {
 			expect(transformMock).toHaveBeenCalledTimes(2)
@@ -297,6 +265,7 @@ describe("heic worker lifetime", () => {
 
 		await expect(waiting).rejects.toThrow()
 		expect(transformMock).toHaveBeenCalledTimes(2)
+		expect(decodeRgbaMock).not.toHaveBeenCalled()
 	})
 })
 
@@ -317,12 +286,12 @@ describe("heic worker pool", () => {
 	}
 
 	it("runs two transforms at once, each on its own worker, and holds a third until one frees", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		const finishers = held()
 
-		const first = transformHeicBytes(new Uint8Array([1]))
-		const second = transformHeicBytes(new Uint8Array([2]))
-		const third = transformHeicBytes(new Uint8Array([3]))
+		const first = transformHeicBytesOwned(new Uint8Array([1]))
+		const second = transformHeicBytesOwned(new Uint8Array([2]))
+		const third = transformHeicBytesOwned(new Uint8Array([3]))
 
 		await vi.waitFor(() => {
 			expect(transformMock).toHaveBeenCalledTimes(2)
@@ -347,22 +316,22 @@ describe("heic worker pool", () => {
 	})
 
 	it("keeps reusing one worker for transforms that never overlap", async () => {
-		const { transformHeicBytes } = await freshModule()
+		const { transformHeicBytesOwned } = await freshModule()
 		transformMock.mockResolvedValue(new Blob())
 
 		for (let i = 0; i < 4; i++) {
-			await transformHeicBytes(new Uint8Array([i]))
+			await transformHeicBytesOwned(new Uint8Array([i]))
 		}
 
 		expect(WorkerCtor).toHaveBeenCalledTimes(1)
 	})
 
 	it("releases both workers on logout", async () => {
-		const { transformHeicBytes, releaseAllPreviewWorkers } = await freshModule()
+		const { transformHeicBytesOwned, releaseAllPreviewWorkers } = await freshModule()
 		vi.useFakeTimers()
 		const finishers = held()
 
-		const both = [transformHeicBytes(new Uint8Array([1])), transformHeicBytes(new Uint8Array([2]))]
+		const both = [transformHeicBytesOwned(new Uint8Array([1])), transformHeicBytesOwned(new Uint8Array([2]))]
 
 		await vi.waitFor(() => {
 			expect(transformMock).toHaveBeenCalledTimes(2)
@@ -381,6 +350,25 @@ describe("heic worker pool", () => {
 })
 
 describe("decodeRasterRgba", () => {
+	// The preview keeps its downloaded bytes and hands the same Uint8Array to every decode of them.
+	it("transfers a private copy of the input, leaving the caller's bytes intact", async () => {
+		const { decodeRasterRgba } = await freshModule()
+		decodeRgbaMock.mockImplementation((_format: string, sent: Uint8Array) => {
+			structuredClone(sent, { transfer: [sent.buffer] })
+
+			return Promise.resolve({ width: 1, height: 1, data: new Uint8ClampedArray(4), hasAlpha: false })
+		})
+		const bytes = new Uint8Array([1, 2, 3])
+
+		await decodeRasterRgba("heic", bytes, Number.POSITIVE_INFINITY)
+		await decodeRasterRgba("heic", bytes, Number.POSITIVE_INFINITY)
+
+		const sent = decodeRgbaMock.mock.calls[0]?.[1] as Uint8Array
+		expect(sent).not.toBe(bytes)
+		expect(transferSpy).toHaveBeenCalledWith(sent, [sent.buffer])
+		expect(Array.from(bytes)).toEqual([1, 2, 3])
+	})
+
 	it("ends a worker whose decode failed, so the next decode gets a fresh one", async () => {
 		const { decodeRasterRgba } = await freshModule()
 
@@ -407,5 +395,27 @@ describe("decodeRasterRgba", () => {
 		await decodeRasterRgba("qoi", new Uint8Array([2]), 100)
 		expect(terminateMock).not.toHaveBeenCalled()
 		expect(WorkerCtor).toHaveBeenCalledTimes(1)
+	})
+
+	// A wasm heap never shrinks: one a large decode grew is not kept for the next picture.
+	it("retires a worker after a decode that grew its heap past 128 MiB, and keeps it after a smaller one", async () => {
+		const { decodeRasterRgba } = await freshModule()
+		const decoded = (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(4), hasAlpha: false })
+
+		// A 12 MP iPhone HEIC: about 70 MiB of libheif heap.
+		decodeRgbaMock.mockResolvedValueOnce(decoded(4032, 3024))
+		await decodeRasterRgba("heic", new Uint8Array([1]), Number.POSITIVE_INFINITY)
+		expect(terminateMock).not.toHaveBeenCalled()
+
+		// A 48 MP one: about 280 MiB.
+		decodeRgbaMock.mockResolvedValueOnce(decoded(8064, 6048))
+		await expect(decodeRasterRgba("heic", new Uint8Array([2]), Number.POSITIVE_INFINITY)).resolves.toMatchObject({ width: 8064 })
+		expect(terminateMock).toHaveBeenCalledOnce()
+
+		// QOI decodes in JS and leaves no heap behind, however large.
+		decodeRgbaMock.mockResolvedValueOnce(decoded(8064, 6048))
+		await decodeRasterRgba("qoi", new Uint8Array([3]), Number.POSITIVE_INFINITY)
+		expect(terminateMock).toHaveBeenCalledOnce()
+		expect(WorkerCtor).toHaveBeenCalledTimes(2)
 	})
 })
