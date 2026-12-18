@@ -251,3 +251,43 @@ function drawingHit(editor: PagedEditor, pageIndex: number, x: number, y: number
 }
 
 export const DRAWING_HITS: readonly ObjectHitProvider[] = [{ kind: "drawing", hit: drawingHit }]
+
+// The page boxes of the floating drawings at `positions` of the story being edited, looked for on the page each
+// anchor is on and the pages beside it; a drawing not laid out is missing.
+export function drawingPageBoxes(
+	editor: PagedEditor,
+	positions: readonly number[]
+): Map<number, { readonly page: number; readonly box: PageBox }> {
+	const out = new Map<number, { readonly page: number; readonly box: PageBox }>()
+	const wanted = new Set(positions)
+	const pages = new Set<number>()
+	const story = editor.story
+	const parts = editor.edits.model.parts
+	const objects = editor.layout.objects
+
+	for (const pos of positions) {
+		const page = editor.geometry.locate(pos)?.page
+
+		if (page !== undefined) for (const near of [page, page - 1, page + 1]) if (near >= 0) pages.add(near)
+	}
+
+	for (const index of [...pages].sort((a, b) => a - b)) {
+		const page = editor.page(index)
+
+		if (page === undefined) continue
+
+		for (const { id, box } of placedObjects(page, objects)) {
+			if (objects.kinds[id] !== ObjectKind.DRAWING) continue
+
+			const part = parts[objects.parts[id] ?? -1]
+			const item = objects.items[id] ?? -1
+			const pos = part === undefined || item < 0 ? undefined : positionIn(story, part, item)
+
+			if (pos !== undefined && wanted.has(pos) && !out.has(pos)) out.set(pos, { page: index, box })
+		}
+
+		if (out.size === wanted.size) break
+	}
+
+	return out
+}

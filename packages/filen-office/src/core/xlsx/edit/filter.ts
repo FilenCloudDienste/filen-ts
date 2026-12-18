@@ -991,6 +991,13 @@ export function filteredOutRows(document: XlsxDocument, model: XlsxSheetModel): 
 
 	if (ranges.length === 0) return []
 
+	const spans = hiddenRowSpans(model)
+
+	return spans.some(span => ranges.some(range => span.last > range.startRow && span.first <= range.endRow)) ? spans : []
+}
+
+// The sheet's hidden rows, as runs: ascending, apart from each other.
+export function hiddenRowSpans(model: XlsxSheetModel): RowSpan[] {
 	const store = model.store as SheetStore
 	const spans: { first: number; last: number }[] = []
 	const add = (first: number, last: number): void => {
@@ -1017,7 +1024,7 @@ export function filteredOutRows(document: XlsxDocument, model: XlsxSheetModel): 
 		for (const span of [...rows, ...runs].sort((a, b) => a.first - b.first)) add(span.first, span.last)
 	}
 
-	return spans.some(span => ranges.some(range => span.last > range.startRow && span.first <= range.endRow)) ? spans : []
+	return spans
 }
 
 // A selection's ranges as the visible runs of their rows on a filtered sheet (filteredOutRows); as given otherwise.
@@ -1262,6 +1269,45 @@ async function context(document: XlsxDocument, sheet: SheetId): Promise<{ model:
 
 		throw error
 	}
+}
+
+// The range of the sheet's own autofilter, or null when it has none.
+export function sheetFilterRange(document: XlsxDocument, model: XlsxSheetModel): SheetRange | null {
+	return sheetFilter(document, model)?.ref ?? null
+}
+
+// A filter turned off as filter.toggle turns it off, the rows it hid shown again: the sheet's own (`table` null) or
+// a table's buttons. Null when there is none to turn off.
+export async function filterOff(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	table: FilterTable | null,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	let parts: FilterEditParts | SheetRefusal
+
+	if (table === null) {
+		const own = sheetFilter(document, model)
+
+		if (own === null) return null
+
+		await document.engineBeforeRows(changes)
+		parts = filterEdit(document, model, { table: null, filter: own, range: own.ref }, "", new Map())
+	} else {
+		const range = tableFilterRange(table)
+
+		if (table.filter === null || range === null) return null
+
+		await document.engineBeforeRows(changes)
+		parts = filterEdit(document, model, { table, filter: table.filter, range }, "", new Map())
+	}
+
+	return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
+}
+
+// The sheet's tables as they now are, once loaded (loadTables); none before.
+export function sheetTables(document: XlsxDocument, model: XlsxSheetModel): readonly FilterTable[] {
+	return cacheOf(document).loaded.get(model.id) === true ? (tablesNow(document, model) ?? []) : []
 }
 
 async function toggleFilter(

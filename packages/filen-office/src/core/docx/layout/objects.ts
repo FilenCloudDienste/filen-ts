@@ -3,6 +3,7 @@ import type { AnchorPosition, DrawingInfo, VmlInfo, WrapType } from "../model/dr
 import { Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
+import type { PictureBullet } from "../numbering/numbering"
 import { ommlToMathTree, type MathElement, type OmmlRevisionView } from "../../math/index"
 import { ref } from "./edits"
 import { mathBox } from "./math"
@@ -20,7 +21,9 @@ export const ObjectKind = {
 	SEPARATOR: 4,
 	CONTINUATION_SEPARATOR: 5,
 	// A legacy form check box (FORMCHECKBOX) as Word draws it: a square, crossed when checked (index 1).
-	CHECKBOX: 6
+	CHECKBOX: 6,
+	// A list marker's picture (w:numPicBullet), drawn in place of its text.
+	PICTURE_BULLET: 7
 } as const
 
 export type ObjectKind = (typeof ObjectKind)[keyof typeof ObjectKind]
@@ -102,6 +105,10 @@ export class ObjectTable {
 	// Objects of no item (note separators, check boxes) by what they look like (`key`): one id each, whichever engine
 	// lays them out (`make` adds the object when there is none yet).
 	private readonly byLook = new Map<number, number>()
+	// Picture bullets by definition and height (px * 8): one id each.
+	private readonly byBullet = new WeakMap<PictureBullet, Map<number, number>>()
+	// The picture bullet each PICTURE_BULLET object draws.
+	readonly bullets = new Map<number, PictureBullet>()
 
 	idOfLook(key: number, make: () => number): number {
 		let id = this.byLook.get(key)
@@ -109,6 +116,27 @@ export class ObjectTable {
 		if (id === undefined) {
 			id = make()
 			this.byLook.set(key, id)
+		}
+
+		return id
+	}
+
+	// The object drawing `bullet` `height` px tall (`width` px wide), added on first use.
+	idOfBullet(bullet: PictureBullet, width: number, height: number): number {
+		let sizes = this.byBullet.get(bullet)
+
+		if (sizes === undefined) {
+			sizes = new Map()
+			this.byBullet.set(bullet, sizes)
+		}
+
+		const key = Math.round(height * 8)
+		let id = sizes.get(key)
+
+		if (id === undefined) {
+			id = this.add(ObjectKind.PICTURE_BULLET, -1, -1, bullet.id, width, height, height, undefined, undefined, undefined)
+			this.bullets.set(id, bullet)
+			sizes.set(key, id)
 		}
 
 		return id

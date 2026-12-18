@@ -35,6 +35,38 @@ export const previewPptxObjects = {
 	previewPptxInsertShapes: "Shapes",
 	/** Presentation editor — Insert tab button: insert a text box */
 	previewPptxInsertTextBox: "Text box",
+	/** Presentation editor — Insert tab group and button: the date, footer and slide number the slides show */
+	previewPptxInsertHeaderFooter: "Header & footer",
+	/** Presentation editor — Insert tab button: the date (a field at the caret in text, else the Header and footer dialog) */
+	previewPptxInsertDateTime: "Date & time",
+	/** Presentation editor — Insert tab button: the slide number (a field at the caret in text, else the Header and footer dialog) */
+	previewPptxInsertSlideNumber: "Slide number",
+	/** Presentation editor — Header and footer dialog title */
+	previewPptxHeaderFooterTitle: "Header and footer",
+	/** Presentation editor — Header and footer dialog description */
+	previewPptxHeaderFooterBody: "Choose what the slides show in their footer area.",
+	/** Presentation editor — Header and footer dialog switch: show the date and time */
+	previewPptxHeaderFooterDate: "Date and time",
+	/** Presentation editor — Header and footer dialog option: the date updates to the current date */
+	previewPptxHeaderFooterDateAuto: "Update automatically",
+	/** Presentation editor — Header and footer dialog option: the date is text that does not change */
+	previewPptxHeaderFooterDateFixed: "Fixed",
+	/** Presentation editor — Header and footer dialog field: the date format */
+	previewPptxHeaderFooterDateFormat: "Format",
+	/** Presentation editor — Header and footer dialog field: the fixed date text */
+	previewPptxHeaderFooterDateFixedText: "Date text",
+	/** Presentation editor — Header and footer dialog switch: show the slide number */
+	previewPptxHeaderFooterSlideNumber: "Slide number",
+	/** Presentation editor — Header and footer dialog switch: show a footer */
+	previewPptxHeaderFooterFooter: "Footer",
+	/** Presentation editor — Header and footer dialog field: the footer's text */
+	previewPptxHeaderFooterFooterText: "Footer text",
+	/** Presentation editor — Header and footer dialog switch: title slides show none of these */
+	previewPptxHeaderFooterNotOnTitle: "Don't show on title slide",
+	/** Presentation editor — Header and footer dialog button: apply to the selected slides */
+	previewPptxHeaderFooterApply: "Apply",
+	/** Presentation editor — Header and footer dialog button: apply to every slide */
+	previewPptxHeaderFooterApplyAll: "Apply to all",
 	/** Presentation editor — Shapes gallery section */
 	previewPptxShapesLines: "Lines",
 	/** Presentation editor — Shapes gallery section */
@@ -44,9 +76,21 @@ export const previewPptxObjects = {
 	/** Presentation editor — Shapes gallery section */
 	previewPptxShapesArrows: "Block arrows",
 	/** Presentation editor — Shapes gallery section */
-	previewPptxShapesStars: "Stars",
+	previewPptxShapesEquation: "Equation shapes",
+	/** Presentation editor — Shapes gallery section */
+	previewPptxShapesFlowchart: "Flowchart",
+	/** Presentation editor — Shapes gallery section */
+	previewPptxShapesStarsBanners: "Stars and banners",
+	/** Presentation editor — Shapes gallery section */
+	previewPptxShapesCallouts: "Callouts",
+	/** Presentation editor — Shapes gallery section */
+	previewPptxShapesActionButtons: "Action buttons",
 	/** Presentation editor — shape name in the Shapes gallery */
 	previewPptxShapeLine: "Line",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeElbowConnector: "Elbow connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedConnector: "Curved connector",
 	/** Presentation editor — shape name in the Shapes gallery */
 	previewPptxShapeRect: "Rectangle",
 	/** Presentation editor — shape name in the Shapes gallery */
@@ -91,6 +135,303 @@ export const previewPptxObjects = {
 	previewPptxShapeDownArrow: "Down arrow",
 	/** Presentation editor — shape name in the Shapes gallery */
 	previewPptxShapeStar5: "5-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLineArrow: "Line arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLineDoubleArrow: "Line arrow: double",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeElbowArrow: "Elbow arrow connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeElbowDoubleArrow: "Elbow double-arrow connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedArrow: "Curved arrow connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedDoubleArrow: "Curved double-arrow connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeSnip1Rect: "Rectangle: single corner snipped",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeSnip2SameRect: "Rectangle: top corners snipped",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeSnip2DiagRect: "Rectangle: diagonal corners snipped",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeSnipRoundRect: "Rectangle: top corners one rounded and one snipped",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRound1Rect: "Rectangle: single corner rounded",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRound2SameRect: "Rectangle: top corners rounded",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRound2DiagRect: "Rectangle: diagonal corners rounded",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeHeptagon: "Heptagon",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeDecagon: "Decagon",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeDodecagon: "Dodecagon",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapePie: "Partial circle",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeChord: "Chord",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeTeardrop: "Teardrop",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeHalfFrame: "Half frame",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCorner: "L-shape",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeDiagStripe: "Diagonal stripe",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapePlaque: "Plaque",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCan: "Cylinder",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCube: "Cube",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBevel: "Bevel",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeNoSmoking: '"No" symbol',
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBlockArc: "Block arc",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFoldedCorner: "Folded corner",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLightningBolt: "Lightning bolt",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeSun: "Sun",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMoon: "Moon",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeArc: "Arc",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBracketPair: "Double bracket",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBracePair: "Double brace",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftBracket: "Left bracket",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRightBracket: "Right bracket",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftBrace: "Left brace",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRightBrace: "Right brace",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftRightArrow: "Left-right arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeUpDownArrow: "Up-down arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeQuadArrow: "Quad arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftRightUpArrow: "Left-right-up arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBentArrow: "Bent arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeUturnArrow: "U-turn arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftUpArrow: "Left-up arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBentUpArrow: "Bent-up arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedRightArrow: "Curved right arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedLeftArrow: "Curved left arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedUpArrow: "Curved up arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCurvedDownArrow: "Curved down arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStripedRightArrow: "Striped right arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeNotchedRightArrow: "Notched right arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeHomePlate: "Pentagon arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeChevron: "Chevron",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRightArrowCallout: "Right arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeDownArrowCallout: "Down arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftArrowCallout: "Left arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeUpArrowCallout: "Up arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeLeftRightArrowCallout: "Left-right arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeQuadArrowCallout: "Quad arrow callout",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCircularArrow: "Circular arrow",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathPlus: "Plus sign",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathMinus: "Minus sign",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathMultiply: "Multiplication sign",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathDivide: "Division sign",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathEqual: "Equals",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeMathNotEqual: "Not equal",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartProcess: "Flowchart: process",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartAlternateProcess: "Flowchart: alternate process",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartDecision: "Flowchart: decision",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartInputOutput: "Flowchart: data",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartPredefinedProcess: "Flowchart: predefined process",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartInternalStorage: "Flowchart: internal storage",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartDocument: "Flowchart: document",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartMultidocument: "Flowchart: multidocument",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartTerminator: "Flowchart: terminator",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartPreparation: "Flowchart: preparation",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartManualInput: "Flowchart: manual input",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartManualOperation: "Flowchart: manual operation",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartConnector: "Flowchart: connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartOffpageConnector: "Flowchart: off-page connector",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartPunchedCard: "Flowchart: card",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartPunchedTape: "Flowchart: punched tape",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartSummingJunction: "Flowchart: summing junction",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartOr: "Flowchart: or",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartCollate: "Flowchart: collate",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartSort: "Flowchart: sort",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartExtract: "Flowchart: extract",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartMerge: "Flowchart: merge",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartOnlineStorage: "Flowchart: stored data",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartDelay: "Flowchart: delay",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartMagneticTape: "Flowchart: sequential access storage",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartMagneticDisk: "Flowchart: magnetic disk",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartMagneticDrum: "Flowchart: direct access storage",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeFlowChartDisplay: "Flowchart: display",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeIrregularSeal1: "Explosion: 8 points",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeIrregularSeal2: "Explosion: 14 points",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar4: "4-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar6: "6-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar7: "7-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar8: "8-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar10: "10-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar12: "12-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar16: "16-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar24: "24-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeStar32: "32-point star",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRibbon2: "Ribbon: tilted up",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeRibbon: "Ribbon: tilted down",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeEllipseRibbon2: "Ribbon: curved and tilted up",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeEllipseRibbon: "Ribbon: curved and tilted down",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeVerticalScroll: "Vertical scroll",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeHorizontalScroll: "Horizontal scroll",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeWave: "Wave",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeDoubleWave: "Double wave",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeWedgeRectCallout: "Speech bubble: rectangle",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeWedgeRoundRectCallout: "Speech bubble: rounded rectangle",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeWedgeEllipseCallout: "Speech bubble: oval",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCloudCallout: "Thought bubble: cloud",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBorderCallout1: "Callout: line",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBorderCallout2: "Callout: bent line",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeBorderCallout3: "Callout: double bent line",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentCallout1: "Callout: line with accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentCallout2: "Callout: bent line with accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentCallout3: "Callout: double bent line with accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCallout1: "Callout: line with no border",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCallout2: "Callout: bent line with no border",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeCallout3: "Callout: double bent line with no border",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentBorderCallout1: "Callout: line with border and accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentBorderCallout2: "Callout: bent line with border and accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeAccentBorderCallout3: "Callout: double bent line with border and accent bar",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonBackPrevious: "Action button: back or previous",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonForwardNext: "Action button: forward or next",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonBeginning: "Action button: go to beginning",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonEnd: "Action button: go to end",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonHome: "Action button: go home",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonInformation: "Action button: get information",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonReturn: "Action button: go back",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonMovie: "Action button: video",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonDocument: "Action button: document",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonSound: "Action button: sound",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonHelp: "Action button: help",
+	/** Presentation editor — shape name in the Shapes gallery */
+	previewPptxShapeActionButtonBlank: "Action button: blank",
+	/** Presentation editor — Shapes gallery, Lines section: a drawing tool for a shape of curves through clicked points */
+	previewPptxShapeToolCurve: "Curve",
+	/** Presentation editor — Shapes gallery, Lines section: a drawing tool for a shape of straight segments (click) and freehand runs (drag) */
+	previewPptxShapeToolFreeform: "Freeform: shape",
+	/** Presentation editor — Shapes gallery, Lines section: a drawing tool for one freehand stroke */
+	previewPptxShapeToolScribble: "Freeform: scribble",
+	/** Presentation editor — Shapes gallery: how to finish the curve and freeform drawing tools */
+	previewPptxShapeDrawHint: "Double-click or press Enter to finish; click the start to close the shape; Esc cancels.",
+	/** Presentation editor, slide — accessible name of the slide while a freeform shape is being drawn */
+	previewPptxShapeDrawing:
+		"Drawing a shape. Click to add points, or move with the arrow keys and press Space to add one; drag to draw freehand; Enter finishes, Escape cancels.",
 	/** Presentation editor — Shape Format tab group */
 	previewPptxShapeStyles: "Shape styles",
 	/** Presentation editor — Shape Format button: the fill colour of the selected shapes */
@@ -105,6 +446,128 @@ export const previewPptxObjects = {
 	previewPptxShapeOutlineWeight: "Weight",
 	/** Presentation editor — an outline thickness in points, e.g. "1.5 pt" */
 	previewPptxShapeOutlinePoints: "{{points}} pt",
+	/** Presentation editor — Shape Fill menu: open Format Shape at its fill (gradient, picture, pattern, transparency) */
+	previewPptxShapeMoreFill: "More fill options…",
+	/** Presentation editor — Shape Outline menu: open Format Shape at its line */
+	previewPptxShapeMoreLine: "More line options…",
+	/** Presentation editor — Format Shape dialog title */
+	previewPptxShapeFormatShape: "Format shape",
+	/** Presentation editor — Format Shape dialog description */
+	previewPptxShapeFormatShapeBody: "Set the fill or the line of the selected shapes.",
+	/** Presentation editor — Format Shape dialog tab and field: the shape's fill */
+	previewPptxShapeFormatFill: "Fill",
+	/** Presentation editor — Format Shape dialog tab and field: the shape's outline */
+	previewPptxShapeFormatLine: "Line",
+	/** Presentation editor — Format Shape: a solid line (as opposed to no line) */
+	previewPptxShapeSolidLine: "Solid line",
+	/** Presentation editor — Format Shape field: transparency in percent (0 opaque, 100 invisible) */
+	previewPptxShapeTransparency: "Transparency (%)",
+	/** Presentation editor — Format Shape field: line width in points */
+	previewPptxShapeLineWidth: "Width (pt)",
+	/** Presentation editor — Shape Outline menu section and Format Shape field: the line's dash style */
+	previewPptxShapeDashes: "Dashes",
+	/** Presentation editor — dash style: an unbroken line */
+	previewPptxShapeDashSolid: "Solid",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashRoundDot: "Round dot",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashSquareDot: "Square dot",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashDash: "Dash",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashDashDot: "Dash dot",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashLongDash: "Long dash",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashLongDashDot: "Long dash dot",
+	/** Presentation editor — dash style */
+	previewPptxShapeDashLongDashDotDot: "Long dash dot dot",
+	/** Presentation editor — Shape Outline menu section: arrowheads at the line's ends */
+	previewPptxShapeArrows: "Arrows",
+	/** Presentation editor — Shape Outline arrow preset: {{begin}} and {{end}} are arrowhead names, e.g. "None – Triangle" */
+	previewPptxShapeArrowPair: "{{begin}} – {{end}}",
+	/** Presentation editor — Format Shape field: the arrowhead at the line's start */
+	previewPptxShapeArrowBegin: "Begin arrow",
+	/** Presentation editor — Format Shape field: the arrowhead at the line's end */
+	previewPptxShapeArrowEnd: "End arrow",
+	/** Presentation editor — arrowhead type: none */
+	previewPptxShapeArrowNone: "None",
+	/** Presentation editor — arrowhead type: a filled triangle */
+	previewPptxShapeArrowTriangle: "Triangle",
+	/** Presentation editor — arrowhead type: an open (line) arrow */
+	previewPptxShapeArrowOpen: "Open arrow",
+	/** Presentation editor — arrowhead type: a stealth (notched) arrow */
+	previewPptxShapeArrowStealth: "Stealth arrow",
+	/** Presentation editor — arrowhead type */
+	previewPptxShapeArrowDiamond: "Diamond",
+	/** Presentation editor — arrowhead type */
+	previewPptxShapeArrowOval: "Oval",
+	/** Presentation editor — Shape Format menu: shadow, glow, soft edges and reflection */
+	previewPptxShapeEffects: "Shape effects",
+	/** Presentation editor — Shape Effects submenu */
+	previewPptxShapeShadow: "Shadow",
+	/** Presentation editor — Shape Effects: remove the shadow */
+	previewPptxShapeNoShadow: "No shadow",
+	/** Presentation editor — Shadow submenu section: shadows outside the shape */
+	previewPptxShapeShadowOuter: "Outer",
+	/** Presentation editor — Shadow submenu section: shadows inside the shape */
+	previewPptxShapeShadowInner: "Inner",
+	/** Presentation editor — outer shadow preset: offset towards the bottom right */
+	previewPptxShapeShadowOuter_bottomRight: "Offset: bottom right",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_bottom: "Offset: bottom",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_bottomLeft: "Offset: bottom left",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_right: "Offset: right",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_left: "Offset: left",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_topRight: "Offset: top right",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_top: "Offset: top",
+	/** Presentation editor — outer shadow preset */
+	previewPptxShapeShadowOuter_topLeft: "Offset: top left",
+	/** Presentation editor — inner shadow preset */
+	previewPptxShapeShadowInner_topLeft: "Inside: top left",
+	/** Presentation editor — inner shadow preset */
+	previewPptxShapeShadowInner_top: "Inside: top",
+	/** Presentation editor — inner shadow preset */
+	previewPptxShapeShadowInner_bottomRight: "Inside: bottom right",
+	/** Presentation editor — inner shadow preset */
+	previewPptxShapeShadowInner_center: "Inside: center",
+	/** Presentation editor — Shape Effects submenu */
+	previewPptxShapeGlow: "Glow",
+	/** Presentation editor — Shape Effects: remove the glow */
+	previewPptxShapeNoGlow: "No glow",
+	/** Presentation editor — a glow choice; {{color}} is a theme colour name, {{points}} its size */
+	previewPptxShapeGlowVariation: "Glow: {{points}} pt, {{color}}",
+	/** Presentation editor — Shape Effects submenu */
+	previewPptxShapeSoftEdges: "Soft edges",
+	/** Presentation editor — Shape Effects: remove the soft edges */
+	previewPptxShapeNoSoftEdges: "No soft edges",
+	/** Presentation editor — Shape Effects submenu */
+	previewPptxShapeReflection: "Reflection",
+	/** Presentation editor — Shape Effects: remove the reflection */
+	previewPptxShapeNoReflection: "No reflection",
+	/** Presentation editor — reflection preset: a short reflection touching the shape */
+	previewPptxShapeReflectionTight: "Tight reflection",
+	/** Presentation editor — reflection preset */
+	previewPptxShapeReflectionHalf: "Half reflection",
+	/** Presentation editor — reflection preset */
+	previewPptxShapeReflectionFull: "Full reflection",
+	/** Presentation editor — Shape Format menu: preset fill, line and effect combinations in theme colours */
+	previewPptxShapeStyleGallery: "Shape style gallery",
+	/** Presentation editor — Shape style gallery row: white fill with a coloured outline */
+	previewPptxShapeStyleOutline: "Colored outline",
+	/** Presentation editor — Shape style gallery row: coloured fill */
+	previewPptxShapeStyleFill: "Colored fill",
+	/** Presentation editor — Shape style gallery row: light coloured fill with a coloured outline */
+	previewPptxShapeStyleLight: "Light fill",
+	/** Presentation editor — Shape style gallery row: gradient fill with a shadow */
+	previewPptxShapeStyleIntense: "Intense effect",
+	/** Presentation editor — a Shape style gallery item; {{style}} is the row, {{color}} a theme colour name */
+	previewPptxShapeStyleItem: "{{style}}: {{color}}",
 	/** Presentation editor — Shape Format, Picture and SmartArt Format group with the selection's height and width */
 	previewPptxSize: "Size",
 	/** Presentation editor — Size group: height of the selection; {{unit}} is "cm" or "in" */

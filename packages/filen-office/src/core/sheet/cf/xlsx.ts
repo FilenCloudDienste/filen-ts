@@ -14,12 +14,45 @@ import { FormulaError, type Scalar } from "./formula/values"
 import { DocumentFormulaHost, engineFailed, engineLoading, loadEngine, loadSpills, slotValue } from "./host"
 import { readConditionalFormats } from "./rules"
 import { SectionCache } from "./sections"
+import type { SheetCfRuleChange, SheetCfRuleEntry, SheetCfRuleSpec } from "./edit"
+import { addConditionalFormat, clearConditionalFormats, conditionalRuleEntries, manageConditionalFormats } from "../../xlsx/edit/cf"
 import "./layers"
 
 // Conditional formats on an xlsx session's tiles: evaluated in the session (a worker on the web) per tile built,
 // over the cells of the tile the rules cover. A rule's look goes into the cell's render style (fonts, fills, borders,
 // a colour scale's fill) and text (a number format), data bars and icons into the tile's cfBars and cfIcons layers.
 // What a rule computed over its range is kept until a cell it reads changes (dependents).
+
+declare module "../protocol" {
+	interface SheetQueryMap {
+		// A sheet's conditional formatting rules by priority, for the Rules Manager: formulas typed for `at` (each rule's
+		// first cell when absent). null when the sheet's rules do not read.
+		"conditionalFormat.rules": {
+			request: { readonly sheet: SheetId; readonly at?: { readonly row: number; readonly col: number } }
+			result: { readonly rules: readonly SheetCfRuleEntry[] } | null
+		}
+	}
+
+	interface SheetCommandMap {
+		// A rule over `ranges`, first by priority. Its formulas are typed for `at` (the top-left cell around the ranges
+		// when absent).
+		"conditionalFormat.add": {
+			readonly sheet: SheetId
+			readonly ranges: readonly SheetRange[]
+			readonly rule: SheetCfRuleSpec
+			readonly at?: { readonly row: number; readonly col: number }
+		}
+		// The rules taken off the cells of `ranges`; null clears the sheet's.
+		"conditionalFormat.clear": { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] | null }
+		// The sheet's rules as the Rules Manager leaves them, by priority (conditionalFormat.rules' ids; rules not listed
+		// are deleted). New and edited rules' formulas are typed for `at`.
+		"conditionalFormat.manage": {
+			readonly sheet: SheetId
+			readonly rules: readonly SheetCfRuleChange[]
+			readonly at?: { readonly row: number; readonly col: number }
+		}
+	}
+}
 
 interface DocumentState {
 	readonly host: DocumentFormulaHost
@@ -87,7 +120,7 @@ type Building = { -readonly [K in keyof SheetRenderStyle]: SheetRenderStyle[K] }
 
 // A dxf's fill as a cell draws it. In a differential format a solid fill's colour is its bgColor ([MS-OI29500]
 // §2.1.680; LibreOffice reads it so), with no pattern given meaning solid.
-function applyFill(style: Building, fill: NonNullable<XlsxDxf["fill"]>, colorOf: (color: XlsxColor | undefined) => number): void {
+export function applyFill(style: Building, fill: NonNullable<XlsxDxf["fill"]>, colorOf: (color: XlsxColor | undefined) => number): void {
 	delete style.pattern
 	delete style.fill
 
@@ -543,6 +576,40 @@ const WORKER_SLICING: Slicing = {
 
 export const conditionalFormattingFeature = defineSheetFeature<XlsxDocument>({
 	id: "conditionalFormatting",
+	commands: {
+		"conditionalFormat.add": {
+			info: { write: true },
+			run: (context, command) =>
+				addConditionalFormat(
+					context.doc,
+					command.sheet,
+					command.ranges,
+					command.rule,
+					context.changes,
+					command.at,
+					context.settings.locale
+				)
+		},
+		"conditionalFormat.clear": {
+			info: { write: true },
+			run: (context, command) => clearConditionalFormats(context.doc, command.sheet, command.ranges, context.changes)
+		},
+		"conditionalFormat.manage": {
+			info: { write: true },
+			run: (context, command) =>
+				manageConditionalFormats(context.doc, command.sheet, command.rules, context.changes, command.at, context.settings.locale)
+		}
+	},
+	queries: {
+		"conditionalFormat.rules": {
+			run: async (context, request) => {
+				const model = await context.doc.ready(request.sheet, context.slicing, context.signal)
+				const rules = conditionalRuleEntries(context.doc, model, request.at, context.settings.locale)
+
+				return rules === null ? null : { rules }
+			}
+		}
+	},
 	tiles: conditionalTile,
 	// Rules reading other sheets wait for them: their tiles are sent again once those are read.
 	ready: async (context, sheet) => {

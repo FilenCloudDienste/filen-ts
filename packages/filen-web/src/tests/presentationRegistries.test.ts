@@ -22,8 +22,9 @@ function context(selection: PresentationRibbonContext["selection"]): Presentatio
 }
 
 describe("presentation registries", () => {
-	it("lists the nine tabs in order, then the contextual ones", () => {
+	it("lists the Slide Master tab, the nine tabs in order, then the contextual ones", () => {
 		expect(PRESENTATION_TABS.map(tab => tab.id)).toEqual([
+			"slideMaster",
 			"home",
 			"insert",
 			"design",
@@ -56,6 +57,26 @@ describe("presentation registries", () => {
 				.map(tab => tab.id)
 				.slice(9)
 		).toEqual(["shapeFormat"])
+	})
+
+	it("shows the Slide Master tab only in the Slide Master view, with the tabs that apply to a layout or master", () => {
+		expect(presentationTabs(context(new Set())).map(tab => tab.id)).not.toContain("slideMaster")
+
+		const master = { ...context(new Set(["shape"])), masterView: true }
+
+		expect(presentationTabs(master).map(tab => tab.id)).toEqual(["slideMaster", "home", "insert", "view", "arrange", "shapeFormat"])
+
+		const groups = (id: string): string[] => {
+			const tab = PRESENTATION_TABS.find(entry => entry.id === id)
+
+			if (tab === undefined) throw new Error(`no tab ${id}`)
+
+			return presentationTabGroups(tab, master).map(group => group.id)
+		}
+
+		expect(groups("slideMaster")).toEqual(["editMaster", "masterLayout", "closeMaster"])
+		expect(groups("home")).not.toContain("slides")
+		expect(groups("insert")).not.toContain("slides")
 	})
 
 	it("gives every tab its group files with unique group ids, and offers no edit groups in a view-only deck", () => {

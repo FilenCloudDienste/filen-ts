@@ -149,7 +149,20 @@ export function patchXf(document: XlsxDocument, index: number, patch: SheetForma
 		flags |= XfApply.FONT
 	}
 
-	if (patch.fill !== undefined) {
+	if (patch.pattern !== undefined) {
+		const { type, color, background } = patch.pattern
+
+		next = {
+			...next,
+			fillId: styles.appendFill({
+				kind: "pattern",
+				pattern: type,
+				fg: color === null ? { indexed: 64 } : xlsxColor(color),
+				bg: background === null ? { indexed: 64 } : xlsxColor(background)
+			})
+		}
+		flags |= XfApply.FILL
+	} else if (patch.fill !== undefined) {
 		next = {
 			...next,
 			fillId:

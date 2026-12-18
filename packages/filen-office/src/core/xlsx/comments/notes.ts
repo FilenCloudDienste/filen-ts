@@ -198,6 +198,8 @@ export interface NoteWrite {
 	readonly uid?: string
 	// Plain text without runs (a thread's placeholder, as Excel writes it).
 	readonly plain?: boolean
+	// A new shape for it shown all the time.
+	readonly shown?: boolean
 }
 
 // A new comments part holding nothing yet, as Excel starts one (the revision namespace bound for uids).

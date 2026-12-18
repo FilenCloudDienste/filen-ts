@@ -93,5 +93,67 @@ export const previewPptxRibbon = {
 	/** Shortcuts list — copies the formatting of the selected text or text shapes, in the presentation editor */
 	previewPptxEditorKeyCopyFormat: "Copy formatting (presentations)",
 	/** Shortcuts list — applies the copied formatting to the selected text or text shapes, in the presentation editor */
-	previewPptxEditorKeyPasteFormat: "Paste formatting (presentations)"
+	previewPptxEditorKeyPasteFormat: "Paste formatting (presentations)",
+	/** Presentation editor — ribbon tab shown only in the Slide Master view: editing the masters and layouts slides are built on */
+	previewPptxRibbonTabSlideMaster: "Slide Master",
+	/** Presentation editor — View tab group holding the Slide Master button */
+	previewPptxRibbonMasterViews: "Master Views",
+	/** Presentation editor — View tab button: opens the Slide Master view, where the masters and layouts of the deck are edited (PowerPoint's View ▸ Slide Master) */
+	previewPptxRibbonSlideMasterView: "Slide Master",
+	/** Presentation editor — Slide Master tab group: adding, copying, renaming and deleting layouts */
+	previewPptxRibbonEditMaster: "Edit Master",
+	/** Presentation editor — Slide Master tab button: adds a new layout to the master */
+	previewPptxRibbonInsertLayout: "Insert Layout",
+	/** Presentation editor — Slide Master tab button: copies the selected layout */
+	previewPptxRibbonDuplicateLayout: "Duplicate Layout",
+	/** Presentation editor — Slide Master tab button: deletes the selected layout (one no slide uses) */
+	previewPptxRibbonDeleteLayout: "Delete Layout",
+	/** Presentation editor — Slide Master tab button: renames the selected layout or master */
+	previewPptxRibbonRenameLayout: "Rename",
+	/** Presentation editor — Slide Master tab group: the placeholders of the selected layout */
+	previewPptxRibbonMasterLayout: "Master Layout",
+	/** Presentation editor — Slide Master tab menu: adds a placeholder of a kind to the selected layout */
+	previewPptxRibbonInsertPlaceholder: "Insert Placeholder",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for any content (text, a picture, a chart, a table…) */
+	previewPptxRibbonPlaceholderContent: "Content",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for text */
+	previewPptxRibbonPlaceholderText: "Text",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for a picture */
+	previewPptxRibbonPlaceholderPicture: "Picture",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for a chart */
+	previewPptxRibbonPlaceholderChart: "Chart",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for a table */
+	previewPptxRibbonPlaceholderTable: "Table",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for a SmartArt graphic */
+	previewPptxRibbonPlaceholderSmartArt: "SmartArt",
+	/** Presentation editor — Insert Placeholder menu item: a placeholder for a video or audio clip */
+	previewPptxRibbonPlaceholderMedia: "Media",
+	/** Presentation editor — Slide Master tab toggle: whether the selected layout has a title placeholder */
+	previewPptxRibbonLayoutTitleToggle: "Title",
+	/** Presentation editor — Slide Master tab toggle: whether the selected layout has the date, footer and slide number placeholders */
+	previewPptxRibbonLayoutFootersToggle: "Footers",
+	/** Presentation editor — Slide Master tab button and the view's bar button: back to the slides (PowerPoint's Close Master View) */
+	previewPptxRibbonCloseMasterView: "Close Master View",
+	/** Presentation editor — the bar over the slide in the Slide Master view: what is being edited */
+	previewPptxMasterViewNotice: "Slide Master view: changes apply to every slide that uses this master or layout.",
+	/** Presentation editor — accessible name of the Slide Master view's list of masters and layouts */
+	previewPptxMasterRailLabel: "Masters and layouts",
+	/** Presentation editor — a master in the Slide Master view's list and the slide's label; {{name}} is the master's name */
+	previewPptxMasterLabel: "Slide Master: {{name}}",
+	/** Presentation editor — a master in the Slide Master view when the file gives it no name; {{number}} counts from 1 */
+	previewPptxMasterNumberName: "Master {{number}}",
+	/** Presentation editor — a layout in the Slide Master view's list and the slide's label; {{name}} is the layout's name */
+	previewPptxMasterLayoutLabel: "{{name}} Layout",
+	/** Presentation editor — the name a layout added in the Slide Master view gets (PowerPoint's default) */
+	previewPptxMasterNewLayoutName: "Custom Layout",
+	/** Presentation editor — title of the dialog renaming a layout or master */
+	previewPptxMasterRenameTitle: "Rename",
+	/** Presentation editor — text of the dialog renaming a layout or master */
+	previewPptxMasterRenameBody: "The name the Layout menus and the Slide Master view show.",
+	/** Presentation editor — label of the name field of the dialog renaming a layout or master */
+	previewPptxMasterRenameLabel: "Name",
+	/** Presentation editor — the rename dialog's confirm button */
+	previewPptxMasterRenameSubmit: "Rename",
+	/** Presentation editor — a notice when Delete Layout is refused: slides still use the layout, or it is the master's last */
+	previewPptxMasterDeleteRefused: "This layout can't be deleted: slides use it, or it is the master's only layout."
 }

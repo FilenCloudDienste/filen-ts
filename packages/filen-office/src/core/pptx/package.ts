@@ -14,7 +14,6 @@ import {
 	type Relationships,
 	type Slicing
 } from "../opc/index"
-import { chartexDrawable } from "../drawingml/chart/chartex"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../presentation/budget"
 import { classifyHyperlink } from "../presentation/actions"
 import { addGate, gateReasons } from "../presentation/gate"
@@ -44,6 +43,7 @@ import { type ReadContext } from "./read/drawing"
 import { readPresentation } from "./read/presentation"
 import { fitShowRange, readLegacyAuthors, readModernAuthors, readShowSettings, readViewGrid, DEFAULT_SHOW } from "./read/props"
 import { readCustomShows, readSections } from "./read/sections"
+import { chartexDraws, isChartEx } from "./read/chartex"
 import { legacyOlePreviews } from "./read/legacyOle"
 import { readSlidePart, SlidePartError } from "./read/slide"
 import { readObjectDefaults } from "./read/objectDefaults"
@@ -328,10 +328,10 @@ function relsSource(name: string): string | undefined {
 	return `${match[1] ?? ""}${match[2] ?? ""}`
 }
 
-// A slide or notes part a save added, bound to its node (prepareRebase).
+// A slide, notes or layout part a save added, bound to its node (prepareRebase).
 export interface RebasedPart {
 	readonly ref: SlideRef
-	readonly kind: "slide" | "notes"
+	readonly kind: "slide" | "notes" | "layout"
 	readonly part: string
 	readonly document: XmlDocument | undefined
 	// The charts the part relates, by relationship id (a duplicated slide's own copies of its source's charts).
@@ -432,7 +432,7 @@ export class PptxParts {
 	}
 
 	// What a rebase needs of the saved package, read before anything moves (so the rebase itself is one synchronous
-	// step): its slide list (part → p:sldId/@id) and the slide and notes parts the save added, each bound to the node
+	// step): its slide list (part → p:sldId/@id) and the slide, notes and layout parts the save added, each bound to the node
 	// the model named it for and parsed.
 	async prepareRebase(opc: OpcPackage): Promise<RebasePlan> {
 		const slideIds = new Map<string, number>()
@@ -472,7 +472,7 @@ export class PptxParts {
 
 			added.push({
 				ref: node.ref,
-				kind: node.kind as "slide" | "notes",
+				kind: node.kind as RebasedPart["kind"],
 				part: node.part,
 				document: parsed,
 				...(charts === undefined ? {} : { charts })
@@ -482,20 +482,21 @@ export class PptxParts {
 		return { slideIds, added }
 	}
 
-	// Slide and notes nodes whose part the index does not know and `opc` has (new in a save).
+	// Slide, notes and listed layout nodes whose part the index does not know and `opc` has (new in a save).
 	private unindexed(opc: OpcPackage): SlideNode[] {
 		const out: SlideNode[] = []
 
 		for (const node of this.deck.nodes.values()) {
-			if ((node.kind === "slide" || node.kind === "notes") && !this.byPart.has(partKey(node.part)) && opc.has(node.part))
-				out.push(node)
+			const kind = node.kind === "slide" || node.kind === "notes" || (node.kind === "layout" && this.deck.layouts.includes(node.ref))
+
+			if (kind && !this.byPart.has(partKey(node.part)) && opc.has(node.part)) out.push(node)
 		}
 
 		return out
 	}
 
 	private inDeck(ref: SlideRef, listed: ReadonlySet<SlideRef>): boolean {
-		if (listed.has(ref)) return true
+		if (listed.has(ref) || this.deck.layouts.includes(ref)) return true
 
 		for (const slide of listed) if (this.deck.nodes.get(slide)?.notes === ref) return true
 
@@ -505,8 +506,8 @@ export class PptxParts {
 	// A save's rebase (dom/presentation/save.ts): the package reads from the saved file from now on, `epoch` the new
 	// base generation. `documents` replaces the parsed documents of the parts the save rewrote or removed (undefined:
 	// dropped, read again on demand); every other parsed document holds the same bytes, so the model's node indices
-	// into it stand. Slides parsed from now on carry the new epoch. The part index follows the saved package: the slide
-	// and notes parts the save removed are dropped, the ones it added are bound to their nodes (whose refs into the
+	// into it stand. Slides parsed from now on carry the new epoch. The part index follows the saved package: the slide,
+	// notes and layout parts the save removed are dropped, the ones it added are bound to their nodes (whose refs into the
 	// markup they were written from move into the saved part), and slide ids are the saved list's (`plan`, from
 	// prepareRebase; without one the added parts are found by name and keep no id).
 	rebase(
@@ -522,7 +523,12 @@ export class PptxParts {
 
 		const added: readonly RebasedPart[] =
 			plan?.added ??
-			this.unindexed(opc).map(node => ({ ref: node.ref, kind: node.kind as "slide" | "notes", part: node.part, document: undefined }))
+			this.unindexed(opc).map(node => ({
+				ref: node.ref,
+				kind: node.kind as RebasedPart["kind"],
+				part: node.part,
+				document: undefined
+			}))
 
 		// Refs into the markup an added part was written from (its source slide's, or held markup) move into the part,
 		// while the documents they index are still held.
@@ -565,7 +571,7 @@ export class PptxParts {
 		}
 
 		for (const [key, listed] of this.byPart) {
-			if ((listed.kind !== "slide" && listed.kind !== "notes") || opc.has(listed.part)) continue
+			if ((listed.kind !== "slide" && listed.kind !== "notes" && listed.kind !== "layout") || opc.has(listed.part)) continue
 
 			this.byPart.delete(key)
 			this.slideParts.delete(listed.ref)
@@ -673,40 +679,23 @@ export class PptxParts {
 		}
 	}
 
-	// Whether each chartex part a slide relates draws (chartexDrawable), so the slide reads a chartex mc:Choice over
-	// its Fallback only where the chart renders. Undefined when the slide relates none; a part over the XML budget or
-	// unreadable does not draw. Parts the session did not hold before are not kept.
+	// Whether each chartex part a slide relates draws (chartexDraws). Parts the session did not hold before are not kept.
 	private async drawableChartex(relationships: Relationships): Promise<((part: string) => boolean) | undefined> {
-		let draws: Map<string, boolean> | undefined
-
-		for (const relationship of relationships.all) {
-			if (relationship.external || relationship.partName === undefined || !isChartEx(relationship.type)) continue
-
-			const part = `/${relationship.partName}`
-			const key = partKey(part)
-
-			if (draws?.has(key) === true) continue
-
-			const entry = this.opc.entry(part)
-			let drawable = false
-
-			if (entry !== undefined && entry.uncompressedSize <= this.budgets.xmlPartBytes) {
+		return chartexDraws(
+			relationships,
+			part => this.opc.entry(part)?.uncompressedSize,
+			async part => {
+				const key = partKey(part)
 				const held = this.documents.has(key)
 
 				try {
-					drawable = chartexDrawable(await this.xml(part))
-				} catch {
-					drawable = false
+					return await this.xml(part)
+				} finally {
+					if (!held) this.documents.delete(key)
 				}
-
-				if (!held) this.documents.delete(key)
-			}
-
-			draws ??= new Map()
-			draws.set(key, drawable)
-		}
-
-		return draws === undefined ? undefined : part => draws.get(partKey(part)) === true
+			},
+			this.budgets.xmlPartBytes
+		)
 	}
 
 	private context(part: string, reader: PartReader, relationships: Relationships): ReadContext {
@@ -1189,12 +1178,6 @@ export class PptxParts {
 
 		return { kind: "opened", deck, parts: this }
 	}
-}
-
-// A chartEx relationship (http://schemas.microsoft.com/office/2014/relationships/chartEx, a base relationshipKind
-// does not list).
-function isChartEx(type: string): boolean {
-	return type.endsWith("/chartEx")
 }
 
 // The chart parts `part` relates (pptx chart and chartEx), each with its embedded workbook, by relationship id.

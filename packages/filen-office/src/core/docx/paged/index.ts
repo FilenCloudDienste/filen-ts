@@ -1,8 +1,10 @@
 export { DocumentEdits, StoryEdits, type OverlayRecord, type StoryChange, type TopEntry } from "./edits"
 export { MarkBoxes, PagedGeometry, type Affinity, type CaretBox, type HitResult, type PageRect, type PageSource } from "./geometry"
 export { DocumentHistory } from "./history"
+export { listValueAtCaret } from "../reflow/counters"
 export { offsetMap, type OffsetMap, type SourceMap } from "./maps"
 export { OBJECT_HIT_PROVIDERS, hitObject, type ObjectHit, type ObjectHitKind, type ObjectHitProvider } from "./objects"
+export { drawingPageBoxes } from "../objects/hits"
 export { PageIndex } from "./pages"
 export {
 	canMoveOutlineEntry,
@@ -23,6 +25,17 @@ export {
 	type DocxWordCount,
 	type DocxWordCountOptions
 } from "./queries"
+export {
+	docxDefaultStyleId,
+	docxStyleDescendants,
+	docxStyleList,
+	docxStyleNameFree,
+	docxStyleValues,
+	type DocxStyleEntry,
+	type DocxStyleList,
+	type DocxStylePreview,
+	type DocxStyleValues
+} from "./styles"
 export {
 	docxComments,
 	type CommentHost,

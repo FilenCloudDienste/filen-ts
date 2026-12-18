@@ -3,6 +3,8 @@ import {
 	SHEET_MAX_ROWS,
 	cellName,
 	columnIndex,
+	definedNameProblem,
+	shownDefinedName,
 	type SheetId,
 	type SheetQueryResult,
 	type SheetRange,
@@ -11,6 +13,10 @@ import {
 import { cellSelection, extendSelection, singleCell, type GridSelection } from "@filen/office/react/sheet"
 
 export type NameBoxDefinedNames = SheetQueryResult<"names.list">
+
+// Orders defined names as Excel does, without regard to case or accents. One collator for every sort: localeCompare
+// with options builds a new ICU collator per call.
+export const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" })
 
 // What the name box was given: a reference (a cell, a range from either corner, whole columns "A:C" or rows "1:3",
 // "$" allowed) or a defined name, either one after a sheet name ("Sheet2!A1", "'My sheet'!B2"). null for anything
@@ -28,12 +34,6 @@ export interface NameBoxPlace {
 const CELL = /^\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$/
 const COLUMN = /^\$?([A-Za-z]{1,3})$/
 const ROW = /^\$?([0-9]{1,7})$/
-// A cell's shape, in or past the grid: never a name.
-const CELL_SHAPED = /^\$?[A-Za-z]{1,3}\$?[0-9]+$/
-// Excel's defined-name characters: a letter, "_" or "\" first, then letters, digits, "_", "." and "\".
-const NAME = /^[\p{L}_\\][\p{L}\p{N}_.\\]*$/u
-// A built-in name's prefix in the file; Excel shows and takes it without ("Print_Area").
-const BUILT_IN = "_xlnm."
 // How many names one name may go through (one naming another) before it counts as naming nothing.
 const MAX_NAME_DEPTH = 4
 
@@ -164,11 +164,7 @@ export function parseNameBox(input: string): NameBoxTarget | null {
 		return { kind: "range", sheet, range }
 	}
 
-	return NAME.test(rest) && !CELL_SHAPED.test(rest) ? { kind: "name", sheet, name: rest } : null
-}
-
-function shownName(name: string): string {
-	return name.startsWith(BUILT_IN) ? name.slice(BUILT_IN.length) : name
+	return definedNameProblem(rest) === null ? { kind: "name", sheet, name: rest } : null
 }
 
 // One answer's defined names by scope (a sheet's id, null for the workbook's) and upper-case shown name, the first of
@@ -195,7 +191,7 @@ function nameIndex(names: NameBoxDefinedNames): NameIndex {
 			index.set(entry.sheet, scoped)
 		}
 
-		const key = shownName(entry.name).toUpperCase()
+		const key = shownDefinedName(entry.name).toUpperCase()
 
 		if (!scoped.has(key)) {
 			scoped.set(key, entry)
@@ -277,7 +273,7 @@ export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], name
 			continue
 		}
 
-		const name = shownName(entry.name)
+		const name = shownDefinedName(entry.name)
 		const key = name.toUpperCase()
 
 		if (!listed.has(key) && resolve({ kind: "name", sheet: null, name }, own, sheets, index, 0) !== null) {
@@ -285,7 +281,7 @@ export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], name
 		}
 	}
 
-	return [...listed.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
+	return [...listed.values()].sort(NAME_COLLATOR.compare)
 }
 
 // The selection a place makes: its range grown to the merges it cuts, the active cell its top left.

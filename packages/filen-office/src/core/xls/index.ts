@@ -1,0 +1,68 @@
+import { CfbFile } from "../cfb/index"
+import { SheetLossyReport, type SheetLossyFeature } from "../ods/convert/report"
+import { bytesSource } from "../opc/index"
+import { XlsxReadError } from "../xlsx/read/errors"
+import { XlsReadError } from "./errors"
+import { newSheet, readSheet, type XlsReadState, type XlsSheet } from "./sheet"
+import { readGlobals } from "./workbook"
+import { writeXlsxPackage } from "./write"
+
+export { XlsReadError, type XlsReadErrorCode } from "./errors"
+
+export interface XlsConversion {
+	readonly xlsx: Uint8Array
+	// What the copy leaves out, by kind.
+	readonly lossy: readonly SheetLossyFeature[]
+}
+
+export interface XlsToXlsxOptions {
+	// Cells (stored, blank ones with a format among them) across every sheet; past it an XlsxReadError "tooLarge".
+	readonly maxTotalCells?: number
+}
+
+// An Excel 97–2003 workbook (BIFF8, [MS-XLS]) as an .xlsx: cell values and formulas (shared and array ones kept as
+// such), number formats, fonts, fills, borders and alignment, column widths and row heights, merged cells, defined
+// names, notes, hyperlinks, data tables, frozen panes and view settings, sheet and workbook protection and page setup.
+// What it does not read (charts, pictures and other drawing objects, conditional formats, data validation, pivot
+// tables, AutoFilter criteria, macros, links to other workbooks and the formulas that use them) is listed in `lossy`;
+// such a formula keeps its cached value, a sheet whose substream is not where its BOUNDSHEET says is left empty. An
+// earlier BIFF version throws an XlsReadError "version"; damaged globals throw what their reader raises.
+export async function xlsToXlsx(file: Uint8Array, options: XlsToXlsxOptions = {}): Promise<XlsConversion> {
+	const cfb = await CfbFile.open(bytesSource(file))
+	const entry = cfb.entry("Workbook")
+
+	if (entry?.kind !== "stream") {
+		throw cfb.entry("Book")?.kind === "stream"
+			? new XlsReadError("version", "an Excel 5.0/95 workbook (BIFF5)")
+			: new XlsReadError("malformed", "no Workbook stream")
+	}
+
+	const stream = await cfb.read("Workbook")
+	const globals = readGlobals(stream)
+	const maxCells = options.maxTotalCells ?? Number.POSITIVE_INFINITY
+	const losses = new SheetLossyReport(globals.sheets.map(sheet => sheet.name))
+
+	if (cfb.entry("_VBA_PROJECT_CUR") !== undefined) losses.note("macros", undefined)
+
+	losses.note("externalLink", undefined, globals.supBooks.filter(book => book.kind === "external").length)
+	losses.note("definedName", undefined, globals.names.filter(name => name.formula === undefined).length)
+
+	for (const sheet of globals.sheets) {
+		if (sheet.kind === "chart") losses.note("chart", sheet.name)
+		else if (sheet.kind === "other") losses.note("other", sheet.name)
+	}
+
+	const state: XlsReadState = {
+		globals,
+		extraStrings: [],
+		cells: 0,
+		maxCells,
+		losses,
+		tooLarge: cells => new XlsxReadError("tooLarge", `The workbook holds ${String(cells)} cells, over the ${String(maxCells)} limit.`)
+	}
+	const sheets: XlsSheet[] = globals.sheets.map(bound =>
+		bound.kind === "worksheet" || bound.kind === "macro" ? readSheet(stream, bound, state) : newSheet(bound)
+	)
+
+	return { xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings }), lossy: losses.list() }
+}

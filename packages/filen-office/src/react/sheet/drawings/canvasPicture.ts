@@ -45,7 +45,14 @@ function near(a: number, b: number): boolean {
 
 // The picture a drawing is, when the canvas path draws it exactly; null otherwise.
 export function canvasPicture(drawing: SheetDrawingData): CanvasPicture | null {
-	if (drawing.itemCount !== 1 || drawing.itemClips !== undefined) return null
+	// Effects around the drawing, or around a grouped element in it, draw in its SVG.
+	if (
+		drawing.itemCount !== 1 ||
+		drawing.itemClips !== undefined ||
+		drawing.itemEffects !== undefined ||
+		(drawing.effects?.length ?? 0) > 0
+	)
+		return null
 	if (drawing.itemInts.length < ITEM_INTS || drawing.itemFloats.length < ITEM_FLOATS) return null
 
 	const ints = drawing.itemInts

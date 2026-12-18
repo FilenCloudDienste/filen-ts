@@ -4,9 +4,12 @@ import type { MediaTiming } from "../anim/media"
 import type { MediaPlayback } from "./edit/ops"
 import type {
 	Action,
+	Geometry,
 	LockReason,
 	ParaProps,
+	PlaceholderType,
 	RunProps,
+	ShapeConnection,
 	ShapeLocks,
 	ShapeNode,
 	ShapeRef,
@@ -155,6 +158,8 @@ export interface GroupMember {
 	readonly alt?: ShapeNode["alt"]
 	readonly locks?: ShapeLocks
 	readonly line?: true
+	// An ODF connector's route of its own (the box's `route`).
+	readonly route?: Geometry
 	readonly body?: ShapeBodyKind
 	readonly lock?: LockReason
 	readonly media?: SlideMediaInfo
@@ -207,9 +212,19 @@ export interface SlideLayer {
 		// polyline, x y pairs in EMU of the box before its turn and flips (a NaN pair between subpaths). What a click
 		// on the line is tested against.
 		readonly path?: readonly number[]
+		// An ODF connector's route of its own (svg:d; the editor's renders of a slide): its ends need not be its box's
+		// corners, and dragging one re-routes it.
+		readonly route?: Geometry
+		// A connector's glued ends ({} when neither is); absent on any other shape (a line preset cannot be glued).
+		readonly connection?: ShapeConnection
+		// The connection sites a connector's end glues to (the editor's renders of a slide, a preset shape's):
+		// x y pairs in EMU of the box before its turn and flips, in its geometry's a:cxnLst order.
+		readonly sites?: readonly number[]
 		readonly body?: ShapeBodyKind
 		// A group's shown members, back to front (one hidden or without a box of its own is not drawn).
 		readonly members?: readonly GroupMember[]
+		// The shape is a placeholder: its type and index (what the Slide Master view's layout commands read).
+		readonly placeholder?: { readonly type: PlaceholderType; readonly idx: number }
 	}
 	// On a table frame's base layer: its structure as drawn, for picking cells and building the table commands on the
 	// page. Column and row edges in px of the layer's matrix space (rows grown to their text), and the merged areas:

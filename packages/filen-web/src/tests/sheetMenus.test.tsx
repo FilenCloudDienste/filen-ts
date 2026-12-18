@@ -378,6 +378,7 @@ describe("the grid menu's clipboard and cell items", () => {
 		| "previewSheetTouchCopy"
 		| "previewSheetTouchPaste"
 		| "previewSheetRibbonPasteValues"
+		| "previewSheetPasteSpecialMenu"
 		| "previewSheetRibbonInsertCells"
 		| "previewSheetRibbonDeleteCells"
 		| "previewSheetFormatCells"
@@ -387,6 +388,7 @@ describe("the grid menu's clipboard and cell items", () => {
 		"previewSheetTouchCopy",
 		"previewSheetTouchPaste",
 		"previewSheetRibbonPasteValues",
+		"previewSheetPasteSpecialMenu",
 		"previewSheetRibbonInsertCells",
 		"previewSheetRibbonDeleteCells",
 		"previewSheetFormatCells"
@@ -417,6 +419,7 @@ describe("the grid menu's clipboard and cell items", () => {
 		const actions = {
 			copy: (cut: boolean) => calls.push(cut ? "cut" : "copy"),
 			paste: (values: boolean) => calls.push(values ? "pasteValues" : "paste"),
+			pasteSpecial: () => calls.push("pasteSpecial"),
 			insertCells: () => calls.push("insertCells"),
 			deleteCells: () => calls.push("deleteCells"),
 			freeze: () => calls.push("freeze"),
@@ -461,6 +464,7 @@ describe("the grid menu's clipboard and cell items", () => {
 			"previewSheetTouchCopy",
 			"previewSheetTouchPaste",
 			"previewSheetRibbonPasteValues",
+			"previewSheetPasteSpecialMenu",
 			"previewSheetRibbonInsertCells",
 			"previewSheetRibbonDeleteCells",
 			"previewSheetFormatCells"
@@ -476,7 +480,7 @@ describe("the grid menu's clipboard and cell items", () => {
 			fireEvent.click(item(key))
 		}
 
-		expect(calls).toEqual(["cut", "copy", "paste", "pasteValues", "insertCells", "deleteCells", "formatCells"])
+		expect(calls).toEqual(["cut", "copy", "paste", "pasteValues", "pasteSpecial", "insertCells", "deleteCells", "formatCells"])
 	})
 
 	it("offers only copy read-only", async () => {

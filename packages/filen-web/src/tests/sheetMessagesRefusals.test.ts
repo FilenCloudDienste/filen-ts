@@ -16,6 +16,12 @@ describe("sheet refusal toasts", () => {
 		expect(refusalKey({ reason: "chartUnsupported", detail: "pivot chart" }, "xlsx")).toBe("previewSheetChartUnsupported")
 		expect(preview).toHaveProperty("previewSheetChartValueInvalid")
 	})
+
+	it("asks for a copy made here when Paste Special needs one the clipboard no longer holds", () => {
+		expect(refusalKey({ reason: "unsupported", detail: "pasteSpecialCopy" }, "xlsx")).toBe("previewSheetPasteSpecialNeedsCopy")
+		expect(refusalKey({ reason: "unsupported" }, "xlsx")).toBe("previewSheetUnsupported")
+		expect(preview).toHaveProperty("previewSheetPasteSpecialNeedsCopy")
+	})
 })
 
 describe("text sheet kinds", () => {

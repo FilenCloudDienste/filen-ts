@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { DocxEditorSnapshot } from "@filen/office/core/docx/edit"
 import { DocxMiniToolbar, type DocxMiniToolbarRequest } from "@/features/preview/components/docxMiniToolbar"
 import { MINI_TOOLBAR_FADED } from "@/features/preview/components/docxMiniToolbar.logic"
-import { FONTS, ribbonSnapshot } from "@/tests/docxRibbonHarness"
+import { FONTS, builtInStyleEntries, ribbonSnapshot } from "@/tests/docxRibbonHarness"
 
 // Word's Mini toolbar: its two rows of commands in Word's order, labelled for assistive technology; faded as a mouse
 // selection shows it, opaque as the pointer reaches it, hidden as the pointer moves away, on a key typed in the document
@@ -46,7 +46,7 @@ function renderMini(request: DocxMiniToolbarRequest = SELECTION, snapshot: DocxE
 			readOnly={readOnly}
 			execute={execute}
 			fonts={FONTS}
-			styles={["normal", "heading1"]}
+			styleEntries={builtInStyleEntries(["normal", "heading1"])}
 			theme={[]}
 			onClose={onClose}
 		/>,
@@ -92,7 +92,7 @@ describe("DocxMiniToolbar", () => {
 	it("runs the editor's commands and shows the selection's formatting", () => {
 		const snapshot = ribbonSnapshot({
 			formats: { bold: "on", italic: "off", underline: "off", strike: "off" },
-			paragraph: { style: "normal", styleName: null, align: "start", list: "bullet", level: 0 }
+			paragraph: { style: "normal", styleName: null, styleId: null, characterStyleId: null, align: "start", list: "bullet", level: 0 }
 		})
 		const { execute } = renderMini(SELECTION, snapshot)
 
@@ -222,7 +222,7 @@ describe("DocxMiniToolbar", () => {
 				readOnly={false}
 				execute={vi.fn()}
 				fonts={FONTS}
-				styles={["normal"]}
+				styleEntries={builtInStyleEntries(["normal"])}
 				theme={[]}
 				onClose={onClose}
 			/>,

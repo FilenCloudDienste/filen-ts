@@ -42,6 +42,8 @@ export interface Fixture {
 	readonly parts?: Readonly<Record<string, { readonly text: string; readonly type: string }>>
 	// More package relationships (_rels/.rels), as markup.
 	readonly packageRelationships?: string
+	// More workbook relationships (xl/_rels/workbook.xml.rels), as markup.
+	readonly workbookRelationships?: string
 }
 
 export function buildFixture(fixture: Fixture): Uint8Array {
@@ -104,7 +106,8 @@ export function buildFixture(fixture: Fixture): Uint8Array {
 		`${DECLARATION}<workbook xmlns="${SML}" xmlns:r="${R}"><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="100" windowHeight="100"/></bookViews><sheets>` +
 		fixture.sheets.map((sheet, index) => `<sheet name="${sheet.name}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("") +
 		`</sheets>${fixture.workbookTail ?? ""}</workbook>`
-	files["xl/_rels/workbook.xml.rels"] = `${DECLARATION}<Relationships xmlns="${PACKAGE_RELS}">${relationships.join("")}</Relationships>`
+	files["xl/_rels/workbook.xml.rels"] =
+		`${DECLARATION}<Relationships xmlns="${PACKAGE_RELS}">${relationships.join("")}${fixture.workbookRelationships ?? ""}</Relationships>`
 
 	return zipSync(Object.fromEntries(Object.entries(files).map(([name, text]) => [name, encodeUtf8(text)])), { mtime: ZIP_ENTRY_TIME })
 }

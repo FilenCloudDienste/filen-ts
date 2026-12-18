@@ -160,6 +160,26 @@ describe("RTF editing backend", () => {
 		expect((refusal as FormatSaveError).message).toBe("RTF: a resolved comment")
 	})
 
+	it("refuses a changed definition of the file's own style, which RTF cannot keep, with its own message", async () => {
+		const { session, document, context } = await editing(RTF)
+		const refusing = { ...document, write: () => Promise.reject(new DocxRtfRefusal("styleDefinition", "a changed style")) }
+		const backend = rtfEditingBackend(refusing, Promise.resolve([]))
+		const pkg = await openDocxPackage(bytesSource(await document.take()))
+
+		if (!pkg.ok) throw new Error(pkg.reason)
+
+		session.dispatch(session.state.tr.insertText("Edited ", 1))
+
+		const refusal = await backend.writer.prepare({ pkg: pkg.package, context, sessions: [session] }, {}).then(
+			() => undefined,
+			(error: unknown) => error
+		)
+
+		expect(refusal).toBeInstanceOf(FormatSaveError)
+		expect((refusal as FormatSaveError).messageKey).toBe("previewDocxSaveRefusedRtfStyles")
+		expect((refusal as FormatSaveError).message).toBe("RTF: a changed style")
+	})
+
 	it("checks the docx writer's Gate 1 at once and the RTF writer's once its locks arrive", async () => {
 		// The second paragraph holds source the reader keeps only as bytes: the RTF writer locks it.
 		const opened = await inThreadDocxRtf(() => {

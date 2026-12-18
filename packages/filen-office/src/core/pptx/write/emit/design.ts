@@ -104,6 +104,8 @@ export interface DesignSpliceInput {
 	readonly mainPart: string
 	// A slide's part in the package this save writes (zip name).
 	readonly slidePart: (ref: SlideRef) => string | undefined
+	// The first master or layout id the save's earlier steps left free (the layouts the Slide Master view added).
+	readonly firstId?: number
 }
 
 function layoutIdsOf(document: XmlDocument): number[] {
@@ -175,8 +177,8 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 
 	if (added.length === 0 && removed.length === 0) return undefined
 
-	// Ids taken: every master's, and every kept master's layouts'.
-	let next = FIRST_ID
+	// Ids taken: every master's, every kept master's layouts', and those the layout step gave.
+	let next = Math.max(FIRST_ID, input.firstId ?? FIRST_ID)
 
 	for (const master of base) {
 		next = Math.max(next, master.id + 1)

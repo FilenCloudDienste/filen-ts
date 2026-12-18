@@ -1,0 +1,848 @@
+import { strFromU8, unzipSync } from "fflate"
+import { describe, expect, it } from "vitest"
+import { bytesSource } from "../core/opc/index"
+import { odsToXlsx } from "../core/ods/convert/toXlsx"
+import { openOds } from "../core/ods/open"
+import { openOdsSession } from "../core/ods/session"
+import type { SheetSessionApi } from "../core/sheet/protocol"
+import type { SheetDrawings } from "../core/xlsx/drawings/feature"
+import { odsBytes, table } from "./odsFixtures"
+import { IMMEDIATE } from "./sheetSessionFixtures"
+import { settle } from "./sheetNotesFixtures"
+import { PNG } from "./sheetDrawingsFixtures"
+
+// Pictures, text boxes and shapes of an OpenDocument spreadsheet: drawn as the sheet's objects, moved, deleted and
+// added in a session and written back to the package, and carried into a SpreadsheetML conversion.
+
+const ROWS = '<table:table-row><table:table-cell office:value-type="string"><text:p>A</text:p></table:table-cell></table:table-row>'
+const COLUMNS = '<table:table-column table:number-columns-repeated="3"/>'
+const AUTOMATIC =
+	'<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#ff0000" draw:stroke="none"/></style:style>'
+const IMAGE_FRAME =
+	'<draw:frame draw:z-index="0" draw:name="Logo" svg:width="2cm" svg:height="1cm" svg:x="1cm" svg:y="2cm">' +
+	'<draw:image xlink:href="Pictures/logo.png" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="image/png"/>' +
+	"<svg:desc>Company logo</svg:desc></draw:frame>"
+const SHAPE =
+	'<draw:custom-shape draw:z-index="1" draw:name="Box" draw:style-name="gr1" svg:width="3cm" svg:height="2cm" svg:x="4cm" svg:y="1cm">' +
+	'<text:p>Hello</text:p><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="ellipse"/></draw:custom-shape>'
+const TEXT_BOX =
+	'<draw:frame draw:z-index="2" draw:name="Note" svg:width="3cm" svg:height="1cm" svg:x="0cm" svg:y="5cm"><draw:text-box><text:p>Remember</text:p></draw:text-box></draw:frame>'
+const LINE = '<draw:line draw:z-index="3" draw:name="Rule" svg:x1="5cm" svg:y1="1cm" svg:x2="1cm" svg:y2="3cm"/>'
+
+function workbook(shapes: string, cell = ""): Uint8Array {
+	const rows =
+		cell === ""
+			? ROWS
+			: `<table:table-row><table:table-cell office:value-type="string"><text:p>A</text:p></table:table-cell><table:table-cell>${cell}</table:table-cell></table:table-row>`
+
+	return odsBytes({
+		automatic: AUTOMATIC,
+		body: table("Data", rows, `${shapes === "" ? "" : `<table:shapes>${shapes}</table:shapes>`}${COLUMNS}`),
+		extra: [{ name: "Pictures/logo.png", data: PNG }]
+	})
+}
+
+async function open(bytes: Uint8Array): Promise<{ session: SheetSessionApi; sheet: number }> {
+	const opened = await openOdsSession(bytesSource(bytes.slice()), { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+	if (opened.kind !== "opened") throw new Error(opened.kind)
+
+	const session = opened.session
+
+	await session.intent()
+
+	const sheet = opened.info.sheets[0]?.id ?? 0
+
+	await session.layout(sheet)
+	await settle()
+
+	return { session, sheet }
+}
+
+async function drawingsOf(session: SheetSessionApi, sheet: number): Promise<SheetDrawings | undefined> {
+	return (await session.layout(sheet)).extensions?.drawings as SheetDrawings | undefined
+}
+
+async function saved(session: SheetSessionApi): Promise<Uint8Array> {
+	const result = await session.save()
+
+	if (!result.ok) throw new Error(`${result.reason}: ${result.message}`)
+
+	return result.bytes
+}
+
+function entry(bytes: Uint8Array, name: string): string {
+	return strFromU8(unzipSync(bytes)[name] ?? new Uint8Array(0))
+}
+
+describe("ODS pictures and shapes", () => {
+	it("shows pictures, shapes, text boxes and lines as the sheet's objects", async () => {
+		const { session, sheet } = await open(workbook(`${IMAGE_FRAME}${SHAPE}${TEXT_BOX}${LINE}`))
+		const drawings = await drawingsOf(session, sheet)
+
+		expect(drawings?.objects.map(object => [object.kind, object.name])).toEqual([
+			["picture", "Logo"],
+			["shape", "Box"],
+			["shape", "Note"],
+			["connector", "Rule"]
+		])
+		expect(drawings?.objects[0]?.alt).toBe("Company logo")
+		expect(drawings?.objects[0]?.anchor).toEqual({ mode: "absolute", x: 360_000, y: 720_000, cx: 720_000, cy: 360_000 })
+
+		const picture = drawings?.objects[0]
+
+		if (picture === undefined) throw new Error("no picture")
+
+		const drawn = await session.query("drawing.render", { sheet, key: picture.key, stamp: picture.stamp })
+
+		expect(drawn).not.toBeNull()
+
+		const media = await session.query("drawing.media", { partName: "xl/media/image1.png" })
+
+		expect(media?.bytes).toEqual(PNG)
+		session.close()
+	})
+
+	it("shows a picture anchored to a cell from its cell", async () => {
+		const { session, sheet } = await open(workbook("", IMAGE_FRAME))
+		const drawings = await drawingsOf(session, sheet)
+
+		expect(drawings?.objects[0]?.kind).toBe("picture")
+		expect(drawings?.objects[0]?.anchor).toMatchObject({ mode: "oneCell", from: { row: 0, col: 1, colOff: 360_000, rowOff: 720_000 } })
+		session.close()
+	})
+
+	it("names what it does not draw, and nothing it draws", async () => {
+		const opened = await openOds(
+			bytesSource(workbook(`${IMAGE_FRAME}${SHAPE}<draw:g><draw:rect svg:width="1cm" svg:height="1cm"/></draw:g>`))
+		)
+
+		if (!opened.ok) throw new Error(opened.message)
+
+		expect(opened.issues.filter(issue => issue.kind === "drawing").map(issue => issue.detail)).toEqual(["g"])
+	})
+})
+
+describe("ODS pictures and shapes edited", () => {
+	it("moves a picture and deletes a shape on the page in table:shapes, the rest as written", async () => {
+		const { session, sheet } = await open(workbook(`${IMAGE_FRAME}${SHAPE}${LINE}`))
+		const objects = (await drawingsOf(session, sheet))?.objects ?? []
+		const [picture, box, rule] = objects
+
+		if (picture === undefined || box === undefined || rule === undefined) throw new Error("objects missing")
+
+		expect(
+			(
+				await session.command({
+					type: "drawing.move",
+					sheet,
+					key: picture.key,
+					stamp: picture.stamp,
+					anchor: { mode: "absolute", x: 12_700 * 72, y: 12_700 * 36, cx: 12_700 * 100, cy: 12_700 * 50 }
+				})
+			).ok
+		).toBe(true)
+		expect((await session.command({ type: "drawing.delete", sheet, objects: [{ key: box.key, stamp: box.stamp }] })).ok).toBe(true)
+
+		const content = entry(await saved(session), "content.xml")
+
+		expect(content).toContain('svg:width="100pt" svg:height="50pt" svg:x="72pt" svg:y="36pt"')
+		expect(content).not.toContain('draw:name="Box"')
+		expect(content).toContain('draw:name="Rule" svg:x1="5cm" svg:y1="1cm" svg:x2="1cm" svg:y2="3cm"')
+		session.close()
+	})
+
+	it("moves a line's ends keeping its direction", async () => {
+		const { session, sheet } = await open(workbook(LINE))
+		const rule = (await drawingsOf(session, sheet))?.objects[0]
+
+		if (rule === undefined) throw new Error("no line")
+
+		const moved = await session.command({
+			type: "drawing.move",
+			sheet,
+			key: rule.key,
+			stamp: rule.stamp,
+			anchor: { mode: "absolute", x: 0, y: 0, cx: 12_700 * 10, cy: 12_700 * 20 }
+		})
+
+		expect(moved.ok).toBe(true)
+		expect(entry(await saved(session), "content.xml")).toContain('svg:x1="10pt" svg:y1="0pt" svg:x2="0pt" svg:y2="20pt"')
+		session.close()
+	})
+
+	it("adds an inserted picture as a frame of a file of its own, listed in the manifest, and reads it back", async () => {
+		for (const shapes of ["", SHAPE]) {
+			const { session, sheet } = await open(workbook(shapes))
+			const inserted = await session.command({
+				type: "drawing.insertImage",
+				sheet,
+				placement: { from: { row: 1, col: 1, rowOff: 0, colOff: 0 }, cx: 12_700 * 40, cy: 12_700 * 20 },
+				bytes: PNG,
+				name: "Dot",
+				alt: "A dot"
+			})
+
+			expect(inserted.ok).toBe(true)
+
+			const bytes = await saved(session)
+			const content = entry(bytes, "content.xml")
+
+			expect(content).toMatch(/<table:shapes>.*<draw:frame [^>]*draw:name="Dot"[^>]*svg:width="40pt" svg:height="20pt"/)
+			expect(content).toContain('<draw:image xlink:href="Pictures/image1.png"')
+			expect(content).toContain("<svg:desc>A dot</svg:desc>")
+			// table:shapes before the table's columns.
+			expect(content.indexOf("<table:shapes>")).toBeLessThan(content.indexOf("<table:table-column"))
+			expect(unzipSync(bytes)["Pictures/image1.png"]).toEqual(PNG)
+			expect(entry(bytes, "META-INF/manifest.xml")).toContain(
+				'manifest:full-path="Pictures/image1.png" manifest:media-type="image/png"'
+			)
+			session.close()
+
+			const reopened = await open(bytes)
+			const names = (await drawingsOf(reopened.session, reopened.sheet))?.objects.map(object => [object.kind, object.name])
+
+			expect(names).toEqual([...(shapes === "" ? [] : [["shape", "Box"]]), ["picture", "Dot"]])
+			reopened.session.close()
+		}
+	})
+
+	it("adds an inserted chart as a chart object of its own", async () => {
+		const rows = ["Fruit,Sold", "Apple,3", "Pear,5"]
+			.map(line => {
+				const [label, value] = line.split(",")
+				const number = Number(value)
+				const second = Number.isNaN(number)
+					? `<table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell>`
+					: `<table:table-cell office:value-type="float" office:value="${number}"><text:p>${number}</text:p></table:table-cell>`
+
+				return `<table:table-row><table:table-cell office:value-type="string"><text:p>${label}</text:p></table:table-cell>${second}</table:table-row>`
+			})
+			.join("")
+		const { session, sheet } = await open(odsBytes({ body: table("Data", rows, COLUMNS) }))
+		const inserted = await session.command({
+			type: "chart.insert",
+			sheet,
+			range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 },
+			chart: "column",
+			placement: { from: { row: 4, col: 0, rowOff: 0, colOff: 0 } }
+		})
+
+		expect(inserted.ok).toBe(true)
+
+		const part = (await drawingsOf(session, sheet))?.objects[0]?.chartPart
+
+		if (part === undefined) throw new Error("no chart")
+
+		// An edit of the chart added is written into its object too.
+		expect((await session.command({ type: "chart.edit", sheet, part, edit: { kind: "title", text: "Fruit" } })).ok).toBe(true)
+
+		const bytes = await saved(session)
+
+		expect(entry(bytes, "Object 1/content.xml")).toContain("<text:p>Fruit</text:p>")
+		expect(entry(bytes, "content.xml")).toContain('<draw:object draw:notify-on-update-of-ranges="')
+		expect(entry(bytes, "Object 1/content.xml")).toContain("<chart:chart")
+		expect(entry(bytes, "META-INF/manifest.xml")).toContain(
+			'manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.chart"'
+		)
+		session.close()
+
+		const reopened = await open(bytes)
+
+		expect((await drawingsOf(reopened.session, reopened.sheet))?.objects.map(object => object.kind)).toEqual(["chart"])
+		reopened.session.close()
+	})
+
+	it("gives a new object a stacking order above every object of the table, those in cells too", async () => {
+		const inCell = IMAGE_FRAME.replace('draw:z-index="0"', 'draw:z-index="5"')
+		const { session, sheet } = await open(workbook(SHAPE, inCell))
+		const inserted = await session.command({
+			type: "drawing.insertImage",
+			sheet,
+			placement: { from: { row: 1, col: 1, rowOff: 0, colOff: 0 }, cx: 12_700 * 40, cy: 12_700 * 20 },
+			bytes: PNG,
+			name: "Dot",
+			alt: ""
+		})
+
+		expect(inserted.ok).toBe(true)
+		expect(entry(await saved(session), "content.xml")).toMatch(/<draw:frame draw:z-index="6" draw:name="Dot"/)
+		session.close()
+	})
+
+	it("refuses moving a turned object, which it draws turned", async () => {
+		const turned = SHAPE.replace('svg:x="4cm" svg:y="1cm"', 'draw:transform="rotate (-0.5235987755983) translate (4cm 1cm)"')
+		const converted = await odsToXlsx(workbook(turned))
+
+		if (!converted.ok) throw new Error(converted.message)
+
+		expect(strFromU8(unzipSync(converted.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))).toMatch(/<a:xfrm rot="\d+"/)
+
+		const { session, sheet } = await open(workbook(turned))
+		const box = (await drawingsOf(session, sheet))?.objects[0]
+
+		if (box === undefined) throw new Error("no shape")
+
+		const moved = await session.command({
+			type: "drawing.move",
+			sheet,
+			key: box.key,
+			stamp: box.stamp,
+			anchor: { mode: "absolute", x: 0, y: 0, cx: 12_700 * 10, cy: 12_700 * 10 }
+		})
+
+		expect(moved.ok).toBe(false)
+		session.close()
+	})
+})
+
+// Four rows of four cells, `frame` in the cell at `row`, `col`, and `shapes` on the page.
+function grid(frame: string, row: number, col: number, shapes = ""): Uint8Array {
+	const rows = Array.from(
+		{ length: 4 },
+		(_, r) =>
+			`<table:table-row>${Array.from(
+				{ length: 4 },
+				(_, c) =>
+					`<table:table-cell office:value-type="float" office:value="${String(r * 4 + c)}"><text:p>${String(r * 4 + c)}</text:p>${r === row && c === col ? frame : ""}</table:table-cell>`
+			).join("")}</table:table-row>`
+	).join("")
+
+	return odsBytes({
+		automatic: AUTOMATIC,
+		body: table(
+			"Data",
+			rows,
+			`${shapes === "" ? "" : `<table:shapes>${shapes}</table:shapes>`}<table:table-column table:number-columns-repeated="4"/>`
+		),
+		extra: [{ name: "Pictures/logo.png", data: PNG }]
+	})
+}
+
+// A picture in a cell spanning to D3, at offsets into its first and end cells (whole points).
+const SPANNING =
+	'<draw:frame draw:z-index="0" draw:name="Spanning" svg:width="100pt" svg:height="40pt" svg:x="2pt" svg:y="3pt" table:end-cell-address="Data.D3" table:end-x="5pt" table:end-y="4pt">' +
+	'<draw:image xlink:href="Pictures/logo.png" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="image/png"/></draw:frame>'
+const PT = 12_700
+
+async function objectNamed(session: SheetSessionApi, sheet: number, name: string): Promise<SheetDrawings["objects"][number]> {
+	const found = (await drawingsOf(session, sheet))?.objects.find(object => object.name === name)
+
+	if (found === undefined) throw new Error(`no ${name}`)
+
+	return found
+}
+
+async function reopened(bytes: Uint8Array, name: string): Promise<SheetDrawings["objects"][number] | undefined> {
+	const { session, sheet } = await open(bytes)
+	const found = (await drawingsOf(session, sheet))?.objects.find(object => object.name === name)
+
+	session.close()
+
+	return found
+}
+
+describe("ODS objects in cells edited", () => {
+	it("deletes an object anchored to a cell from its cell, the cell kept", async () => {
+		const { session, sheet } = await open(grid(IMAGE_FRAME, 1, 1))
+		const picture = await objectNamed(session, sheet, "Logo")
+
+		expect((await session.command({ type: "drawing.delete", sheet, objects: [{ key: picture.key, stamp: picture.stamp }] })).ok).toBe(
+			true
+		)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+
+		expect(content).not.toContain('draw:name="Logo"')
+		expect(content).toContain("<text:p>5</text:p>")
+		session.close()
+		expect(await reopened(bytes, "Logo")).toBeUndefined()
+	})
+
+	it("moves an object from cell to cell, taking it from the cell it was in", async () => {
+		const { session, sheet } = await open(grid(IMAGE_FRAME, 1, 1, LINE))
+		const picture = await objectNamed(session, sheet, "Logo")
+		const anchor = { mode: "oneCell" as const, from: { row: 3, col: 2, rowOff: 2 * PT, colOff: 3 * PT }, cx: 40 * PT, cy: 20 * PT }
+
+		expect((await session.command({ type: "drawing.move", sheet, key: picture.key, stamp: picture.stamp, anchor })).ok).toBe(true)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+
+		// The page's objects as written.
+		expect(content).toContain(`<table:shapes>${LINE}</table:shapes>`)
+		expect(content).toMatch(/<text:p>14<\/text:p><draw:frame[^>]*draw:name="Logo"[^>]*svg:x="3pt" svg:y="2pt"/)
+		expect(content.match(/draw:name="Logo"/g)?.length).toBe(1)
+		session.close()
+		expect((await reopened(bytes, "Logo"))?.anchor).toEqual(anchor)
+	})
+
+	it("carries an object in a cell, and its end cell, with rows and columns inserted and deleted", async () => {
+		for (const [axis, at, count, from, to] of [
+			["rows", 0, 1, { row: 1, col: 1 }, { row: 3, col: 3 }],
+			["cols", 2, 2, { row: 0, col: 1 }, { row: 2, col: 5 }]
+		] as const) {
+			const { session, sheet } = await open(grid(SPANNING, 0, 1))
+
+			expect((await session.command({ type: "axis.insert", sheet, axis, at, count })).ok).toBe(true)
+
+			const bytes = await saved(session)
+
+			session.close()
+			expect((await reopened(bytes, "Spanning"))?.anchor).toMatchObject({
+				mode: "twoCell",
+				from: { ...from, colOff: 2 * PT, rowOff: 3 * PT },
+				to: { ...to, colOff: 5 * PT, rowOff: 4 * PT }
+			})
+		}
+
+		const { session, sheet } = await open(grid(SPANNING, 1, 1))
+
+		expect((await session.command({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 })).ok).toBe(true)
+
+		const bytes = await saved(session)
+
+		session.close()
+		expect(entry(bytes, "content.xml")).toContain('table:end-cell-address="Data.D2"')
+		expect((await reopened(bytes, "Spanning"))?.anchor).toMatchObject({ from: { row: 0, col: 1 }, to: { row: 1, col: 3 } })
+	})
+
+	it("moves and resizes an object spanning cells after rows were inserted, writing its end cell where it is now", async () => {
+		const { session, sheet } = await open(grid(SPANNING, 0, 1))
+
+		expect((await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })).ok).toBe(true)
+
+		const picture = await objectNamed(session, sheet, "Spanning")
+		const anchor = {
+			mode: "twoCell" as const,
+			from: { row: 1, col: 1, rowOff: 3 * PT, colOff: 2 * PT },
+			to: { row: 4, col: 2, rowOff: 6 * PT, colOff: 7 * PT },
+			editAs: "twoCell" as const
+		}
+
+		expect((await session.command({ type: "drawing.move", sheet, key: picture.key, stamp: picture.stamp, anchor })).ok).toBe(true)
+
+		const bytes = await saved(session)
+
+		session.close()
+		expect(entry(bytes, "content.xml")).toContain('table:end-cell-address="Data.C5"')
+		expect((await reopened(bytes, "Spanning"))?.anchor).toMatchObject({ mode: "twoCell", from: anchor.from, to: anchor.to })
+	})
+
+	it("writes alternative text of objects on the page and in cells, and takes it away", async () => {
+		const inCell = IMAGE_FRAME.replace('draw:name="Logo"', 'draw:name="Stamp"').replace("Company logo", "Stamp of approval")
+		const { session, sheet } = await open(grid(inCell, 2, 2, `${IMAGE_FRAME}${SHAPE}`))
+
+		for (const [name, alt] of [
+			["Logo", "New logo"],
+			["Stamp", ""],
+			["Box", "A red box"]
+		] as const) {
+			const object = await objectNamed(session, sheet, name)
+
+			expect((await session.command({ type: "drawing.alt", sheet, key: object.key, stamp: object.stamp, alt })).ok).toBe(true)
+		}
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+
+		expect(content).toContain("<svg:desc>New logo</svg:desc>")
+		expect(content).not.toContain("Stamp of approval")
+		expect(content).toMatch(/<draw:custom-shape[^>]*draw:name="Box"[^>]*><svg:desc>A red box<\/svg:desc>/)
+		session.close()
+		expect((await reopened(bytes, "Logo"))?.alt).toBe("New logo")
+		expect((await reopened(bytes, "Stamp"))?.alt).toBe("")
+		expect((await reopened(bytes, "Box"))?.alt).toBe("A red box")
+	})
+})
+
+describe("ODS sheets with objects copied", () => {
+	it("duplicates a sheet with pictures and shapes on the page and in cells, each where it is on the copy", async () => {
+		const inCell = IMAGE_FRAME.replace('draw:name="Logo"', 'draw:name="Stamp"')
+		const opened = await openOdsSession(
+			bytesSource(grid(inCell, 1, 1, `${IMAGE_FRAME}${SHAPE}`)),
+			{ kind: "ods", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const session = opened.session
+
+		await session.intent()
+
+		const sheet = opened.info.sheets[0]?.id ?? 0
+
+		await session.layout(sheet)
+		await settle()
+
+		const copied = await session.command({ type: "sheet.duplicate", sheet })
+
+		expect(copied.ok).toBe(true)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+		const copy = content.slice(content.lastIndexOf("<table:table "))
+
+		expect(copy).toMatch(/^<table:table [^>]*><table:shapes>/)
+		// The object in a cell is in the copy's cell, at its offset into it.
+		expect(copy).toMatch(/<text:p>5<\/text:p><draw:frame [^>]*draw:name="Stamp"[^>]*svg:x="28\.346457pt" svg:y="56\.692913pt"/)
+		expect(copy.slice(0, copy.indexOf("</table:shapes>"))).not.toContain('draw:name="Stamp"')
+		expect(copy).toContain('<draw:image xlink:href="Pictures/logo.png"')
+		expect(copy).toContain('draw:style-name="gr1"')
+		// The pictures are the file's own: none added.
+		expect(Object.keys(unzipSync(bytes)).filter(name => name.startsWith("Pictures/"))).toEqual(["Pictures/logo.png"])
+		session.close()
+
+		const again = await openOdsSession(bytesSource(bytes), { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+		if (again.kind !== "opened") throw new Error(again.kind)
+
+		await again.session.intent()
+
+		const second = again.info.sheets[1]?.id ?? 0
+
+		await again.session.layout(second)
+		await settle()
+
+		const objects = (await drawingsOf(again.session, second))?.objects ?? []
+
+		expect(objects.map(object => [object.kind, object.name])).toEqual([
+			["picture", "Logo"],
+			["shape", "Box"],
+			["picture", "Stamp"]
+		])
+		expect(objects[0]?.anchor).toEqual({ mode: "absolute", x: 360_000, y: 720_000, cx: 720_000, cy: 360_000 })
+		expect(objects[2]?.anchor).toMatchObject({ mode: "oneCell", from: { row: 1, col: 1, colOff: 360_000, rowOff: 720_000 } })
+		again.session.close()
+	})
+
+	it("duplicates a sheet with a chart, the copy's chart an object of its own reading the copy", async () => {
+		const rows = ["Fruit,Sold", "Apple,3", "Pear,5"]
+			.map(line => {
+				const [label, value] = line.split(",")
+				const number = Number(value)
+				const second = Number.isNaN(number)
+					? `<table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell>`
+					: `<table:table-cell office:value-type="float" office:value="${number}"><text:p>${number}</text:p></table:table-cell>`
+
+				return `<table:table-row><table:table-cell office:value-type="string"><text:p>${label}</text:p></table:table-cell>${second}</table:table-row>`
+			})
+			.join("")
+		const { session, sheet } = await open(odsBytes({ body: table("Data", rows, COLUMNS) }))
+		const range = { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }
+
+		expect(
+			(
+				await session.command({
+					type: "chart.insert",
+					sheet,
+					range,
+					chart: "column",
+					placement: { from: { row: 4, col: 0, rowOff: 0, colOff: 0 } }
+				})
+			).ok
+		).toBe(true)
+		expect((await session.command({ type: "sheet.duplicate", sheet })).ok).toBe(true)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+		const copy = content.slice(content.lastIndexOf("<table:table "))
+
+		expect(copy).toMatch(
+			/^<table:table [^>]*><table:shapes><draw:frame [^>]*><draw:object draw:notify-on-update-of-ranges="&apos;Data \(2\)&apos;\.B2/
+		)
+		expect(entry(bytes, "Object 2/content.xml")).toContain("<chart:chart")
+		session.close()
+	})
+})
+
+// An ODF chart object reading Data.A1:B3 (three-dimensional: a chart its chart part does not say whole).
+function chartContent(threeD = false): Uint8Array {
+	return new TextEncoder().encode(
+		'<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
+			'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' +
+			'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" ' +
+			'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.3"><office:automatic-styles>' +
+			`<style:style style:name="ch1" style:family="chart"><style:chart-properties${threeD ? ' chart:three-dimensional="true"' : ""}/></style:style>` +
+			'</office:automatic-styles><office:body><office:chart><chart:chart svg:width="10cm" svg:height="6cm" chart:class="chart:bar">' +
+			'<chart:plot-area chart:style-name="ch1" table:cell-range-address="Data.A1:Data.B3">' +
+			'<chart:axis chart:dimension="x" chart:name="primary-x"><chart:categories table:cell-range-address="Data.A2:Data.A3"/></chart:axis>' +
+			'<chart:axis chart:dimension="y" chart:name="primary-y"/>' +
+			'<chart:series chart:values-cell-range-address="Data.B2:Data.B3" chart:label-cell-address="Data.B1" chart:class="chart:bar"/>' +
+			"</chart:plot-area></chart:chart></office:chart></office:body></office:document-content>"
+	)
+}
+
+function chartFrame(name: string, object: string): string {
+	return (
+		`<draw:frame draw:z-index="0" draw:name="${name}" svg:width="4cm" svg:height="3cm" svg:x="1cm" svg:y="1cm">` +
+		`<draw:object xlink:href="./${object}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>`
+	)
+}
+
+// Fruit sold, a chart of it on the page (Object 1) and one in A5 (Object 2).
+function chartsWorkbook(threeD = false): Uint8Array {
+	const rows = [
+		["Fruit", "Sold"],
+		["Apple", "3"],
+		["Pear", "5"],
+		["", ""]
+	]
+		.map(
+			([label = "", value = ""]) =>
+				`<table:table-row><table:table-cell office:value-type="string"><text:p>${label}</text:p></table:table-cell>` +
+				(Number.isNaN(Number(value)) || value === ""
+					? `<table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell>`
+					: `<table:table-cell office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`) +
+				"</table:table-row>"
+		)
+		.join("")
+	const inCell = `<table:table-row><table:table-cell>${chartFrame("In cell", "Object 2")}</table:table-cell><table:table-cell/></table:table-row>`
+	const entries = ["Object 1", "Object 2"]
+		.map(
+			object =>
+				`<manifest:file-entry manifest:full-path="${object}/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>`
+		)
+		.join("")
+
+	return odsBytes({
+		body: table("Data", `${rows}${inCell}`, `<table:shapes>${chartFrame("On page", "Object 1")}</table:shapes>${COLUMNS}`),
+		extra: [
+			{ name: "Object 1/content.xml", data: chartContent(threeD) },
+			{ name: "Object 2/content.xml", data: chartContent(threeD) }
+		],
+		manifestEntries: entries
+	})
+}
+
+async function sheetObjects(bytes: Uint8Array, index: number): Promise<SheetDrawings["objects"]> {
+	const opened = await openOdsSession(bytesSource(bytes), { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+	if (opened.kind !== "opened") throw new Error(opened.kind)
+
+	await opened.session.intent()
+
+	const sheet = opened.info.sheets[index]?.id ?? 0
+
+	await opened.session.layout(sheet)
+	await settle()
+
+	const objects = (await drawingsOf(opened.session, sheet))?.objects ?? []
+
+	opened.session.close()
+
+	return objects
+}
+
+describe("ODS sheets with objects of the file copied", () => {
+	it("duplicates a sheet with charts read from the file, each the copy's own object where the chart is", async () => {
+		const { session, sheet } = await open(chartsWorkbook())
+
+		expect((await session.command({ type: "sheet.duplicate", sheet })).ok).toBe(true)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+		const copy = content.slice(content.lastIndexOf("<table:table "))
+
+		session.close()
+		// The file's objects as they were; the copy's two of their own, reading the copy.
+		expect(entry(bytes, "Object 1/content.xml")).toBe(new TextDecoder().decode(chartContent()))
+		expect(copy).toMatch(
+			/^<table:table [^>]*><table:shapes><draw:frame [^>]*draw:name="On page"[^>]*><draw:object draw:notify-on-update-of-ranges="&apos;Data \(2\)&apos;\.[^"]*" xlink:href="\.\/Object 3"/
+		)
+		expect(copy).toMatch(/<table:table-cell[^>]*><draw:frame [^>]*draw:name="In cell"[^>]*><draw:object [^>]*xlink:href="\.\/Object 4"/)
+		expect(entry(bytes, "Object 3/content.xml")).toContain("<chart:chart")
+		expect(entry(bytes, "Object 4/content.xml")).toContain("<chart:chart")
+
+		const objects = await sheetObjects(bytes, 1)
+
+		expect(objects.map(object => [object.kind, object.name])).toEqual([
+			["chart", "On page"],
+			["chart", "In cell"]
+		])
+		expect(objects[1]?.anchor).toMatchObject({ mode: "oneCell", from: { row: 4, col: 0 } })
+	})
+
+	it("refuses duplicating a sheet whose chart of the file the copy's object cannot say whole", async () => {
+		const { session, sheet } = await open(chartsWorkbook(true))
+
+		expect(await session.command({ type: "sheet.duplicate", sheet })).toMatchObject({
+			ok: false,
+			refusal: { reason: "unsupported", detail: expect.stringContaining("three-dimensional") }
+		})
+		session.close()
+	})
+
+	it("inserts a chart on a new sheet after a refused copy, the copy's part names no clones", async () => {
+		const { session, sheet } = await open(chartsWorkbook(true))
+
+		expect((await session.command({ type: "sheet.duplicate", sheet })).ok).toBe(false)
+
+		const added = await session.command({ type: "sheet.add", name: "New" })
+
+		if (!added.ok) throw new Error(added.refusal.reason)
+
+		const fresh = added.change.sheets?.find(summary => summary.name === "New")?.id
+
+		if (fresh === undefined) throw new Error("no new sheet")
+
+		expect(
+			await session.command({
+				type: "chart.insert",
+				sheet: fresh,
+				range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 },
+				chart: "column",
+				placement: { from: { row: 1, col: 1, rowOff: 0, colOff: 0 } }
+			})
+		).toMatchObject({ ok: true })
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+		const copy = content.slice(content.lastIndexOf("<table:table "))
+
+		session.close()
+		// On the page, as inserted: no chart of the file's is taken for its origin.
+		expect(copy).toMatch(/^<table:table [^>]*table:name="New"[^>]*><table:shapes><draw:frame /)
+	})
+
+	it("keeps a turned object in a cell turned on the copy, and refuses one spanning to an end cell", async () => {
+		const turned =
+			'<draw:custom-shape draw:z-index="0" draw:name="Turned" draw:style-name="gr1" svg:width="40pt" svg:height="20pt" ' +
+			'draw:transform="rotate (-0.5235987755983) translate (2pt 3pt)" table:end-cell-address="Data.D3" table:end-x="5pt" table:end-y="4pt">' +
+			'<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="ellipse"/></draw:custom-shape>'
+		const plain = turned.replace(/ table:end-cell-address="[^"]*" table:end-x="5pt" table:end-y="4pt"/, "")
+
+		for (const [shape, end] of [
+			[plain, null],
+			[turned, "'Data (2)'.D3"]
+		] as const) {
+			const { session, sheet } = await open(grid(shape, 1, 1))
+			const copied = await session.command({ type: "sheet.duplicate", sheet })
+
+			// An end cell names its cell by address, which a copy written from the model does not carry.
+			if (end !== null) {
+				expect(copied).toMatchObject({ ok: false, refusal: { detail: "keptReferences" } })
+				session.close()
+
+				continue
+			}
+
+			expect(copied.ok).toBe(true)
+
+			const bytes = await saved(session)
+			const content = entry(bytes, "content.xml")
+			const copy = content.slice(content.lastIndexOf("<table:table "))
+
+			session.close()
+			expect(copy).toMatch(
+				/<text:p>5<\/text:p><draw:custom-shape [^>]*draw:transform="rotate \(-0\.5235987755983\) translate \(2pt 3pt\)"/
+			)
+			expect((await sheetObjects(bytes, 1)).map(object => object.name)).toEqual(["Turned"])
+		}
+	})
+
+	it("refuses duplicating a sheet holding an object the drawing leaves out, which the copy would not have", async () => {
+		const group = '<draw:g><draw:rect svg:width="1cm" svg:height="1cm"/></draw:g>'
+		// An element the content reader does not know in a cell: a link around a frame.
+		const linked = `<draw:a xlink:type="simple" xlink:href="https://example.com/">${IMAGE_FRAME}</draw:a>`
+
+		for (const bytes of [workbook(group), workbook(IMAGE_FRAME, group), workbook("", linked)]) {
+			const { session, sheet } = await open(bytes)
+
+			expect(await session.command({ type: "sheet.duplicate", sheet })).toMatchObject({
+				ok: false,
+				refusal: { reason: "unsupported", detail: "undrawnObjects" }
+			})
+			session.close()
+		}
+	})
+
+	it("writes a picture inserted and copied with its sheet as one file", async () => {
+		const { session, sheet } = await open(workbook(""))
+
+		expect(
+			(
+				await session.command({
+					type: "drawing.insertImage",
+					sheet,
+					placement: { from: { row: 1, col: 1, rowOff: 0, colOff: 0 }, cx: 12_700 * 40, cy: 12_700 * 20 },
+					bytes: PNG,
+					name: "Dot",
+					alt: ""
+				})
+			).ok
+		).toBe(true)
+		expect((await session.command({ type: "sheet.duplicate", sheet })).ok).toBe(true)
+
+		const bytes = await saved(session)
+		const content = entry(bytes, "content.xml")
+
+		session.close()
+		expect(content.match(/xlink:href="Pictures\/image1\.png"/g)?.length).toBe(2)
+		expect(Object.keys(unzipSync(bytes)).filter(name => name.startsWith("Pictures/image"))).toEqual(["Pictures/image1.png"])
+	})
+})
+
+describe("ODS pictures and shapes converted", () => {
+	it("carries pictures and shapes into the SpreadsheetML workbook without reporting them", async () => {
+		const result = await odsToXlsx(workbook(`${IMAGE_FRAME}${SHAPE}`, IMAGE_FRAME))
+
+		if (!result.ok) throw new Error(result.message)
+
+		expect(result.lossy.filter(feature => feature.kind === "picture")).toEqual([])
+
+		const files = unzipSync(result.bytes)
+
+		expect(files["xl/media/image1.png"]).toEqual(PNG)
+		expect(strFromU8(files["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))).toContain("<xdr:pic>")
+		expect(strFromU8(files["[Content_Types].xml"] ?? new Uint8Array(0))).toContain(
+			'PartName="/xl/media/image1.png" ContentType="image/png"'
+		)
+	})
+
+	it("colours a shape from its graphic style, and writes the text of nested lists and headings", async () => {
+		const nested =
+			'<draw:frame draw:z-index="2" draw:name="Note" svg:width="3cm" svg:height="1cm" svg:x="0cm" svg:y="5cm"><draw:text-box>' +
+			"<text:list><text:list-item><text:h>Heading</text:h><text:list><text:list-item><text:p>Deep</text:p></text:list-item></text:list></text:list-item></text:list>" +
+			"</draw:text-box></draw:frame>"
+		const result = await odsToXlsx(workbook(`${SHAPE}${nested}`))
+
+		if (!result.ok) throw new Error(result.message)
+
+		const drawing = strFromU8(unzipSync(result.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))
+
+		expect(drawing).toContain('<a:solidFill><a:srgbClr val="ff0000"></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln>')
+		expect(drawing).toContain("<a:t>Heading</a:t>")
+		expect(drawing).toContain("<a:t>Deep</a:t>")
+	})
+
+	it("names a picture's cropping, and the objects past the limit", async () => {
+		const cropped = IMAGE_FRAME.replace("<draw:frame ", '<draw:frame draw:style-name="gr2" ')
+		const style =
+			'<style:style style:name="gr2" style:family="graphic"><style:graphic-properties fo:clip="rect(0.1cm, 0cm, 0cm, 0cm)"/></style:style>'
+		const many = Array.from(
+			{ length: 16_385 },
+			(_, k) => `<draw:line draw:z-index="${String(k)}" svg:x1="0cm" svg:y1="0cm" svg:x2="1cm" svg:y2="1cm"/>`
+		).join("")
+		const opened = await openOds(
+			bytesSource(
+				odsBytes({
+					automatic: `${AUTOMATIC}${style}`,
+					body: table("Data", ROWS, `<table:shapes>${cropped}${many}</table:shapes>${COLUMNS}`),
+					extra: [{ name: "Pictures/logo.png", data: PNG }]
+				})
+			)
+		)
+
+		if (!opened.ok) throw new Error(opened.message)
+
+		const details = opened.issues.filter(issue => issue.kind === "drawing").map(issue => [issue.detail, issue.count])
+
+		expect(details).toEqual([
+			["picture cropping", 1],
+			["objects past the limit", 2]
+		])
+	})
+})

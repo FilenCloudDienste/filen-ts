@@ -42,7 +42,7 @@ vi.mock("@filen/office/core/docx/edit", async () => ({
 	sessionBookmarks: () => ({ byName: paged.hidden })
 }))
 
-const { ConvertNotesMenu, DocxBreaksMenu, FormControlMenu, PicturesMenu, TableMenu } =
+const { ChartMenu, ConvertNotesMenu, DocxBreaksMenu, FormControlMenu, PicturesMenu, ShapesMenu, SmartArtMenu, TableMenu, WordArtButton } =
 	await import("@/features/preview/components/docxInsertMenu")
 const { DocxInsertDialogs } = await import("@/features/preview/components/docxInsertDialogs")
 
@@ -56,12 +56,13 @@ function snapshot(enabled: Partial<DocxEditorSnapshot["enabled"]> = {}, field: D
 		canRedo: false,
 		selection: { empty: true, from: 1, to: 1, locked: null, paragraphs: 1 },
 		formats: { bold: "off", italic: "off", underline: "off", strike: "off" },
-		paragraph: { style: "normal", styleName: null, align: "start", list: "none", level: null },
+		paragraph: { style: "normal", styleName: null, styleId: null, characterStyleId: null, align: "start", list: "none", level: null },
 		values: NO_VALUES,
 		context: {
 			story: { kind: "body", index: 0 },
 			table: null,
 			drawing: null,
+			drawings: null,
 			control: null,
 			field,
 			link: null,
@@ -157,6 +158,73 @@ afterEach(() => {
 })
 
 describe("the Insert, Layout and References dropdowns", () => {
+	it("inserts a shape picked from Word's gallery, which has no action buttons", async () => {
+		const { execute } = renderMenu(ShapesMenu)
+
+		fireEvent.click(screen.getByRole("button", { name: "Shapes" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Oval" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "shape.insert", preset: "ellipse" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Shapes" }))
+		expect(await screen.findByRole("menuitem", { name: "Right arrow" })).toBeDefined()
+		expect(screen.queryByRole("menuitem", { name: "Action button: go home" })).toBeNull()
+	})
+
+	it("inserts a chart of the type picked over sample data the command accepts", async () => {
+		const { execute } = renderMenu(ChartMenu)
+
+		fireEvent.click(screen.getByRole("button", { name: "Chart" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Pie" }))
+
+		const command = execute.mock.lastCall?.[0] as { type: string; chart: string; cells: unknown[][] }
+
+		expect(command).toMatchObject({ type: "chart.insert", chart: "pie" })
+		expect(command.cells).toHaveLength(5)
+		expect(parseDocxEditorCommand(command)).toEqual(command)
+	})
+
+	it("asks for the text of a SmartArt graphic of the layout picked, and inserts the outline typed, a tab a level down", async () => {
+		const { requestInput } = renderMenu(SmartArtMenu)
+
+		fireEvent.click(screen.getByRole("button", { name: "Insert a SmartArt graphic" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Basic list" }))
+
+		const layout = requestInput.mock.lastCall?.[1] as string
+
+		expect(requestInput).toHaveBeenLastCalledWith("smartArt.insert", expect.stringContaining("list-basic"))
+		cleanup()
+
+		const execute = vi.fn()
+
+		render(
+			<DocxInsertDialogs
+				request={{ type: "smartArt.insert", nonce: 5, detail: layout }}
+				editor={fakeEditor()}
+				snapshot={snapshot()}
+				readOnly={false}
+				execute={execute}
+				onDone={vi.fn()}
+			/>
+		)
+
+		const field = screen.getByLabelText<HTMLTextAreaElement>("Text")
+
+		fireEvent.change(field, { target: { value: "One" } })
+		field.setSelectionRange(3, 3)
+		fireEvent.keyDown(field, { key: "Tab" })
+		expect(field.value).toBe("One\t")
+		fireEvent.change(field, { target: { value: "One\n\tTwo" } })
+		fireEvent.click(screen.getByRole("button", { name: "Insert" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "smartArt.insert", layout, text: "One\n\tTwo" })
+	})
+
+	it("asks for WordArt's text", () => {
+		const { requestInput } = renderMenu(WordArtButton)
+
+		fireEvent.click(screen.getByRole("button", { name: "WordArt" }))
+		expect(requestInput).toHaveBeenLastCalledWith("textBox.insert", "wordArt")
+	})
+
 	it("inserts a table of the size picked on its grid, or asks for its size", async () => {
 		const { execute, requestInput } = renderMenu(TableMenu)
 
@@ -213,6 +281,46 @@ describe("the Insert, Layout and References dropdowns", () => {
 })
 
 describe("DocxInsertDialogs", () => {
+	it("inserts a text box or WordArt holding the lines typed, and edits a new text box's text", () => {
+		const execute = vi.fn()
+		const view = (detail: string | undefined, type: DocxInputRequest["type"] = "textBox.insert", state = snapshot()) => (
+			<DocxInsertDialogs
+				request={{ type, nonce: 4, ...(detail === undefined ? {} : { detail }) }}
+				editor={fakeEditor()}
+				snapshot={state}
+				readOnly={false}
+				execute={execute}
+				onDone={vi.fn()}
+			/>
+		)
+		render(view(undefined))
+
+		fireEvent.change(screen.getByLabelText("Text"), { target: { value: "One\nTwo" } })
+		fireEvent.click(screen.getByRole("button", { name: "Insert" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "textBox.insert", text: "One\nTwo" })
+
+		cleanup()
+		render(view("wordArt"))
+		fireEvent.change(screen.getByLabelText("Text"), { target: { value: "Title" } })
+		fireEvent.click(screen.getByRole("button", { name: "Insert" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "textBox.insert", text: "Title", wordArt: true })
+
+		cleanup()
+
+		const state = snapshot()
+
+		render(
+			view(undefined, "drawing.text", {
+				...state,
+				context: { ...state.context, drawing: { text: "Old" } as NonNullable<DocxEditorSnapshot["context"]["drawing"]> }
+			})
+		)
+		expect(screen.getByLabelText<HTMLTextAreaElement>("Text").value).toBe("Old")
+		fireEvent.change(screen.getByLabelText("Text"), { target: { value: "New" } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.text", text: "New" })
+	})
+
 	it("links the selection to a typed address, adding the scheme", () => {
 		const { execute, onDone } = renderDialog("link.set")
 

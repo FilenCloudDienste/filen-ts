@@ -1,5 +1,5 @@
 import { relativeTarget } from "../../opc/partNames"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRefusal } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import { cellKeyCol, cellKeyRow } from "../../sheet/model/model"
 import { parseXml } from "../../xml/index"
@@ -74,7 +74,7 @@ export function threadsRefusal(document: XlsxDocument, sheet: SheetId): SheetRef
 	)
 }
 
-async function threadTarget(document: XlsxDocument, sheet: SheetId): Promise<NoteTarget | { readonly refused: SheetRefusal }> {
+export async function threadTarget(document: XlsxDocument, sheet: SheetId): Promise<NoteTarget | { readonly refused: SheetRefusal }> {
 	const target = await noteTarget(document, sheet)
 
 	if ("refused" in target) return target
@@ -86,7 +86,7 @@ async function threadTarget(document: XlsxDocument, sheet: SheetId): Promise<Not
 
 // The placeholder cut to a note's limit (never inside a surrogate pair): only readers without threads see it, and
 // the threaded part keeps every comment whole.
-function noteSized(text: string): string {
+export function noteSized(text: string): string {
 	if (text.length <= MAX_NOTE_TEXT) return text
 
 	const code = text.charCodeAt(MAX_NOTE_TEXT - 1)
@@ -331,4 +331,83 @@ export async function deleteThreadComment(
 		look(sheet, row, col),
 		changes
 	)
+}
+
+// Every thread whose cell lies in `ranges` deleted with its replies, placeholder notes and their shapes: each part
+// rewritten once, as one step.
+export async function deleteThreadsIn(
+	document: XlsxDocument,
+	sheet: SheetId,
+	ranges: readonly SheetRange[],
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const store = annotationStore(document.workbook)
+
+	await store.load(document, sheet)
+
+	const part = store.threadedOf(sheet)
+	const name = store.parts(sheet).threaded
+
+	if (name === null) return null
+
+	// A part that did not read may hold threads in `ranges`: refused rather than left on emptied cells.
+	if (part === null) {
+		const refusal = threadsUnavailable(store, sheet)
+
+		return refusal === null ? null : { refused: refusal }
+	}
+
+	const roots = new Set<string>()
+	const keys = new Set<number>()
+	const cells: { row: number; col: number }[] = []
+
+	for (const { comment, key } of part.comments.values()) {
+		if (comment.parentId !== null) continue
+
+		const row = cellKeyRow(key)
+		const col = cellKeyCol(key)
+
+		if (!ranges.some(range => row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol)) continue
+
+		roots.add(comment.id)
+		keys.add(key)
+		cells.push({ row, col })
+	}
+
+	if (roots.size === 0) return null
+
+	const target = await threadTarget(document, sheet)
+
+	if ("refused" in target) return target
+
+	const writes = new AnnotationWrites(document.workbook)
+
+	writes.setPart(name, THREADED_TYPE, removeComments(part, roots))
+
+	const comments = store.commentsOf(sheet)
+	const parts = store.parts(sheet)
+	const placeholders = new Set<number>()
+
+	for (const key of keys) {
+		const thread = comments?.notes.get(key)?.thread
+
+		if (thread !== null && thread !== undefined && roots.has(thread)) placeholders.add(key)
+	}
+
+	if (comments !== null && parts.comments !== null && placeholders.size > 0) {
+		writes.setPart(parts.comments, COMMENTS_TYPE, removeNotes(comments, placeholders))
+
+		const vml = store.vmlOf(sheet)
+
+		if (vml !== null && parts.vml !== null && [...placeholders].some(key => vml.notes.has(key)))
+			writes.setPart(parts.vml, VML_TYPE, removeNoteShapes(vml, placeholders))
+	}
+
+	const tell = (sink: SheetChangeSink): void => {
+		for (const cell of cells) sink.look(sheet, { startRow: cell.row, startCol: cell.col, endRow: cell.row, endCol: cell.col })
+	}
+
+	tell(changes)
+
+	return writes.step(tell)
 }

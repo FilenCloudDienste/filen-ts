@@ -85,9 +85,9 @@ export interface XlsSheetSpec {
 	readonly dt?: number
 }
 
-// A Workbook stream: globals (after BOF: `filePass` when given, then WINDOW1 and a BoundSheet8 per sheet), EOF, then
-// each sheet's substream at the offset its BoundSheet8 names.
-export function xlsWorkbookStream(sheets: readonly XlsSheetSpec[], filePass?: Uint8Array): Uint8Array {
+// A Workbook stream: globals (after BOF: `filePass` when given, then WINDOW1, `globals` and a BoundSheet8 per sheet),
+// EOF, then each sheet's substream at the offset its BoundSheet8 names.
+export function xlsWorkbookStream(sheets: readonly XlsSheetSpec[], filePass?: Uint8Array, globals: readonly Uint8Array[] = []): Uint8Array {
 	const boundSheet = (sheet: XlsSheetSpec, position: number): Uint8Array =>
 		xlsRecord(
 			BOUNDSHEET,
@@ -101,7 +101,8 @@ export function xlsWorkbookStream(sheets: readonly XlsSheetSpec[], filePass?: Ui
 	const head = [
 		xlsBof(XLS_GLOBALS),
 		...(filePass === undefined ? [] : [xlsRecord(FILEPASS, filePass)]),
-		xlsRecord(WINDOW1, new Uint8Array(18))
+		xlsRecord(WINDOW1, new Uint8Array(18)),
+		...globals
 	]
 	const bodies = sheets.map(sheet => concat(xlsBof(sheet.dt ?? XLS_WORKSHEET), ...sheet.records, xlsRecord(XLS_EOF)))
 	const globalsLength =

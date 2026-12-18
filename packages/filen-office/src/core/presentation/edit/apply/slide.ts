@@ -5,6 +5,7 @@ import {
 	refused,
 	type Action,
 	type CustomShow,
+	type Paragraph,
 	type Deck,
 	type PlaceholderType,
 	type Refused,
@@ -16,15 +17,27 @@ import {
 import type { ApplyContext, ApplyFamily, ApplyResult, Dirt, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { holdDiagramCopies } from "./smartart"
+import { designReadingOf } from "./design"
 import { heldChart, isHeldChart } from "./chart"
 import { namesLostImage, reinstateInsertedImage, reviveWrittenImage, writtenImagesBack } from "./picture"
-import { planDelete, sectionsAfterInsert, sectionsAfterMove, type JumpRewrite, type PartOf, type ReferenceFacts } from "../integrity"
+import {
+	partRemoval,
+	planDelete,
+	sectionsAfterInsert,
+	sectionsAfterMove,
+	type JumpRewrite,
+	type PartOf,
+	type ReferenceFacts
+} from "../integrity"
 import type { DeckOp, ImportedSlide, NotesOp, OpOf, RawPart, SlideOp } from "../ops"
 import { applyNotes } from "./notes"
-import { replacingDelete, type SourceReading } from "./shape"
+import { moveLock, replacingDelete, restoringProps, type SourceReading } from "./shape"
+import { withGluedEnds } from "./connectors"
 import { isRefused } from "../../refusal"
 import { parseXml, type XmlDocument } from "../../../xml/index"
 import { sameBytes } from "../../../docx/write/bytes"
+import { LAYOUT_FOOTERS, PLACEHOLDER_NAMES } from "../placeholders"
+import { FOOTER_PLACEHOLDERS, TITLE_LAYOUT, setHeaderFooter } from "./headerFooter"
 
 // The slide ops on the model, in place, with the integrity graph's model half (edit/integrity.ts): a delete takes
 // the slides out of their sections and custom shows and turns jumps to them into "next slide"; an add or a
@@ -41,6 +54,8 @@ export interface SlideSourceReading extends SourceReading {
 	rawParts(slide: SlideNode, removed?: ReadonlySet<string>): readonly RawPart[] | Refused
 	// The slide (first) and its notes read back from parts an inverse held.
 	readSlides(ref: SlideRef, parts: readonly RawPart[]): readonly SlideNode[] | Refused
+	// A layout (pptx) read back from parts an inverse held (the layout first), under a part name free again.
+	readLayout?(ref: SlideRef, parts: readonly RawPart[]): SlideNode | Refused
 	// A new part name for a slide or a notes slide, unused in the package and the session.
 	newPart(kind: "slide" | "notesSlide"): string
 	// ODP, which keeps header and footer settings per page: a slide an add made takes `neighbour`'s (as LibreOffice
@@ -144,22 +159,8 @@ function sectionsBack(deck: Deck, next: readonly Section[] | undefined): DeckOp[
 	return next === undefined ? [] : [{ family: "slide", kind: "setSections", sections: clone(deck.sections) }]
 }
 
-// PowerPoint's placeholder names on a new slide.
-const PLACEHOLDER_NAMES: Partial<Record<PlaceholderType, string>> = {
-	title: "Title",
-	ctrTitle: "Title",
-	subTitle: "Subtitle",
-	body: "Text Placeholder",
-	obj: "Content Placeholder",
-	pic: "Picture Placeholder",
-	chart: "Chart Placeholder",
-	tbl: "Table Placeholder",
-	dgm: "SmartArt Placeholder",
-	media: "Media Placeholder",
-	clipArt: "Clip Art Placeholder"
-}
-
-// Header and footer placeholders are not put on a new slide (they follow the deck's header and footer settings).
+// Header and footer placeholders are not taken from the layout: a new slide shows the ones its neighbour shows
+// (footersFrom; ODP: SlideSourceReading.headerFooterFrom).
 const SKIPPED_ON_NEW: ReadonlySet<PlaceholderType> = new Set(["dt", "ftr", "sldNum", "hdr", "sldImg"])
 const TEXT_PLACEHOLDERS: ReadonlySet<PlaceholderType> = new Set(["title", "ctrTitle", "subTitle", "body", "obj"])
 
@@ -187,6 +188,69 @@ function newSlide(ref: SlideRef, part: string, layout: SlideNode): SlideNode {
 	return { ref, kind: "slide", part, parent: layout.ref, showMasterShapes: true, hidden: false, shapes, comments: [], revision: 0 }
 }
 
+// A pptx slide an add made shows the date, footer and slide number its neighbour shows (as Header and Footer left
+// them), each at its own layout's placeholder of the type; a neighbour not read shows none on it.
+function footersFrom(deck: Deck, slide: SlideNode, layout: SlideNode, neighbour: SlideRef): void {
+	const from = deck.nodes.get(neighbour)
+
+	if (from === undefined) return
+
+	let id = slide.shapes.reduce((last, shape) => Math.max(last, shape.id), 1) + 1
+
+	for (const type of FOOTER_PLACEHOLDERS) {
+		const shown = from.shapes.find(shape => shape.ph?.type === type && shape.hidden !== true)
+		const at = layout.shapes.find(shape => shape.ph?.type === type)?.ph
+
+		if (shown?.text === undefined || at === undefined) continue
+
+		slide.shapes.push({
+			id,
+			name: `${PLACEHOLDER_NAMES[type] ?? "Placeholder"} ${String(id - 1)}`,
+			hidden: false,
+			kind: "sp",
+			ph: { type, idx: at.idx, idxWritten: true, ...(at.sz === undefined ? {} : { sz: at.sz }) },
+			text: {
+				bodyPr: clone(shown.text.bodyPr),
+				...(shown.text.lstStyle === undefined ? {} : { lstStyle: clone(shown.text.lstStyle) }),
+				paragraphs: shown.text.paragraphs.map(unsourced)
+			}
+		})
+		id++
+	}
+}
+
+function onTitleLayout(deck: Deck, slide: SlideNode): boolean {
+	return (slide.parent === undefined ? undefined : deck.nodes.get(slide.parent))?.layoutType === TITLE_LAYOUT
+}
+
+// How many slides on each side of an insert point a new slide may take its footers from.
+const FOOTER_SOURCE_REACH = 8
+
+// The deck indices a new slide at `at` may take its footers from, nearest first: before it, then after it. The engine
+// reads these in this order (with their layouts) before an add, up to the first one alike, so which slide footerSource
+// picks never depends on what else is in memory.
+export function* footerCandidates(slides: number, at: number): Generator<number> {
+	for (let index = at - 1; index >= Math.max(0, at - FOOTER_SOURCE_REACH); index--) yield index
+	for (let index = at; index < Math.min(slides, at + FOOTER_SOURCE_REACH); index++) yield index
+}
+
+// Whether `ref` is a read slide on a title layout exactly when `layout` is one: Header and Footer's "not on title
+// slide" leaves title slides without footers, so a title neighbour says nothing about a content slide's, nor a content
+// neighbour about a title slide's.
+export function footerAlike(deck: Deck, ref: SlideRef | undefined, layout: SlideNode): boolean {
+	const node = ref === undefined ? undefined : deck.nodes.get(ref)
+
+	return node?.kind === "slide" && onTitleLayout(deck, node) === (layout.layoutType === TITLE_LAYOUT)
+}
+
+// The first footer candidate alike a new slide on `layout`; undefined when none is.
+function footerSource(deck: Deck, at: number, layout: SlideNode): SlideRef | undefined {
+	for (const index of footerCandidates(deck.slides.length, at))
+		if (footerAlike(deck, deck.slides[index], layout)) return deck.slides[index]
+
+	return undefined
+}
+
 function freshRef(deck: Deck, wanted: SlideRef | undefined, context: ApplyContext): SlideRef {
 	return wanted !== undefined && !deck.nodes.has(wanted) && !deck.slides.includes(wanted) ? wanted : context.newSlideRef()
 }
@@ -210,7 +274,10 @@ function add(deck: Deck, op: OpOf<"slide"> & { kind: "add" }, context: SlideSour
 	// The slide before it, else (first) the one after.
 	const neighbour = deck.slides[at - 1] ?? deck.slides[at]
 
-	if (neighbour !== undefined) context.headerFooterFrom?.(node, neighbour)
+	if (neighbour !== undefined) {
+		if (context.headerFooterFrom === undefined) footersFrom(deck, node, layout, footerSource(deck, at, layout) ?? neighbour)
+		else context.headerFooterFrom(node, neighbour)
+	}
 
 	deck.nodes.set(ref, node)
 	deck.slides = order
@@ -816,6 +883,19 @@ function renumbers(layout: SlideNode, shape: ShapeNode): number | undefined {
 	return match.shape.ph.idx
 }
 
+// An op that changes the boxes a slide's placeholders show (the layout they inherit from, or their own box dropped)
+// carries the connectors glued to them along (connectors.ts).
+function gluedPlaceholders<O extends SlideOp>(
+	deck: Deck,
+	slide: SlideRef,
+	context: ApplyContext,
+	run: () => ApplyResult<O>
+): ApplyResult<O> {
+	const node = deck.nodes.get(slide)
+
+	return node?.kind === "slide" ? withGluedEnds(deck, node, context, (shape, at) => moveLock(shape, at) === undefined, run) : run()
+}
+
 function setLayout(deck: Deck, op: OpOf<"slide"> & { kind: "setLayout" }, context: ApplyContext): ApplyResult<typeof op> {
 	const node = deck.nodes.get(op.slide)
 	const layout = deck.nodes.get(op.layout)
@@ -995,8 +1075,7 @@ function reset(deck: Deck, op: OpOf<"slide"> & { kind: "reset" }, context: Apply
 		}
 
 		if (shape.props !== undefined) {
-			if (!whole)
-				back.push({ family: "shape", kind: "setProps", target: { slide: op.slide, id: shape.id }, props: clone(shape.props) })
+			if (!whole) back.push(restoringProps({ slide: op.slide, id: shape.id }, clone(shape.props)))
 			delete shape.props
 		}
 
@@ -1037,6 +1116,273 @@ function setSections(deck: Deck, op: OpOf<"slide"> & { kind: "setSections" }): A
 	return { kind: "applied", inverse: { ops: back, bytes: 0 }, op }
 }
 
+// --- the Slide Master view: layouts ---
+
+// The master's placeholders a new layout takes (PowerPoint's Insert Layout: the title and the footers), with the
+// indices it gives them.
+const NEW_LAYOUT_PLACEHOLDERS: readonly { readonly type: PlaceholderType; readonly idx?: number }[] = [{ type: "title" }, ...LAYOUT_FOOTERS]
+
+// The part names an addLayout or duplicateLayout gave, by the op as applied (a redo gives them again while free).
+const MADE_LAYOUT_PARTS = new WeakMap<object, string>()
+
+// A paragraph with its source refs dropped (copied into another part, where those refs name nothing), the runs kept
+// as the source held them only by reference left out.
+function unsourced(paragraph: Paragraph): Paragraph {
+	const { src: _src, ...rest } = paragraph
+
+	return { ...clone(rest), runs: clone(paragraph.runs.filter(run => run.kind !== "opaque")) }
+}
+
+// A layout of `master` with the master's title and footer placeholders: each inherits its box and formatting from
+// the master's (no xfrm, no properties of its own); the footers take the master's field text.
+function newLayout(ref: SlideRef, part: string, master: SlideNode, name: string): SlideNode {
+	const shapes: ShapeNode[] = []
+	let id = 2
+
+	for (const { type, idx } of NEW_LAYOUT_PLACEHOLDERS) {
+		const source = master.shapes.find(shape => shape.ph?.type === type)
+
+		if (source?.ph === undefined) continue
+
+		const paragraphs = idx === undefined ? [] : (source.text?.paragraphs ?? []).map(unsourced)
+
+		shapes.push({
+			id,
+			name: `${PLACEHOLDER_NAMES[type] ?? "Placeholder"} ${String(id - 1)}`,
+			hidden: false,
+			kind: "sp",
+			ph: {
+				type,
+				idx: idx ?? 0,
+				...(idx === undefined ? {} : { idxWritten: true as const }),
+				...(source.ph.sz === undefined ? {} : { sz: source.ph.sz })
+			},
+			text: { bodyPr: {}, paragraphs: paragraphs.length === 0 ? [{ pPr: {}, runs: [] }] : paragraphs }
+		})
+		id++
+	}
+
+	return { ref, kind: "layout", part, name, parent: master.ref, showMasterShapes: true, hidden: false, shapes, comments: [], revision: 0 }
+}
+
+// Where a layout of `master` goes in deck.layouts (master by master): after `after`, else after the master's last,
+// else before the first layout of a later master.
+function layoutIndex(deck: Deck, master: SlideRef, after: SlideRef | undefined): number {
+	if (after !== undefined) return deck.layouts.indexOf(after) + 1
+
+	const last = deck.layouts.findLastIndex(ref => deck.nodes.get(ref)?.parent === master)
+
+	if (last >= 0) return last + 1
+
+	const later = new Set(deck.masters.slice(deck.masters.indexOf(master) + 1))
+	const next = deck.layouts.findIndex(ref => {
+		const parent = deck.nodes.get(ref)?.parent
+
+		return parent !== undefined && later.has(parent)
+	})
+
+	return next < 0 ? deck.layouts.length : next
+}
+
+function layoutPart(context: SlideSourceReading, made: string | undefined, ref: SlideRef): string | Refused {
+	if (made !== undefined && context.partFree?.(made, ref) === true) return made
+
+	const reading = designReadingOf(context)
+
+	return reading === undefined ? refused("unsupported", "new layout parts") : reading.newDesignPart("slideLayout")
+}
+
+function layoutName(name: string): string | Refused {
+	const trimmed = name.trim()
+
+	return trimmed === "" ? refused("invalidValue", "an empty layout name") : trimmed
+}
+
+function placedLayout<O extends Extract<SlideOp, { kind: "addLayout" | "duplicateLayout" }>>(
+	deck: Deck,
+	op: O,
+	node: SlideNode,
+	at: number,
+	part: string
+): ApplyResult<O> {
+	deck.nodes.set(node.ref, node)
+	deck.layouts = [...deck.layouts.slice(0, at), node.ref, ...deck.layouts.slice(at)]
+
+	const applied = { ...op, ref: node.ref }
+
+	MADE_LAYOUT_PARTS.set(applied, part)
+
+	return {
+		kind: "applied",
+		inverse: { ops: [{ family: "slide", kind: "deleteLayout", layout: node.ref, undo: true }], bytes: 0 },
+		op: applied
+	}
+}
+
+function addLayout(deck: Deck, op: OpOf<"slide"> & { kind: "addLayout" }, context: SlideSourceReading): ApplyResult<typeof op> {
+	if (deck.format !== "pptx") return refused("unsupported", "layouts in this format")
+
+	const master = deck.nodes.get(op.master)
+
+	if (master?.kind !== "master" || !deck.masters.includes(op.master)) return refused("notFound", `master ${String(op.master)}`)
+
+	if (op.after !== undefined && (deck.nodes.get(op.after)?.parent !== op.master || !deck.layouts.includes(op.after)))
+		return refused("notFound", `layout ${String(op.after)}`)
+
+	const name = layoutName(op.name)
+
+	if (isRefused(name)) return name
+
+	const ref = freshRef(deck, op.ref, context)
+	const part = layoutPart(context, MADE_LAYOUT_PARTS.get(op), ref)
+
+	if (isRefused(part)) return part
+
+	return placedLayout(deck, op, newLayout(ref, part, master, name), layoutIndex(deck, op.master, op.after), part)
+}
+
+// A copy of a layout right after it: the copy reads from its source's markup until written (as a duplicated slide).
+function duplicateLayout(deck: Deck, op: OpOf<"slide"> & { kind: "duplicateLayout" }, context: SlideSourceReading): ApplyResult<typeof op> {
+	if (deck.format !== "pptx") return refused("unsupported", "layouts in this format")
+
+	const source = deck.nodes.get(op.layout)
+
+	if (source?.kind !== "layout" || !deck.layouts.includes(op.layout) || source.parent === undefined)
+		return refused("notFound", `layout ${String(op.layout)}`)
+
+	const name = layoutName(op.name)
+
+	if (isRefused(name)) return name
+
+	const ref = freshRef(deck, op.ref, context)
+	const part = layoutPart(context, MADE_LAYOUT_PARTS.get(op), ref)
+
+	if (isRefused(part)) return part
+
+	const copy = clone(source)
+
+	copy.ref = ref
+	copy.part = part
+	copy.name = name
+	copy.revision = 0
+
+	const diagrams = holdDiagramCopies(deck, copy.shapes, context)
+
+	if (diagrams !== undefined) return diagrams
+
+	return placedLayout(deck, op, copy, deck.layouts.indexOf(op.layout) + 1, part)
+}
+
+function renameLayout(deck: Deck, op: OpOf<"slide"> & { kind: "renameLayout" }): ApplyResult<typeof op> {
+	if (deck.format !== "pptx") return refused("unsupported", "layout names in this format")
+
+	const node = deck.nodes.get(op.node)
+
+	if (!((node?.kind === "layout" && deck.layouts.includes(op.node)) || (node?.kind === "master" && deck.masters.includes(op.node))))
+		return refused("notFound", `layout ${String(op.node)}`)
+
+	const back: DeckOp = { family: "slide", kind: "renameLayout", node: op.node, name: node.name ?? "" }
+	const name = op.name.trim()
+
+	if (name === "") delete node.name
+	else node.name = name
+
+	node.revision++
+
+	return { kind: "applied", inverse: { ops: [back], bytes: 0 }, op }
+}
+
+// Whether any source ref in `value` is bound to another epoch than `epoch` (held across a save's rebase).
+function staleSource(value: unknown, epoch: number): boolean {
+	if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return false
+	if (Array.isArray(value)) return value.some(item => staleSource(item, epoch))
+
+	for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+		if (key === "src" && typeof item === "object" && item !== null) {
+			const src = item as { readonly format?: unknown; readonly epoch?: unknown }
+
+			if (src.format === "pptx" && typeof src.epoch === "number" && src.epoch !== epoch) return true
+		} else if (staleSource(item, epoch)) return true
+	}
+
+	return false
+}
+
+// A layout no slide follows, never a master's last (every master has a layout, ECMA-376 Part 1 §19.3.1.42) unless
+// undoing the op that put it in. Every slide is parsed (the engine's prepare), so a slide on it is never missed.
+function deleteLayout(deck: Deck, op: OpOf<"slide"> & { kind: "deleteLayout" }, context: SlideSourceReading): ApplyResult<typeof op> {
+	if (deck.format !== "pptx") return refused("unsupported", "layouts in this format")
+
+	const node = deck.nodes.get(op.layout)
+	const at = deck.layouts.indexOf(op.layout)
+
+	if (node?.kind !== "layout" || at < 0) return refused("notFound", `layout ${String(op.layout)}`)
+
+	for (const ref of deck.slides) {
+		const slide = deck.nodes.get(ref)
+
+		if (slide === undefined) return refused("notFound", `slide ${String(ref)} is not parsed`)
+		if (slide.parent === op.layout) return refused("locked", "a layout slides use")
+	}
+
+	if (op.undo !== true && !deck.layouts.some(ref => ref !== op.layout && deck.nodes.get(ref)?.parent === node.parent))
+		return refused("locked", "a master's last layout")
+
+	const part = context.partOf(op.layout)
+	const parts = context.rawParts(node, part === undefined ? undefined : partRemoval(part, context.facts))
+
+	if (isRefused(parts)) return parts
+
+	deck.nodes.delete(op.layout)
+	deck.layouts = deck.layouts.filter(ref => ref !== op.layout)
+
+	return {
+		kind: "applied",
+		inverse: {
+			ops: [{ family: "slide", kind: "restoreLayout", layout: node, at, parts }],
+			bytes: parts.reduce((sum, part) => sum + part.bytes.length + (part.rels?.length ?? 0), 0)
+		},
+		op
+	}
+}
+
+// A deleted layout back: its typed state, bound to the package as it is now when its part is still there byte for
+// byte, else read back from the parts its delete held (a save since dropped them; the next save writes them again).
+function restoreLayout(deck: Deck, op: OpOf<"slide"> & { kind: "restoreLayout" }, context: SlideSourceReading): ApplyResult<typeof op> {
+	const typed = clone(op.layout)
+	const master = typed.parent === undefined ? undefined : deck.nodes.get(typed.parent)
+
+	if (typed.kind !== "layout" || deck.nodes.has(typed.ref) || deck.layouts.includes(typed.ref))
+		return refused("malformed", `layout ${String(typed.ref)} is in the deck`)
+	if (master?.kind !== "master" || !deck.masters.includes(master.ref)) return refused("notFound", "the layout's master")
+
+	let node = typed
+
+	if (op.parts.length > 0) {
+		if (sameRawParts(context.rawParts(typed, new Set(op.parts.map(part => part.name))), op.parts)) {
+			if (context.epoch !== undefined) rebindEpoch(typed, context.epoch)
+		} else {
+			const read = context.readLayout?.(typed.ref, op.parts) ?? refused("stale", "the deleted layout's part is gone")
+
+			if (isRefused(read)) return read
+
+			node = overlayNode(typed, read)
+			node.part = read.part
+		}
+	} else if (context.epoch !== undefined && staleSource(typed, context.epoch)) {
+		return refused("stale", "the deleted layout's source is gone")
+	}
+
+	deck.nodes.set(node.ref, node)
+	deck.layouts = [
+		...deck.layouts.slice(0, Math.min(op.at, deck.layouts.length)),
+		node.ref,
+		...deck.layouts.slice(Math.min(op.at, deck.layouts.length))
+	]
+
+	return { kind: "applied", inverse: { ops: [{ family: "slide", kind: "deleteLayout", layout: node.ref, undo: true }], bytes: 0 }, op }
+}
+
 function applyOne(deck: Deck, op: SlideOp, context: ApplyContext): ApplyResult<SlideOp> {
 	if (deck.gate.length > 0) return refused("viewOnly", deck.gate.join(","))
 
@@ -1058,11 +1404,23 @@ function applyOne(deck: Deck, op: SlideOp, context: ApplyContext): ApplyResult<S
 		case "hide":
 			return hide(deck, op)
 		case "setLayout":
-			return setLayout(deck, op, context)
+			return gluedPlaceholders(deck, op.slide, context, () => setLayout(deck, op, context))
 		case "reset":
-			return reset(deck, op, context)
+			return gluedPlaceholders(deck, op.slide, context, () => reset(deck, op, context))
 		case "setSections":
 			return setSections(deck, op)
+		case "addLayout":
+			return source === undefined ? refused("unsupported", "new parts") : addLayout(deck, op, source)
+		case "duplicateLayout":
+			return source === undefined ? refused("unsupported", "new parts") : duplicateLayout(deck, op, source)
+		case "renameLayout":
+			return renameLayout(deck, op)
+		case "deleteLayout":
+			return source === undefined ? refused("unsupported", "the reference graph") : deleteLayout(deck, op, source)
+		case "restoreLayout":
+			return source === undefined ? refused("unsupported", "source markup cannot be read back here") : restoreLayout(deck, op, source)
+		case "setHeaderFooter":
+			return setHeaderFooter(deck, op, context)
 	}
 }
 
@@ -1123,6 +1481,18 @@ function slideTouches(op: SlideOp): readonly Touch[] {
 		case "reset":
 		case "setSections":
 			return op.kind === "reset" ? [] : [presentation("sections")]
+		case "addLayout":
+		case "duplicateLayout":
+			return [...(op.ref === undefined ? [] : [slideTouch(op.ref, { kind: "node" })]), presentation("layoutList")]
+		case "deleteLayout":
+			return [slideTouch(op.layout, { kind: "node" }), presentation("layoutList")]
+		case "restoreLayout":
+			return [slideTouch(op.layout.ref, { kind: "node" }), presentation("layoutList")]
+		case "renameLayout":
+			return [slideTouch(op.node, { kind: "slidePart", part: "attributes" })]
+		case "setHeaderFooter":
+			// The placeholders it puts on, changes or takes off are named by its inverse.
+			return []
 	}
 }
 

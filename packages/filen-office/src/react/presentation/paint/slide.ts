@@ -7,6 +7,7 @@ import type { RenderEffects, SlideLayer, TextPage } from "../../../core/presenta
 import { PICTURE_BULLET_OBJECT } from "../../../core/presentation/text/page"
 import type { PresentationSessionApi } from "../../../dom/presentation/protocol"
 import { drawingImages, paintDrawing } from "../../docx/paint/drawing"
+import { filterColor, innerShadowFilter, softEdgeFilter, svgChild, type FilterColor } from "../../docx/paint/effects"
 import { paintPage, type PaintedPage } from "../../docx/paint/page"
 import type { SlidePainter } from "../SlideView"
 
@@ -228,32 +229,26 @@ function imageKey(image: DrawingImage): string | undefined {
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 
-function primitive(document: Document, parent: Element, name: string, attributes: Readonly<Record<string, string>>): Element {
-	const element = document.createElementNS(SVG_NS, name)
-
-	for (const key in attributes) element.setAttribute(key, attributes[key] as string)
-
-	parent.append(element)
-
-	return element
-}
-
-// The SVG filter (in a zero-size SVG) of the effects no CSS filter function draws: an inner shadow (§20.1.8.40: the
-// colour, offset and blurred, shown inside the shape's alpha only) and a soft edge (§20.1.8.53: the alpha eroded by
-// half the radius and blurred, so the edge fades out over it); undefined for neither.
+// The SVG filter (in a zero-size SVG) of the effects no CSS filter function draws: an inner shadow and a soft edge;
+// undefined for neither.
 function effectSvg(document: Document, effects: RenderEffects | undefined, id: string): SVGSVGElement | undefined {
-	let inner: Extract<RenderEffects[number], { kind: "outerShadow" | "innerShadow" }> | undefined
-	let soft: Extract<RenderEffects[number], { kind: "softEdge" }> | undefined
+	let inner: { readonly color: FilterColor; readonly dx: number; readonly dy: number; readonly blur: number } | undefined
+	let soft: number | undefined
 
 	for (const effect of effects ?? []) {
-		if (effect.kind === "innerShadow") inner ??= effect
-		else if (effect.kind === "softEdge" && finite(effect.radius) > 0) soft ??= effect
+		if (effect.kind === "innerShadow" && inner === undefined) {
+			const color = filterColor(effect.color)
+
+			if (color !== undefined) inner = { color, dx: finite(effect.dx), dy: finite(effect.dy), blur: finite(effect.blur) }
+		} else if (effect.kind === "softEdge" && soft === undefined && finite(effect.radius) > 0) {
+			soft = finite(effect.radius)
+		}
 	}
 
 	if (inner === undefined && soft === undefined) return undefined
 
 	const svg = document.createElementNS(SVG_NS, "svg")
-	const filter = primitive(document, svg, "filter", { id, "color-interpolation-filters": "sRGB" })
+	const filter = svgChild(svg, "filter", { id, "color-interpolation-filters": "sRGB" })
 	let current = "SourceGraphic"
 
 	svg.setAttribute("aria-hidden", "true")
@@ -261,43 +256,8 @@ function effectSvg(document: Document, effects: RenderEffects | undefined, id: s
 	svg.setAttribute("height", "0")
 	svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden"
 
-	if (inner !== undefined) {
-		const value = inner.color >>> 0
-
-		// The shape's alpha offset and blurred, inverted (blurring first keeps the region edge out of it).
-		primitive(document, filter, "feOffset", {
-			in: "SourceAlpha",
-			dx: String(finite(inner.dx)),
-			dy: String(finite(inner.dy)),
-			result: "io"
-		})
-		primitive(document, filter, "feGaussianBlur", { in: "io", stdDeviation: String(Math.max(0, finite(inner.blur)) / 2), result: "ib" })
-		primitive(document, primitive(document, filter, "feComponentTransfer", { in: "ib", result: "ii" }), "feFuncA", {
-			type: "table",
-			tableValues: "1 0"
-		})
-		primitive(document, filter, "feFlood", {
-			"flood-color": `rgb(${String(value >>> 24)},${String((value >>> 16) & 255)},${String((value >>> 8) & 255)})`,
-			"flood-opacity": String(Math.round(((value & 255) / 255) * 1000) / 1000),
-			result: "ic"
-		})
-		primitive(document, filter, "feComposite", { in: "ic", in2: "ii", operator: "in", result: "is" })
-		primitive(document, filter, "feComposite", { in: "is", in2: "SourceAlpha", operator: "in", result: "it" })
-
-		const merge = primitive(document, filter, "feMerge", { result: "inner" })
-
-		primitive(document, merge, "feMergeNode", { in: current })
-		primitive(document, merge, "feMergeNode", { in: "it" })
-		current = "inner"
-	}
-
-	if (soft !== undefined) {
-		const radius = finite(soft.radius)
-
-		primitive(document, filter, "feMorphology", { in: "SourceAlpha", operator: "erode", radius: String(radius / 2), result: "se" })
-		primitive(document, filter, "feGaussianBlur", { in: "se", stdDeviation: String(radius / 4), result: "sb" })
-		primitive(document, filter, "feComposite", { in: current, in2: "sb", operator: "in", result: "soft" })
-	}
+	if (inner !== undefined) current = innerShadowFilter(filter, current, inner)
+	if (soft !== undefined) softEdgeFilter(filter, current, soft)
 
 	return svg
 }

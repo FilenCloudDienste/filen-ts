@@ -2,8 +2,8 @@ import type { SheetCommand, SheetId, SheetRange, SheetRefusal } from "../../shee
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import type { SheetStore } from "../../xlsx/model/store"
 import { decodeUtf8 } from "../../xml/index"
-import { relationshipsPartName } from "../../opc/partNames"
 import { odsChartsRefusal } from "../charts/write"
+import { odsDrawingsRefusal } from "../drawings/write"
 import { openFormula } from "../formula/toOf"
 import { odsSource, type OdsSource } from "../source"
 import { movedText, namedBoxes, shifterOf, type OdsUnheld, type Shifter } from "../unheld"
@@ -17,7 +17,8 @@ import { filterRange, FilterRefused } from "./filters"
 import { NameRefused, namesPlan, scopeSheetName } from "./names"
 import { OdfNs } from "../../odf/namespaces"
 import { partMark, sheetMark, workbookMark } from "../../xlsx/model/changes"
-import type { XlsxDefinedName, XlsxProtectionHash } from "../../xlsx/model/types"
+import { RowFlag, rowRunAt, type XlsxDefinedName, type XlsxProtectionHash } from "../../xlsx/model/types"
+import { rowState } from "../../xlsx/edit/history"
 
 // Whether the OpenDocument writer can hold what an edit just did, asked once the edit ran (and undone at once when
 // it cannot): what it changed is among what the writer writes, and each cell it touched has a formula OpenFormula
@@ -35,8 +36,15 @@ const SECTIONS: ReadonlySet<string> = new Set([
 	"sheetProtection",
 	"dataValidations",
 	"autoFilter",
+	// Only its outline depth changes, which the row and column groups written imply.
+	"sheetFormatPr",
+	// A drawing added to a sheet: written as its table:shapes (drawings/write.ts).
+	"drawing",
 	// Written as the source's calcext:conditional-formats moved with the cells (conditions.ts).
-	"conditionalFormatting"
+	"conditionalFormatting",
+	// The Excel 2010 halves of data bars, written as their calcext:data-bar attributes; anything else it holds is
+	// refused (conditions.ts).
+	"extLst"
 ])
 // Workbook sections (defined names: print areas, checked below).
 const WORKBOOK_SECTIONS: ReadonlySet<string> = new Set(["sheets", "bookViews", "workbookProtection", "definedNames"])
@@ -46,6 +54,9 @@ const PRINT_AREA = "_XLNM.PRINT_AREA"
 const OWN_NAMES: ReadonlySet<string> = new Set([PRINT_AREA, "_XLNM._FILTERDATABASE"])
 // Parts written through what they hold (a sheet's notes), and sheets' own parts added or taken away with them.
 const PARTS = /^xl\/(?:comments\d*\.xml|drawings\/vmlDrawing\d*\.vml|worksheets\/(?:_rels\/)?sheet\d+\.xml(?:\.rels)?)$/
+// Drawings, their pictures and charts: written as table:shapes, pictures and chart objects (charts/write.ts,
+// drawings/write.ts), which refuse what they cannot write.
+const DRAWING_PARTS = /^xl\/(?:drawings\/(?:_rels\/)?drawing\d+\.xml(?:\.rels)?|media\/[^/]+|charts\/(?:_rels\/)?chart\d+\.xml(?:\.rels)?)$/
 
 // What each document's checks found already, by what they checked: whether each formula text OpenFormula can say,
 // and each format's verdict. The style writer only plans (its markup is never written) and is replaced once it holds
@@ -69,6 +80,35 @@ function unsupported(detail: string): SheetRefusal {
 	return { reason: "unsupported", detail }
 }
 
+// A table's header rows (its print titles, which an edit keeps where they are) in row groups written again: the rows
+// of one outline level, as table:table-header-rows holds rows alone (ODF 1.3 schema) and so sits inside one level's
+// groups.
+function headerRowsRefusal(document: XlsxDocument, source: OdsSource): SheetRefusal | null {
+	for (const table of source.tables) {
+		const model = document.model(table.id)
+
+		if (model === null || model.rowGroupsEdited !== true) continue
+
+		const titles = document.workbook.definedNames.find(
+			name => name.sheet === table.id && name.name.toUpperCase() === "_XLNM.PRINT_TITLES"
+		)
+		const rows = titles === undefined ? null : /!\$(\d+):\$(\d+)(?:,|$)/.exec(titles.formula)
+
+		if (rows === null) continue
+
+		const store = model.store as SheetStore
+		const level = (row: number): number =>
+			((rowRunAt(model.rowRuns, row)?.flags ?? rowState(store, row).flags) & RowFlag.OUTLINE_MASK) >> RowFlag.OUTLINE_SHIFT
+		const first = Number(rows[1]) - 1
+		const last = Number(rows[2]) - 1
+		const expected = level(first)
+
+		for (let row = first + 1; row <= last; row++) if (level(row) !== expected) return unsupported("headerRowsOutline")
+	}
+
+	return null
+}
+
 export function odsEditRefusal(
 	document: XlsxDocument,
 	touched: ReadonlyMap<SheetId, readonly SheetRange[]>,
@@ -82,11 +122,7 @@ export function odsEditRefusal(
 	// What this edit marked (an edit refused before and undone leaves its marks in the cumulative log: they are not
 	// this edit's); every mark since open where no journal was begun.
 	const journal = changes.endJournal?.() ?? null
-	// Charts and their drawings: written through the chart objects and table:shapes (charts/write.ts).
-	const charts = new Set(
-		source.charts.flatMap(chart => [chart.part, chart.drawing, relationshipsPartName(chart.part), relationshipsPartName(chart.drawing)])
-	)
-	const part = (name: string): SheetRefusal | null => (PARTS.test(name) || charts.has(name) ? null : unsupported(name))
+	const part = (name: string): SheetRefusal | null => (PARTS.test(name) || DRAWING_PARTS.test(name) ? null : unsupported(name))
 
 	if (journal === null) {
 		for (const [, sheet] of changes.sheets) for (const name of sheet.sections.keys()) if (!SECTIONS.has(name)) return unsupported(name)
@@ -102,6 +138,13 @@ export function odsEditRefusal(
 		}
 	}
 
+	// A copy is written from the model and its drawing: an object the drawing leaves out would not be in it.
+	if (command?.type === "sheet.duplicate") {
+		const table = source.tables.find(candidate => candidate.id === command.sheet)
+
+		if (table !== undefined && source.drawings.undrawn.has(table.index)) return unsupported("undrawnObjects")
+	}
+
 	// Built once for both checks, which only read it.
 	const shifter = shifterOf(document.workbook, source.tables)
 	const kept = unheldRefusal(document, source, shifter, touched, command)
@@ -112,9 +155,19 @@ export function odsEditRefusal(
 
 	if (conditions !== null) return conditions
 
+	if (command === undefined || (command.type === "axis.outline" && command.axis === "rows")) {
+		const headerRows = headerRowsRefusal(document, source)
+
+		if (headerRows !== null) return headerRows
+	}
+
 	const chart = odsChartsRefusal(document)
 
 	if (chart !== null) return { reason: "chartUnsupported", detail: chart }
+
+	const drawing = odsDrawingsRefusal(document)
+
+	if (drawing !== null) return unsupported(drawing)
 
 	// The checks below run for what this edit marked (each mark since open where no journal was begun). Validations,
 	// filters and print areas also read sheet names: a sheet renamed, moved, added or deleted runs them all again.
@@ -262,7 +315,7 @@ export function odsEditRefusal(
 
 // Edits that move cells within a sheet, cells and all (a formula the model holds only the result of would land
 // elsewhere as that result).
-const MOVING: ReadonlySet<string> = new Set(["sort.apply", "clipboard.paste", "clipboard.pasteHtml", "fill.copy"])
+const MOVING: ReadonlySet<string> = new Set(["sort.apply", "data.removeDuplicates", "clipboard.paste", "clipboard.pasteHtml", "fill.copy"])
 
 // The session's latest copy as it was before the edit under way ran (a paste moves a cut's to where it went).
 const clips = new WeakMap<
@@ -311,15 +364,21 @@ function unheldRefusal(
 	if (type === "sheet.duplicate") {
 		const table = source.tables.find(candidate => candidate.id === command?.sheet)
 
-		// The copy is written from the model: what it does not carry would not be in it.
+		// The copy is written from the model: what it does not carry would not be in it. Past the collector's bounds
+		// which table holds what is not known.
+		if (unheld.opaque !== null) return { reason: "unsupported", detail: unheld.opaque }
 		if (table !== undefined && (unheld.rows.has(table.name) || unheld.pinned.has(table.name))) return keptReferences
 	}
 
 	// A paste of the session's own copy: from where it was copied (the paste handler takes it so, ownClip). A values
-	// paste writes results and moves nothing.
+	// paste writes results and moves nothing; Paste Special moves nothing either, its entries pasted from the copy.
 	const clip = clips.get(document) ?? null
+	const special = command?.type === "clipboard.paste" ? command.special : undefined
 	const pasted =
-		((command?.type === "clipboard.paste" && command.values !== true) || command?.type === "clipboard.pasteHtml") &&
+		((command?.type === "clipboard.paste" &&
+			command.values !== true &&
+			(special === undefined || special.paste === "all" || special.paste === "formulas")) ||
+			command?.type === "clipboard.pasteHtml") &&
 		clip !== null &&
 		command.clip === clip.id &&
 		lineEnds(command.text) === lineEnds(clip.tsv)
@@ -349,7 +408,7 @@ function unheldRefusal(
 		}
 
 		// A cut moves its cells: what names them outside the model would name where they were.
-		if (pasted.cut) {
+		if (pasted.cut && special === undefined) {
 			for (const item of unheld.items) {
 				const boxes = namedBoxes(item, shifter)
 
@@ -438,8 +497,12 @@ function conditionsVerdict(
 ): SheetRefusal | null {
 	const marked =
 		journal === null
-			? [...document.workbook.changes.sheets.values()].some(sheet => sheet.sections.has("conditionalFormatting"))
-			: [...journal].some(mark => mark.startsWith("s\u0000") && mark.endsWith("\u0000conditionalFormatting"))
+			? [...document.workbook.changes.sheets.values()].some(
+					sheet => sheet.sections.has("conditionalFormatting") || sheet.sections.has("extLst")
+				)
+			: [...journal].some(
+					mark => mark.startsWith("s\u0000") && (mark.endsWith("\u0000conditionalFormatting") || mark.endsWith("\u0000extLst"))
+				)
 	const state = [...shifter.moves.values()].flatMap(move => (move === null ? [null] : [move.name, move.rows, move.cols]))
 	const last = conditionVerdicts.get(document)
 

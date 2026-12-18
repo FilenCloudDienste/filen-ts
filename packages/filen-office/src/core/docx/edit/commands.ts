@@ -10,10 +10,12 @@ import { FIELD_COMMANDS, parseFieldCommand, type FieldCommand } from "./commands
 import { FORM_COMMANDS, parseFormCommand, type FormCommand } from "./commands/forms"
 import { FORMATTING_COMMANDS, parseFormattingCommand, type FormattingCommand } from "./commands/formatting"
 import { INSERT_COMMANDS, parseInsertCommand, type InsertCommand } from "./commands/insert"
+import { LIST_COMMANDS, parseListCommand, type ListCommand } from "./commands/lists"
 import { MATH_COMMANDS, parseMathCommand, type MathCommand } from "./commands/math"
 import { NOTE_COMMANDS, parseNoteCommand, type NoteCommand } from "./commands/notes"
 import { REVIEW_COMMANDS, parseReviewCommand, type ReviewCommand } from "./commands/review"
 import { SECTION_COMMANDS, parseSectionCommand, type SectionCommand } from "./commands/sections"
+import { STYLE_COMMANDS, parseStyleCommand, type StyleCommand } from "./commands/styles"
 import { TABLE_COMMANDS, parseTableCommand, type TableCommand } from "./commands/tables"
 import { VIEW_COMMANDS, parseViewCommand, type ViewCommand } from "./commands/view"
 
@@ -37,6 +39,8 @@ export {
 
 export type DocxEditorCommand =
 	| BaseCommand
+	| ListCommand
+	| StyleCommand
 	| FormattingCommand
 	| InsertCommand
 	| CommentCommand
@@ -60,6 +64,8 @@ export type DocxEditorCommandInfo = DocxCommandInfo<DocxEditorCommandType>
 // The commands by feature: an app labels and places each feature's commands.
 export const DOCX_COMMAND_FEATURES = {
 	base: BASE_COMMANDS,
+	lists: LIST_COMMANDS,
+	styles: STYLE_COMMANDS,
 	formatting: FORMATTING_COMMANDS,
 	insert: INSERT_COMMANDS,
 	comments: COMMENT_COMMANDS,
@@ -89,6 +95,8 @@ function register<C extends DocxEditorCommand>(infos: readonly DocxCommandInfo<C
 }
 
 register(BASE_COMMANDS, parseBaseCommand)
+register(LIST_COMMANDS, parseListCommand)
+register(STYLE_COMMANDS, parseStyleCommand)
 register(FORMATTING_COMMANDS, parseFormattingCommand)
 register(INSERT_COMMANDS, parseInsertCommand)
 register(COMMENT_COMMANDS, parseCommentCommand)

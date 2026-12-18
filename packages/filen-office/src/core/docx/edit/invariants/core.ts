@@ -493,6 +493,7 @@ const PROTECTED_ATTRS = new Set([
 	"revision",
 	// What feature commands set (see markCommand).
 	"sectionChanges",
+	"styleChanges",
 	"props",
 	"state",
 	"overrides",
@@ -519,8 +520,8 @@ const BYTES_ONLY = new Set([
 ])
 
 // A byte-only atom the editor made (src -1) that carries what the writer needs to write it new: a comment
-// range, bookmark, comment or note reference with its id, a note's number mark, a picture with its media, an
-// equation with its OMML. Anything else new of these kinds has nothing to be written from.
+// range, bookmark, comment or note reference with its id, a note's number mark, a picture with its media, a shape
+// with its geometry, a chart with its parts, an equation with its OMML. Anything else new of these kinds has nothing to be written from.
 export function writableNew(node: Node): boolean {
 	const attrs = node.attrs
 
@@ -536,8 +537,36 @@ export function writableNew(node: Node): boolean {
 		case nodes.comment_ref:
 		case nodes.note_ref:
 			return attrs["id"] !== null
-		case nodes.drawing:
-			return typeof (attrs["overrides"] as { media?: unknown } | null)?.media === "number"
+		case nodes.drawing: {
+			const overrides = attrs["overrides"] as {
+				media?: unknown
+				shape?: unknown
+				chart?: unknown
+				workbook?: unknown
+				docPr?: unknown
+				diagram?: unknown
+				diagramData?: unknown
+				diagramLayout?: unknown
+				diagramStyle?: unknown
+				diagramColors?: unknown
+				diagramDrawing?: unknown
+				group?: unknown
+			} | null
+
+			return (
+				typeof overrides?.media === "number" ||
+				(typeof overrides?.docPr === "number" &&
+					(typeof overrides.shape === "string" ||
+						Array.isArray(overrides.group) ||
+						(typeof overrides.chart === "number" && typeof overrides.workbook === "number") ||
+						(typeof overrides.diagram === "string" &&
+							typeof overrides.diagramData === "number" &&
+							typeof overrides.diagramLayout === "number" &&
+							typeof overrides.diagramStyle === "number" &&
+							typeof overrides.diagramColors === "number" &&
+							typeof overrides.diagramDrawing === "number")))
+			)
+		}
 		case nodes.math:
 			return attrs["omml"] !== null
 		// The number mark of a note the editor made (w:footnoteRef / w:endnoteRef).
@@ -589,6 +618,9 @@ function freshMarks(marks: readonly Mark[], fits?: (base: number) => boolean, co
 export interface SourceCopies {
 	// The `state` of a new copy of legacy form field `node` (its w:ffData), or undefined for other fields.
 	readonly field: (node: Node, part: number | undefined) => unknown
+	// The XML of a new copy of math node `node` of part `part` going into part `target`, or undefined when none can
+	// be made.
+	readonly equation: (node: Node, part: number | undefined, target: number | undefined) => string | undefined
 	// The overrides standing for the properties of row or cell `node` of part `part` in a copy of another part,
 	// and a cell's width in twips (its `colwidth`).
 	readonly props: (node: Node, part: number) => Readonly<Record<string, unknown>> | undefined
@@ -659,6 +691,18 @@ function freshNode(node: Node, keep?: KeptMarkers): Node | null {
 				return held.renew === true ? type.create({ ...node.attrs, src: NO_SOURCE }, null, freshMarks(node.marks, held.fits)) : node
 
 			for (const marker of survivors) if (held.keys.has(markerKey(marker))) held.orphans.push(marker)
+		}
+
+		// An equation is copied as new XML where it can be.
+		if (type === nodes.math && keep?.copies !== undefined) {
+			const omml = keep.copies.equation(node, sourcePart(node, keep), keep.target)
+
+			if (omml !== undefined)
+				return type.create(
+					{ src: NO_SOURCE, display: node.attrs["display"] === true, markers: NO_MARKERS, omml },
+					null,
+					freshMarks(node.marks, keep.fits, controlCopy(keep))
+				)
 		}
 
 		// A locked paragraph comes back as its text; other byte-only content is left out.
@@ -858,6 +902,29 @@ function modelledOn(node: Node, keep: KeptMarkers | undefined): readonly Mark[] 
 	if (from === NO_SOURCE && Object.keys(rest).length === 0) return freshMarks(node.marks)
 
 	return type.create({ value: from === NO_SOURCE ? rest : { ...rest, from } }).addToSet(freshMarks(node.marks))
+}
+
+// A new chart, SmartArt graphic, shape or group: what only the body, headers and footers hold.
+function placedDrawing(node: Node): boolean {
+	if (node.type !== nodes.drawing) return false
+
+	const overrides = node.attrs["overrides"] as { shape?: unknown; chart?: unknown; diagram?: unknown; group?: unknown } | null
+
+	return (
+		typeof overrides?.shape === "string" ||
+		typeof overrides?.chart === "number" ||
+		typeof overrides?.diagram === "string" ||
+		Array.isArray(overrides?.group)
+	)
+}
+
+// A new group holding drawings of another story part than `part` (their markup is that part's).
+function foreignGroup(node: Node, part: number | undefined): boolean {
+	if (node.type !== nodes.drawing || part === undefined) return false
+
+	const own = (node.attrs["overrides"] as { part?: unknown } | null)?.part
+
+	return typeof own === "number" && own !== part
 }
 
 // Content pasted or dropped into a story carries no source identity: blocks and fields become new
@@ -2237,6 +2304,9 @@ export interface InvariantOptions {
 	// pasted keeps its note): elsewhere they are left out, as Word leaves them out of headers, footers, notes and
 	// comments.
 	readonly notes?: boolean
+	// false: new charts and shapes are left out (Word places them in the body, headers and footers only, never in a
+	// text box, comment or note).
+	readonly drawings?: boolean
 }
 
 const COMMENT_ANCHOR_KEY = /^m(?:commentRangeStart|commentRangeEnd|commentReference):(.*)$/s
@@ -2602,7 +2672,12 @@ export function repairTransaction(
 			}
 
 			// Content that exists only as source bytes cannot be new: nothing could write it.
-			if (BYTES_ONLY.has(node.type.name) && node.attrs["src"] === NO_SOURCE && node.type !== nodes.proof_err && !writableNew(node))
+			if (
+				BYTES_ONLY.has(node.type.name) &&
+				node.attrs["src"] === NO_SOURCE &&
+				node.type !== nodes.proof_err &&
+				(!writableNew(node) || (options.drawings === false && placedDrawing(node)) || foreignGroup(node, options.part))
+			)
 				orphans.push({ pos, node })
 
 			if (inlineLevel(node) === "paragraph") {

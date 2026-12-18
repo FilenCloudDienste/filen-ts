@@ -1,4 +1,4 @@
-import type { Mark } from "prosemirror-model"
+import type { Mark, Slice } from "prosemirror-model"
 import { Plugin, type EditorState, type Transaction } from "prosemirror-state"
 import type { DirectEditorProps, EditorView } from "prosemirror-view"
 import type { DocxEditorSession } from "../../../core/docx/edit/index"
@@ -8,11 +8,16 @@ import { deletesBreakAtCaret } from "../../../core/docx/stories/sections"
 import {
 	clipboardParser,
 	clipboardSerializer,
+	copiedParagraphs,
+	PasteContext,
+	pasteTransaction,
 	plainSlice,
+	unwrapped,
 	safeClipboardHtml,
 	shownSlice,
 	writeClipboardEvent,
-	type CutMemory
+	type ClipboardMemory,
+	type PastedContent
 } from "./clipboard"
 import {
 	autoLinked,
@@ -33,8 +38,8 @@ import { compositionFrom, deletesBreakBefore, readComposition, sessionTransactio
 
 export interface StoryInputHost {
 	readonly editor: PagedEditor
-	// The last cut of the editor's views.
-	readonly cut: CutMemory
+	// The last copy or cut of the editor's views.
+	readonly clipboard: ClipboardMemory
 	// The session the view edits (the paged editor's: the story being edited).
 	session(): DocxEditorSession
 	view(): EditorView
@@ -85,6 +90,11 @@ export class StoryInput {
 	// What text composed over a selection takes (selectionFormatting), until the composition ends.
 	private composeFormatting: readonly Mark[] | undefined = undefined
 	private dispatching = false
+	// Shift is down and the last key pressed is not Insert: a paste now is a paste as plain text (Ctrl+Shift+V),
+	// as ProseMirror tells it (Shift+Insert pastes as usual).
+	private plainPaste = false
+	// The paste of HTML being read (from transformPastedHTML to transformPasted).
+	private pasting: PasteContext | undefined = undefined
 
 	constructor(host: StoryInputHost) {
 		this.host = host
@@ -95,15 +105,64 @@ export class StoryInput {
 		return this.dispatching
 	}
 
-	// The view's clipboard: the editor's serializers and parsers, a paste of the last cut taken as it was.
+	// The view's clipboard: the editor's serializers and parsers (HTML read with what the document allows at the
+	// selection: tables, lists, headings, links, formatting), a paste of the last copy or cut taken whole; a copy
+	// written without the open nodes that hold all of it (unwrapped).
 	clipboardProps(text: () => string): Partial<DirectEditorProps> {
 		return {
-			clipboardSerializer: clipboardSerializer(),
-			clipboardParser: clipboardParser(),
-			transformPastedHTML: safeClipboardHtml,
+			transformCopied: slice => unwrapped(slice),
+			clipboardSerializer: clipboardSerializer(copiedParagraphs(() => this.host.session())),
+			clipboardParser: clipboardParser(() => this.pasting),
+			transformPastedHTML: html => {
+				const pasting = new PasteContext(this.host.session())
+
+				this.pasting = pasting
+
+				return safeClipboardHtml(html, pasting.rich)
+			},
+			transformPasted: slice => {
+				const pasting = this.pasting
+
+				this.pasting = undefined
+
+				return pasting === undefined ? slice : pasting.linked(slice)
+			},
 			clipboardTextSerializer: text,
 			clipboardTextParser: (pasted, $context) => plainSlice(pasted, $context),
-			handlePaste: (_view, event) => this.pasteCut(event.clipboardData?.getData("text/plain"))
+			handlePaste: (view, event, slice) => {
+				const data = event.clipboardData
+
+				// A paste as plain text is the text alone, never the last copy whole.
+				if (
+					data !== null &&
+					!this.plainPaste &&
+					this.pasteCopied({ html: data.getData("text/html"), text: data.getData("text/plain") })
+				)
+					return true
+
+				return this.pasteSlice(view, slice)
+			}
+		}
+	}
+
+	// Pastes a parsed slice as pasteTransaction makes it; false when ProseMirror pastes it as it is. A paste the
+	// session refuses is not tried again as ProseMirror would (the refusal is reported once).
+	private pasteSlice(view: EditorView, slice: Slice): boolean {
+		const tr = pasteTransaction(view.state.tr, slice)
+
+		if (tr === null) return false
+
+		view.dispatch(tr.scrollIntoView().setMeta("paste", true).setMeta("uiEvent", "paste"))
+
+		return true
+	}
+
+	// A key event of the view (keydown, keyup), before anything else takes it: what a paste then is.
+	keyEvent(event: KeyboardEvent): void {
+		if (event.type === "keyup") {
+			if (event.key === "Shift") this.plainPaste = false
+		} else {
+			this.plainPaste = (event.key === "Shift" || event.shiftKey) && event.key !== "Insert"
 		}
 	}
 
@@ -217,14 +276,24 @@ export class StoryInput {
 		this.host.afterComposition?.()
 	}
 
-	// The selection as a copy writes it (the same HTML and text as a copy event), or undefined when it is empty.
+	// The selection as a copy writes it (the same HTML and text as a copy event), or undefined when it is empty;
+	// remembered as the last copy (pasted back while the clipboard holds it, it goes in whole).
 	clipboardContent(): { readonly html: string; readonly text: string } | undefined {
+		return this.serialized(true)
+	}
+
+	// The selection as a copy writes it, without remembering it (a drag); `remember`: as the last copy.
+	serialized(remember = false): { readonly html: string; readonly text: string } | undefined {
 		const host = this.host
-		const state = host.session().state
+		const session = host.session()
+		const state = session.state
 
 		if (state.selection.empty) return undefined
 
-		const { dom, text } = host.view().serializeForClipboard(shownSlice(state.selection.content(), host.editor.view))
+		const slice = shownSlice(state.selection.content(), host.editor.view)
+		const { dom, text } = host.view().serializeForClipboard(slice)
+
+		if (remember) host.clipboard.remember(session, slice, text, dom)
 
 		return { html: dom.innerHTML, text }
 	}
@@ -236,12 +305,10 @@ export class StoryInput {
 
 		if (!writeClipboardEvent(event, content) || content === undefined) return false
 
-		host.cut.forget()
-
 		if (cut && !host.readOnly()) {
 			const session = host.session()
 
-			host.cut.remember(session, () => content.text)
+			host.clipboard.cutting(session, () => content.text)
 			this.apply(session.state.tr.deleteSelection().scrollIntoView().setMeta("uiEvent", "cut"))
 		}
 
@@ -255,33 +322,35 @@ export class StoryInput {
 
 		if (host.readOnly() || session.state.selection.empty) return false
 
-		host.cut.remember(session, slice => host.view().serializeForClipboard(slice).text)
+		host.clipboard.cutting(session, slice => host.view().serializeForClipboard(slice).text)
 
 		return this.run(session.state.tr.deleteSelection())
 	}
 
-	// Pastes what an app read from the system clipboard, through the same parsers as a paste event: HTML
-	// keeps paragraphs and basic formatting only (parsed in an inert document; nothing it references loads),
-	// text is taken as typed. False when read-only or there is nothing to paste.
-	paste(content: { readonly html?: string; readonly text?: string }): boolean {
+	// Pastes what an app read from the system clipboard, through the same parsers as a paste event: the last
+	// copy or cut whole while the clipboard holds it, other HTML with its structure and formatting (parsed in an
+	// inert document; nothing it references loads), text as typed (and the text alone with `textOnly`).
+	// False when read-only or there is nothing to paste.
+	paste(content: PastedContent): boolean {
 		if (this.host.readOnly()) return false
-		if (this.pasteCut(content.text)) return true
 
 		const view = this.host.view()
 
+		if (content.textOnly === true) return content.text !== undefined && content.text.length > 0 && view.pasteText(content.text)
+		if (this.pasteCopied(content)) return true
 		if (content.html !== undefined && content.html.length > 0) return view.pasteHTML(content.html)
 		if (content.text !== undefined && content.text.length > 0) return view.pasteText(content.text)
 
 		return false
 	}
 
-	// Pastes the last cut as it was (CutMemory.take); false for anything else.
-	pasteCut(text: string | undefined): boolean {
+	// Pastes the last copy or cut whole (ClipboardMemory.take); false for anything else.
+	pasteCopied(content: PastedContent): boolean {
 		const host = this.host
 
 		if (host.readOnly()) return false
 
-		const tr = host.cut.take(host.editor, host.session(), text)
+		const tr = host.clipboard.take(host.editor, host.session(), content)
 
 		return tr === undefined ? false : this.run(tr)
 	}

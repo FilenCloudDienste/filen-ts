@@ -17,6 +17,7 @@ import {
 	setLayoutOps,
 	toggleHiddenOp,
 	type DeckOp,
+	type MasterPlaceholderKind,
 	type PresentationRefusal,
 	type Section,
 	type SlideRef
@@ -81,8 +82,9 @@ export interface PresentationEditor {
 	go: (index: number) => void
 	extend: (index: number, mode: "range" | "toggle") => void
 	selectAll: () => void
-	// One op through the session; a refusal is told (a toast) before the answer resolves.
-	command: (op: DeckOp) => Promise<CommandResult>
+	// One op through the session; a refusal is told (a toast) before the answer resolves, a "locked" one by `locked`
+	// when given (what the command's own refusal means).
+	command: (op: DeckOp, locked?: PreviewKey) => Promise<CommandResult>
 	// Runs ops in order (each its own step); `select`: the slide shown once they applied. False when one was refused.
 	run: (ops: DeckOp | readonly DeckOp[], select?: number) => Promise<boolean>
 	undo: () => void
@@ -130,6 +132,28 @@ export interface PresentationEditorView {
 	readonly openFind: (replace: boolean) => void
 	// The slide's zoom (View ▸ Zoom, the status bar, Ctrl+Plus and Ctrl+Minus).
 	readonly zoom: PresentationZoomView
+	// The Slide Master view (View ▸ Slide Master).
+	readonly master: PresentationMasterView
+}
+
+// The Slide Master view: the masters and layouts in the rail, one of them on the canvas, and its commands (the Slide
+// Master tab's).
+export interface PresentationMasterView {
+	// The layout or master shown; undefined outside the view.
+	readonly ref: SlideRef | undefined
+	// The deck can show it (a PowerPoint deck: an OpenDocument presentation makes its layouts from page layouts).
+	readonly available: boolean
+	readonly open: () => void
+	readonly close: () => void
+	readonly show: (ref: SlideRef) => void
+	readonly insertLayout: () => void
+	readonly duplicateLayout: () => void
+	readonly deleteLayout: () => void
+	// Opens the rename dialog for the layout or master shown.
+	readonly askRename: () => void
+	readonly insertPlaceholder: (kind: MasterPlaceholderKind) => void
+	readonly toggleTitle: () => void
+	readonly toggleFooters: () => void
 }
 
 export interface PresentationZoomView {
@@ -393,7 +417,7 @@ export function usePresentationSession({
 	}
 
 	// One op through the session; a refusal is told before the answer resolves.
-	const command = async (op: DeckOp): Promise<CommandResult> => {
+	const command = async (op: DeckOp, locked?: PreviewKey): Promise<CommandResult> => {
 		if (session === undefined || !editable) {
 			return { ok: false, refusal: "viewOnly" }
 		}
@@ -410,7 +434,7 @@ export function usePresentationSession({
 			logRefusalDetail("a command", result)
 
 			if (refusalToTell(result.refusal)) {
-				toast.error(t(refusalKey(result.refusal)))
+				toast.error(t(result.refusal === "locked" && locked !== undefined ? locked : refusalKey(result.refusal)))
 			}
 		}
 

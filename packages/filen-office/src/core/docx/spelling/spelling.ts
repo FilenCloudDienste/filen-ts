@@ -4,8 +4,9 @@ import type { EditorState, Transaction } from "prosemirror-state"
 import type { Mapping } from "prosemirror-transform"
 import type { DocxEditorSession } from "../edit/session"
 import { docxSchema } from "../edit/schema"
-import type { SpellingChecker, SpellingIssue, SpellingMark, SpellingSuggestOptions } from "./checker"
-import { ParagraphScanner, inWordStyle, spellingQuery } from "./scan"
+import type { SpellingChecker, SpellingIssue, SpellingMark, SpellingSuggestOptions } from "../../spelling/checker"
+import { type SpellingTimers, defaultTimers, inWordStyle, spellingQuery } from "../../spelling/words"
+import { ParagraphScanner } from "./scan"
 
 // Spelling of one editing session, headless: the issues of the document (misspelled and repeated words)
 // as ranges for a view to mark, kept in step with every edit, and the actions on them (suggestions,
@@ -30,11 +31,6 @@ export interface DocxSpellingOptions {
 	readonly timers?: SpellingTimers
 }
 
-export interface SpellingTimers {
-	set(callback: () => void, ms: number): unknown
-	clear(handle: unknown): void
-}
-
 const DELAY_MS = 300
 const BUDGET_MS = 8
 // Marks kept per document (in document order). A text in the wrong language would otherwise be marked
@@ -50,18 +46,6 @@ function defaultNow(): () => number {
 	const now: unknown = typeof performance === "object" && performance !== null ? Reflect.get(performance, "now") : undefined
 
 	return typeof now === "function" ? () => (now as () => number).call(performance) : Date.now
-}
-
-function defaultTimers(): SpellingTimers {
-	const set: unknown = Reflect.get(globalThis, "setTimeout")
-	const clear: unknown = Reflect.get(globalThis, "clearTimeout")
-
-	if (typeof set !== "function" || typeof clear !== "function") throw new Error("No timers: pass DocxSpellingOptions.timers")
-
-	return {
-		set: (callback, ms) => (set as (callback: () => void, ms: number) => unknown)(callback, ms),
-		clear: handle => (clear as (handle: unknown) => void)(handle)
-	}
 }
 
 // Ranges ([from, to) pairs, ascending, apart) moved through an edit; those it emptied go.
@@ -208,7 +192,7 @@ export class DocxSpelling {
 		this.delay = options.delayMs ?? DELAY_MS
 		this.budget = options.budgetMs ?? BUDGET_MS
 		this.now = options.now ?? defaultNow()
-		this.timers = options.timers ?? defaultTimers()
+		this.timers = options.timers ?? defaultTimers("DocxSpellingOptions.timers")
 		this.scanner = new ParagraphScanner(session.context, session.story.part, checker, {
 			defaultLanguage: options.defaultLanguage,
 			ignoreUppercase: options.ignoreUppercase ?? true,

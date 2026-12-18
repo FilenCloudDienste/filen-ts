@@ -31,9 +31,13 @@ import { relsName, STORY } from "./shared"
 //   would not update) written as their results; bookmark names as field instructions can name them;
 // - comment marks inside a comment's own text moved out (a comment holds no comment of its own);
 // - each header, footer, notes and comments part with the relationships it names (the translator records them all on
-//   the main document part).
+//   the main document part);
+// - StarView metafile pictures (an ODF object's replacement image, or a picture the source holds as one) left empty
+//   (the frame kept) and their parts left out, each reported: Word shows no SVM image; a picture bullet of one is left
+//   out with its levels' w:lvlPicBulletId, so they show their "•" w:lvlText.
 
-const PROPERTY_PARTS = new Set(["word/styles.xml", "word/numbering.xml"])
+const NUMBERING = "word/numbering.xml"
+const PROPERTY_PARTS = new Set(["word/styles.xml", NUMBERING])
 const SETTINGS = "word/settings.xml"
 const DOCUMENT_RELS = "word/_rels/document.xml.rels"
 const REVISIONS = new Set(["ins", "del", "moveFrom", "moveTo"])
@@ -63,6 +67,10 @@ interface Walk {
 	readonly part: string
 	// Relationship ids the part names.
 	readonly named: Set<string>
+	// Relationship ids, among those the part reads, of StarView metafile pictures.
+	readonly svm: ReadonlySet<string>
+	// w:numPicBulletId values of the picture bullets left out (CT_Numbering puts them ahead of the levels naming them).
+	readonly svmBullets: Set<string>
 	readonly state: PackageState
 }
 
@@ -75,6 +83,8 @@ interface PackageState {
 	apartLines: number
 	// Comments (by id) whose reference the comments part held.
 	readonly referenced: Set<string>
+	// Pictures whose StarView metafile was left out.
+	svmPictures: number
 }
 
 // `changes` maps an attribute to its new value, or to undefined to leave it out.
@@ -125,8 +135,25 @@ function rewrite(walk: Walk, node: number): string | undefined {
 	const prefix = document.prefix(node)
 	const changes = new Map<string, string | undefined>()
 
+	if (walk.part === NUMBERING && prefix === "w") {
+		if (local === "numPicBullet" && namesSvm(walk, node)) {
+			walk.svmBullets.add(document.attribute(node, "w:numPicBulletId") ?? "")
+			state.svmPictures++
+
+			return ""
+		}
+
+		if (local === "lvlPicBulletId" && walk.svmBullets.has(document.attribute(node, "w:val") ?? "")) return ""
+	}
+
 	for (const attribute of document.attributes(node)) {
-		if (attribute.name.startsWith("r:")) walk.named.add(attribute.value)
+		if (!attribute.name.startsWith("r:")) continue
+
+		// CT_Blip's r:embed is optional: the picture keeps its frame and draws nothing.
+		if (attribute.name === "r:embed" && prefix === "a" && local === "blip" && walk.svm.has(attribute.value)) {
+			changes.set("r:embed", undefined)
+			state.svmPictures++
+		} else walk.named.add(attribute.value)
 	}
 
 	if (prefix === "w") {
@@ -324,6 +351,19 @@ function rewrite(walk: Walk, node: number): string | undefined {
 	return `${out}</${document.name(node)}>`
 }
 
+// Whether a picture bullet's v:imagedata is a StarView metafile.
+function namesSvm(walk: Walk, node: number): boolean {
+	const { document } = walk
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.prefix(child) === "v" && document.localName(child) === "imagedata") {
+			if (walk.svm.has(document.attribute(child, "r:id") ?? "")) return true
+		} else if (namesSvm(walk, child)) return true
+	}
+
+	return false
+}
+
 // An element's content, rewritten.
 function contentOf(walk: Walk, node: number): string {
 	const { document } = walk
@@ -430,9 +470,14 @@ function bookmarkNames(documents: Iterable<XmlDocument>): Bookmarks {
 interface Relationship {
 	readonly id: string
 	readonly markup: string
+	// The part an internal relationship targets, resolved against its source's folder.
+	readonly part: string | undefined
 }
 
-function relationshipsOf(bytes: Uint8Array | undefined): Relationship[] {
+const SVM_PART = /\.svm$/iu
+
+// `base`: the source part's folder ("word/").
+function relationshipsOf(bytes: Uint8Array | undefined, base = "word/"): Relationship[] {
 	if (bytes === undefined) return []
 
 	const document = parseXml(bytes)
@@ -440,10 +485,82 @@ function relationshipsOf(bytes: Uint8Array | undefined): Relationship[] {
 	const out: Relationship[] = []
 
 	for (let node = document.firstChildElement(root); node >= 0; node = document.nextSiblingElement(node)) {
-		out.push({ id: document.attribute(node, "Id") ?? "", markup: decodeUtf8(document.raw(node)) })
+		const target = document.attribute(node, "Target")
+		const part = target === undefined || document.attribute(node, "TargetMode") === "External" ? undefined : resolvePart(base, target)
+
+		out.push({ id: document.attribute(node, "Id") ?? "", markup: decodeUtf8(document.raw(node)), part })
 	}
 
 	return out
+}
+
+function resolvePart(base: string, target: string): string {
+	const segments = target.startsWith("/") ? [] : base.split("/").filter(segment => segment !== "")
+
+	for (const segment of target.split("/")) {
+		if (segment === "" || segment === ".") continue
+
+		if (segment === "..") segments.pop()
+		else segments.push(segment)
+	}
+
+	return segments.join("/")
+}
+
+function svmIds(relationships: readonly Relationship[]): Set<string> {
+	return new Set(relationships.filter(relationship => relationship.part !== undefined && SVM_PART.test(relationship.part)).map(r => r.id))
+}
+
+// The StarView metafile relationships no part names any longer left out, and the metafile parts no relationship targets.
+function dropSvm(
+	parts: Map<string, Uint8Array>,
+	named: ReadonlyMap<string, ReadonlySet<string>>,
+	relsOf: (name: string) => string,
+	relationshipsByRels: Map<string, Relationship[]>,
+	svmByRels: ReadonlyMap<string, ReadonlySet<string>>
+): void {
+	const dropped = new Set<string>()
+
+	for (const [rels, svm] of svmByRels) {
+		const relationships = relationshipsByRels.get(rels)
+
+		if (svm.size === 0 || relationships === undefined) continue
+
+		const still = new Set<string>()
+
+		for (const [name, ids] of named) if (relsOf(name) === rels) for (const id of ids) if (svm.has(id)) still.add(id)
+
+		const kept = relationships.filter(relationship => {
+			if (!svm.has(relationship.id) || still.has(relationship.id)) return true
+			if (relationship.part !== undefined) dropped.add(relationship.part)
+
+			return false
+		})
+
+		if (kept.length === relationships.length) continue
+
+		relationshipsByRels.set(rels, kept)
+		parts.set(rels, relationshipsMarkup(kept))
+	}
+
+	if (dropped.size === 0) return
+
+	for (const [name, bytes] of parts) {
+		if (!name.endsWith(".rels")) continue
+
+		const base = name.slice(0, name.indexOf("_rels/"))
+
+		for (const relationship of relationshipsByRels.get(name) ?? relationshipsOf(bytes, base))
+			if (relationship.part !== undefined) dropped.delete(relationship.part)
+	}
+
+	for (const part of dropped) parts.delete(part)
+}
+
+function relationshipsMarkup(relationships: readonly Relationship[]): Uint8Array {
+	return encodeUtf8(
+		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relationships.map(relationship => relationship.markup).join("")}</Relationships>`
+	)
 }
 
 const FLOW_WITH_TEXT = /<w:compatSetting w:name="flow-with-text" w:uri="[^"]*" w:val="false"\/>/u
@@ -496,12 +613,36 @@ export function standaloneParts(parts: Map<string, Uint8Array>, lossy: LossyCoun
 		fieldsAsText: 0,
 		commentMarksMoved: 0,
 		apartLines: 0,
-		referenced: new Set()
+		referenced: new Set(),
+		svmPictures: 0
 	}
 	const named = new Map<string, Set<string>>()
+	// Each part's relationships, read once: its own .rels part, else the main part's (the translator records them all
+	// there).
+	const relationshipsByRels = new Map<string, Relationship[]>()
+	const relsOf = (name: string): string => (parts.has(relsName(name)) ? relsName(name) : DOCUMENT_RELS)
+	const relationshipsIn = (rels: string): Relationship[] => {
+		let read = relationshipsByRels.get(rels)
+
+		if (read === undefined) {
+			read = relationshipsOf(parts.get(rels), rels.slice(0, rels.indexOf("_rels/")))
+			relationshipsByRels.set(rels, read)
+		}
+
+		return read
+	}
+	const svmByRels = new Map<string, Set<string>>()
 
 	for (const [name, document] of documents) {
-		const walk: Walk = { document, part: name, named: new Set(), state }
+		const rels = relsOf(name)
+		let svm = svmByRels.get(rels)
+
+		if (svm === undefined) {
+			svm = svmIds(relationshipsIn(rels))
+			svmByRels.set(rels, svm)
+		}
+
+		const walk: Walk = { document, part: name, named: new Set(), svm, svmBullets: new Set(), state }
 		const written = rewritePart(walk)
 
 		if (written !== undefined) parts.set(name, written)
@@ -509,6 +650,9 @@ export function standaloneParts(parts: Map<string, Uint8Array>, lossy: LossyCoun
 		named.set(name, walk.named)
 	}
 
+	if (state.svmPictures > 0) dropSvm(parts, named, relsOf, relationshipsByRels, svmByRels)
+
+	lossy.add("unsupportedImage", state.svmPictures)
 	lossy.add("commentRange", state.commentMarksMoved)
 	lossy.add("fieldAsText", state.fieldsAsText)
 
@@ -534,20 +678,14 @@ export function standaloneParts(parts: Map<string, Uint8Array>, lossy: LossyCoun
 	}
 
 	// Relationships each story part names, from the main part's.
-	const relationships = relationshipsOf(parts.get(DOCUMENT_RELS))
+	const relationships = relationshipsIn(DOCUMENT_RELS)
 
 	for (const [name, ids] of named) {
 		if (name === "word/document.xml" || !STORY.test(name) || ids.size === 0 || parts.has(relsName(name))) continue
 
 		const own = relationships.filter(relationship => ids.has(relationship.id))
 
-		if (own.length > 0)
-			parts.set(
-				relsName(name),
-				encodeUtf8(
-					`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${own.map(relationship => relationship.markup).join("")}</Relationships>`
-				)
-			)
+		if (own.length > 0) parts.set(relsName(name), relationshipsMarkup(own))
 	}
 
 	const settings = parts.get(SETTINGS)

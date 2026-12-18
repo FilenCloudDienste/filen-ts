@@ -284,6 +284,7 @@ describe("form fields from either engine", () => {
 			type: "listbox",
 			field: "toppings",
 			label: "Toppings",
+			tooltip: "",
 			value: "Ham",
 			selected: ["Ham", "Olives"],
 			onState: null,

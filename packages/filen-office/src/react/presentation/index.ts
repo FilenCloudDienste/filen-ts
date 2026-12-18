@@ -39,6 +39,7 @@ export {
 	type PresentationMediaRequest
 } from "./links"
 export { SlideRail, type SlideRailProps } from "./rail/SlideRail"
+export { MasterRail, type MasterRailItem, type MasterRailProps } from "./rail/MasterRail"
 export { NotesPanel, type NotesPanelProps } from "./notes/NotesPanel"
 export { NotesText } from "./notes/NotesText"
 export { paintEditorSlide, paintSlide } from "./paint/slide"
@@ -67,7 +68,14 @@ export {
 export { ShapeEditLayer, HANDLES_LIMIT, type ShapeEditLabels, type ShapeEditLayerProps } from "./edit/overlay"
 export * from "./edit/motionPath/index"
 export { OBJECT_COMMANDS, type ObjectCommand, type ObjectKeyBindings } from "./edit/keyboard"
-export { PresentationTextEditor, type PresentationTextEditorProps, type TextEditorLabels } from "./edit/text/TextEditor"
+export {
+	PresentationTextEditor,
+	type PresentationTextEditorProps,
+	type PresentationTextSpelling,
+	type TextEditorLabels
+} from "./edit/text/TextEditor"
+export { textSpellingMenu, type TextSpellingMenu } from "./edit/text/spelling"
+export { TextSpellingScope } from "../../core/presentation/text/spelling"
 export { TextEditController, COMMIT_IDLE_MS, type TextEditFormat } from "./edit/text/controller"
 export { createTextEditing, formatShapesOp, useTextEditing, type TextEditing } from "./edit/text/editing"
 export { bodyPlainText, replaceBodyText, replaceSlideText, slidePlainRange, slideRangeText, type TextRange } from "./edit/text/replace"

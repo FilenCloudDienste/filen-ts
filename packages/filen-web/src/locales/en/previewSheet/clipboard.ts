@@ -62,5 +62,48 @@ export const previewSheetClipboard = {
 	/** Series dialog — confirm button */
 	previewSheetSeriesFill: "Fill",
 	/** Toast — the Series dialog's stop value is not a number or a date (dates as 2024-12-31) */
-	previewSheetSeriesStopInvalid: "The stop value must be a number or a date like 2024-12-31."
+	previewSheetSeriesStopInvalid: "The stop value must be a number or a date like 2024-12-31.",
+	/** Paste menu, grid menu — opens the Paste Special dialog */
+	previewSheetPasteSpecialMenu: "Paste special…",
+	/** Paste Special dialog — title */
+	previewSheetPasteSpecialTitle: "Paste Special",
+	/** Paste Special dialog — heading of what of the copied cells is pasted */
+	previewSheetPasteSpecialPaste: "Paste",
+	/** Paste Special dialog — pastes everything: contents, formulas and formats */
+	previewSheetPasteSpecialAll: "All",
+	/** Paste Special dialog — pastes contents and formulas, without formats */
+	previewSheetPasteSpecialFormulas: "Formulas",
+	/** Paste Special dialog — pastes values and formulas' results, without formats */
+	previewSheetPasteSpecialValues: "Values",
+	/** Paste Special dialog — pastes formats only, keeping the cells' contents */
+	previewSheetPasteSpecialFormats: "Formats",
+	/** Paste Special dialog — pastes the copied cells' notes and comments only */
+	previewSheetPasteSpecialComments: "Comments and notes",
+	/** Paste Special dialog — pastes the copied cells' data validation rules only */
+	previewSheetPasteSpecialValidation: "Validation",
+	/** Paste Special dialog — gives the columns the copied columns' widths */
+	previewSheetPasteSpecialColumnWidths: "Column widths",
+	/** Paste Special dialog — heading of the arithmetic done with the cells pasted over */
+	previewSheetPasteSpecialOperation: "Operation",
+	/** Paste Special dialog — operation: none, the pasted cells replace the ones there */
+	previewSheetPasteSpecialNone: "None",
+	/** Paste Special dialog — operation: adds the pasted numbers to the cells' numbers */
+	previewSheetPasteSpecialAdd: "Add",
+	/** Paste Special dialog — operation: subtracts the pasted numbers from the cells' numbers */
+	previewSheetPasteSpecialSubtract: "Subtract",
+	/** Paste Special dialog — operation: multiplies the cells' numbers by the pasted numbers */
+	previewSheetPasteSpecialMultiply: "Multiply",
+	/** Paste Special dialog — operation: divides the cells' numbers by the pasted numbers */
+	previewSheetPasteSpecialDivide: "Divide",
+	/** Paste Special dialog — checkbox: blank copied cells leave the cells under them as they are */
+	previewSheetPasteSpecialSkipBlanks: "Skip blanks",
+	/** Paste Special dialog — checkbox: copied rows are pasted as columns and columns as rows */
+	previewSheetPasteSpecialTranspose: "Transpose",
+	/** Paste Special dialog — button: pastes formulas that refer to the copied cells */
+	previewSheetPasteSpecialLink: "Paste link",
+	/** Paste Special dialog — confirm button */
+	previewSheetPasteSpecialConfirm: "OK",
+	/** Toast — Paste Special of formats, comments, validation, column widths or a link, when the clipboard no longer holds cells copied in this spreadsheet */
+	previewSheetPasteSpecialNeedsCopy:
+		"Copy the cells in this spreadsheet again: only cells copied here paste their formats, comments, validation, column widths or links."
 }

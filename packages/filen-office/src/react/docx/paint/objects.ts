@@ -3,6 +3,7 @@ import { encodePng } from "../../../core/metafile/dib"
 import type { DocxObjectData, DocxSessionApi } from "../../../dom/docx/protocol"
 import type { DocxMediaCache } from "../media"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "./drawing"
+import { paintDrawingEffects } from "./effects"
 import { paintMath } from "./math"
 import type { PaintedObject } from "./page"
 
@@ -268,9 +269,10 @@ async function paintDrawingObject(
 		return created !== undefined && holder.holdUrl(created) ? created : undefined
 	})
 
+	const idPrefix = `fod${++drawingCounter}-`
 	const svg = paintDrawing(data.drawing, {
 		document: options.document,
-		idPrefix: `fod${++drawingCounter}-`,
+		idPrefix,
 		shade(image, paint, localScale) {
 			holder.shader.register(object, data.drawing.width, image, paint, localScale)
 		},
@@ -285,6 +287,7 @@ async function paintDrawingObject(
 		}
 	})
 
+	paintDrawingEffects(svg, data.effects, data.drawing.width, data.drawing.height, idPrefix)
 	object.element.appendChild(svg)
 }
 

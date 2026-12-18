@@ -7,6 +7,7 @@ import {
 	type EditAnnotationRevision,
 	type EditFormatColor,
 	type EditFormatItem,
+	type EditFormatTab,
 	type EditFormatToggle,
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
@@ -684,6 +685,15 @@ const ALIGN_KEYS: Readonly<Record<string, ReviewKey>> = {
 	distribute: "previewDocxFormatDistributed"
 }
 
+const TAB_KEYS: Readonly<Record<Exclude<EditFormatTab["alignment"], "clear">, ReviewKey>> = {
+	left: "previewDocxFormatLeft",
+	center: "previewDocxFormatCentered",
+	right: "previewDocxFormatRight",
+	decimal: "previewDocxFormatTabDecimal",
+	bar: "previewDocxFormatTabBar",
+	list: "previewDocxFormatTabList"
+}
+
 const INDENT_KEYS: Readonly<Record<string, ReviewKey>> = {
 	left: "previewDocxFormatIndentLeft",
 	right: "previewDocxFormatIndentRight",
@@ -804,12 +814,31 @@ function itemWords(item: EditFormatItem, t: ReviewTranslate, number: (value: num
 				: t(item.list === "bullet" ? "previewDocxFormatBulleted" : "previewDocxFormatNumbered", { level: item.level })
 		case "borders":
 			return t("previewDocxFormatBorder")
+		case "tabs": {
+			if (item.stops.length === 0) {
+				return t("previewDocxFormatTabStopsStyle")
+			}
+
+			const length = (twips: number): string =>
+				t(unit === "in" ? "previewDocxFormatInches" : "previewDocxFormatCentimetres", { value: number(fromTwips(twips, unit)) })
+			const stops = item.stops.map(stop =>
+				stop.alignment === "clear"
+					? t("previewDocxFormatTabStopCleared", { position: length(stop.position) })
+					: t("previewDocxFormatTabStop", { position: length(stop.position), alignment: t(TAB_KEYS[stop.alignment]) })
+			)
+
+			return t("previewDocxFormatTabStops", { stops: stops.join(" + ") })
+		}
 		case "keepNext":
 			return t(item.on ? "previewDocxFormatKeepNext" : "previewDocxFormatNotKeepNext")
 		case "keepLines":
 			return t(item.on ? "previewDocxFormatKeepLines" : "previewDocxFormatNotKeepLines")
 		case "pageBreakBefore":
 			return t(item.on ? "previewDocxFormatPageBreakBefore" : "previewDocxFormatNoPageBreakBefore")
+		case "widowControl":
+			return t(item.on ? "previewDocxFormatWidowControl" : "previewDocxFormatNoWidowControl")
+		case "contextualSpacing":
+			return t(item.on ? "previewDocxFormatContextualSpacing" : "previewDocxFormatNoContextualSpacing")
 		case "outlineLevel":
 			return item.level === null ? t("previewDocxFormatBodyText") : t("previewDocxFormatLevel", { level: item.level })
 	}

@@ -1,5 +1,6 @@
 import type { SheetRenderStyle } from "../../../core/sheet/protocol"
 import type { GridCanvas } from "./canvas"
+import type { SheetFaces } from "./faces"
 
 // Text in cells: the canvas font of a render style, widths measured once per font and text, and a cell's text laid
 // out into lines of styled fragments (rich runs, wrapping at spaces, hard breaks only when wrapping, as Excel).
@@ -21,15 +22,32 @@ export interface TextFont {
 	readonly px: number
 }
 
-export function textFont(style: SheetRenderStyle, base: SheetRenderStyle, fallback: string, scale: number): TextFont {
+// `faces`: the faces families are drawn in on screen (faces.ts); a face loaded for the family comes first, drawn at
+// its size factor and weight. Without, the family as named (print, whose PDF reads the name).
+export function textFont(
+	style: SheetRenderStyle,
+	base: SheetRenderStyle,
+	fallback: string,
+	scale: number,
+	faces?: SheetFaces | null
+): TextFont {
 	const points = style.size ?? base.size ?? DEFAULT_POINTS
 	const script = style.script !== undefined ? 0.65 : 1
 	const px = Math.max(1, Math.round(points * PX_PER_POINT * scale * script * 100) / 100)
+	const name = style.font ?? base.font
+	const bold = style.bold === true
+	const italic = style.italic === true
+	const face =
+		faces === undefined || faces === null || name === undefined || !SAFE_FAMILY.test(name) ? null : faces.choice(name, bold, italic)
+	const family = fontFamily(name, fallback)
+	const slant = italic ? "italic " : ""
 
-	return {
-		css: `${style.italic === true ? "italic " : ""}${style.bold === true ? "bold " : ""}${String(px)}px ${fontFamily(style.font ?? base.font, fallback)}`,
-		px
-	}
+	if (face === null) return { css: `${slant}${bold ? "bold " : ""}${String(px)}px ${family}`, px }
+
+	const weight = face.weight === 400 ? "" : face.weight === 700 ? "bold " : `${String(face.weight)} `
+	const size = face.scale === 1 ? px : Math.round(px * face.scale * 100) / 100
+
+	return { css: `${slant}${weight}${String(size)}px ${face.family}, ${family}`, px }
 }
 
 const MEASURE_LIMIT = 8192
@@ -40,9 +58,12 @@ export class TextMeasurer {
 	private font = ""
 
 	private readonly canvas: GridCanvas
+	// The faces the text it measures is drawn in (textFont), on screen.
+	readonly faces: SheetFaces | null
 
-	constructor(canvas: GridCanvas) {
+	constructor(canvas: GridCanvas, faces: SheetFaces | null = null) {
 		this.canvas = canvas
+		this.faces = faces
 	}
 
 	width(font: string, text: string): number {
@@ -280,7 +301,7 @@ export function layoutText(
 	}
 
 	for (const { text: part, style } of pieces(text, runs, cell)) {
-		const font = textFont(style, options.base, options.fallback, options.scale)
+		const font = textFont(style, options.base, options.fallback, options.scale, measurer.faces)
 
 		if (!options.wrap) {
 			place(part.replace(/\r?\n|\r/gu, ""), style, font)

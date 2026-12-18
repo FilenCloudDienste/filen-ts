@@ -37,6 +37,7 @@ async function openMenu(chartsheet: boolean): Promise<void> {
 					actions={{
 						copy: () => undefined,
 						paste: () => undefined,
+						pasteSpecial: () => undefined,
 						insertCells: () => undefined,
 						deleteCells: () => undefined,
 						freeze: () => undefined,

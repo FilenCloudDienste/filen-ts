@@ -2,7 +2,7 @@ import { useEffect, type RefObject } from "react"
 import type { TFunction } from "i18next"
 import { toast } from "sonner"
 import { EMU_PER_PX } from "@filen/office/core/drawingml"
-import { deleteSlidesOp, insertTextBoxOp, type ShapeRef } from "@filen/office/core/presentation"
+import { deleteSlidesOp, insertTextBoxOp, type ShapeRef, type SlideRef } from "@filen/office/core/presentation"
 import type { ClipRequest, PresentationSessionApi } from "@filen/office/dom/presentation"
 import { selectedShapes, shapeOf, slideShapes, type ShapeSelection } from "@filen/office/react/presentation"
 import { isTextField } from "@/features/presentation/components/deckChrome.logic"
@@ -138,6 +138,8 @@ async function readClipboard(): Promise<PastedData | null> {
 
 export function usePresentationClipboard({
 	editor,
+	canvas,
+	masterView,
 	selection,
 	slideEditor,
 	rootRef,
@@ -145,6 +147,10 @@ export function usePresentationClipboard({
 	t
 }: {
 	editor: PresentationEditor
+	// What the canvas shows: the slide in view, or the layout or master in the Slide Master view.
+	canvas: SlideRef | undefined
+	// The Slide Master view is open: no slide commands (its rail lists layouts, the slide list's selection is hidden).
+	masterView: boolean
 	selection: ShapeSelection
 	// The slide's editor (undefined until the deck has a session).
 	slideEditor: PresentationRibbonEditor | undefined
@@ -153,7 +159,7 @@ export function usePresentationClipboard({
 	takePictures: (files: readonly File[]) => void
 	t: TFunction<"preview">
 }): PresentationClipboardCommands {
-	const latest = useLatestRef({ editor, selection, slideEditor, takePictures, t })
+	const latest = useLatestRef({ editor, canvas, masterView, selection, slideEditor, takePictures, t })
 	const session = editor.document.session
 
 	// A clip that needs its deck's session (its parts, its slides) goes when the deck closes.
@@ -175,6 +181,8 @@ export function usePresentationClipboard({
 	}
 
 	const scope = (): ClipboardScope | undefined => {
+		if (latest.current.masterView) return selectedIds() === undefined ? undefined : "shapes"
+
 		const focused = scopeOf(document.activeElement, rootRef.current)
 
 		if (focused === "slides") return latest.current.editor.selection.length > 0 ? "slides" : undefined
@@ -197,7 +205,7 @@ export function usePresentationClipboard({
 		const { editor: current, selection: shapes } = latest.current
 		const live = current.document.session
 
-		if (live === undefined || (cut && !current.editable)) return
+		if (live === undefined || (cut && !current.editable) || (at === "slides" && latest.current.masterView)) return
 
 		const chosen = at === "shapes" ? selectedIds() : undefined
 
@@ -271,13 +279,20 @@ export function usePresentationClipboard({
 	}
 
 	const pasteClip = async (clip: HeldClip): Promise<void> => {
-		const { editor: current, selection: shapes } = latest.current
+		const { editor: current, canvas, masterView, selection: shapes } = latest.current
 		const live = current.document.session
 		const info = current.document.info
 
 		if (live === undefined || info === undefined || !current.editable) return
 
-		const slide = current.currentRef
+		// Slides go in the slide list, which the Slide Master view does not show.
+		if (masterView && clip.clip.kind === "slides") {
+			tell("unsupported", true)
+
+			return
+		}
+
+		const slide = canvas
 		const render = slide === undefined ? undefined : current.document.renders.get(slide)
 		const plan = await planPaste(clip, {
 			session: live,
@@ -343,14 +358,16 @@ export function usePresentationClipboard({
 		return false
 	}
 
-	const commands = useLatestRef({ copyIn, pasteData, selectedIds })
+	const commands = useLatestRef({ copyIn, pasteData, selectedIds, masterView })
 
 	useEffect(() => {
 		const listener = (event: ClipboardEvent): void => {
 			if (event.defaultPrevented) return
 
-			const { copyIn: copy, pasteData: paste, selectedIds: selected } = commands.current
-			const at = scopeOf(document.activeElement, rootRef.current)
+			const { copyIn: copy, pasteData: paste, selectedIds: selected, masterView: inMaster } = commands.current
+			const focused = scopeOf(document.activeElement, rootRef.current)
+			// The Slide Master view's rail lists layouts: a key there acts on the canvas's objects, never on slides.
+			const at = focused === "slides" && inMaster ? "shapes" : focused
 
 			if (at === undefined) return
 

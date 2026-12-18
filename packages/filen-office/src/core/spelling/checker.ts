@@ -8,7 +8,7 @@ export interface SpellingSuggestOptions {
 }
 
 export interface SpellingChecker {
-	// The dictionary that checks text in a language (an OOXML w:lang tag), or undefined when none does.
+	// The dictionary that checks text in a language (a BCP 47 tag: w:lang, a:rPr lang), or undefined when none does.
 	dictionaryFor(language: string): string | undefined
 	// The cached verdict for a word: true correct, false misspelled, undefined not checked yet.
 	known(dictionary: string, word: string): boolean | undefined

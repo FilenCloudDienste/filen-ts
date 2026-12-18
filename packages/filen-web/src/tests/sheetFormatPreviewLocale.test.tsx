@@ -6,6 +6,8 @@ import "@/lib/i18n"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { setRegionalFormat } from "@/features/office/lib/regionalFormat"
 import { FormatCellsDialog } from "@/features/spreadsheet/dialogs/formatCells"
+import { lookOf } from "@/features/spreadsheet/dialogs/formatCells.logic"
+import { activeFormat } from "@/features/spreadsheet/toolbar/toolbar.logic"
 import { NumberFormatMenu } from "@/features/spreadsheet/toolbar/numberFormatMenu"
 
 // The Format Cells dialog and the Number Format menu preview a value in the regional format the grid shows cells in,
@@ -21,6 +23,8 @@ function renderDialog(numFmt: string, sample: number | null): void {
 			numFmt={numFmt}
 			sample={sample}
 			date1904={false}
+			look={lookOf(activeFormat({}, {}, numFmt, ""), {})}
+			theme={[]}
 			onOpenChange={() => undefined}
 			onApply={() => undefined}
 		/>

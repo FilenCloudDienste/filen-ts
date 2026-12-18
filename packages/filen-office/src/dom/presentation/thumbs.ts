@@ -751,7 +751,8 @@ export class ThumbnailCache {
 		return this.entries.size
 	}
 
-	static key(slide: number, revision: number, width: number): string {
+	// `revision`: the slide's, or a stamp of it and the levels it is drawn on ("3.1.0": slide, layout, master).
+	static key(slide: number, revision: number | string, width: number): string {
 		return `${String(slide)}:${String(revision)}:${String(width)}`
 	}
 
@@ -791,8 +792,8 @@ export class ThumbnailCache {
 		}
 	}
 
-	// Drops every entry of a slide whose revision is no longer `current`.
-	invalidate(slide: number, current: number): void {
+	// Drops every entry of a slide whose revision (or stamp) is no longer `current`.
+	invalidate(slide: number, current: number | string): void {
 		const prefix = `${String(slide)}:`
 
 		for (const [key, entry] of [...this.entries])

@@ -31,6 +31,7 @@ import { cellKey, cellKeyCol, cellKeyRow, MAX_COLUMNS, MAX_ROWS } from "../model
 import type { SizeAxis } from "../sizes/sizes"
 import { registerSheetFunctions } from "./functions"
 import { installIndirect, withIndirect, type IndirectHost, type IndirectRead, type SheetReader } from "./functions/indirect"
+import { CALLS_PIVOT, withPivots, type PivotLookup, type PivotSnapshot } from "./functions/pivotData"
 import { spillError, withSpill, type SpillHost, type SpillSize } from "./functions/spill"
 import {
 	ERROR_TEXT as EXCEL_ERROR_TEXT,
@@ -180,6 +181,8 @@ const MAX_CUT_RECORDS = 256
 
 // A formula calling SUBTOTAL or AGGREGATE, which read whether rows are hidden.
 const CALLS_TOTAL = /(?:SUBTOTAL|AGGREGATE)\s*\(/i
+// Either: the cells calculated again when rows are hidden or shown, or pivot tables change.
+const CALLS_NOTED = /(?:SUBTOTAL|AGGREGATE|GETPIVOTDATA)\s*\(/i
 
 // The most cells the engine may copy for one removal: it copies what it removes for an undo of its own (every cell
 // of the removed rows across the sheet's width, of a removed sheet), which far cells make billions.
@@ -712,9 +715,14 @@ export class FormulaEngine {
 	private readonly calcA1: boolean
 	// Defined names the workbook holds but the engine was not given (upper case): INDIRECT of one keeps the file's result.
 	private readonly withheld: ReadonlySet<string>
-	// The cells whose formula calls SUBTOTAL or AGGREGATE, by engine sheet id (cellKey(row, col)): calculated
-	// again when rows are hidden or shown (rowsChanged).
+	// The cells whose formula calls SUBTOTAL, AGGREGATE or GETPIVOTDATA, by engine sheet id (cellKey(row, col)):
+	// calculated again when rows are hidden or shown (rowsChanged), or pivot tables change (pivotsChanged).
 	private readonly totals = new Map<number, Set<number>>()
+	// Those whose formula calls GETPIVOTDATA: the calls GETPIVOTDATA answers (one reached otherwise, through a defined
+	// name, would not be calculated again; it keeps the file's result).
+	private readonly pivotCells = new Map<number, Set<number>>()
+	// The pivot table covering a cell (grid sheet index), which GETPIVOTDATA reads (functions/pivotData.ts).
+	private readonly pivots: ((sheet: number, row: number, col: number) => PivotSnapshot | null | undefined) | undefined
 	// The cells given a formula with a 3-D reference spelled sheet by sheet (spanned), by engine sheet id
 	// (cellKey(row, col)): the formula as written, given again when rows or columns of a sheet it spans move,
 	// where the engine would move that sheet's part of the span alone.
@@ -728,6 +736,8 @@ export class FormulaEngine {
 	private sheetReadersKept = Infinity
 	// Each engine sheet id's grid index while the first build calculates (sheetIds is filled after it).
 	private building: number[] | null = null
+	// The first build's sheets while it calculates (the registries of noted cells are filled after it).
+	private buildingSheets: readonly EngineSheet[] | null = null
 	// Where its whole-column and whole-row references end (wholeRanges.ts).
 	private readonly whole = new WholeRanges()
 	// The defined names by scope (grid sheet index, -1 for the workbook's) and upper-case name: copies of the caller's,
@@ -1002,7 +1012,8 @@ export class FormulaEngine {
 	// its own rewrite of the user's). `calcA1`: the workbook came from an .ods file, whose INDIRECT also reads
 	// LibreOffice's Calc A1 text (Sheet.A1). `iteration`: the workbook's iterative calculation, none without it.
 	// `withheld`: the workbook's defined names left out of `names` (upper case), which INDIRECT does not take for missing.
-	// `deferred`: the build is left for buildSteps to run.
+	// `deferred`: the build is left for buildSteps to run. `pivots`: the pivot table covering a cell of a sheet (by grid
+	// sheet index), null for none, undefined where the tables are not known (GETPIVOTDATA keeps the file's result).
 	constructor(
 		sheets: readonly EngineSheet[],
 		names: readonly EngineName[],
@@ -1015,7 +1026,8 @@ export class FormulaEngine {
 		calcA1 = false,
 		iteration: EngineIteration | null = null,
 		withheld: ReadonlySet<string> = new Set(),
-		deferred = false
+		deferred = false,
+		pivots?: (sheet: number, row: number, col: number) => PivotSnapshot | null | undefined
 	) {
 		this.iteration =
 			iteration === null
@@ -1032,6 +1044,7 @@ export class FormulaEngine {
 		this.rows = rows
 		this.blocking = blocking
 		this.shownFormula = shownFormula
+		this.pivots = pivots
 		this.config = engineConfig(date1904, locale)
 		this.sheetNames = sheets.map(sheet => sheet.name)
 
@@ -1240,8 +1253,15 @@ export class FormulaEngine {
 
 		// While the first build calculates, the engine's sheet ids are the record's key order.
 		this.building = order.map(name => sheets.findIndex(sheet => sheet.name === name))
-		this.engine = yield* build()
-		this.building = null
+		this.buildingSheets = sheets
+
+		try {
+			this.engine = yield* build()
+		} finally {
+			this.building = null
+			this.buildingSheets = null
+		}
+
 		this.sheetReadersKept = this.sheetReaders.size
 
 		for (const sheet of sheets) {
@@ -1264,7 +1284,7 @@ export class FormulaEngine {
 				const row = rows[rowIndex] ?? []
 
 				row.forEach((value, col) => {
-					if (typeof value === "string" && CALLS_TOTAL.test(value)) this.noteTotal(id, rowIndex, col, value)
+					if (typeof value === "string" && CALLS_NOTED.test(value)) this.noteTotal(id, rowIndex, col, value)
 				})
 
 				visited += row.length
@@ -1535,7 +1555,9 @@ export class FormulaEngine {
 			return withCircles(this.circles, () =>
 				withSpill(this.spillHost, () =>
 					withIndirect(this.indirect, () =>
-						withWholeRanges(this.whole, () => (this.rows === undefined ? work() : withRowState(this.rowState, work)))
+						withWholeRanges(this.whole, () =>
+							withPivots(this.pivotLookup, () => (this.rows === undefined ? work() : withRowState(this.rowState, work)))
+						)
 					)
 				)
 			)
@@ -2060,14 +2082,36 @@ export class FormulaEngine {
 		return false
 	}
 
+	private readonly pivotLookup: PivotLookup = (from, sheet, row, col) =>
+		this.callsPivot(from)
+			? this.pivots?.(this.building === null ? this.sheetIndex(sheet) : (this.building[sheet] ?? -1), row, col)
+			: undefined
+
+	// Whether the formula at `from` calls GETPIVOTDATA itself (noted, so calculated again when the tables change): not
+	// a defined name's, nor one reaching it through a name.
+	private callsPivot(from: SimpleCellAddress): boolean {
+		const key = cellKey(from.row, from.col)
+
+		if (this.building === null) return this.pivotCells.get(from.sheet)?.has(key) === true
+
+		const grid = this.building[from.sheet] ?? -1
+
+		// A build of the engine again: the registry under the old engine's ids.
+		if (this.buildingSheets === null) return this.pivotCells.get(this.sheetIds[grid] ?? -1)?.has(key) === true
+
+		const value = this.buildingSheets[grid]?.rows[from.row]?.[from.col]
+
+		return typeof value === "string" && CALLS_PIVOT.test(value)
+	}
+
 	private readonly rowState = (sheet: number, row: number): number =>
 		this.rows?.(this.building === null ? this.sheetIndex(sheet) : (this.building[sheet] ?? -1), row) ?? 0
 
-	// Keeps the registry of SUBTOTAL and AGGREGATE cells in step with what a cell is given.
+	// Keeps the registry of SUBTOTAL, AGGREGATE and GETPIVOTDATA cells in step with what a cell is given.
 	private noteTotal(id: number, row: number, col: number, content: unknown): void {
 		const key = cellKey(row, col)
 
-		if (typeof content === "string" && CALLS_TOTAL.test(content)) {
+		if (typeof content === "string" && CALLS_NOTED.test(content)) {
 			let cells = this.totals.get(id)
 
 			if (cells === undefined) {
@@ -2077,11 +2121,27 @@ export class FormulaEngine {
 
 			cells.add(key)
 		} else this.totals.get(id)?.delete(key)
+
+		if (typeof content === "string" && CALLS_PIVOT.test(content)) {
+			let cells = this.pivotCells.get(id)
+
+			if (cells === undefined) {
+				cells = new Set()
+				this.pivotCells.set(id, cells)
+			}
+
+			cells.add(key)
+		} else this.pivotCells.get(id)?.delete(key)
 	}
 
 	// The registry after rows or columns are inserted (count > 0) or deleted (count < 0) at `at` of one sheet.
 	private moveTotals(id: number, axis: SizeAxis, at: number, count: number): void {
-		const cells = this.totals.get(id)
+		FormulaEngine.moveKeys(this.totals, id, axis, at, count)
+		FormulaEngine.moveKeys(this.pivotCells, id, axis, at, count)
+	}
+
+	private static moveKeys(registry: Map<number, Set<number>>, id: number, axis: SizeAxis, at: number, count: number): void {
+		const cells = registry.get(id)
 
 		if (cells === undefined || cells.size === 0) return
 
@@ -2099,7 +2159,7 @@ export class FormulaEngine {
 			moved.add(axis === "rows" ? cellKey(next, col) : cellKey(row, next))
 		}
 
-		this.totals.set(id, moved)
+		registry.set(id, moved)
 	}
 
 	// Keeps the registry of cells with 3-D references in step with what a cell is given: the formula as written, null
@@ -2264,9 +2324,20 @@ export class FormulaEngine {
 	}
 
 	// Rows were hidden or shown (by hand or by a filter): every SUBTOTAL and AGGREGATE is calculated again, and what
-	// changed reported as `set` reports it. Marked dirty, not given its formula again: the engine's text of it is not
-	// one it reads back (a sheet named 2024 is left unquoted, rebuildWith).
+	// changed reported as `set` reports it.
 	rowsChanged(): RecalculatedCell[] {
+		return this.notedAgain(CALLS_TOTAL)
+	}
+
+	// The pivot tables changed (laid out, refreshed, or that undone): every GETPIVOTDATA is calculated again, and what
+	// changed reported as `set` reports it.
+	pivotsChanged(): RecalculatedCell[] {
+		return this.notedAgain(CALLS_PIVOT)
+	}
+
+	// The noted cells whose formula `calls` matches calculated again. Marked dirty, not given its formula again: the
+	// engine's text of it is not one it reads back (a sheet named 2024 is left unquoted, rebuildWith).
+	private notedAgain(calls: RegExp): RecalculatedCell[] {
 		const cells: SimpleCellAddress[] = []
 
 		for (const [sheet, keys] of this.totals) {
@@ -2274,8 +2345,10 @@ export class FormulaEngine {
 				const address = { sheet, row: cellKeyRow(key), col: cellKeyCol(key) }
 				const formula = this.engine.getCellFormula(address)
 
-				if (formula !== undefined && CALLS_TOTAL.test(formula)) cells.push(address)
-				else keys.delete(key)
+				if (formula === undefined || !CALLS_NOTED.test(formula)) {
+					keys.delete(key)
+					this.pivotCells.get(sheet)?.delete(key)
+				} else if (calls.test(formula)) cells.push(address)
 			}
 		}
 
@@ -2295,7 +2368,7 @@ export class FormulaEngine {
 			null
 		)
 
-		// Every total is reported, an unchanged one too: what the workbook stored for it may be from before the engine's
+		// Every one is reported, an unchanged one too: what the workbook stored for it may be from before the engine's
 		// last calculation of it.
 		for (const address of cells) {
 			const key = changeKey(address)
@@ -2811,6 +2884,19 @@ export class FormulaEngine {
 		return [...changes.values()]
 	}
 
+	// Whether the engine holds `cell` as it would be written: a formula taken as given (not held, spilled or rewritten)
+	// whose text reads back the same. Giving it again would only recalculate what it already calculated.
+	holds(sheet: number, cell: EngineCell): boolean {
+		const id = this.sheetIds[sheet]
+		const content = cell.content
+
+		if (id === undefined || cell.spill !== undefined || typeof content !== "string" || !content.startsWith("=")) return false
+
+		const address = { sheet: id, row: cell.row, col: cell.col }
+
+		return !this.spills.has(changeKey(address)) && this.engine.getCellFormula(address) === content
+	}
+
 	// Holds evaluation: sets write their cells and nothing is recalculated until releaseEvaluation, which works out
 	// everything they changed once (a long write its caller slices: a total over the cells is not recalculated for
 	// each part). Only sets may run while it is held.
@@ -3273,6 +3359,7 @@ export class FormulaEngine {
 		this.sheetIds.splice(sheet, 1)
 		this.sheetNames = before.filter((_name, index) => index !== sheet)
 		this.totals.delete(id)
+		this.pivotCells.delete(id)
 		this.spans.delete(id)
 		this.whole.reset()
 
@@ -3820,15 +3907,17 @@ export class FormulaEngine {
 
 		const previous = [...before.values()].map(entry => ({ address: remap(entry.address), value: entry.value }))
 
-		const totals = new Map(this.totals)
+		for (const registry of [this.totals, this.pivotCells]) {
+			const held = new Map(registry)
 
-		this.totals.clear()
-		this.sheetIds.forEach((previous, index) => {
-			const cells = totals.get(previous)
-			const next = ids[index]
+			registry.clear()
+			this.sheetIds.forEach((previous, index) => {
+				const cells = held.get(previous)
+				const next = ids[index]
 
-			if (cells !== undefined && next !== undefined) this.totals.set(next, cells)
-		})
+				if (cells !== undefined && next !== undefined) registry.set(next, cells)
+			})
+		}
 		spliceAll(this.sheetIds, 0, this.sheetIds.length, ids)
 
 		this.introduced =

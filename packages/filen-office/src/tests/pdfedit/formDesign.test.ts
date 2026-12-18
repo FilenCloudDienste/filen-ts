@@ -1,0 +1,643 @@
+import { readFileSync } from "node:fs"
+import { afterEach, describe, expect, it } from "vitest"
+import * as mupdf from "mupdf"
+import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
+import { PDF_DESKTOP_MEMORY, type PdfWidgetSummary } from "../../core/pdfedit"
+import type { PdfEngineClient } from "../../dom/pdfedit/client"
+import { collectFields } from "../../dom/pdfedit/fields"
+import { detectedFieldName, detectPageFields, lineArt, PDF_DETECT_MAX_SEGMENTS } from "../../dom/pdfedit/formDetect"
+import { addFormField, deleteFormField, formFieldNames, updateFormField } from "../../dom/pdfedit/formDesign"
+import { startEngine, stopEngines, upload } from "./harness"
+import { budget } from "../timing"
+
+// Preparing a form in the editor: fields of every kind added, their properties changed, moved, deleted and detected
+// on a flat page, each one undo step; the saved file read back by MuPDF and pdf.js as a fillable form.
+
+afterEach(stopEngines)
+
+const TIMEOUT = budget(30_000)
+
+// A flat form: "Name:" before a run of underscores, an empty box labelled on its left, a small square before
+// "Subscribe", a blank rule after "Signature", text sitting on an underline, and a table grid of empty cells.
+function flatFormPdf(): Uint8Array {
+	const document = new mupdf.PDFDocument()
+	const font = document.addSimpleFont(new mupdf.Font("Helvetica"))
+	const content = [
+		"BT /F1 12 Tf 72 760 Td (Name: ______________________) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (City) Tj ET",
+		"0 G 1 w 140 694 200 22 re S",
+		"0 G 1 w 72 646 12 12 re S",
+		"BT /F1 12 Tf 92 648 Td (Subscribe) Tj ET",
+		"BT /F1 12 Tf 72 600 Td (Signature) Tj ET",
+		"0 G 1 w 150 598 m 350 598 l S",
+		"BT /F1 12 Tf 72 550 Td (Underlined heading) Tj ET",
+		"0 G 1 w 72 548 m 200 548 l S",
+		"0 G 1 w 72 400 m 372 400 l S 72 380 m 372 380 l S 72 360 m 372 360 l S",
+		"0 G 1 w 72 360 m 72 400 l S 222 360 m 222 400 l S 372 360 m 372 400 l S"
+	].join("\n")
+
+	document.insertPage(-1, document.addPage([0, 0, 595, 842], 0, document.addObject({ Font: { F1: font } }), content))
+	document.insertPage(-1, document.addPage([0, 0, 595, 842], 90, document.addObject({ Font: { F1: font } }), ""))
+
+	const saved = document.saveToBuffer("compress").asUint8Array().slice()
+
+	document.destroy()
+
+	return saved
+}
+
+async function widgets(client: PdfEngineClient, page = 0): Promise<PdfWidgetSummary[]> {
+	return (await client.call("widgets", { pages: [page] })).flatMap(entry => entry.widgets)
+}
+
+async function widget(client: PdfEngineClient, field: string, page = 0): Promise<PdfWidgetSummary> {
+	const found = (await widgets(client, page)).find(entry => entry.field === field)
+
+	if (found === undefined) throw new Error(`no widget ${field}`)
+
+	return found
+}
+
+async function saved(client: PdfEngineClient, inputBytes: number): Promise<Uint8Array> {
+	const begun = await client.call("saveBegin", { inputBytes, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+
+	if (begun.status !== "written") throw new Error("refused")
+
+	const { bytes } = await upload(client)
+
+	await client.call("saveEnd", { outcome: "copied", next: "continue" })
+
+	return bytes
+}
+
+async function pdfjsFields(bytes: Uint8Array): Promise<Record<string, unknown>[]> {
+	const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 })
+	const pdf = await task.promise
+	const fields: Record<string, unknown>[] = []
+
+	for (let index = 1; index <= pdf.numPages; index++)
+		fields.push(...((await (await pdf.getPage(index)).getAnnotations()) as Record<string, unknown>[]))
+
+	await task.destroy()
+
+	return fields
+}
+
+describe("form authoring commands", () => {
+	it(
+		"adds a field of every kind, each one undo step, and saves a form pdf.js fills",
+		async () => {
+			const source = flatFormPdf()
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const add = (args: Record<string, unknown>) =>
+				engine.client.call("dispatch", {
+					command: "forms.addField",
+					args: { page: 0, name: null, group: null, tooltip: "", ...args }
+				})
+
+			const text = await add({ kind: "text", rect: [100, 100, 260, 122], tooltip: "Your name" })
+
+			expect(text.created).toMatchObject({ page: 0 })
+			expect(text.widgets[0]?.widgets).toEqual([
+				expect.objectContaining({
+					id: text.created?.id,
+					type: "text",
+					field: "Text1",
+					label: "Your name",
+					rect: [100, 720, 260, 742]
+				})
+			])
+
+			await add({ kind: "checkbox", rect: [100, 140, 114, 154] })
+			await add({ kind: "combobox", rect: [100, 170, 260, 192] })
+			await add({ kind: "listbox", rect: [100, 200, 260, 260] })
+			await add({ kind: "radio", rect: [100, 280, 114, 294] })
+			await add({ kind: "radio", rect: [130, 280, 144, 294], group: "Group1" })
+			await add({ kind: "text", rect: [50, 50, 200, 72], page: 1 })
+
+			const page = await widgets(engine.client)
+
+			expect(page.map(entry => [entry.type, entry.field, entry.onState])).toEqual([
+				["text", "Text1", null],
+				["checkbox", "Check Box1", "Yes"],
+				["combobox", "Dropdown1", null],
+				["listbox", "List Box1", null],
+				["radio", "Group1", "Choice1"],
+				["radio", "Group1", "Choice2"]
+			])
+			expect(page.filter(entry => entry.type === "checkbox" || entry.type === "radio").map(entry => entry.value)).toEqual([
+				"Off",
+				"Off",
+				"Off"
+			])
+
+			const state = await engine.client.call("state", {})
+
+			expect(state).toMatchObject({ undoLabel: "forms.addField", changes: ["content"], form: { fields: 6 } })
+
+			// Names are checked: a taken one, a period, a group that is none.
+			await expect(add({ kind: "text", rect: [10, 10, 60, 30], name: "Text1" })).rejects.toMatchObject({
+				failure: "badRequest",
+				message: "forms.nameTaken"
+			})
+			await expect(add({ kind: "text", rect: [10, 10, 60, 30], name: "a.b" })).rejects.toMatchObject({ message: "forms.badName" })
+			await expect(add({ kind: "radio", rect: [10, 10, 24, 24], group: "Text1" })).rejects.toMatchObject({ message: "forms.noGroup" })
+			await expect(add({ kind: "button", rect: [10, 10, 60, 30] })).rejects.toMatchObject({ failure: "badRequest" })
+			await expect(add({ kind: "text", rect: [10, 10, 10.5, 30] })).rejects.toMatchObject({ failure: "badRequest" })
+
+			await engine.client.call("undo", {})
+			expect(await widgets(engine.client, 1)).toEqual([])
+			await engine.client.call("undo", {})
+			expect((await widgets(engine.client)).filter(entry => entry.type === "radio")).toHaveLength(1)
+			await engine.client.call("redo", {})
+			await engine.client.call("redo", {})
+			expect((await engine.client.call("state", {})).form.fields).toBe(6)
+
+			const bytes = await saved(engine.client, source.length)
+			const fields = await pdfjsFields(bytes)
+
+			expect(fields.map(field => [field["fieldType"], field["fieldName"]])).toEqual([
+				["Tx", "Text1"],
+				["Btn", "Check Box1"],
+				["Ch", "Dropdown1"],
+				["Ch", "List Box1"],
+				["Btn", "Group1"],
+				["Btn", "Group1"],
+				["Tx", "Text2"]
+			])
+
+			const reopened = new mupdf.PDFDocument(bytes)
+			const form = reopened.getTrailer().get("Root", "AcroForm")
+
+			expect(form.get("DA").asString()).toBe("/Helv 0 Tf 0 g")
+			expect(form.get("DR", "Font", "Helv", "BaseFont").asName()).toBe("Helvetica")
+			expect(form.get("Fields").length).toBe(6)
+			reopened.destroy()
+		},
+		TIMEOUT
+	)
+
+	it(
+		"turns a rotated page's field appearance upright",
+		async () => {
+			const engine = startEngine(flatFormPdf())
+
+			await engine.open()
+
+			const added = await engine.client.call("dispatch", {
+				command: "forms.addField",
+				args: { page: 1, kind: "text", rect: [50, 50, 250, 72], name: null, group: null, tooltip: "" }
+			})
+			const created = added.widgets[0]?.widgets[0]
+
+			expect(created?.rect).toEqual([50, 595 - 72, 250, 595 - 50])
+
+			const bytes = await saved(engine.client, flatFormPdf().length)
+			const reopened = new mupdf.PDFDocument(bytes)
+			const widgetObject = reopened.loadPage(1).getWidgets()[0]?.getObject()
+
+			expect(widgetObject?.get("MK", "R").asNumber()).toBe(90)
+			reopened.destroy()
+		},
+		TIMEOUT
+	)
+
+	it(
+		"changes a field's properties, refusing ones its kind lacks, and moves and deletes widgets",
+		async () => {
+			const source = flatFormPdf()
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const dispatch = (command: string, args: Record<string, unknown>) =>
+				engine.client.call("dispatch", { command: command as "forms.updateField", args: args as never })
+			const add = (args: Record<string, unknown>) =>
+				dispatch("forms.addField", { page: 0, name: null, group: null, tooltip: "", ...args })
+
+			await add({ kind: "text", rect: [100, 100, 260, 122] })
+			await add({ kind: "text", rect: [100, 130, 260, 152] })
+			await add({ kind: "checkbox", rect: [100, 160, 114, 174] })
+			await add({ kind: "combobox", rect: [100, 190, 260, 212] })
+			await add({ kind: "radio", rect: [100, 220, 114, 234] })
+			await add({ kind: "radio", rect: [130, 220, 144, 234], group: "Group1" })
+
+			const update = async (field: string, properties: Record<string, unknown>, index = 0) =>
+				dispatch("forms.updateField", {
+					page: 0,
+					widget: (await widgets(engine.client)).filter(entry => entry.field === field)[index]?.id,
+					properties
+				})
+
+			await update("Text1", { name: "First name", tooltip: "Given name", required: true, multiline: true, maxLength: 20 })
+			expect(await widget(engine.client, "First name")).toMatchObject({
+				label: "Given name",
+				required: true,
+				multiline: true,
+				maxLength: 20,
+				readOnly: false
+			})
+			expect((await engine.client.call("state", {})).undoLabel).toBe("forms.updateField")
+
+			await expect(update("Text2", { name: "First name" })).rejects.toMatchObject({ message: "forms.nameTaken" })
+			await expect(update("Text2", { options: [] })).rejects.toMatchObject({ message: "forms.wrongKind" })
+			await expect(update("Check Box1", { exportValue: "Off" })).rejects.toMatchObject({ message: "forms.badExportValue" })
+			await expect(update("Text2", { colour: "red" })).rejects.toMatchObject({ failure: "badRequest" })
+
+			await update("Dropdown1", {
+				options: [
+					{ value: "fr", label: "France" },
+					{ value: "Spain", label: "Spain" }
+				],
+				editable: true
+			})
+			expect(await widget(engine.client, "Dropdown1")).toMatchObject({
+				options: [
+					{ value: "fr", label: "France" },
+					{ value: "Spain", label: "Spain" }
+				],
+				editable: true
+			})
+
+			await update("Check Box1", { exportValue: "Agreed", readOnly: true })
+			expect(await widget(engine.client, "Check Box1")).toMatchObject({ onState: "Agreed", readOnly: true })
+
+			await update("Group1", { exportValue: "Left" })
+			await update("Group1", { name: "Side", required: true }, 1)
+			expect(
+				(await widgets(engine.client))
+					.filter(entry => entry.type === "radio")
+					.map(entry => [entry.field, entry.onState, entry.required])
+			).toEqual([
+				["Side", "Left", true],
+				["Side", "Choice2", true]
+			])
+
+			// The chosen button of a group goes: none is chosen.
+			const radios = (await widgets(engine.client)).filter(entry => entry.type === "radio")
+
+			await dispatch("forms.setField", { page: 0, widget: radios[0]?.id, value: { kind: "radio" } })
+			expect((await widget(engine.client, "Side")).value).toBe("Left")
+
+			const moved = await dispatch("forms.moveField", { page: 0, widget: radios[1]?.id, rect: [300, 300, 320, 320] })
+
+			expect(moved.widgets[0]?.widgets.find(entry => entry.id === radios[1]?.id)?.rect).toEqual([300, 522, 320, 542])
+
+			await dispatch("forms.deleteField", { page: 0, widget: radios[0]?.id })
+
+			const left = (await widgets(engine.client)).filter(entry => entry.type === "radio")
+
+			expect(left.map(entry => [entry.field, entry.value])).toEqual([["Side", "Off"]])
+
+			await dispatch("forms.deleteField", { page: 0, widget: left[0]?.id })
+			expect((await widgets(engine.client)).map(entry => entry.field)).toEqual(["First name", "Text2", "Check Box1", "Dropdown1"])
+			expect((await engine.client.call("state", {})).form.fields).toBe(4)
+
+			await dispatch("forms.deleteField", { page: 0, widget: (await widget(engine.client, "Text2")).id })
+
+			const reopened = new mupdf.PDFDocument(await saved(engine.client, source.length))
+			const fields = reopened.getTrailer().get("Root", "AcroForm", "Fields")
+
+			// The emptied radio group left the field list with its last button.
+			expect(Array.from({ length: fields.length }, (_, index) => fields.get(index).get("T").asString())).toEqual([
+				"First name",
+				"Check Box1",
+				"Dropdown1"
+			])
+			reopened.destroy()
+		},
+		TIMEOUT
+	)
+
+	it(
+		"detects a flat form's fields as one undo step, named by their labels",
+		async () => {
+			const source = flatFormPdf()
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const detected = await engine.client.call("dispatch", { command: "forms.detectFields", args: { pages: [0, 1] } })
+
+			expect(detected.pages).toEqual([0])
+
+			const found = await widgets(engine.client)
+
+			expect(found.map(entry => [entry.type, entry.field, entry.label])).toEqual([
+				["text", "Name", "Name"],
+				["text", "City", "City"],
+				["checkbox", "Subscribe", "Subscribe"],
+				["text", "Signature", "Signature"]
+			])
+
+			// Fields already there are never doubled.
+			const again = await engine.client.call("dispatch", { command: "forms.detectFields", args: { pages: [0] } })
+
+			expect(again.pages).toEqual([])
+			expect(await widgets(engine.client)).toHaveLength(4)
+
+			await engine.client.call("undo", {})
+			await engine.client.call("undo", {})
+			expect(await widgets(engine.client)).toHaveLength(0)
+		},
+		TIMEOUT
+	)
+
+	it(
+		"refuses to change a form that holds XFA",
+		async () => {
+			const engine = startEngine(new Uint8Array(readFileSync(new URL("../fixtures/pdfforms/hybrid-xfa.pdf", import.meta.url))))
+
+			await engine.open()
+			await expect(
+				engine.client.call("dispatch", {
+					command: "forms.addField",
+					args: { page: 0, kind: "text", rect: [10, 10, 100, 30], name: null, group: null, tooltip: "" }
+				})
+			).rejects.toMatchObject({ failure: "notAllowed", message: "forms.xfa" })
+			await expect(engine.client.call("dispatch", { command: "forms.detectFields", args: { pages: [0] } })).rejects.toMatchObject({
+				failure: "notAllowed"
+			})
+		},
+		TIMEOUT
+	)
+})
+
+describe("form field detection on a page", () => {
+	it("reads the page's text and line art in page space", () => {
+		const document = new mupdf.PDFDocument(flatFormPdf())
+		const page = document.loadPage(0)
+
+		try {
+			const found = detectPageFields(mupdf, page)
+
+			expect(found.map(field => field.kind)).toEqual(["text", "text", "checkbox", "text"])
+			// The underscores' run, above the baseline.
+			expect(found[0]?.rect[0]).toBeGreaterThan(100)
+			expect(found[0]?.rect[3]).toBeGreaterThan(842 - 760)
+			// The box, inset; the square as drawn.
+			expect(found[1]?.rect).toEqual([141, 842 - 715, 339, 842 - 695])
+			expect(found[2]?.rect).toEqual([72, 842 - 658, 84, 842 - 646])
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+})
+
+describe("form field authoring in the document", () => {
+	function onStatesOf(widget: mupdf.PDFObject): string[] {
+		const states: string[] = []
+
+		widget
+			.get("AP", "N")
+			.resolve()
+			.forEach((_value, key) => {
+				if (typeof key === "string" && key !== "Off") states.push(key)
+			})
+
+		return states
+	}
+
+	function blank(): { readonly document: mupdf.PDFDocument; readonly page: mupdf.PDFPage } {
+		const document = new mupdf.PDFDocument()
+
+		document.insertPage(-1, document.addPage([0, 0, 595, 842], 0, document.newDictionary(), ""))
+
+		return { document, page: document.loadPage(0) }
+	}
+
+	it("drops a parent field left empty when its merged kid widget is deleted", () => {
+		const { document, page } = blank()
+
+		try {
+			const id = addFormField(document, page, { kind: "text", rect: [10, 10, 100, 30], name: "b", group: null, tooltip: "" })
+			const widget = document.newIndirect(id)
+			const parent = document.addObject(document.newDictionary())
+			const kids = document.newArray()
+			const fields = document.getTrailer().get("Root", "AcroForm", "Fields")
+
+			parent.put("T", document.newString("a"))
+			kids.push(widget)
+			parent.put("Kids", kids)
+			widget.put("Parent", parent)
+			fields.delete(0)
+			fields.push(parent)
+
+			expect(collectFields(document).fields.map(field => field.name)).toEqual(["a.b"])
+
+			deleteFormField(document, page, id)
+
+			expect(collectFields(document).fields).toEqual([])
+			expect(formFieldNames(document).clashes("a")).toBe(false)
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("adds a radio button to a group that is its own widget, and keeps one value when a list turns single", () => {
+		const { document, page } = blank()
+
+		try {
+			const radio = addFormField(document, page, { kind: "radio", rect: [10, 10, 24, 24], name: "Solo", group: null, tooltip: "" })
+			const object = document.newIndirect(radio)
+			const group = object.get("Parent")
+
+			// Collapse the group into one merged widget.
+			object.put("T", document.newString("Solo"))
+			object.put("FT", document.newName("Btn"))
+			object.put("Ff", group.get("Ff"))
+			object.delete("Parent")
+
+			const fields = document.getTrailer().get("Root", "AcroForm", "Fields")
+
+			object.put("TU", document.newString("Pick one"))
+			fields.delete(0)
+			fields.push(object)
+
+			const order = document.newArray()
+
+			order.push(object)
+			document.getTrailer().get("Root", "AcroForm").put("CO", order)
+
+			const added = addFormField(document, page, { kind: "radio", rect: [40, 10, 54, 24], name: null, group: "Solo", tooltip: "" })
+			const records = collectFields(document).fields
+
+			expect(records.map(field => [field.name, field.widgets.length])).toEqual([["Solo", 2]])
+
+			const split = object.get("Parent")
+
+			expect(split.isIndirect()).toBe(true)
+			expect(document.newIndirect(added).get("Parent").asIndirect()).toBe(split.asIndirect())
+			expect(fields.length).toBe(1)
+			expect(fields.get(0).asIndirect()).toBe(split.asIndirect())
+			expect(order.get(0).asIndirect()).toBe(split.asIndirect())
+			expect(split.get("TU").asString()).toBe("Pick one")
+			expect(object.get("T").isNull()).toBe(true)
+			expect(object.get("Ff").isNull()).toBe(true)
+
+			// Distinct on states keep the two buttons mutually exclusive.
+			const first = onStatesOf(object)
+			const second = onStatesOf(document.newIndirect(added))
+
+			expect(first).toHaveLength(1)
+			expect(second).toHaveLength(1)
+			expect(second[0]).not.toBe(first[0])
+
+			const list = addFormField(document, page, { kind: "listbox", rect: [10, 60, 160, 120], name: "List", group: null, tooltip: "" })
+
+			updateFormField(document, page, 0, list, {
+				multiSelect: true,
+				options: [
+					{ value: "a", label: "A" },
+					{ value: "b", label: "B" }
+				]
+			})
+
+			const field = document.newIndirect(list)
+			const values = document.newArray()
+
+			values.push(document.newString("b"))
+			values.push(document.newString("a"))
+			field.put("V", values)
+			updateFormField(document, page, 0, list, { multiSelect: false })
+
+			expect(field.get("V").isString()).toBe(true)
+			expect(field.get("V").asString()).toBe("b")
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	// A radio button collapsed into one merged widget named `name`, listed nowhere yet.
+	function mergedRadio(document: mupdf.PDFDocument, page: mupdf.PDFPage, name: string): mupdf.PDFObject {
+		const radio = addFormField(document, page, { kind: "radio", rect: [10, 10, 24, 24], name, group: null, tooltip: "" })
+		const object = document.newIndirect(radio)
+		const group = object.get("Parent")
+
+		object.put("T", document.newString(name))
+		object.put("FT", document.newName("Btn"))
+		object.put("Ff", group.get("Ff"))
+		object.delete("Parent")
+		document.getTrailer().get("Root", "AcroForm", "Fields").delete(0)
+
+		return object
+	}
+
+	it("splits a merged radio button listed under a parent whose /Parent link is missing", () => {
+		const { document, page } = blank()
+
+		try {
+			const object = mergedRadio(document, page, "Solo")
+			const parent = document.addObject(document.newDictionary())
+			const kids = document.newArray()
+
+			parent.put("T", document.newString("Group"))
+			kids.push(object)
+			parent.put("Kids", kids)
+			document.getTrailer().get("Root", "AcroForm", "Fields").push(parent)
+
+			expect(collectFields(document).fields.map(field => field.name)).toEqual(["Group.Solo"])
+
+			const added = addFormField(document, page, {
+				kind: "radio",
+				rect: [40, 10, 54, 24],
+				name: null,
+				group: "Group.Solo",
+				tooltip: ""
+			})
+
+			expect(collectFields(document).fields.map(field => [field.name, field.widgets.length])).toEqual([["Group.Solo", 2]])
+
+			const split = object.get("Parent")
+
+			expect(kids.length).toBe(1)
+			expect(kids.get(0).asIndirect()).toBe(split.asIndirect())
+			expect(split.get("Parent").asIndirect()).toBe(parent.asIndirect())
+			expect(split.get("T").asString()).toBe("Solo")
+			expect(document.newIndirect(added).get("Parent").asIndirect()).toBe(split.asIndirect())
+			expect(onStatesOf(document.newIndirect(added))[0]).not.toBe(onStatesOf(object)[0])
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("splits a merged radio button in /Fields whose stray /Parent does not list it", () => {
+		const { document, page } = blank()
+
+		try {
+			const object = mergedRadio(document, page, "Solo")
+			const stray = document.addObject(document.newDictionary())
+			const fields = document.getTrailer().get("Root", "AcroForm", "Fields")
+
+			stray.put("Kids", document.newArray())
+			object.put("Parent", stray)
+			fields.push(object)
+
+			addFormField(document, page, { kind: "radio", rect: [40, 10, 54, 24], name: null, group: "Solo", tooltip: "" })
+
+			expect(collectFields(document).fields.map(field => [field.name, field.widgets.length])).toEqual([["Solo", 2]])
+
+			const split = object.get("Parent")
+
+			expect(split.asIndirect()).not.toBe(stray.asIndirect())
+			expect(fields.get(0).asIndirect()).toBe(split.asIndirect())
+			expect(split.get("Parent").isNull()).toBe(true)
+			expect(stray.get("Kids").length).toBe(0)
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("reads no more line art than its cap from one path of many points", () => {
+		const document = new mupdf.PDFDocument()
+		const zigzag = Array.from({ length: 50_000 }, (_, index) => `${String(10 + index * 0.01)} ${index % 2 === 0 ? 10 : 830} l`)
+		const content = ["0 G 1 w 10 10 m", ...zigzag, "S"].join("\n")
+
+		document.insertPage(-1, document.addPage([0, 0, 595, 842], 0, document.newDictionary(), content))
+
+		const page = document.loadPage(0)
+
+		try {
+			const art = lineArt(mupdf, page)
+
+			expect(art.verticals.length).toBeGreaterThan(0)
+			expect(art.rules.length + art.verticals.length).toBeLessThanOrEqual(PDF_DETECT_MAX_SEGMENTS)
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+
+	it("numbers detected names and new names past the ones taken, by lookup", () => {
+		const { document, page } = blank()
+
+		try {
+			addFormField(document, page, { kind: "text", rect: [10, 10, 100, 30], name: "Name", group: null, tooltip: "" })
+			addFormField(document, page, { kind: "text", rect: [10, 40, 100, 60], name: null, group: null, tooltip: "" })
+
+			const taken = formFieldNames(document)
+
+			taken.add("Section.Inner")
+
+			expect(taken.clashes("Section")).toBe(true)
+			expect(taken.clashes("Name")).toBe(true)
+			expect(detectedFieldName({ kind: "text", rect: [0, 0, 1, 1], label: "Name" }, taken)).toBe("Name 2")
+
+			taken.add("Name 2")
+
+			expect(detectedFieldName({ kind: "text", rect: [0, 0, 1, 1], label: "Name" }, taken)).toBe("Name 3")
+			expect(detectedFieldName({ kind: "text", rect: [0, 0, 1, 1], label: "" }, taken)).toBe("Text2")
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	})
+})

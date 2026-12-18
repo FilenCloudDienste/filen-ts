@@ -1,7 +1,7 @@
 import { partKey } from "../../../core/opc/index"
 import { diagramDataAsItWas } from "../../../core/presentation/edit/apply/smartart"
 import { DrawingList, IDENTITY } from "../../../core/drawingml/displayList"
-import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "../../../core/drawingml/reader"
+import { D, EMU_PER_PX, drawingReader } from "../../../core/drawingml/reader"
 import { convertSmartArt } from "../../../core/drawingml/smartart"
 import type { DeckChanges } from "../../../core/presentation/edit/apply"
 import { findShape } from "../../../core/presentation/edit/changes"
@@ -20,13 +20,13 @@ import { drawingData } from "../../../core/presentation/render/slide"
 import { ThemeCache } from "../../../core/presentation/render/theme"
 import { themeOf } from "../../../core/presentation/theme"
 import { sliceClock, type Slicing } from "../../../core/slicing"
-import { parseDataModel, pointText, SmartArtError, type DataModel, type DataPoint } from "../../../core/smartart/data"
+import { pointText, SmartArtError, type DataModel, type DataPoint } from "../../../core/smartart/data"
 import { diagramInfo, drawingKey, rememberDrawing, type SmartArtInfo } from "../../../core/smartart/edit"
-import { emitDiagram, type EmittedDiagram } from "../../../core/smartart/emit"
+import type { EmittedDiagram } from "../../../core/smartart/emit"
 import { smartArtColorsDef, smartArtLayoutDef, smartArtStyleDef } from "../../../core/smartart/gallery/defs"
 import { smartArtLayout } from "../../../core/smartart/gallery/index"
-import { layoutDiagram, type TextMeasurer } from "../../../core/smartart/interp"
-import { parseLayoutDef } from "../../../core/smartart/layoutDef"
+import type { TextMeasurer } from "../../../core/smartart/interp"
+import { AVERAGE_MEASURER, layoutAndEmit, type DiagramSources } from "../../../core/smartart/relayout"
 import { escapeText } from "../../../core/xml/entities"
 import { parseXml, type XmlDocument } from "../../../core/xml/index"
 import type { EngineSession, SmartArtCapability } from "../engine"
@@ -62,71 +62,11 @@ const MAX_GROUP_DEPTH = 128
 const hosts = new WeakMap<EngineSession, SmartArtHost>()
 const caches = new WeakMap<EngineSession, Map<string, EmittedDiagram>>()
 
-// Average advances and line pitch of a sans face: what sizes text when no text adapter is there.
-export const AVERAGE_MEASURER: TextMeasurer = {
-	measure(text, fontPt, width) {
-		const em = fontPt * 12700
-		const advance = em * 0.5
-		let lines = 0
-		let widest = 0
-
-		for (const paragraph of text.split("\n")) {
-			let line = 0
-
-			lines++
-
-			for (const word of paragraph.split(/\s+/u)) {
-				const w = (word.length + 1) * advance
-
-				if (line > 0 && line + w > width) {
-					lines++
-					widest = Math.max(widest, line)
-					line = 0
-				}
-
-				line += w
-			}
-
-			widest = Math.max(widest, line)
-		}
-
-		return { width: Math.min(widest, width), height: lines * em * 1.2 }
-	}
-}
-
 function refusal(error: unknown): PresentationError {
 	if (error instanceof PresentationError) return error
 	if (error instanceof SmartArtError) return new PresentationError(error.reason, error.message)
 
 	return new PresentationError("malformed", error instanceof Error ? error.message : "smartart")
-}
-
-// A child element (dgm:t, dgm:spPr) of every point, by modelId, for the drawing's text bodies and the user's own
-// shape properties.
-function pointIndex(document: XmlDocument, local: string): (point: DataPoint) => { reader: DrawingReader; node: number } | undefined {
-	const reader = drawingReader(document)
-	const index = new Map<string, number>()
-	const list = reader.child(document.documentElement(), D.Dgm, "ptLst")
-
-	for (const pt of reader.children(list, D.Dgm, "pt")) {
-		const id = reader.attr(pt, "modelId")
-		const t = reader.child(pt, D.Dgm, local)
-
-		if (id !== undefined && t >= 0 && !index.has(id)) index.set(id, t)
-	}
-
-	return point => {
-		const node = index.get(point.id)
-
-		return node === undefined ? undefined : { reader, node }
-	}
-}
-
-export interface DiagramSources {
-	readonly data: XmlDocument
-	readonly layout: XmlDocument
-	readonly style: XmlDocument | undefined
-	readonly colors: XmlDocument | undefined
 }
 
 // Lays a diagram out in a w × h EMU frame and emits its drawing; refuses (PresentationError) past the SmartArt
@@ -137,11 +77,7 @@ export function relayoutDiagram(
 	measurerFor: (model: DataModel) => TextMeasurer
 ): EmittedDiagram {
 	try {
-		const model = parseDataModel(sources.data)
-		const def = parseLayoutDef(sources.layout)
-		const layout = layoutDiagram(model, def, sources.style, sources.colors, { x: 0, y: 0, w: box.w, h: box.h }, measurerFor(model))
-
-		return emitDiagram(layout, { text: pointIndex(sources.data, "t"), shapeProps: pointIndex(sources.data, "spPr") })
+		return layoutAndEmit(sources, box, measurerFor)
 	} catch (error) {
 		throw refusal(error)
 	}

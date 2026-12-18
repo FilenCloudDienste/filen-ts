@@ -38,6 +38,7 @@ export { fitSample, resizeAxis } from "./resize"
 export { addSheet, moveAxis, renameSheet, sheetNameRefusal } from "./structure-basic"
 export { deleteSheet, moveSheet, setSheetState, setTabColor, sheetOpsFeature } from "./sheets"
 export { MAX_HIDDEN_ROWS, hideAxis, hideFeature } from "./hide"
+export { outlineAxis, outlineFeature } from "./outline"
 export { freezeFeature, freezePanes } from "./freeze"
 export { mergeCells, mergeFeature, unmergeCells } from "./merge"
 export {

@@ -569,6 +569,22 @@ describe("expandMetafiles", () => {
 		expect(bounds(out, 0)).toEqual([0, 0, 100, 50])
 	})
 
+	it("draws what a picture expands to in the picture's element effects", async () => {
+		const host = new DrawingList()
+		const glow = { effects: [{ kind: "glow", color: 0xff0000ff, radius: 4 }], parent: -1, x: 0, y: 0, width: 100, height: 50 } as const
+
+		host.effectScope = host.addElementEffects(glow)
+		host.addItem(ItemKind.IMAGE, IDENTITY, 0, 0, 100, 50, 0, 0, -1, -1, host.image(metafileImage()), -1, 0, 0)
+		host.effectScope = -1
+		host.addItem(ItemKind.IMAGE, IDENTITY, 0, 0, 100, 50, 0, 0, -1, -1, host.image(metafileImage()), -1, 0, 0)
+
+		const out = await expandMetafiles(host, async () => picture())
+
+		expect(out.elementEffects).toEqual([glow])
+		expect([0, 1].map(item => out.itemEffect(item))).toEqual([0, -1])
+		expect(out.effectScope).toBe(-1)
+	})
+
 	it("keeps the list when nothing converts", async () => {
 		const host = new DrawingList()
 

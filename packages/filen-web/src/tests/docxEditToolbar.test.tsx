@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { NO_VALUES } from "@filen/office/core/docx/edit"
 import { themeSwatches } from "@/features/preview/components/docxEditor.logic"
+import { DocxNumberingValueDialog } from "@/features/preview/components/docxListMenus"
+import { DocxListDefineDialog } from "@/features/preview/components/docxListDefine"
 import { createDocxPageStore, goToPageIndex } from "@/features/preview/components/docxGoTo.logic"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { PICTURE, TABLE, renderRibbon, ribbonSnapshot, ribbonSnapshotIn } from "@/tests/docxRibbonHarness"
@@ -552,5 +554,200 @@ describe("DocxEditToolbar", () => {
 			expect(execute).toHaveBeenLastCalledWith({ type: "list.bullet" })
 			cleanup()
 		}
+	})
+})
+
+describe("DocxEditToolbar list libraries", () => {
+	it("applies a library format, restarts, continues and sets a numbered list's value", async () => {
+		const { execute, requestInput } = renderRibbon()
+
+		fireEvent.click(screen.getByRole("button", { name: "Bullet library" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "List format ✓" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "list.library", format: "check" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Multilevel list" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "List format 1. 1.1. 1.1.1." }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "list.library", format: "outlineDecimal" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Numbering library" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Restart at 1" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "list.restart" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Numbering library" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Continue numbering" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "list.continue" })
+
+		fireEvent.click(screen.getByRole("button", { name: "Numbering library" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Set numbering value…" }))
+		// The editor's Set Numbering Value dialog asks for the number (as from the context menu).
+		expect(requestInput).toHaveBeenLastCalledWith("list.restart")
+
+		// Each menu's Define New item asks for list.define's dialog for its kind.
+		for (const [menu, item, kind] of [
+			["Bullet library", "Define new bullet…", "bullet"],
+			["Numbering library", "Define new number format…", "numbered"],
+			["Multilevel list", "Define new multilevel list…", "multilevel"]
+		] as const) {
+			fireEvent.click(screen.getByRole("button", { name: menu }))
+			fireEvent.click(await screen.findByRole("menuitem", { name: item }))
+			expect(requestInput).toHaveBeenLastCalledWith("list.define", kind)
+		}
+	})
+
+	it("defines a number format from its dialog", async () => {
+		const execute = vi.fn()
+		const onInputDone = vi.fn()
+
+		render(
+			<DocxListDefineDialog
+				inputRequest={{ type: "list.define", detail: "numbered", nonce: 5 }}
+				requestInput={vi.fn()}
+				onInputDone={onInputDone}
+				execute={execute}
+				media={{ addMedia: vi.fn(), releaseMedia: vi.fn() }}
+				editor={undefined}
+				pictures
+			/>
+		)
+
+		fireEvent.change(await screen.findByLabelText("Text before number"), { target: { value: "(" } })
+		fireEvent.change(screen.getByLabelText("Text after number"), { target: { value: ")" } })
+		fireEvent.change(screen.getByLabelText("Start at"), { target: { value: "3" } })
+		expect(screen.getByText("(4)")).toBeTruthy()
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(execute).toHaveBeenLastCalledWith({
+				type: "list.define",
+				levels: [{ format: "decimal", text: "(%1)", start: 3, jc: "left" }]
+			})
+		})
+		expect(onInputDone).toHaveBeenCalledWith(5)
+	})
+
+	it("defines a bullet from its dialog's characters, and refuses more than one", async () => {
+		const execute = vi.fn()
+
+		render(
+			<DocxListDefineDialog
+				inputRequest={{ type: "list.define", detail: "bullet", nonce: 6 }}
+				requestInput={vi.fn()}
+				onInputDone={vi.fn()}
+				execute={execute}
+				media={{ addMedia: vi.fn(), releaseMedia: vi.fn() }}
+				editor={undefined}
+				pictures
+			/>
+		)
+
+		const field = await screen.findByLabelText("Bullet character")
+
+		fireEvent.change(field, { target: { value: "ab" } })
+		expect(screen.getByRole("button", { name: "Apply" }).hasAttribute("disabled")).toBe(true)
+		fireEvent.click(screen.getByRole("button", { name: "★" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(execute).toHaveBeenLastCalledWith({
+				type: "list.define",
+				levels: [{ format: "bullet", text: "★", start: 1, jc: "left" }]
+			})
+		})
+	})
+
+	it("defines a picture bullet from a picture picked, and gives back the pictures not used", async () => {
+		const execute = vi.fn()
+		const handles = [11, 12]
+		const media = { addMedia: vi.fn(() => handles.shift()), releaseMedia: vi.fn() }
+		const urls = vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:bullet")
+		const revoked = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined)
+		// A PNG header (16 x 16): the dialog reads its size, never its pixels.
+		const png = new Uint8Array([
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0, 0, 0, 0
+		])
+		const pick = (): void => {
+			fireEvent.change(screen.getByLabelText("Picture…"), {
+				target: { files: [new File([png], "bullet.png", { type: "image/png" })] }
+			})
+		}
+
+		render(
+			<DocxListDefineDialog
+				inputRequest={{ type: "list.define", detail: "bullet", nonce: 7 }}
+				requestInput={vi.fn()}
+				onInputDone={vi.fn()}
+				execute={execute}
+				media={media}
+				editor={undefined}
+				pictures
+			/>
+		)
+
+		await screen.findByLabelText("Bullet character")
+		pick()
+		await screen.findByRole("button", { name: "Change picture…" })
+		// Another picture replaces the first, which goes back.
+		pick()
+		await waitFor(() => {
+			expect(media.releaseMedia).toHaveBeenCalledWith(11)
+		})
+		expect(media.addMedia).toHaveBeenCalledTimes(2)
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(execute).toHaveBeenLastCalledWith({
+				type: "list.define",
+				levels: [{ format: "bullet", text: "•", start: 1, jc: "left", picture: 12 }]
+			})
+		})
+		expect(revoked).toHaveBeenCalled()
+		urls.mockRestore()
+		revoked.mockRestore()
+	})
+
+	it("sets a numbered list's value from the dialog an input request opens, and refuses values past Word's", async () => {
+		const execute = vi.fn()
+		const onInputDone = vi.fn()
+
+		render(
+			<DocxNumberingValueDialog
+				editor={undefined}
+				inputRequest={{ type: "list.restart", nonce: 3 }}
+				onInputDone={onInputDone}
+				execute={execute}
+			/>
+		)
+
+		const field = await screen.findByLabelText("Set value to")
+
+		fireEvent.change(field, { target: { value: "40000" } })
+		expect(screen.getByRole("button", { name: "Set value" }).hasAttribute("disabled")).toBe(true)
+		fireEvent.change(field, { target: { value: "12" } })
+		fireEvent.click(screen.getByRole("button", { name: "Set value" }))
+		await waitFor(() => {
+			expect(execute).toHaveBeenLastCalledWith({ type: "list.restart", value: 12 })
+		})
+		expect(onInputDone).toHaveBeenCalledWith(3)
+	})
+
+	it("opens no dialog for another command's input request", () => {
+		render(
+			<DocxNumberingValueDialog
+				editor={undefined}
+				inputRequest={{ type: "paragraph.indent", nonce: 4 }}
+				onInputDone={vi.fn()}
+				execute={vi.fn()}
+			/>
+		)
+
+		expect(screen.queryByLabelText("Set value to")).toBeNull()
+	})
+
+	it("turns Restart and Continue off outside a numbered list", async () => {
+		const snapshot = ribbonSnapshot()
+
+		renderRibbon({ snapshot: { ...snapshot, enabled: { ...snapshot.enabled, "list.restart": false, "list.continue": false } } })
+		fireEvent.click(screen.getByRole("button", { name: "Numbering library" }))
+		expect((await screen.findByRole("menuitem", { name: "Restart at 1" })).getAttribute("aria-disabled")).toBe("true")
+		expect(screen.getByRole("menuitem", { name: "Continue numbering" }).getAttribute("aria-disabled")).toBe("true")
+		expect(screen.getByRole("menuitem", { name: "List format 1) 2) 3)" }).getAttribute("aria-disabled")).not.toBe("true")
 	})
 })

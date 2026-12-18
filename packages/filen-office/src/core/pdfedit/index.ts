@@ -46,3 +46,23 @@ export type {
 	PdfWidgetSummary,
 	PdfWidgetType
 } from "./state"
+export {
+	exportValueProblem,
+	fieldNameProblem,
+	isDesignFieldKind,
+	newFieldName,
+	optionsFromLines,
+	PDF_DESIGN_FIELD_KINDS,
+	PDF_FIELD_EXPORT_MAX,
+	PDF_FIELD_MAX_LENGTH,
+	PDF_FIELD_NAME_MAX,
+	PDF_FIELD_OPTION_MAX,
+	PDF_FIELD_OPTIONS_MAX,
+	PDF_FIELD_SIZES,
+	PDF_FIELD_TOOLTIP_MAX,
+	type PdfDesignFieldKind,
+	type PdfExportValueProblem,
+	type PdfFieldNameProblem,
+	type PdfFieldProperties
+} from "./formDesign"
+export { detectFormFields, PDF_DETECT_MAX_PER_PAGE, type DetectInput, type PdfDetectedField } from "./formDetect"

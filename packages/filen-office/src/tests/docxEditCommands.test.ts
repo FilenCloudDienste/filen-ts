@@ -222,7 +222,7 @@ describe("docx editor commands", () => {
 		select(session, third)
 		session.execute({ type: "list.numbered" })
 		expect(session.state.doc.child(2).attrs).toMatchObject({ numId: -1, ilvl: 0 })
-		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 2 }]])
+		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 2, start: { level: 0, value: 1 } }]])
 		expect(session.snapshot().paragraph.list).toBe("numbered")
 
 		// Indent and outdent move between levels.
@@ -420,7 +420,7 @@ describe("docx editor commands", () => {
 
 		select(session, third + doc.child(2).nodeSize)
 		session.execute({ type: "list.numbered" })
-		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 2 }]])
+		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 2, start: { level: 0, value: 1 } }]])
 		// Lists and styles nothing uses any more are not reported to the writer.
 		session.execute({ type: "history.undo" })
 		expect([...session.newLists]).toEqual([])
@@ -441,7 +441,7 @@ describe("docx editor commands", () => {
 
 		select(session, 1)
 		session.execute({ type: "list.numbered" })
-		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 5 }]])
+		expect([...session.newLists]).toEqual([[-1, { kind: "numbered", basedOn: 5, start: { level: 0, value: 1 } }]])
 	})
 
 	it("starts a built-in numbered list when only heading-linked numbering exists", async () => {

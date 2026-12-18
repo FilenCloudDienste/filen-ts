@@ -55,6 +55,43 @@ function sameHeight(a: number, b: number): boolean {
 	return (Number.isNaN(a) && Number.isNaN(b)) || a === b
 }
 
+// Paste Special's column widths: each column of `targets` takes the width column `sources[i]` has on `from` (the
+// default where it has none of its own), in one step; null when none changes.
+export async function copyColumnWidths(
+	document: XlsxDocument,
+	sheet: SheetId,
+	from: readonly XlsxColRange[],
+	sources: ArrayLike<number>,
+	targets: ArrayLike<number>,
+	changes: SheetChangeSink
+): Promise<SheetHandled> {
+	const model = await document.ready(sheet)
+	const before = model.cols
+	let cols: readonly XlsxColRange[] = before
+
+	if (targets.length > MAX_RESIZE_TARGETS) return { refused: { reason: "tooLarge" } }
+
+	for (let i = 0; i < targets.length; i++) {
+		const col = targets[i] ?? 0
+		const width = widthOf(from, sources[i] ?? 0)
+
+		if (!sameHeight(widthOf(cols, col), width)) cols = withWidth(cols, col, width)
+	}
+
+	if (cols === before) return null
+
+	const after = cols
+	const set = (value: readonly XlsxColRange[], sink: SheetChangeSink): void => {
+		model.cols = value
+		document.workbook.changes.sheetSection(sheet, "cols")
+		sink.layout(sheet)
+	}
+
+	set(after, changes)
+
+	return { bytes: (before.length + after.length) * 64, undo: sink => set(before, sink), redo: sink => set(after, sink) }
+}
+
 export async function resizeAxis(
 	document: XlsxDocument,
 	sheet: SheetId,

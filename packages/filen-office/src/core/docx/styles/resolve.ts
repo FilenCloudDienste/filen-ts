@@ -3,7 +3,7 @@
 // Public License v3.0. Rewritten for @filen/office around interned inputs and outputs.
 
 import type { EffectiveLevel, Numbering } from "../numbering/numbering"
-import { EMPTY_PARAGRAPH, EMPTY_RUN, EMPTY_TABLE } from "../props/parse"
+import { EMPTY_PARAGRAPH, EMPTY_RUN, EMPTY_TABLE, tabKind } from "../props/parse"
 import type {
 	BorderProps,
 	ColorProps,
@@ -707,7 +707,7 @@ export class PropertyResolver {
 		const tabs: ResolvedTabStop[] = []
 
 		for (const tab of acc.tabs ?? []) {
-			const kind = tab.alignment === "left" ? "start" : tab.alignment === "right" ? "end" : tab.alignment
+			const kind = tabKind(tab.alignment)
 
 			if (kind === "start" || kind === "center" || kind === "end" || kind === "decimal" || kind === "bar" || kind === "num") {
 				tabs.push({ alignment: kind, position: tab.position, leader: tab.leader ?? "none" })

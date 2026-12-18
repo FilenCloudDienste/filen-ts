@@ -54,8 +54,9 @@ export interface TableContext {
 	readonly calcext: boolean
 }
 
-// A run of a source row element's rows, as written.
-type Decision =
+// A run of a source row element's rows, as written; `nest`: the row groups opened or closed before it, where the
+// writer writes them (TableWriter.regroup).
+type Decision = (
 	| { readonly kind: "copy"; readonly count: number }
 	| {
 			readonly kind: "props"
@@ -66,6 +67,7 @@ type Decision =
 	// `count` rows alike from `target` (rows a column edit moved the cells of): written once, repeated.
 	| { readonly kind: "rewrite"; readonly target: number; readonly count: number }
 	| { readonly kind: "fresh"; readonly from: number; readonly to: number }
+) & { readonly nest?: string }
 
 interface SourceRowProps {
 	readonly heightPt: number
@@ -345,6 +347,39 @@ function collapsedColumnGroups(ranges: readonly XlsxColRange[]): Set<number> {
 // Rows of a table written from the model joined into one piece of the stream.
 const ROWS_PER_PIECE = 512
 
+const ROW_GROUP_END = "</table:table-row-group>"
+
+// Row groups opened and closed as rows go out, from each row's outline level (table:table-row-group, ODF 1.3 Part 3
+// §9.1.9); a group collapsed in the model written table:display="false" (§19.614). `collapsed` as collapsedRowGroups.
+class RowGroups {
+	private readonly collapsed: ReadonlySet<number>
+	// Per level, the row its group started at; `open` of them are open now.
+	private readonly starts: number[] = []
+	private open = 0
+
+	constructor(collapsed: ReadonlySet<number>) {
+		this.collapsed = collapsed
+	}
+
+	// Markup taking the groups to `level` before row `row`.
+	to(level: number, row: number): string {
+		let out = ""
+
+		for (; this.open > level; this.open--) out += ROW_GROUP_END
+
+		if (this.starts.length > level) this.starts.length = level
+
+		while (this.starts.length < level) this.starts.push(row)
+
+		for (; this.open < level; this.open++)
+			out += this.collapsed.has((this.starts[this.open] ?? row) * 16 + this.open + 1)
+				? '<table:table-row-group table:display="false">'
+				: "<table:table-row-group>"
+
+		return out
+	}
+}
+
 export class TableWriter {
 	private readonly context: TableContext
 	readonly entry: XlsxSheetEntry
@@ -398,6 +433,17 @@ export class TableWriter {
 	unheld: TableUnheld | null = null
 	// The row element under way is one of those.
 	private patching = false
+	// Its output is under way (rowEnd), and shapes placed anew in it are held out of it (shapesOf), by cell.
+	private holding = false
+	private readonly held = new Map<string, string>()
+	// The source's row groups left out and written from the rows' outline levels: an outline edit regrouped rows.
+	readonly regroup: boolean
+	private groups: RowGroups | null = null
+	// The row groups to write before the row element just started, when it is copied whole.
+	passNest = ""
+	// Rows inside table:table-header-rows, which holds rows alone (ODF 1.3 schema, table-table-header-rows): no group
+	// opens or closes there, the wrapper sitting inside the groups of its rows' one level.
+	private inHeaderRows = false
 	// The first rows of the row elements holding what the model does not carry, and whether one was written
 	// otherwise than copied (the save's proof then reads it all back, comparing those).
 	unheldRows: ReadonlySet<number> | null = null
@@ -420,6 +466,10 @@ export class TableWriter {
 		this.colAxis = sheet === null ? SourceAxis.identity(0) : sheet.colAxis
 		this.columnsMoved = !this.colAxis.identity
 		this.movedFrom = model instanceof OdsSheet ? model.movedFrom : SHEET_MAX_ROWS
+		this.regroup = source !== null && model.rowGroupsEdited === true
+
+		// Rows read back alone carry no group: the whole file's proof compares their levels.
+		if (this.regroup) this.spanRows = null
 	}
 
 	// --- Columns ---
@@ -715,6 +765,7 @@ export class TableWriter {
 		}
 		const first = this.sourceRow
 		const end = first + Math.min(repeat, SHEET_MAX_ROWS - first)
+		const firstTarget = this.nextTarget
 
 		this.patching = this.unheld?.rows.has(first) === true
 
@@ -814,7 +865,7 @@ export class TableWriter {
 			at += run
 		}
 
-		this.pending = decisions
+		this.pending = this.regroup && !this.inHeaderRows ? this.nested(decisions, firstTarget) : decisions
 		this.pendingProps = props
 
 		if (this.unheldRows?.has(first) === true && decisions.some(decision => decision.kind !== "copy")) this.rewroteUnheld = true
@@ -822,24 +873,113 @@ export class TableWriter {
 		if (decisions.length > 0) this.rowsWritten = true
 		if (decisions.some(decision => decision.kind !== "copy")) this.rowsChanged = true
 
-		return !this.patching && decisions.length === 1 && decisions[0]?.kind === "copy" && decisions[0].count === repeat
-			? "pass"
-			: "capture"
+		const pass = !this.patching && decisions.length === 1 && decisions[0]?.kind === "copy" && decisions[0].count === repeat
+
+		this.passNest = pass ? (this.pending[0]?.nest ?? "") : ""
+
+		return pass ? "pass" : "capture"
+	}
+
+	private rowGroups(): RowGroups {
+		this.groups ??= new RowGroups(this.collapsedRowGroups())
+
+		return this.groups
+	}
+
+	// Markup taking the row groups to the level of the header rows' first row, before their wrapper starts.
+	headerRowsStart(): string {
+		const markup = this.rowGroups().to(this.levelOf(this.nextTarget), this.nextTarget)
+
+		this.inHeaderRows = true
+
+		return markup
+	}
+
+	headerRowsEnd(): void {
+		this.inHeaderRows = false
+	}
+
+	private levelOf(row: number): number {
+		return rowOutline(this.view.rowProps(row).flags)
+	}
+
+	// `decisions`, the first going to target row `from`, each with the row groups to write before it; fresh rows split
+	// where their level changes (the others are alike throughout, levels changing only where a row's properties do).
+	private nested(decisions: readonly Decision[], from: number): Decision[] {
+		const groups = this.rowGroups()
+		const out: Decision[] = []
+		let row = from
+
+		for (const decision of decisions) {
+			switch (decision.kind) {
+				case "fresh": {
+					const points = new Set<number>([decision.from])
+
+					for (const stored of this.view.storeRowsIn(decision.from, decision.to)) {
+						points.add(stored)
+						if (stored + 1 < decision.to) points.add(stored + 1)
+					}
+
+					for (const run of this.view.runsIn(decision.from, decision.to)) {
+						points.add(Math.max(decision.from, run.first))
+						if (run.last + 1 < decision.to) points.add(run.last + 1)
+					}
+
+					const starts = [...points].sort((a, b) => a - b)
+					let start = decision.from
+					let level = this.levelOf(start)
+
+					for (const point of starts) {
+						const next = this.levelOf(point)
+
+						if (point === start || next === level) continue
+
+						out.push({ kind: "fresh", from: start, to: point, nest: groups.to(level, start) })
+						start = point
+						level = next
+					}
+
+					out.push({ kind: "fresh", from: start, to: decision.to, nest: groups.to(level, start) })
+					row = decision.to
+					break
+				}
+				case "copy":
+					out.push({ ...decision, nest: groups.to(this.levelOf(row), row) })
+					row += decision.count
+					break
+				case "props":
+					out.push({ ...decision, nest: groups.to(this.levelOf(decision.first), decision.first) })
+					row = decision.first + decision.count
+					break
+				case "rewrite":
+					out.push({ ...decision, nest: groups.to(this.levelOf(decision.target), decision.target) })
+					row = decision.target + decision.count
+					break
+			}
+		}
+
+		return out
 	}
 
 	// The captured row element: what replaces it.
 	// The captured row element: what replaces it, or (a row written again cell by cell) a function giving that once
 	// called, after the rows captured meanwhile, so the source rows are read back together.
 	rowEnd(captured: Uint8Array): string | Uint8Array | (() => string) {
-		const written = this.rowWritten(captured)
 		const unheld = this.unheld
+		const patching = this.patching && unheld !== null
 
-		if (!this.patching || unheld === null) return written
+		this.holding = patching
+
+		const written = this.rowWritten(captured)
+
+		this.holding = false
+
+		if (!patching) return written
 
 		this.patching = false
 
-		if (typeof written === "function") return () => movedRow(written(), unheld)
-		if (typeof written === "string") return movedRow(written, unheld)
+		if (typeof written === "function") return () => this.restoreHeld(movedRow(written(), unheld))
+		if (typeof written === "string") return this.restoreHeld(movedRow(written, unheld))
 
 		return encoder.encode(movedRow(decoder.decode(written), unheld))
 	}
@@ -881,13 +1021,20 @@ export class TableWriter {
 		bytes.set(close, open.length + body.length)
 
 		const job: QueuedRow = { bytes, decoded: null }
+		const holding = this.holding
 
 		this.queue.push(job)
 
 		return () => {
 			if (job.decoded === null) this.decodeQueue()
 
-			return this.rowOutput(element, decisions, props, job.decoded)
+			this.holding = holding
+
+			try {
+				return this.rowOutput(element, decisions, props, job.decoded)
+			} finally {
+				this.holding = false
+			}
 		}
 	}
 
@@ -920,7 +1067,8 @@ export class TableWriter {
 		// A validation's cells name it, so none may be on the row (the bytes are checked below) or newly written.
 		const validations = features.validations
 
-		if (!this.columnsMoved || features.notes !== null || features.links !== null) return false
+		// Rows regrouped: the groups go between the decisions' rows.
+		if (!this.columnsMoved || this.regroup || features.notes !== null || features.links !== null) return false
 		if (validations !== null && (validations.rows.size > 0 || validations.fresh.length > 0)) return false
 
 		for (const decision of decisions) {
@@ -973,6 +1121,8 @@ export class TableWriter {
 		}
 
 		for (const decision of decisions) {
+			if (decision.nest !== undefined && decision.nest !== "") out.push(decision.nest)
+
 			switch (decision.kind) {
 				case "copy":
 					out.push(open(decision.count) + body() + close)
@@ -1075,31 +1225,28 @@ export class TableWriter {
 		const last = Math.max(this.lastModelRow(), this.source === null ? 0 : -1)
 
 		const wrote = this.nextTarget <= last
-		// A new sheet's rows in groups as deep as their outline levels (table:table-row-group, ODF 1.3 Part 3 §9.1.9).
-		let level = 0
-		const grouped = this.source === null
-		const collapsed = grouped ? this.collapsedRowGroups() : null
+		// A new sheet's rows (a regrouped one's past the source's) in groups as deep as their outline levels.
+		const groups = this.source === null || this.regroup ? this.rowGroups() : null
 		const nest = (to: number, from: number): void => {
-			for (; level < to; level++)
-				out.push(
-					collapsed?.has(from * 16 + level + 1) === true
-						? '<table:table-row-group table:display="false">'
-						: "<table:table-row-group>"
-				)
-			for (; level > to; level--) out.push("</table:table-row-group>")
+			const markup = groups?.to(to, from) ?? ""
+
+			if (markup !== "") out.push(markup)
 		}
 
+		// Print titles are rows of one outline level (the converter keeps no others): table:table-header-rows holds rows
+		// alone, so it sits inside that level's groups.
 		const titles = this.fresh.titleRows ?? null
 
 		for (let row = this.nextTarget; row <= last;) {
-			if (grouped) nest((this.view.rowProps(row).flags & RowFlag.OUTLINE_MASK) >> RowFlag.OUTLINE_SHIFT, row)
-
 			// Print titles are a run of their own.
 			const stop =
 				titles === null
 					? last + 1
 					: Math.min(last + 1, row < titles.first ? titles.first : row <= titles.last ? titles.last + 1 : last + 1)
 
+			const inTitles = titles !== null && row > titles.first && row <= titles.last
+
+			if (groups !== null && !inTitles) nest(this.levelOf(row), row)
 			if (titles !== null && row === titles.first) out.push("<table:table-header-rows>")
 
 			row = this.spanFresh(row, stop, out)
@@ -1162,7 +1309,7 @@ export class TableWriter {
 
 			for (const row of this.fresh.rowBreaks ?? []) last = Math.max(last, row)
 		}
-		for (const map of [this.features.notes, this.features.links, this.fresh.frames])
+		for (const map of [this.features.notes, this.features.links, this.features.shapes, this.fresh.frames])
 			for (const cell of map?.keys() ?? []) last = Math.max(last, Number(cell.split(",")[0]))
 
 		return Math.min(SHEET_MAX_ROWS - 1, last)
@@ -1282,7 +1429,7 @@ export class TableWriter {
 		if (this.featureCols === null) {
 			const index = new Map<number, number[]>()
 
-			for (const map of [this.features.notes, this.features.links, this.fresh.frames]) {
+			for (const map of [this.features.notes, this.features.links, this.features.shapes, this.fresh.frames]) {
 				for (const cell of map?.keys() ?? []) {
 					const [at = 0, col = 0] = cell.split(",").map(Number)
 					let list = index.get(at)
@@ -1363,6 +1510,7 @@ export class TableWriter {
 				this.features.notes !== null ||
 				this.features.links !== null ||
 				this.features.validations !== null ||
+				this.features.shapes !== undefined ||
 				this.fresh.frames !== undefined
 
 			out.push(
@@ -1411,10 +1559,47 @@ export class TableWriter {
 					: element === null || source === undefined
 						? undefined
 						: tagAttribute(element.subarray(source.start, source.openEnd), "table:content-validation-name"),
-			kept:
-				element === null || source === undefined ? (this.fresh.frames?.get(`${row},${col}`) ?? "") : keptChildren(element, source),
+			kept: this.shapesOf(
+				`${row},${col}`,
+				element === null || source === undefined ? (this.fresh.frames?.get(`${row},${col}`) ?? "") : keptChildren(element, source)
+			),
 			formula: keptFormula(this.view.cell(row, col), element, source, decoded, sourceCol)
 		}
+	}
+
+	// A cell's shapes as a drawing edit left them (`kept`: as written). Those placed anew in a row whose addresses are
+	// moved after it is written (rowEnd) go in as a token, put back once they are.
+	private shapesOf(key: string, kept: string): string {
+		const edit = this.features.shapes?.get(key)
+
+		if (edit === undefined) return kept
+
+		let out = kept
+
+		for (const [was, now] of edit.swap) {
+			const at = out.indexOf(was)
+
+			if (at < 0) throw new CellRefused("a shape its cell does not hold")
+
+			out = out.slice(0, at) + now + out.slice(at + was.length)
+		}
+
+		if (edit.add === "") return out
+		if (!this.holding) return out + edit.add
+
+		this.held.set(key, edit.add)
+
+		return `${out}\u0000${key}\u0000`
+	}
+
+	// Markup with the shapes held out of it (shapesOf) put back. XML holds no NUL, so between each pair is a cell's key.
+	private restoreHeld(markup: string): string {
+		if (!markup.includes("\u0000")) return markup
+
+		return markup
+			.split("\u0000")
+			.map((part, k) => (k % 2 === 1 ? (this.held.get(part) ?? "") : part))
+			.join("")
 	}
 
 	// One cell element (or a run of alike ones) from the model.
@@ -1672,6 +1857,7 @@ export class TableWriter {
 						? modelNote === undefined
 						: modelNote !== undefined && modelNote.text === readNote.text && modelNote.author === readNote.author)
 				const sameLink = this.features.links === null || this.features.links.get(`${target},${from}`) === decoded.link(0, sourceCol)
+				const sameShapes = this.features.shapes?.has(`${target},${from}`) !== true
 				const sameValidation =
 					this.features.validations === null ||
 					this.features.validations.name(target, from) ===
@@ -1682,6 +1868,7 @@ export class TableWriter {
 					sameMerge &&
 					sameNote &&
 					sameLink &&
+					sameShapes &&
 					sameValidation &&
 					sameContent(model, read) &&
 					model.xf === read.xf

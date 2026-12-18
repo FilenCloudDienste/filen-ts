@@ -28,6 +28,7 @@ import {
 	PresentationError,
 	bodyHasText,
 	type Deck,
+	type Geometry,
 	type MediaRef,
 	type ShapeNode,
 	type SlideNode,
@@ -36,6 +37,8 @@ import {
 	type Xfrm
 } from "../model"
 import { shownThrough } from "../groupSpace"
+import { presetSites } from "../connectionSites"
+import { odfGlueAt } from "../connectors"
 import type { GroupMember, LayerRole, ShapeBodyKind, SlideLayer, SlideMediaInfo, SlideRender, TextPage } from "../output"
 import { LINE_FLOATS } from "../../text/displayList"
 import { turnOf } from "../text/vertical"
@@ -94,6 +97,8 @@ interface Entry {
 	readonly owner: SlideNode
 	readonly shape: ShapeNode
 	readonly role: LayerRole
+	// The shape is the rendered node's own (not a level's art under it).
+	readonly own: boolean
 	readonly levels: readonly ResolveLevel[]
 	readonly chain: readonly PlaceholderLevel[]
 	// EMU; a zero box at the origin when no level has one (resolvedXfrm).
@@ -181,9 +186,11 @@ function remembered<T>(map: Map<SlideNode, Held<T>>, node: SlideNode, key: strin
 
 const FRAME_MARK = "foFrame"
 
-function roleOf(owner: SlideNode, shape: ShapeNode): LayerRole {
-	if (owner.kind === "master" || owner.kind === "notesMaster" || owner.kind === "handoutMaster") return "master"
-	if (owner.kind === "layout") return "layout"
+// `own`: the shape is the rendered node's own (a layout or master rendered on its own, as the Slide Master view shows
+// it, takes its shapes' own roles; drawn under a slide they are its art).
+function roleOf(owner: SlideNode, shape: ShapeNode, own: boolean): LayerRole {
+	if (!own && (owner.kind === "master" || owner.kind === "notesMaster" || owner.kind === "handoutMaster")) return "master"
+	if (!own && owner.kind === "layout") return "layout"
 	if (shape.ph !== undefined && shape.kind !== "frame") return "placeholder"
 
 	switch (shape.kind) {
@@ -372,6 +379,36 @@ function lineOf(
 	return path.length >= 4 ? { path } : {}
 }
 
+// The connection sites of a shape drawn from a preset geometry (its resolved spPr in the scratch tree): x y pairs in
+// EMU of the box before its turn and flips, a:cxnLst order. None for a line, a custom geometry or a graphic frame.
+function sitesOf(entry: Entry, reader: DrawingReader, document: XmlDocument, tree: number, xfrm: Xfrm, odf: boolean): number[] | undefined {
+	const kind = entry.shape.kind
+
+	if ((kind !== "sp" && kind !== "pic") || tree < 0) return undefined
+
+	const spPr = reader.child(document.firstChildElement(tree), D.P, "spPr")
+
+	if (spPr < 0 || reader.child(spPr, D.A, "custGeom") >= 0) return undefined
+
+	const preset = reader.attr(reader.child(spPr, D.A, "prstGeom"), "prst") ?? "rect"
+
+	if (LINE_PRESETS.has(preset)) return undefined
+
+	const { adjust } = shapeGeometry(reader, spPr)
+	const sites = presetSites(preset, xfrm.cx, xfrm.cy, adjust)
+
+	if (sites === undefined) return undefined
+
+	const out = Array.from(sites)
+
+	// ODF glues an end only to the middle of a side of a shape: another site is NaN (its index kept, a:cxnLst order).
+	if (odf)
+		for (let k = 0; k + 1 < out.length; k += 2)
+			if (odfGlueAt(xfrm.cx, xfrm.cy, out[k] ?? 0, out[k + 1] ?? 0) === undefined) out[k] = out[k + 1] = Number.NaN
+
+	return out
+}
+
 // One resolved element. `local`: the top-level element in its own box (offset and rotation in the layer matrix).
 // `editable`: a shape of the rendered node, however deep in its groups (what the editor enters), so one with no
 // visible text still gets its text box (a group member's on a layer of its own over the group's drawing).
@@ -545,7 +582,7 @@ function buildScratch(
 		const levels = resolveLevels(services, owner, shape, chain)
 		const slideSpace = (shape.kind === "ink" || shape.kind === "opaque") && levels[0]?.source !== undefined
 		const xfrm = slideSpace ? slideXfrm(deck) : resolvedXfrm(levels)
-		const entry: Entry = { owner, shape, role: roleOf(owner, painted), levels, chain, xfrm, slideSpace }
+		const entry: Entry = { owner, shape, role: roleOf(owner, painted, own), own, levels, chain, xfrm, slideSpace }
 
 		entries.push(entry)
 
@@ -851,8 +888,8 @@ async function renderOnce(
 					clock,
 					report,
 					layers,
-					// Prompts are a slide's own (never a layout's or master's on their own render).
-					node.kind === "slide" ? options.prompts : undefined
+					// Prompts are a slide's own, and a layout's or master's on their own render (the Slide Master view).
+					node.kind === "slide" || node.kind === "layout" || node.kind === "master" ? options.prompts : undefined
 				)
 
 				if (stale()) return undefined
@@ -863,7 +900,14 @@ async function renderOnce(
 				const shape = entry.shape
 				const body = bodyKindOf(shape)
 				const line = lineOf(entry, part.reader, part.document, part.trees[k] ?? -1, entry.xfrm)
-				const members = entryMembers(entry, services)
+				// Only the editor's renders need the sites and the glue.
+				const glue = options.prompts !== undefined
+				const sites =
+					glue && line === undefined
+						? sitesOf(entry, part.reader, part.document, part.trees[k] ?? -1, entry.xfrm, deck.format === "odp")
+						: undefined
+				const route = glue && deck.format === "odp" ? ownRoute(shape) : undefined
+				const members = entryMembers(entry, services, glue && deck.format === "odp")
 				const box = {
 					id: shape.id,
 					xfrm: { ...entry.xfrm },
@@ -871,8 +915,12 @@ async function renderOnce(
 					...(shape.locks === undefined ? {} : { locks: shape.locks }),
 					...(line === undefined ? {} : { line: true as const }),
 					...(line?.path === undefined ? {} : { path: line.path }),
+					...(route === undefined ? {} : { route }),
+					...(glue && shape.kind === "cxnSp" ? { connection: shape.connection ?? {} } : {}),
+					...(sites === undefined ? {} : { sites }),
 					...(body === undefined ? {} : { body }),
-					...(members === undefined ? {} : { members })
+					...(members === undefined ? {} : { members }),
+					...(shape.ph === undefined ? {} : { placeholder: { type: shape.ph.type, idx: shape.ph.idx } })
 				}
 
 				for (let layer = first; layer < layers.length; layer++) layers[layer] = { ...(layers[layer] as SlideLayer), box }
@@ -967,7 +1015,7 @@ function layerBase(
 
 	return {
 		shape: { slide: entry.owner.ref, id },
-		role: child === undefined ? entry.role : roleOf(entry.owner, child),
+		role: child === undefined ? entry.role : roleOf(entry.owner, child, entry.own),
 		...(alt === undefined || alt === "" ? {} : { alt }),
 		...(actions === undefined ? {} : { actions }),
 		...(lock === undefined ? {} : { lock }),
@@ -1018,17 +1066,44 @@ function heldRoles(shape: ShapeNode): LayerRole[] {
 // per entry (the scratch keeps its entries per slide revision).
 const membersOf = new WeakMap<Entry, readonly GroupMember[]>()
 
-function entryMembers(entry: Entry, services: RenderServices): readonly GroupMember[] | undefined {
+// `routes`: members carry an ODF connector's route of its own (ownRoute). Those are built afresh for every render (a
+// sent render's arrays are transferred); the rest are kept per entry.
+function entryMembers(entry: Entry, services: RenderServices, routes: boolean): readonly GroupMember[] | undefined {
 	if (entry.shape.kind !== "grpSp" || entry.shape.children === undefined) return undefined
+
+	if (routes && holdsRoute(entry.shape.children, 0))
+		return groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, true)
 
 	let members = membersOf.get(entry)
 
 	if (members === undefined) {
-		members = groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0)
+		members = groupMembers(entry.owner, services, entry.shape.children, [entry.xfrm], entry.shape.lock, 0, false)
 		membersOf.set(entry, members)
 	}
 
 	return members
+}
+
+// Whether a connector among `shapes` (groups' members included) has a route of its own.
+function holdsRoute(shapes: readonly ShapeNode[], depth: number): boolean {
+	return (
+		depth <= 128 &&
+		shapes.some(
+			shape =>
+				(shape.kind === "cxnSp" && shape.props?.geometry?.kind === "custom") ||
+				(shape.children !== undefined && holdsRoute(shape.children, depth + 1))
+		)
+	)
+}
+
+// A connector's route of its own (a custom outline), copied: a render's arrays are transferred, which would detach the
+// model's.
+function ownRoute(shape: ShapeNode): Geometry | undefined {
+	const geometry = shape.props?.geometry
+
+	if (shape.kind !== "cxnSp" || geometry?.kind !== "custom") return undefined
+
+	return { ...geometry, paths: geometry.paths.map(path => ({ ...path, commands: path.commands.slice(), coords: path.coords.slice() })) }
 }
 
 // Whether a member draws as a line between two ends: a connector, or a shape whose geometry (its edit's, else its
@@ -1056,7 +1131,8 @@ function groupMembers(
 	shapes: readonly ShapeNode[],
 	chain: readonly Xfrm[],
 	groupLock: ShapeNode["lock"],
-	depth: number
+	depth: number,
+	routes: boolean
 ): GroupMember[] {
 	const out: GroupMember[] = []
 
@@ -1071,17 +1147,19 @@ function groupMembers(
 		const lock = shape.lock ?? groupLock
 		const members =
 			shape.kind === "grpSp" && shape.children !== undefined
-				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1)
+				? groupMembers(owner, services, shape.children, [...chain, own], lock, depth + 1, routes)
 				: undefined
+		const route = routes ? ownRoute(shape) : undefined
 
 		out.push({
 			id: shape.id,
-			role: roleOf(owner, shape),
+			role: roleOf(owner, shape, true),
 			own: { ...own },
 			xfrm: shownThrough(chain, own),
 			...(shape.alt === undefined ? {} : { alt: { ...shape.alt } }),
 			...(shape.locks === undefined ? {} : { locks: shape.locks }),
 			...(memberLine(services, shape) ? { line: true as const } : {}),
+			...(route === undefined ? {} : { route }),
 			...(body === undefined ? {} : { body }),
 			...(lock === undefined ? {} : { lock }),
 			...(shape.media === undefined ? {} : { media: mediaInfo(shape.media, owner, shape.id) }),

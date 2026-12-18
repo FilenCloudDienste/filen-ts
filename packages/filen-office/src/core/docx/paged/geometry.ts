@@ -491,7 +491,8 @@ export class PagedGeometry {
 		return range
 	}
 
-	// The text a list marker draws before the paragraph holding `pos` ("1.\t"), or "" (none, or not laid out).
+	// The text a list marker draws before the paragraph holding `pos` ("1.\t"), or "" (none, or not laid out). A
+	// picture bullet (the marker's one object) reads as a bullet character.
 	markerText(pos: number): string {
 		const block = this.textblock(pos)
 		const found = block === undefined ? undefined : this.sourceOf(block)
@@ -500,7 +501,7 @@ export class PagedGeometry {
 
 		const start = this.mapOf(found.page, found.source, found.located).toLayout[0] ?? 0
 
-		return start > 0 ? (found.page.sourceTexts[found.source] ?? "").slice(0, start) : ""
+		return start > 0 ? (found.page.sourceTexts[found.source] ?? "").slice(0, start).replaceAll("\ufffc", "\u2022") : ""
 	}
 
 	// ---- positions -> boxes -------------------------------------------------------------------------------

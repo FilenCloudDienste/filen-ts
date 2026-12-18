@@ -19,6 +19,8 @@ export const previewDocxPdf = {
 	previewDocxPdfContentLeftOut: "Some content could not be included in the PDF",
 	/** Toast after the PDF was downloaded, when pictures the PDF cannot carry (unreadable or unsupported images, placeholders) were left out */
 	previewDocxPdfSimplified: "Some pictures could not be included in the PDF",
+	/** Toast after the PDF was downloaded, when shape effects shown on screen (shadows, glows, reflections, soft edges, blurs) were left out of it */
+	previewDocxPdfEffectsLeftOut: "Shadows and other shape effects are not included in the PDF",
 	/** Toast after the PDF was downloaded, when some text was drawn without its font's shaping (ligatures, joined or reordered letters) because the font asked for more work than allowed */
 	previewDocxPdfUnshaped: "Some text in the PDF is drawn without its font's letter shaping",
 	/** Toast when the PDF export failed */

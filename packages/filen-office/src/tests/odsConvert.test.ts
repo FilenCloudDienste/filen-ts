@@ -65,14 +65,16 @@ function formulaAt(document: XlsxDocument, sheet: number, row: number, col: numb
 	return id < 0 ? null : document.formulaText(sheetModel, id, row, col)
 }
 
-function rowHidden(document: XlsxDocument, sheet: number, row: number): boolean {
-	const sheetModel = model(document.workbook, sheet)
+function rowFlagsOf(sheetModel: XlsxSheetModel, row: number): number {
 	const store = sheetModel.store as SheetStore
 	const block = store.blocks[store.blockOf(row)]
 	const index = block === undefined || row < block.firstRow ? -1 : block.rowIndex(row)
-	const flags = block !== undefined && index >= 0 ? (block.rowFlags[index] ?? 0) : (rowRunAt(sheetModel.rowRuns, row)?.flags ?? 0)
 
-	return (flags & RowFlag.HIDDEN) !== 0
+	return block !== undefined && index >= 0 ? (block.rowFlags[index] ?? 0) : (rowRunAt(sheetModel.rowRuns, row)?.flags ?? 0)
+}
+
+function rowHidden(document: XlsxDocument, sheet: number, row: number): boolean {
+	return (rowFlagsOf(model(document.workbook, sheet), row) & RowFlag.HIDDEN) !== 0
 }
 
 const NUMBER_CELLS =
@@ -326,6 +328,32 @@ describe("xlsx to ods", () => {
 
 		expect(result.lossy).toEqual([{ kind: "pageSetup", count: 1, sheets: ["T"] }])
 		expect(back.workbook.definedNames.some(name => name.name === "_xlnm.Print_Titles")).toBe(false)
+	})
+
+	it("writes print titles of one outline level inside that level's row group, never a group inside them", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "T",
+					body:
+						'<sheetData><row r="1" outlineLevel="1"><c r="A1"><v>1</v></c></row><row r="2" outlineLevel="1"><c r="A2"><v>2</v></c></row>' +
+						'<row r="3" outlineLevel="1"><c r="A3"><v>3</v></c></row><row r="4"><c r="A4"><v>4</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<definedNames><definedName name="_xlnm.Print_Titles" localSheetId="0">T!$1:$2</definedName></definedNames>'
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const content = strFromU8(unzipSync(result.bytes)["content.xml"] ?? new Uint8Array(0))
+		const header = /<table:table-header-rows>(.*?)<\/table:table-header-rows>/.exec(content)?.[1] ?? ""
+
+		expect(content).toContain("<table:table-row-group><table:table-header-rows>")
+		expect(header).not.toContain("table:table-row-group")
+
+		const back = await readOds(result.bytes)
+		const sheet = model(back.workbook, 0)
+
+		expect(back.workbook.definedNames.find(name => name.name === "_xlnm.Print_Titles")?.formula).toBe("'T'!$1:$2")
+		expect([0, 1, 2, 3].map(row => (rowFlagsOf(sheet, row) & RowFlag.OUTLINE_MASK) >> RowFlag.OUTLINE_SHIFT)).toEqual([1, 1, 1, 0])
 	})
 
 	it("keeps a sheet's protection without its password, and its print area", async () => {
@@ -784,6 +812,29 @@ describe("xlsx to ods", () => {
 		expect(shownRows(await readOds(result.bytes), 0)).toEqual([["-", "1,234", "-5"]])
 		expect(conditions.slice(0, conditions.indexOf("value()=0"))).not.toContain("value()>=0")
 		expect(conditions).toContain("value()=0")
+	})
+
+	it("flattens a pattern fill to its background colour, an automatic background to no fill", async () => {
+		const styles =
+			'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
+			'<fill><patternFill patternType="lightUp"><fgColor rgb="FFFF0000"/><bgColor indexed="64"/></patternFill></fill>' +
+			'<fill><patternFill patternType="lightUp"><fgColor rgb="FFFF0000"/><bgColor rgb="FF00FF00" indexed="64"/></patternFill></fill></fills>' +
+			'<borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			'<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0" applyFill="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/></cellXfs>'
+		const source = buildWorkbook({
+			styles,
+			sheets: [
+				{ name: "S", body: '<sheetData><row r="1"><c r="A1" s="1"><v>1</v></c><c r="B1" s="2"><v>2</v></c></row></sheetData>' }
+			]
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const files = unzipSync(result.bytes)
+		const xml = strFromU8(files["content.xml"] ?? new Uint8Array(0)) + strFromU8(files["styles.xml"] ?? new Uint8Array(0))
+		const colors = [...xml.matchAll(/fo:background-color="([^"]*)"/g)].map(match => match[1])
+
+		expect(colors).toContain("#00ff00")
+		expect(colors).not.toContain("#000000")
+		expect(colors).not.toContain("#ff0000")
 	})
 
 	it("writes a link on formatted text inside each span, where LibreOffice reads its text", async () => {

@@ -1,6 +1,6 @@
 import { decodeUtf8 } from "../../xml/index"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { formulaTranslator } from "../../sheet/refs/formulaRefs"
 import { sortStateMarkup } from "../../sheet/filter/autoFilter"
@@ -168,21 +168,7 @@ async function sortRefusal(
 						return { reason: "structureLocked", detail: section }
 				}
 
-		for (const relationship of liveRelationships(document.workbook, model.part, model.relationships.all)) {
-			if (relationship.external || relationship.partName === undefined) continue
-
-			if (!relationship.type.endsWith("/pivotTable")) continue
-
-			const bytes = await state.partBytes(relationship.partName)
-
-			if (bytes === null) continue
-
-			for (const match of decodeUtf8(bytes).matchAll(/<(?:\w+:)?location\b[^>]*\sref="([^"]*)"/g)) {
-				const location = parseRef(match[1] ?? "")
-
-				if (location === null || intersects(location, area)) return { reason: "pivot" }
-			}
-		}
+		if (await meetsPivot(document, model, area)) return { reason: "pivot" }
 	} catch (error) {
 		if (error instanceof RefRefused) return error.refusal
 
@@ -197,6 +183,30 @@ async function sortRefusal(
 	}
 
 	return null
+}
+
+// Whether a pivot table of the sheet lies over `area` (one whose location does not read may lie anywhere). Throws
+// RefRefused when a pivot table part is another edit's.
+export async function meetsPivot(document: XlsxDocument, model: XlsxSheetModel, area: SheetRange): Promise<boolean> {
+	const state = refState(document.workbook)
+
+	for (const relationship of liveRelationships(document.workbook, model.part, model.relationships.all)) {
+		if (relationship.external || relationship.partName === undefined) continue
+
+		if (!relationship.type.endsWith("/pivotTable")) continue
+
+		const bytes = await state.partBytes(relationship.partName)
+
+		if (bytes === null) continue
+
+		for (const match of decodeUtf8(bytes).matchAll(/<(?:\w+:)?location\b[^>]*\sref="([^"]*)"/g)) {
+			const location = parseRef(match[1] ?? "")
+
+			if (location === null || intersects(location, area)) return true
+		}
+	}
+
+	return false
 }
 
 function hiddenCol(model: XlsxSheetModel, col: number): boolean {
@@ -309,19 +319,7 @@ export async function sortRange(
 	const { sheet, range, orientation, header, caseSensitive, keys } = command
 	const rows = orientation === "rows"
 
-	if (
-		!Number.isInteger(range.startRow) ||
-		!Number.isInteger(range.endRow) ||
-		!Number.isInteger(range.startCol) ||
-		!Number.isInteger(range.endCol) ||
-		range.startRow < 0 ||
-		range.startCol < 0 ||
-		range.endRow >= SHEET_MAX_ROWS ||
-		range.endCol >= SHEET_MAX_COLS ||
-		range.startRow > range.endRow ||
-		range.startCol > range.endCol
-	)
-		return { refused: { reason: "tooLarge" } }
+	if (!lineRangeInGrid(range)) return { refused: { reason: "tooLarge" } }
 
 	if (keys.length === 0 || keys.length > MAX_SORT_KEYS) return { refused: { reason: "unsupported", detail: "sortKeys" } }
 
@@ -333,6 +331,81 @@ export async function sortRange(
 		if (!Number.isInteger(key.index) || !inside) return { refused: { reason: "unsupported", detail: "sortKeys" } }
 	}
 
+	return reorderLines(
+		document,
+		{ sheet, range, rows, header, caseSensitive },
+		lines => sortOrder(lines.count, keys, (key, item) => lines.value(item, keys[key]?.index ?? 0)),
+		(model, tables, area) => sortStateEdit(document, model, tables, command, area),
+		changes,
+		slicing
+	)
+}
+
+function lineRangeInGrid(range: SheetRange): boolean {
+	return (
+		Number.isInteger(range.startRow) &&
+		Number.isInteger(range.endRow) &&
+		Number.isInteger(range.startCol) &&
+		Number.isInteger(range.endCol) &&
+		range.startRow >= 0 &&
+		range.startCol >= 0 &&
+		range.endRow < SHEET_MAX_ROWS &&
+		range.endCol < SHEET_MAX_COLS &&
+		range.startRow <= range.endRow &&
+		range.startCol <= range.endCol
+	)
+}
+
+// The lines (rows, or columns) of a range that a reorder moves: past the header, no further than the store holds
+// anything (the rest are blank and stay last), and of those the visible ones (hidden lines stay where they are), as
+// offsets from `firstLine`.
+export interface MovableLines {
+	readonly firstLine: number
+	readonly lastLine: number
+	readonly visible: readonly number[]
+}
+
+export function movableLines(model: XlsxSheetModel, range: SheetRange, rows: boolean, header: boolean): MovableLines {
+	const store = model.store as SheetStore
+	const firstLine = (rows ? range.startRow : range.startCol) + (header ? 1 : 0)
+	const lastLine = Math.min(rows ? range.endRow : range.endCol, (rows ? store.rowExtent : store.colExtent) - 1)
+	const visible: number[] = []
+
+	for (let line = 0; line <= lastLine - firstLine; line++) {
+		const index = firstLine + line
+		const hidden = rows ? (rowState(store, index).flags & RowFlag.HIDDEN) !== 0 : hiddenCol(model, index)
+
+		if (!hidden) visible.push(line)
+	}
+
+	return { firstLine, lastLine, visible }
+}
+
+// The visible lines a reorder places, as its arrangement reads them: `count` of them, the `item`th at sheet line
+// `line(item)`, its cell at `position` (a column of a row, a row of a column) as a sort compares it.
+export interface LineArrangement {
+	readonly count: number
+	line(item: number): number
+	value(item: number, position: number): SortValue
+}
+
+// Lines of `target.range` reordered, as sort.apply moves them: `arrange` gives, for each visible place in order, the
+// item whose cells it takes (a permutation of 0..count-1). `stateEdit` is a sort state written with the moves.
+export async function reorderLines(
+	document: XlsxDocument,
+	target: {
+		readonly sheet: SheetId
+		readonly range: SheetRange
+		readonly rows: boolean
+		readonly header: boolean
+		readonly caseSensitive: boolean
+	},
+	arrange: (lines: LineArrangement) => ArrayLike<number>,
+	stateEditOf: ((model: XlsxSheetModel, tables: readonly FilterTable[], area: SheetRange) => SortStateEdit | null) | null,
+	changes: SheetChangeSink,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const { sheet, range, rows, header, caseSensitive } = target
 	const model = await document.ready(sheet, slicing)
 	const store = model.store as SheetStore
 	let tables: FilterTable[]
@@ -345,10 +418,7 @@ export async function sortRange(
 		throw error
 	}
 
-	// The lines that move: past the header, and no further than the store holds anything (the rest are blank and
-	// stay last).
-	const firstLine = (rows ? range.startRow : range.startCol) + (header ? 1 : 0)
-	const lastLine = Math.min(rows ? range.endRow : range.endCol, (rows ? store.rowExtent : store.colExtent) - 1)
+	const { firstLine, lastLine, visible } = movableLines(model, range, rows, header)
 	const area: SheetRange = rows
 		? {
 				startRow: firstLine,
@@ -362,7 +432,7 @@ export async function sortRange(
 				startRow: range.startRow,
 				endRow: Math.min(range.endRow, Math.max(range.startRow, store.rowExtent - 1))
 			}
-	const stateEdit = lastLine < firstLine ? null : sortStateEdit(document, model, tables, command, area)
+	const stateEdit = lastLine < firstLine || stateEditOf === null ? null : stateEditOf(model, tables, area)
 
 	if (lastLine < firstLine) return null
 
@@ -379,17 +449,9 @@ export async function sortRange(
 
 	if (!Array.isArray(merged)) return { refused: merged }
 
-	// Hidden lines stay where they are; the visible ones are sorted among the visible places.
 	const lineCount = lastLine - firstLine + 1
-	const visible: number[] = []
 
-	for (let line = 0; line < lineCount; line++) {
-		const index = firstLine + line
-		const hidden = rows ? (rowState(store, index).flags & RowFlag.HIDDEN) !== 0 : hiddenCol(model, index)
-
-		if (!hidden) visible.push(line)
-	}
-
+	// Hidden lines stay where they are; the visible ones are arranged among the visible places.
 	let cells = gatherCells(store, area, rows, lineCount)
 	const sortScratch = sortValueScratch()
 	const valueOf = (line: number, position: number): SortValue => {
@@ -402,7 +464,11 @@ export async function sortRange(
 
 		return fillCellSortValue(document, model, row, col, slot, caseSensitive, sortScratch)
 	}
-	const order = sortOrder(visible.length, keys, (key, item) => valueOf(visible[item] ?? 0, keys[key]?.index ?? 0))
+	const order = arrange({
+		count: visible.length,
+		line: item => firstLine + (visible[item] ?? 0),
+		value: (item, position) => valueOf(visible[item] ?? 0, position)
+	})
 	// The line each visible place takes its cells from.
 	const moves: number[] = []
 

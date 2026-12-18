@@ -26,6 +26,8 @@ import {
 	wholeAxis,
 	type SheetShortcut
 } from "@filen/office/react/sheet"
+import { fetchFontAssets } from "@filen/office/dom/docx"
+import { OFFICE_FONT_URLS } from "virtual:office-fonts"
 import { onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
 import { paneAfter } from "@/features/spreadsheet/components/sheetPanes"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
@@ -41,6 +43,8 @@ import { sayClipboardRefusal, useSheetClipboard } from "@/features/spreadsheet/c
 import { SheetFormulaBar } from "@/features/spreadsheet/components/sheetFormulaBar"
 import { openSheetFind, stepSheetFind } from "@/features/spreadsheet/find/findState"
 import { SheetAxisDialog, type SheetAxisDialogKind } from "@/features/spreadsheet/components/sheetAxisDialog"
+import { PasteSpecialDialog } from "@/features/spreadsheet/clipboard/pasteSpecialDialog"
+import { painterEscape, usePainterState, useSheetFormatPainter } from "@/features/spreadsheet/clipboard/sheetFormatPainter"
 import { SheetFindBar } from "@/features/spreadsheet/find/sheetFindBar"
 import { SheetGridMenu } from "@/features/spreadsheet/components/sheetGridMenu"
 import {
@@ -90,8 +94,11 @@ import { useSheetAutosave } from "@/features/spreadsheet/save/useSheetAutosave"
 import { useSheetFill } from "@/features/spreadsheet/fill/useSheetFill"
 import { useSheetObjects } from "@/features/spreadsheet/objects/useSheetObjects"
 import { useSheetCharts } from "@/features/spreadsheet/charts/useSheetCharts"
+import { useSheetPivots } from "@/features/spreadsheet/pivot/useSheetPivots"
+import { useSheetNames } from "@/features/spreadsheet/names/useSheetNames"
 import { useSheetAnnotations } from "@/features/spreadsheet/comments/useSheetAnnotations"
 import { useSheetSortFilter } from "@/features/spreadsheet/data/filterExtension"
+import { useSheetDataTools } from "@/features/spreadsheet/data/dataToolsExtension"
 import { useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
 import { useSheetFormula } from "@/features/spreadsheet/formulaBar/useSheetFormula"
 import { useSheetTouch } from "@/features/spreadsheet/touch/useSheetTouch"
@@ -118,6 +125,10 @@ const LAYER_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
 	"zoomReset"
 ])
 const MAC = isMacPlatform()
+
+// The bundled fonts cell text draws in where the fonts a workbook names are not installed (Carlito for Calibri, …),
+// fetched once a sheet first uses one.
+const SHEET_FONTS = fetchFontAssets(OFFICE_FONT_URLS)
 
 // The sheet tabs' commands the keyboard asks for (sheetTabs.tsx takes them).
 type TabShortcut =
@@ -227,6 +238,10 @@ export function SheetBody({
 	const containerRef = useRef<HTMLDivElement>(null)
 	const [xlsxAsked, setXlsxAsked] = useState(false)
 	const [axisAsked, setAxisAsked] = useState<SheetAxisDialogKind | null>(null)
+	// Asked with the session's own copy to paste ("own") or text from elsewhere ("other").
+	const [pasteSpecialAsked, setPasteSpecialAsked] = useState<"own" | "other" | null>(null)
+	const painter = useSheetFormatPainter(model)
+	const painting = usePainterState(painter) !== "off"
 	const [xlsxSaving, setXlsxSaving] = useState(false)
 	const [circularWarned, setCircularWarned] = useState(false)
 	const text = isTextSheetKind(kind)
@@ -466,6 +481,7 @@ export function SheetBody({
 
 	const annotations = useSheetAnnotations({ grid, gridRef, handle, canEdit: cellsWritable, text })
 	const sortFilter = useSheetSortFilter({ grid, gridRef, handle, canEdit: cellsWritable, text, run })
+	const dataTools = useSheetDataTools({ grid, kind, canEdit: cellsWritable, text })
 	const conditional = useSheetConditional({ grid, model, gridRef, session: handle.session, canEdit: cellsWritable, text, run })
 	const formula = useSheetFormula({ grid, gridRef, handle, canEdit: cellsWritable, run })
 	const fill = useSheetFill({ grid, canEdit: cellsWritable, run })
@@ -486,6 +502,8 @@ export function SheetBody({
 					}
 	})
 	const charts = useSheetCharts({ grid, gridRef, handle, canEdit, text })
+	const pivots = useSheetPivots({ grid, handle, canEdit: cellsWritable, text })
+	const names = useSheetNames({ grid, canEdit: cellsWritable, text })
 	// Pictures, shapes and chart frames: their overlay goes first, under the other features' cards and popovers.
 	const objects = useSheetObjects({
 		grid,
@@ -503,8 +521,11 @@ export function SheetBody({
 	const extensions: readonly SheetBodyExtension[] = [
 		objects,
 		charts.extension,
+		pivots.extension,
+		names,
 		annotations,
 		sortFilter,
+		dataTools,
 		conditional,
 		formula,
 		fill,
@@ -681,6 +702,13 @@ export function SheetBody({
 				pasteClipboard(true)
 
 				return true
+			// A text file holds no formats, links or numbers to combine: its paste is the plain one.
+			case "pasteSpecial":
+				if (cellsWritable && !text && !cellless) {
+					setPasteSpecialAsked(model.clipId() === undefined ? "other" : "own")
+				}
+
+				return true
 			case "clearFormats":
 			case "clearAll":
 				if (cellsWritable && !text) {
@@ -806,6 +834,9 @@ export function SheetBody({
 			})
 		},
 		paste: pasteClipboard,
+		pasteSpecial: () => {
+			handleShortcut("pasteSpecial")
+		},
 		shortcut: shortcut => {
 			handleShortcut(shortcut)
 		},
@@ -895,6 +926,7 @@ export function SheetBody({
 						formats={!text}
 						onFormat={format}
 						actions={ribbon}
+						{...(!text && { painter })}
 						viewOnly={!mayEdit}
 						file={fileMenu}
 						status={
@@ -923,6 +955,7 @@ export function SheetBody({
 					canEdit={cellsWritable}
 					formula={formula}
 					formulaHelper={!text}
+					text={text}
 				>
 					{grid.failed !== null ? (
 						<span
@@ -1025,12 +1058,16 @@ export function SheetBody({
 								describeCell={(cell, value) => (value === "" ? cell : t("previewSheetActiveCell", { cell, text: value }))}
 								describeSelection={range => t("previewSheetRangeSelected", { range })}
 								onTouchMenu={touch.onTouchMenu}
+								onSelectEnd={() => painter.paint()}
+								painting={painting}
+								onKey={event => painterEscape(painter, event)}
 								onConfirmReplace={moveReplace.ask}
 								onShortcut={handleShortcut}
 								bindings={bindings}
 								numberFormats={numberFormats}
 								onEditorKey={formula.editorKey}
 								extensions={gridExtensions(extensions)}
+								fonts={SHEET_FONTS}
 							>
 								{extensions.map(extension => (
 									<Fragment key={extension.id}>{extension.overlay}</Fragment>
@@ -1050,12 +1087,13 @@ export function SheetBody({
 						</div>
 					</SheetGridMenu>
 				</div>
-				{charts.panel === null ? null : (
+				{charts.panel === null && pivots.panel === null ? null : (
 					<div
 						data-sheet-pane="panel"
 						className="border-border max-sm:absolute max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-20 max-sm:h-[55%] max-sm:border-t sm:w-80 sm:shrink-0 sm:border-l"
 					>
-						{charts.panel}
+						{/* The chart editor, opened on purpose, goes over the field list. */}
+						{charts.panel ?? pivots.panel}
 					</div>
 				)}
 			</div>
@@ -1064,6 +1102,18 @@ export function SheetBody({
 			))}
 			{merges.dialog}
 			{moveReplace.dialog}
+			<PasteSpecialDialog
+				open={pasteSpecialAsked !== null}
+				ownCopy={pasteSpecialAsked === "own"}
+				onPaste={special => {
+					void clipboard.pasteSpecial(special).then(result => {
+						sayClipboardRefusal(result, "V", t)
+					})
+				}}
+				onClose={() => {
+					setPasteSpecialAsked(null)
+				}}
+			/>
 			<SheetAxisDialog
 				kind={axisAsked}
 				model={model}

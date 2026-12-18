@@ -1,6 +1,6 @@
 import { EXCEL_BUILTIN_FORMATS } from "../../sheet/numfmt/builtins"
 import { XlsxReadError } from "../read/errors"
-import type { XlsxBorder, XlsxCellStyle, XlsxDxf, XlsxFill, XlsxFont, XlsxStyleTable, XlsxXf } from "./types"
+import type { XlsxBorder, XlsxCellStyle, XlsxDxf, XlsxFill, XlsxFont, XlsxStyleTable, XlsxTableStyle, XlsxXf } from "./types"
 
 // The built-in number formats every file implies (ECMA-376 Part 1 §18.8.30), as Excel defines them (MS-OI29500
 // §2.1.712 a: Excel shows id 14 as m/d/yyyy, so "mm-dd-yy" written as id 14 would show otherwise). Ids 5-8, 23-36,
@@ -53,6 +53,7 @@ export interface StyleSource {
 	readonly cellXfs: XlsxXf[]
 	readonly cellStyles: XlsxCellStyle[]
 	readonly dxfs: XlsxDxf[]
+	readonly tableStyles?: XlsxTableStyle[]
 	readonly indexedColors: number[] | null
 }
 
@@ -65,6 +66,7 @@ export class StyleTable implements XlsxStyleTable {
 	readonly cellXfs: XlsxXf[]
 	readonly cellStyles: readonly XlsxCellStyle[]
 	readonly dxfs: XlsxDxf[]
+	readonly tableStyles: readonly XlsxTableStyle[]
 	readonly indexedColors: readonly number[] | null
 	readonly sourceCounts: {
 		readonly numFmts: number
@@ -90,6 +92,7 @@ export class StyleTable implements XlsxStyleTable {
 		this.cellXfs = source.cellXfs
 		this.cellStyles = source.cellStyles
 		this.dxfs = source.dxfs
+		this.tableStyles = source.tableStyles ?? []
 		this.indexedColors = source.indexedColors
 		this.sourceCounts = {
 			numFmts: source.numFmts.size,

@@ -1,4 +1,4 @@
-import type { SheetBorderLine, SheetPatternType, SheetRenderStyle } from "../protocol"
+import type { SheetBorderLine, SheetCellFill, SheetColorInput, SheetPatternType, SheetRenderStyle } from "../protocol"
 import { builtinFormatCode } from "../numfmt/builtins"
 import { numFmt, SYSTEM_DATE_TIME, SYSTEM_SHORT_DATE } from "../numfmt/format"
 import { NUMFMT_EN_US, type NumFmtLocale } from "../numfmt/locale"
@@ -15,8 +15,8 @@ import type {
 	XlsxXf
 } from "../../xlsx/model/types"
 import { XfApply } from "./xfApply"
-import { resolveColor } from "./color"
-import { SYSTEM_BACKGROUND, SYSTEM_FOREGROUND, workbookPalette } from "./palette"
+import { applyTint, resolveColor } from "./color"
+import { isAutomaticBackground, SYSTEM_BACKGROUND, SYSTEM_FOREGROUND, workbookPalette } from "./palette"
 
 // What a cell format (an xf of cellXfs, ECMA-376 Part 1 §18.8.10) resolves to: the render style a grid draws,
 // the number format and the protection. Resolved once per style id and cached; the table is append-only, so a
@@ -39,6 +39,7 @@ type Building = { -readonly [K in keyof SheetRenderStyle]: SheetRenderStyle[K] }
 
 const EMPTY_XF: XlsxXf = { numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: 0, flags: 0 }
 const NO_STYLE: SheetRenderStyle = {}
+const NO_FILL: SheetCellFill = { pattern: "none", color: null, background: null }
 
 export class SheetStyles {
 	readonly palette: readonly number[]
@@ -147,6 +148,33 @@ export class SheetStyles {
 		return resolveColor(color, this.theme, this.palette, auto)
 	}
 
+	// The fill a cell format names, its colours as references (SheetCellFill).
+	fill(index: number): SheetCellFill {
+		const fill = this.source.fills[this.xf(index).fillId]
+
+		if (fill === undefined || (fill.kind === "pattern" && fill.pattern === "none")) return NO_FILL
+		if (fill.kind === "gradient") return { pattern: "gradient", color: null, background: null }
+
+		return { pattern: fill.pattern, color: this.reference(fill.fg), background: this.reference(fill.bg) }
+	}
+
+	// A colour as a reference: a theme colour (with its tint) stays one, a palette colour is its rgb, and the system
+	// colours, an automatic colour and none are null. Read in the order resolveColor reads them.
+	private reference(color: XlsxColor | undefined): SheetColorInput | null {
+		if (color === undefined) return null
+		if (color.theme !== undefined)
+			return color.tint === undefined || color.tint === 0 ? { theme: color.theme } : { theme: color.theme, tint: color.tint }
+
+		let rgb: number | undefined
+
+		if (color.argb !== undefined) rgb = color.argb & 0xffffff
+		else if (color.indexed !== undefined && color.indexed < SYSTEM_FOREGROUND) rgb = this.palette[color.indexed]
+
+		if (rgb === undefined) return null
+
+		return color.tint === undefined || color.tint === 0 ? rgb : applyTint(rgb, color.tint)
+	}
+
 	renderStyle(index: number): SheetRenderStyle {
 		const key = this.key(index)
 		let style = this.renderStyles[key]
@@ -236,7 +264,7 @@ export class SheetStyles {
 			if (fill.pattern === "none") return
 
 			const fg = this.color(fill.fg, foreground)
-			const bg = this.color(fill.bg, background)
+			const bg = isAutomaticBackground(fill.bg) ? background : this.color(fill.bg, background)
 
 			if (fill.pattern === "solid") {
 				style.fill = fg >= 0 ? fg : foreground

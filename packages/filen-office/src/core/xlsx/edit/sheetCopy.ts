@@ -188,6 +188,8 @@ interface PartOp {
 	readonly name: string
 	readonly contentType: string
 	readonly bytes: Uint8Array
+	// The part it was cloned from.
+	readonly origin: string
 }
 
 interface RelationshipOp {
@@ -312,9 +314,26 @@ async function clonePart(context: CopyContext, name: string, kind: string): Prom
 		markup = renameTable(context, markup)
 	}
 
-	plan.parts.push({ name: cloned, contentType, bytes: encodeUtf8(markup) })
+	plan.parts.push({ name: cloned, contentType, bytes: encodeUtf8(markup), origin: name })
 
 	return cloned
+}
+
+// The part each part a held copy cloned was cloned from, by the clone's key: set as the copy is done or redone, taken
+// back as it is undone (or refused), so a later part that takes an undone clone's name is no clone.
+const clones = new WeakMap<XlsxWorkbookModel, Map<string, string>>()
+
+function clonesOf(workbook: XlsxWorkbookModel): Map<string, string> {
+	let map = clones.get(workbook)
+
+	if (map === undefined) clones.set(workbook, (map = new Map()))
+
+	return map
+}
+
+// The part `part` was cloned from by a sheet's copy, undefined for none (a copy's copy names the copy).
+export function clonedFrom(workbook: XlsxWorkbookModel, part: string): string | undefined {
+	return clones.get(workbook)?.get(partKey(part))
 }
 
 class CopyRefused extends Error {
@@ -371,7 +390,7 @@ function renameTable(context: CopyContext, markup: string): string {
 // The workbook's highest table id and legacy drawing block and its table names, so the copy's are new: the
 // source package's parts (removed ones too: an undo brings them back) and every part edits wrote, earlier copies'
 // among them (ECMA-376 Part 1 §18.5.1.2: a table's id and name are unique in the workbook).
-async function usedIds(workbook: XlsxWorkbookModel): Promise<{ table: number; vml: number; names: Set<string> }> {
+export async function usedIds(workbook: XlsxWorkbookModel): Promise<{ table: number; vml: number; names: Set<string> }> {
 	const names = new Set<string>()
 	let table = 0
 	let vml = 0
@@ -659,6 +678,9 @@ export async function duplicateSheet(
 	copy.protection = model.protection
 	copy.tabColor = model.tabColor
 
+	if (model.summaryAbove === true) copy.summaryAbove = true
+	if (model.summaryLeft === true) copy.summaryLeft = true
+
 	// An OpenDocument sheet's formats of empty cells and runs of rows are its copy's too (immutable, so shared).
 	const runs: XlsxSheetModel = copy
 
@@ -737,8 +759,13 @@ export async function duplicateSheet(
 	const forward = (sink: SheetChangeSink): void => {
 		const changeLog = workbook.changes
 
+		const cloned = clonesOf(workbook)
+
 		// Held by the catalogue, so later structure edits move them as they move the source's.
-		for (const op of plan.parts) state.setPart(op.name, op.contentType, op.bytes)
+		for (const op of plan.parts) {
+			state.setPart(op.name, op.contentType, op.bytes)
+			cloned.set(partKey(op.name), op.origin)
+		}
 
 		// A redo puts back the very relationships the copy's markup names by id.
 		if (added.length > 0) {
@@ -783,6 +810,7 @@ export async function duplicateSheet(
 		const shown = document.shownResults.get(sheet)
 
 		if (shown !== undefined && shown.size > 0) document.shownResults.set(id, new Map(shown))
+		changeLog.sheetCopied(sheet, id)
 
 		document.structureChanged()
 		sink.sheets()
@@ -820,7 +848,12 @@ export async function duplicateSheet(
 
 			for (const { source, relationship } of [...added].reverse()) changeLog.removeRelationship(source, relationship.id)
 
-			for (const op of plan.parts) state.setPart(op.name, op.contentType, undefined)
+			const cloned = clones.get(workbook)
+
+			for (const op of plan.parts) {
+				state.setPart(op.name, op.contentType, undefined)
+				cloned?.delete(partKey(op.name))
+			}
 
 			workbook.activeTab = activeBefore
 			spliceAll(workbook.definedNames, 0, workbook.definedNames.length, names.before)

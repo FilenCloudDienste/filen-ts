@@ -1,0 +1,1019 @@
+import { SHEET_MAX_COLS, type SheetRange } from "../../sheet/protocol"
+import { columnName } from "../../sheet/refs/cellRef"
+import {
+	PIVOT_FUNCTIONS,
+	compareItems,
+	itemKey,
+	pivotTable,
+	type PivotCaptions,
+	type PivotCell,
+	type PivotDataField,
+	type PivotFunction,
+	type PivotItem,
+	type PivotLayout,
+	type PivotTable
+} from "../../sheet/pivot/compute"
+import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { childByLocal, childElements } from "../refs/markup"
+import { parseRef } from "../refs/sqref"
+import { namespacesOf } from "../write/namespaces"
+
+// The three parts of a pivot table (ECMA-376 Part 1 §18.10): its cache definition (the source and its fields, with the
+// distinct items of each field the table shows), the cache's records, and the table (where it is, which field is in
+// which area, what each data field aggregates). A table this app writes keeps no records: its cache asks to be
+// refreshed on load (§18.10.1.3 refreshOnLoad), so Excel and LibreOffice build them again from the source, and the
+// table's row and column items, which those readers lay out again, are left out (both are optional in the schema).
+
+export const PIVOT_TABLE_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"
+export const PIVOT_CACHE_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"
+export const PIVOT_RECORDS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"
+
+const DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+
+// A1 text of a range ("B3", "B3:D9").
+export function rangeText(range: SheetRange): string {
+	const start = `${columnName(range.startCol)}${String(range.startRow + 1)}`
+
+	return range.startRow === range.endRow && range.startCol === range.endCol
+		? start
+		: `${start}:${columnName(range.endCol)}${String(range.endRow + 1)}`
+}
+
+// A path from the folder of `from` to `to`, both part names ("xl/worksheets/sheet1.xml" to
+// "xl/pivotTables/pivotTable1.xml": "../pivotTables/pivotTable1.xml").
+export function relativePath(from: string, to: string): string {
+	const base = from.split("/").slice(0, -1)
+	const target = to.split("/")
+	let common = 0
+
+	while (common < base.length && common < target.length - 1 && base[common] === target[common]) common++
+
+	return [...base.slice(common).map(() => ".."), ...target.slice(common)].join("/")
+}
+
+export interface PivotLocation {
+	readonly ref: SheetRange
+	readonly firstHeaderRow: number
+	readonly firstDataRow: number
+	readonly firstDataCol: number
+	// Report filters: rows of them, and columns (Excel stacks them in one column by default).
+	readonly rowPageCount: number
+	readonly colPageCount: number
+}
+
+// The columns report filters span: colPageCount groups of a caption and a value, a blank column between groups
+// (Excel's "over, then down" layout writes more than one).
+export function pageColumns(colPageCount: number): number {
+	const groups = Number.isInteger(colPageCount) && colPageCount > 1 ? colPageCount : 1
+
+	return 3 * groups - 1
+}
+
+// Everything a table covers: its body and, above it and a blank row, its report filters.
+export function pivotArea(location: Pick<PivotLocation, "ref" | "rowPageCount" | "colPageCount">): SheetRange {
+	const pages = location.rowPageCount
+	const { ref } = location
+
+	return {
+		startRow: Math.max(0, ref.startRow - (pages > 0 ? pages + 1 : 0)),
+		startCol: ref.startCol,
+		endRow: ref.endRow,
+		endCol:
+			pages > 0
+				? Math.min(SHEET_MAX_COLS - 1, Math.max(ref.endCol, ref.startCol + pageColumns(location.colPageCount) - 1))
+				: ref.endCol
+	}
+}
+
+export interface PivotSourceRef {
+	// The worksheet and range (worksheetSource sheet and ref), or a table's or a defined name's name.
+	readonly sheet: string | null
+	readonly ref: SheetRange | null
+	readonly name: string | null
+}
+
+// What a pivot table part and its cache say.
+export interface PivotDefinition {
+	readonly name: string
+	readonly cacheId: number
+	readonly location: PivotLocation
+	readonly source: PivotSourceRef | null
+	// The cache's field names, in order.
+	readonly fieldNames: readonly string[]
+	// Its report filters set to one item (pageItems) hide the cache's other items; a source that gains items still shows
+	// only that one.
+	readonly layout: PivotLayout
+	// Each data field's number format (numFmtId), by its place in the layout's values.
+	readonly dataFormats: readonly (number | undefined)[]
+	// Kept when the table is written again.
+	readonly styleInfo: string | null
+	readonly extLst: string | null
+	readonly dataCaption: string
+	// The root's attributes a table written again keeps as they are (its settings this app does not model), and its
+	// layout form's (compact, compactData, outline, outlineData), kept while the form stays.
+	readonly attributes: RootAttributes
+	// Why the table cannot be written again from this app's model (what it would lose), null when it can.
+	readonly rewriteRefusal: string | null
+	// Why its cells cannot be calculated here (what the app does not calculate), null when they can.
+	readonly refreshRefusal: string | null
+	// The cache asks to be refreshed when the file opens (§18.10.1.3 refreshOnLoad): its records are the source's.
+	readonly refreshOnLoad: boolean
+}
+
+const NUMERIC = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
+
+export interface RootAttributes {
+	// Markup of attributes (each led by a space).
+	readonly other: string
+	readonly form: string
+}
+
+// Root attributes a written table sets from its model.
+const OWNED_ROOT: ReadonlySet<string> = new Set([
+	"xmlns",
+	"name",
+	"cacheId",
+	"dataCaption",
+	"rowGrandTotals",
+	"colGrandTotals",
+	"dataOnRows",
+	"dataPosition"
+])
+const FORM_ROOT: ReadonlySet<string> = new Set(["compact", "compactData", "outline", "outlineData"])
+
+// pivotField attributes read into the model (or refused) below.
+const MODELLED_FIELD: ReadonlySet<string> = new Set([
+	"axis",
+	"dataField",
+	"compact",
+	"outline",
+	"showAll",
+	"defaultSubtotal",
+	"numFmtId",
+	"sortType",
+	"subtotalTop",
+	"insertBlankRow",
+	"name",
+	"multipleItemSelectionAllowed",
+	"autoShow",
+	"hideNewItems",
+	"subtotalCaption"
+])
+const SUBTOTALS = [
+	"sumSubtotal",
+	"countASubtotal",
+	"avgSubtotal",
+	"maxSubtotal",
+	"minSubtotal",
+	"productSubtotal",
+	"countSubtotal",
+	"stdDevSubtotal",
+	"stdDevPSubtotal",
+	"varSubtotal",
+	"varPSubtotal"
+]
+// pivotField settings a written table leaves at their schema defaults (§18.10.1.69).
+const FIELD_DEFAULTS: Readonly<Record<string, boolean>> = {
+	dragToRow: true,
+	dragToCol: true,
+	dragToPage: true,
+	dragToData: true,
+	dragOff: true,
+	showDropDowns: true,
+	hiddenLevel: false,
+	insertPageBreak: false,
+	topAutoShow: true,
+	measureFilter: false,
+	includeNewItemsInFilter: false,
+	dataSourceSort: false,
+	nonAutoSortDefault: false,
+	defaultAttributeDrillState: false,
+	serverField: false,
+	showPropCell: false,
+	showPropTip: false,
+	showPropAsCaption: false
+}
+
+function attr(document: XmlDocument, node: number, name: string): string | undefined {
+	return document.attribute(node, name)
+}
+
+function int(value: string | undefined, fallback: number): number {
+	if (value === undefined || !/^-?\d+$/.test(value.trim())) return fallback
+
+	return Number(value.trim())
+}
+
+function bool(value: string | undefined, fallback: boolean): boolean {
+	if (value === undefined) return fallback
+
+	const text = value.trim()
+
+	return text === "1" || text === "true" ? true : text === "0" || text === "false" ? false : fallback
+}
+
+// Days from the epoch to an ISO 8601 date-time (a cache's d item), as a serial in the workbook's date system.
+export function isoSerial(text: string, date1904: boolean): number {
+	const match = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?))?/.exec(text)
+
+	if (match === null) return Number.NaN
+
+	const time = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4] ?? 0), Number(match[5] ?? 0), 0)
+	const seconds = Number(match[6] ?? 0)
+	const days = (time + seconds * 1000) / 86_400_000
+	// 1899-12-30 for the 1900 system (Excel's day 60, 1900-02-29, never existed: later days count it), 1904-01-01.
+	const epoch = date1904 ? Date.UTC(1904, 0, 1) / 86_400_000 : Date.UTC(1899, 11, 30) / 86_400_000
+	const serial = days - epoch
+
+	return !date1904 && serial < 61 ? serial - 1 : serial
+}
+
+// The keys of a cache field's shared items, by index (as itemKey makes them from cells).
+function sharedKeys(document: XmlDocument, field: number, date1904: boolean): string[] {
+	const shared = childByLocal(document, field, "sharedItems")
+
+	if (shared < 0) return []
+
+	return childElements(document, shared).map(node => {
+		const value = attr(document, node, "v") ?? ""
+
+		switch (document.localName(node)) {
+			case "n":
+				return NUMERIC.test(value.trim()) ? `n${String(Number(value))}` : ""
+			case "b":
+				return bool(value, false) ? "b1" : "b0"
+			case "e":
+				return `e${value}`
+			case "d":
+				return `n${String(isoSerial(value, date1904))}`
+			case "s":
+				return itemKey({ kind: "text", number: Number.NaN, text: value, format: "General" })
+			default:
+				return ""
+		}
+	})
+}
+
+// An item as its key names it (sharedKeys), to compare items in Excel's ascending order.
+function keyItem(key: string): PivotItem {
+	const kind = key.charAt(0)
+	const rest = key.slice(1)
+
+	if (kind === "n") return { key, kind: "number", number: Number(rest), label: rest, format: "General" }
+	if (kind === "b") return { key, kind: "boolean", number: rest === "1" ? 1 : 0, label: rest, format: "General" }
+	if (kind === "e") return { key, kind: "error", number: Number.NaN, label: rest, format: "General" }
+	if (kind === "s") return { key, kind: "text", number: Number.NaN, label: rest, format: "General" }
+
+	return { key, kind: "blank", number: Number.NaN, label: "", format: "General" }
+}
+
+function rawOf(document: XmlDocument, node: number): string | null {
+	return node < 0 ? null : decodeUtf8(document.raw(node))
+}
+
+const FUNCTIONS: ReadonlySet<string> = new Set(PIVOT_FUNCTIONS)
+
+// The table `table` (pivotTableDefinition) with its cache `cache` (pivotCacheDefinition, null when unread).
+export function readPivotDefinition(table: Uint8Array, cache: Uint8Array | null, date1904: boolean): PivotDefinition {
+	const document = parseXml(table)
+	const root = document.documentElement()
+	const cacheDocument = cache === null ? null : parseXml(cache)
+	const cacheRoot = cacheDocument?.documentElement() ?? -1
+	let rewriteRefusal: string | null = null
+	let refreshRefusal: string | null = null
+	const rewrite = (why: string): void => {
+		rewriteRefusal ??= why
+	}
+	const refresh = (why: string): void => {
+		refreshRefusal ??= why
+		rewrite(why)
+	}
+
+	if (document.localName(root) !== "pivotTableDefinition") throw new Error("not a pivot table")
+	// Kept markup (style info, extensions) names its namespace by the root's prefix.
+	if (document.prefix(root) !== "") rewrite("prefixed markup")
+
+	let other = ""
+	let form = ""
+
+	for (const attribute of document.attributes(root)) {
+		const markup = ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
+
+		if (FORM_ROOT.has(attribute.name)) form += markup
+		else if (!OWNED_ROOT.has(attribute.name)) other += markup
+	}
+
+	// What the table shows that a layout of its own settings would show differently.
+	if (bool(attr(document, root, "dataOnRows"), false)) rewrite("values on rows")
+	if (!bool(attr(document, root, "showHeaders"), true)) refresh("field headers hidden")
+	if (bool(attr(document, root, "mergeItem"), false)) refresh("merged labels")
+
+	const pageWrap = int(attr(document, root, "pageWrap"), 0)
+	const overThenDown = bool(attr(document, root, "pageOverThenDown"), false)
+
+	if (pageWrap > 0 || overThenDown) rewrite("report filter arrangement")
+
+	const errorCaption = bool(attr(document, root, "showError"), false) ? (attr(document, root, "errorCaption") ?? "") : undefined
+	const missingCaption = bool(attr(document, root, "showMissing"), true) ? attr(document, root, "missingCaption") : undefined
+	const grandTotalCaption = attr(document, root, "grandTotalCaption")
+	const rowHeaderCaption = attr(document, root, "rowHeaderCaption")
+	const colHeaderCaption = attr(document, root, "colHeaderCaption")
+	const captions: PivotCaptions = {
+		values: attr(document, root, "dataCaption") ?? "Values",
+		...(grandTotalCaption !== undefined && { grandTotal: grandTotalCaption }),
+		...(rowHeaderCaption !== undefined && { rowHeader: rowHeaderCaption }),
+		...(colHeaderCaption !== undefined && { colHeader: colHeaderCaption }),
+		...(errorCaption !== undefined && { error: errorCaption }),
+		...(missingCaption !== undefined && { missing: missingCaption })
+	}
+
+	const locationNode = childByLocal(document, root, "location")
+	const ref = parseRef(attr(document, locationNode, "ref") ?? "")
+
+	if (locationNode < 0 || ref === null) throw new Error("pivot table without a location")
+
+	const location: PivotLocation = {
+		ref,
+		firstHeaderRow: int(attr(document, locationNode, "firstHeaderRow"), 1),
+		firstDataRow: int(attr(document, locationNode, "firstDataRow"), 1),
+		firstDataCol: int(attr(document, locationNode, "firstDataCol"), 0),
+		rowPageCount: int(attr(document, locationNode, "rowPageCount"), 0),
+		colPageCount: int(attr(document, locationNode, "colPageCount"), 0)
+	}
+
+	// The cache: source and fields.
+	let source: PivotSourceRef | null = null
+	const fieldNames: string[] = []
+	const keys: string[][] = []
+
+	if (cacheDocument === null || cacheRoot < 0) refresh("cache")
+	else {
+		const cacheSource = childByLocal(cacheDocument, cacheRoot, "cacheSource")
+		const type = attr(cacheDocument, cacheSource, "type") ?? "worksheet"
+		const worksheet = childByLocal(cacheDocument, cacheSource, "worksheetSource")
+
+		if (type !== "worksheet" || worksheet < 0) refresh("source")
+		else
+			source = {
+				sheet: attr(cacheDocument, worksheet, "sheet") ?? null,
+				ref: parseRef(attr(cacheDocument, worksheet, "ref") ?? ""),
+				name: attr(cacheDocument, worksheet, "name") ?? null
+			}
+
+		if (attr(cacheDocument, worksheet, "r:id") !== undefined) refresh("external source")
+		if (childByLocal(cacheDocument, cacheRoot, "calculatedItems") >= 0) refresh("calculated items")
+		if (childByLocal(cacheDocument, cacheRoot, "cacheHierarchies") >= 0) refresh("OLAP")
+
+		const fields = childByLocal(cacheDocument, cacheRoot, "cacheFields")
+
+		for (const field of fields < 0 ? [] : childElements(cacheDocument, fields)) {
+			if (cacheDocument.localName(field) !== "cacheField") continue
+
+			fieldNames.push(attr(cacheDocument, field, "name") ?? "")
+			keys.push(sharedKeys(cacheDocument, field, date1904))
+
+			if (attr(cacheDocument, field, "formula") !== undefined || !bool(attr(cacheDocument, field, "databaseField"), true))
+				refresh("calculated field")
+			if (childByLocal(cacheDocument, field, "fieldGroup") >= 0) refresh("grouped field")
+		}
+	}
+
+	// The table's fields.
+	const hidden = new Map<number, Set<string>>()
+	const noSubtotals = new Set<number>()
+	const fieldCaptions = new Map<number, string>()
+	const pivotFields = childByLocal(document, root, "pivotFields")
+	// Each field's layout form: compact, outline (compact="0") or tabular (outline="0").
+	const forms: ("compact" | "outline" | "tabular")[] = []
+	const subtotalsBelow = new Set<number>()
+
+	const rowFieldIds = (name: string): number[] => {
+		const list = childByLocal(document, root, name)
+
+		return list < 0 ? [] : childElements(document, list).map(node => int(attr(document, node, "x"), 0))
+	}
+	const rowFields = rowFieldIds("rowFields")
+	const colFields = rowFieldIds("colFields")
+	const valuesAt = colFields.indexOf(-2)
+
+	if (valuesAt >= 0 && valuesAt !== colFields.length - 1) refresh("values position")
+
+	childElements(document, pivotFields).forEach((node, index) => {
+		const onAxis = rowFields.includes(index) || colFields.includes(index)
+
+		if (!bool(attr(document, node, "defaultSubtotal"), true)) noSubtotals.add(index)
+		if (attr(document, node, "numFmtId") !== undefined && attr(document, node, "numFmtId") !== "0") rewrite("field format")
+
+		for (const name of SUBTOTALS) if (bool(attr(document, node, name), false)) refresh("custom subtotals")
+
+		forms.push(
+			!bool(attr(document, node, "outline"), true) ? "tabular" : bool(attr(document, node, "compact"), true) ? "compact" : "outline"
+		)
+
+		const caption = attr(document, node, "name")
+
+		if (caption !== undefined) fieldCaptions.set(index, caption)
+		if (!bool(attr(document, node, "subtotalTop"), true)) {
+			subtotalsBelow.add(index)
+			rewrite("subtotal position")
+		}
+
+		if (attr(document, node, "subtotalCaption") !== undefined) refresh("subtotal captions")
+		if (bool(attr(document, node, "insertBlankRow"), false)) refresh("blank rows")
+		if (bool(attr(document, node, "autoShow"), false)) refresh("top items filter")
+		if (bool(attr(document, node, "hideNewItems"), false)) refresh("new items hidden")
+
+		// Items without data show (showAll, on by default): this app shows the items records hold.
+		if (bool(attr(document, node, "showAll"), true)) {
+			if (onAxis) refresh("items without data")
+
+			rewrite("items without data")
+		}
+
+		for (const attribute of document.attributes(node)) {
+			const { name } = attribute
+
+			if (MODELLED_FIELD.has(name) || SUBTOTALS.includes(name) || name === "xmlns" || name.startsWith("xmlns:")) continue
+
+			const fallback = FIELD_DEFAULTS[name]
+
+			if (
+				name === "itemPageCount"
+					? int(attribute.value, 10) !== 10
+					: fallback === undefined || bool(attribute.value, fallback) !== fallback
+			)
+				rewrite("field settings")
+		}
+
+		const sortType = attr(document, node, "sortType") ?? "manual"
+
+		if (childByLocal(document, node, "autoSortScope") >= 0 || sortType !== "manual") rewrite("sorting")
+		if (sortType === "descending" && onAxis) refresh("sorting")
+
+		const items = childByLocal(document, node, "items")
+
+		if (items < 0) return
+
+		let last: PivotItem | undefined
+
+		for (const item of childElements(document, items)) {
+			const type = attr(document, item, "t") ?? "data"
+
+			if (type !== "data" && type !== "default") refresh("calculated items")
+			if (bool(attr(document, item, "f"), false)) refresh("calculated items")
+			if (attr(document, item, "n") !== undefined) rewrite("item captions")
+			if (type !== "data") continue
+			if (!bool(attr(document, item, "sd"), true) && onAxis) refresh("collapsed items")
+
+			const key = keys[index]?.[int(attr(document, item, "x"), -1)]
+
+			if (key === undefined) continue
+
+			// Items in an order of their own (moved by hand, or added by a refresh after the others) show in it.
+			const current = keyItem(key)
+
+			if (sortType === "manual" && onAxis && last !== undefined && compareItems(last, current) > 0) refresh("item order")
+
+			last = current
+
+			if (!bool(attr(document, item, "h"), false)) continue
+
+			let set = hidden.get(index)
+
+			if (set === undefined) {
+				set = new Set()
+				hidden.set(index, set)
+			}
+
+			set.add(key)
+		}
+	})
+
+	if (rowFields.includes(-2)) refresh("values on rows")
+
+	// The table's form is its row fields' (compact when it has none); outline form and mixed forms are not laid out here.
+	const rowForms = new Set(rowFields.map(field => forms[field] ?? "compact"))
+
+	if (rowForms.has("outline")) refresh("outline form")
+	if (rowForms.size > 1) refresh("mixed layout forms")
+
+	const compact = !rowForms.has("tabular")
+
+	if (forms.some(entry => entry !== (compact ? "compact" : "tabular"))) rewrite("mixed layout forms")
+	if (compact && rowFields.some(field => subtotalsBelow.has(field))) refresh("subtotal position")
+
+	// Report filters: one item chosen (item) hides the others.
+	const filters: number[] = []
+	const pageItems = new Map<number, string>()
+	const pageFields = childByLocal(document, root, "pageFields")
+
+	for (const node of pageFields < 0 ? [] : childElements(document, pageFields)) {
+		const field = int(attr(document, node, "fld"), -1)
+
+		if (field < 0) continue
+
+		filters.push(field)
+
+		const item = attr(document, node, "item")
+
+		if (item === undefined) continue
+
+		const items = childByLocal(document, childElements(document, pivotFields)[field] ?? -1, "items")
+		const chosen = items < 0 ? undefined : childElements(document, items)[int(item, -1)]
+		const chosenKey = chosen === undefined ? undefined : keys[field]?.[int(attr(document, chosen, "x"), -1)]
+
+		if (chosenKey === undefined) continue
+
+		pageItems.set(field, chosenKey)
+		hidden.set(field, new Set((keys[field] ?? []).filter(key => key !== chosenKey)))
+	}
+
+	// Report filters side by side, or in columns of pageWrap: this app stacks them in one column.
+	if ((overThenDown && filters.length > 1) || (pageWrap > 0 && filters.length > pageWrap)) refresh("report filter arrangement")
+
+	// Data fields.
+	const dataValues: PivotDataField[] = []
+	const dataFormats: (number | undefined)[] = []
+	const dataFields = childByLocal(document, root, "dataFields")
+
+	for (const node of dataFields < 0 ? [] : childElements(document, dataFields)) {
+		const field = int(attr(document, node, "fld"), -1)
+		const fn = attr(document, node, "subtotal") ?? "sum"
+
+		if (field < 0 || field >= fieldNames.length) continue
+		if (!FUNCTIONS.has(fn)) refresh("data function")
+		if ((attr(document, node, "showDataAs") ?? "normal") !== "normal") refresh("show values as")
+
+		const numFmt = attr(document, node, "numFmtId")
+
+		dataValues.push({
+			field,
+			fn: FUNCTIONS.has(fn) ? (fn as PivotFunction) : "sum",
+			name: attr(document, node, "name") ?? fieldNames[field] ?? ""
+		})
+		dataFormats.push(numFmt === undefined ? undefined : int(numFmt, 0))
+	}
+
+	for (const name of ["formats", "conditionalFormats", "chartFormats", "pivotHierarchies", "rowHierarchiesUsage", "colHierarchiesUsage"])
+		if (childByLocal(document, root, name) >= 0) rewrite(name)
+
+	if (childByLocal(document, root, "filters") >= 0) refresh("label and value filters")
+
+	const field = (index: number): boolean => index >= 0 && index < fieldNames.length
+
+	return {
+		name: attr(document, root, "name") ?? "",
+		cacheId: int(attr(document, root, "cacheId"), 0),
+		location,
+		source,
+		fieldNames,
+		layout: {
+			rows: rowFields.filter(field),
+			cols: colFields.filter(field),
+			values: dataValues,
+			filters: filters.filter(field),
+			hidden,
+			pageItems,
+			compact,
+			rowGrandTotals: bool(attr(document, root, "rowGrandTotals"), true),
+			colGrandTotals: bool(attr(document, root, "colGrandTotals"), true),
+			noSubtotals,
+			captions,
+			fieldCaptions
+		},
+		dataFormats,
+		styleInfo: rawOf(document, childByLocal(document, root, "pivotTableStyleInfo")),
+		extLst: rawOf(document, childByLocal(document, root, "extLst")),
+		dataCaption: attr(document, root, "dataCaption") ?? "Values",
+		attributes: { other, form },
+		rewriteRefusal,
+		refreshRefusal,
+		refreshOnLoad: cacheDocument !== null && cacheRoot >= 0 && bool(attr(cacheDocument, cacheRoot, "refreshOnLoad"), false)
+	}
+}
+
+// The name and location of a pivot table part, read without its cache (the sheet's list of tables).
+export function readPivotHead(table: Uint8Array): { readonly name: string; readonly location: PivotLocation } | null {
+	try {
+		const document = parseXml(table)
+		const root = document.documentElement()
+		const node = childByLocal(document, root, "location")
+		const ref = parseRef(attr(document, node, "ref") ?? "")
+
+		if (document.localName(root) !== "pivotTableDefinition" || node < 0 || ref === null) return null
+
+		return {
+			name: attr(document, root, "name") ?? "",
+			location: {
+				ref,
+				firstHeaderRow: int(attr(document, node, "firstHeaderRow"), 1),
+				firstDataRow: int(attr(document, node, "firstDataRow"), 1),
+				firstDataCol: int(attr(document, node, "firstDataCol"), 0),
+				rowPageCount: int(attr(document, node, "rowPageCount"), 0),
+				colPageCount: int(attr(document, node, "colPageCount"), 0)
+			}
+		}
+	} catch {
+		return null
+	}
+}
+
+const EMPTY_CELL: PivotCell = { kind: "empty", number: Number.NaN, text: "", format: "General" }
+
+// A cache value (§18.10.1: m, n, b, e, s, d) as a source cell holding it.
+function cacheCell(document: XmlDocument, node: number, date1904: boolean): PivotCell {
+	const value = attr(document, node, "v") ?? ""
+
+	switch (document.localName(node)) {
+		case "n":
+			return NUMERIC.test(value.trim()) ? { kind: "number", number: Number(value), text: "", format: "General" } : EMPTY_CELL
+		case "b":
+			return { kind: "boolean", number: bool(value, false) ? 1 : 0, text: "", format: "General" }
+		case "e":
+			return { kind: "error", number: Number.NaN, text: value, format: "General" }
+		case "d": {
+			const serial = isoSerial(value, date1904)
+
+			return Number.isNaN(serial) ? EMPTY_CELL : { kind: "number", number: serial, text: "", format: "General" }
+		}
+		case "s":
+			return value === "" ? EMPTY_CELL : { kind: "text", number: Number.NaN, text: value, format: "General" }
+		default:
+			return EMPTY_CELL
+	}
+}
+
+// The records a cache holds (pivotCacheRecords, §18.10.1.68), each value as a cell: a field's x indexes its shared
+// items. Null for records that do not match the cache's fields, or more than `maxCells` values.
+export function readPivotRecords(
+	cache: Uint8Array,
+	records: Uint8Array,
+	fieldNames: readonly string[],
+	date1904: boolean,
+	maxCells: number
+): PivotTable | null {
+	const cacheDocument = parseXml(cache)
+	const fields = childByLocal(cacheDocument, cacheDocument.documentElement(), "cacheFields")
+	const shared: PivotCell[][] = []
+
+	for (
+		let field = fields < 0 ? -1 : cacheDocument.firstChildElement(fields);
+		field >= 0;
+		field = cacheDocument.nextSiblingElement(field)
+	) {
+		if (cacheDocument.localName(field) !== "cacheField") continue
+
+		const items = childByLocal(cacheDocument, field, "sharedItems")
+
+		shared.push(items < 0 ? [] : childElements(cacheDocument, items).map(node => cacheCell(cacheDocument, node, date1904)))
+	}
+
+	const width = fieldNames.length
+
+	if (shared.length !== width || width === 0) return null
+
+	const document = parseXml(records)
+	const root = document.documentElement()
+
+	if (document.localName(root) !== "pivotCacheRecords") return null
+
+	let count = 0
+
+	for (let record = document.firstChildElement(root); record >= 0; record = document.nextSiblingElement(record))
+		if (document.localName(record) === "r") count++
+
+	if (count * width > maxCells) return null
+
+	// Each record's values, by record then field.
+	const nodes = new Int32Array(count * width)
+	let at = 0
+
+	for (let record = document.firstChildElement(root); record >= 0; record = document.nextSiblingElement(record)) {
+		if (document.localName(record) !== "r") continue
+
+		let field = 0
+
+		for (let value = document.firstChildElement(record); value >= 0; value = document.nextSiblingElement(value)) {
+			if (document.localName(value) === "extLst") continue
+			if (field === width) return null
+
+			// An index naming no shared item of the field (a malformed cache): the records cannot be read.
+			if (document.localName(value) === "x") {
+				const index = attr(document, value, "v")
+				// Without an index: the first item.
+				const item = index === undefined ? 0 : int(index, -1)
+
+				if (!Number.isSafeInteger(item) || item < 0 || item >= (shared[field]?.length ?? 0)) return null
+			}
+
+			nodes[at + field] = value
+			field++
+		}
+
+		if (field !== width) return null
+
+		at += width
+	}
+
+	return pivotTable(fieldNames, count, (record, field) => {
+		const node = nodes[record * width + field] ?? -1
+
+		if (document.localName(node) !== "x") return cacheCell(document, node, date1904)
+
+		return shared[field]?.[int(attr(document, node, "v"), 0)] ?? EMPTY_CELL
+	})
+}
+
+// --- Writing ---
+
+export interface PivotCacheField {
+	readonly name: string
+	// The items in ascending order when the table shows the field (an area holds it), else null.
+	readonly items: readonly PivotItem[] | null
+}
+
+function number(value: number): string {
+	return String(value)
+}
+
+function sharedItems(items: readonly PivotItem[] | null): string {
+	if (items === null) return "<sharedItems/>"
+
+	let numbers = 0
+	let integers = 0
+	let others = 0
+	let blank = false
+	let long = false
+	let min = Number.POSITIVE_INFINITY
+	let max = Number.NEGATIVE_INFINITY
+
+	const body = items
+		.map(item => {
+			switch (item.kind) {
+				case "number":
+					numbers++
+					if (Number.isInteger(item.number)) integers++
+					min = Math.min(min, item.number)
+					max = Math.max(max, item.number)
+
+					return `<n v="${number(item.number)}"/>`
+				case "boolean":
+					others++
+
+					return `<b v="${item.number !== 0 ? "1" : "0"}"/>`
+				case "error":
+					others++
+
+					return `<e v="${escapeAttribute(item.label)}"/>`
+				case "blank":
+					blank = true
+
+					return "<m/>"
+				case "text":
+					others++
+					if (item.label.length > 255) long = true
+
+					return `<s v="${escapeAttribute(item.label)}"/>`
+			}
+		})
+		.join("")
+	let flags = ""
+
+	if (numbers > 0) {
+		if (others === 0) flags += blank ? ' containsString="0"' : ' containsSemiMixedTypes="0" containsString="0"'
+		else flags += ' containsMixedTypes="1"'
+
+		flags += ` containsNumber="1"${integers === numbers ? ' containsInteger="1"' : ""} minValue="${number(min)}" maxValue="${number(max)}"`
+	} else if (others === 0 && blank) flags += ' containsString="0"'
+
+	if (blank) flags += ' containsBlank="1"'
+	if (long) flags += ' longText="1"'
+
+	return `<sharedItems${flags} count="${String(items.length)}">${body}</sharedItems>`
+}
+
+// A cache definition sourced from `sheet`!`ref` (or a named source), its records related as `recordsId`.
+export function cachePart(options: {
+	readonly strict: boolean
+	readonly source: PivotSourceRef
+	readonly fields: readonly PivotCacheField[]
+	readonly recordsId: string
+}): Uint8Array {
+	const ns = namespacesOf(options.strict)
+	const { source } = options
+	const worksheet =
+		source.name !== null
+			? `<worksheetSource name="${escapeAttribute(source.name)}"/>`
+			: `<worksheetSource ref="${source.ref === null ? "A1" : rangeText(source.ref)}" sheet="${escapeAttribute(source.sheet ?? "")}"/>`
+	const fields = options.fields
+		.map(field => `<cacheField name="${escapeAttribute(field.name)}" numFmtId="0">${sharedItems(field.items)}</cacheField>`)
+		.join("")
+
+	return encodeUtf8(
+		`${DECLARATION}<pivotCacheDefinition xmlns="${ns.main}" xmlns:r="${ns.relationships}" r:id="${escapeAttribute(options.recordsId)}" refreshOnLoad="1" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3">` +
+			`<cacheSource type="worksheet">${worksheet}</cacheSource><cacheFields count="${String(options.fields.length)}">${fields}</cacheFields></pivotCacheDefinition>`
+	)
+}
+
+// The records of a cache refreshed on load: none.
+export function recordsPart(strict: boolean): Uint8Array {
+	const ns = namespacesOf(strict)
+
+	return encodeUtf8(`${DECLARATION}<pivotCacheRecords xmlns="${ns.main}" xmlns:r="${ns.relationships}" count="0"/>`)
+}
+
+export function locationMarkup(location: PivotLocation): string {
+	const pages =
+		location.rowPageCount > 0
+			? ` rowPageCount="${String(location.rowPageCount)}" colPageCount="${String(Math.max(1, location.colPageCount))}"`
+			: ""
+
+	return `<location ref="${rangeText(location.ref)}" firstHeaderRow="${String(location.firstHeaderRow)}" firstDataRow="${String(location.firstDataRow)}" firstDataCol="${String(location.firstDataCol)}"${pages}/>`
+}
+
+const DEFAULT_STYLE =
+	'<pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>'
+
+// A pivot table part for `layout` over a cache of `fields` (each field's items as the cache lists them).
+export function tablePart(options: {
+	readonly strict: boolean
+	readonly name: string
+	readonly cacheId: number
+	readonly location: PivotLocation
+	readonly fields: readonly PivotCacheField[]
+	readonly layout: PivotLayout
+	readonly dataFormats: readonly (number | undefined)[]
+	readonly dataCaption: string
+	readonly styleInfo: string | null
+	readonly extLst: string | null
+	// A table written again: the root attributes it keeps (its form's while the form stays); null for a new table.
+	readonly attributes: { readonly other: string; readonly form: string | null } | null
+}): Uint8Array {
+	const ns = namespacesOf(options.strict)
+	const { layout } = options
+	const axes = new Map<number, string>()
+
+	for (const field of layout.rows) axes.set(field, "axisRow")
+	for (const field of layout.cols) axes.set(field, "axisCol")
+	for (const field of layout.filters) axes.set(field, "axisPage")
+
+	const data = new Set(layout.values.map(value => value.field))
+	const form = layout.compact ? "" : ' compact="0" outline="0"'
+	const pageItem = (field: number): string => {
+		const key = layout.pageItems?.get(field)
+		const x = key === undefined ? -1 : (options.fields[field]?.items?.findIndex(item => item.key === key) ?? -1)
+
+		return x < 0 ? "" : ` item="${String(x)}"`
+	}
+	const pivotFields = options.fields
+		.map((field, index) => {
+			const axis = axes.get(index)
+			const caption = layout.fieldCaptions?.get(index)
+			const head = `<pivotField${caption === undefined ? "" : ` name="${escapeAttribute(caption)}"`}${axis === undefined ? "" : ` axis="${axis}"`}${data.has(index) ? ' dataField="1"' : ""}${form} showAll="0"${layout.noSubtotals.has(index) ? ' defaultSubtotal="0"' : ""}`
+			const single = axis === "axisPage" && pageItem(index) !== ""
+			const hidden = single ? undefined : layout.hidden.get(index)
+			const multiple = axis === "axisPage" && hidden !== undefined && hidden.size > 0 ? ' multipleItemSelectionAllowed="1"' : ""
+
+			if (axis === undefined || field.items === null) return `${head}${multiple}/>`
+
+			const items = field.items.map((item, x) => `<item${hidden?.has(item.key) === true ? ' h="1"' : ""} x="${String(x)}"/>`).join("")
+			const subtotal = layout.noSubtotals.has(index) ? "" : '<item t="default"/>'
+			const count = field.items.length + (subtotal === "" ? 0 : 1)
+
+			return `${head}${multiple}><items count="${String(count)}">${items}${subtotal}</items></pivotField>`
+		})
+		.join("")
+	const list = (name: string, fields: readonly number[]): string =>
+		fields.length === 0
+			? ""
+			: `<${name} count="${String(fields.length)}">${fields.map(field => `<field x="${String(field)}"/>`).join("")}</${name}>`
+	const cols = layout.values.length > 1 ? [...layout.cols, -2] : layout.cols
+	const pages =
+		layout.filters.length === 0
+			? ""
+			: `<pageFields count="${String(layout.filters.length)}">${layout.filters.map(field => `<pageField fld="${String(field)}"${pageItem(field)} hier="-1"/>`).join("")}</pageFields>`
+	const dataFields =
+		layout.values.length === 0
+			? ""
+			: `<dataFields count="${String(layout.values.length)}">${layout.values
+					.map((value, index) => {
+						const format = options.dataFormats[index]
+
+						return `<dataField name="${escapeAttribute(value.name)}" fld="${String(value.field)}"${value.fn === "sum" ? "" : ` subtotal="${value.fn}"`} baseField="0" baseItem="0"${format === undefined ? "" : ` numFmtId="${String(format)}"`}/>`
+					})
+					.join("")}</dataFields>`
+	const totals = `${layout.rowGrandTotals ? "" : ' rowGrandTotals="0"'}${layout.colGrandTotals ? "" : ' colGrandTotals="0"'}`
+	const kept = options.attributes
+	const tableForm = kept?.form ?? (layout.compact ? ' outline="1" outlineData="1"' : ' compact="0" compactData="0"')
+	const settings =
+		kept === null
+			? ' applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" multipleFieldFilters="0"'
+			: kept.other
+
+	return encodeUtf8(
+		`${DECLARATION}<pivotTableDefinition xmlns="${ns.main}" name="${escapeAttribute(options.name)}" cacheId="${String(options.cacheId)}" dataCaption="${escapeAttribute(options.dataCaption)}"${totals}${settings}${tableForm}>` +
+			locationMarkup(options.location) +
+			`<pivotFields count="${String(options.fields.length)}">${pivotFields}</pivotFields>` +
+			list("rowFields", layout.rows) +
+			list("colFields", cols) +
+			pages +
+			dataFields +
+			(options.styleInfo ?? DEFAULT_STYLE) +
+			(options.extLst ?? "") +
+			"</pivotTableDefinition>"
+	)
+}
+
+// The pivot table part with its location set to `location` and its row and column items left out (the readers lay
+// them out again): what a refresh changes in a table it does not write again.
+export function relocatedTable(table: Uint8Array, location: PivotLocation): Uint8Array {
+	const document = parseXml(table)
+	const root = document.documentElement()
+	const node = childByLocal(document, root, "location")
+	const pieces: string[] = []
+	let at = 0
+	const cut = (start: number, end: number, insert: string): void => {
+		pieces.push(decodeUtf8(table.subarray(at, start)), insert)
+		at = end
+	}
+
+	for (const child of childElements(document, root)) {
+		const local = document.localName(child)
+
+		if (child === node)
+			cut(document.start(child), document.end(child), locationMarkup(location).replace("<location", `<${document.name(child)}`))
+		else if (local === "rowItems" || local === "colItems") cut(document.start(child), document.end(child), "")
+	}
+
+	pieces.push(decodeUtf8(table.subarray(at)))
+
+	return encodeUtf8(pieces.join(""))
+}
+
+// The cache definition set to refresh on load.
+export function refreshingCache(cache: Uint8Array): Uint8Array {
+	const document = parseXml(cache)
+	const root = document.documentElement()
+
+	if (bool(attr(document, root, "refreshOnLoad"), false)) return cache
+
+	// The attribute goes right after the root's name: no other attribute's bytes move.
+	const start = document.start(root) + 1 + document.name(root).length
+
+	return encodeUtf8(`${decodeUtf8(cache.subarray(0, start))} refreshOnLoad="1"${decodeUtf8(cache.subarray(start))}`)
+}
+
+// The cacheIds the workbook's pivotCaches section lists.
+export function cacheIds(section: string): number[] {
+	const ids: number[] = []
+
+	for (const match of section.matchAll(/<(?:\w+:)?pivotCache\b[^>]*?\bcacheId="(\d+)"/g)) ids.push(Number(match[1]))
+
+	return ids
+}
+
+// The pivotCaches section with a cache added (`prefix`: the workbook's SpreadsheetML prefix, "" for the default
+// namespace; `relationships`: the prefix bound to the relationships namespace at the root, null when none is).
+export function withCache(
+	section: string,
+	cacheId: number,
+	relationshipId: string,
+	prefix: string,
+	relationships: string | null,
+	strict: boolean
+): string {
+	const p = prefix === "" ? "" : `${prefix}:`
+	const r = relationships === null || relationships === "" ? "r" : relationships
+	const declare = relationships === null || relationships === "" ? ` xmlns:r="${namespacesOf(strict).relationships}"` : ""
+	const entry = `<${p}pivotCache cacheId="${String(cacheId)}"${declare} ${r}:id="${escapeAttribute(relationshipId)}"/>`
+	const close = section.lastIndexOf(`</${p}pivotCaches>`)
+
+	if (section === "" || close < 0) return `<${p}pivotCaches>${entry}</${p}pivotCaches>`
+
+	return `${section.slice(0, close)}${entry}${section.slice(close)}`
+}
+
+// The pivotCaches section without the cache related as `relationshipId` ("" when it was the last: the element
+// needs one), and that cache's cacheId; null when the section does not list it.
+export function withoutCache(section: string, relationshipId: string): { readonly section: string; readonly cacheId: number } | null {
+	const entries = [...section.matchAll(/<(?:[\w.-]+:)?pivotCache\b([^>]*?)(?:\/>|>\s*<\/(?:[\w.-]+:)?pivotCache\s*>)/g)]
+	const found = entries.find(match => attributeOf(match[1] ?? "", "id", true) === relationshipId)
+
+	if (found === undefined) return null
+
+	const cacheId = Number(attributeOf(found[1] ?? "", "cacheId", false))
+
+	if (entries.length === 1) return { section: "", cacheId }
+
+	return { section: section.slice(0, found.index) + section.slice(found.index + found[0].length), cacheId }
+}
+
+// An attribute's value in a start tag's attribute text: `prefixed`, the one named with any prefix (r:id).
+function attributeOf(text: string, name: string, prefixed: boolean): string | undefined {
+	const pattern = prefixed
+		? new RegExp(`\\s[\\w.-]+:${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`)
+		: new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`)
+	const match = pattern.exec(text)
+
+	return match === null ? undefined : (match[1] ?? match[2])
+}

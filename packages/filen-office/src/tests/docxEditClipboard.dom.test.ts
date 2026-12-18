@@ -37,6 +37,27 @@ function paragraphs(editor: PagedEditor): string[] {
 	return out
 }
 
+// The top-level tables' cells' text, by row.
+function tables(editor: PagedEditor): string[][][] {
+	const out: string[][][] = []
+
+	editor.state.doc.forEach(node => {
+		if (node.type.name !== "table") return
+
+		const rows: string[][] = []
+
+		node.forEach(row => {
+			const cells: string[] = []
+
+			row.forEach(cell => cells.push(cell.textContent))
+			rows.push(cells)
+		})
+		out.push(rows)
+	})
+
+	return out
+}
+
 function paragraphStart(editor: PagedEditor, index: number): number {
 	let found = -1
 
@@ -184,14 +205,15 @@ describe("EditSink clipboard commands", () => {
 	})
 
 	// A paste opens into the paragraph at the caret: its last paragraph ends with the text after the caret.
-	it("pastes paragraphs around a table, the table as a paragraph per row", async () => {
+	it("pastes paragraphs around a table, the table as a table", async () => {
 		const { editor } = await pagedEditor(DOC)
 		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
 		const start = paragraphStart(editor, 1)
 
 		select(sink, start, start)
 		expect(sink.paste({ html: "<p>AAA</p><table><tbody><tr><td>CCC</td><td>DDD</td></tr></tbody></table><p>BBB</p>" })).toBe(true)
-		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA", "CCC\tDDD", "BBBSecond paragraph"])
+		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA", "BBBSecond paragraph"])
+		expect(tables(editor)).toEqual([[["CCC", "DDD"]]])
 		sink.destroy()
 	})
 
@@ -220,7 +242,8 @@ describe("EditSink clipboard commands", () => {
 					"<p class=MsoNormal><o:p>&nbsp;</o:p></p><p class=MsoNormal>BBB<span style='mso-tab-count:1'>&nbsp;&nbsp; </span>after</p></div><!--EndFragment--></body></html>"
 			})
 		).toBe(true)
-		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA intro", "CCC cell\tDDD cell", "", "BBB\tafterSecond paragraph"])
+		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA intro", "", "BBB\tafterSecond paragraph"])
+		expect(tables(editor)).toEqual([[["CCC cell", "DDD cell"]]])
 
 		let bold = ""
 
@@ -245,7 +268,8 @@ describe("EditSink clipboard commands", () => {
 					'<td><p dir="ltr"><span style="font-style:italic">DDD</span></p></td></tr></tbody></table></div><p dir="ltr"><span>BBB after</span></p></b>'
 			})
 		).toBe(true)
-		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA intro", "CCC\tDDD", "BBB afterSecond paragraph"])
+		expect(paragraphs(editor)).toEqual(["Alpha beta gamma", "AAA intro", "BBB afterSecond paragraph"])
+		expect(tables(editor)).toEqual([[["CCC", "DDD"]]])
 
 		const marked: string[] = []
 
@@ -258,7 +282,7 @@ describe("EditSink clipboard commands", () => {
 		sink.destroy()
 	})
 
-	it("copies a paragraph and a table and pastes them back as text in paragraphs", async () => {
+	it("copies a paragraph and a table and pastes the HTML back as a paragraph and a table", async () => {
 		const { editor } = await pagedEditor(TABLE_DOC)
 		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
 		const doc = editor.state.doc
@@ -278,7 +302,17 @@ describe("EditSink clipboard commands", () => {
 
 		select(sink, outro, outro)
 		expect(sink.paste({ html: content?.html ?? "" })).toBe(true)
-		expect(paragraphs(editor)).toEqual(["Intro text", "text", "One\tTwo", "Three\tFourOutro text"])
+		expect(paragraphs(editor)).toEqual(["Intro text", "text", "Outro text"])
+		expect(tables(editor)).toEqual([
+			[
+				["One", "Two"],
+				["Three", "Four"]
+			],
+			[
+				["One", "Two"],
+				["Three", "Four"]
+			]
+		])
 		sink.destroy()
 	})
 

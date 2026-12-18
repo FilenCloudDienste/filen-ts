@@ -9,8 +9,11 @@ import type {
 	ColorModel,
 	CustomShow,
 	EdgeFractions,
+	Effect,
 	FrameRef,
+	Geometry,
 	LineProps,
+	ShapeConnection,
 	ShapeNode,
 	ShapePropsEdit,
 	ShapeRef,
@@ -150,6 +153,70 @@ export type SlideOp =
 	// Removes local xfrm and props of placeholders (PowerPoint's Reset).
 	| { readonly family: "slide"; readonly kind: "reset"; readonly slide: SlideRef }
 	| { readonly family: "slide"; readonly kind: "setSections"; readonly sections: readonly Section[] }
+	// The Slide Master view's layout commands (pptx: ODP synthesizes its layouts from page layouts and never writes
+	// them). A new layout of `master` after `after` (else its last), with the master's title, date, footer and slide
+	// number placeholders; a copy of a layout right after it; the name (p:cSld@name) of a layout or a master; an unused
+	// layout removed. As applied, an add or a copy carries the ref it made (a redo gives it the same).
+	| {
+			readonly family: "slide"
+			readonly kind: "addLayout"
+			readonly master: SlideRef
+			readonly name: string
+			readonly after?: SlideRef
+			readonly ref?: SlideRef
+	  }
+	| {
+			readonly family: "slide"
+			readonly kind: "duplicateLayout"
+			readonly layout: SlideRef
+			readonly name: string
+			readonly ref?: SlideRef
+	  }
+	| { readonly family: "slide"; readonly kind: "renameLayout"; readonly node: SlideRef; readonly name: string }
+	// `undo` marks the inverse of the op that put the layout in: it returns the deck to a state it had, so a master it
+	// leaves without layouts (a damaged deck's) is allowed.
+	| { readonly family: "slide"; readonly kind: "deleteLayout"; readonly layout: SlideRef; readonly undo?: true }
+	// The inverse of deleteLayout: the layout's typed state at `at` in deck.layouts, and its part as the package had it
+	// (none for a layout an op made), read back when a save since dropped it.
+	| {
+			readonly family: "slide"
+			readonly kind: "restoreLayout"
+			readonly layout: SlideNode
+			readonly at: number
+			readonly parts: readonly RawPart[]
+	  }
+	// Header and Footer (pptx): the date, footer and slide number placeholders of each slide put on or taken off as
+	// `settings` asks, each new one at its layout's placeholder (a layout without one shows none). Undone by the shape
+	// and text ops it ran. As applied, the op carries the ids it gave new placeholders (a redo gives them the same).
+	| {
+			readonly family: "slide"
+			readonly kind: "setHeaderFooter"
+			readonly slides: readonly SlideRef[]
+			readonly settings: HeaderFooterSettings
+			readonly made?: readonly MadeFooter[]
+	  }
+
+// What Header and Footer puts on a slide. Absent: that placeholder is taken off. `notOnTitle`: slides on a title
+// layout (ST_SlideLayoutType "title") show none.
+export interface HeaderFooterSettings {
+	// A date field (a:fld type "datetime" or "datetime1"–"datetime13", updated as shown), or text kept as typed. `lang`:
+	// the field run's language (a:rPr@lang), which picks how the format reads.
+	readonly dateTime?:
+		| { readonly kind: "field"; readonly type: string; readonly id: string; readonly lang?: string }
+		| { readonly kind: "fixed"; readonly text: string }
+	// The slide number field's {GUID} (a:fld@id).
+	readonly slideNumber?: { readonly id: string }
+	readonly footer?: string
+	readonly notOnTitle?: boolean
+}
+
+export type FooterPlaceholderType = "dt" | "ftr" | "sldNum"
+
+export interface MadeFooter {
+	readonly slide: SlideRef
+	readonly type: FooterPlaceholderType
+	readonly id: number
+}
 
 export type ZOrder = "front" | "back" | "forward" | "backward"
 
@@ -206,12 +273,14 @@ export type ShapeOp =
 	| { readonly family: "shape"; readonly kind: "setXfrm"; readonly target: ShapeRef; readonly xfrm: Xfrm | undefined }
 	// Several shapes of one slide moved, resized or turned at once (a drag or nudge of a multi-selection): one step.
 	// undefined removes that shape's local xfrm. A pptx group holding a moved, copied or deleted member is fitted to
-	// its members again in the same step; `exact` (an undo's) sets the boxes as given and fits nothing.
+	// its members again in the same step; `exact` (an undo's) sets the boxes as given and fits nothing. `geometry` (a
+	// connector's end dragged, or the undo of a connector re-routed with the shapes it is glued to) sets that connector's
+	// route (a custom one in place of the one it has) with its box.
 	| {
 			readonly family: "shape"
 			readonly kind: "setXfrms"
 			readonly slide: SlideRef
-			readonly xfrms: readonly { readonly id: number; readonly xfrm: Xfrm | undefined }[]
+			readonly xfrms: readonly { readonly id: number; readonly xfrm: Xfrm | undefined; readonly geometry?: Geometry }[]
 			readonly exact?: true
 	  }
 	// The shape's element replaced by these bytes (whole-node dirt): the inverse of setProps, setStyle, setAlt,
@@ -219,10 +288,35 @@ export type ShapeOp =
 	// (the graphicFrame) when their prior state was source.
 	| { readonly family: "shape"; readonly kind: "restore"; readonly target: ShapeRef; readonly raw: Uint8Array }
 	// Each present group replaces that group; undefined in `props` for a group restores the source group.
-	| { readonly family: "shape"; readonly kind: "setProps"; readonly target: ShapeRef; readonly props: ShapePropsEdit }
+	// `image`: the picture a picture fill shows (its `inserted` id is assigned at apply).
+	| {
+			readonly family: "shape"
+			readonly kind: "setProps"
+			readonly target: ShapeRef
+			readonly props: ShapePropsEdit
+			readonly image?: InsertedImage
+	  }
 	// The shape's line with these fields replaced and the rest kept as it is drawn now (its own, a placeholder's or its
 	// source's a:ln): an outline weight or colour pick. Applied as the setProps of the line it resolves to.
-	| { readonly family: "shape"; readonly kind: "patchLine"; readonly target: ShapeRef; readonly line: LineProps }
+	// `alpha` (a:alpha, 100000 opaque), when `line` names no fill: the line's colours as drawn now (its own, else its
+	// p:style's theme line) with their alpha replaced, a transparency pick that keeps each shape's colour.
+	| {
+			readonly family: "shape"
+			readonly kind: "patchLine"
+			readonly target: ShapeRef
+			readonly line: LineProps
+			readonly alpha?: number
+	  }
+	// The shape's effects of `kinds` replaced by `effects` (those of these kinds; none takes them off) and its others
+	// kept as drawn now (its own, a placeholder's or its source's a:effectLst): a Shadow, Glow, Soft Edges or Reflection
+	// pick. Applied as the setProps of the effect list it resolves to.
+	| {
+			readonly family: "shape"
+			readonly kind: "patchEffects"
+			readonly target: ShapeRef
+			readonly kinds: readonly Effect["kind"][]
+			readonly effects: readonly Effect[]
+	  }
 	| { readonly family: "shape"; readonly kind: "setStyle"; readonly target: ShapeRef; readonly style: ShapeStyleRefs | undefined }
 	// `to` a number (the Selection Pane's drag): the shapes put at that index among their siblings that are not moved,
 	// back to front, keeping their order among themselves.
@@ -240,6 +334,14 @@ export type ShapeOp =
 			readonly slide: SlideRef
 			readonly shapes: readonly number[]
 			readonly hidden: boolean
+	  }
+	// A connector's glued ends (pptx a:stCxn, a:endCxn), undefined: neither end glued. An end naming a shape the slide
+	// does not hold, or one whose written id is not its own, is not glued.
+	| {
+			readonly family: "shape"
+			readonly kind: "setConnection"
+			readonly target: ShapeRef
+			readonly connection: ShapeConnection | undefined
 	  }
 	// The shape's name (cNvPr name; ODF draw:name), as the Selection Pane lists it.
 	| { readonly family: "shape"; readonly kind: "setName"; readonly target: ShapeRef; readonly name: string }

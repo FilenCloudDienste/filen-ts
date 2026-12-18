@@ -11,6 +11,7 @@ import { planNested } from "../write/nested"
 import { COPIED_RELATIONSHIP, cloneRevisionIds, ownedByCopy } from "../write/newStory"
 import { namesRelationship, relationshipIdsIn } from "../write/parts/notes"
 import { DocxWriteError, StoryWriter, type WriteEnvironment } from "../write/story"
+import { PENDING_MEDIA } from "../pendingMedia"
 
 // A header or footer copied into a part of its own, as Word copies the one a section showed when the section
 // is unlinked from the previous one: everything it holds (pictures, drawings, fields, content controls,
@@ -62,7 +63,7 @@ const RANGES = /^(moveFromRange|moveToRange|customXmlInsRange|customXmlDelRange|
 
 // Placeholders the writer leaves where a save still has to place something (stories/sections.ts, the layout's
 // pictures and links): a story holding them cannot be written alone.
-const PLACEHOLDERS = /filenStory\d|filenMedia\d|filenPlannedLink\d/
+const PLACEHOLDERS = new RegExp(`filenStory\\d|${PENDING_MEDIA}\\d|filenPlannedLink\\d`)
 
 // VML elements that are shapes (a v:shapetype's id is what shapes name in their type: it stays).
 const VML_SHAPES: ReadonlySet<string> = new Set([

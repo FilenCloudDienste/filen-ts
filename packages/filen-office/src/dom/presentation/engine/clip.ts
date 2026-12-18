@@ -1,13 +1,8 @@
 import { insertedPartName } from "../../../core/presentation/inserted"
 import { relationshipKind } from "../../../core/docx/index"
 import { partKey, Relationships, type PartBytes } from "../../../core/opc/index"
-import {
-	heldChart,
-	INSERTED_WORKBOOK_ID,
-	isHeldChart,
-	versionWorkbook,
-	type ChartPartSource
-} from "../../../core/presentation/edit/apply/chart"
+import { heldChart, isHeldChart, versionWorkbook, type ChartPartSource } from "../../../core/presentation/edit/apply/chart"
+import { CHART_WORKBOOK_ID } from "../../../core/xlsx/charts/rows"
 import { diagramDrawingRelId, diagramRelationshipOwner } from "../../../core/presentation/edit/apply/smartart"
 import {
 	isRawPart,
@@ -430,7 +425,7 @@ function chartVersionParts(context: CallContext, version: NonNullable<ReturnType
 					)
 
 		links.push({
-			id: workbookRel?.id ?? INSERTED_WORKBOOK_ID,
+			id: workbookRel?.id ?? CHART_WORKBOOK_ID,
 			type: xls ? RELATIONSHIP_TYPES.oleObject : RELATIONSHIP_TYPES.embeddedWorkbook,
 			target
 		})

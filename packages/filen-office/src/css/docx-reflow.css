@@ -357,3 +357,15 @@
 	user-select: none;
 	-webkit-user-select: none;
 }
+
+/* A list marker's picture bullet, standing on the baseline. */
+.fo-docx-reflow-bullet {
+	display: inline-block;
+	vertical-align: baseline;
+}
+
+.fo-docx-reflow-bullet > svg {
+	display: block;
+	width: 100%;
+	height: 100%;
+}

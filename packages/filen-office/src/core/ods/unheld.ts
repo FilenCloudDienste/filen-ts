@@ -659,6 +659,11 @@ function elementKey(key: string, sheetName: (index: number) => string | undefine
 	return ["name", scope === "" ? "" : `\u0001${sheetName(Number(scope)) ?? scope}`, ...rest].join("\u0000")
 }
 
+// A shape's end cell a save placed anew (shapeEndKey): read back as written, not moved from the source's.
+export function shapeEndKey(sheet: string, row: number, col: number, address: string): string {
+	return `${sheet}\u0000${String(row)}\u0000${String(col)}\u0000${address}`
+}
+
 // Where what the model does not carry reads back otherwise than the moves leave it (an address left stale, a
 // reference moved twice), null when it reads back so. Cells overwritten or deleted take theirs with them.
 export function unheldDifference(
@@ -666,7 +671,9 @@ export function unheldDifference(
 	before: UnheldSource,
 	after: UnheldSource,
 	// The cell now (cellPrint) on a sheet by its name now, to tell a formula's cell still holding its result.
-	cellNow?: (sheet: string, row: number, col: number) => string | null
+	cellNow?: (sheet: string, row: number, col: number) => string | null,
+	// Shapes' end cells the save placed anew (shapeEndKey).
+	placed?: ReadonlySet<string>
 ): string | null {
 	if (before.unheld.opaque !== null || after.unheld.opaque !== null) return null
 
@@ -719,6 +726,8 @@ export function unheldDifference(
 
 			continue
 		}
+
+		if (item.kind === "shapeEnd" && placed?.has(shapeEndKey(item.sheet, item.row, item.col, item.text)) === true) continue
 
 		// The source sheet now named so, and the source cell now at this one.
 		let sourceName: string | undefined

@@ -226,6 +226,20 @@ export const previewDocxReview = {
 	previewDocxFormatNoList: "No bullets or numbering",
 	/** Docx editor — formatting change: the paragraph's borders */
 	previewDocxFormatBorder: "Border",
+	/** Docx editor — formatting change: the paragraph's own tab stops; {{stops}} lists them joined by " + " */
+	previewDocxFormatTabStops: "Tab stops: {{stops}}",
+	/** Docx editor — formatting change: the paragraph no longer has tab stops of its own */
+	previewDocxFormatTabStopsStyle: "Tab stops: as the style",
+	/** Docx editor — formatting change: one tab stop, {{position}} is a length and {{alignment}} its alignment */
+	previewDocxFormatTabStop: "{{position}}, {{alignment}}",
+	/** Docx editor — formatting change: a tab stop the style gives taken away at {{position}} (a length) */
+	previewDocxFormatTabStopCleared: "Not at {{position}}",
+	/** Docx editor — formatting change: a decimal tab stop's alignment */
+	previewDocxFormatTabDecimal: "Decimal",
+	/** Docx editor — formatting change: a bar tab stop's alignment */
+	previewDocxFormatTabBar: "Bar",
+	/** Docx editor — formatting change: a list's number tab stop */
+	previewDocxFormatTabList: "List tab",
 	/** Docx editor — formatting change: kept on the page of the next paragraph */
 	previewDocxFormatKeepNext: "Keep with next",
 	/** Docx editor — formatting change: no longer kept with the next paragraph */
@@ -238,6 +252,14 @@ export const previewDocxReview = {
 	previewDocxFormatPageBreakBefore: "Page break before",
 	/** Docx editor — formatting change: no longer starts on a new page */
 	previewDocxFormatNoPageBreakBefore: "No page break before",
+	/** Docx editor — formatting change: no single line of the paragraph left alone on a page */
+	previewDocxFormatWidowControl: "Widow/Orphan control",
+	/** Docx editor — formatting change: single lines may be left alone on a page */
+	previewDocxFormatNoWidowControl: "No widow/orphan control",
+	/** Docx editor — formatting change: no space between paragraphs of the same style */
+	previewDocxFormatContextualSpacing: "Don't add space between paragraphs of the same style",
+	/** Docx editor — formatting change: space between paragraphs of the same style */
+	previewDocxFormatNoContextualSpacing: "Add space between paragraphs of the same style",
 	/** Docx editor — formatting change: outline level */
 	previewDocxFormatLevel: "Level {{level}}",
 	/** Docx editor — formatting change: no outline level */

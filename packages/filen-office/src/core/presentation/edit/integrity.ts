@@ -26,8 +26,11 @@ export const OWNED_KINDS: ReadonlySet<string> = new Set([
 	"notesSlide",
 	"comments",
 	"chart",
+	"chartEx",
+	"chartUserShapes",
 	"chartStyle",
 	"chartColorStyle",
+	"themeOverride",
 	"package",
 	"oleObject",
 	"diagramData",
@@ -294,6 +297,27 @@ export function planDelete(deck: Deck, refs: readonly SlideRef[], facts: Referen
 		jumps,
 		slideCount: deck.slides.length - gone.size
 	}
+}
+
+// The parts a save removing `part` (a layout) takes along: its owned closure and the shared parts it or an owned part
+// relates (a picture a diagram's data relates), less any part something outside the gone set still refers to.
+// One pass over the facts.
+export function partRemoval(part: string, facts: ReferenceFacts): Set<string> {
+	const { owned, shared } = partClosure(part, facts)
+	const gone = new Set([part, ...owned])
+	const stillReferenced = new Set<string>()
+
+	for (const other of facts.parts()) {
+		if (gone.has(other)) continue
+
+		for (const reference of facts.references(other) ?? []) stillReferenced.add(reference.part)
+	}
+
+	const out = new Set<string>()
+
+	for (const child of [...owned, ...shared]) if (child !== part && !stillReferenced.has(child)) out.add(child)
+
+	return out
 }
 
 export interface DuplicatePlan {

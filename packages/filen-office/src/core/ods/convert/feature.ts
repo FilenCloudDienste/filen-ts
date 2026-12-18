@@ -85,8 +85,9 @@ export const saveAsFormatFeature = defineSheetFeature<XlsxDocument>({
 				if (!own.ok) return { ok: false, reason: "unsupported", message: own.message }
 
 				const family = document.workbook.format === "ods" ? "ods" : "xlsx"
-				// A legacy workbook's session holds its values alone: the copy says what that left out.
-				const read: readonly SheetLossyFeature[] = isLegacyKind(document.kind) ? [VALUES_ONLY] : []
+				// A legacy workbook's copy says what its conversion left out: what the BIFF8 reader reports, else (a reader
+				// of values alone) that.
+				const read: readonly SheetLossyFeature[] = isLegacyKind(document.kind) ? (document.legacyLosses ?? [VALUES_ONLY]) : []
 
 				if (request.format === family) return { ok: true, bytes: own.bytes, lossy: read }
 

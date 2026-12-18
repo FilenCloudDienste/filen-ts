@@ -2,15 +2,7 @@ import { drawingTheme } from "../../../drawingml/color"
 import { bytesSource } from "../../../opc/io"
 import { partKey } from "../../../opc/index"
 import { chartObject } from "../../../ods/convert/chart"
-import {
-	AXIS_STYLE,
-	LOCAL_TABLE as ODP_LOCAL_TABLE,
-	isFormatted,
-	localTableStyles,
-	odpLocalTable,
-	ownTableStyle,
-	type TableCell
-} from "../../../odp/write/chartObject"
+import { AXIS_STYLE, LOCAL_TABLE as ODP_LOCAL_TABLE, localTableStyles, odpLocalTable, ownTableStyle } from "../../../odp/write/chartObject"
 import { OdfStyleSheet } from "../../../odf/styles"
 import { dataStyleCode } from "../../../ods/styles/dataStyle"
 import { dateValue, NULL_DATE_1899 } from "../../../ods/read/values"
@@ -20,11 +12,21 @@ import { formatValue } from "../../../sheet/numfmt/index"
 import type { SheetRange } from "../../../sheet/protocol"
 import type { Slicing } from "../../../slicing"
 import { cellsWorkbookXlsx } from "../../../xlsx/convert/text"
-import { refreshChartCaches, type ChartCell, type ChartCells, type ChartSheetCells } from "../../../xlsx/charts/cache"
-import { chartLayout, chartSource, newChartPart } from "../../../xlsx/charts/create"
+import { refreshChartCaches, type ChartCell, type ChartSheetCells } from "../../../xlsx/charts/cache"
+import { chartSource } from "../../../xlsx/charts/create"
 import { applyChartEdit, ChartEditRefused, type ChartEditType, type ChartFormulaHost, type SheetChartEdit } from "../../../xlsx/charts/edit"
 import { cellsFormulaHost } from "../../../xlsx/charts/formulas"
 import { readChartInfo, type ChartInfo } from "../../../xlsx/charts/model"
+import {
+	MAX_CHART_DATA_CELLS as MAX_CHART_CELLS,
+	XLSX_CONTENT_TYPE,
+	isFormatted,
+	newRowsChart,
+	rowsCells,
+	rowsWidth,
+	type RowsChartCells,
+	type TableCell
+} from "../../../xlsx/charts/rows"
 import { chartAreas } from "../../../xlsx/charts/refs"
 import type { SheetStore } from "../../../xlsx/model/store"
 import { decodeXstring } from "../../../xlsx/model/strings"
@@ -74,17 +76,12 @@ export type Cell = TableCell
 
 export type WorkbookKind = "xlsx" | "xls" | "odfTable"
 
-export const XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 const XLS_CONTENT_TYPE = "application/vnd.ms-excel"
 const HELD_CHART_PREFIX = "chart:"
 // The sheet an inserted chart's data is on (PowerPoint's own name for it), and an ODP object's own table.
 const CHART_DATA_SHEET = "Sheet1"
 // The largest chart part, object or embedded workbook read here.
 const MAX_CHART_BYTES = 16 * 1024 * 1024
-// The cells a chart's own data may hold (a slide's chart, not a sheet).
-const MAX_CHART_CELLS = 100_000
-// The c:externalData relationship an inserted chart names its workbook by (ECMA-376 Part 1 §21.2.2.63).
-export const INSERTED_WORKBOOK_ID = "rId1"
 
 export interface ChartWorkbook {
 	readonly bytes: Uint8Array
@@ -572,7 +569,7 @@ export async function prepareChartOp(deck: Deck, op: DeckOp, source: ChartPartSo
 	switch (op.kind) {
 		case "insert": {
 			if (deck.format === "odp" || registry.prepared.has(op) || heldPartOf(op.shape) !== undefined) return
-			if (cellCount(op.cells) > MAX_CHART_CELLS) return
+			if (op.cells.length * rowsWidth(op.cells) > MAX_CHART_CELLS) return
 
 			const built = await rowsWorkbook(op.cells, CHART_DATA_SHEET, slicing)
 
@@ -638,10 +635,6 @@ function heldPartOf(shape: ShapeNode): string | undefined {
 	return shape.frame?.kind === "chart" && isHeldChart(shape.frame.part) ? shape.frame.part : undefined
 }
 
-function cellCount(rows: readonly (readonly Cell[])[]): number {
-	return rows.length * rows.reduce((max, row) => Math.max(max, row.length), 0)
-}
-
 // Rows of cells as a one-sheet .xlsx named `sheet`, every number exact and in its own format (Edit Data's workbook of
 // an ODP chart's own table, an inserted chart's embedded workbook); refused when it cannot be built.
 export async function rowsWorkbook(rows: readonly (readonly Cell[])[], sheet: string, slicing?: Slicing): Promise<Uint8Array | Refused> {
@@ -656,7 +649,7 @@ export async function rowsWorkbook(rows: readonly (readonly Cell[])[], sheet: st
 
 const EMPTY: ChartCell = { kind: "empty", number: Number.NaN, text: "", format: "General" }
 
-export type WorkbookCells = ChartCells & { readonly sheets: readonly string[] }
+export type WorkbookCells = RowsChartCells
 
 function sheetCellsOf(workbook: XlsxWorkbook, model: XlsxSheetModel): ChartSheetCells {
 	const store = model.store as SheetStore
@@ -749,31 +742,6 @@ export async function workbookCells(bytes: Uint8Array, slicing?: Slicing): Promi
 		},
 		sheet: name => sheets.get(name.toUpperCase()) ?? null
 	}
-}
-
-// Rows of cells as one sheet named `name`.
-export function rowsCells(rows: readonly (readonly Cell[])[], name: string): WorkbookCells {
-	const width = rows.reduce((max, row) => Math.max(max, row.length), 0)
-	const sheet: ChartSheetCells = {
-		lastRow: rows.length - 1,
-		lastCol: width - 1,
-		hidden: () => false,
-		hiddenRow: () => false,
-		hiddenCol: () => false,
-		cell(row, col) {
-			const value = rows[row]?.[col] ?? null
-
-			if (value === null || value === "") return EMPTY
-			if (typeof value === "number")
-				return { kind: "number", number: value, text: formatValue(value, "General").text, format: "General" }
-			if (isFormatted(value))
-				return { kind: "number", number: value.number, text: formatValue(value.number, value.format).text, format: value.format }
-
-			return { kind: "text", number: Number.NaN, text: value, format: "General" }
-		}
-	}
-
-	return { sheets: [name], names: () => undefined, sheet: requested => (requested.toUpperCase() === name.toUpperCase() ? sheet : null) }
 }
 
 // A sheet's cells as rows (an ODP chart's own table for Edit Data, the table written back from a workbook).
@@ -1332,8 +1300,7 @@ function restore(deck: Deck, op: Extract<ChartOp, { kind: "restore" }>): ApplyRe
 
 // ———— Insert.
 
-// A new chart's DrawingML over `cells` (its first row and column the names, as Excel reads a selection), its caches
-// read from them; `external`: it names its embedded workbook (pptx).
+// A new chart's DrawingML over `cells`, its caches read from them; `external`: it names its embedded workbook (pptx).
 function newChart(
 	cells: readonly (readonly Cell[])[],
 	type: InsertOp["type"],
@@ -1341,40 +1308,9 @@ function newChart(
 	sheetName: string,
 	external: boolean
 ): { readonly bytes: Uint8Array; readonly cells: WorkbookCells } | Refused {
-	const rows = cells.length
-	const cols = cells.reduce((max, row) => Math.max(max, row.length), 0)
+	const made = newRowsChart(cells, type, grouping, sheetName, external)
 
-	if (rows < 1 || cols < 1) return refused("malformed", "a chart without cells")
-	if (rows * cols > MAX_CHART_CELLS) return refused("tooLarge", `${String(rows)} × ${String(cols)} cells`)
-
-	const read = rowsCells(cells, sheetName)
-	const sheet = read.sheet(sheetName) as ChartSheetCells
-	const range: SheetRange = { startRow: 0, startCol: 0, endRow: rows - 1, endCol: cols - 1 }
-	const layout = chartLayout(sheet, range, type)
-	const source = chartSource(sheetName, range, layout, type)
-
-	if (source.series.length === 0) return refused("malformed", "a chart without a series")
-
-	const first = layout.byColumns ? sheet.cell(layout.nameLine ? 1 : 0, 0) : sheet.cell(0, layout.nameLine ? 1 : 0)
-	let bytes = newChartPart(source, type, grouping, {
-		strict: false,
-		date1904: false,
-		numericCategories: layout.categoryLine && first.kind === "number"
-	})
-
-	if (external) bytes = withExternalData(bytes)
-
-	return { bytes: refreshChartCaches(bytes, read).bytes, cells: read }
-}
-
-// c:externalData at the chart space's end (newChartPart writes nothing after c:chart).
-function withExternalData(bytes: Uint8Array): Uint8Array {
-	const document = parseXml(bytes)
-	const editor = new XmlEditor(document)
-
-	editor.append(document.documentElement(), `<c:externalData r:id="${INSERTED_WORKBOOK_ID}"><c:autoUpdate val="0"/></c:externalData>`)
-
-	return editor.serialize()
+	return "refused" in made ? refused(made.refused === "tooLarge" ? "tooLarge" : "malformed", made.detail) : made
 }
 
 function insert(deck: Deck, op: InsertOp, context: ApplyContext): ApplyResult<ChartOp> {

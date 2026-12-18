@@ -12,6 +12,7 @@ import { homeEditingGroups, homeGroups } from "@/features/presentation/component
 import { homeTextGroups } from "@/features/presentation/components/ribbon/homeText"
 import { homeArrangeGroups } from "@/features/presentation/components/ribbon/homeArrange"
 import { insertGroups } from "@/features/presentation/components/ribbon/insert"
+import { insertHeaderFooterGroups } from "@/features/presentation/components/ribbon/insertHeaderFooter"
 import { insertChartsGroups } from "@/features/presentation/components/ribbon/insertCharts"
 import { insertMediaGroups } from "@/features/presentation/components/ribbon/insertMedia"
 import { insertObjectsGroups } from "@/features/presentation/components/ribbon/insertObjects"
@@ -21,6 +22,7 @@ import { pictureGroups } from "@/features/presentation/components/ribbon/picture
 import { reviewGroups } from "@/features/presentation/components/ribbon/review"
 import { shapeFormatGroups } from "@/features/presentation/components/ribbon/shapeFormat"
 import { slideShowGroups } from "@/features/presentation/components/ribbon/slideShow"
+import { slideMasterGroups } from "@/features/presentation/components/ribbon/slideMaster"
 import { smartartDesignGroups } from "@/features/presentation/components/ribbon/smartartDesign"
 import { smartartFormatGroups } from "@/features/presentation/components/ribbon/smartartFormat"
 import { tableGroups } from "@/features/presentation/components/ribbon/table"
@@ -31,7 +33,17 @@ import { viewGroups } from "@/features/presentation/components/ribbon/view"
 // The presentation editor's ribbon: its tabs in order, each listing its group files in order. Every group file has
 // one owner, so a slice adds its commands without touching another's file or this list.
 
-export type PresentationTabId = "home" | "insert" | "design" | "transitions" | "animations" | "slideShow" | "review" | "view" | "arrange"
+export type PresentationTabId =
+	| "slideMaster"
+	| "home"
+	| "insert"
+	| "design"
+	| "transitions"
+	| "animations"
+	| "slideShow"
+	| "review"
+	| "view"
+	| "arrange"
 
 export type PresentationContextualTabId =
 	| "shapeFormat"
@@ -66,6 +78,8 @@ export interface PresentationRibbonContext {
 	readonly selection: ReadonlySet<PresentationSelectionKind>
 	readonly t: TFunction
 	readonly editor?: PresentationRibbonEditor
+	// The Slide Master view is open: its tab first, and only the tabs whose commands apply to a layout or master.
+	readonly masterView?: boolean
 }
 
 // A group file: the groups it adds to its tab for this context (none when they do not apply).
@@ -80,8 +94,12 @@ export type PresentationTab =
 	  }
 
 export const PRESENTATION_TABS: readonly PresentationTab[] = [
+	{ id: "slideMaster", groups: [slideMasterGroups] },
 	{ id: "home", groups: [homeGroups, homeTextGroups, homeArrangeGroups, homeEditingGroups] },
-	{ id: "insert", groups: [insertGroups, insertObjectsGroups, insertChartsGroups, insertMediaGroups, insertSmartArtGroups] },
+	{
+		id: "insert",
+		groups: [insertGroups, insertObjectsGroups, insertHeaderFooterGroups, insertChartsGroups, insertMediaGroups, insertSmartArtGroups]
+	},
 	{ id: "design", groups: [designGroups] },
 	{ id: "transitions", groups: [transitionsGroups] },
 	{ id: "animations", groups: [animationsGroups, motionPathsGroups] },
@@ -99,9 +117,22 @@ export const PRESENTATION_TABS: readonly PresentationTab[] = [
 	{ id: "smartartFormat", groups: [smartartFormatGroups], selection: ["smartart"] }
 ]
 
-// The tabs shown for `context`: the fixed ones, then the contextual ones whose object is selected.
+// The fixed tabs of the Slide Master view (PowerPoint's master view keeps the shape and text commands; the slide-only
+// tabs, Design's themes and the show's settings, are not offered on a layout or master).
+const MASTER_VIEW_TABS: ReadonlySet<PresentationTabId> = new Set(["slideMaster", "home", "insert", "arrange", "view"])
+
+// The tabs shown for `context`: the fixed ones (the Slide Master tab in that view only), then the contextual ones whose
+// object is selected.
 export function presentationTabs(context: PresentationRibbonContext): readonly PresentationTab[] {
-	return PRESENTATION_TABS.filter(tab => !("selection" in tab) || tab.selection.some(kind => context.selection.has(kind)))
+	const master = context.masterView === true
+
+	return PRESENTATION_TABS.filter(tab =>
+		"selection" in tab
+			? tab.selection.some(kind => context.selection.has(kind))
+			: master
+				? MASTER_VIEW_TABS.has(tab.id)
+				: tab.id !== "slideMaster"
+	)
 }
 
 export function presentationTabGroups(tab: PresentationTab, context: PresentationRibbonContext): readonly RibbonGroup[] {

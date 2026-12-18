@@ -14,6 +14,7 @@ import {
 	type Background,
 	type Deck,
 	type FillProps,
+	type LineProps,
 	type Refused,
 	type ShapeNode,
 	type SlideRef
@@ -25,7 +26,7 @@ import { cm as themeCm, odpGalleryMaster } from "../../../templates/themes/odp"
 import { NodeKind, XmlEditor } from "../../../xml/index"
 import type { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
-import { resourceFillChanges, type DrawResourceSink } from "../resources"
+import { resourceFillChanges, resourceLineChanges, type DrawResourceSink } from "../resources"
 import {
 	FILL_PROPERTIES,
 	OdpStyles,
@@ -134,6 +135,11 @@ class SourceDrawResources implements DrawResourceSink {
 // One sink per save (its OdpStyles): the slide family's pages and odpDesignStyles share it.
 const RESOURCES = new WeakMap<OdpStylesApi, SourceDrawResources>()
 
+// The save's sink for drawing resources a source's styles.xml takes (written by odpDesignStyles).
+export function sourceDrawResources(styles: OdpStylesApi, deck: Deck): DrawResourceSink {
+	return resourcesOf(styles, deck)
+}
+
 function resourcesOf(styles: OdpStylesApi, deck: Deck): SourceDrawResources {
 	let sink = RESOURCES.get(styles)
 
@@ -173,8 +179,28 @@ export function odpBackgroundStyle(
 	}
 
 	if (fill.kind === "group") return refused("unsupported", "a group fill as a page background")
+
+	const failed = odpResourceFill(changes, fill, context, "drawing-page")
+
+	if (failed !== undefined) return failed
+
+	setProperty(changes, "drawing-page", "draw:background-size", "full")
+
+	return undefined
+}
+
+// A gradient, pattern or picture fill (of a page's background, or of a shape's graphic style in a source's save) as
+// a drawing resource of styles.xml; what ODF holds only nearly is refused, never written changed.
+export function odpResourceFill(
+	changes: StyleChanges,
+	fill: Exclude<FillProps, { kind: "solid" | "group" }>,
+	context: OdpEmitContext,
+	family: "graphic" | "drawing-page"
+): Refused | undefined {
+	const what = family === "drawing-page" ? "a page background" : "a shape's fill"
+
 	// A gradient needs its two ends (draw:start-color, draw:end-color): one without stops has nothing to write.
-	if (fill.kind === "gradient" && fill.stops.length === 0) return refused("unsupported", "a gradient background without stops")
+	if (fill.kind === "gradient" && fill.stops.length === 0) return refused("unsupported", `${what} gradient without stops`)
 
 	let written: FillProps = fill
 
@@ -191,19 +217,34 @@ export function odpBackgroundStyle(
 	const sink = resourcesOf(context.styles, context.deck)
 	const before = sink.approximations.length
 
-	if (!resourceFillChanges(changes, written, sink, "drawing-page")) return refused("notFound", "the picture of the page's background")
+	if (!resourceFillChanges(changes, written, sink, family)) return refused("notFound", `the picture of ${what}`)
 
 	const approximated = sink.approximations.slice(before)
 
 	if (approximated.length > 0) {
 		sink.approximations = sink.approximations.slice(0, before)
 
-		return refused("unsupported", `a page background ODF holds only nearly: ${approximated.join(", ")}`)
+		return refused("unsupported", `${what} ODF holds only nearly: ${approximated.join(", ")}`)
 	}
 
-	setProperty(changes, "drawing-page", "draw:background-size", "full")
-
 	return undefined
+}
+
+// A line's dash and ends (drawing resources) written into a source's styles.xml; a dash ODF holds only nearly is
+// refused, never written changed.
+export function odpResourceLine(changes: StyleChanges, line: LineProps, context: OdpEmitContext): Refused | undefined {
+	const sink = resourcesOf(context.styles, context.deck)
+	const before = sink.approximations.length
+
+	resourceLineChanges(changes, line, sink)
+
+	const approximated = sink.approximations.slice(before)
+
+	if (approximated.length === 0) return undefined
+
+	sink.approximations = sink.approximations.slice(0, before)
+
+	return refused("unsupported", `a shape's line ODF holds only nearly: ${approximated.join(", ")}`)
 }
 
 // Asked by the slide family for a page's background: a refusal when the background cannot be written, else

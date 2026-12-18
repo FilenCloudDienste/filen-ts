@@ -43,7 +43,13 @@ export interface SaveParts {
 	replace(name: string, bytes: PartBytes): void
 	// A part the package does not have, typed `contentType` (an Override, unless a Default already types it).
 	// Deflated unless `compress` says otherwise or the content type is compressed already (deflatesWell).
-	add(name: string, bytes: PartBytes, contentType: string, options?: { readonly compress?: boolean }): void
+	// `relationships`: its own, by the ids its bytes name them by (targets relative to it).
+	add(
+		name: string,
+		bytes: PartBytes,
+		contentType: string,
+		options?: { readonly compress?: boolean; readonly relationships?: readonly (NewRelationship & { readonly id: string })[] }
+	): void
 	// A Default content type for files with `extension` (media); an extension typed otherwise is refused.
 	addDefault(extension: string, contentType: string): void
 }

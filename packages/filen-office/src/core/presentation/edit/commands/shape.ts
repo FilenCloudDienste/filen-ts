@@ -1,6 +1,6 @@
 import { EMU_PER_PX } from "../../../drawingml/reader"
 import { HANDLE_PLACES, type DrawingHandle } from "../../../docx/objects/hits"
-import type { Action, ShapeLocks, ShapeRef, SlideRef, Xfrm } from "../../model"
+import type { Action, ConnectionEnd, Geometry, ShapeConnection, ShapeLocks, ShapeRef, SlideRef, Xfrm } from "../../model"
 import { FULL_TURN, ownDelta, ownThrough } from "../../groupSpace"
 import type { DeckOp } from "../ops"
 import { presentationHref, xmlSafeText } from "../xmlText"
@@ -19,6 +19,11 @@ export interface PlacedShape {
 	readonly xfrm: Xfrm
 	readonly locks?: ShapeLocks
 	readonly line?: true
+	// A connector's glued ends ({} when neither is): a line whose ends glue to other shapes' connection sites.
+	readonly connection?: ShapeConnection
+	// A connector's route of its own (an ODF connector's svg:d), whose ends need not be its box's corners: dragging an
+	// end re-routes it.
+	readonly route?: Geometry
 	// A group member's: its enclosing groups' own boxes, outermost first (groupSpace.ts). Its `xfrm` is the box as it
 	// shows on the slide; the op writes it back in the group's child space.
 	readonly space?: readonly Xfrm[]
@@ -61,17 +66,18 @@ function sameXfrm(a: Xfrm, b: Xfrm): boolean {
 }
 
 // The op that gives the shapes of `slide` the boxes in `after` (`before` holds what they have now): undefined
-// when nothing changes, setXfrm for one shape, setXfrms for several (one history step). A group member's box (its
-// `space` in `before`) is written in its group's child space.
+// when nothing changes, setXfrm for one shape, setXfrms for several (one history step) or for a connector given a new
+// route with its box. A group member's box (its `space` in `before`) is written in its group's child space.
 export function xfrmsOp(slide: SlideRef, before: readonly PlacedShape[], after: readonly PlacedShape[]): DeckOp | undefined {
 	const prior = new Map<number, PlacedShape>()
 
 	for (const shape of before) prior.set(shape.id, shape)
 
+	const rerouted = (shape: PlacedShape): boolean => shape.route !== undefined && shape.route !== prior.get(shape.id)?.route
 	const changed = after.filter(shape => {
 		const was = prior.get(shape.id)
 
-		return was === undefined || !sameXfrm(was.xfrm, shape.xfrm)
+		return was === undefined || !sameXfrm(was.xfrm, shape.xfrm) || rerouted(shape)
 	})
 	const own = (shape: PlacedShape): Xfrm => {
 		const space = prior.get(shape.id)?.space ?? shape.space
@@ -81,9 +87,19 @@ export function xfrmsOp(slide: SlideRef, before: readonly PlacedShape[], after: 
 	const only = changed[0]
 
 	if (only === undefined) return undefined
-	if (changed.length === 1) return { family: "shape", kind: "setXfrm", target: { slide, id: only.id }, xfrm: own(only) }
+	if (changed.length === 1 && !rerouted(only))
+		return { family: "shape", kind: "setXfrm", target: { slide, id: only.id }, xfrm: own(only) }
 
-	return { family: "shape", kind: "setXfrms", slide, xfrms: changed.map(shape => ({ id: shape.id, xfrm: own(shape) })) }
+	return {
+		family: "shape",
+		kind: "setXfrms",
+		slide,
+		xfrms: changed.map(shape => ({
+			id: shape.id,
+			xfrm: own(shape),
+			...(shape.route === undefined || !rerouted(shape) ? {} : { geometry: shape.route })
+		}))
+	}
 }
 
 export function movedXfrm(xfrm: Xfrm, dx: number, dy: number): Xfrm {
@@ -300,16 +316,7 @@ export type LineEnd = "start" | "end"
 export function lineEndXfrm(xfrm: Xfrm, which: LineEnd, to: { readonly x: number; readonly y: number }, snap = false): Xfrm {
 	const ends = lineEnds(xfrm)
 	const fixed = which === "start" ? ends.end : ends.start
-	let moved = to
-
-	if (snap) {
-		const length = Math.hypot(to.x - fixed.x, to.y - fixed.y)
-		const step = (ROTATE_SNAP / DEGREE / 180) * Math.PI
-		const direction = Math.round(Math.atan2(to.y - fixed.y, to.x - fixed.x) / step) * step
-
-		moved = { x: fixed.x + length * Math.cos(direction), y: fixed.y + length * Math.sin(direction) }
-	}
-
+	const moved = snap ? snappedEnd(fixed, to) : to
 	const start = which === "start" ? moved : fixed
 	const end = which === "start" ? fixed : moved
 	const angle = radians(xfrm.rot)
@@ -326,6 +333,18 @@ export function lineEndXfrm(xfrm: Xfrm, which: LineEnd, to: { readonly x: number
 	const midY = (start.y + end.y) / 2
 
 	return { ...xfrm, x: Math.round(midX - cx / 2), y: Math.round(midY - cy / 2), cx, cy, flipH: lx < 0, flipV: ly < 0 }
+}
+
+// An end dragged to `to` with Shift: the line from the `fixed` end on a ROTATE_SNAP step, as long as it reaches.
+export function snappedEnd(
+	fixed: { readonly x: number; readonly y: number },
+	to: { readonly x: number; readonly y: number }
+): { x: number; y: number } {
+	const length = Math.hypot(to.x - fixed.x, to.y - fixed.y)
+	const step = (ROTATE_SNAP / DEGREE / 180) * Math.PI
+	const direction = Math.round(Math.atan2(to.y - fixed.y, to.x - fixed.x) / step) * step
+
+	return { x: fixed.x + length * Math.cos(direction), y: fixed.y + length * Math.sin(direction) }
 }
 
 // What a selected shape is, as far as flipping goes: its layer's role, the roles of every layer that paints it (a
@@ -410,4 +429,34 @@ export function actionOp(target: ShapeRef, trigger: "click" | "hover", action: A
 	}
 
 	return { family: "shape", kind: "setAction", target, trigger, action }
+}
+
+// A connector's end dragged to `glued` (a connection site of another shape) or off any (undefined): the setConnection
+// that glues or unglues it, after the move (`move`, the drag's box op) in one step. Undefined when the end neither was
+// nor is glued; with no move, also when it stays glued where it was.
+export function glueOp(
+	slide: SlideRef,
+	connector: PlacedShape,
+	which: LineEnd,
+	glued: ConnectionEnd | undefined,
+	move: DeckOp | undefined
+): DeckOp | undefined {
+	const connection = connector.connection
+
+	if (connection === undefined) return move
+
+	const current = connection[which]
+
+	if (current === undefined && glued === undefined) return move
+	if (move === undefined && current?.id === glued?.id && current?.idx === glued?.idx) return undefined
+
+	const start = which === "start" ? glued : connection.start
+	const end = which === "end" ? glued : connection.end
+	const next: ShapeConnection | undefined =
+		start === undefined && end === undefined
+			? undefined
+			: { ...(start === undefined ? {} : { start }), ...(end === undefined ? {} : { end }) }
+	const set: DeckOp = { family: "shape", kind: "setConnection", target: { slide, id: connector.id }, connection: next }
+
+	return move === undefined ? set : { family: "batch", kind: "batch", ops: [move, set] }
 }

@@ -11,6 +11,8 @@ import {
 import { DocxEditToolbar, type DocxEditToolbarProps } from "@/features/preview/components/docxEditToolbar"
 import { themeSwatches } from "@/features/preview/components/docxEditor.logic"
 import { createDocxPageStore } from "@/features/preview/components/docxGoTo.logic"
+import type { DocxStyleEntry } from "@filen/office/core/docx/paged"
+import type { DocxParagraphStyle } from "@filen/office/core/docx/edit"
 import "@/lib/i18n"
 
 // The Word editor's ribbon on its own, as its tests render it: a snapshot with every command enabled, the
@@ -83,12 +85,13 @@ export function ribbonSnapshot(overrides: Partial<DocxEditorSnapshot> = {}): Doc
 		canRedo: false,
 		selection: { empty: true, from: 1, to: 1, locked: null, paragraphs: 1 },
 		formats: { bold: "off", italic: "off", underline: "off", strike: "off" },
-		paragraph: { style: "normal", styleName: null, align: "start", list: "none", level: null },
+		paragraph: { style: "normal", styleName: null, styleId: null, characterStyleId: null, align: "start", list: "none", level: null },
 		values: { ...NO_VALUES, font: "Georgia", size: 22, color: "auto", colorRgb: "auto" },
 		context: {
 			story: { kind: "body", index: 0 },
 			table: null,
 			drawing: null,
+			drawings: null,
 			control: null,
 			field: null,
 			link: null,
@@ -156,7 +159,7 @@ export function renderRibbon(props: Partial<DocxEditToolbarProps> = {}) {
 			reflow={false}
 			onReflowChange={onReflowChange}
 			surface="pages"
-			styles={["normal", "heading1", "heading2"]}
+			styleEntries={builtInStyleEntries(["normal", "heading1", "heading2"])}
 			fonts={FONTS}
 			theme={themeSwatches(name => THEME[name])}
 			painter="off"
@@ -171,4 +174,21 @@ export function renderRibbon(props: Partial<DocxEditToolbarProps> = {}) {
 	)
 
 	return { ...result, execute, onPainterCancel, requestInput, onFindOpen, onZoom, onReflowChange, onGoTo, pages, clipboard }
+}
+
+// Style list entries for built-in paragraph styles a document does not define (docxStyleList's).
+export function builtInStyleEntries(styles: readonly DocxParagraphStyle[]): DocxStyleEntry[] {
+	return styles.map(builtIn => ({
+		id: null,
+		builtIn,
+		name: null,
+		kind: "paragraph",
+		linked: false,
+		quick: true,
+		isDefault: false,
+		custom: false,
+		locked: false,
+		kept: false,
+		preview: { font: "", size: 22, bold: false, italic: false, underline: false, strike: false, color: null }
+	}))
 }

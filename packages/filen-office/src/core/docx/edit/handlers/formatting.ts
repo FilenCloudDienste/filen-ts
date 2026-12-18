@@ -1,12 +1,25 @@
 import type { Mark, MarkType, Node } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
-import type { ColorProps, ResolvedRunProps, ThemeFontRef } from "../../props/index"
+import {
+	tabKind,
+	writtenTabAlignment,
+	type BorderProps,
+	type ColorProps,
+	type ParagraphBordersProps,
+	type ShadingProps,
+	type ResolvedRunProps,
+	type ResolvedTabStop,
+	type TabStop,
+	type ThemeFontRef
+} from "../../props/index"
 import { DEFAULT_FONT, type ParagraphFormat } from "../../styles/index"
 import {
 	DOCX_FONT_SIZES,
 	DOCX_THEME_BODY_FONT,
 	DOCX_THEME_HEADINGS_FONT,
 	MAX_HALF_POINTS,
+	MAX_TAB_STOPS,
+	DOCX_PARAGRAPH_BORDER_SIDES,
 	type DocxHighlightColor,
 	type DocxTextColor,
 	type FormattingCommand
@@ -21,6 +34,7 @@ import {
 	caretMarks,
 	changeMarkSets,
 	changeMarks,
+	fillOf,
 	normalStyleId,
 	runPieces,
 	selectedParagraphs,
@@ -31,7 +45,8 @@ import {
 	type RunValues
 } from "../formats"
 import type { DocumentCommandContext, DocumentCommandHandler, FeatureHandlers, StoryCommandContext, StoryCommandHandler } from "../registry"
-import { FORMATTING_MARKS, NO_SOURCE, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
+import { FORMATTING_MARKS, NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
+import { PARAGRAPH_ATTRS } from "../../review/track"
 import type { DocxEditorSession } from "../session"
 
 // Fonts, sizes, colours, character spacing, paragraph spacing and indents, Clear All Formatting and the format
@@ -43,8 +58,6 @@ const nodes = docxSchema.nodes
 // What the painter carries of content: every formatting mark, and the run's source w:rPr (its base).
 const PROPERTY_TYPES: readonly MarkType[] = FORMATTING_MARKS.map(name => marks[name])
 const PAINTED_TYPES: readonly MarkType[] = [...PROPERTY_TYPES, marks.run]
-// Paragraph attributes the painter carries and Clear All Formatting resets.
-const PARAGRAPH_ATTRS: readonly string[] = ["styleId", "numId", "ilvl", "align", "indent", "spacing", "borders"]
 // Above Word's size list, font.grow and font.shrink step by 10 points; below it by 1.
 const LARGE_STEP = 20
 const SMALL_STEP = 2
@@ -690,6 +703,254 @@ function spacing(context: StoryCommandContext, command: Cmd<"paragraph.spacing">
 	)
 }
 
+// ---- tab stops -----------------------------------------------------------------------------------------
+
+function sameStop(a: TabStop | ResolvedTabStop, b: TabStop): boolean {
+	return a.position === b.position && tabKind(a.alignment) === tabKind(b.alignment) && (a.leader ?? "none") === (b.leader ?? "none")
+}
+
+function sameTabs(a: readonly TabStop[], b: readonly TabStop[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every((stop, index) => {
+			const other = b[index]
+
+			return other !== undefined && stop.alignment === other.alignment && sameStop(stop, other)
+		})
+	)
+}
+
+// A stop the paragraph shows, as w:tab writes it.
+function writtenStop(stop: ResolvedTabStop): TabStop {
+	return {
+		alignment: writtenTabAlignment(stop.alignment),
+		position: stop.position,
+		leader: stop.leader
+	}
+}
+
+// paragraph.tabs: per paragraph, the stops it shows (its styles', its list level's and its own) with the
+// command's clears and sets applied, written as the paragraph's own w:tabs against what the styles give: a
+// stop they give that is gone becomes a "clear" entry, one they give unchanged is left to them. List tabs
+// ("num") are not the dialog's stops and survive Clear and Clear All, as they place a list number's text.
+// More stops than Word keeps changes nothing.
+function tabs(context: StoryCommandContext, command: Cmd<"paragraph.tabs">): Transaction | null {
+	const formats = context.session.formats
+	const paragraphs = selectedParagraphs(context.state)
+	const cleared = new Set(command.clear ?? [])
+	const changes = new AttrChanges()
+
+	for (const at of paragraphs) {
+		const wanted = new Map<number, TabStop>()
+
+		for (const stop of formats.paragraph(at.node).props.tabs)
+			if (stop.alignment === "num" || (command.clearAll !== true && !cleared.has(stop.position)))
+				wanted.set(stop.position, writtenStop(stop))
+
+		for (const stop of command.set ?? [])
+			wanted.set(stop.position, { alignment: stop.alignment, position: stop.position, leader: stop.leader })
+
+		if (wanted.size > MAX_TAB_STOPS) return null
+
+		const inherited = formats.paragraphWith(at.node, { tabs: null }).props.tabs
+		const direct: TabStop[] = []
+
+		for (const stop of inherited) if (!wanted.has(stop.position)) direct.push({ alignment: "clear", position: stop.position })
+
+		for (const stop of wanted.values()) {
+			const given = inherited.find(other => other.position === stop.position)
+
+			if (given === undefined || !sameStop(given, stop)) direct.push(stop)
+		}
+
+		if (direct.length > MAX_TAB_STOPS) return null
+
+		direct.sort((a, b) => a.position - b.position)
+
+		const own = at.node.attrs["tabs"] as readonly TabStop[] | null
+		const source = formats.sourceProps(at.node).tabs
+		const value =
+			direct.length === 0
+				? null
+				: own !== null && sameTabs(own, direct)
+					? own
+					: source !== undefined && sameTabs(source, direct)
+						? source
+						: Object.freeze(direct)
+
+		changes.set(at.node, at.pos, { tabs: value })
+	}
+
+	if (changes.empty) return null
+
+	const tr = context.state.tr
+
+	changes.step(tr)
+
+	return tr
+}
+
+// ---- flow, borders and shading -------------------------------------------------------------------------
+
+// What a paragraph's own property becomes for the command's `wanted`: the source's while it says the same (the
+// writer keeps its bytes), none where the styles give it (outside tables, whose style the resolver does not
+// see), else `wanted`.
+function ownValue<T>(wanted: T, source: T | undefined, inherited: T, cell: boolean): T | null {
+	if (source === wanted) return wanted
+
+	return !cell && inherited === wanted ? null : wanted
+}
+
+function stepped(context: StoryCommandContext, changes: AttrChanges): Transaction | null {
+	if (changes.empty) return null
+
+	const tr = context.state.tr
+
+	changes.step(tr)
+
+	return tr
+}
+
+// paragraph.flow: the properties given, on each selected paragraph.
+function flow(context: StoryCommandContext, command: Cmd<"paragraph.flow">): Transaction | null {
+	const formats = context.session.formats
+	const flags = PARAGRAPH_FLAGS.filter(flag => command[flag] !== undefined)
+	const level = command.outlineLevel
+	const cleared: Record<string, null> = {}
+
+	for (const flag of flags) cleared[flag] = null
+
+	if (level !== undefined) cleared["outlineLevel"] = null
+
+	const changes = new AttrChanges()
+
+	for (const at of selectedParagraphs(context.state)) {
+		const source = formats.sourceProps(at.node)
+		const inherited = formats.paragraphWith(at.node, cleared).props
+		const attrs: Record<string, unknown> = {}
+
+		for (const flag of flags) attrs[flag] = ownValue(command[flag] === true, source[flag], inherited[flag], at.cell)
+
+		// The resolver gives body text (9) as no level.
+		if (level !== undefined) attrs["outlineLevel"] = ownValue(level, source.outlineLevel, inherited.outlineLevel ?? 9, at.cell)
+
+		changes.set(at.node, at.pos, attrs)
+	}
+
+	return stepped(context, changes)
+}
+
+const BORDER_SIDES = ["top", "start", "bottom", "end", "between", "bar"] as const
+// A side the styles give taken away (§17.3.4: nil, no border).
+const NIL_BORDER: BorderProps = Object.freeze({ style: "nil" })
+
+function sameBorder(a: BorderProps | undefined, b: BorderProps | undefined): boolean {
+	return (
+		a === b ||
+		(a !== undefined &&
+			b !== undefined &&
+			a.style === b.style &&
+			a.size === b.size &&
+			a.space === b.space &&
+			a.val === b.val &&
+			a.themeColor === b.themeColor &&
+			a.themeTint === b.themeTint &&
+			a.themeShade === b.themeShade &&
+			a.shadow === b.shadow &&
+			a.frame === b.frame)
+	)
+}
+
+function sameBorders(a: ParagraphBordersProps, b: ParagraphBordersProps): boolean {
+	return BORDER_SIDES.every(side => sameBorder(a[side], b[side]))
+}
+
+// paragraph.borders: each side given gets its border, or none (a side the styles give is switched off).
+function borders(context: StoryCommandContext, command: Cmd<"paragraph.borders">): Transaction | null {
+	const formats = context.session.formats
+	const changes = new AttrChanges()
+
+	for (const at of selectedParagraphs(context.state)) {
+		const current = at.node.attrs["borders"] as ParagraphBordersProps | null
+		const inherited = formats.paragraphWith(at.node, { borders: null }).props.borders
+		const own: { -readonly [Side in keyof ParagraphBordersProps]: BorderProps } = { ...current }
+
+		for (const side of DOCX_PARAGRAPH_BORDER_SIDES) {
+			const wanted = command[side]
+
+			if (wanted === undefined) continue
+
+			if (wanted !== null) {
+				own[side] = Object.freeze({ style: wanted.style, size: wanted.size, space: wanted.space, val: wanted.color })
+			} else if (at.cell || inherited?.[side] !== undefined) {
+				own[side] = NIL_BORDER
+			} else {
+				delete own[side]
+			}
+		}
+
+		const source = formats.sourceProps(at.node).borders
+		const value = BORDER_SIDES.every(side => own[side] === undefined)
+			? null
+			: current !== null && sameBorders(current, own)
+				? current
+				: source !== undefined && sameBorders(source, own)
+					? source
+					: Object.freeze(own)
+
+		changes.set(at.node, at.pos, { borders: value })
+	}
+
+	return stepped(context, changes)
+}
+
+const AUTO: ColorProps = Object.freeze({ val: "auto" })
+// No fill over one the styles give: Word's No Color.
+const NO_FILL: ShadingProps = Object.freeze({ pattern: "clear", color: AUTO, fill: AUTO })
+
+function sameColorProps(a: ColorProps | undefined, b: ColorProps | undefined): boolean {
+	return (
+		a === b ||
+		(a !== undefined &&
+			b !== undefined &&
+			a.val === b.val &&
+			a.themeColor === b.themeColor &&
+			a.themeTint === b.themeTint &&
+			a.themeShade === b.themeShade)
+	)
+}
+
+function sameShading(a: ShadingProps, b: ShadingProps): boolean {
+	return a.pattern === b.pattern && sameColorProps(a.color, b.color) && sameColorProps(a.fill, b.fill)
+}
+
+// paragraph.shading: the selected paragraphs' background (a clear pattern over the fill).
+function shading(context: StoryCommandContext, command: Cmd<"paragraph.shading">): Transaction | null {
+	const formats = context.session.formats
+	const fill = fillOf(context.context, command)
+	const wanted: ShadingProps | null = fill === null ? null : Object.freeze({ pattern: "clear", color: AUTO, fill: Object.freeze(fill) })
+	const changes = new AttrChanges()
+
+	for (const at of selectedParagraphs(context.state)) {
+		const current = at.node.attrs["shading"] as ShadingProps | null
+		const source = formats.sourceProps(at.node).shading
+		const value = wanted ?? (!at.cell && formats.paragraphWith(at.node, { shading: null }).props.shading === undefined ? null : NO_FILL)
+
+		changes.set(at.node, at.pos, {
+			shading:
+				value === null
+					? null
+					: current !== null && sameShading(current, value)
+						? current
+						: source !== undefined && sameShading(source, value)
+							? source
+							: value
+		})
+	}
+
+	return stepped(context, changes)
+}
+
 function paragraphReset(context: DocxEditContext, tr: Transaction, paragraphs: readonly ParagraphAt[]): void {
 	const reset: Record<string, unknown> = {}
 
@@ -899,8 +1160,12 @@ export const FORMATTING_HANDLERS: FeatureHandlers = {
 		"color.highlight": runHandler<"color.highlight">((_context, command) => [highlightChange(command.name)]),
 		"paragraph.indent": storyHandler(indent),
 		"paragraph.hangingIndent": storyHandler(hangingIndent),
+		"paragraph.tabs": storyHandler<"paragraph.tabs">(tabs, writable),
 		"paragraph.spacing": storyHandler<"paragraph.spacing">(spacing, writable),
-		"paragraph.lineSpacing": storyHandler<"paragraph.lineSpacing">(spacing, writable)
+		"paragraph.lineSpacing": storyHandler<"paragraph.lineSpacing">(spacing, writable),
+		"paragraph.flow": storyHandler(flow),
+		"paragraph.borders": storyHandler(borders),
+		"paragraph.shading": storyHandler(shading)
 	},
 	document: {
 		"format.copy": COPY,

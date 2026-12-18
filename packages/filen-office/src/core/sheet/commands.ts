@@ -3,6 +3,7 @@ import { openXlsx, sheetOpenFailure, XlsxReadError } from "../xlsx/read/index"
 import { XlsxDocument } from "../xlsx/edit/document"
 import { clearCells, setCells } from "../xlsx/edit/cells"
 import { copyCells, pasteCells, sheetCellsText } from "../xlsx/edit/clipboard"
+import { pasteSpecial } from "../xlsx/edit/pasteSpecial"
 import { applyFormat } from "../xlsx/edit/format"
 import { notesFeature } from "../xlsx/comments/feature"
 import { linksFeature } from "../xlsx/hyperlinks/feature"
@@ -11,6 +12,8 @@ import { filterFeature, visibleSelection } from "../xlsx/edit/filter"
 import { formattingFeature } from "../xlsx/edit/formatFeature"
 import { fitSample, resizeAxis } from "../xlsx/edit/resize"
 import { sortFeature } from "../xlsx/edit/sort"
+import { dataToolsFeature } from "../xlsx/edit/dataTools"
+import { tablesFeature } from "../xlsx/edit/tables"
 import { addSheet, moveAxis, renameSheet } from "../xlsx/edit/structure-basic"
 import { STRUCTURE_FEATURES } from "../xlsx/edit/structure-features"
 import type { SheetEvent, SheetOpenFailure, SheetOpened, SheetSessionOptions } from "./protocol"
@@ -28,6 +31,7 @@ import { xlsxPrintFeature } from "./print/xlsx"
 import { digitWidthFeature } from "../xlsx/edit/digitWidth"
 import { namesFeature } from "../xlsx/edit/names"
 import { chartsFeature } from "../xlsx/charts/feature"
+import { pivotFeature } from "../xlsx/pivot/feature"
 import { drawingsFeature } from "../xlsx/drawings/feature"
 import { saveAsFormatFeature } from "../ods/convert/feature"
 import { parseCellInput } from "./input/cellInput"
@@ -142,17 +146,29 @@ export const clipboardFeature = defineSheetFeature<XlsxDocument>({
 		"clipboard.paste": {
 			info: { write: true },
 			run: (context, command) =>
-				pasteCells(
-					context.doc,
-					command.sheet,
-					command.at,
-					command.text,
-					command.clip,
-					context.changes,
-					context.slicing,
-					command.values === true,
-					command.target
-				)
+				command.special === undefined
+					? pasteCells(
+							context.doc,
+							command.sheet,
+							command.at,
+							command.text,
+							command.clip,
+							context.changes,
+							context.slicing,
+							command.values === true,
+							command.target
+						)
+					: pasteSpecial(
+							context.doc,
+							command.sheet,
+							command.at,
+							command.text,
+							command.clip,
+							command.special,
+							context.changes,
+							context.slicing,
+							command.target
+						)
 		}
 	},
 	queries: {
@@ -185,8 +201,11 @@ export const XLSX_FEATURES: readonly SheetFeature<XlsxDocument>[] = [
 	threadsFeature,
 	linksFeature,
 	sortFeature,
+	dataToolsFeature,
 	filterFeature,
+	tablesFeature,
 	dataValidationFeature,
+	pivotFeature,
 	saveAsFormatFeature,
 	// Last: a rule's look goes over what the features before it gave the cell.
 	conditionalFormattingFeature
@@ -225,7 +244,8 @@ export async function openXlsxSession(
 		kind: options.kind,
 		...(options.settings !== undefined && { settings: options.settings }),
 		...(options.writeUnlocked !== undefined && { writeUnlocked: options.writeUnlocked }),
-		...(options.encryption !== undefined && { encryption: options.encryption })
+		...(options.encryption !== undefined && { encryption: options.encryption }),
+		...(options.legacyLosses !== undefined && { legacyLosses: options.legacyLosses })
 	})
 	const session = new SheetSession(
 		document,

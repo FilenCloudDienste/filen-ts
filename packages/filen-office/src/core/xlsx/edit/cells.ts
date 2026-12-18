@@ -10,8 +10,9 @@ import {
 } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 import { parseCellInput } from "../../sheet/input/cellInput"
-import { holdsTrimReference, regexPatterns, storedFormula, wellFormedFormula } from "../../sheet/refs/formulaRefs"
+import { holdsBracket, holdsTrimReference, regexPatterns, storedFormula, wellFormedFormula } from "../../sheet/refs/formulaRefs"
 import { Regex } from "../../sheet/formula/regex/index"
+import { CALLS_PIVOT } from "../../sheet/formula/functions/pivotData"
 import type { SheetStore } from "../model/store"
 import { CellKind, FormulaKind, type XlsxSheetModel } from "../model/types"
 import { liveRelationships } from "../refs/state"
@@ -271,7 +272,9 @@ function entryState(
 			const stored = storedFormula(entry.text)
 			// One that may give an array is a dynamic array, as Excel stores it: spilling from its cell.
 			const cm =
-				typedSpills(stored) || (stored.includes(":") && document.givesArray(model.id, stored)) ? document.newDynamicArrayCm() : null
+				typedSpills(stored) || ((stored.includes(":") || holdsBracket(stored)) && document.givesArray(model.id, stored, row, col))
+					? document.newDynamicArrayCm()
+					: null
 			const formula = model.store.formulas.add({
 				kind: cm === null ? FormulaKind.NORMAL : FormulaKind.ARRAY,
 				text: encodeXstring(stored),
@@ -398,11 +401,17 @@ export async function setCells(
 	if (await changesTableHeader(document, sheet, model, cells.rows, cells.cols, i => cells.inputs[i] ?? ""))
 		return { refused: { reason: "tableHeader" } }
 
+	// The pivot tables a formula calling GETPIVOTDATA reads, known before the engine calculates it.
+	if (entries.some(entry => entry.type === "formula" && CALLS_PIVOT.test(entry.text))) await document.loadPivotTables()
+
 	// Built from the cells as they stand before this edit, so the edit is what it recalculates.
 	if (document.engine === null && document.allReady && (document.hasFormulas || entries.some(entry => entry.type === "formula"))) {
 		await document.loadTables()
 		await document.buildEngineSliced(changes, clock ?? document.hostClock())
 	}
+
+	// Whether a typed structured reference gives an array is asked of the tables as they now are.
+	if (document.engine !== null && entries.some(entry => entry.type === "formula" && holdsBracket(entry.text))) await document.loadTables()
 
 	const log = new CellLog()
 	const states: CellState[] = []

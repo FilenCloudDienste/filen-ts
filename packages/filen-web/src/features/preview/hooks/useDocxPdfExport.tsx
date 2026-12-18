@@ -13,6 +13,9 @@ export interface DocxPdfExportTarget {
 	// A password-protected file as it is stored: its password is asked and checked before the export, and the
 	// PDF is encrypted with it. A viewer exports the document that check unlocked; an editor its own layout.
 	readonly encryptedFile?: Uint8Array | undefined
+	// `encryptedFile` is a password-encrypted OpenDocument text file: its password is checked against the document
+	// the docx worker holds (its smallest stream only), and an editor's layout or the held package is exported.
+	readonly checkPassword?: ((password: string, signal: AbortSignal) => Promise<"accepted" | "wrong" | "aborted" | "failed">) | undefined
 }
 
 // Download as ▸ PDF for a Word document: the menu's action, and the password prompt a protected document asks
@@ -56,6 +59,27 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 						toast.error(t("previewDocxPdfPasswordUnsupported"))
 
 						return "aborted"
+					}
+
+					const checkPassword = target.checkPassword
+
+					if (checkPassword !== undefined) {
+						const verdict = await checkPassword(password, signal).catch(() => "failed" as const)
+
+						if (verdict !== "accepted") {
+							return verdict === "wrong" ? "wrong" : "aborted"
+						}
+
+						const source = target.source()
+
+						if (signal.aborted || (source.kind !== "editor" && source.kind !== "held")) {
+							return "aborted"
+						}
+
+						setAsking(false)
+						void downloadDocxPdf(source, target.fileName, password)
+
+						return "accepted"
 					}
 
 					const unlocked = await unlockForPdf(encrypted, password, signal).catch(() => ({ verdict: "failed" as const }))

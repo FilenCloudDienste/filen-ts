@@ -3,6 +3,7 @@ import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { closeHistory, history, isHistoryTransaction, redo, redoDepth, undo, undoDepth } from "prosemirror-history"
 import { ReplaceStep } from "prosemirror-transform"
 import { Item, type Story } from "../model/index"
+import { drawingStory } from "../model/story"
 import { commentParaIds } from "../review/comments"
 import { ReviewIndex } from "../review/index"
 import { refusedForAuthor, refusedUnsupported } from "../review/track"
@@ -47,9 +48,10 @@ import { indexOriginals } from "../write/story"
 import { openDocumentTranslation } from "../layout/geometry"
 import { noteFieldCopy } from "./invariants/forms"
 import { legacyCopyState } from "../forms/controls"
-import { equationRunStyles } from "../math/edit"
+import { copiedEquation, equationRunStyles } from "../math/edit"
 import { sessionGone, sessionMade } from "../forms/sessions"
 import { sourceCellProps, sourceRowProps } from "./tables/map"
+import { forgetValues } from "./snapshot/formats"
 import { conservativeProof, lockBlocks, proveBlocks, type BlockProof, type BlockStart } from "./proof"
 import { MarkChanges, MarkSetChanges } from "./marks"
 import { AttrChanges } from "./attrs"
@@ -101,6 +103,10 @@ export interface DocxEditorSnapshot {
 		readonly style: DocxParagraphStyle | "custom" | "mixed" | null
 		// The style's display name when it is custom.
 		readonly styleName: string | null
+		// The id of the paragraph style in effect when every paragraph has the same, else null.
+		readonly styleId: string | null
+		// The id of the character style of the text at the caret (or the selection's start), null for none.
+		readonly characterStyleId: string | null
 		readonly align: DocxAlignment | "other" | "mixed" | null
 		readonly list: ListKind | "none" | "mixed" | null
 		// List level (0-based) when every paragraph is at the same one.
@@ -321,6 +327,7 @@ interface Tally {
 	paragraphs: number
 	outdentable: number
 	readonly styles: Map<string, number>
+	readonly styleIds: Map<string, number>
 	readonly aligns: Map<string, number>
 	readonly lists: Map<string, number>
 	readonly levels: Map<number, number>
@@ -329,6 +336,8 @@ interface Tally {
 interface ParagraphFacts {
 	// A DocxParagraphStyle, or "custom:" and the style's name.
 	readonly style: string
+	// The id of the paragraph style in effect ("" without one).
+	readonly styleId: string
 	readonly align: string
 	readonly list: string
 	readonly level: number
@@ -395,6 +404,9 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 			if (state !== undefined) noteFieldCopy(context)
 
 			return state
+		},
+		equation(node, index, target) {
+			return copiedEquation(node, partOf(index), partOf(target))
 		},
 		props(node, index) {
 			const part = partOf(index)
@@ -471,6 +483,7 @@ function emptyTally(): Tally {
 		paragraphs: 0,
 		outdentable: 0,
 		styles: new Map(),
+		styleIds: new Map(),
 		aligns: new Map(),
 		lists: new Map(),
 		levels: new Map()
@@ -562,6 +575,7 @@ export class DocxEditorSession {
 					},
 					copies: sourceCopies(context),
 					notes: this.story.story.kind === "body",
+					drawings: drawingStory(this.story.story.kind),
 					...(options.normalizeList !== undefined ? { normalizeList: options.normalizeList } : {})
 				}),
 				...(story.kind === "comment" ? [commentParaIds(context, this.story.part)] : [])
@@ -633,13 +647,18 @@ export class DocxEditorSession {
 		return new Map([...this.context.newStyles].filter(([id]) => used.has(id)))
 	}
 
-	// Lists commands started (negative numIds) that paragraphs use: the writer adds a w:num for each.
+	// Lists commands started (negative numIds) that paragraphs use, and those whose definitions they number on:
+	// the writer adds a w:num for each.
 	get newLists(): ReadonlyMap<number, NewList> {
-		if (this.formats.newLists.size === 0) return new Map()
+		const lists = this.formats.newLists
+
+		if (lists.size === 0) return new Map()
 
 		const used = this.usedParagraphValues("numId")
 
-		return new Map([...this.formats.newLists].filter(([id]) => used.has(id)))
+		for (const [id, list] of lists) if (used.has(id) && list.basedOn !== null && list.basedOn < 0) used.add(list.basedOn)
+
+		return new Map([...lists].filter(([id]) => used.has(id)))
 	}
 
 	// Adds the character styles content uses to `out` (a walk of all content: only when one was added).
@@ -961,8 +980,9 @@ export class DocxEditorSession {
 	}
 
 	// Runs a base command or a feature's story command; document commands (scope "document") run on the
-	// paged editor, except undo and redo, which here undo this story's own edits.
-	execute(command: DocxEditorCommand): boolean {
+	// paged editor, except undo and redo, which here undo this story's own edits. `joined`: a transaction this
+	// session applied last, whose undo step the command's joins.
+	execute(command: DocxEditorCommand, joined?: Transaction): boolean {
 		if (this.disposed || (isWriteCommand(command.type) && (this.readOnly || !commandAllowed(this, command.type)))) return false
 		if (writesUnholdableText(command)) return false
 
@@ -970,6 +990,7 @@ export class DocxEditorSession {
 
 		if (tr === null) return false
 		if (tr === true) return true
+		if (joined !== undefined) tr.setMeta("appendedTransaction", joined)
 
 		return this.apply(tr)
 	}
@@ -991,6 +1012,19 @@ export class DocxEditorSession {
 		this.saved = doc
 		this.savedTracking = tracking
 		this.savedProtection = protection
+		this.changed()
+	}
+
+	// The style or list definitions the document resolves with changed (an edit created or changed a style, or
+	// the editor laid out definitions a save will add): formatting is resolved again.
+	redefined(): void {
+		if (this.disposed) return
+
+		this.formats.forget()
+		forgetValues(this)
+		this.facts = new WeakMap()
+		this.blockTallies = new WeakMap()
+		this.selectionTally = null
 		this.changed()
 	}
 
@@ -1328,7 +1362,7 @@ export class DocxEditorSession {
 	// The style a paragraph made a list item takes: List Paragraph for one in the default paragraph style (as
 	// Word, unless "Use Normal style for bulleted or numbered lists" is on); others keep theirs. A document
 	// translated from OpenDocument keeps every paragraph's style, as LibreOffice does.
-	private listParagraph(node: Node): { readonly styleId?: string } {
+	listParagraph(node: Node): { readonly styleId?: string } {
 		if (this.openDocument) return {}
 
 		const id = node.attrs["styleId"] as string | null
@@ -1438,11 +1472,32 @@ export class DocxEditorSession {
 		return undefined
 	}
 
+	// The style id of heading `level` (1-9), added to the styles the writer defines when the document lacks it.
+	headingStyleId(level: number): string {
+		return this.builtInId(`heading ${String(Math.min(9, Math.max(1, Math.trunc(level))))}`)
+	}
+
+	// The list pasted list items of `kind` join, as list.bullet and list.numbered make one: bullets the document's
+	// first bullet list, numbers a new list on the definition of its first numbered one.
+	pastedList(kind: ListKind): number {
+		const existing = this.formats.firstList(kind)
+
+		return (kind === "bullet" ? existing : undefined) ?? this.newList(kind, existing ?? null)
+	}
+
+	// A list on a document's definition starts its first level afresh.
 	private newList(kind: ListKind, basedOn: number | null, first?: ListStart): number {
+		if (basedOn !== null) return this.createList({ kind, basedOn, start: { level: 0, value: 1 } })
+
+		return this.createList(first === undefined ? { kind, basedOn } : { kind, basedOn, first })
+	}
+
+	// A list (a negative numId until a save writes its w:num).
+	createList(list: NewList): number {
 		// One numbering for every session of the document: lists of different stories never share an id.
 		const id = -(this.formats.newLists.size + 1)
 
-		this.formats.newLists.set(id, first === undefined ? { kind, basedOn } : { kind, basedOn, first })
+		this.formats.newLists.set(id, list)
 		this.facts = new WeakMap()
 		this.blockTallies = new WeakMap()
 
@@ -1499,6 +1554,7 @@ export class DocxEditorSession {
 
 			facts = {
 				style: own.style === "custom" ? `custom:${own.name ?? ""}` : own.style,
+				styleId: format.style?.id ?? "",
 				align: alignmentOf(format.props.alignment),
 				list: list?.kind ?? "none",
 				level: list?.ilvl ?? -1,
@@ -1516,6 +1572,7 @@ export class DocxEditorSession {
 		tally.paragraphs += sign
 		tally.outdentable += facts.outdentable ? sign : 0
 		bump(tally.styles, facts.style, sign)
+		bump(tally.styleIds, facts.styleId, sign)
 		bump(tally.aligns, facts.align, sign)
 		bump(tally.lists, facts.list, sign)
 
@@ -1542,6 +1599,7 @@ export class DocxEditorSession {
 
 		for (let k = 0; k < tally.on.length; k++) tally.on[k] = (tally.on[k] ?? 0) + sign * (add.on[k] ?? 0)
 		for (const [key, count] of add.styles) bump(tally.styles, key, sign * count)
+		for (const [key, count] of add.styleIds) bump(tally.styleIds, key, sign * count)
 		for (const [key, count] of add.aligns) bump(tally.aligns, key, sign * count)
 		for (const [key, count] of add.lists) bump(tally.lists, key, sign * count)
 		for (const [key, count] of add.levels) bump(tally.levels, key, sign * count)
@@ -1788,6 +1846,8 @@ export class DocxEditorSession {
 			paragraph: {
 				style,
 				styleName: style === "custom" && styleKey !== undefined ? styleKey.slice("custom:".length) || null : null,
+				styleId: only(tally.styleIds) || null,
+				characterStyleId: tally.paragraphs === 0 ? null : this.characterStyleAt(state),
 				align: tally.paragraphs === 0 ? null : ((alignKey ?? "mixed") as DocxAlignment | "other" | "mixed"),
 				list,
 				level: list !== null && list !== "none" && list !== "mixed" ? (only(tally.levels) ?? null) : null
@@ -1797,6 +1857,14 @@ export class DocxEditorSession {
 			review: provided.review,
 			enabled
 		}
+	}
+
+	private characterStyleAt(state: EditorState): string | null {
+		const selection = state.selection
+		const at = selection.empty ? caretMarks(state, this.formats) : (selection.$from.nodeAfter?.marks ?? selection.$from.marks())
+		const id = marks.char_style.isInSet(at)?.attrs["styleId"] as string | undefined
+
+		return id === undefined || id === "" ? null : id
 	}
 
 	private paragraphStyle(
@@ -1813,6 +1881,6 @@ export class DocxEditorSession {
 		if (style !== undefined) return { style, name: null }
 
 		// A style a command added (List Paragraph) is named by its built-in name until the save defines it.
-		return { style: "custom", name: missing ?? (id === undefined ? undefined : this.context.styles.byId(id)?.name) ?? null }
+		return { style: "custom", name: missing ?? (id === undefined ? undefined : this.context.resolver.styles.byId(id)?.name) ?? null }
 	}
 }

@@ -49,6 +49,7 @@ import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ri
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { animationPane, useSlideAnimations, type SlideAnimations } from "@/features/presentation/components/ribbon/animations"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
+import { claimSlideDrawing } from "@/features/presentation/components/ribbon/slideDrawing"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Animations tab's Motion Paths group and the motion-path layer on the slide. Custom Path draws a new path for the
@@ -78,6 +79,9 @@ function createMotionPaths() {
 
 		for (const listener of listeners) listener()
 	}
+	const reset = (): void => {
+		if (state.tool !== undefined || state.editing !== undefined) set({})
+	}
 
 	return {
 		subscribe: (listener: () => void): (() => void) => {
@@ -89,17 +93,17 @@ function createMotionPaths() {
 		},
 		getSnapshot: (): MotionPathsState => state,
 		draw: (slide: SlideRef, tool: MotionTool, shape: number): void => {
+			claimSlideDrawing(reset)
 			set({ tool, shape, slide })
 		},
 		edit: (slide: SlideRef, node: number): void => {
+			claimSlideDrawing(reset)
 			set({ editing: node, slide })
 		},
 		point: (point: number | undefined): void => {
 			if (state.point !== point) set({ ...state, point })
 		},
-		reset: (): void => {
-			if (state.tool !== undefined || state.editing !== undefined) set({})
-		}
+		reset
 	}
 }
 

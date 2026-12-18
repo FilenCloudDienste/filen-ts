@@ -117,7 +117,7 @@ export function changedNames(document: XlsxDocument, before: readonly XlsxDefine
 // none of them the session builds it in the background.
 export async function rebuildEngine(
 	document: XlsxDocument,
-	plan: RefPlan,
+	plan: Pick<RefPlan, "formulaCells">,
 	changed: ReadonlySet<string>,
 	log: CellLog,
 	changes: SheetChangeSink

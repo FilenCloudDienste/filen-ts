@@ -258,6 +258,20 @@ export interface ShapeNode {
 	locks?: ShapeLocks
 	// A stroke of ink the session kept (applyInk): written whole by the ink family while it has no source.
 	ink?: true
+	// A connector's glued ends (cxnSp only).
+	connection?: ShapeConnection
+}
+
+// The shape of the same slide a connector's end is glued to (ECMA-376 Part 1 §20.1.2.2: a:stCxn, a:endCxn): its id
+// (the cNvPr id as written) and the connection site, an index into its geometry's a:cxnLst.
+export interface ConnectionEnd {
+	readonly id: number
+	readonly idx: number
+}
+
+export interface ShapeConnection {
+	readonly start?: ConnectionEnd
+	readonly end?: ConnectionEnd
 }
 
 // a:xfrm (EMU; rot in 60,000ths of a degree). chOff/chExt only on groups.

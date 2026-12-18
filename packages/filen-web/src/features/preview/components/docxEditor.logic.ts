@@ -17,6 +17,7 @@ import {
 	type DocxLineSpacingRule,
 	type DocxOrientation,
 	type DocxPageNumberFormat,
+	type DocxDrawingContext,
 	type DocxParagraphStyle,
 	type DocxThemeColor,
 	type DocxValuesSnapshot,
@@ -38,6 +39,8 @@ import type { PreviewKey } from "@/lib/i18n"
 import type { DocxSwatch } from "@/features/office/lib/officeControls"
 import { BASE_LABELS } from "@/features/preview/components/docxCommandLabels/base"
 import { FORMATTING_LABELS } from "@/features/preview/components/docxCommandLabels/formatting"
+import { LISTS_LABELS } from "@/features/preview/components/docxCommandLabels/lists"
+import { STYLES_LABELS } from "@/features/preview/components/docxCommandLabels/styles"
 import { INSERT_LABELS } from "@/features/preview/components/docxCommandLabels/insert"
 import { COMMENTS_LABELS } from "@/features/preview/components/docxCommandLabels/comments"
 import { REVIEW_LABELS } from "@/features/preview/components/docxCommandLabels/review"
@@ -51,7 +54,7 @@ import { MATH_LABELS } from "@/features/preview/components/docxCommandLabels/mat
 import { VIEW_LABELS } from "@/features/preview/components/docxCommandLabels/view"
 import { CONTROL_INSERT_VARIANTS } from "@/features/preview/components/docxCommandLabels/forms"
 import { SECTION_BREAK_VARIANTS } from "@/features/preview/components/docxCommandLabels/sections"
-import { ROTATE_VARIANTS, WRAP_VARIANTS } from "@/features/preview/components/docxCommandLabels/drawings"
+import { ORDER_VARIANTS, ROTATE_VARIANTS, WRAP_VARIANTS } from "@/features/preview/components/docxCommandLabels/drawings"
 
 // The package's commands by feature: each feature labels its own in docxCommandLabels/<feature>.ts and fills
 // its toolbar slot. An id the package lacks fails `satisfies`, a package id missing here the test's type check.
@@ -74,6 +77,8 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"history.undo",
 		"history.redo"
 	],
+	lists: ["list.library", "list.define", "list.restart", "list.continue"],
+	styles: ["style.apply", "style.create", "style.modify"],
 	formatting: [
 		"format.superscript",
 		"format.subscript",
@@ -96,6 +101,10 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"paragraph.spacing",
 		"paragraph.indent",
 		"paragraph.hangingIndent",
+		"paragraph.tabs",
+		"paragraph.flow",
+		"paragraph.borders",
+		"paragraph.shading",
 		"format.copy",
 		"format.paste"
 	],
@@ -185,7 +194,17 @@ export const DOCX_COMMAND_CATALOGUE = {
 		"drawing.altText",
 		"drawing.rotate",
 		"drawing.crop",
-		"drawing.delete"
+		"drawing.delete",
+		"shape.insert",
+		"textBox.insert",
+		"drawing.text",
+		"drawing.order",
+		"drawing.group",
+		"drawing.ungroup",
+		"drawing.fill",
+		"drawing.outline",
+		"chart.insert",
+		"smartArt.insert"
 	],
 	math: ["equation.insert", "equation.edit"],
 	view: ["view.reflow", "view.fieldCodes", "view.fieldCode", "view.formattingMarks"]
@@ -203,6 +222,8 @@ export type DocxCommandLabels<F extends DocxCommandFeature> = Readonly<Partial<R
 
 export const COMMAND_LABELS: Readonly<Partial<Record<DocxEditorCommandType, PreviewKey>>> = {
 	...BASE_LABELS,
+	...LISTS_LABELS,
+	...STYLES_LABELS,
 	...FORMATTING_LABELS,
 	...INSERT_LABELS,
 	...COMMENTS_LABELS,
@@ -234,6 +255,10 @@ export type DocxToolbarSlot = "home" | "insert" | "layout" | "references" | "rev
 
 const FEATURE_SLOTS: Readonly<Record<DocxCommandFeature, DocxToolbarSlot | null>> = {
 	base: null,
+	// Home > Paragraph's list menus.
+	lists: null,
+	// The Styles gallery and pane apply and edit styles (Home's Styles group).
+	styles: null,
 	formatting: "home",
 	insert: "insert",
 	comments: "review",
@@ -254,6 +279,10 @@ const FEATURE_SLOTS: Readonly<Record<DocxCommandFeature, DocxToolbarSlot | null>
 const COMMAND_SLOTS: Readonly<Partial<Record<DocxEditorCommandType, DocxToolbarSlot | null>>> = {
 	"table.insert": "insert",
 	"image.insert": "insert",
+	"shape.insert": "insert",
+	"textBox.insert": "insert",
+	"chart.insert": "insert",
+	"smartArt.insert": "insert",
 	"control.insert": "insert",
 	"insert.sectionBreak": "layout",
 	"page.setup": "layout",
@@ -315,6 +344,7 @@ const VARIANTS: Readonly<Partial<Record<DocxEditorCommandType, readonly DocxComm
 	"control.insert": CONTROL_INSERT_VARIANTS,
 	"insert.sectionBreak": SECTION_BREAK_VARIANTS,
 	"drawing.wrap": WRAP_VARIANTS,
+	"drawing.order": ORDER_VARIANTS,
 	"drawing.rotate": ROTATE_VARIANTS
 }
 
@@ -346,13 +376,16 @@ export function contextPresent(snapshot: DocxEditorSnapshot, context: DocxComman
 }
 
 // What a context menu offers, in its order, and where: a tracked change's accept and reject, the paragraph's
-// dialog, a link (new, or the one at the selection) and its removal, a new comment, the table's rows, columns and
-// cells, the control's content, the field and the note at the selection, the picture's items. Each only once
-// labelled and while it can run.
+// dialog, a numbered list's Restart at 1, Continue Numbering and Set Numbering Value, a link (new, or the one at
+// the selection) and its removal, a new comment, the table's rows, columns and cells, the control's content, the
+// field and the note at the selection, the picture's items. Each only once labelled and while it can run.
 const CONTEXT_MENU: readonly (readonly [DocxEditorCommandType, DocxCommandContext | "field" | "link" | "always"])[] = [
 	["review.accept", "revision"],
 	["review.reject", "revision"],
 	["paragraph.indent", "always"],
+	// A numbered list item's (enabled there only).
+	["list.restart", "always"],
+	["list.continue", "always"],
 	["link.set", "always"],
 	["link.remove", "link"],
 	["comment.add", "always"],
@@ -374,7 +407,12 @@ const CONTEXT_MENU: readonly (readonly [DocxEditorCommandType, DocxCommandContex
 	["note.goto", "note"],
 	["note.convert", "note"],
 	["note.delete", "note"],
+	["drawing.text", "drawing"],
 	["drawing.wrap", "drawing"],
+	["drawing.order", "drawing"],
+	// Enabled with several drawings selected only.
+	["drawing.group", "always"],
+	["drawing.ungroup", "drawing"],
 	["drawing.rotate", "drawing"],
 	["drawing.crop", "drawing"],
 	["drawing.altText", "drawing"],
@@ -388,6 +426,7 @@ const CONTEXT_INPUTS: ReadonlySet<DocxEditorCommandType> = new Set([
 	"paragraph.indent",
 	"link.set",
 	"drawing.crop",
+	"drawing.text",
 	"drawing.altText"
 ])
 
@@ -404,6 +443,7 @@ const INFOS: ReadonlyMap<DocxEditorCommandType, DocxEditorCommandInfo> = new Map
 // The context menu's commands where the selection is.
 export function contextCommands(snapshot: DocxEditorSnapshot, readOnly: boolean): DocxContextCommand[] {
 	const out: DocxContextCommand[] = []
+	let setValue: DocxContextCommand | undefined
 
 	for (const [type, where] of CONTEXT_MENU) {
 		const info = INFOS.get(type)
@@ -435,6 +475,19 @@ export function contextCommands(snapshot: DocxEditorSnapshot, readOnly: boolean)
 		if (action !== null) {
 			out.push({ info, label, action })
 		}
+
+		// Set Numbering Value restarts the list at a number it asks for (the list menus' dialog), after Continue
+		// Numbering as Word orders them.
+		if (type === "list.restart") {
+			setValue = { info, label: "previewDocxSetNumberingValueAction", action: "input" }
+		}
+	}
+
+	if (setValue !== undefined) {
+		const after = out.findIndex(command => command.info.type === "list.continue")
+		const restart = out.findIndex(command => command.info.type === "list.restart")
+
+		out.splice((after >= 0 ? after : restart) + 1, 0, setValue)
 	}
 
 	return out
@@ -847,14 +900,54 @@ export function typeAhead(texts: readonly string[], at: number, query: string): 
 	return -1
 }
 
-export type DocxDrawingItem = "drawing.wrap" | "drawing.rotate" | "drawing.crop" | "drawing.altText" | "drawing.delete"
+export type DocxDrawingItem =
+	| "drawing.fill"
+	| "drawing.outline"
+	| "drawing.text"
+	| "drawing.wrap"
+	| "drawing.order"
+	| "drawing.group"
+	| "drawing.ungroup"
+	| "drawing.rotate"
+	| "drawing.crop"
+	| "drawing.altText"
+	| "drawing.delete"
 
-const DRAWING_ITEMS: readonly DocxDrawingItem[] = ["drawing.wrap", "drawing.rotate", "drawing.crop", "drawing.altText", "drawing.delete"]
+const DRAWING_ITEMS: readonly DocxDrawingItem[] = [
+	"drawing.fill",
+	"drawing.outline",
+	"drawing.text",
+	"drawing.wrap",
+	"drawing.order",
+	"drawing.group",
+	"drawing.ungroup",
+	"drawing.rotate",
+	"drawing.crop",
+	"drawing.altText",
+	"drawing.delete"
+]
 
-// The Picture tab's items offered, in Word's order; cropping is the pages' only (its handles are on the page).
-export function drawingItems(commands: readonly DocxToolbarCommand[], surface: DocxSurface): DocxDrawingItem[] {
+// The Picture (Shape Format) tab's items offered, in Word's order; cropping is the pages' only (its handles are on
+// the page).
+// A shape's fill, outline and text show for drawings that have them (`drawing`, the one selected); Ungroup for a
+// group. With several drawings selected (`several`), only Group and Delete.
+export function drawingItems(
+	commands: readonly DocxToolbarCommand[],
+	surface: DocxSurface,
+	drawing: DocxDrawingContext | null = null,
+	several = false
+): DocxDrawingItem[] {
 	return DRAWING_ITEMS.filter(
-		item => (item !== "drawing.crop" || surface === "pages") && commands.some(command => command.info.type === item)
+		item =>
+			(several
+				? item === "drawing.group" || item === "drawing.delete"
+				: item !== "drawing.group" &&
+					(item !== "drawing.ungroup" || drawing?.kind === "group") &&
+					(item !== "drawing.crop" || surface === "pages") &&
+					(item !== "drawing.fill" || drawing?.fillable === true) &&
+					(item !== "drawing.outline" || drawing?.outlinable === true) &&
+					(item !== "drawing.text" || (drawing !== null && drawing.text !== null))) &&
+			commands.some(command => command.info.type === item)
 	)
 }
 
@@ -1063,8 +1156,15 @@ export function pointsToTwips(text: string): number {
 	return text.trim() === "" || !Number.isFinite(value) ? Number.NaN : Math.round(value * 20)
 }
 
-// The Paragraph dialog's fields as typed (lengths in `unit`, spacing in points, a multiple as lines).
-export interface DocxParagraphForm {
+// The Paragraph dialog's switches (Word's Line and Page Breaks, and contextual spacing), "mixed" where the
+// paragraphs differ and the switch was left alone.
+export const PARAGRAPH_FLOW_FLAGS = ["widowControl", "keepNext", "keepLines", "pageBreakBefore", "contextualSpacing"] as const
+
+export type DocxParagraphFlowFlag = (typeof PARAGRAPH_FLOW_FLAGS)[number]
+
+// The Paragraph dialog's fields as typed (lengths in `unit`, spacing in points, a multiple as lines); the outline
+// level "0"–"8", "9" for body text, "" where the paragraphs differ.
+export interface DocxParagraphForm extends Readonly<Record<DocxParagraphFlowFlag, boolean | "mixed">> {
 	readonly start: string
 	readonly end: string
 	readonly special: "none" | "firstLine" | "hanging"
@@ -1073,6 +1173,7 @@ export interface DocxParagraphForm {
 	readonly after: string
 	readonly rule: DocxLineSpacingRule
 	readonly at: string
+	readonly outlineLevel: string
 }
 
 export function paragraphForm(values: DocxValuesSnapshot, unit: DocxLengthUnit): DocxParagraphForm {
@@ -1081,8 +1182,16 @@ export function paragraphForm(values: DocxValuesSnapshot, unit: DocxLengthUnit):
 	const line = single(values.lineSpacing)
 	const length = (twips: number | undefined) => (twips === undefined ? "" : String(fromTwips(twips, unit)))
 	const special = indent === undefined ? "none" : indent.firstLine > 0 ? "firstLine" : indent.hanging > 0 ? "hanging" : "none"
+	const flow = values.flow
+	const level = flow?.outlineLevel
 
 	return {
+		widowControl: flow?.widowControl ?? "mixed",
+		keepNext: flow?.keepNext ?? "mixed",
+		keepLines: flow?.keepLines ?? "mixed",
+		pageBreakBefore: flow?.pageBreakBefore ?? "mixed",
+		contextualSpacing: flow?.contextualSpacing ?? "mixed",
+		outlineLevel: level === undefined || level === "mixed" ? "" : String(level),
 		start: length(indent?.start),
 		end: length(indent?.end),
 		special,
@@ -1138,6 +1247,20 @@ export function paragraphCommands(initial: DocxParagraphForm, form: DocxParagrap
 		if (!Number.isFinite(amount) || value < (form.rule === "auto" ? 1 : 0)) return null
 
 		out.push({ type: "paragraph.lineSpacing", rule: form.rule, value })
+	}
+
+	const flags = PARAGRAPH_FLOW_FLAGS.flatMap(flag => {
+		const value = form[flag]
+
+		return changed(flag) && value !== "mixed" ? [[flag, value] as const] : []
+	})
+
+	if (flags.length > 0 || changed("outlineLevel")) {
+		out.push({
+			type: "paragraph.flow",
+			...Object.fromEntries(flags),
+			...(changed("outlineLevel") ? { outlineLevel: Number(form.outlineLevel) } : {})
+		})
 	}
 
 	// The command parser's bounds apply here as for every other dialog: a value it refuses is not a valid value.

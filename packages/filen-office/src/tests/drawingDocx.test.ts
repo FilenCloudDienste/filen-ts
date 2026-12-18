@@ -155,6 +155,235 @@ describe("docx drawing bridge", () => {
 		expect(tree?.tag).toBe("math")
 	})
 
+	it("draws a picture style's shadow, glow, soft edge and reflection unless the host turns effects off", async () => {
+		const effects =
+			'<a:effectLst><a:glow rad="63500"><a:srgbClr val="FF0000"/></a:glow><a:outerShdw blurRad="50800" dist="38100" dir="2700000"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw><a:reflection blurRad="6350" stA="50000" endA="300" endPos="55000" dist="12700" dir="5400000"/><a:softEdge rad="31750"/></a:effectLst>'
+		const model = await modelOf({
+			body:
+				`<w:p>${inline(PICTURE, pic('r:embed="rId10"').replace("</pic:spPr>", `${effects}</pic:spPr>`))}</w:p>` +
+				`<w:p>${inline(PICTURE, pic('r:embed="rId10"'))}</w:p>`,
+			relationships: [{ id: "rId10", type: "image", target: "media/image1.png" }],
+			parts: [{ name: "word/media/image1.png", data: new Uint8Array([137, 80, 78, 71]) }]
+		})
+		const [styled, plain] = model.drawings
+
+		if (styled === undefined || plain === undefined) throw new Error("both pictures are read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(styled)
+
+		if (result.kind !== "drawing") throw new Error("the picture converts")
+
+		// The list carries the outer shadow; the rest is drawn around the drawing.
+		expect(result.list.shadows).toHaveLength(1)
+		expect(result.effects?.map(effect => effect.kind)).toEqual(["glow", "reflection", "softEdge"])
+		expect(result.effects?.[0]).toMatchObject({ kind: "glow", color: rgba("FF0000") })
+
+		const none = await (await DocxDrawings.open(model)).drawing(plain)
+
+		expect(none.kind === "drawing" ? none.effects : "placeholder").toBeUndefined()
+
+		const off = await (await DocxDrawings.open(model, { effects: false })).drawing(styled)
+
+		if (off.kind !== "drawing") throw new Error("the picture converts")
+
+		expect(off.list.shadows).toHaveLength(0)
+		expect(off.effects).toBeUndefined()
+	})
+
+	it("draws the first outer shadow around a shape whose list carries none (no fill, no line)", async () => {
+		const shadow = '<a:effectLst><a:outerShdw blurRad="0" dist="38100" dir="0"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>'
+		const shape = (fill: string): string =>
+			inline(
+				"http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+				`<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/>${fill}${shadow}</wps:spPr><wps:bodyPr/></wps:wsp>`
+			)
+		const model = await modelOf({
+			body:
+				`<w:p>${shape("<a:noFill/><a:ln><a:noFill/></a:ln>")}</w:p>` +
+				`<w:p>${shape('<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>')}</w:p>`
+		})
+		const [bare, filled] = model.drawings
+
+		if (bare === undefined || filled === undefined) throw new Error("both shapes are read")
+
+		const drawings = await DocxDrawings.open(model)
+		const uncarried = await drawings.drawing(bare)
+		const carried = await drawings.drawing(filled)
+
+		if (uncarried.kind !== "drawing" || carried.kind !== "drawing") throw new Error("the shapes convert")
+
+		expect(uncarried.effects?.map(effect => effect.kind)).toEqual(["outerShadow"])
+		expect(carried.effects).toBeUndefined()
+	})
+
+	it("draws every effect of a group around it", async () => {
+		const model = await modelOf({
+			body: `<w:p>${inline(
+				"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+				`<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm><a:effectLst><a:outerShdw blurRad="0" dist="38100" dir="0"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst></wpg:grpSpPr>
+					<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp></wpg:wgp>`
+			)}</w:p>`
+		})
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the group is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the group converts")
+
+		expect(result.effects).toEqual([{ kind: "outerShadow", color: rgba("000000"), blur: 0, dx: 4, dy: 0, sx: 1, sy: 1 }])
+	})
+
+	it("draws a picture's shadow that only its theme effect style gives around it", async () => {
+		const theme = THEME.replace(
+			"<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>",
+			'<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst><a:outerShdw blurRad="0" dist="38100" dir="0"><a:schemeClr val="phClr"/></a:outerShdw></a:effectLst></a:effectStyle></a:effectStyleLst>'
+		)
+		const styled = pic('r:embed="rId10"').replace(
+			"</pic:spPr>",
+			'</pic:spPr><pic:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:srgbClr val="0000FF"/></a:effectRef><a:fontRef idx="minor"/></pic:style>'
+		)
+		const model = await modelOf({
+			body: `<w:p>${inline(PICTURE, styled)}</w:p>`,
+			relationships: [
+				{ id: "rId10", type: "image", target: "media/image1.png" },
+				{ id: "rId13", type: "theme", target: "theme/theme1.xml" }
+			],
+			parts: [
+				{ name: "word/media/image1.png", data: new Uint8Array([137, 80, 78, 71]) },
+				{ name: "word/theme/theme1.xml", contentType: "application/vnd.openxmlformats-officedocument.theme+xml", data: theme }
+			]
+		})
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the picture is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the picture converts")
+
+		// The list draws no style shadow for a picture, so it is drawn around the drawing in the reference's colour.
+		expect(result.list.shadows).toHaveLength(0)
+		expect(result.effects).toEqual([{ kind: "outerShadow", color: rgba("0000FF"), blur: 0, dx: 4, dy: 0, sx: 1, sy: 1 }])
+	})
+
+	it("draws a locked canvas's effects around it", async () => {
+		const LC = "http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas"
+		const model = await modelOf({
+			body: `<w:p>${inline(
+				LC,
+				`<lc:lockedCanvas xmlns:lc="${LC}"><a:nvGrpSpPr><a:cNvPr id="1" name="c"/><a:cNvGrpSpPr/></a:nvGrpSpPr><a:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm><a:effectLst><a:glow rad="63500"><a:srgbClr val="FF0000"/></a:glow></a:effectLst></a:grpSpPr>
+					<a:sp><a:nvSpPr><a:cNvPr id="2" name="s"/><a:cNvSpPr/></a:nvSpPr><a:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:spPr></a:sp></lc:lockedCanvas>`
+			)}</w:p>`
+		})
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the canvas is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the canvas converts")
+
+		expect(result.effects?.map(effect => effect.kind)).toEqual(["glow"])
+	})
+
+	it("carries the effects of grouped shapes in the list, around each one's items", async () => {
+		const member = (effects: string, x: number = 0): string =>
+			`<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="${String(x)}" y="0"/><a:ext cx="476250" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>${effects}</wps:spPr><wps:bodyPr/></wps:wsp>`
+		const group = (members: string, effects: string = ""): string =>
+			`<wpg:grpSp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm>${effects}</wpg:grpSpPr>${members}</wpg:grpSp>`
+		const wgp = (body: string): string =>
+			inline(
+				"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+				`<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm></wpg:grpSpPr>${body}</wpg:wgp>`
+			)
+		const glow = '<a:effectLst><a:glow rad="63500"><a:srgbClr val="FF0000"/></a:glow><a:softEdge rad="31750"/></a:effectLst>'
+		const shadow = '<a:effectLst><a:outerShdw dist="9525" dir="0"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>'
+		const model = await modelOf({
+			body:
+				`<w:p>${wgp(member(glow) + member("", 476250))}</w:p>` +
+				`<w:p>${wgp(member(""))}</w:p>` +
+				`<w:p>${wgp(group(member(shadow) + member(glow, 476250), '<a:effectLst><a:reflection stA="50000" endPos="50000" dist="0"/></a:effectLst>'))}</w:p>`
+		})
+		const [lossy, plain, nested] = model.drawings
+
+		if (lossy === undefined || plain === undefined || nested === undefined) throw new Error("the groups are read")
+
+		const drawings = await DocxDrawings.open(model)
+		const result = await drawings.drawing(lossy)
+		const none = await drawings.drawing(plain)
+		const inner = await drawings.drawing(nested)
+
+		if (result.kind !== "drawing" || none.kind !== "drawing" || inner.kind !== "drawing") throw new Error("the groups convert")
+
+		expect(result.effects).toBeUndefined()
+		expect(result.lostEffects).toBeUndefined()
+
+		const list = result.list
+
+		expect(list.elementEffects).toEqual([
+			{
+				effects: [
+					{ kind: "glow", color: rgba("FF0000"), radius: 6.666666666666667 },
+					{ kind: "softEdge", radius: 3.3333333333333335 }
+				],
+				parent: -1,
+				x: 0,
+				y: 0,
+				width: 50,
+				height: 50
+			}
+		])
+		// The first member's items, not the second's.
+		expect([0, 1].map(item => list.itemEffect(item))).toEqual([0, -1])
+		expect(none.list.itemEffects).toBeNull()
+
+		// A nested group's effects hold its members' own: the shadowed member's shadow stays on its item.
+		expect(inner.list.elementEffects.map(entry => [entry.effects.map(effect => effect.kind), entry.parent])).toEqual([
+			[["reflection"], -1],
+			[["glow", "softEdge"], 0]
+		])
+		expect([0, 1].map(item => inner.list.itemEffect(item))).toEqual([0, 1])
+		expect(inner.list.itemInt(0, ItemInt.SHADOW)).toBeGreaterThanOrEqual(0)
+
+		const off = await (await DocxDrawings.open(model, { effects: false })).drawing(lossy)
+
+		expect(off.kind === "drawing" ? [off.lostEffects, off.list.itemEffects] : "placeholder").toEqual([undefined, null])
+	})
+
+	it("counts a grouped shape's effect DAG as drawn nowhere", async () => {
+		const model = await modelOf({
+			body: `<w:p>${inline(
+				"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+				'<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm></wpg:grpSpPr>' +
+					'<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:effectDag/></wps:spPr><wps:bodyPr/></wps:wsp></wpg:wgp>'
+			)}</w:p>`
+		})
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the group is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		expect(result.kind === "drawing" ? result.lostEffects : "placeholder").toBe(1)
+	})
+
+	it("reads the effects of the graphic's first element only", async () => {
+		const shape =
+			'<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/><a:effectLst><a:glow rad="63500"><a:srgbClr val="FF0000"/></a:glow></a:effectLst></wps:spPr><wps:bodyPr/></wps:wsp>'
+		const model = await modelOf({ body: `<w:p>${inline(SHAPE, shape.repeat(200))}</w:p>` })
+		const info = model.drawings[0]
+
+		if (info === undefined) throw new Error("the shape is read")
+
+		const result = await (await DocxDrawings.open(model)).drawing(info)
+
+		if (result.kind !== "drawing") throw new Error("the shape converts")
+
+		expect(result.effects?.map(effect => effect.kind)).toEqual(["glow"])
+	})
+
 	it("draws placeholders for missing parts", async () => {
 		const model = await modelOf({
 			body: `<w:p>${inline(CHART_URI, '<c:chart r:id="rId12"/>')}</w:p>`,

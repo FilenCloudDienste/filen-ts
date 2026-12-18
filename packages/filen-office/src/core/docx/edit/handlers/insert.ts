@@ -124,7 +124,7 @@ const HYPERLINK_STYLE = "Hyperlink"
 
 // The formatting a new link gets: the Hyperlink character style, added when the document lacks it (as Word). A
 // document translated from OpenDocument gets no style it lacks: its own Hyperlink style, else the look of one.
-function linkFormatting(context: DocxEditContext): readonly Mark[] {
+export function linkFormatting(context: DocxEditContext): readonly Mark[] {
 	if (!openDocumentTranslation(context.model.settings)) {
 		return [marks.char_style.create({ styleId: builtInStyleId(context, HYPERLINK_STYLE) })]
 	}

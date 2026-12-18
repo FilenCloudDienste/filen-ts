@@ -10,7 +10,8 @@ import { STANDARD_SHEET_SWATCHES, swatchKeyOf, type SheetSwatch } from "@/featur
 const NONE_KEY = "none"
 
 // The colour picker the DOCX editor's toolbar uses (theme colours with their tints, standard colours, and none),
-// over the workbook's theme. `onPick` gets the colour, or null for none (automatic text, no fill).
+// over the workbook's theme. `onPick` gets the colour, or null for none (automatic text, no fill), and the colour it
+// shows.
 export function SheetColorGrid({
 	theme,
 	rgb,
@@ -21,7 +22,7 @@ export function SheetColorGrid({
 	// The colour in effect (marked), undefined for none.
 	rgb: SheetRgb | undefined
 	noneLabel: string
-	onPick: (color: SheetColorInput | null) => void
+	onPick: (color: SheetColorInput | null, rgb: SheetRgb | undefined) => void
 }) {
 	const all = [...theme.flat(), ...STANDARD_SHEET_SWATCHES]
 
@@ -32,7 +33,9 @@ export function SheetColorGrid({
 			chosen={rgb === undefined ? NONE_KEY : swatchKeyOf(rgb, all)}
 			none={{ label: noneLabel, key: NONE_KEY }}
 			onPick={swatch => {
-				onPick(swatch === null ? null : (all.find(entry => entry.key === swatch.key)?.input ?? null))
+				const picked = swatch === null ? undefined : all.find(entry => entry.key === swatch.key)
+
+				onPick(picked?.input ?? null, picked === undefined ? undefined : Number.parseInt(picked.rgb, 16))
 			}}
 		/>
 	)

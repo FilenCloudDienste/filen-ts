@@ -10,12 +10,15 @@ import {
 	ChartColumnIcon,
 	ClipboardPasteIcon,
 	CodeIcon,
+	CopyXIcon,
 	CopyIcon,
 	DecimalsArrowLeftIcon,
 	DecimalsArrowRightIcon,
 	EraserIcon,
 	FilterIcon,
 	FilterXIcon,
+	GroupIcon,
+	HighlighterIcon,
 	ImageIcon,
 	ItalicIcon,
 	LinkIcon,
@@ -37,13 +40,22 @@ import {
 	ShieldCheckIcon,
 	SigmaIcon,
 	SnowflakeIcon,
+	SquareMinusIcon,
 	SquarePenIcon,
+	SquarePlusIcon,
 	StickyNoteIcon,
 	StrikethroughIcon,
+	Table2Icon,
+	TagPlusIcon,
+	TagsIcon,
+	ListPlusIcon,
+	TableColumnsSplitIcon,
+	TableIcon,
 	Trash2Icon,
 	TypeIcon,
 	UnderlineIcon,
 	Undo2Icon,
+	UngroupIcon,
 	WrapTextIcon,
 	ZoomInIcon,
 	ZoomOutIcon,
@@ -52,6 +64,7 @@ import {
 import type {
 	SheetAxis,
 	SheetBorderEdges,
+	SheetCellFill,
 	SheetCommand,
 	SheetFormatChoices,
 	SheetFormatPatch,
@@ -60,8 +73,10 @@ import type {
 import {
 	axisMove,
 	cellsEditable,
+	detailCommand,
 	entryText,
 	isMacPlatform,
+	outlineCommand,
 	roundedGeneral,
 	type SheetGridModel,
 	type SheetShortcut
@@ -81,16 +96,22 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
 import { keepFocus } from "@/features/office/lib/officeControls"
+import { FormatPainterButton } from "@/features/office/components/formatPainterButton"
+import { usePainterState, type SheetFormatPainter } from "@/features/spreadsheet/clipboard/sheetFormatPainter"
 import { OfficeRibbon, type RibbonGroup, type RibbonTab } from "@/features/office/components/ribbon/officeRibbon"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { Kbd, KbdKeys } from "@/lib/keymap/kbd"
 import { CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logic"
 import { requestChart } from "@/features/spreadsheet/charts/chartRequests"
+import { requestPivot } from "@/features/spreadsheet/pivot/pivotRequests"
+import { requestNameDialog } from "@/features/spreadsheet/names/nameRequests"
 import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
 import { clearFilters, openCustomSort, quickSort, reapplyFilters, toggleFilter } from "@/features/spreadsheet/data/sortCommands"
 import { clearTarget } from "@/features/spreadsheet/data/sortFilter.logic"
 import { SortFilterMenu } from "@/features/spreadsheet/data/sortFilterMenu"
+import { ConditionalFormattingMenu } from "@/features/spreadsheet/data/cfMenu"
 import { FormatCellsDialog } from "@/features/spreadsheet/dialogs/formatCells"
+import { lookOf } from "@/features/spreadsheet/dialogs/formatCells.logic"
 import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { openSheetFind } from "@/features/spreadsheet/find/findState"
 import { FreezeMenu } from "@/features/spreadsheet/menus/freezeMenu"
@@ -143,6 +164,11 @@ interface ActiveCell {
 	readonly sample: number | null
 	// The point a General number shows, as its tile says ("." unless the session's locale has another).
 	readonly decimal: string
+	// The cell's protection format (absent for a text file).
+	readonly locked: boolean | undefined
+	readonly formulaHidden: boolean | undefined
+	// The cell's fill with its colours as the format names them (absent for a text file).
+	readonly fill: SheetCellFill | undefined
 }
 
 // The active cell's format, asked of the session when the active cell or what it shows changes. The last cell's
@@ -173,7 +199,10 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 				setCell({
 					format: activeFormat(model.style(detail.style), base, detail.numFmt, shown),
 					sample: sampleOf(detail.input, detail.flags, model.date1904),
-					decimal: found?.tile.layers?.general?.decimal ?? "."
+					decimal: found?.tile.layers?.general?.decimal ?? ".",
+					locked: detail.locked,
+					formulaHidden: detail.formulaHidden,
+					fill: detail.fill
 				})
 			},
 			() => {
@@ -251,6 +280,8 @@ export interface SheetRibbonActions {
 	copy: (cut: boolean) => void
 	// Values only: the clipboard's text without its formats or formulas.
 	paste: (values: boolean) => void
+	// The Paste Special dialog.
+	pasteSpecial: () => void
 	// A shortcut as the keyboard runs it (AutoSum, a link, a note, a new sheet).
 	shortcut: (shortcut: SheetShortcut) => void
 	// The insert or delete cells dialog.
@@ -273,6 +304,8 @@ export interface SheetToolbarProps {
 	formats: boolean
 	onFormat: (patch: SheetFormatPatch) => void
 	actions: SheetRibbonActions
+	// The Clipboard group's Format Painter (a workbook's; a text file holds no formats).
+	painter?: SheetFormatPainter
 	// Nothing will edit the file here (a view-only file): Home and View with what reads, as Excel's view mode.
 	viewOnly?: boolean
 	// The File menu, first in the tab row.
@@ -411,6 +444,8 @@ function tabsOf(t: (key: PreviewKey) => string, formats: boolean, object: SheetR
 	return [
 		{ id: "home", label: t("previewOfficeRibbonTabHome") },
 		...(formats ? [{ id: "insert", label: t("previewOfficeRibbonTabInsert") }] : []),
+		// A text file holds no defined names.
+		...(formats ? [{ id: "formulas", label: t("previewSheetRibbonTabFormulas") }] : []),
 		{ id: "data", label: t("previewSheetRibbonTabData") },
 		...(formats ? [{ id: "review", label: t("previewOfficeRibbonTabReview") }] : []),
 		{ id: "view", label: t("previewOfficeRibbonTabView") },
@@ -423,7 +458,30 @@ function tabsOf(t: (key: PreviewKey) => string, formats: boolean, object: SheetR
 // What the ribbon reads of the grid: an entry's keystrokes and the active cell's text change none of it.
 const TOOLBAR_FIELDS = ["sheet", "sheets", "selection", "state", "layout", "showFormulas"] as const
 
-export function SheetToolbar({ model, disabled, formats, onFormat, actions, viewOnly, file, status }: SheetToolbarProps) {
+// The Format Painter's button, on the painter's own state: the ribbon is not rendered again when it changes.
+function SheetPainterButton({ painter, disabled }: { painter: SheetFormatPainter; disabled: boolean }) {
+	const { t } = useTranslation("preview")
+	const state = usePainterState(painter)
+
+	return (
+		<FormatPainterButton
+			state={state}
+			disabled={disabled}
+			onCopy={sticky => {
+				void painter.copy(sticky).then(result => {
+					if (result === "tooLarge") {
+						toast.error(t("previewSpreadsheetCopyTooLarge"))
+					}
+				})
+			}}
+			onCancel={() => {
+				painter.cancel()
+			}}
+		/>
+	)
+}
+
+export function SheetToolbar({ model, disabled, formats, onFormat, actions, painter, viewOnly, file, status }: SheetToolbarProps) {
 	const { t } = useTranslation("preview")
 	const grid = useGridFields(model, TOOLBAR_FIELDS)
 	const [mac] = useState(isMacPlatform)
@@ -511,6 +569,21 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 		}
 
 		command(axisMove(type, grid.sheet, which, grid.selection.ranges))
+	}
+
+	// The selection's rows or columns grouped or ungrouped (Data ▸ Group ▸ Rows), in one step.
+	function outline(op: "group" | "ungroup", which: SheetAxis): void {
+		command(outlineCommand(op, grid.sheet, grid.selection.ranges, which))
+	}
+
+	// Data ▸ Show Detail and Hide Detail at the active cell.
+	function detail(op: "showDetail" | "hideDetail"): void {
+		command(detailCommand(op, grid.sheet, grid.selection))
+	}
+
+	// Data ▸ Group ▸ Auto Outline and Ungroup ▸ Clear Outline: the sheet's rows and columns, in one step.
+	function sheetOutline(op: "auto" | "clear"): void {
+		command({ type: "outline.sheet", sheet: grid.sheet, op })
 	}
 
 	function zoomTo(next: number | null): void {
@@ -634,7 +707,19 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 						run: () => {
 							actions.paste(true)
 						}
-					}
+					},
+					// A text file holds no formats, links or numbers to combine.
+					...(formats
+						? [
+								{
+									label: t("previewSheetPasteSpecialMenu"),
+									shortcut: keys("pasteSpecial"),
+									run: () => {
+										actions.pasteSpecial()
+									}
+								}
+							]
+						: [])
 				]}
 			/>
 			<TooltipIconButton
@@ -659,6 +744,12 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 			>
 				<CopyIcon />
 			</TooltipIconButton>
+			{painter === undefined ? null : (
+				<SheetPainterButton
+					painter={painter}
+					disabled={noCells}
+				/>
+			)}
 		</>
 	)
 	const find = (
@@ -739,7 +830,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 					id: "clipboard",
 					label: t("previewOfficeRibbonClipboard"),
 					icon: ClipboardPasteIcon,
-					width: MENU + 2 * BUTTON,
+					width: MENU + (painter === undefined ? 2 : 3) * BUTTON,
 					priority: 3,
 					content: clipboard
 				}
@@ -996,6 +1087,26 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 						)
 					}
 				)
+
+				groups.push({
+					id: "styles",
+					label: t("previewSheetRibbonStyles"),
+					icon: HighlighterIcon,
+					width: 190 + BUTTON,
+					priority: 1,
+					content: (
+						<>
+							<ConditionalFormattingMenu run={commands.conditionalFormat} />
+							<RibbonButton
+								label={t("previewSheetFormatAsTable")}
+								shortcut={keys("formatAsTable")}
+								icon={<TableIcon />}
+								disabled={commands.formatAsTable === undefined}
+								onClick={commands.formatAsTable ?? (() => undefined)}
+							/>
+						</>
+					)
+				})
 			}
 
 			groups.push({
@@ -1260,6 +1371,34 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 		case "insert":
 			groups.push(
 				{
+					id: "tables",
+					label: t("previewSheetPivotRibbonTables"),
+					icon: Table2Icon,
+					width: 168,
+					priority: 5,
+					content: (
+						<>
+							<RibbonButton
+								label={t("previewSheetPivotDialogTitle")}
+								icon={<Table2Icon />}
+								text={t("previewSheetPivotInsert")}
+								disabled={noCells || !formats}
+								onClick={() => {
+									requestPivot(model)
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetFormatAsTable")}
+								shortcut={keys("formatAsTable")}
+								icon={<TableIcon />}
+								text={t("previewSheetInsertTable")}
+								disabled={noCells || commands.formatAsTable === undefined}
+								onClick={commands.formatAsTable ?? (() => undefined)}
+							/>
+						</>
+					)
+				},
+				{
 					id: "charts",
 					label: t("previewSheetRibbonCharts"),
 					icon: ChartColumnIcon,
@@ -1362,6 +1501,46 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 				}
 			)
 			break
+		case "formulas":
+			groups.push({
+				id: "definedNames",
+				label: t("previewSheetNamesRibbonGroup"),
+				icon: TagsIcon,
+				width: 380,
+				priority: 4,
+				content: (
+					<>
+						<RibbonButton
+							label={t("previewSheetNamesManager")}
+							icon={<TagsIcon />}
+							text={t("previewSheetNamesManager")}
+							disabled={disabled}
+							onClick={() => {
+								requestNameDialog(model, "manager")
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetNamesDefine")}
+							icon={<TagPlusIcon />}
+							text={t("previewSheetNamesDefine")}
+							disabled={noCells}
+							onClick={() => {
+								requestNameDialog(model, "define")
+							}}
+						/>
+						<RibbonButton
+							label={t("previewSheetNamesFromSelection")}
+							icon={<ListPlusIcon />}
+							text={t("previewSheetNamesFromSelection")}
+							disabled={noCells}
+							onClick={() => {
+								requestNameDialog(model, "fromSelection")
+							}}
+						/>
+					</>
+				)
+			})
+			break
 		case "data":
 			groups.push({
 				id: "sortFilter",
@@ -1436,24 +1615,123 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 
 			if (formats) {
 				groups.push({
-					id: "dataTools",
-					label: t("previewSheetRibbonDataTools"),
-					icon: ListChecksIcon,
-					width: 140,
-					priority: 3,
-					single: true,
+					id: "outline",
+					label: t("previewSheetRibbonOutline"),
+					icon: GroupIcon,
+					width: 2 * MENU + 2 * BUTTON,
+					priority: 2,
 					content: (
-						<RibbonButton
-							label={t("previewSheetDataValidation")}
-							shortcut={keys("dataValidation")}
-							icon={<ListChecksIcon />}
-							text={t("previewSheetDataValidation")}
-							disabled={commands.dataValidation === undefined}
-							onClick={commands.dataValidation ?? (() => undefined)}
-						/>
+						<>
+							<CommandMenu
+								label={t("previewSheetRibbonGroup")}
+								icon={<GroupIcon />}
+								disabled={noCells}
+								shortcut={keys("groupOutline")}
+								entries={[
+									{
+										label: t("previewSheetRibbonGroupRows"),
+										run: () => {
+											outline("group", "rows")
+										}
+									},
+									{
+										label: t("previewSheetRibbonGroupColumns"),
+										run: () => {
+											outline("group", "cols")
+										}
+									},
+									null,
+									{
+										label: t("previewSheetRibbonAutoOutline"),
+										run: () => {
+											sheetOutline("auto")
+										}
+									}
+								]}
+							/>
+							<CommandMenu
+								label={t("previewSheetRibbonUngroup")}
+								icon={<UngroupIcon />}
+								disabled={noCells}
+								shortcut={keys("ungroupOutline")}
+								entries={[
+									{
+										label: t("previewSheetRibbonUngroupRows"),
+										run: () => {
+											outline("ungroup", "rows")
+										}
+									},
+									{
+										label: t("previewSheetRibbonUngroupColumns"),
+										run: () => {
+											outline("ungroup", "cols")
+										}
+									},
+									null,
+									{
+										label: t("previewSheetRibbonClearOutline"),
+										run: () => {
+											sheetOutline("clear")
+										}
+									}
+								]}
+							/>
+							<RibbonButton
+								label={t("previewSheetRibbonShowDetail")}
+								icon={<SquarePlusIcon />}
+								disabled={noCells}
+								onClick={() => {
+									detail("showDetail")
+								}}
+							/>
+							<RibbonButton
+								label={t("previewSheetRibbonHideDetail")}
+								icon={<SquareMinusIcon />}
+								disabled={noCells}
+								onClick={() => {
+									detail("hideDetail")
+								}}
+							/>
+						</>
 					)
 				})
 			}
+
+			groups.push({
+				id: "dataTools",
+				label: t("previewSheetRibbonDataTools"),
+				icon: ListChecksIcon,
+				width: (formats ? 140 : 0) + 2 * BUTTON,
+				priority: 3,
+				content: (
+					<>
+						<RibbonButton
+							label={t("previewSheetTextToColumns")}
+							shortcut={keys("textToColumns")}
+							icon={<TableColumnsSplitIcon />}
+							disabled={commands.textToColumns === undefined}
+							onClick={commands.textToColumns ?? (() => undefined)}
+						/>
+						<RibbonButton
+							label={t("previewSheetRemoveDuplicates")}
+							shortcut={keys("removeDuplicates")}
+							icon={<CopyXIcon />}
+							disabled={commands.removeDuplicates === undefined}
+							onClick={commands.removeDuplicates ?? (() => undefined)}
+						/>
+						{formats ? (
+							<RibbonButton
+								label={t("previewSheetDataValidation")}
+								shortcut={keys("dataValidation")}
+								icon={<ListChecksIcon />}
+								text={t("previewSheetDataValidation")}
+								disabled={commands.dataValidation === undefined}
+								onClick={commands.dataValidation ?? (() => undefined)}
+							/>
+						) : null}
+					</>
+				)
+			})
 
 			break
 		case "review": {
@@ -1666,16 +1944,16 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, view
 				}
 				groups={viewOnly === true ? groups.filter(group => VIEW_ONLY_GROUPS.has(group.id)) : groups}
 			/>
-			{formats ? (
+			{formats && cell !== undefined ? (
 				<FormatCellsDialog
-					open={dialogOpen && active !== undefined}
-					numFmt={active?.numFmt ?? "General"}
-					sample={cell?.sample ?? null}
+					open={dialogOpen}
+					numFmt={cell.format.numFmt}
+					sample={cell.sample}
 					date1904={model.date1904}
+					look={lookOf(cell.format, cell)}
+					theme={theme}
 					onOpenChange={setDialogOpen}
-					onApply={numFmt => {
-						onFormat({ numFmt })
-					}}
+					onApply={onFormat}
 				/>
 			) : null}
 		</>

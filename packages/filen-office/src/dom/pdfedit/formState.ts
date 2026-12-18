@@ -55,6 +55,7 @@ export function widgetSummary(
 		type: TYPES[field.kind],
 		field: field.name,
 		label: field.label,
+		tooltip: field.tooltip,
 		value: field.value,
 		selected: field.selected,
 		onState: field.onState,

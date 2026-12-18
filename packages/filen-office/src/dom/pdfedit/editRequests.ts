@@ -157,6 +157,11 @@ function commandContext(
 	}
 }
 
+// After an undo or redo: the form read again when the history holds a step that changed its fields.
+function formAgain(open: Editing): void {
+	if (open.edit.log.some(step => pdfCommand(step.label)?.changesForm === true)) open.edit.formChanged(open.document)
+}
+
 // The page and object number of the annotation a command's arguments name (PdfCommand.target), or null.
 function targetOf(
 	command: PdfCommand<unknown>,
@@ -464,6 +469,7 @@ export const EDIT_REQUESTS: Handlers = {
 		edit.finish(document, op === undefined || op.final)
 
 		if (command.tool === "pages") edit.pagesChanged()
+		if (command.changesForm === true) edit.formChanged(document)
 
 		const result = changed(open, outcomePages(outcome))
 
@@ -485,6 +491,7 @@ export const EDIT_REQUESTS: Handlers = {
 			steps
 		)
 		open.edit.pagesChanged()
+		formAgain(editing(context))
 
 		return { value: changedAll(editing(context), shown) }
 	},
@@ -498,6 +505,7 @@ export const EDIT_REQUESTS: Handlers = {
 			runStep(context, open.edit, document, step)
 		})
 		open.edit.pagesChanged()
+		formAgain(editing(context))
 
 		return { value: changedAll(open, shown) }
 	},

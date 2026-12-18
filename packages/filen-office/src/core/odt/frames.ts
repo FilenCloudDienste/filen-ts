@@ -49,10 +49,12 @@ export const IMAGE_KINDS = {
 	svg: { extension: "svg", contentType: "image/svg+xml" },
 	wmf: { extension: "wmf", contentType: "image/x-wmf" },
 	emf: { extension: "emf", contentType: "image/x-emf" },
-	tiff: { extension: "tiff", contentType: "image/tiff" }
+	tiff: { extension: "tiff", contentType: "image/tiff" },
+	// StarView metafiles: LibreOffice's object replacement images (charts, formulas, OLE) and some pictures.
+	svm: { extension: "svm", contentType: "image/x-svm" }
 } as const satisfies Readonly<Record<string, { readonly extension: string; readonly contentType: string }>>
 
-export type ImageKind = keyof typeof IMAGE_KINDS | "svm" | "unknown"
+export type ImageKind = keyof typeof IMAGE_KINDS | "unknown"
 
 // How many of a stream's first bytes imageKind reads: room for an SVG's prolog (XML declaration, comments, DOCTYPE)
 // before its root.
@@ -452,7 +454,7 @@ export class Frames {
 				const path = href === undefined ? undefined : packagePath(href)
 				const kind = path === undefined ? undefined : this.kinds.get(path)
 
-				if (path !== undefined && kind !== undefined && kind !== "svm" && kind !== "unknown") image = path
+				if (path !== undefined && kind !== undefined && kind !== "unknown") image = path
 				else unsupported = true
 			} else if (
 				(name === "draw:object" || name === "draw:object-ole" || name === "draw:plugin" || name === "draw:applet") &&
@@ -463,7 +465,8 @@ export class Frames {
 		}
 
 		if (object !== undefined) {
-			translator.lossy("embeddedObject")
+			// An object whose replacement picture is drawn keeps its look; only an undrawn one is lost.
+			if (image === undefined || textBox >= 0) translator.lossy("embeddedObject")
 			translator.objectKinds.set(object, (translator.objectKinds.get(object) ?? 0) + 1)
 		}
 
@@ -479,7 +482,7 @@ export class Frames {
 
 		if (image !== undefined) return this.drawing(placement, this.picture(placement, image))
 
-		if (unsupported) translator.lossy(object === undefined ? "unsupportedImage" : "embeddedObject")
+		if (unsupported && object === undefined) translator.lossy("unsupportedImage")
 
 		// A placeholder: a box the size of the frame.
 		return this.drawing(
@@ -489,12 +492,12 @@ export class Frames {
 	}
 
 	// The word/-relative media part a package picture is linked as, one per source; undefined when it is not a
-	// picture the translation carries (unknown, SVM, or not in the package).
+	// picture the translation carries (unknown, or not in the package).
 	mediaPart(href: string): string | undefined {
 		const source = packagePath(href)
 		const kind = source === undefined ? undefined : this.kinds.get(source)
 
-		return source === undefined || kind === undefined || kind === "svm" || kind === "unknown" ? undefined : this.partOf(source)
+		return source === undefined || kind === undefined || kind === "unknown" ? undefined : this.partOf(source)
 	}
 
 	private partOf(source: string): string {
@@ -503,7 +506,7 @@ export class Frames {
 		if (part === undefined) {
 			const kind = this.kinds.get(source) ?? "png"
 
-			part = `media/image${this.mediaParts.size + 1}.${kind === "svm" || kind === "unknown" ? "png" : IMAGE_KINDS[kind].extension}`
+			part = `media/image${this.mediaParts.size + 1}.${kind === "unknown" ? "png" : IMAGE_KINDS[kind].extension}`
 			this.mediaParts.set(source, part)
 			this.media.push({ source, part: `word/${part}` })
 		}

@@ -1,6 +1,7 @@
-import { EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
+import { CellError, EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
-import { rawNumber, unmodeledError, wholeTail, type PluginAst, type PluginCall, type PluginState } from "./plugin"
+import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { rawNumber, unmodeledError, wholeTail, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
 
 // A whole column's (row's) cells past where the engine ends reading it (formula/wholeRanges.ts) are all empty, and
 // Excel counts them: COUNTIF(A:A,"") is 1,048,576 less the column's filled cells. The engine's COUNTIF, COUNTIFS
@@ -171,9 +172,19 @@ function children(ast: Node): Node[] {
 	})
 }
 
+// Array functions whose result is Excel's whatever whole columns they read (refusingTails gives the rest an unmodeled
+// error), so a call around one reads no empty rest through it. Not XLOOKUP: a match of a finite range gives the
+// matching column of a whole range's as far as the engine reads it.
+let completeArrays: ReadonlySet<string> = new Set()
+
+// Whether the argument is a call that reads no whole column's empty rest through it.
+function complete(ast: Node): boolean {
+	return ast.type === "FUNCTION_CALL" && completeArrays.has(String(ast["procedureName"]))
+}
+
 // Whether a whole column or row (or a name, which may be one) is read anywhere in the argument.
 function holdsWhole(ast: Node): boolean {
-	return WHOLE.has(ast.type) || (ast.type !== "ARRAY" && children(ast).some(holdsWhole))
+	return WHOLE.has(ast.type) || (ast.type !== "ARRAY" && !complete(ast) && children(ast).some(holdsWhole))
 }
 
 // The most empty cells past the engine's end of any whole column (row) read in the argument.
@@ -184,7 +195,22 @@ function tailIn(plugin: Plugin, ast: Node, state: PluginState): number {
 		return value instanceof SimpleRangeValue ? wholeTail(value) : 0
 	}
 
-	return ast.type === "ARRAY" ? 0 : Math.max(0, ...children(ast).map(child => tailIn(plugin, child, state)))
+	return ast.type === "ARRAY" || complete(ast) ? 0 : Math.max(0, ...children(ast).map(child => tailIn(plugin, child, state)))
+}
+
+// Whether the whole columns and rows read in the argument with an empty rest past the engine's end are all columns
+// (`columns`) or all rows; true when none has one.
+function tailsAlong(plugin: Plugin, ast: Node, state: PluginState, columns: boolean): boolean {
+	if (WHOLE.has(ast.type)) {
+		const value = plugin.evaluateAst(ast, state)
+		const range = value instanceof SimpleRangeValue ? value.range : undefined
+
+		if (range === undefined || wholeTail(value as SimpleRangeValue) === 0) return true
+
+		return (range.end.row === Number.POSITIVE_INFINITY) === columns
+	}
+
+	return ast.type === "ARRAY" || complete(ast) || children(ast).every(child => tailsAlong(plugin, child, state, columns))
 }
 
 interface FixedRange {
@@ -392,13 +418,97 @@ function trimsTails(args: readonly Node[]): boolean {
 	return [args[1], args[2]].every(mode => mode === undefined || (mode.type === "NUMBER" && (mode["value"] === 2 || mode["value"] === 3)))
 }
 
+// A number an argument gives (a rich one's value); undefined for anything else, or an argument left out.
+function numberIn(plugin: Plugin, ast: Node | undefined, state: PluginState): number | undefined {
+	if (ast === undefined || ast.type === "EMPTY") return undefined
+
+	const value = plugin.evaluateAst(ast, state)
+
+	return value instanceof SimpleRangeValue || typeof value === "symbol" ? undefined : rawNumber(value as PluginScalar)
+}
+
+// Whether an argument gives FALSE or 0, or is left out.
+function offIn(plugin: Plugin, ast: Node | undefined, state: PluginState): boolean {
+	if (ast === undefined || ast.type === "EMPTY") return true
+
+	const value = plugin.evaluateAst(ast, state)
+
+	return value === false || (typeof value !== "symbol" && !(value instanceof SimpleRangeValue) && rawNumber(value as PluginScalar) === 0)
+}
+
+// UNIQUE(array, [by_col], [exactly_once]) over whole columns compared by row (whole rows by column): the engine reads
+// one empty line past the end, like every line of the empty rest, which repeats it and adds nothing. Not with
+// exactly_once, which the repeats would leave it out of.
+function uniqueReadsTails(plugin: Plugin, args: readonly Node[], state: PluginState): boolean {
+	const [array, byCol, once] = args
+
+	if (array === undefined || !offIn(plugin, once, state) || uniformTail(plugin, array, state) === null) return false
+
+	return tailsAlong(plugin, array, state, offIn(plugin, byCol, state))
+}
+
+// FILTER(array, include, [if_empty]) where an empty line of the include's whole columns (rows) is not kept: the
+// engine's one past the end, the same as every line of the empty rest, is left out as they are, or fails as they do.
+function filterReadsTails(plugin: Plugin, args: readonly Node[], state: PluginState): boolean {
+	const [array, include] = args
+
+	if (array === undefined || include === undefined) return false
+	if (uniformTail(plugin, array, state) === null || uniformTail(plugin, include, state) === null) return false
+
+	const read = lastLineValue(plugin, include, state)
+	const value = read instanceof SimpleRangeValue ? (read.width() * read.height() === 1 ? read.data[0]?.[0] : undefined) : read
+
+	if (value === undefined || value === true) return false
+	if (typeof value === "symbol" || typeof value === "boolean" || typeof value === "string" || value instanceof CellError) return true
+
+	return (rawNumber(value as PluginScalar) ?? 0) === 0
+}
+
+// TAKE(array, rows, [columns]) of whole columns taking rows from the start no further than the engine reads (whole rows,
+// columns): none of the empty rest is taken.
+function takeReadsTails(plugin: Plugin, args: readonly Node[], state: PluginState): boolean {
+	const [array, rowsAst, colsAst] = args
+
+	if (array === undefined || uniformTail(plugin, array, state) === null) return false
+
+	const value = plugin.evaluateAst(array, state)
+
+	if (!(value instanceof SimpleRangeValue)) return false
+
+	const columns = tailsAlong(plugin, array, state, true)
+	const count = numberIn(plugin, columns ? rowsAst : colsAst, state)
+
+	if (!columns && !tailsAlong(plugin, array, state, false)) return false
+
+	return count !== undefined && Math.trunc(count) >= 1 && Math.trunc(count) <= (columns ? value.height() : value.width())
+}
+
+// Whether a whole column or row read in the argument covers more cells than an array may hold: the engine reads it to
+// the end of its sheet's cells, so one with a cell far down builds an array as large as a block that size would. Not
+// for XLOOKUP, which a block of any size is given to too: it searches its arrays and gives one line of them.
+function wholeTooLarge(plugin: Plugin, ast: Node, state: PluginState): boolean {
+	if (WHOLE.has(ast.type)) {
+		const value = plugin.evaluateAst(ast, state)
+
+		return value instanceof SimpleRangeValue && value.width() * value.height() > MAX_ARRAY_CELLS
+	}
+
+	return ast.type !== "ARRAY" && !complete(ast) && children(ast).some(child => wholeTooLarge(plugin, child, state))
+}
+
 function refusingTails(run: Method, name: string): Method {
 	return function (ast, state) {
 		const args = ast.args as Node[]
+
+		if (name !== "XLOOKUP" && args.some(arg => wholeTooLarge(this, arg, state))) return unmodeledError()
+
 		const searchMode = name === "XLOOKUP" ? args[5] : undefined
 		const plain =
 			(ARRAYS_OF_NUMBERS.has(name) && (searchMode === undefined || (searchMode.type === "NUMBER" && searchMode["value"] === 1))) ||
-			(name === "TRIMRANGE" && trimsTails(args))
+			(name === "TRIMRANGE" && trimsTails(args)) ||
+			(name === "UNIQUE" && uniqueReadsTails(this, args, state)) ||
+			(name === "FILTER" && filterReadsTails(this, args, state)) ||
+			(name === "TAKE" && takeReadsTails(this, args, state))
 
 		if (!plain && args.some(arg => holdsWhole(arg) && tailIn(this, arg, state) > 0)) return unmodeledError()
 
@@ -414,6 +524,7 @@ export function installBlankTails(arrayResults: ReadonlySet<string>): void {
 	if (installed) return
 
 	installed = true
+	completeArrays = new Set([...arrayResults].filter(name => name !== "XLOOKUP"))
 
 	const wrap = (name: string, wrapper: (run: Method) => Method): void => {
 		const plugin = HyperFormula.getFunctionPlugin(name)

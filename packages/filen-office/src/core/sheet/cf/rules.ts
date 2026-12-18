@@ -136,8 +136,10 @@ export const MAX_CF_RULES = 100_000
 // formatted cells copied about make (thousands of ranges, a handful of rules), short of 100_000 rules over as many.
 export const MAX_CF_RULE_RANGES = 5_000_000
 
-const DATA_BAR_EXT = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"
-const CF_EXT = "{78C0D931-6437-407D-A8EE-F0AAD7539E65}"
+export const DATA_BAR_EXT = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"
+export const CF_EXT = "{78C0D931-6437-407D-A8EE-F0AAD7539E65}"
+export const X14_NS = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+export const XM_NS = "http://schemas.microsoft.com/office/excel/2006/main"
 
 function textOf(document: XmlDocument, node: number): string {
 	return node < 0 ? "" : document.textContent(node)
@@ -340,10 +342,13 @@ function rangesOf(text: string): SheetRange[] {
 // The conditional formats of a sheet from its conditionalFormatting sections and its extLst (markup as written,
 // any number of elements each), 2007 blocks before x14 ones. Malformed sections and rules of unknown types show
 // nothing.
-export function readConditionalFormats(sections: readonly string[], extLst: string | null, dxfs: readonly XlsxDxf[]): CfBlock[] {
+// The x14 conditionalFormatting blocks of an extLst's conditional formatting extension, and their rules by id.
+function x14Index(extDocument: XmlDocument | null): {
+	readonly blocks: { document: XmlDocument; node: number }[]
+	readonly extended: Map<string, { document: XmlDocument; node: number }>
+} {
 	const extended = new Map<string, { document: XmlDocument; node: number }>()
-	const x14Blocks: { document: XmlDocument; node: number }[] = []
-	const extDocument = extLst === null ? null : parseSections(extLst)
+	const blocks: { document: XmlDocument; node: number }[] = []
 
 	for (const extList of extDocument === null ? [] : childElements(extDocument, extDocument.documentElement())) {
 		if (extDocument === null || extDocument.localName(extList) !== "extLst") continue
@@ -356,7 +361,7 @@ export function readConditionalFormats(sections: readonly string[], extLst: stri
 			for (const block of list < 0 ? [] : childElements(extDocument, list)) {
 				if (extDocument.localName(block) !== "conditionalFormatting") continue
 
-				x14Blocks.push({ document: extDocument, node: block })
+				blocks.push({ document: extDocument, node: block })
 
 				for (const rule of childElements(extDocument, block)) {
 					const id = extDocument.attribute(rule, "id")
@@ -368,6 +373,96 @@ export function readConditionalFormats(sections: readonly string[], extLst: stri
 		}
 	}
 
+	return { blocks, extended }
+}
+
+// The x14 rule id a 2007 data bar's extLst names, upper-cased; null for none.
+function linkedId(document: XmlDocument, node: number): string | null {
+	const list = childByLocal(document, node, "extLst")
+
+	for (const ext of list < 0 ? [] : childElements(document, list)) {
+		if ((document.attribute(ext, "uri") ?? "").toUpperCase() !== DATA_BAR_EXT) continue
+
+		const id = textOf(document, childByLocal(document, ext, "id"))
+			.trim()
+			.toUpperCase()
+
+		if (id !== "") return id
+	}
+
+	return null
+}
+
+// A rule as written: its element, its block, and for a 2007 data bar the Excel 2010 half its extLst names.
+export interface CfRuleNode {
+	readonly document: XmlDocument
+	readonly block: number
+	readonly node: number
+	readonly x14: boolean
+	readonly linked: { readonly block: number; readonly node: number } | null
+}
+
+// Every rule of a sheet's conditional formatting (sections and extLst each parsed as one document), in the order
+// readConditionalFormats reads them: the 2007 blocks' rules, then the x14 rules no 2007 data bar names. Rules of
+// unknown types are included.
+export function cfRuleNodes(main: XmlDocument | null, ext: XmlDocument | null): CfRuleNode[] {
+	const { blocks, extended } = x14Index(ext)
+	const out: CfRuleNode[] = []
+	const used = new Set<string>()
+
+	for (const block of main === null ? [] : childElements(main, main.documentElement())) {
+		if (main === null || main.localName(block) !== "conditionalFormatting") continue
+
+		for (const node of childElements(main, block)) {
+			if (main.localName(node) !== "cfRule") continue
+
+			const id = linkedId(main, node)
+			const target = id === null ? undefined : extended.get(id)
+			const parent = target === undefined ? -1 : target.document.parent(target.node)
+
+			if (id !== null && target !== undefined) used.add(id)
+
+			out.push({
+				document: main,
+				block,
+				node,
+				x14: false,
+				linked: target === undefined ? null : { block: parent, node: target.node }
+			})
+		}
+	}
+
+	for (const { document, node: block } of blocks)
+		for (const node of childElements(document, block)) {
+			if (document.localName(node) !== "cfRule") continue
+
+			const id = document.attribute(node, "id")?.trim().toUpperCase()
+
+			if (id !== undefined && used.has(id)) continue
+
+			out.push({ document, block, node, x14: true, linked: null })
+		}
+
+	return out
+}
+
+// The rules cfRuleNodes found, read (null for an unknown type).
+export function readCfRules(nodes: readonly CfRuleNode[], ext: XmlDocument | null, dxfs: readonly XlsxDxf[]): (CfRule | null)[] {
+	const context: RuleContext = { dxfs, extended: x14Index(ext).extended, used: new Set() }
+
+	return nodes.map(entry => ruleOf(entry.document, entry.node, context, entry.x14))
+}
+
+// The ranges a rule's block applies to (an x14 block's in its xm:sqref), as written.
+export function cfBlockSqref(entry: Pick<CfRuleNode, "document" | "block" | "x14">): string {
+	return entry.x14
+		? textOf(entry.document, childByLocal(entry.document, entry.block, "sqref"))
+		: (entry.document.attribute(entry.block, "sqref") ?? "")
+}
+
+export function readConditionalFormats(sections: readonly string[], extLst: string | null, dxfs: readonly XlsxDxf[]): CfBlock[] {
+	const extDocument = extLst === null ? null : parseSections(extLst)
+	const { blocks: x14Blocks, extended } = x14Index(extDocument)
 	const context: RuleContext = { dxfs, extended, used: new Set() }
 	const blocks: CfBlock[] = []
 	let count = 0

@@ -33,6 +33,7 @@ import {
 import { Namespaces, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import { fillChild, readBlipFill, readEffects, readFill, readLine, type ReadContext } from "../read/drawing"
 import { SECTIONS_EXT } from "../read/sections"
+import { chartexDraws } from "../read/chartex"
 import { readSlidePart } from "../read/slide"
 import { G, partReader, type PartReader } from "../read/xml"
 import { sameModel } from "./emit/shape"
@@ -277,6 +278,13 @@ export class FinalPackage {
 		return this.changed.has(partKey(name))
 	}
 
+	// A part's length in the written package, or undefined when it holds none.
+	size(name: string): number | undefined {
+		const key = partKey(name)
+
+		return this.changed.get(key)?.length ?? (this.removed.has(key) ? undefined : this.base.entry(name)?.uncompressedSize)
+	}
+
 	async read(name: string): Promise<Uint8Array> {
 		const held = this.changed.get(partKey(name))
 
@@ -371,6 +379,13 @@ async function readWritten(
 	}
 
 	const relationships = await final.relationships(name)
+	// A chartex Choice reads back as the open read it: over its Fallback only where the chart draws.
+	const chartex = await chartexDraws(
+		relationships,
+		target => final.size(zipPart(target)),
+		async target => parseXml(await final.read(zipPart(target))),
+		DEFAULT_PRESENTATION_BUDGETS.xmlPartBytes
+	)
 	const refs = new Map<string, SlideRef>()
 	const parts = new Map<SlideRef, string>()
 	const refOf = (target: string): SlideRef => {
@@ -395,6 +410,7 @@ async function readWritten(
 		media: { contentType: () => undefined, size: () => undefined },
 		refOf,
 		themeOf: () => undefined,
+		...(chartex === undefined ? {} : { chartex }),
 		action: (reader, rels, target) =>
 			classifyHyperlink(reader, rels, target, name => (relationshipTo(rels, name) === "slide" ? refOf(name) : undefined))
 	})

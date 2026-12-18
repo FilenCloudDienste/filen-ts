@@ -60,12 +60,15 @@ export {
 	engineCellFormula,
 	engineFormula,
 	formulaTranslator,
+	referenceText,
+	renameNameInFormula,
 	renameSheetInFormula,
 	rewriteFormula,
 	sameSheet,
 	shiftFormula,
 	shiftSpan,
 	shownFormula,
+	singleReference,
 	storedFormula,
 	wellFormedFormula,
 	type FormulaRef,
@@ -118,6 +121,8 @@ export { parseTsv, pastedCells, pastedInputs, type GridClip, type PastedBlock } 
 export { MAX_HTML_COPY_CELLS } from "./clipboard/html"
 export type { FillMode, SeriesOptions, SeriesRequest } from "./fill/series"
 export type { SheetMoveCommand } from "./move/plan"
+export { splitText, type SheetDuplicateCount, type SheetSplitFormat, type SheetTextSplit } from "./data/tools"
+export { TABLE_STYLE_GROUPS, tableExpansion, type SheetTableLayout, type SheetTablesLayout } from "./tables"
 export { gridMove, isTypedCharacter, type GridBounds } from "./grid/navigation"
 export { newSheetName, type CellEntry } from "./grid/gridEdits"
 export { canEncodeWindows1252, csvCellView, parseCsvFile, serializeCsv, type CsvFormat } from "./csv/csvView"
@@ -187,6 +192,27 @@ export {
 } from "./filter/criteria"
 export { FilterButton, type SheetFilterItem, type SheetFilterLayout, type SheetFilterRange, type SheetFilterValues } from "./filter/types"
 export { CfBarFlag, ICON_SETS, iconCount, iconSetIndex, type IconSetName } from "./cf/layers"
+export {
+	CF_CELL_OPERATORS,
+	CF_ICON_SETS,
+	CF_TEXT_OPERATORS,
+	CF_TIME_PERIODS,
+	CF_NO_FORMAT,
+	cfAppliesTo,
+	parseCfAppliesTo,
+	type SheetCfCellOperator,
+	type SheetCfFormat,
+	type SheetCfIconSet,
+	type SheetCfRuleChange,
+	type SheetCfRuleEntry,
+	type SheetCfRuleKind,
+	type SheetCfRuleSpec,
+	type SheetCfTextOperator,
+	type SheetCfThreshold,
+	type SheetCfThresholdKind,
+	type SheetCfTimePeriod
+} from "./cf/edit"
+export type { CfType } from "./cf/rules"
 // The workbook-only CF and DV features register through commands.ts: their modules reach the workbook model, which a
 // text document never loads.
 export type { SheetValidationAlert, SheetValidationLayout, SheetValidationRule } from "./dv/xlsx"
@@ -196,6 +222,25 @@ export type { DvListItem } from "./dv/validate"
 // and a sheet's name as a reference writes it.
 export { MAX_VALIDATION_ERROR, MAX_VALIDATION_LIST, MAX_VALIDATION_PROMPT, MAX_VALIDATION_TITLE } from "../xlsx/edit/dv"
 export { quotedSheetName } from "../xlsx/edit/filter"
+export type { SheetDefinedName, SheetNameKey } from "../xlsx/edit/names"
+export {
+	BUILT_IN_NAME_PREFIX,
+	MAX_DEFINED_NAME,
+	definedNameProblem,
+	nameFromLabel,
+	sameDefinedName,
+	shownDefinedName,
+	type DefinedNameProblem
+} from "./definedNames"
+export { PIVOT_FUNCTIONS, type PivotFunction } from "./pivot/compute"
+export {
+	PIVOT_LIST_ITEMS,
+	type SheetPivotArea,
+	type SheetPivotField,
+	type SheetPivotInfo,
+	type SheetPivotItem,
+	type SheetPivotLayout
+} from "../xlsx/pivot/protocol"
 export {
 	acceptSuggestion,
 	argumentAt,

@@ -277,7 +277,11 @@ describe("render styles", () => {
 				top: 0.5,
 				bottom: 0.5,
 				stops: [{ position: 0.5, color: { argb: 0xff336699 } }]
-			}
+			},
+			{ kind: "pattern", pattern: "lightUp", fg: { indexed: 64 }, bg: { indexed: 64 } },
+			{ kind: "pattern", pattern: "lightUp", fg: { indexed: 10 }, bg: { indexed: 65 } },
+			{ kind: "pattern", pattern: "lightUp", fg: { indexed: 10 }, bg: { argb: 0xff00ff00, indexed: 64 } },
+			{ kind: "pattern", pattern: "lightUp", fg: { indexed: 10 }, bg: { theme: 4, indexed: 64 } }
 		]
 		const styles = new SheetStyles(source({ fills, cellXfs: fills.map((_, fillId) => xf({ fillId })) }), THEME)
 
@@ -288,6 +292,14 @@ describe("render styles", () => {
 		expect(styles.renderStyle(4).pattern).toEqual({ type: "lightGrid", color: 0, background: 0xffffff })
 		expect(styles.renderStyle(5).fill).toBe(0x808080)
 		expect(styles.renderStyle(6).fill).toBe(0x336699)
+		// A pattern's background at indexed 64 is automatic: the system background, as at 65.
+		expect(styles.renderStyle(7).pattern).toEqual({ type: "lightUp", color: 0, background: 0xffffff })
+		expect(styles.renderStyle(8).pattern).toEqual({ type: "lightUp", color: 0xff0000, background: 0xffffff })
+		// An rgb or theme colour beside indexed 64 takes precedence, as the Fill tab reads it.
+		expect(styles.renderStyle(9).pattern).toEqual({ type: "lightUp", color: 0xff0000, background: 0x00ff00 })
+		expect(styles.fill(9).background).toBe(0x00ff00)
+		expect(styles.renderStyle(10).pattern).toEqual({ type: "lightUp", color: 0xff0000, background: 0x4472c4 })
+		expect(styles.fill(10).background).toEqual({ theme: 4 })
 	})
 
 	it("are cached per style id and read a missing id as the first", () => {

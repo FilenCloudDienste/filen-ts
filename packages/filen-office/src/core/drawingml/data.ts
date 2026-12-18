@@ -1,4 +1,4 @@
-import type { DrawingClip, DrawingImage, DrawingText, Paint, Shadow, Stroke } from "./displayList"
+import type { DrawingClip, DrawingImage, DrawingText, ElementEffects, Paint, Shadow, Stroke } from "./displayList"
 
 // A drawing's display list as data (DrawingList.compact() without its interning maps).
 export interface DrawingData {
@@ -18,6 +18,10 @@ export interface DrawingData {
 	readonly clips?: readonly DrawingClip[]
 	// Per item: its clip, or -1; absent when no item is clipped.
 	readonly itemClips?: Int32Array
+	// The effects of elements nested in the drawing, and per item the innermost it is drawn in, or -1; absent when no
+	// item is.
+	readonly elementEffects?: readonly ElementEffects[]
+	readonly itemEffects?: Int32Array
 	// Per text: the font family list the engine resolved for it (an internal alias and a generic family),
 	// or "" for none.
 	readonly textFonts?: readonly string[]

@@ -5,6 +5,10 @@ export {
 	EMPTY_RUN,
 	EMPTY_SECTION,
 	EMPTY_TABLE,
+	MAX_TAB_POSITION,
+	TAB_ALIGNMENTS,
+	TAB_LEADERS,
+	TAB_LEADER_VALUES,
 	parseBorder,
 	parseColor,
 	parseParagraphProps,
@@ -15,7 +19,9 @@ export {
 	parseTableProps,
 	parseTableRowProps,
 	parseWidth,
-	propertyChangeNode
+	propertyChangeNode,
+	tabKind,
+	writtenTabAlignment
 } from "./parse"
 export { PropsReader, clampInt32, normalizeHexColor, parseUniversalMeasure } from "./reader"
 export { PropsStore } from "./store"

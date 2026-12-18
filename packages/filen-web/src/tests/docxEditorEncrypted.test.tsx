@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { memorySink, writeZip } from "@filen/office/core/opc"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
 import { heldSource, type DocxUnlockedDocument } from "@filen/office/dom/docx"
 import type { DocxEditingHost, DocxSealer } from "@filen/office/dom/docx/editing"
@@ -413,18 +414,46 @@ describe("takeProtectedDocument", () => {
 })
 
 describe("assertSealedUpload", () => {
-	it("lets only a compound file leave a password-protected document's save", () => {
-		expect(() => {
-			assertSealedUpload(BYTES, true)
-		}).toThrow(DocxPlaintextUploadError)
-		expect(() => {
-			assertSealedUpload(new Uint8Array(0), true)
-		}).toThrow(DocxPlaintextUploadError)
-		expect(() => {
-			assertSealedUpload(CFB, true)
-		}).not.toThrow()
-		expect(() => {
-			assertSealedUpload(BYTES, false)
-		}).not.toThrow()
+	it("lets only a compound file leave a password-protected document's save", async () => {
+		await expect(assertSealedUpload(BYTES, "office")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(new Uint8Array(0), "office")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(CFB, "office")).resolves.toBeUndefined()
+		await expect(assertSealedUpload(BYTES, undefined)).resolves.toBeUndefined()
+	})
+
+	it("lets only an OpenDocument package with every stream encrypted leave a password-encrypted ODT's save", async () => {
+		const odt = (name: string): Uint8Array =>
+			new Uint8Array(readFileSync(join(process.cwd(), `../filen-office/src/tests/fixtures/odt/encrypted-${name}.odt`)))
+		const plain = async (): Promise<Uint8Array> => {
+			const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
+			const sink = memorySink()
+
+			await writeZip(
+				{
+					items: [
+						{ kind: "data", name: "mimetype", bytes: encode("application/vnd.oasis.opendocument.text"), compress: false },
+						{ kind: "data", name: "content.xml", bytes: encode("<office:document-content/>"), compress: true },
+						{
+							kind: "data",
+							name: "META-INF/manifest.xml",
+							bytes: encode(
+								'<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>'
+							),
+							compress: true
+						}
+					]
+				},
+				null,
+				sink
+			)
+
+			return sink.bytes()
+		}
+
+		await expect(assertSealedUpload(odt("aes-gcm"), "odf")).resolves.toBeUndefined()
+		await expect(assertSealedUpload(odt("aes-cbc"), "odf")).resolves.toBeUndefined()
+		await expect(assertSealedUpload(await plain(), "odf")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(BYTES, "odf")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(CFB, "odf")).rejects.toThrow(DocxPlaintextUploadError)
 	})
 })

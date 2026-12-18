@@ -170,21 +170,26 @@ export const homeGroups: PresentationGroups = context => {
 						)
 					}
 				]),
-		{
-			id: "slides",
-			label: context.t("previewPptxRibbonSlides", { ns: "preview" }),
-			icon: PanelTopIcon,
-			width: NEW_SLIDE + 2 * MENU + 4 * BUTTON,
-			priority: 6,
-			content: (
-				<>
-					<NewSlideControl />
-					<LayoutMenu />
-					<SectionMenu />
-					<SlideButtons />
-				</>
-			)
-		}
+		// The slide commands; the Slide Master view's layout commands are its own tab's.
+		...(context.masterView === true
+			? []
+			: [
+					{
+						id: "slides",
+						label: context.t("previewPptxRibbonSlides", { ns: "preview" }),
+						icon: PanelTopIcon,
+						width: NEW_SLIDE + 2 * MENU + 4 * BUTTON,
+						priority: 6,
+						content: (
+							<>
+								<NewSlideControl />
+								<LayoutMenu />
+								<SectionMenu />
+								<SlideButtons />
+							</>
+						)
+					}
+				])
 	]
 }
 

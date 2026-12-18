@@ -231,4 +231,27 @@ describe("PDF export pictures", () => {
 		expect(text).toMatch(/\/Subtype \/Image[^>]*\/Height 157\b/)
 		expect(text).not.toMatch(/\/Width 1200\b/)
 	})
+
+	it("reports a drawing whose shadow or effects the PDF leaves out", async () => {
+		const glow = '<a:effectLst><a:glow rad="63500"><a:srgbClr val="FF0000"/></a:glow></a:effectLst></pic:spPr>'
+		const bytes = buildDocx({
+			body: picture(1, "rIdA").replace("</pic:spPr>", glow) + picture(2, "rIdA"),
+			relationships: [{ id: "rIdA", type: "image", target: "media/image1.png" }],
+			parts: [{ name: FIRST, data: image(200) }]
+		})
+		const engine = new DocxEngine(bytesSource(bytes), services(), () => undefined, { retain: true, view: "final" })
+
+		await engine.run()
+
+		const live = engine.pdfSource()
+
+		if (live === undefined) throw new Error("not laid out")
+
+		const snapshot = await docxPdfSnapshot(live, { title: "Effects" })
+		const result = await writeDocxPdf(snapshot, { assets: pdfAssets, deterministic: true })
+
+		engine.close()
+
+		expect(result.report.refused.get("effects")).toBe(1)
+	})
 })

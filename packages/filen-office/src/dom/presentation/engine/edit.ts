@@ -1,5 +1,6 @@
 import { prepareOdpPictureOp } from "../../../core/odp/write/emit/picture"
 import { prepareChartOp, type ChartPartSource } from "../../../core/presentation/edit/apply/chart"
+import { gluedIds } from "../../../core/presentation/edit/apply/connectors"
 import { clearDormantNotes, dormantNotesOfBody, dormantNotesOfOrigin, setDormantNotes } from "./dormantNotes"
 import { notesTarget } from "../../../core/presentation/notes"
 import { carriedPart, issuedPartNames, releasedMediaBytes } from "../../../core/pptx/write/parts"
@@ -13,9 +14,9 @@ import { odpWriteSource } from "../../../core/odp/write/source"
 import { encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../core/xml/index"
 import { crc32, parseRelationships, partKey, relationshipsPartName, Relationships } from "../../../core/opc/index"
 import type { PptxParts } from "../../../core/pptx/package"
-import { readLine } from "../../../core/pptx/read/drawing"
+import { heldEffects, readLine, type ReadContext } from "../../../core/pptx/read/drawing"
 import { readSlidePart } from "../../../core/pptx/read/slide"
-import { G, P_MAIN, partReader } from "../../../core/pptx/read/xml"
+import { G, P_MAIN, partReader, type PartReader } from "../../../core/pptx/read/xml"
 import { sourcePictureFill } from "../../../core/pptx/write/emit/picture"
 import { DeckTally } from "../../../core/presentation/budget"
 import { renumberedSlides } from "../../../core/presentation/slideNumbers"
@@ -36,7 +37,13 @@ import {
 	diagramPicturePartsOf,
 	type SmartArtSourceReading
 } from "../../../core/presentation/edit/apply/smartart"
-import { overlayNode, rebindEpoch, type SlideSourceReading } from "../../../core/presentation/edit/apply/slide"
+import {
+	footerAlike,
+	footerCandidates,
+	overlayNode,
+	rebindEpoch,
+	type SlideSourceReading
+} from "../../../core/presentation/edit/apply/slide"
 import {
 	designInfo,
 	designLayouts,
@@ -60,6 +67,7 @@ import {
 import {
 	jumpsTo,
 	OWNED_KINDS,
+	partRemoval,
 	planDelete,
 	type PartOf,
 	type PartReference,
@@ -304,6 +312,11 @@ function withAncestorDeclarations(document: XmlDocument, node: number): Uint8Arr
 
 // Every branch of the outermost mc:AlternateContent holding a pptx source element, with the declarations its ancestors
 // make; undefined outside one (or when the source is not at hand).
+// A read of an effect list or a line, which hold no picture, so it names none of the part's relationships.
+function effectsContext(reader: PartReader, part: string, epoch: number): ReadContext {
+	return { reader, part, epoch, relationships: new Relationships([]), tally: new DeckTally(), action: () => undefined }
+}
+
 function alternateSource(session: EngineSession, raw: ReadonlyMap<string, RawDocument>, src: SourceRef): Uint8Array | undefined {
 	if (src.format !== "pptx") return undefined
 
@@ -817,6 +830,33 @@ function contextFor(
 		return shape === undefined ? refused("malformed", "held shape markup") : shape
 	}
 
+	// Every part a held one relates to is held or still in the package (a shared part too large to hold is gone once
+	// the delete was saved): the part comes back whole or not at all. Each held part's references, by its name.
+	const heldReferences = (held: readonly RawPart[]): Map<string, PartReference[]> | Refused => {
+		const names = new Set(held.map(part => partKey(part.name)))
+		const references = new Map<string, PartReference[]>()
+
+		for (const part of held) {
+			const list = part.rels === undefined ? [] : referencesOf(parseRelationships(part.rels, part.name.slice(1)))
+
+			references.set(part.name, list)
+
+			for (const reference of list) {
+				if (
+					RESTORE_UNCHECKED.has(reference.kind) ||
+					names.has(partKey(reference.part)) ||
+					parts.opc.has(reference.part) ||
+					part.absent?.includes(reference.part) === true
+				)
+					continue
+
+				return refused("stale", `${reference.part} of the deleted part is no longer held`)
+			}
+		}
+
+		return references
+	}
+
 	const reading: SlideSourceReading & PictureReading & SmartArtSourceReading & DesignReading & ComparingReading = {
 		sourceBytes: src => sourceBytes(session, state.raw, src),
 		keptSource: shape => (shape.src === undefined ? undefined : alternateSource(session, state.raw, shape.src)),
@@ -845,6 +885,42 @@ function contextFor(
 			}
 
 			return ln < 0 ? undefined : readLine(context, ln)
+		},
+		sourceEffects: src => {
+			const document = state.raw.get(src.part)?.document ?? (src.epoch === parts.epoch ? parts.document(src.part) : undefined)
+
+			if (document === undefined || src.node <= 0 || src.node >= document.count) return refused("notFound", src.part)
+
+			const reader = partReader(document)
+
+			return heldEffects(effectsContext(reader, src.part, src.epoch), reader.child(src.node, G.P, "spPr"))
+		},
+		styleEffects: (theme, idx) => {
+			const document = parts.document(theme)
+
+			if (document === undefined) return refused("notFound", theme)
+
+			const reader = partReader(document)
+			const scheme = reader.child(reader.child(document.documentElement(), G.A, "themeElements"), G.A, "fmtScheme")
+			// The idx-th entry, as the renderer takes a style reference.
+			let style = reader.first(reader.child(scheme, G.A, "effectStyleLst"))
+
+			for (let k = 1; k < idx && style >= 0; k++) style = reader.next(style)
+
+			return style < 0 ? undefined : heldEffects(effectsContext(reader, theme, parts.epoch), style)
+		},
+		styleLine: (theme, idx) => {
+			const document = parts.document(theme)
+
+			if (document === undefined) return refused("notFound", theme)
+
+			const reader = partReader(document)
+			const scheme = reader.child(reader.child(document.documentElement(), G.A, "themeElements"), G.A, "fmtScheme")
+			let ln = reader.first(reader.child(scheme, G.A, "lnStyleLst"))
+
+			for (let k = 1; k < idx && ln >= 0; k++) ln = reader.next(ln)
+
+			return ln < 0 ? undefined : readLine(effectsContext(reader, theme, parts.epoch), ln)
 		},
 		readShape: (slide, raw) => readShapeMarkup(slide, raw, true),
 		// Read under a "raw:" name as readShape reads, then let go: the comparison drops the shape.
@@ -955,28 +1031,9 @@ function contextFor(
 
 			if (slidePart === undefined) return refused("malformed", "a restore without its slide part")
 
-			// Every part a held one relates to is held or still in the package (a shared part too large to hold is
-			// gone once the delete was saved): the slide comes back whole or not at all.
-			const names = new Set(held.map(part => partKey(part.name)))
-			const references = new Map<string, PartReference[]>()
+			const references = heldReferences(held)
 
-			for (const part of held) {
-				const list = part.rels === undefined ? [] : referencesOf(parseRelationships(part.rels, part.name.slice(1)))
-
-				references.set(part.name, list)
-
-				for (const reference of list) {
-					if (
-						RESTORE_UNCHECKED.has(reference.kind) ||
-						names.has(partKey(reference.part)) ||
-						parts.opc.has(reference.part) ||
-						part.absent?.includes(reference.part) === true
-					)
-						continue
-
-					return refused("stale", `${reference.part} of the deleted slide is no longer held`)
-				}
-			}
+			if (isRefused(references)) return references
 
 			const slide = readHeld(slidePart, ref, freePartName(state, deck, parts, slidePart.name, "slide"), held)
 
@@ -994,6 +1051,17 @@ function contextFor(
 			slide.notes = notes.ref
 
 			return [slide, notes]
+		},
+		readLayout(ref, held) {
+			const layoutPart = held[0]
+
+			if (layoutPart === undefined) return refused("malformed", "a restore without its layout part")
+
+			const references = heldReferences(held)
+
+			if (isRefused(references)) return references
+
+			return readHeld(layoutPart, ref, freePartName(state, deck, parts, layoutPart.name, "slideLayout"), held)
 		},
 		newPart: kind => newPartName(state, deck, parts, kind),
 		partFree: (name, ref) => {
@@ -1281,8 +1349,40 @@ async function prepare(
 	if (op.family === "design" && (op.kind !== "setBackground" || op.slides === "all")) for (const ref of deck.slides) slides.add(ref)
 
 	if (op.family === "slide") {
-		if (op.kind === "delete" || op.kind === "hide" || op.kind === "move") for (const ref of op.slides) slides.add(ref)
+		if (op.kind === "delete" || op.kind === "hide" || op.kind === "move" || op.kind === "setHeaderFooter")
+			for (const ref of op.slides) slides.add(ref)
 		if (op.kind === "duplicate" || op.kind === "setLayout" || op.kind === "reset") slides.add(op.slide)
+	}
+
+	// Header and Footer puts each slide's placeholders at its layout's: the layouts read first.
+	if (op.family === "slide" && op.kind === "setHeaderFooter")
+		for (const ref of op.slides) {
+			const layout = (await parse(ref))?.parent
+
+			if (layout !== undefined && !deck.nodes.has(layout) && deck.layouts.includes(layout)) await parts.slide(layout, slicing)
+		}
+
+	// A new slide shows the footers of the nearest slide on a layout alike (apply/slide.ts footerSource), else of the
+	// slide it follows: the candidates and their layouts read in footerSource's order, up to the first one alike.
+	if (op.family === "slide" && op.kind === "add") {
+		const readLayout = async (ref: SlideRef | undefined): Promise<void> => {
+			if (ref !== undefined && !deck.nodes.has(ref) && deck.layouts.includes(ref)) await parts.slide(ref, slicing)
+		}
+
+		await readLayout(op.layout)
+
+		const layout = deck.nodes.get(op.layout)
+		const at = Math.max(0, Math.min(op.at, deck.slides.length))
+
+		// A layout the deck does not have refuses the add: nothing to read for it.
+		if (layout?.kind === "layout")
+			for (const index of footerCandidates(deck.slides.length, at)) {
+				const ref = deck.slides[index] as SlideRef
+
+				await readLayout((await parse(ref))?.parent)
+
+				if (footerAlike(deck, ref, layout)) break
+			}
 	}
 
 	// Slides of another deck take a layout of the master of the slide they follow: it and the layouts read first.
@@ -1358,6 +1458,45 @@ async function prepare(
 
 	// A chart op's chart part, its embedded workbook, a new workbook's cells, an inserted chart's workbook.
 	await prepareChartOp(deck, op, chartPartSource(session, parts), slicing)
+
+	// A layout's delete judges every slide (none may follow it) and holds the layout's parts; its restore compares them.
+	if (op.family === "slide" && (op.kind === "deleteLayout" || op.kind === "restoreLayout")) {
+		const readHeld = async (part: string): Promise<void> => {
+			await readBytes(state, parts, part)
+			await readBytes(state, parts, relationshipsPartName(part))
+		}
+
+		if (op.kind === "restoreLayout") {
+			for (const part of op.parts) if (parts.opc.has(part.name)) await readHeld(part.name)
+
+			return
+		}
+
+		for (const ref of deck.slides) await parse(ref)
+
+		await loadFacts(state, parts, slicing)
+
+		const layout = deck.nodes.get(op.layout)
+		const name = layout === undefined ? undefined : basePart(parts, layout)
+
+		if (name === undefined) return
+
+		const facts = factsOf(state)
+		const own = new Set([name, ...ownedParts(facts, name)])
+
+		for (const part of own) await readHeld(part)
+
+		// The parts only the layout or its owned parts refer to (its picture, a diagram's picture) go with it on the next save: held within the same
+		// budget as a slide delete's, so an undo after that save puts them back.
+		const shared = [...partRemoval(name, facts)].filter(part => !own.has(part) && parts.opc.has(part))
+		let size = 0
+
+		for (const part of shared) size += parts.opc.entry(part)?.uncompressedSize ?? 0
+
+		if (size <= state.history.limits.maxBytes / SHARED_SHARE) for (const part of shared) await readHeld(part)
+
+		return
+	}
 
 	if (op.family !== "slide" || !(op.kind === "delete" || op.kind === "restore" || op.kind === "duplicate")) return
 
@@ -1459,13 +1598,48 @@ function predictedTouches(deck: Deck, op: DeckOp): Touch[] {
 				out.push({ kind: "shape", slide: fits.slide, shape: group.id, dirt: { kind: "xfrm" } })
 	}
 
+	// A move (an autofit's growth included) re-routes the connectors glued to what it moves (their boxes, their groups'
+	// fitted to them); a delete unglues the ends that were on what it deletes (their nodes).
+	{
+		const moves =
+			op.family === "shape"
+				? op.kind === "setXfrm"
+					? op.target.slide
+					: (op.kind === "setXfrms" && op.exact !== true) ||
+						  op.kind === "align" ||
+						  op.kind === "distribute" ||
+						  op.kind === "delete"
+						? op.slide
+						: undefined
+				: op.family === "text" && op.kind === "setAutofitResult" && op.height !== undefined
+					? op.target.slide
+					: undefined
+		const shapes = moves === undefined ? undefined : deck.nodes.get(moves)?.shapes
+		const dirt = op.family === "shape" && op.kind === "delete" ? ({ kind: "node" } as const) : ({ kind: "xfrm" } as const)
+
+		if (moves !== undefined && shapes !== undefined)
+			for (const id of gluedIds(shapes)) out.push({ kind: "shape", slide: moves, shape: id, dirt })
+	}
+
 	// A content op on a shape backed by source is undone by replacing the shape (its node).
 	if (
 		op.family === "shape" &&
-		(op.kind === "setProps" || op.kind === "patchLine" || op.kind === "setStyle" || op.kind === "setAlt" || op.kind === "setAction")
+		(op.kind === "setProps" ||
+			op.kind === "patchLine" ||
+			op.kind === "patchEffects" ||
+			op.kind === "setStyle" ||
+			op.kind === "setAlt" ||
+			op.kind === "setAction")
 	) {
 		out.push({ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "node" } })
 	}
+
+	// Header and Footer changes or takes off the footer placeholders the slides have.
+	if (op.family === "slide" && op.kind === "setHeaderFooter")
+		for (const ref of op.slides)
+			for (const shape of deck.nodes.get(ref)?.shapes ?? [])
+				if (shape.ph?.type === "dt" || shape.ph?.type === "ftr" || shape.ph?.type === "sldNum")
+					out.push({ kind: "shape", slide: ref, shape: shape.id, dirt: { kind: "node" } })
 
 	if (op.family === "slide" && op.kind === "delete") {
 		for (const ref of op.slides) {
@@ -1637,19 +1811,25 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 	// What the history's ops and fingerprints name stays parsed for the session.
 	pinSlides(session, slidesOf(touches))
 
-	// The slide list (its order, and each slide's hidden flag) and the sections, re-sent when an op changed them.
+	// The slide list (its order, and each slide's hidden flag) and the sections, re-sent when an op changed them. A
+	// layout's or master's attributes (a rename) are no slide's: the few layouts and masters are looked up, not the slides.
 	const listChanged = touches.some(
 		touch =>
 			(touch.kind === "presentation" && (touch.what === "slideList" || touch.what === "sections")) ||
-			(touch.kind === "slide" && touch.dirt.kind === "slidePart" && touch.dirt.part === "attributes")
+			(touch.kind === "slide" &&
+				touch.dirt.kind === "slidePart" &&
+				touch.dirt.part === "attributes" &&
+				!deck.layouts.includes(touch.slide) &&
+				!deck.masters.includes(touch.slide))
 	)
 	const showChanged = touches.some(touch => touch.kind === "presentation" && touch.what === "show")
 	// A design op: the slide size, or masters and layouts added or dropped (node touches on nodes no slide list holds).
+	// A layout or master renamed, added or removed (the Slide Master view's commands) is one too.
 	const designChanged = touches.some(
 		touch =>
-			(touch.kind === "presentation" && touch.what === "size") ||
+			(touch.kind === "presentation" && (touch.what === "size" || touch.what === "layoutList")) ||
 			(touch.kind === "slide" &&
-				touch.dirt.kind === "node" &&
+				(touch.dirt.kind === "node" || (touch.dirt.kind === "slidePart" && touch.dirt.part === "attributes")) &&
 				(deck.masters.includes(touch.slide) || deck.layouts.includes(touch.slide) || !deck.nodes.has(touch.slide)))
 	)
 
@@ -1687,19 +1867,40 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 	})
 }
 
-// The listed slides a step changed: the ones it touched, and those a list change renumbered (a slide-number field
-// shows its place without the step touching it).
+// The slides a step changed: the ones it touched, those a list change renumbered (a slide-number field shows its place
+// without the step touching it), and the layouts and masters it touched with every slide drawn on them (a slide not
+// parsed now may be, its thumbnail stale). Removed refs are left out.
 function changedSlides(deck: Deck, touches: readonly Touch[], list: readonly SlideRef[]): SlideRef[] {
 	const touched = slidesOf(touches)
+	const levels = new Set<SlideRef>()
 
-	if (list === deck.slides) return [...touched].filter(ref => deck.slides.includes(ref))
+	for (const ref of touched) if (deck.layouts.includes(ref) || deck.masters.includes(ref)) levels.add(ref)
 
-	// The renumbered refs come from the list itself; a touched ref is checked against it once.
-	const listed = new Set(deck.slides)
-	const out = new Set<SlideRef>()
+	const inherits = (ref: SlideRef): boolean => {
+		const node = deck.nodes.get(ref)
 
-	for (const ref of touched) if (listed.has(ref)) out.add(ref)
-	for (const ref of renumberedSlides(deck, list)) out.add(ref)
+		if (node === undefined) return true
+
+		for (let parent = node.parent; parent !== undefined; parent = deck.nodes.get(parent)?.parent) if (levels.has(parent)) return true
+
+		return false
+	}
+	const out = new Set<SlideRef>(levels)
+
+	if (list === deck.slides) {
+		for (const ref of touched) if (deck.slides.includes(ref)) out.add(ref)
+	} else {
+		// The renumbered refs come from the list itself; a touched ref is checked against it once.
+		const listed = new Set(deck.slides)
+
+		for (const ref of touched) if (listed.has(ref)) out.add(ref)
+		for (const ref of renumberedSlides(deck, list)) out.add(ref)
+	}
+
+	if (levels.size > 0) {
+		for (const ref of deck.layouts) if (inherits(ref)) out.add(ref)
+		for (const ref of deck.slides) if (inherits(ref)) out.add(ref)
+	}
 
 	return [...out]
 }

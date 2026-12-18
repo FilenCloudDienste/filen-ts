@@ -1,7 +1,7 @@
 import { appendAll, spliceAll } from "../../arrays"
 import { partKey } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
-import type { SheetId, SheetRefusal } from "../../sheet/protocol"
+import type { SheetId, SheetRange, SheetRefusal } from "../../sheet/protocol"
 import { sameSheet } from "../../sheet/refs/formulaRefs"
 import {
 	CellKind,
@@ -24,10 +24,9 @@ import { SheetFormulas, sharedStringCells, type FormulaChange } from "./cells"
 import { FormulaShift, hasUnqualifiedArea, type FormulaOp } from "./formulas"
 import { childElements, descendants, editMarkup, shiftFormulaAttribute, type RefJob } from "./markup"
 import {
-	checkPivotSource,
-	checkPivotTable,
 	pivotSource,
 	renamePivotSource,
+	renamePivotSourceName,
 	rewriteChart,
 	rewriteComments,
 	rewriteConnections,
@@ -37,10 +36,18 @@ import {
 	rewriteThreadedComments,
 	rewriteVml,
 	rewriteVolatileDependencies,
+	setPivotSourceRef,
+	shiftPivotSource,
+	shiftPivotTable,
 	slicerSource,
-	type PivotSource
+	chartPivotSource,
+	unescapeMarkup,
+	type PivotSource,
+	type PivotTableShift
 } from "./parts"
-import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection, sectionKnown } from "./sections"
+import { pivotsMoved, pivotsRemoved, type PivotMove, type PivotRemoved } from "../pivot/moves"
+import { withoutCache } from "../pivot/parts"
+import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection, sectionKnown, viewsNamePivot } from "./sections"
 import { formatRef, parseRef } from "./sqref"
 import { liveRelationships, refState, type RefState } from "./state"
 import { readTable, rewriteTable, shiftTable, tableEdit, withoutTableParts, type TableInfo, type TableShift } from "./tables"
@@ -58,6 +65,9 @@ export type RefEdit =
 	| { readonly kind: "renameSheet"; readonly sheet: SheetId; readonly name: string }
 	// `to`: the sheet's position in the order after the move.
 	| { readonly kind: "moveSheet"; readonly sheet: SheetId; readonly to: number }
+	// A defined name renamed from `from` to `to`: `scope` is the sheet a local name belongs to (null: a workbook
+	// name); `sheet` is any of the workbook's sheets (the scope's for a local name).
+	| { readonly kind: "renameName"; readonly sheet: SheetId; readonly scope: SheetId | null; readonly from: string; readonly to: string }
 
 export interface RefPlan {
 	readonly edit: RefEdit
@@ -341,6 +351,19 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 			op = { kind: "moveSheet", order: after }
 			break
 		}
+		case "renameName": {
+			const upper = edit.from.toUpperCase()
+			const scope = edit.scope === null ? null : (workbook.sheet(edit.scope)?.name ?? refuse("structureLocked", "sheet"))
+			const hiding =
+				edit.scope === null
+					? workbook.definedNames.flatMap(name =>
+							name.sheet !== null && name.name.toUpperCase() === upper ? [workbook.sheet(name.sheet)?.name ?? ""] : []
+						)
+					: []
+
+			op = { kind: "renameName", target: edit.from, name: edit.to, scope, hiding }
+			break
+		}
 	}
 
 	// Every sheet's formulas can name the edited sheet: all are read.
@@ -448,11 +471,28 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 	const formulas = new FormulaShift(op, tableEdits, () => touch("structuredReferences"))
 	const deletedSheet = edit.kind === "deleteSheet" ? target : null
 
-	// Pivot caches, slicers and timelines: locked sources.
-	const pivotSources: { part: OwnedPart; source: PivotSource }[] = []
+	// Pivot tables on the edited sheet: moved whole, or gone with every row (column) of them; the caches only they
+	// read go with them.
+	const pivotShifts = new Map<string, PivotTableShift>()
+
+	if (shift !== null)
+		for (const part of parts) {
+			if (part.kind !== "pivotTable" || part.owner?.id !== edit.sheet) continue
+
+			const bytes = await state.partBytes(part.name)
+			const moved = bytes === null ? null : shiftPivotTable(bytes, shift, part.name, touch)
+
+			if (moved !== null) pivotShifts.set(partKey(part.name), moved)
+		}
+
+	const pivotRemoval = await planPivotRemoval(workbook, target, parts, pivotShifts, touch)
+
+	// Pivot caches (sources moved with the edit), slicers and timelines.
+	const pivotSources: { part: OwnedPart; source: PivotSource; moved: SheetRange | null }[] = []
 
 	for (const part of parts) {
 		if (part.kind !== "pivotCache" && part.kind !== "slicerCache" && part.kind !== "timelineCache") continue
+		if (pivotRemoval?.caches.has(partKey(part.name)) === true) continue
 
 		const bytes = await state.partBytes(part.name)
 
@@ -463,13 +503,12 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 
 			if (source === null) continue
 
-			pivotSources.push({ part, source })
-
 			if (source.name !== null && tableEdits.get(source.name.toUpperCase())?.deleted === true)
 				refuse("pivot", "pivotSources: table deleted")
 			if (deletedSheet !== null && source.sheet !== null && sameSheet(source.sheet, deletedSheet.name))
 				refuse("pivot", "pivotSources: sheet deleted")
-			if (shift !== null) checkPivotSource(source, target.name, shift, touch)
+
+			pivotSources.push({ part, source, moved: shift === null ? null : shiftPivotSource(source, target.name, shift, touch) })
 
 			continue
 		}
@@ -503,7 +542,10 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		if (model === null || entry === deletedSheet) continue
 
 		const own = shift !== null && entry.id === edit.sheet ? shift : null
-		const job: RefJob = { own: entry.name, shift: own, formulas, touch }
+		const job: RefJob =
+			own !== null && pivotRemoval !== null
+				? { own: entry.name, shift: own, formulas, removedPivots: pivotRemoval.relationships, touch }
+				: { own: entry.name, shift: own, formulas, touch }
 
 		planSheet(workbook, entry, model, job, steps, formulaCells, touch)
 	}
@@ -523,6 +565,8 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 	// --- Parts ---
 
 	const removedTables: TableInfo[] = []
+	const pivotsBefore: PivotMove[] = []
+	const pivotsAfter: PivotMove[] = []
 
 	for (const part of parts) {
 		const ownerName = part.owner?.name ?? null
@@ -561,23 +605,45 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 			case "singleCells":
 				if (onTarget) rewrite = bytes => rewriteSingleCells(bytes, job, part.name)
 				break
-			case "pivotTable":
-				if (onTarget && shift !== null) {
-					const bytes = await state.partBytes(part.name)
+			case "pivotTable": {
+				const moved = onTarget ? pivotShifts.get(partKey(part.name)) : undefined
 
-					if (bytes !== null) checkPivotTable(bytes, shift, part.name, touch)
+				if (moved?.kind === "moved") {
+					pivotsBefore.push(moved.before)
+					pivotsAfter.push(moved.after)
+					rewrite = () => moved.bytes
 				}
 				break
-			case "pivotCache":
-				if (edit.kind === "renameSheet") {
-					const source = pivotSources.find(candidate => candidate.part === part)?.source
+			}
+			case "pivotCache": {
+				const found = pivotSources.find(candidate => candidate.part === part)
+				const moved = found?.moved ?? null
 
-					if (source?.sheet !== null && source?.sheet !== undefined && sameSheet(source.sheet, target.name)) {
-						touch("pivotSources")
-						rewrite = bytes => renamePivotSource(bytes, target.name, edit.name, part.name)
-					}
+				if (moved !== null) rewrite = bytes => setPivotSourceRef(bytes, moved, part.name)
+
+				const sourceSheet = found?.source.sheet ?? null
+
+				if (edit.kind === "renameSheet" && sourceSheet !== null && sameSheet(sourceSheet, target.name)) {
+					touch("pivotSources")
+					rewrite = bytes => renamePivotSource(bytes, target.name, edit.name, part.name)
+				}
+
+				// A cache reading a defined name (worksheetSource name, §18.10.1.99): a workbook name, or a sheet's own
+				// where the source names that sheet.
+				const sourceName = found?.source.name ?? null
+				const scope = edit.kind === "renameName" && edit.scope !== null ? (workbook.sheet(edit.scope)?.name ?? null) : null
+
+				if (
+					edit.kind === "renameName" &&
+					sourceName !== null &&
+					sourceName.toUpperCase() === edit.from.toUpperCase() &&
+					(scope === null ? sourceSheet === null : sourceSheet !== null && sameSheet(sourceSheet, scope))
+				) {
+					touch("pivotSources")
+					rewrite = bytes => renamePivotSourceName(bytes, edit.to, part.name)
 				}
 				break
+			}
 			case "table": {
 				const table = tables.find(candidate => partKey(candidate.part) === partKey(part.name))
 
@@ -617,6 +683,13 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		steps.push(partStep(state, part, after))
 	}
 
+	if (pivotsAfter.length > 0) {
+		const sheet = edit.sheet
+
+		steps.push({ apply: () => pivotsMoved(workbook, sheet, pivotsAfter), revert: () => pivotsMoved(workbook, sheet, pivotsBefore) })
+	}
+
+	if (pivotRemoval !== null) steps.push(pivotRemoval.step)
 	if (removedTables.length > 0) planTableRemovals(workbook, removedTables, steps, touch)
 
 	if (shift !== null || formulaCells.size > 0) {
@@ -693,11 +766,15 @@ function planSheet(
 			}
 		}
 
-		if (views !== undefined && viewsByModel && shift.band === undefined) {
+		if (views !== undefined && viewsByModel) {
 			const { document } = editMarkup(views.bytes ?? new Uint8Array(0), "section sheetViews")
-			const all = childElements(document, document.documentElement()).filter(view => document.localName(view) === "sheetView")
+			const root = document.documentElement()
+			const all = childElements(document, root).filter(view => document.localName(view) === "sheetView")
 
-			if (all.length > 1) refuse("structureLocked", "sheetViews: more than one view")
+			if (shift.band === undefined && all.length > 1) refuse("structureLocked", "sheetViews: more than one view")
+			// The model's writer keeps the views' other children as they read: a pivot selection would name a gone part.
+			if (job.removedPivots !== undefined && viewsNamePivot(document, root, job.removedPivots))
+				refuse("pivot", "pivotTables: selection")
 		}
 
 		steps.push(modelStep(workbook, model, shift, viewsByModel, touch))
@@ -985,6 +1062,13 @@ function planNames(
 
 		const formula = formulas.shift(name.formula, own)
 
+		if (edit.kind === "renameName" && name.sheet === edit.scope && name.name.toUpperCase() === edit.from.toUpperCase()) {
+			changed = true
+			after.push(renamedName(name, edit.to, formula) ?? refuse("structureLocked", `definedNames: ${name.name}`))
+
+			continue
+		}
+
 		if (formula === name.formula) {
 			after.push(name)
 
@@ -1100,6 +1184,27 @@ export function nameWithFormula(name: XlsxDefinedName, formula: string): XlsxDef
 	}
 }
 
+// A defined name under another name (and with `formula`), its element's other attributes kept. Null when the element
+// does not read.
+export function renamedName(name: XlsxDefinedName, to: string, formula: string): XlsxDefinedName | null {
+	if (name.source === null) return { ...name, name: to, formula }
+
+	try {
+		const document = parseXml(name.source)
+		const editor = new XmlEditor(document)
+		const root = document.documentElement()
+
+		editor.setAttribute(root, "name", to)
+		editor.setText(root, formula)
+
+		return { ...name, name: to, formula, source: editor.serialize() }
+	} catch (error) {
+		if (error instanceof XmlError) return null
+
+		throw error
+	}
+}
+
 // Tables whose every row or column was deleted: their parts (and related parts) removed, the sheets' relationships
 // and tablePart entries with them, one tableParts step per sheet.
 function planTableRemovals(
@@ -1140,4 +1245,200 @@ function planTableRemovals(
 			}
 		})
 	}
+}
+
+interface PivotRemoval {
+	// The caches that go (by part key).
+	readonly caches: ReadonlySet<string>
+	// The sheet's relationship ids of the tables that go.
+	readonly relationships: ReadonlySet<string>
+	readonly step: Step
+}
+
+// Pivot tables the edit deletes whole: their parts and the sheet's relationships to them go, and each cache no
+// other table reads (its records, the workbook's relationship and its pivotCaches entry) with them. A table a
+// slicer, a timeline or a pivot chart reads refuses: those would be left reading nothing. A cache something else
+// names (an extension of the workbook, a slicer) stays. The sheet's views drop a pivot selection naming a table that
+// goes (planSheet, through the job's removedPivots).
+async function planPivotRemoval(
+	workbook: XlsxWorkbookModel,
+	target: XlsxSheetEntry,
+	parts: readonly OwnedPart[],
+	shifts: ReadonlyMap<string, PivotTableShift>,
+	touch: (construct: RefConstruct) => void
+): Promise<PivotRemoval | null> {
+	const removed = parts.filter(part => shifts.get(partKey(part.name))?.kind === "removed")
+
+	if (removed.length === 0) return null
+
+	const state = refState(workbook)
+	const changes = workbook.changes
+	const gone = new Set(removed.map(part => partKey(part.name)))
+	const tables: PivotRemoved[] = []
+
+	for (const part of removed) {
+		const shift = shifts.get(partKey(part.name))
+
+		if (shift?.kind === "removed") tables.push({ ...shift.before, name: shift.name })
+	}
+
+	const names = new Set(tables.map(table => table.name.toUpperCase()))
+
+	const related = async (source: string): Promise<Relationship[]> =>
+		liveRelationships(workbook, source, (await workbook.parts.relationships(source)).all).filter(
+			relationship => !relationship.external && relationship.partName !== undefined
+		)
+	const slicerTexts: string[] = []
+
+	for (const part of parts) {
+		if (part.kind === "slicerCache" || part.kind === "timelineCache") {
+			const bytes = await state.partBytes(part.name)
+
+			if (bytes === null) continue
+
+			const text = decodeUtf8(bytes)
+
+			if (slicerSource(bytes, part.name).pivotSheets.includes(target.sheetId) && readsTable(text, target.sheetId, names))
+				refuse("pivot", part.kind === "slicerCache" ? "slicerSources" : "timelineSources")
+
+			slicerTexts.push(text)
+		} else if (part.kind === "chart") {
+			const bytes = await state.partBytes(part.name)
+			const source = bytes === null ? null : chartPivotSource(bytes)
+
+			if (source !== null && names.has(source.name.toUpperCase()) && (source.sheet === null || sameSheet(source.sheet, target.name)))
+				refuse("pivot", "pivotTables: chart")
+		}
+	}
+
+	// The caches the removed tables read, and those the others read.
+	const read = new Map<string, string>()
+	const kept = new Set<string>()
+
+	for (const part of parts) {
+		if (part.kind !== "pivotTable") continue
+
+		for (const relationship of await related(part.name)) {
+			if (lastSegment(relationship.type) !== "pivotCacheDefinition" || relationship.partName === undefined) continue
+
+			const key = partKey(relationship.partName)
+
+			if (gone.has(partKey(part.name))) read.set(key, relationship.partName)
+			else kept.add(key)
+		}
+	}
+
+	const candidates = [...read].filter(([key]) => !kept.has(key))
+	// Workbook children other than the plain ones (extensions) may name a cache's relationship.
+	const extensions =
+		candidates.length === 0
+			? []
+			: workbook.workbookSections
+					.filter(section => !PLAIN_WORKBOOK_SECTIONS.has(section.name))
+					.map(section =>
+						changes.workbookSections.has(section.name)
+							? state.workbookMarkup(section.name)
+							: decodeUtf8(section.bytes ?? new Uint8Array(0))
+					)
+	const workbookRelationships = candidates.length === 0 ? [] : await related(workbook.workbookPart)
+	const cachesBefore = candidates.length === 0 ? "" : state.workbookMarkup("pivotCaches")
+	let cachesAfter = cachesBefore
+	const caches = new Set<string>()
+	// The parts that go, and the relationships: by source.
+	const partNames = removed.map(part => part.name)
+	const relationships: { readonly source: string; readonly relationship: Relationship }[] = []
+
+	const sheetRelationships = new Set<string>()
+
+	for (const part of removed)
+		if (part.owner !== null && part.relationship !== null) {
+			relationships.push({ source: part.owner.part, relationship: part.relationship })
+			sheetRelationships.add(part.relationship.id)
+		}
+
+	for (const [key, cache] of candidates) {
+		const fromWorkbook = workbookRelationships.find(
+			relationship => relationship.partName !== undefined && partKey(relationship.partName) === key
+		)
+		const entry = fromWorkbook === undefined ? null : withoutCache(cachesAfter, fromWorkbook.id)
+
+		if (fromWorkbook === undefined || entry === null || !Number.isInteger(entry.cacheId)) continue
+		if (extensions.some(markup => markup.includes(`"${fromWorkbook.id}"`))) continue
+		if (slicerTexts.some(text => new RegExp(`\\bpivotCacheId\\s*=\\s*["']${String(entry.cacheId)}["']`).test(text))) continue
+
+		const records = await related(cache)
+
+		if (records.some(relationship => lastSegment(relationship.type) !== "pivotCacheRecords")) continue
+
+		caches.add(key)
+		cachesAfter = entry.section
+		partNames.push(cache)
+		relationships.push({ source: workbook.workbookPart, relationship: fromWorkbook })
+
+		for (const relationship of records) if (relationship.partName !== undefined) partNames.push(relationship.partName)
+	}
+
+	touch("pivotTables")
+
+	if (caches.size > 0) touch("pivotSources")
+
+	// What each part and relationship was before (an earlier edit may have written or added it).
+	const previous = partNames.map(name => ({ name, write: changes.parts.get(name) }))
+	const added = relationships.map(
+		({ source, relationship }) => changes.relationships.get(source)?.added.some(candidate => candidate.id === relationship.id) === true
+	)
+	const sheet = target.id
+	let restoreLists: () => void = () => undefined
+
+	return {
+		caches,
+		relationships: sheetRelationships,
+		step: {
+			apply: () => {
+				for (const name of partNames) changes.removePart(name)
+				for (const { source, relationship } of relationships) changes.removeRelationship(source, relationship.id)
+
+				if (cachesAfter !== cachesBefore) state.setWorkbookSection("pivotCaches", cachesAfter)
+
+				restoreLists = pivotsRemoved(workbook, sheet, tables)
+			},
+			revert: () => {
+				restoreLists()
+
+				if (cachesAfter !== cachesBefore) state.setWorkbookSection("pivotCaches", cachesBefore)
+
+				relationships.forEach(({ source, relationship }, k) => {
+					if (added[k] === true) changes.readdRelationship(source, relationship)
+					else if (changes instanceof ChangeLog) changes.restoreRelationship(source, relationship.id)
+				})
+
+				for (const { name, write } of previous) {
+					if (write === undefined) changes.restorePart(name)
+					else if (write === null) changes.removePart(name)
+					else changes.writePart(name, write)
+				}
+			}
+		}
+	}
+}
+
+// Whether a slicer or timeline cache (its markup) reads a table of the sheet `sheetId` named in `names` (upper case).
+// Markup whose pivotTable entries for the sheet do not read is taken to read one.
+function readsTable(markup: string, sheetId: number, names: ReadonlySet<string>): boolean {
+	let found = false
+
+	for (const match of markup.matchAll(/<(?:[\w.-]+:)?pivotTable\b([^>]*)>/g)) {
+		const attributes = match[1] ?? ""
+		const tab = /\stabId\s*=\s*["'](\d+)["']/.exec(attributes)?.[1]
+
+		if (tab === undefined || Number(tab) !== sheetId) continue
+
+		found = true
+
+		const name = /\sname\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attributes)
+
+		if (name === null || names.has(unescapeMarkup(name[1] ?? name[2] ?? "").toUpperCase())) return true
+	}
+
+	return !found
 }

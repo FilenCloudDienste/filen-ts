@@ -6,6 +6,7 @@ import type { MathElement } from "../../core/math/index"
 import type { DocxAnnotations } from "./annotations"
 import type { DocxPageData, DocxTextStyle, DocxLinkTarget } from "../../core/docx/layout/pageData"
 import type { DrawingData } from "../../core/drawingml/data"
+import type { ShapeEffect } from "../../core/drawingml/fill"
 import type { ChartText } from "../../core/drawingml/chart/builder"
 
 // The page and drawing data are core's (the engine builds them); re-exported here for the renderers.
@@ -54,8 +55,17 @@ export interface DocxOpenInfo {
 }
 
 export type DocxObjectData =
-	// alt: the picture's accessible name (its alternative text, else its title), absent for none.
-	| { readonly kind: "drawing"; readonly id: number; readonly drawing: DrawingData; readonly alt?: string }
+	// alt: the picture's accessible name (its alternative text, else its title), absent for none. effects: what is
+	// drawn around the whole drawing (glow, soft edge, reflection...), absent for none; a grouped element's are in the
+	// drawing (elementEffects). lostEffects: effects drawn nowhere (an effect DAG), absent for none.
+	| {
+			readonly kind: "drawing"
+			readonly id: number
+			readonly drawing: DrawingData
+			readonly alt?: string
+			readonly effects?: readonly ShapeEffect[]
+			readonly lostEffects?: number
+	  }
 	// fontSize: px of the run holding the equation.
 	| { readonly kind: "math"; readonly id: number; readonly tree: MathElement; readonly fontSize: number }
 	| { readonly kind: "separator"; readonly id: number }

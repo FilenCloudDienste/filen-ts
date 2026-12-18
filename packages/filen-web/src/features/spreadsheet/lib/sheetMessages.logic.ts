@@ -77,6 +77,30 @@ export function readOnlyNoteKey({
 	}
 }
 
+// A refused name's toast, by the refusal's detail.
+function definedNameKey(detail: string | undefined): PreviewKey {
+	switch (detail) {
+		case "reference":
+			return "previewSheetNameReference"
+		case "taken":
+			return "previewSheetNameTaken"
+		case "missing":
+			return "previewSheetNameMissing"
+		case "labels":
+			return "previewSheetNameNoLabels"
+		case "empty":
+			return "previewSheetNameEmpty"
+		case "tooLong":
+			return "previewSheetNameTooLong"
+		case "reserved":
+			return "previewSheetNameReserved"
+		case "scope":
+			return "previewSheetNameScope"
+		default:
+			return "previewSheetNameInvalid"
+	}
+}
+
 // A refused command's toast. A view-only refusal names the verdict when the session gave it.
 export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewKey {
 	switch (refusal.reason) {
@@ -84,7 +108,9 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 			return isViewOnlyReason(refusal.detail) ? viewOnlyKey(refusal.detail, kind) : "previewSpreadsheetReadOnlyLossy"
 		// An insert-drag that would shift only part of the moved block is refused whatever its size.
 		case "tooLarge":
-			return refusal.detail === "split" ? "previewSheetMoveSplit" : "previewSpreadsheetTooLarge"
+			if (refusal.detail === "split") return "previewSheetMoveSplit"
+
+			return refusal.detail === "pastEnd" ? "previewSheetTextToColumnsPastEnd" : "previewSpreadsheetTooLarge"
 		case "sheetName":
 			return "previewSpreadsheetSheetNameInvalid"
 		case "lastSheet":
@@ -92,11 +118,26 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 		case "formula":
 			return "previewSpreadsheetFormulaInvalid"
 		case "arrayFormula":
-			return "previewSpreadsheetArrayFormula"
+			return refusal.detail === "table" ? "previewSheetTableArrayFormula" : "previewSpreadsheetArrayFormula"
 		case "tableHeader":
 			return "previewSpreadsheetTableHeader"
 		case "structureLocked":
-			return "previewSpreadsheetStructureLocked"
+			switch (refusal.detail) {
+				case "tableOverlap":
+					return "previewSheetTableOverlap"
+				case "tableResize":
+					return "previewSheetTableResizeInvalid"
+				case "tableTotals":
+					return "previewSheetTableResizeTotals"
+				case "tableColumn":
+					return "previewSheetTableColumnNamed"
+				case "tableRows":
+					return "previewSheetTableRows"
+				case "queryTable":
+					return "previewSheetTableBound"
+				default:
+					return "previewSpreadsheetStructureLocked"
+			}
 		case "pivot":
 			return "previewSheetPivot"
 		case "merged":
@@ -110,7 +151,14 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 		case "styleLimit":
 			return "previewSheetStyleLimit"
 		case "unsupported":
-			return "previewSheetUnsupported"
+			switch (refusal.detail) {
+				case "tableStyle":
+					return "previewSheetTableStyleUnknown"
+				case "pasteSpecialCopy":
+					return "previewSheetPasteSpecialNeedsCopy"
+				default:
+					return "previewSheetUnsupported"
+			}
 		case "multipleSelection":
 			return refusal.detail === "mixed" ? "previewSheetMultipleSelections" : "previewSheetOverlappingSelections"
 		case "mergeLosesValues":
@@ -135,6 +183,16 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 			return "previewSheetChartValueInvalid"
 		case "occupied":
 			return "previewSheetMoveReplaceBody"
+		case "pivotUnsupported":
+			return "previewSheetPivotUnsupported"
+		case "pivotOverlap":
+			return "previewSheetPivotOverlap"
+		case "pivotSource":
+			return "previewSheetPivotSourceInvalid"
+		case "definedName":
+			return definedNameKey(refusal.detail)
+		case "noOutline":
+			return "previewSheetNoOutline"
 	}
 }
 

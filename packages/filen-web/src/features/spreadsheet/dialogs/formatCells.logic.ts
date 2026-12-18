@@ -1,6 +1,20 @@
-import { numFmt, numFmtCategory, type NumFmtCategory } from "@filen/office/core/sheet"
+import {
+	numFmt,
+	numFmtCategory,
+	type NumFmtCategory,
+	type SheetCellFill,
+	type SheetColorInput,
+	type SheetFormatPatch,
+	type SheetHorizontalAlign,
+	type SheetPatternType,
+	type SheetRgb,
+	type SheetUnderline,
+	type SheetVerticalAlign
+} from "@filen/office/core/sheet"
+import type { PreviewKey } from "@/lib/i18n"
+import { MAX_INDENT, type ActiveFormat } from "@/features/spreadsheet/toolbar/toolbar.logic"
 
-// The Number tab of Excel's Format Cells dialog as codes: each category's options (decimal places, the thousands
+// The Format Cells dialog. Its Number tab as codes: each category's options (decimal places, the thousands
 // separator, a currency symbol, how negatives show, a type from a list) and the code they make, and the options a
 // code already in a cell reads as.
 
@@ -147,4 +161,207 @@ export function offers(category: NumFmtCategory): {
 		negative: category === "number" || category === "currency",
 		types: category === "date" || category === "time" || category === "fraction"
 	}
+}
+
+// --- Alignment, Font, Fill and Protection tabs ---
+
+export type FormatCellsTab = "number" | "alignment" | "font" | "fill" | "protection"
+
+// A colour as a picker chose it: what the patch sends (null: none) and what it shows.
+export interface ColorChoice {
+	readonly input: SheetColorInput | null
+	readonly rgb: SheetRgb | undefined
+}
+
+// The other tabs' settings, starting from the active cell's. Apply sends only what changed from those, so the
+// other cells of the selection keep their own settings, as Excel's dialog does.
+export interface CellLook {
+	readonly align: SheetHorizontalAlign | "general"
+	readonly valign: SheetVerticalAlign
+	readonly indent: number
+	// Counter-clockwise, -90 to 90.
+	readonly degrees: number
+	// Letters stacked top to bottom (textRotation 255).
+	readonly stacked: boolean
+	readonly wrap: boolean
+	readonly shrink: boolean
+	readonly underline: SheetUnderline | "none"
+	readonly strike: boolean
+	readonly script: "superscript" | "subscript" | "none"
+	readonly background: ColorChoice
+	readonly pattern: SheetPatternType | "none"
+	readonly patternColor: ColorChoice
+	// The cell's protection format; effective only while the sheet is protected.
+	readonly locked: boolean
+	readonly formulaHidden: boolean
+}
+
+export const MAX_DEGREES = 90
+
+// textRotation 255 (ECMA-376 Part 1 §18.8.1): stacked text.
+const STACKED = 255
+
+export const UNDERLINES: readonly { readonly underline: SheetUnderline | "none"; readonly label: PreviewKey }[] = [
+	{ underline: "none", label: "previewSheetUnderlineNone" },
+	{ underline: "single", label: "previewSheetUnderlineSingle" },
+	{ underline: "double", label: "previewSheetUnderlineDouble" },
+	{ underline: "singleAccounting", label: "previewSheetUnderlineSingleAccounting" },
+	{ underline: "doubleAccounting", label: "previewSheetUnderlineDoubleAccounting" }
+]
+
+// The patterns in Excel's Pattern Style list order (ECMA-376 Part 1 §18.18.55).
+export const PATTERNS: readonly { readonly pattern: SheetPatternType | "none"; readonly label: PreviewKey }[] = [
+	{ pattern: "none", label: "previewSheetPatternNone" },
+	{ pattern: "darkGray", label: "previewSheetPatternDarkGray" },
+	{ pattern: "mediumGray", label: "previewSheetPatternMediumGray" },
+	{ pattern: "lightGray", label: "previewSheetPatternLightGray" },
+	{ pattern: "gray125", label: "previewSheetPatternGray125" },
+	{ pattern: "gray0625", label: "previewSheetPatternGray0625" },
+	{ pattern: "darkHorizontal", label: "previewSheetPatternDarkHorizontal" },
+	{ pattern: "darkVertical", label: "previewSheetPatternDarkVertical" },
+	{ pattern: "darkDown", label: "previewSheetPatternDarkDown" },
+	{ pattern: "darkUp", label: "previewSheetPatternDarkUp" },
+	{ pattern: "darkGrid", label: "previewSheetPatternDarkGrid" },
+	{ pattern: "darkTrellis", label: "previewSheetPatternDarkTrellis" },
+	{ pattern: "lightHorizontal", label: "previewSheetPatternLightHorizontal" },
+	{ pattern: "lightVertical", label: "previewSheetPatternLightVertical" },
+	{ pattern: "lightDown", label: "previewSheetPatternLightDown" },
+	{ pattern: "lightUp", label: "previewSheetPatternLightUp" },
+	{ pattern: "lightGrid", label: "previewSheetPatternLightGrid" },
+	{ pattern: "lightTrellis", label: "previewSheetPatternLightTrellis" }
+]
+
+// Automatic: No Color for a background, the system foreground for a pattern.
+const AUTOMATIC: ColorChoice = { input: null, rgb: undefined }
+
+// A colour the format names (null: automatic), shown as the cell draws it.
+function choice(input: SheetColorInput | null, rgb: SheetRgb | undefined): ColorChoice {
+	return input === null ? AUTOMATIC : { input, rgb }
+}
+
+// The Fill tab as Excel's shows a fill: a solid fill is its background colour, a pattern keeps its colours as the
+// format names them (a theme colour stays one, the system background is No Color), a gradient shows no colour.
+// Without the format's fill (a text file) the drawn colour stands for itself.
+function fillLook(format: ActiveFormat, fill: SheetCellFill | undefined): Pick<CellLook, "background" | "pattern" | "patternColor"> {
+	if (fill === undefined) {
+		const pattern = format.pattern
+		const background = pattern === undefined ? format.fill : pattern.background
+
+		return {
+			background: background === undefined ? AUTOMATIC : { input: background, rgb: background },
+			pattern: pattern?.type ?? "none",
+			patternColor: pattern === undefined ? AUTOMATIC : { input: pattern.color, rgb: pattern.color }
+		}
+	}
+
+	switch (fill.pattern) {
+		case "none":
+		case "gradient":
+			return { background: AUTOMATIC, pattern: "none", patternColor: AUTOMATIC }
+		case "solid":
+			return {
+				background: format.fill === undefined ? AUTOMATIC : { input: fill.color ?? format.fill, rgb: format.fill },
+				pattern: "none",
+				patternColor: AUTOMATIC
+			}
+		default:
+			return {
+				background: choice(fill.background, format.pattern?.background),
+				pattern: fill.pattern,
+				patternColor: choice(fill.color, format.pattern?.color)
+			}
+	}
+}
+
+// The look of the active cell: its format as the ribbon reads it, its fill as the format names it, and its
+// protection (absent: Excel's default, locked with the formula shown).
+export function lookOf(
+	format: ActiveFormat,
+	cell: {
+		readonly locked?: boolean | undefined
+		readonly formulaHidden?: boolean | undefined
+		readonly fill?: SheetCellFill | undefined
+	}
+): CellLook {
+	return {
+		align: format.align,
+		valign: format.valign,
+		indent: format.indent,
+		// ActiveFormat.rotation is as the file writes it: 91-180 turn clockwise.
+		degrees: format.rotation === STACKED ? 0 : format.rotation > MAX_DEGREES ? MAX_DEGREES - format.rotation : format.rotation,
+		stacked: format.rotation === STACKED,
+		wrap: format.wrap,
+		shrink: format.shrink,
+		underline: format.underlineType ?? "none",
+		strike: format.strike,
+		script: format.script ?? "none",
+		...fillLook(format, cell.fill),
+		locked: cell.locked ?? true,
+		formulaHidden: cell.formulaHidden ?? false
+	}
+}
+
+// textRotation (ECMA-376 Part 1 §18.8.1) of a look: 0-90 counter-clockwise, 91-180 clockwise, 255 stacked.
+export function rotationOf(look: Pick<CellLook, "degrees" | "stacked">): number {
+	if (look.stacked) {
+		return STACKED
+	}
+
+	const degrees = Math.max(-MAX_DEGREES, Math.min(MAX_DEGREES, Math.round(look.degrees)))
+
+	return degrees >= 0 ? degrees : MAX_DEGREES - degrees
+}
+
+function takesIndent(align: CellLook["align"]): boolean {
+	return align === "left" || align === "right" || align === "distributed"
+}
+
+// A horizontal alignment that takes no indent drops it, as Excel's dialog does.
+export function withAlign(look: CellLook, align: CellLook["align"]): CellLook {
+	return { ...look, align, indent: takesIndent(align) ? look.indent : 0 }
+}
+
+// An indent needs an alignment that takes one: General and the centred ones become left, as in Excel.
+export function withIndent(look: CellLook, indent: number): CellLook {
+	const level = Number.isFinite(indent) ? Math.max(0, Math.min(MAX_INDENT, Math.round(indent))) : 0
+
+	return { ...look, indent: level, align: level > 0 && !takesIndent(look.align) ? "left" : look.align }
+}
+
+// A colour counts as changed once picked, even the one shown: picking No Color over a gradient removes it.
+function fillChanged(initial: CellLook, look: CellLook): boolean {
+	return (
+		initial.pattern !== look.pattern ||
+		initial.background !== look.background ||
+		(look.pattern !== "none" && initial.patternColor !== look.patternColor)
+	)
+}
+
+// What Apply sends for the tabs: each setting changed from the active cell's.
+export function lookPatch(initial: CellLook, look: CellLook): SheetFormatPatch {
+	const patch: { -readonly [K in keyof SheetFormatPatch]: SheetFormatPatch[K] } = {}
+
+	if (look.align !== initial.align) patch.align = look.align === "general" ? null : look.align
+	if (look.valign !== initial.valign) patch.valign = look.valign === "bottom" ? null : look.valign
+	if (look.indent !== initial.indent) patch.indent = look.indent
+	if (rotationOf(look) !== rotationOf(initial)) patch.rotation = rotationOf(look)
+	if (look.wrap !== initial.wrap) patch.wrap = look.wrap
+	if (look.shrink !== initial.shrink) patch.shrink = look.shrink
+	if (look.underline !== initial.underline) patch.underline = look.underline === "none" ? null : look.underline
+	if (look.strike !== initial.strike) patch.strike = look.strike
+	if (look.script !== initial.script) patch.script = look.script === "none" ? null : look.script
+
+	if (fillChanged(initial, look)) {
+		if (look.pattern === "none") {
+			patch.fill = look.background.input
+		} else {
+			// Untouched colours go back as the format named them: a theme colour stays one, null stays automatic.
+			patch.pattern = { type: look.pattern, color: look.patternColor.input, background: look.background.input }
+		}
+	}
+
+	if (look.locked !== initial.locked) patch.locked = look.locked
+	if (look.formulaHidden !== initial.formulaHidden) patch.formulaHidden = look.formulaHidden
+
+	return patch
 }

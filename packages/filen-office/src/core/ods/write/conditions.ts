@@ -1,19 +1,32 @@
-import type { OdfElement } from "../../odf/tree"
+import { minOf } from "../../arrays"
+import { OdfNs } from "../../odf/namespaces"
+import { OdfStyleResolver } from "../../odf/resolve"
+import { readElement, type OdfElement } from "../../odf/tree"
+import { impliedFormula } from "../../sheet/cf/conditional"
+import type { CfType } from "../../sheet/cf/rules"
 import type { SheetRefusal } from "../../sheet/protocol"
+import { cellName } from "../../sheet/refs/cellRef"
 import type { XlsxDocument } from "../../xlsx/edit/document"
-import type { XlsxDxf, XlsxWorkbookModel, XlsxSheetModel } from "../../xlsx/model/types"
-import { encodeUtf8, parseXml } from "../../xml/index"
-import { conditionalSections } from "../features"
+import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxWorkbookModel, XlsxSheetModel } from "../../xlsx/model/types"
+import { parseSqref } from "../../xlsx/refs/sqref"
+import { encodeUtf8, escapeAttribute, Namespaces, parseXml, type XmlDocument } from "../../xml/index"
+import { barHalves, ConditionStyles, conditionMarkup, conditionTarget, halfId, type BarHalves } from "../convert/conditional"
+import { conditionalMarkup, conditionalSections } from "../features"
 import { OdsIssues } from "../issues"
-import type { OdsSource } from "../source"
+import type { OdsSource, OdsTableSource } from "../source"
+import { OdsCellStyles } from "../styles/cell"
 import { addressBoxes, splitList, type Shifter } from "../unheld"
+import { withCommonStyles } from "./commonStyles"
 import { sourceTableOf } from "../workbook"
 import { currentSection, sectionText } from "./features"
 
 // A table's calcext:conditional-formats moved with its cells as LibreOffice moves them: each format's target ranges,
 // its conditions' base cells and the references in their values; a range whose cells were all deleted left out, a
 // format left with none dropped. Every other attribute and element stays as written (style names, rules the model
-// cannot show). An edit is taken only where that, read back, is the model's conditional formatting.
+// cannot show). Where the model's conditional formatting is otherwise (rules added, edited, deleted or moved apart
+// from LibreOffice's way), the table's formats are written anew from it: a rule that reads as a source rule does keeps
+// that rule's element, the others converted, their looks the styles they were read from or common styles added to
+// styles.xml. An edit is taken only where what is written, read back, is the model's conditional formatting.
 
 // A format's target range list moved: the list now and its first cell, "gone" when every range was deleted, null
 // where a range cannot be moved for sure.
@@ -183,75 +196,543 @@ function sqrefKey(sqref: string): string {
 		.join(" ")
 }
 
-// Conditional formatting sections as they decide what cells show: ranges, rules in order with what they test and
-// the look they give (a dxf by its properties, priorities aside, as the order is theirs).
-export function conditionsKey(markup: string, dxfs: readonly XlsxDxf[]): string {
-	if (markup.trim() === "") return ""
+// A colour as it shows: an ARGB value by its RGB, any other as written.
+function colorKey(color: XlsxColor | undefined): unknown {
+	if (color === undefined || color.auto === true) return null
 
-	const document = parseXml(encodeUtf8(`<r>${markup}</r>`))
-	const key = (node: number): unknown[] => {
+	return color.argb === undefined ? color : color.argb & 0xffffff
+}
+
+function edgeKey(edge: XlsxBorderEdge | undefined): unknown {
+	return edge?.style === undefined ? null : [edge.style, colorKey(edge.color)]
+}
+
+// A dxf as what a rule's cells show with it: its font, fill, border and number format.
+function lookKey(dxf: XlsxDxf | undefined): string {
+	if (dxf === undefined) return "null"
+
+	const font = dxf.font
+	const fill = dxf.fill
+	const border = dxf.border
+	const fillKey =
+		fill === undefined
+			? null
+			: fill.kind === "gradient"
+				? fill
+				: fill.pattern === "none"
+					? null
+					: fill.pattern === "solid"
+						? ["solid", colorKey(fill.bg ?? fill.fg)]
+						: [fill.pattern, colorKey(fill.fg), colorKey(fill.bg)]
+
+	return JSON.stringify([
+		font?.bold === true,
+		font?.italic === true,
+		font?.underline === undefined || font.underline === "none" ? null : font.underline,
+		font?.strike === true,
+		colorKey(font?.color),
+		fillKey,
+		[border?.left, border?.right, border?.top, border?.bottom, border?.diagonal].map(edgeKey),
+		border?.diagonalUp === true,
+		border?.diagonalDown === true,
+		dxf.numFmt?.code ?? null
+	])
+}
+
+// Rule types whose formula is implied by the rule (§18.3.1.10): one written as implied says nothing more.
+const IMPLIED: ReadonlySet<string> = new Set([
+	"containsText",
+	"notContainsText",
+	"beginsWith",
+	"endsWith",
+	"containsBlanks",
+	"notContainsBlanks",
+	"containsErrors",
+	"notContainsErrors",
+	"timePeriod"
+])
+
+function isImplied(type: string): type is CfType {
+	return IMPLIED.has(type)
+}
+
+// A rule of conditional formatting sections: its block and node, keyed by its ranges and what it tests and shows.
+interface RuleEntry {
+	readonly sqref: string
+	readonly rule: number
+	readonly key: string
+}
+
+// The rules of conditional formatting sections in the order they apply, their data bars' Excel 2010 halves, and the
+// keys of what their extLst holds that no rule names (an x14 rule of its own, another extension).
+interface RuleEntries {
+	readonly entries: readonly RuleEntry[]
+	readonly halves: BarHalves
+	readonly stray: readonly string[]
+}
+
+// An element as all it holds: its name, attributes and children (text where it has none).
+function elementKey(document: XmlDocument, node: number): unknown[] {
+	const attributes: [string, string][] = []
+
+	for (const { name, value } of document.attributes(node))
+		if (name !== "xmlns" && !name.startsWith("xmlns:")) attributes.push([name, value])
+
+	attributes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+
+	const children: unknown[] = []
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
+		children.push(elementKey(document, child))
+
+	return [document.localName(node), attributes, children.length > 0 ? children : document.textContent(node)]
+}
+
+// An Excel 2010 data bar's colour as it shows: an RGB value, any other as written.
+function barColorKey(document: XmlDocument, bar: number, local: string): unknown {
+	for (let child = document.firstChildElement(bar); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) !== local) continue
+
+		const rgb = document.attribute(child, "rgb")
+
+		return rgb !== undefined && /^[0-9A-Fa-f]{8}$/.test(rgb) ? rgb.slice(2).toLowerCase() : elementKey(document, child)
+	}
+
+	return null
+}
+
+// An Excel 2010 data bar half as what LibreOffice holds of it ([MS-XLSX] §2.6.30, defaults as its schema's): its
+// fill, its negative and axis colours, axis position, direction and lengths, and which ends are automatic. Its rule's
+// id and its borders, which LibreOffice has no form for, left out.
+function barKey(document: XmlDocument, bar: number): unknown[] {
+	const flag = (name: string, fallback: boolean): boolean => {
+		const value = document.attribute(bar, name)
+
+		return value === undefined ? fallback : value === "1" || value === "true"
+	}
+	const number = (name: string, fallback: number): number => {
+		const value = Number(document.attribute(bar, name) ?? fallback)
+
+		return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback
+	}
+	const ends: string[] = []
+
+	for (let child = document.firstChildElement(bar); child >= 0; child = document.nextSiblingElement(child))
+		if (document.localName(child) === "cfvo") ends.push(document.attribute(child, "type") ?? "num")
+
+	return [
+		flag("gradient", true),
+		flag("negativeBarColorSameAsPositive", false) ? "positive" : (barColorKey(document, bar, "negativeFillColor") ?? "ff0000"),
+		barColorKey(document, bar, "axisColor") ?? "000000",
+		document.attribute(bar, "axisPosition") ?? "automatic",
+		document.attribute(bar, "direction") ?? "context",
+		number("minLength", 10),
+		number("maxLength", 90),
+		ends
+	]
+}
+
+// The rules of conditional formatting sections (parsed under one root) in the order they apply: by priority, ties as
+// written. A rule's key holds its ranges, its attributes but its priority (a dxf by its look) and its children, a
+// formula implied by its type left out, a data bar's Excel 2010 half by what LibreOffice holds of it.
+function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntries {
+	const halves = barHalves(document)
+	const linked = new Set<string>()
+	const looks = new Map<number, string>()
+	const look = (id: number): string => {
+		let key = looks.get(id)
+
+		if (key === undefined) {
+			key = lookKey(dxfs[id])
+			looks.set(id, key)
+		}
+
+		return key
+	}
+	const key = (node: number, implied: string | null): unknown[] => {
 		const attributes: [string, string][] = []
 
 		for (const { name, value } of document.attributes(node)) {
 			if (name === "priority" || name === "xmlns" || name.startsWith("xmlns:")) continue
 
-			attributes.push([
-				name,
-				name === "dxfId" ? JSON.stringify(dxfs[Number(value)] ?? null) : name === "sqref" ? sqrefKey(value) : value
-			])
+			attributes.push([name, name === "dxfId" ? look(Number(value)) : value])
 		}
 
 		attributes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
 
 		const children: unknown[] = []
+		const first = document.firstChildElement(node)
 
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) children.push(key(child))
+		for (let child = first; child >= 0; child = document.nextSiblingElement(child)) {
+			const local = document.localName(child)
 
-		return [document.localName(node), attributes, children.length === 0 ? document.textContent(node) : children]
+			if (implied !== null && local === "formula" && document.textContent(child).trim() === implied) continue
+
+			if (local === "extLst" && document.localName(node) === "cfRule") {
+				const id = halfId(document, node)
+				const bar = id === null ? undefined : halves.bars.get(id)
+
+				if (id !== null && bar !== undefined) {
+					linked.add(id)
+					children.push(["x14", barKey(document, bar)])
+
+					continue
+				}
+			}
+
+			children.push(key(child, null))
+		}
+
+		// An element of no children left: its text (none where its children were left out).
+		return [document.localName(node), attributes, children.length > 0 ? children : first < 0 ? document.textContent(node) : ""]
+	}
+	const found: { entry: RuleEntry; priority: number }[] = []
+	const root = document.documentElement()
+
+	for (let block = document.firstChildElement(root); block >= 0; block = document.nextSiblingElement(block)) {
+		if (document.localName(block) !== "conditionalFormatting") continue
+
+		const sqref = document.attribute(block, "sqref") ?? ""
+		const ranges = parseSqref(sqref.toUpperCase()) ?? []
+		const anchor =
+			ranges.length === 0 ? "A1" : cellName(minOf(ranges.map(range => range.startRow)), minOf(ranges.map(range => range.startCol)))
+		const ranged = sqrefKey(sqref)
+
+		for (let rule = document.firstChildElement(block); rule >= 0; rule = document.nextSiblingElement(rule)) {
+			if (document.localName(rule) !== "cfRule") continue
+
+			const type = document.attribute(rule, "type") ?? ""
+			const implied = isImplied(type)
+				? impliedFormula(
+						{
+							type,
+							text: document.attribute(rule, "text") ?? null,
+							timePeriod: document.attribute(rule, "timePeriod") ?? null
+						},
+						anchor
+					)
+				: null
+			const priority = Number(document.attribute(rule, "priority"))
+
+			found.push({
+				entry: { sqref, rule, key: JSON.stringify([ranged, key(rule, implied)]) },
+				priority: Number.isFinite(priority) ? priority : Number.MAX_SAFE_INTEGER
+			})
+		}
 	}
 
-	return JSON.stringify(key(document.documentElement()))
+	const stray = halves.others.map(node => JSON.stringify(elementKey(document, node)))
+
+	for (const [id, bar] of halves.bars) if (!linked.has(id)) stray.push(JSON.stringify(elementKey(document, document.parent(bar))))
+
+	return { entries: found.sort((a, b) => a.priority - b.priority).map(item => item.entry), halves, stray }
 }
 
-// A sheet's conditional formatting as the save has it.
+function sectionsDocument(markup: string): XmlDocument {
+	return parseXml(encodeUtf8(`<r>${markup}</r>`))
+}
+
+// Conditional formatting sections as they decide what cells show: their rules in the order they apply, each by its
+// ranges, what it tests and the look it gives (a dxf by its properties).
+export function conditionsKey(markup: string, dxfs: readonly XlsxDxf[]): string {
+	if (markup.trim() === "") return ""
+
+	const { entries, stray } = ruleEntries(sectionsDocument(markup), dxfs)
+
+	if (entries.length === 0 && stray.length === 0) return ""
+
+	return JSON.stringify(stray.length === 0 ? entries.map(entry => entry.key) : [entries.map(entry => entry.key), stray])
+}
+
+// A sheet's conditional formatting as the save has it: its conditionalFormatting sections, then its extLst (which
+// holds its data bars' Excel 2010 halves).
 export function currentConditions(workbook: XlsxWorkbookModel, model: XlsxSheetModel): string {
-	return currentSection(workbook, model, "conditionalFormatting") ?? sectionText(model.sections, "conditionalFormatting")
+	return (
+		(currentSection(workbook, model, "conditionalFormatting") ?? sectionText(model.sections, "conditionalFormatting")) +
+		(currentSection(workbook, model, "extLst") ?? sectionText(model.sections, "extLst"))
+	)
 }
 
 // What each source table's formats, moved as the sheets were, read as: null for a table whose formats cannot move.
-function movedSections(source: OdsSource, shifter: Shifter, index: number): string | null {
+function movedSections(source: OdsSource, shifter: Shifter | null, index: number): string | null {
 	const table = source.tables[index]
 
 	if (table === undefined || table.conditionalFormats.length === 0) return ""
 
-	const moved = movedFormats(table.conditionalFormats, shifter, table.name)
+	const moved = shifter === null ? table.conditionalFormats : movedFormats(table.conditionalFormats, shifter, table.name)
 
-	return moved === null ? null : conditionalSections(moved, table.name, source.styles, new OdsIssues()).join("")
+	return moved === null ? null : conditionalMarkup(conditionalSections(moved, table.name, source.styles, new OdsIssues()))
 }
 
-// Whether the conditional formatting the model holds now is what the source's formats say moved so: a sheet whose
-// formats changed otherwise (a sort, a shift of cells, a paste, a copy of the sheet) cannot be written.
-export function conditionsRefusal(document: XlsxDocument, source: OdsSource, shifter: Shifter): SheetRefusal | null {
-	const refused: SheetRefusal = { reason: "unsupported", detail: "conditionalFormatting" }
+// An element as markup in the canonical calcext prefix (the content writer declares it); null for one holding text or
+// a name of another namespace, which the writer could not say so.
+function serialized(element: OdfElement): string | null {
+	if (!element.name.startsWith("calcext:") || element.text.trim() !== "") return null
+
+	let out = `<${element.name}`
+
+	for (const [name, value] of element.attributes) {
+		if (!name.startsWith("calcext:")) return null
+
+		out += ` ${name}="${escapeAttribute(value)}"`
+	}
+
+	if (element.children.length === 0) return `${out}/>`
+
+	out += ">"
+
+	for (const child of element.children) {
+		const markup = serialized(child)
+
+		if (markup === null) return null
+
+		out += markup
+	}
+
+	return `${out}</${element.name}>`
+}
+
+// Whether a rule's element names no cell (a base cell, or a formula entry's references): the same on any sheet.
+function addressFree(element: OdfElement): boolean {
+	return (
+		!element.attributes.has("calcext:base-cell-address") &&
+		element.attributes.get("calcext:type") !== "formula" &&
+		element.children.every(addressFree)
+	)
+}
+
+// A source table's rules, moved as the sheets were, by what each reads as on its own: its element as written (a format
+// that cannot be moved, or whose cells are all gone, gives none). `anywhere`: only rules naming no cell, for another
+// sheet (a copy's).
+function sourceRules(
+	table: OdsTableSource,
+	shifter: Shifter | null,
+	styles: OdsCellStyles,
+	anywhere: boolean,
+	pool: Map<string, string[]> = new Map()
+): Map<string, string[]> {
+	for (const container of table.conditionalFormats) {
+		for (const format of container.children) {
+			if (format.name !== "calcext:conditional-format") continue
+
+			const single: OdfElement = { ...container, children: [format] }
+			const kept = (shifter === null ? [single] : movedFormats([single], shifter, table.name))?.[0]?.children[0]
+
+			if (kept === undefined) continue
+
+			for (const rule of kept.children) {
+				if (anywhere && !addressFree(rule)) continue
+
+				const markup = serialized(rule)
+
+				if (markup === null) continue
+
+				const read = conditionalSections(
+					[{ ...container, children: [{ ...kept, children: [rule] }] }],
+					table.name,
+					styles,
+					new OdsIssues()
+				)
+				const { entries } = ruleEntries(sectionsDocument(conditionalMarkup(read)), styles.table.dxfs)
+				const key = entries[0]?.key
+
+				if (entries.length !== 1 || key === undefined) continue
+
+				const list = pool.get(key)
+
+				if (list === undefined) pool.set(key, [markup])
+				else list.push(markup)
+			}
+		}
+	}
+
+	return pool
+}
+
+// A sheet's conditional formatting as calcext:conditional-formats ("" for none), its rules in the order they apply
+// and those of the same ranges in one format (as LibreOffice reads a SpreadsheetML block); null where a rule has no
+// LibreOffice form.
+function writtenSheet(
+	current: string,
+	dxfs: readonly XlsxDxf[],
+	sheet: string,
+	pool: Map<string, string[]>,
+	styles: ConditionStyles
+): string | null {
+	if (current.trim() === "") return ""
+
+	const document = sectionsDocument(current)
+	const formats: { sqref: string; target: string; base: string; rules: string[] }[] = []
+	const { entries, halves, stray } = ruleEntries(document, dxfs)
+
+	if (stray.length > 0) return null
+
+	for (const entry of entries) {
+		let format = formats[formats.length - 1]
+
+		if (format?.sqref !== entry.sqref) {
+			const place = conditionTarget(entry.sqref, sheet)
+
+			if (place === null) return null
+
+			format = { sqref: entry.sqref, target: place.target, base: place.base, rules: [] }
+			formats.push(format)
+		}
+
+		const markup = pool.get(entry.key)?.shift() ?? conditionMarkup(document, entry.rule, format.base, styles, halves)
+
+		if (markup === null) return null
+
+		format.rules.push(markup)
+	}
+
+	return formats.length === 0
+		? ""
+		: `<calcext:conditional-formats>${formats
+				.map(
+					format =>
+						`<calcext:conditional-format calcext:target-range-address="${escapeAttribute(format.target)}">${format.rules.join("")}</calcext:conditional-format>`
+				)
+				.join("")}</calcext:conditional-formats>`
+}
+
+// The sheets whose conditional formats are written anew, by id: calcext:conditional-formats ("" for none). `styles`:
+// the common styles their rules name that the package lacks.
+export interface ConditionsPlan {
+	readonly sheets: ReadonlyMap<number, string>
+	readonly styles: string
+}
+
+// The formats a save writes anew: of each source table whose formats, moved as the sheets were, are not the model's,
+// and of each new table holding some (but a conversion's, written with the table); null where a rule cannot be.
+export function conditionsPlan(
+	document: XlsxDocument,
+	source: OdsSource,
+	shifter: Shifter | null,
+	conversion: boolean
+): ConditionsPlan | null {
 	const workbook = document.workbook
 	const dxfs = workbook.styles.dxfs
+	const sheet = source.styles.styleSheet
+	const styles = new ConditionStyles(workbook.styles, document.styles, {
+		taken: name => sheet.style("table-cell", name, "content") !== undefined,
+		read: source.styles.conditionStyles
+	})
+	const sheets = new Map<number, string>()
+	// Rules naming no cell of every source table, for new tables (copies), built once one needs them.
+	let anywhere: Map<string, string[]> | null = null
 
 	for (const entry of workbook.sheets) {
 		const model = entry.model
 
 		if (model === null || entry.kind !== "worksheet") continue
 
-		const own = sourceTableOf(source, entry) !== null
+		const own = sourceTableOf(source, entry)
+		const current = currentConditions(workbook, model)
 
-		if (!own) {
-			if (currentConditions(workbook, model).trim() !== "") return refused
+		if (own === null) {
+			if (conversion || current.trim() === "") continue
+		} else {
+			const expected = movedSections(source, shifter, entry.id)
 
-			continue
+			if (expected !== null && conditionsKey(expected, dxfs) === conditionsKey(current, dxfs)) continue
 		}
 
-		const expected = movedSections(source, shifter, entry.id)
+		if (own === null && anywhere === null) {
+			const pool = new Map<string, string[]>()
 
-		if (expected === null || conditionsKey(expected, dxfs) !== conditionsKey(currentConditions(workbook, model), dxfs)) return refused
+			for (const table of source.tables) sourceRules(table, shifter, source.styles, true, pool)
+
+			anywhere = pool
+		}
+
+		const pool =
+			own === null
+				? new Map([...(anywhere ?? [])].map(([key, list]) => [key, [...list]]))
+				: sourceRules(own, shifter, source.styles, false)
+		const markup = writtenSheet(current, dxfs, entry.name, pool, styles)
+
+		if (markup === null) return null
+
+		sheets.set(entry.id, markup)
+	}
+
+	return { sheets, styles: styles.markup }
+}
+
+// The package's styles with those added read over them, as a reading of the written file has them.
+function writtenStyles(source: OdsSource, added: string): OdsCellStyles {
+	let styleSheet = source.styles.styleSheet
+
+	if (added !== "") {
+		const document = parseXml(
+			encodeUtf8(
+				`<office:document-content xmlns:office="${OdfNs.office}" xmlns:style="${OdfNs.style}" xmlns:fo="${OdfNs.fo}"><office:automatic-styles>${added}</office:automatic-styles><office:body/></office:document-content>`
+			)
+		)
+
+		styleSheet = styleSheet.withAutomatic({
+			document,
+			namespaces: new Namespaces(document),
+			root: document.documentElement(),
+			bodyStart: -1,
+			sliced: false
+		})
+	}
+
+	return new OdsCellStyles(styleSheet, new OdfStyleResolver(styleSheet), new OdsIssues())
+}
+
+// What formats written so read back as: conditional formatting sections.
+function readBack(markup: string, sheet: string, styles: OdsCellStyles): string {
+	if (markup === "") return ""
+
+	const document = parseXml(encodeUtf8(`<r xmlns:calcext="${OdfNs.calcext}">${markup}</r>`))
+	const element = readElement(document, new Namespaces(document), document.firstChildElement(document.documentElement()))
+
+	return conditionalMarkup(conditionalSections([element], sheet, styles, new OdsIssues()))
+}
+
+// Whether the package's styles.xml can take common styles (what the save's withCommonStyles needs of it), by source.
+const placeable = new WeakMap<OdsSource, boolean>()
+
+function holdsCommonStyles(source: OdsSource): boolean {
+	let verdict = placeable.get(source)
+
+	if (verdict === undefined) {
+		const styles = source.styles.styleSheet.stylesDocument
+
+		verdict = styles !== undefined && withCommonStyles(styles.raw(styles.documentElement()), "") !== null
+		placeable.set(source, verdict)
+	}
+
+	return verdict
+}
+
+// Whether the conditional formatting the model holds now can be written: each table's source formats moved as the
+// sheets were, or formats written anew that read back as the model's.
+export function conditionsRefusal(document: XlsxDocument, source: OdsSource, shifter: Shifter): SheetRefusal | null {
+	const refused: SheetRefusal = { reason: "unsupported", detail: "conditionalFormatting" }
+	const plan = conditionsPlan(document, source, shifter, false)
+
+	if (plan === null) return refused
+	if (plan.sheets.size === 0) return null
+	// The save adds new looks to styles.xml's common styles.
+	if (plan.styles !== "" && !holdsCommonStyles(source)) return refused
+
+	const workbook = document.workbook
+	const styles = writtenStyles(source, plan.styles)
+
+	for (const [id, markup] of plan.sheets) {
+		const entry = workbook.sheets.find(candidate => candidate.id === id)
+		const model = entry?.model ?? null
+
+		if (entry === undefined || model === null) return refused
+
+		const read = readBack(markup, entry.name, styles)
+
+		if (conditionsKey(read, styles.table.dxfs) !== conditionsKey(currentConditions(workbook, model), workbook.styles.dxfs))
+			return refused
 	}
 
 	return null

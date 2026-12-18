@@ -153,8 +153,9 @@ export interface DocxPdfPage {
 // A drawing's display list as data (core/drawingml/pdf.ts paints it), scaled from its frame onto the object box.
 export type DocxPdfDrawing = PdfDrawingData
 
+// effects: the drawing has shadows or effects (drawn on screen or not), which the PDF leaves out.
 export type DocxPdfObject =
-	| { readonly kind: "drawing"; readonly id: number; readonly drawing: DocxPdfDrawing; readonly alt?: string }
+	| { readonly kind: "drawing"; readonly id: number; readonly drawing: DocxPdfDrawing; readonly alt?: string; readonly effects?: true }
 	| { readonly kind: "math"; readonly id: number; readonly tree: MathElement; readonly fontSize: number }
 	| { readonly kind: "separator"; readonly id: number }
 	| { readonly kind: "checkbox"; readonly id: number; readonly checked: boolean }

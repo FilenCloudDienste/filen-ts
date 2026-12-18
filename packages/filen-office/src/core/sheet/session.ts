@@ -136,6 +136,9 @@ export interface SheetSessionDocument {
 	checkEdit?(touched: ReadonlyMap<SheetId, readonly SheetRange[]>, command: SheetCommand): SheetRefusal | null
 	// The edit checkEdit refused was undone: whatever it recorded of its own goes with it.
 	editUndone?(): void
+	// After an edit, its undo or redo: what its results derive from is brought up to date (formulas reading tables the
+	// edit resized or whose columns it changed calculated again), reporting what that changed.
+	settle?(changes: SheetChangeSink): void | Promise<void>
 	// The circular references, when they changed since last asked (null otherwise): asked after each change.
 	circularReferences?(): { readonly cells: readonly SheetCell[]; readonly introduced: boolean } | null
 }
@@ -933,6 +936,14 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	// The cells whose look follows the changed cells (SheetFeature.dependents) join the change. Cells moved by a
 	// structure edit count as changed from where the edit is to the sheet's end.
 	private dependents(collector: ChangeCollector): void {
+		if (this.registry.layoutDependents.length > 0 && collector.layouts.size > 0) {
+			const context = this.readContext(undefined)
+			const add = (sheet: SheetId, range: SheetRange): void => collector.look(sheet, range)
+
+			for (const sheet of collector.layouts)
+				if (this.document.isReady(sheet)) for (const dependents of this.registry.layoutDependents) dependents(context, sheet, add)
+		}
+
 		if (this.registry.dependents.length === 0 || (collector.contents.size === 0 && collector.moves.length === 0)) return
 
 		const context = this.readContext(undefined)
@@ -1271,6 +1282,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			this.history.record(handled)
 		}
 
+		await this.document.settle?.(collector)
 		this.rebuildLater()
 
 		return { ok: true, change: this.change(collector) }
@@ -1311,6 +1323,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			await entry.step.undo(collector)
 			this.history.undone()
+			await this.document.settle?.(collector)
 			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }
@@ -1327,6 +1340,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			await entry.step.redo(collector)
 			this.history.redone()
+			await this.document.settle?.(collector)
 			this.rebuildLater()
 
 			return { ok: true, change: this.change(collector) }

@@ -48,18 +48,23 @@ describe("the document engine opening ODT", () => {
 		expect(pages.length).toBe(2)
 	})
 
-	it("refuses an encrypted package with a typed reason", async () => {
-		const manifest =
-			'<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="1000"><manifest:encryption-data manifest:checksum-type="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0#sha256-1k" manifest:checksum="AAAA"><manifest:algorithm manifest:algorithm-name="http://www.w3.org/2001/04/xmlenc#aes256-cbc" manifest:initialisation-vector="AAAA"/><manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:key-size="32" manifest:iteration-count="100000" manifest:salt="AAAA"/></manifest:encryption-data></manifest:file-entry></manifest:manifest>'
-		const bytes = buildZip([
-			{ name: "mimetype", data: text("application/vnd.oasis.opendocument.text"), method: 0 },
-			{ name: "content.xml", data: new Uint8Array(1000).fill(7) },
-			{ name: "META-INF/manifest.xml", data: text(manifest) }
-		])
-		const { events } = await run(bytes)
-		const error = events.find(event => event.type === "error")
+	it("refuses an encrypted package with a typed reason: a password opens it, or nothing does", async () => {
+		const encrypted = (algorithm: string): string =>
+			`<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="1000"><manifest:encryption-data manifest:checksum-type="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0#sha256-1k" manifest:checksum="AAAA"><manifest:algorithm manifest:algorithm-name="${algorithm}" manifest:initialisation-vector="AAAA"/><manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:key-size="32" manifest:iteration-count="100000" manifest:salt="AAAA"/></manifest:encryption-data></manifest:file-entry></manifest:manifest>`
+		const reason = async (algorithm: string): Promise<string | undefined> => {
+			const bytes = buildZip([
+				{ name: "mimetype", data: text("application/vnd.oasis.opendocument.text"), method: 0 },
+				{ name: "content.xml", data: new Uint8Array(1000).fill(7) },
+				{ name: "META-INF/manifest.xml", data: text(encrypted(algorithm)) }
+			])
+			const { events } = await run(bytes)
+			const error = events.find(event => event.type === "error")
 
-		expect(error?.type === "error" ? error.reason : undefined).toBe("unsupportedEncryption")
+			return error?.type === "error" ? error.reason : undefined
+		}
+
+		expect(await reason("http://www.w3.org/2001/04/xmlenc#aes256-cbc")).toBe("needsPassword")
+		expect(await reason("http://www.w3.org/2001/04/xmlenc#tripledes-cbc")).toBe("unsupportedEncryption")
 	})
 
 	it("opens no ODT on a host without the translator (the in-thread editor)", async () => {

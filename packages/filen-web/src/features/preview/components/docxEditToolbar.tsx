@@ -40,9 +40,18 @@ import {
 	type DocxEditorCommandInfo,
 	type DocxEditorSnapshot,
 	type DocxFontChoice,
-	type DocxParagraphStyle,
 	type LockReason
 } from "@filen/office/core/docx/edit"
+import type { DocxStyleEntry } from "@filen/office/core/docx/paged"
+import {
+	applyStyleCommand,
+	galleryEntries,
+	styleEntryCurrent,
+	styleEntryKey,
+	useParagraphStyleLabel,
+	useStyleEntryLabel
+} from "@/features/preview/components/docxStyles.logic"
+import { StylePreviewLabel, StylesPaneButton } from "@/features/preview/components/docxStyles"
 import { canZoomIn, canZoomOut, type DocxMarkupMode } from "@filen/office/dom/docx"
 import { cn } from "@filen/shared"
 import {
@@ -56,7 +65,6 @@ import {
 	shortcutKeys,
 	single,
 	slotCommands,
-	styleLabel,
 	type DocxInputRequest,
 	type DocxPainterState,
 	type DocxRequestInput,
@@ -69,6 +77,8 @@ import { DocxDrawingMenu, DocxPictureCrop } from "@/features/preview/components/
 import { DocxFormatControls, DocxFormatPainter } from "@/features/preview/components/docxFormatControls"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { DocxBreaksMenu } from "@/features/preview/components/docxInsertMenu"
+import { DocxListMenu, type DocxListMenuKind } from "@/features/preview/components/docxListMenus"
+import { DocxBordersMenu, DocxParagraphShadingButton } from "@/features/preview/components/docxParagraphBorders"
 import { docxInsertGroups, docxReferencesGroups, docxReviewGroups, docxTableGroups } from "@/features/preview/components/docxRibbonGroups"
 import type { DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import { reflowCommands } from "@/features/preview/components/docxReflow.logic"
@@ -104,6 +114,7 @@ import { useBindings } from "@/lib/keymap/registry"
 import { ariaKeyShortcuts } from "@/lib/keymap/keyText"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
 import { DOCX_KEY_ACTIONS, lineSpacingAction } from "@/features/preview/lib/docxKeymap"
+import type { PreviewKey } from "@/lib/i18n"
 
 // The Word document editor's ribbon (officeRibbon.tsx), as Word for the web's simplified ribbon: File, Home
 // (undo, clipboard, font, paragraph, styles, editing), Insert, Layout, References, Review, View, and the contextual
@@ -153,6 +164,8 @@ const BREAKS = [...INSERT_SLOT, ...LAYOUT_SLOT]
 const LINE_SPACING = COMMAND_LABELS["paragraph.lineSpacing"] !== undefined
 const PARAGRAPH_DIALOG = COMMAND_LABELS["paragraph.indent"] !== undefined || COMMAND_LABELS["paragraph.spacing"] !== undefined
 const PAGE_SETUP = COMMAND_LABELS["page.setup"] !== undefined
+const BORDERS = COMMAND_LABELS["paragraph.borders"] !== undefined
+const SHADING = COMMAND_LABELS["paragraph.shading"] !== undefined
 
 // A button's width with its gap, a dropdown trigger's, as the browsers lay them out (ribbonFit's estimates).
 const BUTTON = 30
@@ -202,9 +215,11 @@ export interface DocxEditToolbarProps {
 	reflow: boolean
 	onReflowChange: (reflow: boolean) => void
 	surface: DocxSurface
-	// The paragraph styles the picker offers (offeredParagraphStyles), the document's fonts and the theme part
-	// of the colour pickers: the same for the editor's lifetime.
-	styles: readonly DocxParagraphStyle[]
+	// The document's styles (docxStyleList; the gallery offers its quick ones), the document's fonts and the theme
+	// part of the colour pickers.
+	styleEntries: readonly DocxStyleEntry[]
+	// The Styles pane: shown or not (Home > Styles).
+	stylesPane?: { open: boolean; onChange: (open: boolean) => void } | undefined
 	fonts: readonly DocxFontChoice[]
 	theme: readonly (readonly DocxSwatch[])[]
 	painter: DocxPainterState
@@ -311,33 +326,37 @@ function FormattingMarksButton({
 const STYLE_MIXED = "mixed"
 const STYLE_CUSTOM = "custom"
 
+// Home > Styles' gallery: the document's quick styles, each shown in its own formatting (Word's Styles gallery);
+// the selection's style is the one shown.
 export function StylePicker({
-	styles,
-	style,
-	styleName,
+	entries,
+	paragraph,
 	disabled,
 	execute
 }: {
-	styles: readonly DocxParagraphStyle[]
-	style: DocxEditorSnapshot["paragraph"]["style"]
-	styleName: string
+	entries: readonly DocxStyleEntry[]
+	paragraph: DocxEditorSnapshot["paragraph"] | undefined
 	disabled: boolean
 	execute: (command: DocxEditorCommand) => void
 }) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
-	const value = style ?? STYLE_MIXED
-	const labelOf = (option: DocxParagraphStyle): string => {
-		const label = styleLabel(option)
-
-		return label.key === "previewDocxStyleHeading" ? t(label.key, { level: label.level }) : t(label.key)
-	}
-	// A style the document's protection locks shows as the selection's own, not as an offer.
-	const offered = styles.includes(value as DocxParagraphStyle)
-	const shown = offered || value === STYLE_MIXED ? value : STYLE_CUSTOM
+	const offered = galleryEntries(entries, paragraph)
+	const label = useStyleEntryLabel()
+	const paragraphLabel = useParagraphStyleLabel()
+	const current =
+		offered.find(entry => entry.kind === "paragraph" && styleEntryCurrent(entry, paragraph)) ??
+		offered.find(entry => entry.builtIn !== null && entry.builtIn === paragraph?.style)
+	const shown =
+		paragraph === undefined || paragraph.style === "mixed" || paragraph.style === null
+			? STYLE_MIXED
+			: current === undefined
+				? STYLE_CUSTOM
+				: styleEntryKey(current)
+	const customLabel = shown === STYLE_CUSTOM ? paragraphLabel(paragraph) : ""
 	const items = [
-		...styles.map(option => ({ value: option, label: labelOf(option) })),
-		{ value: STYLE_CUSTOM, label: value === STYLE_CUSTOM ? styleName : labelOf(value as DocxParagraphStyle) },
+		...offered.map(entry => ({ value: styleEntryKey(entry), label: label(entry) })),
+		{ value: STYLE_CUSTOM, label: customLabel },
 		{ value: STYLE_MIXED, label: t("previewDocxStyleMixed") }
 	]
 
@@ -349,10 +368,11 @@ export function StylePicker({
 			onOpenChange={focus.opened}
 			onOpenChangeComplete={focus.settled}
 			onValueChange={next => {
-				const chosen = styles.find(option => option === next)
+				const chosen = offered.find(entry => styleEntryKey(entry) === next)
+				const command = chosen === undefined ? undefined : applyStyleCommand(chosen)
 
-				if (chosen !== undefined) {
-					execute({ type: "style.set", style: chosen })
+				if (command !== undefined) {
+					execute(command)
 					focus.ran()
 				}
 			}}
@@ -366,17 +386,18 @@ export function StylePicker({
 			</SelectTrigger>
 			<SelectContent data-preview-surface>
 				<SelectGroup>
-					{styles.map(option => (
+					{offered.map(entry => (
 						<SelectItem
-							key={option}
-							value={option}
+							key={styleEntryKey(entry)}
+							value={styleEntryKey(entry)}
 						>
-							{labelOf(option)}
+							<StylePreviewLabel
+								entry={entry}
+								label={label(entry)}
+							/>
 						</SelectItem>
 					))}
-					{shown === STYLE_CUSTOM ? (
-						<SelectItem value={STYLE_CUSTOM}>{items.find(item => item.value === STYLE_CUSTOM)?.label}</SelectItem>
-					) : null}
+					{shown === STYLE_CUSTOM ? <SelectItem value={STYLE_CUSTOM}>{customLabel}</SelectItem> : null}
 					{shown === STYLE_MIXED ? <SelectItem value={STYLE_MIXED}>{t("previewDocxStyleMixed")}</SelectItem> : null}
 				</SelectGroup>
 			</SelectContent>
@@ -663,7 +684,8 @@ function PageIndicator({ pages, onGoTo, onClosed }: { pages: DocxPageStore; onGo
 	)
 }
 
-function tabsOf(t: TFunction<"preview">, table: boolean, picture: boolean): RibbonTab[] {
+// `picture`: the contextual tab's name while a drawing is selected (Word's Picture Format or Shape Format).
+function tabsOf(t: TFunction<"preview">, table: boolean, picture: PreviewKey | null): RibbonTab[] {
 	return [
 		{ id: "home", label: t("previewOfficeRibbonTabHome") },
 		{ id: "insert", label: t("previewOfficeRibbonTabInsert") },
@@ -672,7 +694,7 @@ function tabsOf(t: TFunction<"preview">, table: boolean, picture: boolean): Ribb
 		{ id: "review", label: t("previewOfficeRibbonTabReview") },
 		{ id: "view", label: t("previewOfficeRibbonTabView") },
 		...(table ? [{ id: "table", label: t("previewDocxTableGroup"), contextual: true }] : []),
-		...(picture ? [{ id: "picture", label: t("previewDocxPictureGroup"), contextual: true }] : [])
+		...(picture === null ? [] : [{ id: "picture", label: t(picture), contextual: true }])
 	]
 }
 
@@ -682,9 +704,16 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 	const [selected, setSelected] = useState("home")
 	const locked = snapshot?.selection.locked ?? null
 	const table = TABLE_SLOT.length > 0 && snapshot?.context.table != null
-	const picture = PICTURE_SLOT.length > 0 && snapshot?.context.drawing != null
-	const pictureItems = picture ? drawingItems(PICTURE_SLOT, props.surface) : []
-	const tabs = tabsOf(t, table, pictureItems.length > 0)
+	const several = snapshot?.context.drawings != null
+	const picture = PICTURE_SLOT.length > 0 && (snapshot?.context.drawing != null || several)
+	const drawing = snapshot?.context.drawing ?? null
+	const pictureItems = picture ? drawingItems(PICTURE_SLOT, props.surface, drawing, several) : []
+	const pictureLabel: PreviewKey = several
+		? "previewDocxShapesSelected"
+		: drawing === null || drawing.kind === "picture"
+			? "previewDocxPictureGroup"
+			: "previewDocxShapeFormatGroup"
+	const tabs = tabsOf(t, table, pictureItems.length > 0 ? pictureLabel : null)
 	// A contextual tab whose object is no longer selected gives way to Home.
 	const tab = tabs.some(entry => entry.id === selected) ? selected : "home"
 	const percent = Math.round(props.zoom * 100)
@@ -711,6 +740,24 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 			execute={execute}
 		/>
 	)
+	const listMenu = (kind: DocxListMenuKind): ReactNode => (
+		<DocxListMenu
+			key={`menu-${kind}`}
+			kind={kind}
+			libraryEnabled={snapshot !== undefined && !readOnly && snapshot.enabled["list.library"]}
+			restartEnabled={snapshot !== undefined && !readOnly && snapshot.enabled["list.restart"]}
+			continueEnabled={snapshot !== undefined && !readOnly && snapshot.enabled["list.continue"]}
+			execute={execute}
+			requestInput={props.requestInput}
+		/>
+	)
+	// Bullets and Numbering each with their library ▾, Multilevel list ▾ after them (Word's order).
+	const listButton = (command: DocxToolbarCommand): ReactNode =>
+		command.info.type === "list.bullet"
+			? [button(command), listMenu("bullet")]
+			: command.info.type === "list.numbered"
+				? [button(command), listMenu("numbered"), listMenu("multilevel")]
+				: button(command)
 	const lineSpacing = single(snapshot?.values.lineSpacing ?? null)
 	const lineSpacingMenu = LINE_SPACING ? (
 		<LineSpacingMenu
@@ -725,7 +772,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 				label={t("previewDocxParagraphAction")}
 				icon={<PilcrowIcon />}
 				text={text ? t("previewDocxParagraphAction") : undefined}
-				disabled={commandOff("paragraph.indent") && commandOff("paragraph.spacing")}
+				disabled={commandOff("paragraph.indent") && commandOff("paragraph.spacing") && commandOff("paragraph.flow")}
 				onClick={() => {
 					props.requestInput("paragraph.indent")
 				}}
@@ -811,15 +858,33 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 					icon: PilcrowIcon,
 					width:
 						(LISTS.length + ALIGN.length) * BUTTON +
+						3 * MENU +
 						(LINE_SPACING ? MENU : 0) +
 						(PARAGRAPH_DIALOG ? BUTTON : 0) +
+						(BORDERS ? MENU : 0) +
+						(SHADING ? BUTTON : 0) +
 						(FORMATTING_MARKS === undefined ? 0 : BUTTON),
 					priority: 5,
 					content: (
 						<>
-							{LISTS.map(button)}
+							{LISTS.map(command => listButton(command))}
 							{ALIGN.map(button)}
 							{lineSpacingMenu}
+							{SHADING ? (
+								<DocxParagraphShadingButton
+									values={snapshot?.values}
+									theme={props.theme}
+									disabled={commandOff("paragraph.shading")}
+									execute={execute}
+								/>
+							) : null}
+							{BORDERS ? (
+								<DocxBordersMenu
+									values={snapshot?.values}
+									disabled={commandOff("paragraph.borders")}
+									execute={execute}
+								/>
+							) : null}
 							{paragraphDialog(false)}
 							{FORMATTING_MARKS === undefined ? null : (
 								<FormattingMarksButton
@@ -836,17 +901,24 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 					id: "styles",
 					label: t("previewDocxRibbonStyles"),
 					icon: TypeIcon,
-					width: 146,
+					width: props.stylesPane === undefined ? 146 : 146 + BUTTON,
 					priority: 4,
-					single: true,
+					single: props.stylesPane === undefined,
 					content: (
-						<StylePicker
-							styles={props.styles}
-							style={snapshot?.paragraph.style ?? null}
-							styleName={snapshot?.paragraph.styleName ?? ""}
-							disabled={snapshot === undefined || readOnly || !snapshot.enabled["style.set"]}
-							execute={execute}
-						/>
+						<>
+							<StylePicker
+								entries={props.styleEntries}
+								paragraph={snapshot?.paragraph}
+								disabled={snapshot === undefined || readOnly || !snapshot.enabled["style.apply"]}
+								execute={execute}
+							/>
+							{props.stylesPane === undefined ? null : (
+								<StylesPaneButton
+									open={props.stylesPane.open}
+									onChange={props.stylesPane.onChange}
+								/>
+							)}
+						</>
 					)
 				},
 				{
@@ -1065,7 +1137,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 		case "picture":
 			groups.push({
 				id: "picture",
-				label: t("previewDocxPictureGroup"),
+				label: t(pictureLabel),
 				icon: ImageIcon,
 				width: pictureItems.length * 38,
 				priority: 3,
@@ -1073,6 +1145,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 					<DocxDrawingMenu
 						{...slotProps(PICTURE_SLOT)}
 						items={pictureItems}
+						theme={props.theme}
 					/>
 				)
 			})

@@ -16,6 +16,7 @@ import { mediaContentType } from "../../../core/xlsx/drawings/mediaTypes"
 import type { SheetDrawingData } from "../../../core/xlsx/drawings/render"
 import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
+import { paintDrawingEffects } from "../../docx/paint/effects"
 import { anchorBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
 import type { SheetGridTheme } from "../theme"
@@ -175,12 +176,15 @@ async function drawingMarkup(job: PrintJob, drawing: SheetDrawingData, width: nu
 
 	// A sheet has no font loading of its own: text draws in the fonts installed by the names it gives, as cells do.
 	const runFonts = installedRunFonts(drawing.texts)
+	const idPrefix = `fop${String(painted)}-`
 	const svg = paintDrawing(runFonts === undefined ? drawing : { ...drawing, runFonts }, {
 		document,
-		idPrefix: `fop${String(painted)}-`,
+		idPrefix,
 		measureText: (text, font) => job.measure(font, text),
 		imageUrl: image => inline?.get(image) ?? urls.get(image.svgPartName ?? image.partName ?? "")
 	})
+
+	paintDrawingEffects(svg, drawing.effects, drawing.width, drawing.height, idPrefix)
 
 	svg.setAttribute("width", String(width))
 	svg.setAttribute("height", String(height))

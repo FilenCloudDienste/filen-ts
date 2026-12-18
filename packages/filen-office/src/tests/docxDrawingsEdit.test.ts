@@ -980,6 +980,13 @@ describe("docx drawings on the pages", () => {
 			rotatable: true,
 			placeable: true,
 			croppable: true,
+			fillable: false,
+			outlinable: true,
+			orderable: false,
+			fill: null,
+			line: null,
+			lineWidth: null,
+			text: null,
 			lockAspect: true,
 			pos: 3
 		} as const
@@ -1239,6 +1246,13 @@ describe("docx picture crop", () => {
 			rotatable: true,
 			placeable: true,
 			croppable: true,
+			fillable: false,
+			outlinable: true,
+			orderable: false,
+			fill: null,
+			line: null,
+			lineWidth: null,
+			text: null,
 			lockAspect: true,
 			pos: 3
 		} as const

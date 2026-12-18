@@ -98,6 +98,8 @@ export interface FixtureOptions {
 	readonly layouts?: readonly FixtureLayout[]
 	// Layouts written after `layouts` (numbered on from them) that the master's sldLayoutIdLst does not list.
 	readonly unlistedLayouts?: readonly FixtureLayout[]
+	// The master's p:sldLayoutIdLst entries in place of one per layout (the master's relationship to layout n is rId<n>).
+	readonly layoutIdList?: string
 	// Markup inside p:presentation after p:notesSz (defaultTextStyle, custShowLst, extLst, modifyVerifier).
 	readonly presentation?: string
 	readonly presentationAttributes?: string
@@ -222,7 +224,7 @@ export function buildPptx(options: FixtureOptions): Uint8Array {
 
 	files["ppt/slideMasters/slideMaster1.xml"] =
 		`${XML}<p:sldMaster ${NS}>${options.master ?? tree(MASTER_SHAPES).replace("<p:cSld>", '<p:cSld name="Office Theme"><p:bg><p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>')}` +
-		`<p:clrMap ${COLOR_MAP}/><p:sldLayoutIdLst>${layouts.map((_, index) => `<p:sldLayoutId id="${2147483649 + index}" r:id="rId${index + 1}"/>`).join("")}</p:sldLayoutIdLst>` +
+		`<p:clrMap ${COLOR_MAP}/><p:sldLayoutIdLst>${options.layoutIdList ?? layouts.map((_, index) => `<p:sldLayoutId id="${2147483649 + index}" r:id="rId${index + 1}"/>`).join("")}</p:sldLayoutIdLst>` +
 		`${options.masterAfter ?? MASTER_TX_STYLES}</p:sldMaster>`
 	files["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = rels([
 		...layouts.map((_, index) => [`rId${index + 1}`, "slideLayout", `../slideLayouts/slideLayout${index + 1}.xml`] as const),

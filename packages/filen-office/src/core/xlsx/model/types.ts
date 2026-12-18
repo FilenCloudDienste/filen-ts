@@ -436,6 +436,13 @@ export interface XlsxSheetModel {
 	// sheetPr pageSetUpPr fitToPage (§18.3.1.65): print fitted to pageSetup's fitToWidth by fitToHeight pages.
 	// Undefined: as the source has it.
 	fitToPage?: boolean
+	// sheetPr outlinePr summaryBelow and summaryRight false: a group's summary row sits above it, its summary column
+	// left of it. Read only: the section keeps them as written.
+	summaryAbove?: boolean
+	summaryLeft?: boolean
+	// Rows grouped, ungrouped, collapsed or expanded since open: an OpenDocument save writes the row groups from the
+	// rows' outline levels instead of copying the source's.
+	rowGroupsEdited?: boolean
 	// A sheet with no part in the source (a duplicated one): its root's start tag, when it takes another part's
 	// (namespaces, mc:Ignorable); without one the writer makes a plain root.
 	readonly freshRoot?: string | undefined
@@ -690,6 +697,13 @@ export interface XlsxDxf {
 	readonly protection?: XlsxCellProtection
 }
 
+// A table style styles.xml defines (§18.8.40 tableStyle): its elements (§18.8.41 tableStyleElement), each a part of a
+// table (§18.18.83 ST_TableStyleType), the dxf it shows with, and the rows or columns a stripe spans.
+export interface XlsxTableStyle {
+	readonly name: string
+	readonly elements: readonly { readonly type: string; readonly dxfId: number; readonly size: number }[]
+}
+
 export interface XlsxCellStyle {
 	readonly name: string
 	readonly xfId: number
@@ -710,6 +724,8 @@ export interface XlsxStyleTable {
 	readonly cellXfs: readonly XlsxXf[]
 	readonly cellStyles: readonly XlsxCellStyle[]
 	readonly dxfs: readonly XlsxDxf[]
+	// The table styles it defines (tableStyles), as read.
+	readonly tableStyles?: readonly XlsxTableStyle[]
 	// A custom palette (indexedColors), 0xAARRGGBB; null for the default one.
 	readonly indexedColors: readonly number[] | null
 	// Records the source holds; the writer appends what follows.
@@ -765,6 +781,8 @@ export interface XlsxRelationshipChanges {
 export interface XlsxSheetChanges {
 	// Some rows changed: RowFlag.DIRTY says which.
 	readonly rows: boolean
+	// An edit marked the rows (sheetRows), not results the engine stored (sheetResults).
+	readonly edited: boolean
 	// Sections to serialise again: by the writer an edit gave, or (sheetPr, dimension, sheetViews, sheetFormatPr,
 	// cols, mergeCells, sheetProtection) by the writer's own.
 	readonly sections: ReadonlyMap<WorksheetSection | (string & {}), XlsxSectionWriter | null>
@@ -787,6 +805,19 @@ export interface XlsxChangeLog {
 	readonly fullCalcOnLoad: boolean
 
 	sheetRows(sheet: SheetId): void
+	// An edit is about to run: results stored from now on may follow from it, whether or not it writes cells (a name
+	// pointed elsewhere, a sheet renamed that a text reference names).
+	editBegun(): void
+	// sheetRows for results the engine calculated, in `area`.
+	sheetResults(sheet: SheetId, area: SheetRange): void
+	// Results the engine calculated shown over the cells' own in `area`, or no longer shown (rows unchanged).
+	resultsShown(sheet: SheetId, area: SheetRange): void
+	// Where results the engine stored or showed once some edit began lie (they may follow from it): null for none.
+	calculatedIn(sheet: SheetId): SheetRange | null
+	// Sheet `from` copied as `to`: the copy holds the cells and results edits left in `from`.
+	sheetCopied(from: SheetId, to: SheetId): void
+	// Whether a sheet's cells were edited since open, a copy's counting its original's edits.
+	editedIn(sheet: SheetId): boolean
 	// `writer` serialises the section; without one the writer's own does (for the sections it owns).
 	sheetSection(sheet: SheetId, section: WorksheetSection | (string & {}), writer?: XlsxSectionWriter): void
 	workbookSection(section: XlsxWorkbookSection | (string & {}), writer?: XlsxWorkbookSectionWriter): void

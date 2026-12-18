@@ -20,6 +20,7 @@ import {
 	type NameBoxDefinedNames,
 	type NameBoxTarget
 } from "@/features/spreadsheet/lib/nameBox.logic"
+import { definesName, selectionReference } from "@/features/spreadsheet/names/names.logic"
 import type { SheetFormulaExtension } from "@/features/spreadsheet/formulaBar/useSheetFormula"
 import { FormulaHelper } from "@/features/spreadsheet/formulaBar/formulaHelper"
 
@@ -73,8 +74,8 @@ function offeredNames(names: NameBoxDefinedNames, sheet: SheetId, sheets: readon
 
 // The name box: the active cell's name, the workbook's names in its list, and where to go when one is typed (a cell,
 // a range, whole rows or columns, on this sheet or another, or a defined name). A sheet without cells (a chartsheet)
-// has neither: the box is empty and disabled.
-function NameBox({ grid, gridRef }: { grid: SheetGridState; gridRef: RefObject<SheetGridHandle | null> }) {
+// has neither: the box is empty and disabled. A text file holds no names: its box neither lists nor defines one.
+function NameBox({ grid, gridRef, text }: { grid: SheetGridState; gridRef: RefObject<SheetGridHandle | null>; text: boolean }) {
 	const { t } = useTranslation("preview")
 	const listId = useId()
 	const { selection, model } = grid
@@ -95,7 +96,7 @@ function NameBox({ grid, gridRef }: { grid: SheetGridState; gridRef: RefObject<S
 	const listed = typed === null || offered === null ? [] : offered.list
 
 	function askNames(): Promise<NameBoxDefinedNames> {
-		const pending = model.session.query("names.list", {}).catch(() => [])
+		const pending: Promise<NameBoxDefinedNames> = text ? Promise.resolve([]) : model.session.query("names.list", {}).catch(() => [])
 
 		asked.current = pending
 		void pending.then(found => {
@@ -124,6 +125,29 @@ function NameBox({ grid, gridRef }: { grid: SheetGridState; gridRef: RefObject<S
 		const { sheet, sheets, layout } = model.getSnapshot()
 		const place = target === null ? null : resolveNameBox(target, sheet, sheets, known)
 
+		// A new name typed over a selection defines it as the selection, as Excel's Name Box does.
+		if (
+			place === null &&
+			target?.kind === "name" &&
+			target.sheet === null &&
+			!text &&
+			model.canEdit() &&
+			definesName(target.name, sheet, known)
+		) {
+			const name = sheets.find(entry => entry.id === sheet)?.name ?? ""
+
+			void model.intent()
+			void model.command({
+				type: "names.define",
+				name: target.name,
+				scope: null,
+				formula: selectionReference(name, model.getSnapshot().selection.ranges)
+			})
+			gridRef.current?.focus()
+
+			return
+		}
+
 		if (place === null) {
 			toast.error(t("previewSheetNameBoxInvalid"))
 
@@ -150,8 +174,8 @@ function NameBox({ grid, gridRef }: { grid: SheetGridState; gridRef: RefObject<S
 		})()
 	}
 
-	function go(text: string): void {
-		const target = parseNameBox(text)
+	function go(input: string): void {
+		const target = parseNameBox(input)
 
 		setTyped(null)
 
@@ -263,6 +287,7 @@ export function SheetFormulaBar({
 	canEdit,
 	formula,
 	formulaHelper,
+	text,
 	children
 }: {
 	grid: SheetGridState
@@ -272,6 +297,8 @@ export function SheetFormulaBar({
 	formula?: SheetFormulaExtension
 	// The assistant writes formulas here (a workbook whose formulas this app calculates, never a text file).
 	formulaHelper?: boolean
+	// A text file (CSV, TSV): it holds no defined names.
+	text: boolean
 	children: ReactNode
 }) {
 	const { t } = useTranslation("preview")
@@ -303,6 +330,7 @@ export function SheetFormulaBar({
 			<NameBox
 				grid={grid}
 				gridRef={gridRef}
+				text={text}
 			/>
 			{editable && formula !== undefined ? (
 				<Tooltip>

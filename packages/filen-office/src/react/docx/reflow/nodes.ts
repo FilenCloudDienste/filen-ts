@@ -1,9 +1,10 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { Decoration, EditorView, MarkViewConstructor, NodeView, NodeViewConstructor } from "prosemirror-view"
-import { BLOCK_NODE_MARKS, docxSchema, equationTree } from "../../../core/docx/edit/index"
+import { BLOCK_NODE_MARKS, NO_SOURCE, docxSchema, equationTree } from "../../../core/docx/edit/index"
 import type { OmmlRevisionView } from "../../../core/math/index"
 import { ObjectKind, textboxStories } from "../../../core/docx/layout/objects"
 import { RevisionFlag } from "../../../core/docx/model/kinds"
+import type { PictureBullet } from "../../../core/docx/numbering/index"
 import { drawingEdit, drawingState, isNewPicture, sourceDrawing } from "../../../core/docx/objects/edit"
 import type { PagedEditor } from "../../../core/docx/paged/index"
 import type { ObjectHitKind } from "../../../core/docx/paged/objects"
@@ -15,7 +16,7 @@ import { gapRowCount, isGap } from "../edit/window"
 import { paintMath } from "../paint/math"
 import { paintObjects } from "../paint/objects"
 import type { DocxDocument } from "../store"
-import { paragraphStyle, type ReflowSource } from "./decorate"
+import { paragraphStyle, type PictureBulletWidget, type ReflowSource } from "./decorate"
 
 // The reflowed view's nodes: paragraphs and runs styled from their resolved properties, tables as HTML tables
 // that scroll sideways, pictures and equations painted as on the pages and scaled to the width, text boxes and
@@ -398,6 +399,31 @@ function paintObject(host: ReflowNodeHost, dom: HTMLElement, id: number): () => 
 	}
 }
 
+// A list marker's picture (`width` x `height` px, as the pages draw it): painted as the layout's object for it,
+// released when the widget goes.
+export function pictureBulletWidget(host: ReflowNodeHost, bullet: PictureBullet, width: number, height: number): PictureBulletWidget {
+	const releases = new WeakMap<globalThis.Node, () => void>()
+
+	return {
+		toDOM: () => {
+			const marker = element("span", "fo-docx-reflow-marker")
+			const picture = element("span", "fo-docx-reflow-bullet")
+
+			marker.contentEditable = "false"
+			picture.style.width = `${String(width)}px`
+			picture.style.height = `${String(height)}px`
+			marker.appendChild(picture)
+			releases.set(marker, paintObject(host, picture, host.editor.layout.objects.idOfBullet(bullet, width, height)))
+
+			return marker
+		},
+		destroy: dom => {
+			releases.get(dom)?.()
+			releases.delete(dom)
+		}
+	}
+}
+
 // A picture or shape at the width it has, never wider than the view (scaled down keeping its proportions); a
 // text box's stories as nested views; a picture inserted since the document opened from its bytes.
 function drawingView(host: ReflowNodeHost, session: ReflowSource, node: Node, getPos: () => number | undefined): NodeView {
@@ -406,7 +432,7 @@ function drawingView(host: ReflowNodeHost, session: ReflowSource, node: Node, ge
 	const context = session.context
 	const state = drawingState(context, node)
 	const objects = editor.layout.objects
-	const id = isNewPicture(node) ? -1 : objects.idOf(session.story.part.index, node.attrs["src"] as number)
+	const id = node.attrs["src"] === NO_SOURCE ? -1 : objects.idOf(session.story.part.index, node.attrs["src"] as number)
 	const width = state.cx > 0 ? state.cx / EMU_PER_PAGE_PX : (objects.widths[id] ?? 0)
 	const height = state.cy > 0 ? state.cy / EMU_PER_PAGE_PX : (objects.heights[id] ?? 0)
 	// Its text boxes' stories, from the document (whether or not the layout has seen the drawing).

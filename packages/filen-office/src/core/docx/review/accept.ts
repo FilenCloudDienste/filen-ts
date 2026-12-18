@@ -30,6 +30,7 @@ import {
 	NO_SOURCE,
 	docxSchema,
 	markerNodeAttrs,
+	paragraphAttrsOf,
 	survivorsOf,
 	tableEdge,
 	type MarkerAttrs,
@@ -932,15 +933,7 @@ function sourcePropertyChange(session: DocxEditorSession, node: Node): Paragraph
 
 	if (previous === undefined) return undefined
 
-	return {
-		styleId: previous.styleId ?? null,
-		numId: previous.numbering?.numId ?? null,
-		ilvl: previous.numbering?.ilvl ?? null,
-		align: previous.alignment ?? null,
-		indent: previous.indent ?? null,
-		spacing: previous.spacing ?? null,
-		borders: previous.borders ?? null
-	}
+	return paragraphAttrsOf(previous)
 }
 
 // Whether a locked block's source holds tracked changes (they stay as they are).

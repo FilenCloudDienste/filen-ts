@@ -904,6 +904,9 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 		}
 	}
 
+	// The pictures, read from the package once the conversion writes them.
+	for (const [name, part] of odsFacts.drawings.media) if (!ods.changes.parts.has(name)) parts.set(name, await part.read())
+
 	const legacy = new Map<number, string>()
 
 	noteDrawings(parts, overrides, ods, legacy)

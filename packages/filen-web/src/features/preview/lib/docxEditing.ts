@@ -9,6 +9,7 @@ import {
 	type RevertibleUnit
 } from "@filen/office/core/docx/edit"
 import { DocxSaveError, prepareDocxSave, writerProof } from "@filen/office/core/docx/write"
+import { isSealedOdfPackage } from "@filen/office/core/odf"
 import type { ConvertEdited } from "@/features/preview/lib/docxLiveFile"
 import { OFFICE_HYPHENATION_URLS } from "virtual:office-hyphenation"
 import { fetchFontAssets, hyphenationLibrary, windowServices, type DocxUnlockedDocument } from "@filen/office/dom/docx"
@@ -70,7 +71,7 @@ export interface DocxEditingBackend {
 	readonly untranslated?: number
 	// What makes the document view-only that the package edited does not say (a signed ODT): saved as a new file only.
 	readonly gate?: DocxEditingOptions["gate"]
-	// The file's own format when the editor's settings must stay within what its writer accepts (an ODT).
+	// The file's own format when the editor's settings must stay within what its writer accepts (an ODT, an RTF).
 	readonly format?: DocxEditingOptions["format"]
 }
 
@@ -149,8 +150,9 @@ export async function takeProtectedDocument(document: DocxUnlockedDocument, sign
 	}
 }
 
-// What a save of a password-protected document hands to the upload must be sealed (a compound file, never
-// the decrypted zip): checked once more right before it leaves the editor.
+// What a save of a password-protected document hands to the upload must be sealed, never the decrypted zip: an
+// Office document as a compound file, an OpenDocument package with every stream encrypted. Checked once more right
+// before it leaves the editor.
 export class DocxPlaintextUploadError extends Error {
 	constructor() {
 		super("A password-protected document's save is not sealed")
@@ -159,8 +161,10 @@ export class DocxPlaintextUploadError extends Error {
 	}
 }
 
-export function assertSealedUpload(bytes: Uint8Array, encrypted: boolean): void {
-	if (encrypted && !isSealedOfficeFile(bytes)) {
+export type SealedUpload = "office" | "odf"
+
+export async function assertSealedUpload(bytes: Uint8Array, sealed: SealedUpload | undefined): Promise<void> {
+	if (sealed === "office" ? !isSealedOfficeFile(bytes) : sealed === "odf" ? !(await isSealedOdfPackage(bytes)) : false) {
 		throw new DocxPlaintextUploadError()
 	}
 }

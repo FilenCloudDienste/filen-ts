@@ -78,7 +78,11 @@ async function mount(canEdit: boolean) {
 	const model = await openGrid(await workbook([{ name: "One", rows: [[1, 2]] }]), "xlsx")
 	const edit = vi.fn(() => true)
 	const focus = vi.fn()
-	const clipboard = { copy: vi.fn(() => Promise.resolve("done" as const)), paste: vi.fn(() => Promise.resolve("blocked" as const)) }
+	const clipboard = {
+		copy: vi.fn(() => Promise.resolve("done" as const)),
+		paste: vi.fn(() => Promise.resolve("blocked" as const)),
+		pasteSpecial: vi.fn(() => Promise.resolve("done" as const))
+	}
 	const holder: { touch: SheetTouch | null } = { touch: null }
 
 	render(

@@ -63,7 +63,7 @@ type Resolved =
 
 // The formulas Excel writes for the rules that test text, blanks, errors and dates, for the rule's first cell
 // (written when the file has none).
-function impliedFormula(rule: CfRule, cell: string): string | null {
+export function impliedFormula(rule: Pick<CfRule, "type" | "text" | "timePeriod">, cell: string): string | null {
 	const text = `"${(rule.text ?? "").replace(/"/gu, '""')}"`
 
 	switch (rule.type) {

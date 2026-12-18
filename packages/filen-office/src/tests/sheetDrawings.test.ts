@@ -517,6 +517,57 @@ describe("sheet drawings", () => {
 		session.close()
 	})
 
+	it("draws a shape's effects: its outer shadow on its item, a glow and a reflection around the drawing", async () => {
+		const shape =
+			"<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>" +
+			"<xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>" +
+			'<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="Glowing"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="381000"/></a:xfrm>' +
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>' +
+			'<a:effectLst><a:glow rad="63500"><a:srgbClr val="00B0F0"/></a:glow><a:outerShdw blurRad="50800" dist="38100" dir="2700000"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw>' +
+			'<a:reflection blurRad="6350" stA="50000" endA="300" endPos="55000" dir="5400000" sy="-100000" algn="bl" rotWithShape="0"/></a:effectLst></xdr:spPr></xdr:sp>' +
+			"<xdr:clientData/></xdr:twoCellAnchor>"
+		const bytes = buildFixture({
+			...DRAWINGS,
+			parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(shape), type: TYPES.drawing } }
+		})
+		const { session, sheets } = await openDrawings(bytes)
+		const sheet = sheets[0] ?? 0
+		const object = objectOf(await drawingsOf(session, sheet), "Glowing")
+		const rendered = await session.query("drawing.render", { sheet, key: object.key, stamp: object.stamp })
+		const drawing = rendered?.kind === "drawing" ? rendered.drawing : undefined
+
+		expect(drawing?.shadows.length).toBe(1)
+		expect(drawing?.itemInts[ItemInt.SHADOW]).toBe(0)
+		expect(drawing?.effects?.map(effect => effect.kind).sort()).toEqual(["glow", "reflection"])
+		session.close()
+	})
+
+	it("draws a grouped shape's effects around its own items", async () => {
+		const group =
+			"<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>" +
+			"<xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>" +
+			'<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Group 1"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>' +
+			'<xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1219200" cy="381000"/><a:chOff x="0" y="0"/><a:chExt cx="1219200" cy="381000"/></a:xfrm></xdr:grpSpPr>' +
+			'<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="A"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="609600" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>' +
+			'<a:effectLst><a:glow rad="63500"><a:srgbClr val="00B0F0"/></a:glow></a:effectLst></xdr:spPr></xdr:sp>' +
+			'<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="4" name="B"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="609600" y="0"/><a:ext cx="609600" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></xdr:spPr></xdr:sp>' +
+			"</xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>"
+		const bytes = buildFixture({
+			...DRAWINGS,
+			parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(group), type: TYPES.drawing } }
+		})
+		const { session, sheets } = await openDrawings(bytes)
+		const sheet = sheets[0] ?? 0
+		const object = objectOf(await drawingsOf(session, sheet), "Group 1")
+		const rendered = await session.query("drawing.render", { sheet, key: object.key, stamp: object.stamp })
+		const drawing = rendered?.kind === "drawing" ? rendered.drawing : undefined
+
+		expect(drawing?.effects).toBeUndefined()
+		expect(drawing?.elementEffects?.map(entry => entry.effects.map(effect => effect.kind))).toEqual([["glow"]])
+		expect([...(drawing?.itemEffects ?? [])]).toEqual([0, -1])
+		session.close()
+	})
+
 	it("shows no objects on a sheet whose drawing part does not read, and refuses inserting there", async () => {
 		const bytes = withMedia(
 			buildFixture({

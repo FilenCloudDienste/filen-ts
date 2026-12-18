@@ -7,6 +7,7 @@ import {
 	naError,
 	numError,
 	SheetFunctionPlugin,
+	truthOf,
 	unwrap,
 	valueError,
 	type PluginAst,
@@ -382,21 +383,13 @@ function ifBranch(ast: PluginCall, state: PluginState, evaluate: Evaluate): Plug
 	if (test === undefined || yes === undefined || ast.args.length > 3) return undefined
 
 	const condition = evaluate(test, state)
-	let taken: boolean
 
-	if (condition instanceof CellError) return condition
-	if (typeof condition === "boolean") taken = condition
-	else if (typeof condition === "number") taken = condition !== 0
-	else if (condition === EmptyValue) taken = false
-	else if (typeof condition === "string") {
-		const upper = condition.toUpperCase()
+	if (condition instanceof SimpleRangeValue) return undefined
 
-		// As the engine's IF reads text: empty text is FALSE.
-		if (upper !== "TRUE" && upper !== "FALSE" && upper !== "") return valueError()
+	const taken = truthOf(condition)
 
-		taken = upper === "TRUE"
-	} else if (typeof condition === "object" && "val" in condition) taken = condition.val !== 0
-	else return undefined
+	if (taken instanceof CellError) return taken
+	if (taken === undefined) return valueError()
 
 	const branch = taken ? yes : no
 

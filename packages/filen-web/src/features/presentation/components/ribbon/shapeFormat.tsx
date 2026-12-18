@@ -1,59 +1,102 @@
 import { useTranslation } from "react-i18next"
-import { PaintBucketIcon, PenLineIcon } from "lucide-react"
-import { oneStep, type DeckOp, type FillProps, type LineProps, type SlideRef } from "@filen/office/core/presentation"
-import { selectedShapes, useShapeSelection, type SlideShape } from "@filen/office/react/presentation"
+import { PaintBucketIcon, PaletteIcon, PenLineIcon, SparklesIcon } from "lucide-react"
+import type { DeckOp, FillProps } from "@filen/office/core/presentation"
 import { Button } from "@/components/ui/button"
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger
+} from "@/components/ui/dropdown-menu"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
-import { STANDARD_SWATCHES, keepFocus } from "@/features/office/lib/officeControls"
+import { RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
+import { OUTLINE_WEIGHTS, keepFocus } from "@/features/office/lib/officeControls"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { DocxColorButton } from "@/features/preview/components/docxFormatControls"
+import { STANDARD_PRESENTATION_SWATCHES, type PresentationSwatch } from "@/features/presentation/components/design/design.logic"
+import {
+	FormatShapeDialog,
+	formats,
+	useFormatTargets,
+	useThemeColors,
+	type FormatSection
+} from "@/features/presentation/components/ribbon/formatShapeDialog"
+import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import {
+	ARROWHEADS,
+	ARROW_PRESETS,
+	DASHES,
+	EMU_PER_PT,
+	GLOW_SIZES,
+	INNER_SHADOWS,
+	OUTER_SHADOWS,
+	REFLECTIONS,
+	SOFT_EDGES,
+	STYLE_VARIANTS,
+	effectsOp,
+	glowEffect,
+	lineEnd,
+	lineOp,
+	offersEffect,
+	propsOp,
+	shapeStyle,
+	softEdgeEffect,
+	styleSwatch,
+	type EffectFamily,
+	type EffectPreset
+} from "@/features/presentation/components/ribbon/shapeFormat.logic"
 import { sizeGroup } from "@/features/presentation/components/ribbon/sizeControls"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
+import type { PreviewKey } from "@/lib/i18n"
 
-// The Shape Format tab: the fill and the outline (colour and weight) of the selected shapes, one op for all of them,
-// and their size. An outline colour or weight pick changes that field of each shape's line and keeps the rest (its
-// weight or colour, dash, caps, joins and arrowheads).
-// Colours are sRGB, which both formats hold as they are (ODF graphic properties take no theme colours).
+// The Shape Format tab: Shape Styles (theme-coloured fill, line and effect sets), the fill and the outline (theme and
+// standard colours, weight, dashes, arrowheads, More Options in Format Shape), Shape Effects (shadow, glow, soft
+// edges, reflection) of the selected shapes, one step for all of them, and their size. An outline pick changes that
+// field of each shape's line and keeps the rest; an effect pick replaces the effects of its kind and keeps the others.
+// Theme colours are written as scheme colours (a theme change recolours them); ODP takes sRGB and only an outer
+// shadow of the effects.
 
 const BUTTON = 30
-const EMU_PER_PT = 12_700
-// PowerPoint's outline weights (pt).
-const WEIGHTS = [0.25, 0.5, 0.75, 1, 1.5, 2.25, 3, 4.5, 6] as const
+const MENU = 44
 
-function solid(rgb: string): FillProps {
-	return { kind: "solid", color: { kind: "srgb", rgb } }
+// The swatch a colour grid's pick names, with the colour it writes.
+function pickedSwatch(rows: readonly (readonly PresentationSwatch[])[], key: string): PresentationSwatch | undefined {
+	for (const row of rows) for (const swatch of row) if (swatch.key === key) return swatch
+
+	return STANDARD_PRESENTATION_SWATCHES.find(swatch => swatch.key === key)
 }
 
-// The selected shapes this tab formats and sizes: shapes and placeholders the slide may edit.
-function formats(shape: SlideShape): boolean {
-	return (shape.role === "shape" || shape.role === "placeholder") && shape.lock === undefined
+function solid(swatch: PresentationSwatch): FillProps {
+	return { kind: "solid", color: swatch.model }
 }
 
-function useFormatTargets(editor: PresentationRibbonEditor): { readonly slide: SlideRef | undefined; readonly ids: readonly number[] } {
-	const state = useShapeSelection(editor.selection)
-	const ids = selectedShapes(editor.render, state)
-		.filter(formats)
-		.map(shape => shape.id)
+// Format Shape, at a section, through the ribbon's dialog host.
+function useFormatDialog(editor: PresentationRibbonEditor) {
+	const dialog = useRibbonDialog(editor)
 
-	return { slide: editor.render?.ref, ids }
+	return {
+		view: dialog.view,
+		open: (section: FormatSection): void => {
+			dialog.open((live, close) => (
+				<FormatShapeDialog
+					editor={live}
+					section={section}
+					onClose={close}
+				/>
+			))
+		}
+	}
 }
 
-// One setProps per shape, one step.
-function propsOp(
-	slide: SlideRef,
-	ids: readonly number[],
-	props: { fill?: FillProps | "none"; ln?: LineProps | "none" }
-): DeckOp | undefined {
-	return oneStep(ids.map(id => ({ family: "shape", kind: "setProps", target: { slide, id }, props }) as const))[0]
-}
-
-// One patchLine per shape, one step: each shape's own line with `line`'s fields replaced.
-function lineOp(slide: SlideRef, ids: readonly number[], line: LineProps): DeckOp | undefined {
-	return oneStep(ids.map(id => ({ family: "shape", kind: "patchLine", target: { slide, id }, line }) as const))[0]
-}
-
-function FillControl({ editor }: { editor: PresentationRibbonEditor }) {
+function FillControl({ editor, more }: { editor: PresentationRibbonEditor; more: (section: FormatSection) => void }) {
 	const { t } = useTranslation("preview")
 	const { slide, ids } = useFormatTargets(editor)
+	const { rows } = useThemeColors(editor)
 
 	return (
 		<DocxColorButton
@@ -63,31 +106,64 @@ function FillControl({ editor }: { editor: PresentationRibbonEditor }) {
 			disabled={slide === undefined || ids.length === 0}
 		>
 			{close => (
-				<DocxColorGrid
-					theme={[]}
-					standard={STANDARD_SWATCHES}
-					chosen={undefined}
-					none={{ label: t("previewPptxShapeNoFill"), key: "none" }}
-					onPick={swatch => {
-						close()
+				<div className="flex flex-col gap-2">
+					<DocxColorGrid
+						theme={rows}
+						standard={STANDARD_PRESENTATION_SWATCHES}
+						chosen={undefined}
+						none={{ label: t("previewPptxShapeNoFill"), key: "none" }}
+						onPick={swatch => {
+							close()
 
-						const op =
-							slide === undefined ? undefined : propsOp(slide, ids, { fill: swatch === null ? "none" : solid(swatch.rgb) })
+							const picked = swatch === null ? undefined : pickedSwatch(rows, swatch.key)
+							const op =
+								slide === undefined || (swatch !== null && picked === undefined)
+									? undefined
+									: propsOp(slide, ids, { fill: picked === undefined ? "none" : solid(picked) })
 
-						if (op !== undefined) void editor.command(op)
-					}}
-				/>
+							if (op !== undefined) void editor.command(op)
+						}}
+					/>
+					<Button
+						variant="ghost"
+						size="sm"
+						className="justify-start text-xs"
+						onMouseDown={keepFocus}
+						onClick={() => {
+							close()
+							more("fill")
+						}}
+					>
+						{t("previewPptxShapeMoreFill")}
+					</Button>
+				</div>
 			)}
 		</DocxColorButton>
 	)
 }
 
-function OutlineControl({ editor }: { editor: PresentationRibbonEditor }) {
+function OutlineControl({ editor, more }: { editor: PresentationRibbonEditor; more: (section: FormatSection) => void }) {
 	const { t } = useTranslation("preview")
 	const { slide, ids } = useFormatTargets(editor)
+	const { rows } = useThemeColors(editor)
 	const send = (op: DeckOp | undefined): void => {
 		if (op !== undefined) void editor.command(op)
 	}
+	const option = (key: string, label: string, run: () => void, close: () => void) => (
+		<Button
+			key={key}
+			variant="ghost"
+			size="sm"
+			className="justify-start text-xs"
+			onMouseDown={keepFocus}
+			onClick={() => {
+				close()
+				run()
+			}}
+		>
+			{label}
+		</Button>
+	)
 
 	return (
 		<DocxColorButton
@@ -97,18 +173,25 @@ function OutlineControl({ editor }: { editor: PresentationRibbonEditor }) {
 			disabled={slide === undefined || ids.length === 0}
 		>
 			{close => (
-				<div className="flex flex-col gap-2">
+				<div className="flex max-h-[min(36rem,70dvh)] flex-col gap-2 overflow-y-auto">
 					<DocxColorGrid
-						theme={[]}
-						standard={STANDARD_SWATCHES}
+						theme={rows}
+						standard={STANDARD_PRESENTATION_SWATCHES}
 						chosen={undefined}
 						none={{ label: t("previewPptxShapeNoOutline"), key: "none" }}
 						onPick={swatch => {
 							close()
 
 							if (slide === undefined) return
+							if (swatch === null) {
+								send(propsOp(slide, ids, { ln: "none" }))
 
-							send(swatch === null ? propsOp(slide, ids, { ln: "none" }) : lineOp(slide, ids, { fill: solid(swatch.rgb) }))
+								return
+							}
+
+							const picked = pickedSwatch(rows, swatch.key)
+
+							if (picked !== undefined) send(lineOp(slide, ids, { fill: solid(picked) }))
 						}}
 					/>
 					<p className="text-xs text-muted-foreground">{t("previewPptxShapeOutlineWeight")}</p>
@@ -117,26 +200,272 @@ function OutlineControl({ editor }: { editor: PresentationRibbonEditor }) {
 						aria-label={t("previewPptxShapeOutlineWeight")}
 						className="grid grid-cols-3 gap-1"
 					>
-						{WEIGHTS.map(points => (
-							<Button
-								key={points}
-								variant="ghost"
-								size="sm"
-								className="justify-start text-xs"
-								onMouseDown={keepFocus}
-								onClick={() => {
-									close()
-
+						{OUTLINE_WEIGHTS.map(points =>
+							option(
+								String(points),
+								t("previewPptxShapeOutlinePoints", { points }),
+								() => {
 									if (slide !== undefined) send(lineOp(slide, ids, { w: Math.round(points * EMU_PER_PT) }))
-								}}
-							>
-								{t("previewPptxShapeOutlinePoints", { points })}
-							</Button>
-						))}
+								},
+								close
+							)
+						)}
 					</div>
+					<p className="text-xs text-muted-foreground">{t("previewPptxShapeDashes")}</p>
+					<div
+						role="group"
+						aria-label={t("previewPptxShapeDashes")}
+						className="grid grid-cols-2 gap-1"
+					>
+						{DASHES.map(dash =>
+							option(
+								dash.value,
+								t(dash.label),
+								() => {
+									if (slide !== undefined) send(lineOp(slide, ids, { dash: dash.value }))
+								},
+								close
+							)
+						)}
+					</div>
+					<p className="text-xs text-muted-foreground">{t("previewPptxShapeArrows")}</p>
+					<div
+						role="group"
+						aria-label={t("previewPptxShapeArrows")}
+						className="grid grid-cols-2 gap-1"
+					>
+						{ARROW_PRESETS.map(preset =>
+							option(
+								`${preset.head}-${preset.tail}`,
+								t("previewPptxShapeArrowPair", {
+									begin: t(ARROWHEADS.find(arrow => arrow.value === preset.head)?.label ?? "previewPptxShapeArrowNone"),
+									end: t(ARROWHEADS.find(arrow => arrow.value === preset.tail)?.label ?? "previewPptxShapeArrowNone")
+								}),
+								() => {
+									if (slide !== undefined)
+										send(lineOp(slide, ids, { head: lineEnd(preset.head), tail: lineEnd(preset.tail) }))
+								},
+								close
+							)
+						)}
+					</div>
+					{option(
+						"more",
+						t("previewPptxShapeMoreLine"),
+						() => {
+							more("line")
+						},
+						close
+					)}
 				</div>
 			)}
 		</DocxColorButton>
+	)
+}
+
+const EFFECT_MENUS: readonly { readonly family: EffectFamily; readonly label: PreviewKey; readonly none: PreviewKey }[] = [
+	{ family: "shadow", label: "previewPptxShapeShadow", none: "previewPptxShapeNoShadow" },
+	{ family: "glow", label: "previewPptxShapeGlow", none: "previewPptxShapeNoGlow" },
+	{ family: "softEdge", label: "previewPptxShapeSoftEdges", none: "previewPptxShapeNoSoftEdges" },
+	{ family: "reflection", label: "previewPptxShapeReflection", none: "previewPptxShapeNoReflection" }
+]
+
+function EffectsControl({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const { slide, ids } = useFormatTargets(editor)
+	const { odp, base } = useThemeColors(editor)
+	const accents = base.filter(swatch => swatch.key.startsWith("theme:accent"))
+	const run = (family: EffectFamily, effect: Parameters<typeof effectsOp>[3]): void => {
+		focus.ran()
+
+		const op = slide === undefined ? undefined : effectsOp(slide, ids, family, effect)
+
+		if (op !== undefined) void editor.command(op)
+	}
+	const presets = (family: EffectFamily, list: readonly EffectPreset[]) =>
+		list.map(preset => (
+			<DropdownMenuItem
+				key={preset.id}
+				className="text-xs"
+				onClick={() => {
+					run(family, preset.effect)
+				}}
+			>
+				{t(preset.label)}
+			</DropdownMenuItem>
+		))
+
+	return (
+		<DropdownMenu onOpenChange={focus.opened}>
+			<RibbonMenuTrigger
+				label={t("previewPptxShapeEffects")}
+				icon={<SparklesIcon />}
+				disabled={slide === undefined || ids.length === 0}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
+				{EFFECT_MENUS.filter(menu => offersEffect(menu.family, odp)).map(menu => (
+					<DropdownMenuSub key={menu.family}>
+						<DropdownMenuSubTrigger>{t(menu.label)}</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent
+							data-preview-surface
+							className="max-h-[min(32rem,70dvh)]"
+						>
+							<DropdownMenuItem
+								className="text-xs"
+								onClick={() => {
+									run(menu.family, undefined)
+								}}
+							>
+								{t(menu.none)}
+							</DropdownMenuItem>
+							<DropdownMenuSeparator />
+							{menu.family === "shadow" ? (
+								<>
+									<DropdownMenuGroup>
+										<DropdownMenuLabel>{t("previewPptxShapeShadowOuter")}</DropdownMenuLabel>
+										{presets("shadow", OUTER_SHADOWS)}
+									</DropdownMenuGroup>
+									{odp ? null : (
+										<DropdownMenuGroup>
+											<DropdownMenuLabel>{t("previewPptxShapeShadowInner")}</DropdownMenuLabel>
+											{presets("shadow", INNER_SHADOWS)}
+										</DropdownMenuGroup>
+									)}
+								</>
+							) : null}
+							{menu.family === "glow" ? (
+								<div className="grid grid-cols-4 gap-0.5 p-1">
+									{accents.flatMap(swatch =>
+										GLOW_SIZES.map(points => (
+											<DropdownMenuItem
+												key={`${swatch.key}:${String(points)}`}
+												aria-label={t("previewPptxShapeGlowVariation", {
+													color: t(swatch.label.name),
+													points
+												})}
+												className="justify-center p-1"
+												onClick={() => {
+													run("glow", glowEffect(swatch, points, odp))
+												}}
+											>
+												<span
+													aria-hidden="true"
+													className="size-5 rounded-sm bg-background"
+													style={{ boxShadow: `0 0 ${String(Math.min(points, 8))}px #${swatch.rgb}` }}
+												/>
+											</DropdownMenuItem>
+										))
+									)}
+								</div>
+							) : null}
+							{menu.family === "softEdge"
+								? SOFT_EDGES.map(points => (
+										<DropdownMenuItem
+											key={points}
+											className="text-xs"
+											onClick={() => {
+												run("softEdge", softEdgeEffect(points))
+											}}
+										>
+											{t("previewPptxShapeOutlinePoints", { points })}
+										</DropdownMenuItem>
+									))
+								: null}
+							{menu.family === "reflection" ? presets("reflection", REFLECTIONS) : null}
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// The Shape Styles gallery: each theme colour (Text 1, Accent 1-6) in each variant, on the theme's background.
+function StylesControl({ editor }: { editor: PresentationRibbonEditor }) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const { slide, ids } = useFormatTargets(editor)
+	const { odp, base } = useThemeColors(editor)
+	const background = base.find(swatch => swatch.key === "theme:bg1")
+	const colors = base.filter(swatch => swatch.key !== "theme:bg1")
+
+	return (
+		<DropdownMenu onOpenChange={focus.opened}>
+			<RibbonMenuTrigger
+				label={t("previewPptxShapeStyleGallery")}
+				icon={<PaletteIcon />}
+				disabled={slide === undefined || ids.length === 0 || background === undefined}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+				className="w-auto max-w-[calc(100vw-2rem)]"
+			>
+				{background === undefined
+					? null
+					: STYLE_VARIANTS.map(variant => (
+							<DropdownMenuGroup key={variant.value}>
+								<DropdownMenuLabel>{t(variant.label)}</DropdownMenuLabel>
+								<div className="grid grid-cols-7 gap-0.5 px-1 pb-1">
+									{colors.map(color => {
+										const look = styleSwatch(variant.value, color, background)
+
+										return (
+											<DropdownMenuItem
+												key={color.key}
+												aria-label={t("previewPptxShapeStyleItem", {
+													style: t(variant.label),
+													color: t(color.label.name)
+												})}
+												className="justify-center p-1"
+												onClick={() => {
+													focus.ran()
+
+													const op =
+														slide === undefined
+															? undefined
+															: propsOp(slide, ids, shapeStyle(variant.value, color, background, odp))
+
+													if (op !== undefined) void editor.command(op)
+												}}
+											>
+												<span
+													aria-hidden="true"
+													className="h-5 w-7 rounded-sm border-2"
+													style={{ background: look.background, borderColor: look.border }}
+												/>
+											</DropdownMenuItem>
+										)
+									})}
+								</div>
+							</DropdownMenuGroup>
+						))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+function StyleGroup({ editor }: { editor: PresentationRibbonEditor }) {
+	const dialog = useFormatDialog(editor)
+
+	return (
+		<>
+			<StylesControl editor={editor} />
+			<FillControl
+				editor={editor}
+				more={dialog.open}
+			/>
+			<OutlineControl
+				editor={editor}
+				more={dialog.open}
+			/>
+			<EffectsControl editor={editor} />
+			{dialog.view}
+		</>
 	)
 }
 
@@ -150,14 +479,9 @@ export const shapeFormatGroups: PresentationGroups = context => {
 			id: "shapeStyles",
 			label: context.t("previewPptxShapeStyles", { ns: "preview" }),
 			icon: PaintBucketIcon,
-			width: 2 * BUTTON,
+			width: 2 * BUTTON + 2 * MENU,
 			priority: 4,
-			content: (
-				<>
-					<FillControl editor={editor} />
-					<OutlineControl editor={editor} />
-				</>
-			)
+			content: <StyleGroup editor={editor} />
 		},
 		sizeGroup(context, editor, "shapeSize", formats)
 	]

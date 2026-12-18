@@ -47,7 +47,7 @@ function valueOf(text: string, caseSensitive: boolean, locale: SheetLocale, into
 
 // `target` with the fields from `start` to `end` taken from `source`: a row that ends inside them ends where the
 // source's fields do.
-function withSegment(target: readonly string[], source: readonly string[], start: number, end: number): string[] {
+export function withSegment(target: readonly string[], source: readonly string[], start: number, end: number): string[] {
 	const head = target.slice(0, start)
 	const tail = target.length > end + 1 ? target.slice(end + 1) : []
 	const segment = source.slice(start, end + 1)

@@ -467,10 +467,19 @@ function objectsOf(
 function pdfObject(object: DocxObjectData): DocxPdfObject {
 	if (object.kind !== "drawing") return object
 
-	const { clips, ...drawing } = object.drawing
+	const { effects, lostEffects, ...rest } = object
+	const { clips, shadows, elementEffects, itemEffects, ...drawing } = object.drawing
+	// Shadows (the items' and those drawn around the drawing or a grouped element) and the other effects are not
+	// painted, nor are those the screen leaves out.
+	const undrawn =
+		shadows.length > 0 ||
+		(effects?.length ?? 0) > 0 ||
+		(lostEffects ?? 0) > 0 ||
+		(itemEffects !== undefined && (elementEffects?.length ?? 0) > 0)
 
 	return {
-		...object,
+		...rest,
+		...(undrawn ? { effects: true as const } : {}),
 		drawing: {
 			...drawing,
 			paints: [...drawing.paints],

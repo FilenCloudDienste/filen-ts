@@ -1,8 +1,12 @@
-import { XmlEditor, encodeUtf8, escapeAttribute, type XmlDocument } from "../../xml/index"
+import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import type { DocxStyleDefinition } from "../edit/commands/styles"
 import { builtInStyleType } from "../edit/formats"
+import type { DocxStyleChange, DocxStyleChanges } from "../edit/styleChanges"
 import type { DocxStyles } from "../styles/index"
-import { partReader } from "../model/reader"
-import { Names } from "./markup"
+import { Ns } from "../model/namespaces"
+import { partReader, type PartReader } from "../model/reader"
+import { Names, Out, freshContainer, spliceChildren } from "./markup"
+import { PARAGRAPH_PROPERTIES, RUN_PROPERTIES } from "./order.generated"
 import { W_NAMESPACE } from "./story"
 
 // A built-in style commands add: w:pPr and w:rPr content (prefix "w:" replaced by the part's own), its
@@ -180,27 +184,52 @@ export function styleDefinition(
 	)
 }
 
+// A styles part holding only the definitions of built-in styles `missing` (style id -> name), based on the default
+// styles of `styles`: what each looks like before a command adds it.
+export function builtInDefinitions(styles: DocxStyles, missing: ReadonlyMap<string, string>): Uint8Array {
+	const names = new Names("w", "")
+	const based = { paragraph: styles.defaultOf("paragraph")?.id, character: styles.defaultOf("character")?.id }
+	let markup = ""
+
+	for (const [id, name] of missing) markup += styleDefinition(names, id, name, based)
+
+	return encodeUtf8(`<w:styles xmlns:w="${W_NAMESPACE}">${markup}</w:styles>`)
+}
+
 export const STYLES_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
 
-// styles.xml with the definitions of `missing` (style id -> built-in name) appended after the last style,
-// or a new part holding only them; `widths`: the text width (twips) a style that depends on it was added for,
-// by id.
+// styles.xml with the definitions of `missing` (style id -> built-in name) appended after the last style and the
+// style definitions edits created or changed (`changes`), or a new part holding only them; `widths`: the text
+// width (twips) a style that depends on it was added for, by id. Null when there is nothing to write.
 export function stylesWithDefinitions(
 	document: XmlDocument | undefined,
 	styles: DocxStyles,
 	missing: ReadonlyMap<string, string>,
-	widths?: ReadonlyMap<string, number>
+	widths?: ReadonlyMap<string, number>,
+	changes?: DocxStyleChanges
 ): Uint8Array | null {
-	if (missing.size === 0) return null
+	const changed = changes === undefined ? [] : Object.entries(changes)
+
+	if (missing.size === 0 && changed.length === 0) return null
 
 	const based = { paragraph: styles.defaultOf("paragraph")?.id, character: styles.defaultOf("character")?.id }
+	const created = (names: Names): string =>
+		changed
+			.filter(([, change]) => change.created)
+			.map(([id, change]) => createdDefinition(names, id, change))
+			.join("")
+	// A built-in style a command added that an edit changed since: its definition as changed.
+	const builtIn = (names: Names, id: string, name: string): string => {
+		const markup = styleDefinition(names, id, name, based, widths?.get(id))
+		const change = changes?.[id]
+
+		return change === undefined || change.created ? markup : changedMarkup(names, markup, change)
+	}
+	const added = (names: Names): string => [...missing].map(([id, name]) => builtIn(names, id, name)).join("") + created(names)
 
 	if (document === undefined) {
-		const names = new Names("w", "")
-		const body = [...missing].map(([id, name]) => styleDefinition(names, id, name, based, widths?.get(id))).join("")
-
 		return encodeUtf8(
-			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:styles xmlns:w="${W_NAMESPACE}">${body}</w:styles>`
+			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:styles xmlns:w="${W_NAMESPACE}">${added(new Names("w", ""))}</w:styles>`
 		)
 	}
 
@@ -208,8 +237,252 @@ export function stylesWithDefinitions(
 	const root = document.documentElement()
 	const names = new Names(reader.namespaces.prefixFor(root, W_NAMESPACE) ?? "", "")
 	const editor = new XmlEditor(document)
+	const modified = new Map(changed.filter(([, change]) => !change.created))
 
-	editor.append(root, [...missing].map(([id, name]) => styleDefinition(names, id, name, based, widths?.get(id))).join(""))
+	if (modified.size > 0) {
+		// The first definition of an id is the one in effect (DocxStyles).
+		const seen = new Set<string>()
+
+		for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
+			if (!reader.is(child, Ns.W, "style")) continue
+
+			const id = wordAttr(reader, child, "styleId")
+			const change = id === undefined || seen.has(id) ? undefined : modified.get(id)
+
+			if (id !== undefined) seen.add(id)
+			if (change !== undefined) editor.replace(child, modifiedDefinition(reader, names, child, change))
+		}
+	}
+
+	const appended = added(names)
+
+	if (appended !== "") editor.append(root, appended)
 
 	return editor.serialize()
+}
+
+// ---- edited definitions ------------------------------------------------------------------------------------
+
+// CT_Style (ECMA-376 Part 1 §17.7.4.17).
+const STYLE_CHILDREN: readonly string[] = [
+	"name",
+	"aliases",
+	"basedOn",
+	"next",
+	"link",
+	"autoRedefine",
+	"hidden",
+	"uiPriority",
+	"semiHidden",
+	"unhideWhenUsed",
+	"qFormat",
+	"locked",
+	"personal",
+	"personalCompose",
+	"personalReply",
+	"rsid",
+	"pPr",
+	"rPr",
+	"tblPr",
+	"trPr",
+	"tcPr",
+	"tblStylePr"
+]
+
+// A WordprocessingML attribute: qualified, or unqualified in a part that binds the namespace as its default.
+function wordAttr(reader: PartReader, node: number, local: string): string | undefined {
+	return reader.attr(node, Ns.W, local) ?? reader.attr(node, Ns.None, local)
+}
+
+type Attributes = readonly (readonly [string, string | null | undefined])[]
+
+// An element's attributes as written (WordprocessingML ones), by local name.
+function attributesOf(reader: PartReader, node: number, locals: readonly string[]): Map<string, string> {
+	const out = new Map<string, string>()
+
+	if (node < 0) return out
+
+	for (const local of locals) {
+		const value = wordAttr(reader, node, local)
+
+		if (value !== undefined) out.set(local, value)
+	}
+
+	return out
+}
+
+const FONT_ATTRIBUTES = ["ascii", "hAnsi", "eastAsia", "cs", "hint", "asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"]
+const SPACING_ATTRIBUTES = ["before", "beforeLines", "beforeAutospacing", "after", "afterLines", "afterAutospacing", "line", "lineRule"]
+
+function element(names: Names, local: string, attributes: ReadonlyMap<string, string>): string {
+	return attributes.size === 0 ? "" : names.empty(local, [...attributes] as Attributes)
+}
+
+// A toggle property (§17.7.3): on, explicitly off (over a style it is based on that turns it on), or none.
+function toggle(names: Names, local: string, value: boolean | null): string {
+	return value === null ? "" : value ? names.empty(local) : names.val(local, "0")
+}
+
+// The w:rPr children a definition sets ("" takes one out), from the element as written (`rPr`, -1 for none).
+function runChanges(reader: PartReader | undefined, rPr: number, names: Names, definition: DocxStyleDefinition): Map<string, string> {
+	const changes = new Map<string, string>()
+	const child = (local: string): number => (reader === undefined || rPr < 0 ? -1 : reader.child(rPr, Ns.W, local))
+
+	if (definition.font !== undefined) {
+		const fonts = reader === undefined ? new Map<string, string>() : attributesOf(reader, child("rFonts"), FONT_ATTRIBUTES)
+
+		// The Latin slots (Word's Modify Style font): a theme font there would win over the name.
+		for (const local of ["ascii", "hAnsi", "asciiTheme", "hAnsiTheme"]) fonts.delete(local)
+
+		if (definition.font !== null) {
+			fonts.set("ascii", definition.font)
+			fonts.set("hAnsi", definition.font)
+		}
+
+		changes.set("rFonts", element(names, "rFonts", fonts))
+	}
+
+	if (definition.bold !== undefined) {
+		changes.set("b", toggle(names, "b", definition.bold))
+		changes.set("bCs", toggle(names, "bCs", definition.bold))
+	}
+
+	if (definition.italic !== undefined) {
+		changes.set("i", toggle(names, "i", definition.italic))
+		changes.set("iCs", toggle(names, "iCs", definition.italic))
+	}
+
+	if (definition.strike !== undefined) {
+		changes.set("strike", toggle(names, "strike", definition.strike))
+
+		// One of strikethrough and double strikethrough (§17.3.2.9).
+		if (definition.strike === true) changes.set("dstrike", "")
+	}
+
+	if (definition.color !== undefined) changes.set("color", definition.color === null ? "" : names.val("color", definition.color))
+
+	if (definition.size !== undefined) {
+		const size = definition.size === null ? "" : String(definition.size)
+
+		changes.set("sz", size === "" ? "" : names.val("sz", size))
+		changes.set("szCs", size === "" ? "" : names.val("szCs", size))
+	}
+
+	if (definition.underline !== undefined)
+		changes.set("u", definition.underline === null ? "" : names.val("u", definition.underline ? "single" : "none"))
+
+	return changes
+}
+
+const JC = { start: "left", center: "center", end: "right", justify: "both" } as const
+
+// The w:pPr children a definition sets.
+function paragraphChanges(reader: PartReader | undefined, pPr: number, names: Names, definition: DocxStyleDefinition): Map<string, string> {
+	const changes = new Map<string, string>()
+
+	if (definition.align !== undefined) changes.set("jc", definition.align === null ? "" : names.val("jc", JC[definition.align]))
+
+	const { spaceBefore, spaceAfter, lineSpacing } = definition
+
+	if (spaceBefore !== undefined || spaceAfter !== undefined || lineSpacing !== undefined) {
+		const spacing =
+			reader === undefined || pPr < 0
+				? new Map<string, string>()
+				: attributesOf(reader, reader.child(pPr, Ns.W, "spacing"), SPACING_ATTRIBUTES)
+		const edge = (side: "before" | "after", value: number | null | undefined): void => {
+			if (value === undefined) return
+
+			// Lines and auto spacing win over twips (§17.3.1.33): a set value replaces them.
+			for (const local of [side, `${side}Lines`, `${side}Autospacing`]) spacing.delete(local)
+
+			if (value !== null) spacing.set(side, String(value))
+		}
+
+		edge("before", spaceBefore)
+		edge("after", spaceAfter)
+
+		if (lineSpacing !== undefined) {
+			spacing.delete("line")
+			spacing.delete("lineRule")
+
+			if (lineSpacing !== null) {
+				spacing.set("line", String(lineSpacing.value))
+				spacing.set("lineRule", lineSpacing.rule)
+			}
+		}
+
+		changes.set("spacing", element(names, "spacing", spacing))
+	}
+
+	return changes
+}
+
+function spliced(reader: PartReader, node: number, changes: ReadonlyMap<string, string>, order: readonly string[]): string {
+	const out = new Out()
+
+	spliceChildren(out, reader, node, changes, order)
+
+	return decodeUtf8(out.finish())
+}
+
+// A property container (w:pPr, w:rPr) of a style with `changes`: the one written spliced, else a new one.
+function container(
+	reader: PartReader,
+	style: number,
+	names: Names,
+	local: string,
+	changes: Map<string, string>,
+	order: readonly string[]
+): string {
+	const node = reader.child(style, Ns.W, local)
+
+	return node >= 0 ? spliced(reader, node, changes, order) : freshContainer(names, local, changes, order)
+}
+
+// A style the file defines, as `change` redefines it: everything else in its w:style stays as written.
+function modifiedDefinition(reader: PartReader, names: Names, style: number, change: DocxStyleChange): string {
+	const definition = change.definition
+	const changes = new Map<string, string>()
+
+	if (definition.name !== undefined) changes.set("name", names.val("name", definition.name))
+	if (definition.basedOn !== undefined)
+		changes.set("basedOn", definition.basedOn === null ? "" : names.val("basedOn", definition.basedOn))
+	if (change.kind === "paragraph" && definition.next !== undefined)
+		changes.set("next", definition.next === null ? "" : names.val("next", definition.next))
+
+	const pPr = reader.child(style, Ns.W, "pPr")
+	const rPr = reader.child(style, Ns.W, "rPr")
+	const paragraph = change.kind === "paragraph" ? paragraphChanges(reader, pPr, names, definition) : new Map<string, string>()
+	const run = runChanges(reader, rPr, names, definition)
+
+	if (paragraph.size > 0) changes.set("pPr", container(reader, style, names, "pPr", paragraph, PARAGRAPH_PROPERTIES))
+	if (run.size > 0) changes.set("rPr", container(reader, style, names, "rPr", run, RUN_PROPERTIES))
+
+	return spliced(reader, style, changes, STYLE_CHILDREN)
+}
+
+// A w:style written here (`markup`, in `names`' prefix) as `change` redefines it.
+function changedMarkup(names: Names, markup: string, change: DocxStyleChange): string {
+	const declaration = names.w === "" ? `xmlns="${W_NAMESPACE}"` : `xmlns:${names.w}="${W_NAMESPACE}"`
+	const document = parseXml(encodeUtf8(`<${names.el("styles")} ${declaration}>${markup}</${names.el("styles")}>`))
+	const style = document.firstChildElement(document.documentElement())
+
+	return style < 0 ? markup : modifiedDefinition(partReader(document), names, style, change)
+}
+
+// A style an edit created: a custom quick style (w:customStyle, w:qFormat) with what it defines.
+function createdDefinition(names: Names, id: string, change: DocxStyleChange): string {
+	const definition = change.definition
+	const paragraph = change.kind === "paragraph"
+	const pPr = paragraph ? freshContainer(names, "pPr", paragraphChanges(undefined, -1, names, definition), PARAGRAPH_PROPERTIES) : ""
+	const rPr = freshContainer(names, "rPr", runChanges(undefined, -1, names, definition), RUN_PROPERTIES)
+
+	return (
+		`<${names.el("style")} ${names.attr("type")}="${change.kind}" ${names.attr("customStyle")}="1" ${names.attr("styleId")}="${escapeAttribute(id)}">` +
+		names.val("name", definition.name ?? id) +
+		(definition.basedOn === undefined || definition.basedOn === null ? "" : names.val("basedOn", definition.basedOn)) +
+		(paragraph && definition.next !== undefined && definition.next !== null ? names.val("next", definition.next) : "") +
+		names.empty("qFormat") +
+		`${pPr}${rPr}</${names.el("style")}>`
+	)
 }

@@ -1,4 +1,5 @@
 import type { SheetRange } from "../../sheet/protocol"
+import { holdsBracket } from "../../sheet/refs/formulaRefs"
 import { moveRelativeReferences } from "./sharedFormula"
 import { FormulaKind, type XlsxFormula, type XlsxFormulaTable } from "./types"
 
@@ -19,6 +20,9 @@ export class FormulaTable implements XlsxFormulaTable {
 	// A master's own cell from its ref's top-left, by id, where it is not that cell (XlsxFormula.masterOffset).
 	private readonly offsets = new Map<number, { readonly row: number; readonly col: number }>()
 	private chars = 0
+	// Whether a formula's text holds a bracket outside strings, by id (0 not yet judged, 1 no, 2 yes): kept from the
+	// first ask, so structure edits do not scan every text again.
+	private brackets: Uint8Array | null = null
 
 	get length(): number {
 		return this.count
@@ -38,6 +42,23 @@ export class FormulaTable implements XlsxFormulaTable {
 
 	ref(id: number): SheetRange | null {
 		return this.refs.get(id) ?? null
+	}
+
+	// holdsBracket of a formula's text, judged once per text.
+	holdsBracket(id: number): boolean {
+		if (id < 0 || id >= this.count) return false
+
+		if (this.brackets === null) this.brackets = new Uint8Array(this.kinds.length)
+
+		const known = this.brackets[id] ?? 0
+
+		if (known !== 0) return known === 2
+
+		const holds = holdsBracket(this.texts[id] ?? "")
+
+		this.brackets[id] = holds ? 2 : 1
+
+		return holds
 	}
 
 	// The master of a shared index (its formula id), or -1.
@@ -95,6 +116,7 @@ export class FormulaTable implements XlsxFormulaTable {
 
 		this.count++
 		this.texts.push(formula.text)
+		this.unjudge(id)
 		this.write(id, formula)
 
 		return id
@@ -109,6 +131,7 @@ export class FormulaTable implements XlsxFormulaTable {
 
 		this.chars -= this.texts[id]?.length ?? 0
 		this.texts[id] = formula.text
+		this.unjudge(id)
 		this.write(id, formula)
 	}
 
@@ -118,6 +141,11 @@ export class FormulaTable implements XlsxFormulaTable {
 
 		this.chars += text.length - (this.texts[id]?.length ?? 0)
 		this.texts[id] = text
+		this.unjudge(id)
+	}
+
+	private unjudge(id: number): void {
+		if (this.brackets !== null && id < this.brackets.length) this.brackets[id] = 0
 	}
 
 	// The reader's add: no object per formula.
@@ -137,6 +165,7 @@ export class FormulaTable implements XlsxFormulaTable {
 
 		this.count++
 		this.texts.push(text)
+		this.unjudge(id)
 		this.kinds[id] = kind
 		this.flags[id] = flags
 		this.shared[id] = sharedIndex
@@ -186,6 +215,14 @@ export class FormulaTable implements XlsxFormulaTable {
 		kinds.set(this.kinds)
 		flags.set(this.flags)
 		shared.set(this.shared)
+
+		if (this.brackets !== null) {
+			const brackets = new Uint8Array(size)
+
+			brackets.set(this.brackets)
+			this.brackets = brackets
+		}
+
 		this.kinds = kinds
 		this.flags = flags
 		this.shared = shared
@@ -196,9 +233,16 @@ export class FormulaTable implements XlsxFormulaTable {
 		this.kinds = this.kinds.slice(0, Math.max(64, this.count))
 		this.flags = this.flags.slice(0, Math.max(64, this.count))
 		this.shared = this.shared.slice(0, Math.max(64, this.count))
+		this.brackets = null
 	}
 
 	estimateBytes(): number {
-		return this.kinds.byteLength * 6 + this.texts.length * 16 + this.chars * 2 + (this.refs.size + this.metadata.size) * 64
+		return (
+			this.kinds.byteLength * 6 +
+			(this.brackets?.byteLength ?? 0) +
+			this.texts.length * 16 +
+			this.chars * 2 +
+			(this.refs.size + this.metadata.size) * 64
+		)
 	}
 }

@@ -23,11 +23,11 @@
 //   result in the file is kept until a plugin adds them. (A few "hyperformula" functions are replaced by a plugin
 //   where the engine's own differs from Excel: they stay "hyperformula".)
 // - Still "missing", each with its reason: CELL and INFO answer about the running Excel and its window (file name,
-//   directory, operating system, a cell's width and format code as shown there); GETPIVOTDATA reads a pivot table's
-//   cache, which is not calculated here; FORECAST.ETS and its CONFINT, SEASONALITY and STAT variants are Excel's
-//   own fit of exponential triple smoothing, whose parameter search Microsoft does not publish; LEFTB, LENB, MIDB,
-//   RIGHTB, REPLACEB, FINDB and SEARCHB count bytes only under a double-byte default language of the installation
-//   that saved the file, which a file does not record. A formula calling one keeps the result its file stored.
+//   directory, operating system, a cell's width and format code as shown there); FORECAST.ETS and its CONFINT,
+//   SEASONALITY and STAT variants are Excel's own fit of exponential triple smoothing, whose parameter search
+//   Microsoft does not publish; LEFTB, LENB, MIDB, RIGHTB, REPLACEB, FINDB and SEARCHB count bytes only under a
+//   double-byte default language of the installation that saved the file, which a file does not record. A formula
+//   calling one keeps the result its file stored.
 
 export type FunctionCategory =
 	| "addIn"
@@ -294,7 +294,7 @@ const ROWS: readonly Row[] = [
 	["GCD", "math", "number [number]...", "hyperformula"],
 	["GEOMEAN", "statistical", "number [number]...", "hyperformula"],
 	["GESTEP", "engineering", "number [step]", "plugin"],
-	["GETPIVOTDATA", "lookup", "data_field pivot_table [field item]...", "missing"],
+	["GETPIVOTDATA", "lookup", "data_field pivot_table [field item]...", "plugin"],
 	[
 		"_xlfn.GROUPBY",
 		"lookup",

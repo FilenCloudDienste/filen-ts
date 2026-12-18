@@ -57,15 +57,16 @@ const REFUSED: Readonly<Record<string, Exclude<SheetOpenResult["kind"], "opened"
 	"xls/poi__61300.xls": "failed:malformed"
 }
 
-// Files with no cell on any sheet (LibreOffice reads none either): blank workbooks, sheet-name and metadata cases, an
-// embedded object alone.
+// Files with no cell on any sheet (LibreOffice reads none either): blank workbooks, sheet-name and metadata cases,
+// embedded objects alone (testWPSAttachment's only cells are in a workbook embedded in it, not its own sheets).
 const EMPTY = new Set([
 	"xls/poi__DBCSSheetName.xls",
 	"xls/poi__TestBug44375.xls",
 	"xls/poi__blankworkbook.xls",
 	"xls/poi__namedinput.xls",
 	"xls/tika__testEXCEL_95.xls",
-	"xls/tika__testEXCEL_embeddedPDF_mac.xls"
+	"xls/tika__testEXCEL_embeddedPDF_mac.xls",
+	"xls/tika__testWPSAttachment.xls"
 ])
 
 // The slowest file opens in under 400 ms on a developer's machine; a complexity regression exceeds this.

@@ -1,17 +1,20 @@
 import type { Node } from "prosemirror-model"
 import type { DocxEditContext } from "../edit/context"
+import { newListKind } from "../edit/formats"
 import { runPropsOf } from "../edit/formatting"
-import { docxSchema } from "../edit/schema"
+import { PARAGRAPH_FLAGS, docxSchema, type ParagraphFlag } from "../edit/schema"
 import type { StoryPart } from "../model/index"
-import type {
-	BorderProps,
-	ColorProps,
-	ParagraphBordersProps,
-	ParagraphProps,
-	ResolvedParagraphProps,
-	RunProps,
-	ShadingProps,
-	ThemeFontRef
+import {
+	writtenTabAlignment,
+	type BorderProps,
+	type ColorProps,
+	type ParagraphBordersProps,
+	type ParagraphProps,
+	type ResolvedParagraphProps,
+	type RunProps,
+	type ShadingProps,
+	type TabStop,
+	type ThemeFontRef
 } from "../props/index"
 import { mergeRun } from "../styles/index"
 import type { Mutable } from "../styles/merge"
@@ -67,9 +70,16 @@ export type EditFormatItem =
 	// The paragraph's list: its kind and level (1-based), or none.
 	| { readonly kind: "list"; readonly list: "bullet" | "numbered" | "none"; readonly level: number }
 	| { readonly kind: "borders" }
-	| { readonly kind: "keepNext" | "keepLines" | "pageBreakBefore"; readonly on: boolean }
+	// The paragraph's own tab stops after the change, by position (twips): "clear" takes away a style's stop.
+	| { readonly kind: "tabs"; readonly stops: readonly EditFormatTab[] }
+	| { readonly kind: "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl" | "contextualSpacing"; readonly on: boolean }
 	// 1..9, or null for body text.
 	| { readonly kind: "outlineLevel"; readonly level: number | null }
+
+export interface EditFormatTab {
+	readonly position: number
+	readonly alignment: "left" | "center" | "right" | "decimal" | "bar" | "list" | "clear"
+}
 
 type ToggleKey = "bold" | "italic" | "strike" | "doubleStrike" | "smallCaps" | "caps" | "vanish"
 
@@ -119,6 +129,13 @@ function shadingKey(shading: ShadingProps | undefined): string {
 	return shading === undefined ? "" : `${shading.pattern}|${colorKey(shading.fill)}|${colorKey(shading.color)}`
 }
 
+// A shading change by its fill (none: no colour).
+function shadingItem(shading: ShadingProps | undefined): EditFormatItem {
+	const fill = colorOf(shading?.fill)
+
+	return { kind: "shading", color: shading === undefined || fill.kind === "auto" ? null : fill }
+}
+
 function borderKey(border: BorderProps | undefined): string {
 	return border === undefined ? "" : `${border.style}|${String(border.size ?? "")}|${String(border.space ?? "")}|${colorKey(border)}`
 }
@@ -127,6 +144,29 @@ function bordersKey(borders: ParagraphBordersProps | undefined): string {
 	return borders === undefined
 		? ""
 		: [borders.top, borders.start, borders.bottom, borders.end, borders.between, borders.bar].map(borderKey).join("/")
+}
+
+function tabsKey(tabs: readonly TabStop[] | undefined): string {
+	return tabs === undefined ? "" : tabs.map(tab => `${String(tab.position)}:${tab.alignment}:${tab.leader ?? ""}`).join("/")
+}
+
+const TAB_ALIGNMENTS: ReadonlySet<string> = new Set<EditFormatTab["alignment"]>(["left", "center", "right", "decimal", "bar", "clear"])
+
+function namedTab(alignment: string): alignment is EditFormatTab["alignment"] {
+	return TAB_ALIGNMENTS.has(alignment)
+}
+
+// ST_TabJc as the balloon names it: "start"/"end" as left/right, "num" as a list tab.
+function tabAlignment(alignment: string): EditFormatTab["alignment"] {
+	const written = writtenTabAlignment(alignment)
+
+	return written === "num" ? "list" : namedTab(written) ? written : "left"
+}
+
+function formatTabs(tabs: readonly TabStop[] | undefined): EditFormatTab[] {
+	return (tabs ?? [])
+		.map(tab => ({ position: tab.position, alignment: tabAlignment(tab.alignment) }))
+		.sort((a, b) => a.position - b.position)
 }
 
 function styleName(context: DocxEditContext, id: string | undefined): string | null {
@@ -320,9 +360,7 @@ export function runFormatChanges(
 	const shading = of(after, "shading")
 
 	if (shadingKey(of(before, "shading")) !== shadingKey(shading)) {
-		const fill = colorOf(shading?.fill)
-
-		out.push({ kind: "shading", color: shading === undefined || fill.kind === "auto" ? null : fill })
+		out.push(shadingItem(shading))
 	}
 
 	return out
@@ -331,7 +369,20 @@ export function runFormatChanges(
 // The paragraph properties the descriptions compare.
 export type ParagraphFormat = Pick<
 	ParagraphProps,
-	"styleId" | "alignment" | "indent" | "spacing" | "numbering" | "borders" | "keepNext" | "keepLines" | "pageBreakBefore" | "outlineLevel"
+	| "styleId"
+	| "alignment"
+	| "indent"
+	| "spacing"
+	| "numbering"
+	| "borders"
+	| "tabs"
+	| "keepNext"
+	| "keepLines"
+	| "pageBreakBefore"
+	| "widowControl"
+	| "contextualSpacing"
+	| "outlineLevel"
+	| "shading"
 >
 
 const ALIGNMENTS: Readonly<Record<string, "left" | "center" | "right" | "justify" | "distribute">> = {
@@ -349,7 +400,11 @@ const ALIGNMENTS: Readonly<Record<string, "left" | "center" | "right" | "justify
 }
 
 function listKind(context: DocxEditContext, numId: number, level: number): "bullet" | "numbered" {
-	if (numId < 0) return context.newLists.get(numId)?.kind ?? "numbered"
+	if (numId < 0) {
+		const list = context.newLists.get(numId)
+
+		return (list === undefined ? undefined : newListKind(list, level, context.numbering, context.newLists)) ?? "numbered"
+	}
 
 	return context.numbering?.level(numId, level)?.level.format === "bullet" ? "bullet" : "numbered"
 }
@@ -370,6 +425,8 @@ interface Effective {
 	readonly keepNext: boolean
 	readonly keepLines: boolean
 	readonly pageBreakBefore: boolean
+	readonly widowControl: boolean
+	readonly contextualSpacing: boolean
 	readonly outlineLevel: number | undefined
 }
 
@@ -401,12 +458,14 @@ function effective(context: DocxEditContext, props: ParagraphFormat): Effective 
 		keepNext: props.keepNext ?? style.keepNext,
 		keepLines: props.keepLines ?? style.keepLines,
 		pageBreakBefore: props.pageBreakBefore ?? style.pageBreakBefore,
+		widowControl: props.widowControl ?? style.widowControl,
+		contextualSpacing: props.contextualSpacing ?? style.contextualSpacing,
 		outlineLevel: props.outlineLevel ?? style.outlineLevel
 	}
 }
 
 // What changed in a paragraph's formatting: its style, alignment, indents, line spacing, space before and after,
-// list, borders, then how it breaks across pages and its outline level. Values the paragraph does not set are
+// list, borders, shading, then how it breaks across pages and its outline level. Values the paragraph does not set are
 // its style's.
 export function paragraphFormatChanges(context: DocxEditContext, before: ParagraphFormat, after: ParagraphFormat): EditFormatItem[] {
 	const out: EditFormatItem[] = []
@@ -448,13 +507,28 @@ export function paragraphFormatChanges(context: DocxEditContext, before: Paragra
 	}
 
 	if (bordersKey(before.borders) !== bordersKey(after.borders)) out.push({ kind: "borders" })
+	if (shadingKey(before.shading) !== shadingKey(after.shading)) out.push(shadingItem(after.shading))
+	if (tabsKey(before.tabs) !== tabsKey(after.tabs)) out.push({ kind: "tabs", stops: formatTabs(after.tabs) })
 
-	for (const kind of ["keepNext", "keepLines", "pageBreakBefore"] as const) if (was[kind] !== now[kind]) out.push({ kind, on: now[kind] })
+	for (const kind of ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const)
+		if (was[kind] !== now[kind]) out.push({ kind, on: now[kind] })
 
 	if (was.outlineLevel !== now.outlineLevel) {
 		const level = now.outlineLevel
 
 		out.push({ kind: "outlineLevel", level: level === undefined || level >= 9 ? null : level + 1 })
+	}
+
+	return out
+}
+
+function ownFlags(attrs: ParagraphAttrs): Partial<Record<ParagraphFlag, boolean>> {
+	const out: Partial<Record<ParagraphFlag, boolean>> = {}
+
+	for (const flag of PARAGRAPH_FLAGS) {
+		const value = attrs[flag]
+
+		if (value !== null && value !== undefined) out[flag] = value
 	}
 
 	return out
@@ -469,7 +543,11 @@ export function paragraphFormatOf(attrs: ParagraphAttrs): ParagraphFormat {
 		...(attrs.indent === null ? {} : { indent: attrs.indent }),
 		...(attrs.spacing === null ? {} : { spacing: attrs.spacing }),
 		...(attrs.numId === null ? {} : { numbering: { numId: attrs.numId, ...(attrs.ilvl === null ? {} : { ilvl: attrs.ilvl }) } }),
-		...(attrs.borders === null ? {} : { borders: attrs.borders })
+		...(attrs.borders === null ? {} : { borders: attrs.borders }),
+		...(attrs.tabs === null ? {} : { tabs: attrs.tabs }),
+		...(attrs.outlineLevel === null ? {} : { outlineLevel: attrs.outlineLevel }),
+		...(attrs.shading === null ? {} : { shading: attrs.shading }),
+		...ownFlags(attrs)
 	}
 }
 
@@ -526,7 +604,22 @@ export function textFormatChanges(context: DocxEditContext, node: Node, paragrap
 function pick(props: ParagraphProps | undefined): ParagraphFormat {
 	if (props === undefined) return {}
 
-	const { styleId, alignment, indent, spacing, numbering, borders, keepNext, keepLines, pageBreakBefore, outlineLevel } = props
+	const {
+		styleId,
+		alignment,
+		indent,
+		spacing,
+		numbering,
+		borders,
+		tabs,
+		keepNext,
+		keepLines,
+		pageBreakBefore,
+		widowControl,
+		contextualSpacing,
+		outlineLevel,
+		shading
+	} = props
 
 	return Object.fromEntries(
 		Object.entries({
@@ -536,22 +629,25 @@ function pick(props: ParagraphProps | undefined): ParagraphFormat {
 			spacing,
 			numbering,
 			borders,
+			tabs,
 			keepNext,
 			keepLines,
 			pageBreakBefore,
-			outlineLevel
+			widowControl,
+			contextualSpacing,
+			outlineLevel,
+			shading
 		}).filter(([, value]) => value !== undefined)
 	) as ParagraphFormat
 }
 
 // What a tracked paragraph property change of paragraph `node` changed: against the attributes the editor
-// recorded as before, or, for one read from the file, its w:pPrChange (its other properties as the file has
-// them, the editing attributes as they are now).
+// recorded as before, or, for one read from the file, its w:pPrChange (against the editing attributes as
+// they are now).
 export function paragraphChangeFormat(context: DocxEditContext, part: StoryPart, node: Node): EditFormatItem[] {
-	const now = paragraphFormatOf(paragraphAttrs(node))
+	const after = paragraphFormatOf(paragraphAttrs(node))
 	const recorded = paragraphChange(node)?.props
 	let before: ParagraphFormat
-	let after: ParagraphFormat = now
 
 	if (recorded !== undefined) {
 		before = paragraphFormatOf(recorded.before)
@@ -562,18 +658,7 @@ export function paragraphChangeFormat(context: DocxEditContext, part: StoryPart,
 
 		if (pPr < 0) return []
 
-		const props = context.store.paragraph(part.document, pPr)
-		// The editing attributes are the paragraph's now, set or not; its other properties are the file's.
-		const { keepNext, keepLines, pageBreakBefore, outlineLevel } = pick(props)
-
-		before = pick(props.change?.previous)
-		after = {
-			...(keepNext === undefined ? {} : { keepNext }),
-			...(keepLines === undefined ? {} : { keepLines }),
-			...(pageBreakBefore === undefined ? {} : { pageBreakBefore }),
-			...(outlineLevel === undefined ? {} : { outlineLevel }),
-			...now
-		}
+		before = pick(context.store.paragraph(part.document, pPr).change?.previous)
 	}
 
 	return orHas(

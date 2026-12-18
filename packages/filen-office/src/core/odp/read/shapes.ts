@@ -1,4 +1,5 @@
 import { groupBounds } from "../../presentation/groupBounds"
+import { connectorEnds, nearestSite, odfGluePoint, shownShapes } from "../../presentation/connectors"
 import { NO_PROPERTIES, parseLength, parsePercent, type OdfListStyle, type OdfProperties, type StyleScope } from "../../odf/index"
 import { Evaluator, GeometryError, enhancedPath, pointsPath, svgPath, type SubPath } from "../../odt/geometry"
 import type { PictureAdjust } from "../../presentation/edit/ops"
@@ -9,6 +10,7 @@ import {
 	PATH_LINE,
 	PATH_MOVE,
 	type Action,
+	type ConnectionEnd,
 	type CustomPath,
 	type FillProps,
 	type FrameRef,
@@ -252,6 +254,22 @@ function pathBounds(
 	}
 
 	return { left, top, width: right - left, height: bottom - top }
+}
+
+// Custom paths mirrored within their own spaces (a box's flips mirror them back).
+function mirroredPaths(paths: CustomPath[], flipH: boolean, flipV: boolean): CustomPath[] {
+	if (!flipH && !flipV) return paths
+
+	return paths.map(path => {
+		const coords = Float64Array.from(path.coords)
+
+		for (let k = 0; k + 1 < coords.length; k += 2) {
+			if (flipH) coords[k] = path.w - (coords[k] ?? 0)
+			if (flipV) coords[k + 1] = path.h - (coords[k + 1] ?? 0)
+		}
+
+		return { ...path, coords }
+	})
 }
 
 const MAX_POLYGON_CORNERS = 1000
@@ -942,7 +960,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 			const table = contents.find(child => fragment.name(child) === "table:table")
 			const textBox = contents.find(child => fragment.name(child) === "draw:text-box")
 			const named = pictureOf(fragment, images)
-			// A picture the package does not hold (a link, a lost replacement) is none: never fetched (§1.11.2).
+			// A picture the package does not hold (a link, a lost replacement) is none: never fetched.
 			const picture = named !== undefined && context.hasPart(named) ? named : undefined
 
 			if (picture !== undefined) scope.images.add(picture)
@@ -1197,9 +1215,13 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 
 				// A routed connector's svg:d is in page space (1/100 mm, as LibreOffice writes it; its svg:viewBox only
 				// sizes it): the bends, boxed on the path's bounds with its ends. A path of one straight segment is the line.
+				// The box is flipped so its start corner is the end svg:x1 svg:y1 names (the path mirrored to match), as a
+				// glued end follows its shape from there.
 				if (name === "draw:connector" && d !== undefined) {
 					const paths = svgPath(d)
-					const bends = paths.reduce((count, path) => count + path.segments.length, 0) > 2
+					const bends =
+						paths.reduce((count, path) => count + path.segments.length, 0) > 2 ||
+						paths.some(path => path.segments.some(segment => segment.kind === "C"))
 
 					if (bends) {
 						for (const path of paths) path.fill = false
@@ -1212,10 +1234,15 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 							bottom: (lineBox.y + lineBox.h) * toPage
 						})
 
-						geometry = { kind: "custom", guides: [], paths: customPaths(context, paths, bounds) }
+						const flipH = x2 < x1
+						const flipV = y2 < y1
+
+						geometry = { kind: "custom", guides: [], paths: mirroredPaths(customPaths(context, paths, bounds), flipH, flipV) }
 						xfrm = xfrmOf(
 							{ x: bounds.left / toPage, y: bounds.top / toPage, w: bounds.width / toPage, h: bounds.height / toPage },
-							matrix
+							matrix,
+							flipH,
+							flipV
 						)
 						break
 					}
@@ -1360,7 +1387,72 @@ export function readShapes(context: OdpContext, scope: ShapeScope, container: nu
 		out.push(shape)
 	}
 
+	readGlue(fragment, out)
+
 	return out
+}
+
+// The glued ends of a page's connectors (draw:start-shape, draw:end-shape: the xml:id or draw:id of a shape of the same
+// page; draw:start-glue-point, draw:end-glue-point: one of its glue points), each at the connection site of that shape
+// nearest where it is glued: one of the four glue points every shape has, else the end where the file puts it.
+function readGlue(fragment: Fragment, shapes: readonly ShapeNode[]): void {
+	const connectors: ShapeNode[] = []
+	const all: ShapeNode[] = []
+	const walk = (list: readonly ShapeNode[]): void => {
+		for (const shape of list) {
+			const src = shape.src
+
+			if (src?.format === "odp" && src.node > 0) {
+				all.push(shape)
+
+				if (shape.kind === "cxnSp" && fragment.name(src.node) === "draw:connector") connectors.push(shape)
+			}
+
+			if (shape.children !== undefined) walk(shape.children)
+		}
+	}
+
+	walk(shapes)
+
+	if (connectors.length === 0) return
+
+	const named = new Map<string, number>()
+
+	for (const shape of all) {
+		const attributes = fragment.attributes(shape.src?.node ?? 0)
+
+		for (const key of ["xml:id", "draw:id"]) {
+			const id = attributes.get(key)
+
+			if (id !== undefined && !named.has(id)) named.set(id, shape.id)
+		}
+	}
+
+	const shown = shownShapes(shapes)
+
+	for (const connector of connectors) {
+		const attributes = fragment.attributes(connector.src?.node ?? 0)
+		const own = shown.get(connector.id)?.box
+		const ends = own === undefined ? undefined : connectorEnds(connector, own)
+		const end = (which: "start" | "end"): ConnectionEnd | undefined => {
+			const ref = attributes.get(`draw:${which}-shape`)
+			const id = ref === undefined ? undefined : named.get(ref)
+			const target = id === undefined || id === connector.id ? undefined : shown.get(id)
+
+			if (id === undefined || target?.box === undefined) return undefined
+
+			const glue = attributes.get(`draw:${which}-glue-point`)
+			const index = glue === undefined || glue.trim() === "" ? Number.NaN : Number(glue)
+			const point = (Number.isInteger(index) ? odfGluePoint(target.box, index) : undefined) ?? ends?.[which]
+
+			return point === undefined ? undefined : { id, idx: nearestSite(target.shape, target.box, point) }
+		}
+		const start = end("start")
+		const finish = end("end")
+
+		if (start !== undefined || finish !== undefined)
+			connector.connection = { ...(start === undefined ? {} : { start }), ...(finish === undefined ? {} : { end: finish }) }
+	}
 }
 
 // Given elements of a fragment as shapes (a master's footer frame read again for one slide).

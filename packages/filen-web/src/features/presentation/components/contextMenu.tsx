@@ -65,6 +65,8 @@ import { TransformMenuEntries } from "@/features/assistant/transform/transformMe
 import { CONTEXT_MENU_PARTS, type TransformPick } from "@/features/assistant/transform/transformMenuParts"
 import { ShapeTransformPopover, type ShapeTransformRequest } from "@/features/presentation/components/shapeTransformPopover"
 import { readShapeTexts, SHAPE_TRANSFORM_MAX_BODIES, shapeTransformTargets } from "@/features/presentation/lib/shapeTextTransform"
+import { TextSpellingMenuItems } from "@/features/presentation/components/textSpellingMenu"
+import { textSpellingMenu, type TextSpellingMenu } from "@filen/office/react/presentation"
 
 // The slide list's context menu (right click, or a long press on touch): the slide commands on the selection, as in
 // PowerPoint's slide pane: Cut, Copy, Paste, New, Duplicate, Delete, Layout, Reset, Hide, Move (the way touch moves slides) and the
@@ -111,7 +113,8 @@ function LayoutSubItems({
 }
 
 // Cut, Copy and Paste, first in both menus as in PowerPoint's; `cuts`: there is a selection to cut or copy.
-function ClipboardItems({ at, cuts }: { at: ClipboardScope; cuts: boolean }) {
+// `separated`: a separator after them (none where they end the menu).
+function ClipboardItems({ at, cuts, separated = true }: { at: ClipboardScope; cuts: boolean; separated?: boolean }) {
 	const { t } = useTranslation("preview")
 	const clipboard = usePresentationEditor()?.clipboard
 
@@ -148,7 +151,7 @@ function ClipboardItems({ at, cuts }: { at: ClipboardScope; cuts: boolean }) {
 				{t("previewPptxClipboardPaste")}
 				<Shortcut keys={[MAC ? "⌘" : "Ctrl", "V"]} />
 			</ContextMenuItem>
-			<ContextMenuSeparator />
+			{separated ? <ContextMenuSeparator /> : null}
 		</>
 	)
 }
@@ -326,8 +329,8 @@ export function SlideListContextMenu({ children }: { children: ReactNode }) {
 // The slide's context menu (right click, a long press on touch, Shift+F10 or the Menu key), as PowerPoint's: on
 // shapes (the selection layer selects what a right click lands on first) Edit Text, Group, the stacking order, Alt
 // Text and Action; on the slide itself New Slide, Layout, Reset Slide and Format Background, on the slide in view. A
-// body being edited and the fields keep the browser's own menu (its spelling suggestions). No menu in a deck that
-// can only be viewed, nor while the show runs.
+// marked word in the body being edited gets its spelling menu; elsewhere in that body and in the fields the browser's
+// own menu shows. No menu in a deck that can only be viewed, nor while the show runs.
 
 const Z_FRONT: readonly { readonly to: ZOrder; readonly label: "previewPptxBringToFront" | "previewPptxBringForward" }[] = [
 	{ to: "front", label: "previewPptxBringToFront" },
@@ -508,6 +511,20 @@ function CanvasMenuItems({
 		)
 	}
 
+	// The Slide Master view's layout or master: its objects' commands only, the slide commands act on slides.
+	if (scope.view.master.ref !== undefined) {
+		return (
+			<>
+				<ClipboardItems
+					at="shapes"
+					cuts={false}
+					separated={false}
+				/>
+				<AssistantSubmenu onTransform={onTransform} />
+			</>
+		)
+	}
+
 	const deckOrder = editor.document.slides.map(entry => entry.ref)
 	const onSlide = current === undefined ? [] : [current]
 
@@ -608,6 +625,8 @@ export function SlideCanvasContextMenu({
 	const keyedRef = useRef<number | undefined>(undefined)
 	// Edit Text gives focus to the body: the closing menu gives none back.
 	const keepFocusRef = useRef(false)
+	// The marked word the menu was opened on in the body being edited: its spelling items instead of the slide's.
+	const [spelling, setSpelling] = useState<TextSpellingMenu | null>(null)
 	const inside = (event: { readonly currentTarget: Element; readonly target: EventTarget }): boolean =>
 		event.target instanceof Node && event.currentTarget.contains(event.target)
 
@@ -668,6 +687,12 @@ export function SlideCanvasContextMenu({
 
 					pointRef.current = { x: event.clientX, y: event.clientY }
 
+					const marked = inText(event.target) ? textSpellingMenu(ribbon.text?.active, event.nativeEvent) : undefined
+
+					setSpelling(marked ?? null)
+
+					if (marked !== undefined) return
+
 					if (inText(event.target)) {
 						// Kept from the menu's handler and from its listener on the document.
 						event.preventBaseUIHandler()
@@ -685,6 +710,9 @@ export function SlideCanvasContextMenu({
 						ribbon.selection.clear()
 				}}
 				onTouchStart={event => {
+					// A long press opens the menu without a contextmenu event (iOS Safari sends none): not on a word.
+					setSpelling(null)
+
 					if (inText(event.target)) event.preventBaseUIHandler()
 				}}
 			>
@@ -694,7 +722,9 @@ export function SlideCanvasContextMenu({
 				data-preview-surface
 				finalFocus={() => !keepFocusRef.current}
 			>
-				{ribbon === undefined ? null : (
+				{spelling !== null ? (
+					<TextSpellingMenuItems menu={spelling} />
+				) : ribbon === undefined ? null : (
 					<CanvasMenuItems
 						ribbon={ribbon}
 						onEditText={() => {

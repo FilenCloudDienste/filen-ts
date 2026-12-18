@@ -29,6 +29,8 @@ export interface DocxEditContext {
 	readonly newStyles: Map<string, string>
 	// Text width (twips) of the section an added style that depends on it was added for (Header, Footer), by id.
 	readonly newStyleWidths: Map<string, number>
+	// Ids (lower-cased) of styles created in this session, never handed out again (edit/styleChanges.ts).
+	readonly createdStyleIds: Set<string>
 	// New ids per id space, shared by every session of the document.
 	readonly ids: DocxIds
 	// Who edits and when, for what records an author (comments, tracked changes).
@@ -46,8 +48,9 @@ export interface DocxEditContext {
 	// Protection set or stopped since (edit/protection.ts setDocumentProtection); undefined: as opened.
 	protectionChange?: DocxProtectionChange | undefined
 	// What the save writes the document back as when not WordprocessingML: an OpenDocument text has no form for
-	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions).
-	readonly format?: "odt"
+	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions); an RTF file keeps the
+	// definitions of the styles it has (handlers/styles.ts definitionKept).
+	readonly format?: "odt" | "rtf"
 }
 
 // The initials a comment records for an author (w:initials): the first letter of each part of the name, at
@@ -286,8 +289,8 @@ export interface EditContextParts {
 	readonly gate?: readonly DocxGateReason[]
 	// Text the editor writes into the document, in the host's language (DEFAULT_EDIT_STRINGS without).
 	readonly strings?: DocxEditStrings
-	// The file's format (DocxEditContext.format): "odt" for an OpenDocument text the save writes back as one.
-	readonly format?: "docx" | "odt"
+	// The file's format (DocxEditContext.format): "odt" or "rtf" for a file the save writes back as one.
+	readonly format?: "docx" | "odt" | "rtf"
 }
 
 // Reads styles, numbering and theme for `model` (or reuses what a caller already parsed for layout).
@@ -338,6 +341,7 @@ export async function openDocxEditContext(pkg: DocxPackage, model: DocxModel, re
 		newLists: new Map(),
 		newStyles: new Map(),
 		newStyleWidths: new Map(),
+		createdStyleIds: new Set(),
 		ids: new DocxIds(model.maxIds),
 		identity: {
 			author: reuse.author,
@@ -356,7 +360,7 @@ export async function openDocxEditContext(pkg: DocxPackage, model: DocxModel, re
 		strings: reuse.strings ?? DEFAULT_EDIT_STRINGS,
 		newStories: new Map(),
 		...(reuse.protectionUnlocked === true ? { protectionUnlocked: true } : {}),
-		...(reuse.format === "odt" ? { format: "odt" as const } : {})
+		...(reuse.format === undefined || reuse.format === "docx" ? {} : { format: reuse.format })
 	}
 
 	// Under protection the track switch is the session's: limited to ranges (or comments, or controls), Word tracks

@@ -19,6 +19,7 @@ import {
 import type { TextPage, TextSeed } from "../../../../core/presentation/output"
 import { editableParagraphs } from "../../../../core/presentation/text/editable"
 import { bodyToDoc, docToBody, presentationTextSchema } from "../../../../core/presentation/text/schema"
+import type { TextSpelling } from "../../../../core/presentation/text/spelling"
 import type { MeasureCache } from "../../../../core/text/index"
 import type { DeckOp } from "../../../../core/presentation/edit/ops"
 import type { CommandResult, PresentationSessionApi } from "../../../../dom/presentation/protocol"
@@ -127,6 +128,10 @@ export class TextEditController {
 	// Where Up and Down aim (TextPage px), kept across vertical moves.
 	goalX: number | undefined
 	closed = false
+	// The body's spelling while the view checks it, and where the view's last context menu was asked for (a position of
+	// `mapDoc` while it was the state's document).
+	spelling: TextSpelling | undefined = undefined
+	menuAt: { readonly event: Event; readonly pos: number; readonly readOnly: boolean } | undefined = undefined
 	private readonly session: PresentationSessionApi
 	private readonly cache: MeasureCache
 	private seed: TextBody

@@ -1,5 +1,5 @@
 import { cellName } from "../../sheet/refs/cellRef"
-import { decodeUtf8, encodeUtf8 } from "../../xml/index"
+import { decodeUtf8, encodeUtf8, type XmlDocument } from "../../xml/index"
 import { axisLimit, inBand, shiftAxisSpan, shiftIndex, straddles } from "./axis"
 import { shiftSplit, shiftViewStart, viewIndex } from "./views"
 import { refuse } from "./catalogue"
@@ -377,19 +377,48 @@ function selectionAndPane(edited: Edited, view: number, job: RefJob, construct: 
 	}
 }
 
-// The sheet's views, when the catalogue (not the model) writes them: every view, pane and selection moved.
-export function sheetViews(edited: Edited, root: number, job: RefJob): boolean {
-	for (const view of childElements(edited.document, root))
-		if (edited.document.localName(view) === "sheetView") selectionAndPane(edited, view, job, "sheetView")
+// A view's pivot selections (CT_PivotSelection, ECMA-376 Part 1 §18.3.1.69) whose r:id names one of `ids`.
+function pivotSelections(document: XmlDocument, view: number, ids: ReadonlySet<string>): number[] {
+	return childElements(document, view).filter(child => {
+		if (document.localName(child) !== "pivotSelection") return false
+
+		const rid = document.attributes(child).find(attribute => attribute.name.endsWith(":id"))?.value
+
+		return rid !== undefined && ids.has(rid)
+	})
+}
+
+// Whether a view of the views' markup holds a pivot selection naming one of `ids`.
+export function viewsNamePivot(document: XmlDocument, root: number, ids: ReadonlySet<string>): boolean {
+	return childElements(document, root).some(view => pivotSelections(document, view, ids).length > 0)
+}
+
+// The views (sheet or custom): a pivot selection naming a removed pivot table goes, then cells and panes move.
+function views(edited: Edited, root: number, job: RefJob, local: "sheetView" | "customSheetView"): boolean {
+	const construct = local === "sheetView" ? "sheetView" : "customSheetViews"
+
+	for (const view of childElements(edited.document, root)) {
+		if (edited.document.localName(view) !== local) continue
+
+		if (job.removedPivots !== undefined)
+			for (const selection of pivotSelections(edited.document, view, job.removedPivots)) {
+				job.touch(construct)
+				edited.editor.remove(selection)
+			}
+
+		selectionAndPane(edited, view, job, construct)
+	}
 
 	return true
 }
 
-function customSheetViews(edited: Edited, root: number, job: RefJob): boolean {
-	for (const view of childElements(edited.document, root))
-		if (edited.document.localName(view) === "customSheetView") selectionAndPane(edited, view, job, "customSheetViews")
+// The sheet's views, when the catalogue (not the model) writes them: every view, pane and selection moved.
+export function sheetViews(edited: Edited, root: number, job: RefJob): boolean {
+	return views(edited, root, job, "sheetView")
+}
 
-	return true
+function customSheetViews(edited: Edited, root: number, job: RefJob): boolean {
+	return views(edited, root, job, "customSheetView")
 }
 
 // --- Conditional formats and validations ---

@@ -582,6 +582,25 @@ function parseCellMargins(r: PropsReader, node: number): CellMarginsProps {
 	return out
 }
 
+// ST_TabJc and ST_TabTlc (ECMA-376 Part 1 §17.18.84, §17.18.85).
+export const TAB_ALIGNMENTS: ReadonlySet<string> = new Set(["clear", "start", "left", "center", "end", "right", "decimal", "bar", "num"])
+export const TAB_LEADER_VALUES = ["none", "dot", "hyphen", "underscore", "heavy", "middleDot"] as const
+export const TAB_LEADERS: ReadonlySet<string> = new Set(TAB_LEADER_VALUES)
+
+// A stop's kind: "left" and "right" are the transitional names of "start" and "end".
+export function tabKind(alignment: string): string {
+	return alignment === "left" ? "start" : alignment === "right" ? "end" : alignment
+}
+
+// A kind as w:tab writes it: "start" and "end" as "left" and "right", which every consumer reads.
+export function writtenTabAlignment(alignment: string): string {
+	return alignment === "start" ? "left" : alignment === "end" ? "right" : alignment
+}
+// Tab positions as Word takes them: within 22 inches either way.
+export const MAX_TAB_POSITION = 31680
+
+// Stops of an unknown kind are left out, an unknown leader is none, and positions are whole twips within Word's
+// range, so a stop reads the same when an edit writes it again.
 function parseTabs(r: PropsReader, node: number): TabStop[] {
 	const document = r.document
 	const out: TabStop[] = []
@@ -589,14 +608,15 @@ function parseTabs(r: PropsReader, node: number): TabStop[] {
 	for (let c = document.firstChildElement(node); c >= 0; c = document.nextSiblingElement(c)) {
 		if (r.local(c) !== "tab") continue
 
-		const position = r.measure(c, "pos", TWIPS)
-
-		if (position === undefined) continue
-
-		const leader = r.string(c, "leader")
+		const measured = r.measure(c, "pos", TWIPS)
 		const alignment = r.string(c, "val") ?? "start"
 
-		out.push(leader === undefined ? { alignment, position } : { alignment, position, leader })
+		if (measured === undefined || !TAB_ALIGNMENTS.has(alignment)) continue
+
+		const position = Math.max(-MAX_TAB_POSITION, Math.min(MAX_TAB_POSITION, Math.round(measured)))
+		const leader = r.string(c, "leader")
+
+		out.push(leader === undefined || !TAB_LEADERS.has(leader) ? { alignment, position } : { alignment, position, leader })
 	}
 
 	return out

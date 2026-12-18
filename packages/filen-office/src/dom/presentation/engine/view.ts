@@ -742,9 +742,13 @@ async function prepareFaces(session: EngineSession, text: ViewText, requests: It
 	return true
 }
 
-// One slide rendered (the thumbnails and the jobs worker render through it too, without options).
+// One slide rendered (the thumbnails and the jobs worker render through it too, without options); or a layout or
+// master on its own, as the Slide Master view shows them.
 export async function renderSlideFor(context: CallContext, ref: SlideRef, options?: RenderOptions): Promise<SlideRender> {
-	if (!context.session.deck.slides.includes(ref)) throw new PresentationError("notFound", "slide")
+	const deck = context.session.deck
+
+	if (!deck.slides.includes(ref) && !deck.layouts.includes(ref) && !deck.masters.includes(ref))
+		throw new PresentationError("notFound", "slide")
 
 	return renderNodeFor(context, ref, options)
 }

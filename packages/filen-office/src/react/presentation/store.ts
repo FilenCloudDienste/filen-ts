@@ -16,7 +16,7 @@ import type {
 import { releaseSlidePictures } from "./paint/slide"
 
 // The page's side of an open deck: what the worker said about it, the renders of the slides around the one shown
-// and the rail's thumbnails. Memory is bounded whatever the deck's size: renders are kept only inside a window
+// (and of the layout or master the Slide Master view shows) and the rail's thumbnails. Memory is bounded whatever the deck's size: renders are kept only inside a window
 // around the current slide, thumbnails in a byte-bounded LRU whose evicted bitmaps are closed. Snapshots are
 // immutable per change, for useSyncExternalStore.
 //
@@ -82,12 +82,16 @@ export interface PresentationDocument {
 	readonly session: PresentationSessionApi | undefined
 	// The slide index the render window is centred on.
 	readonly window: number
+	// The layout or master the Slide Master view shows (rendered first and kept with the window); undefined outside it.
+	readonly level: SlideRef | undefined
 }
 
 export interface PresentationStore {
 	getSnapshot(): PresentationDocument
 	subscribe(listener: () => void): () => void
 	setWindow(index: number): void
+	// The layout or master the Slide Master view shows; undefined when it closes.
+	setLevel(ref: SlideRef | undefined): void
 	requestThumbnails(refs: readonly SlideRef[], widthPx: number): void
 	unlock(password: string): void
 	dismissNotice(notice: PresentationNotice): void
@@ -112,7 +116,8 @@ export const IDLE_PRESENTATION: PresentationDocument = {
 	password: undefined,
 	error: undefined,
 	session: undefined,
-	window: 0
+	window: 0,
+	level: undefined
 }
 
 function documentFontHost(): FontHost | undefined {
@@ -179,6 +184,8 @@ class Store implements PresentationStore {
 	private readonly widths = new Map<SlideRef, number>()
 	// Deck index per slide ref, for the current slide list.
 	private indices = new Map<SlideRef, number>()
+	// The deck's layouts and masters (OpenInfo): what the Slide Master view renders and asks thumbnails of.
+	private levels: ReadonlySet<SlideRef> = new Set()
 	private fontHost: FontHost | undefined = undefined
 	private readonly families = new Set<string>()
 	// Renders wait for the faces sent before them, so text never paints in a fallback face first.
@@ -234,12 +241,16 @@ class Store implements PresentationStore {
 			this.indices = new Map(change.slides.map((slide, index) => [slide.ref, index]))
 		}
 
+		if (change.info !== undefined && change.info !== this.snapshot.info) this.levels = levelsOf(change.info)
+
 		this.snapshot = { ...this.snapshot, ...change }
 
 		for (const listener of this.listeners) listener()
 	}
 
 	private inWindow(ref: SlideRef, center = this.snapshot.window): boolean {
+		if (ref === this.snapshot.level) return true
+
 		const index = this.indices.get(ref)
 
 		return index !== undefined && Math.abs(index - center) <= this.radius
@@ -369,22 +380,29 @@ class Store implements PresentationStore {
 		if (changed) this.set({ renders: new Map(this.renders) })
 	}
 
-	// The window's slides not rendered or asked for yet: the current one first, then by distance from it.
+	// Not rendered (or stale) and not asked for yet, nor refused since the last change.
+	private wanted(ref: SlideRef): boolean {
+		return (
+			(!this.renders.has(ref) || this.staleRenders.has(ref)) &&
+			!this.pendingRenders.has(ref) &&
+			this.failedRenders.get(ref) !== this.changes
+		)
+	}
+
+	// The window's slides not rendered or asked for yet: the Slide Master view's layout or master first, then the
+	// current slide, then by distance from it.
 	private wantedRefs(center: number): SlideRef[] {
 		const slides = this.snapshot.slides
 		const out: SlideRef[] = []
+		const level = this.snapshot.level
+
+		if (level !== undefined && this.levels.has(level) && this.wanted(level)) out.push(level)
 
 		for (let distance = 0; distance <= this.radius; distance++) {
 			for (const index of distance === 0 ? [center] : [center + distance, center - distance]) {
 				const ref = slides[index]?.ref
 
-				if (
-					ref !== undefined &&
-					(!this.renders.has(ref) || this.staleRenders.has(ref)) &&
-					!this.pendingRenders.has(ref) &&
-					this.failedRenders.get(ref) !== this.changes
-				)
-					out.push(ref)
+				if (ref !== undefined && this.wanted(ref)) out.push(ref)
 			}
 		}
 
@@ -470,15 +488,36 @@ class Store implements PresentationStore {
 		this.fetchWindow()
 	}
 
+	setLevel = (ref: SlideRef | undefined): void => {
+		const previous = this.snapshot.level
+
+		if (ref === previous) return
+
+		// The layout or master the view leaves is let go of (the slides' window keeps its own).
+		const dropped = previous !== undefined && !this.indices.has(previous) && this.renders.delete(previous)
+
+		if (previous !== undefined) this.staleRenders.delete(previous)
+
+		this.set(dropped ? { level: ref, renders: new Map(this.renders) } : { level: ref })
+		this.fetchWindow()
+	}
+
 	private changed(event: Extract<PresentationEvent, { type: "changed" }>): void {
 		const info =
 			this.snapshot.info === undefined || event.info === undefined ? this.snapshot.info : { ...this.snapshot.info, ...event.info }
 		const slides = info?.slides ?? this.snapshot.slides
+		const levels = info === this.snapshot.info ? this.levels : info === undefined ? new Set<SlideRef>() : levelsOf(info)
 		const present = new Set(slides.map(slide => slide.ref))
+
+		// The deck's layouts and masters stay (the Slide Master view's thumbnails and render).
+		for (const ref of levels) present.add(ref)
 		let thumbsChanged = false
 
 		// A changed slide keeps its render until the new one arrives (asked for again below).
 		const change = ++this.changes
+
+		// A layout's or master's edit names every slide drawn on it: looked up by set.
+		const touched = new Set(event.slides)
 
 		for (const ref of event.slides) this.failedRenders.delete(ref)
 
@@ -488,7 +527,7 @@ class Store implements PresentationStore {
 			if (!present.has(ref)) {
 				this.removeThumb(ref, thumb)
 				thumbsChanged = true
-			} else if (event.slides.includes(ref) && !thumb.stale) {
+			} else if (touched.has(ref) && !thumb.stale) {
 				this.thumbs.set(ref, { ...thumb, stale: true })
 				thumbsChanged = true
 			}
@@ -530,7 +569,7 @@ class Store implements PresentationStore {
 			const known = this.thumbs.get(item.slide)
 
 			if (
-				!present.has(item.slide) ||
+				(!present.has(item.slide) && !this.levels.has(item.slide)) ||
 				(known !== undefined && known.revision > item.revision) ||
 				thumbBytes(item.bitmap) > this.budget
 			) {
@@ -700,6 +739,20 @@ class Store implements PresentationStore {
 		this.snapshot = { ...this.snapshot, renders: new Map(), thumbs: new Map(), session: undefined }
 		this.listeners.clear()
 	}
+}
+
+// The deck's layouts and their masters, as the open info lists them.
+function levelsOf(info: OpenInfo): ReadonlySet<SlideRef> {
+	const out = new Set<SlideRef>()
+
+	for (const layout of info.layouts ?? []) {
+		out.add(layout.ref)
+		out.add(layout.master)
+	}
+
+	for (const theme of info.design?.themes ?? []) out.add(theme.master)
+
+	return out
 }
 
 export function createPresentationStore(options: PresentationStoreOptions): PresentationStore {

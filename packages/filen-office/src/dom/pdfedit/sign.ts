@@ -171,7 +171,7 @@ function uniqueFieldName(fields: readonly FieldRecord[]): string {
 	return `Signature${String(n)}`
 }
 
-function pageRotation(page: Mupdf.PDFPage): number {
+export function pageRotation(page: Mupdf.PDFPage): number {
 	const rotate = deref(page.getObject().getInheritable("Rotate"))
 	const quarters = rotate.isNumber() ? Math.round(rotate.asNumber() / 90) : 0
 

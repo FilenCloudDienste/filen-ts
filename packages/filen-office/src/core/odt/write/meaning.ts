@@ -1068,31 +1068,50 @@ export class Meaning {
 			if (document.localName(child) !== "num") continue
 
 			let abstract: Map<string, string> | undefined
+			let abstractLevelProps: Map<string, Props> | undefined
 			const overrides = new Map<string, string>()
+			// Levels the w:num redefines (w:lvlOverride/w:lvl, §17.9.8): they show in place of the definition's.
+			const redefined = new Map<string, string>()
+			const redefinedProps = new Map<string, Props>()
 
 			for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
 				const local = document.localName(inner)
 
 				if (local === "abstractNumId") {
 					abstract = abstracts.get(document.attribute(inner, "w:val") ?? "")
-					this.levelProps.set(
-						document.attribute(child, "w:numId") ?? "",
-						abstractProps.get(document.attribute(inner, "w:val") ?? "") ?? new Map()
-					)
+					abstractLevelProps = abstractProps.get(document.attribute(inner, "w:val") ?? "")
 				} else if (local === "lvlOverride") {
+					const ilvl = document.attribute(inner, "w:ilvl") ?? "0"
+
 					for (let start = document.firstChildElement(inner); start >= 0; start = document.nextSiblingElement(start)) {
-						if (document.localName(start) === "startOverride") {
-							overrides.set(document.attribute(inner, "w:ilvl") ?? "0", document.attribute(start, "w:val") ?? "")
+						const name = document.localName(start)
+
+						if (name === "startOverride") {
+							overrides.set(ilvl, document.attribute(start, "w:val") ?? "")
+						} else if (name === "lvl") {
+							redefined.set(ilvl, levelText(document, start))
+
+							const levelPPr = childNamed(document, start, "pPr")
+							const props: Props = new Map()
+
+							if (levelPPr >= 0) readProps(document, levelPPr, props, PARAGRAPH_SKIPPED)
+
+							redefinedProps.set(ilvl, props)
 						}
 					}
 				}
 			}
 
+			this.levelProps.set(
+				document.attribute(child, "w:numId") ?? "",
+				redefinedProps.size === 0 ? (abstractLevelProps ?? new Map()) : new Map([...(abstractLevelProps ?? []), ...redefinedProps])
+			)
+
 			let text = ""
 
 			for (let level = 0; level < 9; level++) {
 				const key = String(level)
-				const shown = abstract?.get(key) ?? ""
+				const shown = redefined.get(key) ?? abstract?.get(key) ?? ""
 				const override = overrides.get(key)
 				// Restarting at the level's own start is starting it anew.
 				const restart = override === undefined || override === shown.split("|")[2] ? "" : `!${override}`

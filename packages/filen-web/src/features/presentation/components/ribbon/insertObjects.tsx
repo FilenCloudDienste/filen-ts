@@ -2,36 +2,11 @@ import { useEffect, useId, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
 import { toast } from "sonner"
-import {
-	ArrowDownIcon,
-	ArrowLeftIcon,
-	ArrowRightIcon,
-	ArrowUpIcon,
-	CircleIcon,
-	CloudIcon,
-	DiamondIcon,
-	FrameIcon,
-	HeartIcon,
-	HexagonIcon,
-	ImageIcon,
-	MinusIcon,
-	OctagonIcon,
-	PentagonIcon,
-	PlusIcon,
-	RectangleHorizontalIcon,
-	ShapesIcon,
-	SmileIcon,
-	SquareIcon,
-	StarIcon,
-	TableIcon,
-	TriangleIcon,
-	TriangleRightIcon,
-	TypeIcon,
-	type LucideIcon
-} from "lucide-react"
+import { ImageIcon, ShapesIcon, SignatureIcon, SplineIcon, TableIcon, TypeIcon, WaypointsIcon, type LucideIcon } from "lucide-react"
 import { imageDimensions } from "@filen/office/core/opc"
 import {
 	DEFAULT_PRESENTATION_BUDGETS,
+	FREEFORM_TOOLS,
 	MAX_INSERT_COLS,
 	MAX_INSERT_ROWS,
 	SHAPE_GALLERY,
@@ -41,7 +16,7 @@ import {
 	insertTextBoxOp,
 	nextShapeIdOf,
 	type DeckOp,
-	type GalleryPreset,
+	type FreeformTool,
 	type InsertDeck,
 	type InsertedImage,
 	type ShapeGalleryGroup,
@@ -65,6 +40,8 @@ import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePick
 import type { DriveItem } from "@/features/drive/lib/item"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { keepFocus } from "@/features/office/lib/officeControls"
+import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
+import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/preview/lib/docxImages"
 import {
@@ -77,6 +54,7 @@ import {
 } from "@/features/preview/lib/docxImages.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { droppedFileKind, insertMediaFile, type MediaKind } from "@/features/presentation/hooks/useMediaInsert"
+import { shapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawingStore"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import type { PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
@@ -95,41 +73,12 @@ const GRID_ROWS = 8
 const PRESENTATION_PIXELS = DEFAULT_PRESENTATION_BUDGETS.decodedPixels
 const PICTURE_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,.svg,.webp"
 
-const GROUP_KEYS: Readonly<Record<ShapeGalleryGroup, PreviewKey>> = {
-	lines: "previewPptxShapesLines",
-	rectangles: "previewPptxShapesRectangles",
-	basic: "previewPptxShapesBasic",
-	arrows: "previewPptxShapesArrows",
-	stars: "previewPptxShapesStars"
+const TOOLS: Readonly<Record<FreeformTool, { readonly label: PreviewKey; readonly icon: LucideIcon }>> = {
+	curve: { label: "previewPptxShapeToolCurve", icon: SplineIcon },
+	freeform: { label: "previewPptxShapeToolFreeform", icon: WaypointsIcon },
+	scribble: { label: "previewPptxShapeToolScribble", icon: SignatureIcon }
 }
 
-const PRESETS: Readonly<Record<GalleryPreset, { readonly label: PreviewKey; readonly icon: LucideIcon }>> = {
-	line: { label: "previewPptxShapeLine", icon: MinusIcon },
-	rect: { label: "previewPptxShapeRect", icon: RectangleHorizontalIcon },
-	roundRect: { label: "previewPptxShapeRoundRect", icon: SquareIcon },
-	ellipse: { label: "previewPptxShapeEllipse", icon: CircleIcon },
-	triangle: { label: "previewPptxShapeTriangle", icon: TriangleIcon },
-	rtTriangle: { label: "previewPptxShapeRtTriangle", icon: TriangleRightIcon },
-	parallelogram: { label: "previewPptxShapeParallelogram", icon: RectangleHorizontalIcon },
-	trapezoid: { label: "previewPptxShapeTrapezoid", icon: TriangleIcon },
-	diamond: { label: "previewPptxShapeDiamond", icon: DiamondIcon },
-	pentagon: { label: "previewPptxShapePentagon", icon: PentagonIcon },
-	hexagon: { label: "previewPptxShapeHexagon", icon: HexagonIcon },
-	octagon: { label: "previewPptxShapeOctagon", icon: OctagonIcon },
-	plus: { label: "previewPptxShapePlus", icon: PlusIcon },
-	donut: { label: "previewPptxShapeDonut", icon: CircleIcon },
-	frame: { label: "previewPptxShapeFrame", icon: FrameIcon },
-	heart: { label: "previewPptxShapeHeart", icon: HeartIcon },
-	smileyFace: { label: "previewPptxShapeSmileyFace", icon: SmileIcon },
-	cloud: { label: "previewPptxShapeCloud", icon: CloudIcon },
-	rightArrow: { label: "previewPptxShapeRightArrow", icon: ArrowRightIcon },
-	leftArrow: { label: "previewPptxShapeLeftArrow", icon: ArrowLeftIcon },
-	upArrow: { label: "previewPptxShapeUpArrow", icon: ArrowUpIcon },
-	downArrow: { label: "previewPptxShapeDownArrow", icon: ArrowDownIcon },
-	star5: { label: "previewPptxShapeStar5", icon: StarIcon }
-}
-
-// The slide in view: the ribbon's render reaches it only while shapes are selected, the selection store always.
 export function useSlideInView(editor: PresentationRibbonEditor): SlideRef | undefined {
 	const state = useShapeSelection(editor.selection)
 
@@ -659,14 +608,20 @@ function TableMenu({ editor }: { editor: PresentationRibbonEditor }) {
 
 // ---- shapes and text box -----------------------------------------------------------------------------------------
 
+// PowerPoint's gallery: a grid of thumbnails by group, each named for assistive technology and on hover. The Lines
+// group ends with the Curve, Freeform and Scribble tools, which draw on the slide (shapeDrawing.tsx).
 function ShapesMenu({ editor }: { editor: PresentationRibbonEditor }) {
 	const slide = useSlideInView(editor)
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
 	const deck: InsertDeck = { size: editor.info.size, format: editor.info.format }
+	const cell = "size-8 justify-center p-0"
 
 	return (
-		<DropdownMenu onOpenChange={focus.opened}>
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
 			<RibbonMenuTrigger
 				label={t("previewPptxInsertShapes")}
 				icon={<ShapesIcon />}
@@ -675,28 +630,60 @@ function ShapesMenu({ editor }: { editor: PresentationRibbonEditor }) {
 			<DropdownMenuContent
 				finalFocus={focus.finalFocus}
 				data-preview-surface
-				className="max-h-96 overflow-y-auto"
+				className="max-h-96 w-[19.5rem] overflow-y-auto"
 			>
 				{(Object.keys(SHAPE_GALLERY) as ShapeGalleryGroup[]).map((group, index) => (
 					<DropdownMenuGroup key={group}>
 						{index === 0 ? null : <DropdownMenuSeparator />}
-						<DropdownMenuLabel>{t(GROUP_KEYS[group])}</DropdownMenuLabel>
-						{SHAPE_GALLERY[group].map(preset => {
-							const { label, icon: Icon } = PRESETS[preset]
+						<DropdownMenuLabel>{t(SHAPE_GROUP_KEYS[group])}</DropdownMenuLabel>
+						<div className="grid grid-cols-9 gap-0.5 px-1 pb-1">
+							{SHAPE_GALLERY[group].map(preset => {
+								const label = t(SHAPE_PRESET_LABELS[preset])
 
-							return (
-								<DropdownMenuItem
-									key={preset}
-									onClick={() => {
-										focus.ran()
-										void insertObject(editor, (slide, id) => insertShapeOp(deck, slide, preset, id))
-									}}
-								>
-									<Icon />
-									{t(label)}
-								</DropdownMenuItem>
-							)
-						})}
+								return (
+									<DropdownMenuItem
+										key={preset}
+										aria-label={label}
+										title={label}
+										className={cell}
+										onClick={() => {
+											focus.ran()
+											void insertObject(editor, (slide, id) => insertShapeOp(deck, slide, preset, id))
+										}}
+									>
+										<ShapeThumbnail preset={preset} />
+									</DropdownMenuItem>
+								)
+							})}
+							{group === "lines"
+								? FREEFORM_TOOLS.map(tool => {
+										const { label: key, icon: Icon } = TOOLS[tool]
+										const label = t(key)
+
+										return (
+											<DropdownMenuItem
+												key={tool}
+												aria-label={label}
+												title={label}
+												className={cell}
+												onClick={() => {
+													if (slide === undefined) return
+
+													// After the menu gives focus back, so the slide keeps it for the drawing.
+													focus.afterClose(() => {
+														shapeDrawing.draw(slide, tool)
+													})
+												}}
+											>
+												<Icon />
+											</DropdownMenuItem>
+										)
+									})
+								: null}
+						</div>
+						{group === "lines" ? (
+							<p className="max-w-72 px-2 pb-1.5 text-xs text-muted-foreground">{t("previewPptxShapeDrawHint")}</p>
+						) : null}
 					</DropdownMenuGroup>
 				))}
 			</DropdownMenuContent>

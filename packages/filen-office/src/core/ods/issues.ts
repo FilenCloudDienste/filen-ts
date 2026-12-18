@@ -1,7 +1,7 @@
 // What an OpenDocument spreadsheet holds that the view does not show as LibreOffice does, each with a typed reason:
 // shown approximately, or kept aside (its cached result or text shown instead). Nothing is dropped unnamed.
 export type OdsIssueKind =
-	// Shapes, images, charts and frames (table:shapes, draw:* in cells): not drawn.
+	// A shape, picture, chart or frame (table:shapes, draw:* in cells) not drawn, or drawn in part (detail: what).
 	| "drawing"
 	// A formula not carried into the engine's grammar: its cached result is shown (detail: why).
 	| "formula"

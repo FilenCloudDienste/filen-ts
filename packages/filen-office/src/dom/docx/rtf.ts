@@ -49,6 +49,12 @@ export interface DocxRtfDocument {
 	// What makes the document view-only that the package does not say (a signed ODT): the editor opens it with
 	// these reasons (DocxEditingOptions.gate), so it is saved only as a new file.
 	readonly gate: readonly DocxGateReason[]
+	// Opened with its password (a password-encrypted ODT): whether the whole package was authenticated as one. Saves
+	// are sealed with the same password where the document is held.
+	readonly integrity?: "verified" | "unchecked"
+	// Opened with its password: whether `password` opens the file held, from its smallest stream alone (nothing
+	// translated, the password not kept).
+	readonly checkPassword?: (password: string, options?: { readonly signal?: DocxAbortSignal }) => Promise<DocxPasswordCheck>
 	// A copy of the package, for the editor.
 	take(): Promise<Uint8Array>
 	// Gate 1 (once, when the document is to be edited): the top-level blocks the RTF writer cannot write.
@@ -62,11 +68,24 @@ export interface DocxRtfDocument {
 	release(): void
 }
 
+export type DocxPasswordCheck = "accepted" | "wrong" | "aborted" | "failed"
+
+// Why a password-encrypted OpenDocument file did not open: no password given, a wrong one, an encryption that is not
+// read (OpenPGP keys, an unknown cipher), or streams that did not decrypt once the password verified.
+export type DocxRtfLock = "needsPassword" | "wrongPassword" | "unsupported" | "damaged"
+
 export type DocxRtfOpen =
 	| { readonly kind: "opened"; readonly document: DocxRtfDocument }
-	| { readonly kind: "notRtf" }
+	// Not read as its format; `lock` says why a password-encrypted OpenDocument file is not open.
+	| { readonly kind: "notRtf"; readonly lock?: DocxRtfLock }
 	| { readonly kind: "aborted" }
 
+export interface DocxRtfOpenOptions {
+	readonly signal?: DocxAbortSignal
+	// The password of an encrypted OpenDocument file (ODF 1.3 Part 2 §4.8), tried where the document is held.
+	readonly password?: string
+}
+
 export interface DocxRtf {
-	open(bytes: Uint8Array, options?: { readonly signal?: DocxAbortSignal }): Promise<DocxRtfOpen>
+	open(bytes: Uint8Array, options?: DocxRtfOpenOptions): Promise<DocxRtfOpen>
 }

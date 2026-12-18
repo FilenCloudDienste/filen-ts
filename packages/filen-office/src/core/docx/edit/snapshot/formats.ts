@@ -1,7 +1,14 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { EditorState } from "prosemirror-state"
 import type { ParagraphFormat } from "../../styles/index"
-import type { DocxHighlightColor, DocxLineSpacingRule } from "../commands/formatting"
+import { TAB_LEADERS, writtenTabAlignment } from "../../props/index"
+import {
+	DOCX_TAB_ALIGNMENTS,
+	type DocxHighlightColor,
+	type DocxLineSpacingRule,
+	type DocxTabLeader,
+	type DocxTabStop
+} from "../commands/formatting"
 import { caretMarks, type FormatResolver, type RunValues } from "../formats"
 import { docxSchema, inlineLevel } from "../schema"
 import type { SnapshotInput } from "./index"
@@ -33,6 +40,26 @@ export interface DocxIndentValue {
 	readonly hanging: number
 }
 
+// How the paragraphs flow across pages (Word's Line and Page Breaks), their contextual spacing and outline level
+// (0–8, 9 for body text): one value, or "mixed" where the paragraphs differ.
+export interface DocxParagraphFlowValue {
+	readonly keepNext: boolean | "mixed"
+	readonly keepLines: boolean | "mixed"
+	readonly pageBreakBefore: boolean | "mixed"
+	readonly widowControl: boolean | "mixed"
+	readonly contextualSpacing: boolean | "mixed"
+	readonly outlineLevel: number | "mixed"
+}
+
+// The sides of the paragraphs that show a border.
+export interface DocxParagraphBordersValue {
+	readonly top: boolean
+	readonly start: boolean
+	readonly bottom: boolean
+	readonly end: boolean
+	readonly between: boolean
+}
+
 export interface DocxValuesSnapshot {
 	// The font of the content's script.
 	readonly font: string | "mixed" | null
@@ -53,6 +80,12 @@ export interface DocxValuesSnapshot {
 	readonly lineSpacing: DocxLineSpacingValue | "mixed" | null
 	readonly spacing: DocxParagraphSpacingValue | "mixed" | null
 	readonly indent: DocxIndentValue | "mixed" | null
+	// The tab stops the paragraphs show (their styles' and their own; a list's number tab left out), by position.
+	readonly tabs: readonly DocxTabStop[] | "mixed" | null
+	readonly flow: DocxParagraphFlowValue | null
+	readonly borders: DocxParagraphBordersValue | "mixed" | null
+	// The paragraphs' background, "RRGGBB", or "none".
+	readonly paragraphShading: string | "mixed" | null
 }
 
 export const NO_VALUES: DocxValuesSnapshot = Object.freeze({
@@ -68,7 +101,11 @@ export const NO_VALUES: DocxValuesSnapshot = Object.freeze({
 	charSpacing: null,
 	lineSpacing: null,
 	spacing: null,
-	indent: null
+	indent: null,
+	tabs: null,
+	flow: null,
+	borders: null,
+	paragraphShading: null
 })
 
 // The link at the selection: the caret's (inside a link or at its start), or the one link holding all of a
@@ -86,6 +123,15 @@ interface ParagraphValues {
 	readonly lineSpacing: DocxLineSpacingValue
 	readonly spacing: DocxParagraphSpacingValue
 	readonly indent: DocxIndentValue
+	readonly tabs: readonly DocxTabStop[]
+	readonly keepNext: boolean
+	readonly keepLines: boolean
+	readonly pageBreakBefore: boolean
+	readonly widowControl: boolean
+	readonly contextualSpacing: boolean
+	readonly outlineLevel: number
+	readonly borders: DocxParagraphBordersValue
+	readonly shading: string
 }
 
 // What a selection holds: characters by their formatting values, paragraphs by theirs.
@@ -112,6 +158,11 @@ interface ProviderState {
 }
 
 const STATES = new WeakMap<object, ProviderState>()
+
+// The session's formatting definitions changed (FormatResolver.forget): its values are counted afresh.
+export function forgetValues(session: object): void {
+	STATES.delete(session)
+}
 
 function stateOf(input: SnapshotInput): ProviderState {
 	let state = STATES.get(input.session)
@@ -156,12 +207,35 @@ function intern<T extends object>(state: ProviderState, value: T): T {
 	return out
 }
 
+// The stops the Tabs dialog lists: list tabs ("num") are not among them.
+const TAB_ALIGNMENTS: ReadonlySet<string> = new Set(DOCX_TAB_ALIGNMENTS)
+
+function tabAlignment(alignment: string): alignment is DocxTabStop["alignment"] {
+	return TAB_ALIGNMENTS.has(alignment)
+}
+
+function tabLeader(leader: string): leader is DocxTabLeader {
+	return TAB_LEADERS.has(leader)
+}
+
+function tabStops(format: ParagraphFormat): DocxTabStop[] {
+	const out: DocxTabStop[] = []
+
+	for (const stop of format.props.tabs) {
+		const alignment = writtenTabAlignment(stop.alignment)
+
+		if (tabAlignment(alignment)) out.push({ position: stop.position, alignment, leader: tabLeader(stop.leader) ? stop.leader : "none" })
+	}
+
+	return out
+}
+
 function paragraphValues(state: ProviderState, paragraph: Node): ParagraphValues {
 	const format = state.formats.paragraph(paragraph)
 	let values = state.paragraphValues.get(format)
 
 	if (values === undefined) {
-		const { spacing, indent } = format.props
+		const { spacing, indent, borders } = format.props
 
 		values = {
 			lineSpacing: intern(state, { rule: spacing.lineRule, value: spacing.line }),
@@ -171,7 +245,22 @@ function paragraphValues(state: ProviderState, paragraph: Node): ParagraphValues
 				end: indent.end,
 				firstLine: Math.max(0, indent.firstLine),
 				hanging: Math.max(0, -indent.firstLine)
-			})
+			}),
+			tabs: intern(state, tabStops(format)),
+			keepNext: format.props.keepNext,
+			keepLines: format.props.keepLines,
+			pageBreakBefore: format.props.pageBreakBefore,
+			widowControl: format.props.widowControl,
+			contextualSpacing: format.props.contextualSpacing,
+			outlineLevel: format.props.outlineLevel ?? 9,
+			borders: intern(state, {
+				top: borders?.top !== undefined,
+				start: borders?.start !== undefined,
+				bottom: borders?.bottom !== undefined,
+				end: borders?.end !== undefined,
+				between: borders?.between !== undefined
+			}),
+			shading: format.props.shading?.fill ?? "none"
 		}
 		state.paragraphValues.set(format, values)
 	}
@@ -407,8 +496,27 @@ function computeValues(state: ProviderState, editor: EditorState): DocxValuesSna
 		charSpacing: single(runs, values => values.spacing),
 		lineSpacing: single(paras, values => values.lineSpacing),
 		spacing: single(paras, values => values.spacing),
-		indent: single(paras, values => values.indent)
+		indent: single(paras, values => values.indent),
+		tabs: single(paras, values => values.tabs),
+		flow: flowOf(state, paras),
+		borders: single(paras, values => values.borders),
+		paragraphShading: single(paras, values => values.shading)
 	}
+}
+
+function flowOf(state: ProviderState, paras: ReadonlyMap<ParagraphValues, number>): DocxParagraphFlowValue | null {
+	if (paras.size === 0) return null
+
+	const flag = (read: (values: ParagraphValues) => boolean): boolean | "mixed" => single(paras, read) ?? false
+
+	return intern(state, {
+		keepNext: flag(values => values.keepNext),
+		keepLines: flag(values => values.keepLines),
+		pageBreakBefore: flag(values => values.pageBreakBefore),
+		widowControl: flag(values => values.widowControl),
+		contextualSpacing: flag(values => values.contextualSpacing),
+		outlineLevel: single(paras, values => values.outlineLevel) ?? 9
+	})
 }
 
 const VALUE_KEYS = Object.keys(NO_VALUES) as (keyof DocxValuesSnapshot)[]

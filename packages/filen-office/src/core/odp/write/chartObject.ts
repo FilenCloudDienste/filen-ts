@@ -4,6 +4,7 @@ import { chartObject } from "../../ods/convert/chart"
 import { dataStyles } from "../../ods/write/dataStyle"
 import { formatValue } from "../../sheet/numfmt/index"
 import { encodeUtf8, escapeAttribute, escapeText, parseXml, XmlEditor, type XmlDocument } from "../../xml/index"
+import { isFormatted, type TableCell } from "../../xlsx/charts/rows"
 import { MAX_CELLS, MAX_POINTS, MAX_SERIES } from "../localTable"
 
 // A DrawingML chart part (ECMA-376 Part 1 §21.2) as the object an ODF presentation embeds (ODF 1.3 Part 3 §11): the
@@ -13,14 +14,6 @@ import { MAX_CELLS, MAX_POINTS, MAX_SERIES } from "../localTable"
 // keeps no sheet the object could read.
 
 export const LOCAL_TABLE = "local-table"
-
-// A number shown in a format of its own (a SpreadsheetML format code, ECMA-376 Part 1 §18.8.31: a date, a percentage).
-export interface FormattedNumber {
-	readonly number: number
-	readonly format: string
-}
-
-export type TableCell = string | number | FormattedNumber | null
 
 // The data styles (§16.29) and table-cell styles a table's formatted numbers are written with, for the object's
 // office:automatic-styles; `lost`: a format no data style can say (its cells keep their value and shown text only).
@@ -40,10 +33,6 @@ export const AXIS_STYLE = "ltA"
 // Whether a style name is one of a chart table's own (written again with the table).
 export function ownTableStyle(name: string): boolean {
 	return /^lt[NCA]\d+(?:P\d+)?$/u.test(name)
-}
-
-export function isFormatted(cell: TableCell): cell is FormattedNumber {
-	return cell !== null && typeof cell === "object"
 }
 
 export function localTableStyles(rows: readonly (readonly TableCell[])[]): LocalTableStyles {

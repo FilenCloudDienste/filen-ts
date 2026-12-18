@@ -34,6 +34,7 @@ import {
 	paragraphForm,
 	single,
 	type DocxInputChannelProps,
+	type DocxParagraphFlowFlag,
 	type DocxParagraphForm,
 	type DocxPainterState,
 	type DocxSwatch,
@@ -70,13 +71,15 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
 import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { i18n } from "@/lib/i18n"
+import { i18n, type PreviewKey } from "@/lib/i18n"
 import { isImeKeydown } from "@filen/shared/keymap"
 
 // The ribbon's Font group (font and size pickers, growing and shrinking the size, highlight and text colours, a
@@ -830,15 +833,60 @@ const SPECIALS = [
 	{ value: "hanging", label: "previewDocxIndentHanging" }
 ] as const
 
+const OUTLINE_LEVELS = [9, 0, 1, 2, 3, 4, 5, 6, 7, 8] as const
+
+// Word's Line and Page Breaks, in its order.
+const BREAK_FLAGS = ["widowControl", "keepNext", "keepLines", "pageBreakBefore"] as const
+
+const FLOW_LABELS: Readonly<Record<DocxParagraphFlowFlag, PreviewKey>> = {
+	widowControl: "previewDocxWidowControl",
+	keepNext: "previewDocxKeepNext",
+	keepLines: "previewDocxKeepLines",
+	pageBreakBefore: "previewDocxPageBreakBefore",
+	contextualSpacing: "previewDocxContextualSpacing"
+}
+
+// One of the Paragraph dialog's switches: off while the paragraphs differ, until switched.
+function FlowSwitch({
+	flag,
+	form,
+	set
+}: {
+	flag: DocxParagraphFlowFlag
+	form: DocxParagraphForm
+	set: (patch: Partial<DocxParagraphForm>) => void
+}) {
+	const { t } = useTranslation("preview")
+	const id = `docx-paragraph-${flag}`
+
+	return (
+		<Field
+			orientation="horizontal"
+			className="col-span-2"
+		>
+			<Switch
+				id={id}
+				checked={form[flag] === true}
+				onCheckedChange={checked => {
+					set({ [flag]: checked })
+				}}
+			/>
+			<FieldLabel htmlFor={id}>{t(FLOW_LABELS[flag])}</FieldLabel>
+		</Field>
+	)
+}
+
 export interface DocxParagraphDialogProps extends DocxInputChannelProps {
 	values: DocxValuesSnapshot | undefined
 	execute: (command: DocxEditorCommand) => void
+	// Whether its Tabs… button opens the Tabs dialog (paragraph.tabs is labelled and enabled).
+	tabs: boolean
 }
 
-// Word's Paragraph dialog (indents and spacing) for the selected paragraphs, asked for from the ⋯ menu
-// (paragraph.indent's input): prefilled with their values (empty where they differ); only what is changed
-// is sent.
-export function DocxParagraphDialog({ values, execute, inputRequest, onInputDone }: DocxParagraphDialogProps) {
+// Word's Paragraph dialog for the selected paragraphs, asked for from the ⋯ menu (paragraph.indent's input):
+// Indents and Spacing (with the outline level and contextual spacing) and Line and Page Breaks, prefilled with
+// their values (empty or off where they differ); only what is changed is sent.
+export function DocxParagraphDialog({ values, execute, tabs, inputRequest, requestInput, onInputDone }: DocxParagraphDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const unit = lengthUnit(navigator.language)
 	const {
@@ -895,92 +943,146 @@ export function DocxParagraphDialog({ values, execute, inputRequest, onInputDone
 			}}
 		>
 			{form === undefined ? null : (
-				<FieldGroup className="grid grid-cols-2 gap-4">
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-start">{t("previewDocxIndentStart", { unit })}</FieldLabel>
-						<Input
-							id="docx-paragraph-start"
-							inputMode="decimal"
-							value={form.start}
-							onChange={event => {
-								set({ start: event.target.value })
-							}}
-						/>
-					</Field>
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-end">{t("previewDocxIndentEnd", { unit })}</FieldLabel>
-						<Input
-							id="docx-paragraph-end"
-							inputMode="decimal"
-							value={form.end}
-							onChange={event => {
-								set({ end: event.target.value })
-							}}
-						/>
-					</Field>
-					<DocxChoiceField
-						label={t("previewDocxIndentSpecial")}
-						value={form.special}
-						items={SPECIALS.map(special => ({ value: special.value, label: t(special.label) }))}
-						onChange={special => {
-							set({ special })
-						}}
-					/>
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-by">{t("previewDocxIndentBy", { unit })}</FieldLabel>
-						<Input
-							id="docx-paragraph-by"
-							inputMode="decimal"
-							disabled={form.special === "none"}
-							value={form.by}
-							onChange={event => {
-								set({ by: event.target.value })
-							}}
-						/>
-					</Field>
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-before">{t("previewDocxSpaceBefore")}</FieldLabel>
-						<Input
-							id="docx-paragraph-before"
-							inputMode="decimal"
-							value={form.before}
-							onChange={event => {
-								set({ before: event.target.value })
-							}}
-						/>
-					</Field>
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-after">{t("previewDocxSpaceAfter")}</FieldLabel>
-						<Input
-							id="docx-paragraph-after"
-							inputMode="decimal"
-							value={form.after}
-							onChange={event => {
-								set({ after: event.target.value })
-							}}
-						/>
-					</Field>
-					<DocxChoiceField
-						label={t("previewDocxLineSpacingRule")}
-						value={form.rule}
-						items={LINE_RULES.map(rule => ({ value: rule.rule, label: t(rule.label) }))}
-						onChange={rule => {
-							set({ rule, at: lineSpacingAtForRule(form.at, form.rule, rule) })
-						}}
-					/>
-					<Field>
-						<FieldLabel htmlFor="docx-paragraph-at">{t("previewDocxLineSpacingAt")}</FieldLabel>
-						<Input
-							id="docx-paragraph-at"
-							inputMode="decimal"
-							value={form.at}
-							onChange={event => {
-								set({ at: event.target.value })
-							}}
-						/>
-					</Field>
-					{commands === null ? <FieldError className="col-span-2">{t("previewDocxInvalidNumber")}</FieldError> : null}
-				</FieldGroup>
+				<Tabs defaultValue="indents">
+					<TabsList>
+						<TabsTrigger value="indents">{t("previewDocxParagraphIndentsTab")}</TabsTrigger>
+						<TabsTrigger value="breaks">{t("previewDocxParagraphBreaksTab")}</TabsTrigger>
+					</TabsList>
+					<TabsContent value="indents">
+						<FieldGroup className="grid grid-cols-2 gap-4">
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-start">{t("previewDocxIndentStart", { unit })}</FieldLabel>
+								<Input
+									id="docx-paragraph-start"
+									inputMode="decimal"
+									value={form.start}
+									onChange={event => {
+										set({ start: event.target.value })
+									}}
+								/>
+							</Field>
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-end">{t("previewDocxIndentEnd", { unit })}</FieldLabel>
+								<Input
+									id="docx-paragraph-end"
+									inputMode="decimal"
+									value={form.end}
+									onChange={event => {
+										set({ end: event.target.value })
+									}}
+								/>
+							</Field>
+							<DocxChoiceField
+								label={t("previewDocxIndentSpecial")}
+								value={form.special}
+								items={SPECIALS.map(special => ({ value: special.value, label: t(special.label) }))}
+								onChange={special => {
+									set({ special })
+								}}
+							/>
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-by">{t("previewDocxIndentBy", { unit })}</FieldLabel>
+								<Input
+									id="docx-paragraph-by"
+									inputMode="decimal"
+									disabled={form.special === "none"}
+									value={form.by}
+									onChange={event => {
+										set({ by: event.target.value })
+									}}
+								/>
+							</Field>
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-before">{t("previewDocxSpaceBefore")}</FieldLabel>
+								<Input
+									id="docx-paragraph-before"
+									inputMode="decimal"
+									value={form.before}
+									onChange={event => {
+										set({ before: event.target.value })
+									}}
+								/>
+							</Field>
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-after">{t("previewDocxSpaceAfter")}</FieldLabel>
+								<Input
+									id="docx-paragraph-after"
+									inputMode="decimal"
+									value={form.after}
+									onChange={event => {
+										set({ after: event.target.value })
+									}}
+								/>
+							</Field>
+							<DocxChoiceField
+								label={t("previewDocxLineSpacingRule")}
+								value={form.rule}
+								items={LINE_RULES.map(rule => ({ value: rule.rule, label: t(rule.label) }))}
+								onChange={rule => {
+									set({ rule, at: lineSpacingAtForRule(form.at, form.rule, rule) })
+								}}
+							/>
+							<Field>
+								<FieldLabel htmlFor="docx-paragraph-at">{t("previewDocxLineSpacingAt")}</FieldLabel>
+								<Input
+									id="docx-paragraph-at"
+									inputMode="decimal"
+									value={form.at}
+									onChange={event => {
+										set({ at: event.target.value })
+									}}
+								/>
+							</Field>
+							<DocxChoiceField
+								label={t("previewDocxOutlineLevel")}
+								value={form.outlineLevel}
+								items={OUTLINE_LEVELS.map(level => ({
+									value: String(level),
+									label:
+										level === 9
+											? t("previewDocxOutlineBodyText")
+											: t("previewDocxOutlineLevelValue", { level: level + 1 })
+								}))}
+								onChange={outlineLevel => {
+									set({ outlineLevel })
+								}}
+							/>
+							<FlowSwitch
+								flag="contextualSpacing"
+								form={form}
+								set={set}
+							/>
+						</FieldGroup>
+					</TabsContent>
+					<TabsContent value="breaks">
+						<FieldGroup className="gap-4">
+							{BREAK_FLAGS.map(flag => (
+								<FlowSwitch
+									key={flag}
+									flag={flag}
+									form={form}
+									set={set}
+								/>
+							))}
+						</FieldGroup>
+					</TabsContent>
+					{commands === null ? <FieldError>{t("previewDocxInvalidNumber")}</FieldError> : null}
+					{tabs ? (
+						<div>
+							<Button
+								type="button"
+								variant="outline"
+								onClick={() => {
+									// Word's Tabs… closes the Paragraph dialog without applying it.
+									close()
+									requestInput("paragraph.tabs")
+								}}
+							>
+								{t("previewDocxTabsAction")}
+							</Button>
+						</div>
+					) : null}
+				</Tabs>
 			)}
 		</FormDialog>
 	)

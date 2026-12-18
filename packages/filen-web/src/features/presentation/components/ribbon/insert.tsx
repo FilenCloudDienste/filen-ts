@@ -4,8 +4,9 @@ import type { PresentationGroups } from "@/features/presentation/components/ribb
 
 // The presentation ribbon's Insert groups that are the editor's own: New slide first, as in PowerPoint (the
 // objects, charts, media and SmartArt groups come from their own files).
+// The Slide Master view adds layouts from its own tab, never slides.
 export const insertGroups: PresentationGroups = context =>
-	context.editable
+	context.editable && context.masterView !== true
 		? [
 				{
 					id: "slides",

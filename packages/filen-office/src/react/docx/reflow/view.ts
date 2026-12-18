@@ -15,7 +15,7 @@ import { docxComments } from "../../../core/docx/review/comments"
 import { docxNotes } from "../../../core/docx/stories/notes"
 import { endsSection, sectionEndOf } from "../../../core/docx/stories/sections"
 import type { ClientPoint, DocxEditorInteractions, DocxObjectPress } from "../DocxEditor"
-import { cutMemory, type CutMemory, plainText } from "../edit/clipboard"
+import { clipboardMemory, type ClipboardMemory, type PastedContent, plainText } from "../edit/clipboard"
 import { StoryInput, textboxAttributes, viewPlugins } from "../edit/storyInput"
 import type { DocxEditorMark } from "../edit/surface"
 import {
@@ -43,7 +43,7 @@ import { laidTable, sameTableLook, sourceTable } from "../../../core/docx/reflow
 import { CodeScan, blockPositions, storyDecorations, type ReflowSource, type TableSource } from "./decorate"
 import { LayoutFaces } from "./faces"
 import { BlockHeights, estimateHeight } from "./heights"
-import { reflowMarkViews, reflowNodeViews, type NestedStory, type ReflowNodeHost } from "./nodes"
+import { pictureBulletWidget, reflowMarkViews, reflowNodeViews, type NestedStory, type ReflowNodeHost } from "./nodes"
 
 // The reflowed view: the body's editing session in a visible ProseMirror view that wraps to the width of its
 // scroll box, holding only the blocks on screen (and around the selection) while the others are gaps of their
@@ -192,7 +192,7 @@ class StoryView {
 			: table => sourceTable(session.story.part, table)
 		this.input = new StoryInput({
 			editor,
-			cut: host.cut,
+			clipboard: host.clipboard,
 			session: () => session,
 			view: () => this.view,
 			readOnly: () => this.readOnly,
@@ -241,6 +241,8 @@ class StoryView {
 			handleKeyDown: (_view, event) => this.keyDown(event),
 			handleDOMEvents: {
 				keydown: (view, event) => {
+					this.input.keyEvent(event)
+
 					// An Escape the editor does not take, in the body's view, is the host's (see escapesToHost).
 					if (windowed && escapesToHost(editor, event)) return true
 					// Read-only, the view is not editable and ProseMirror's own key handling is off: the app's find and
@@ -250,6 +252,11 @@ class StoryView {
 					event.preventDefault()
 
 					return true
+				},
+				keyup: (_view, event) => {
+					this.input.keyEvent(event)
+
+					return false
 				},
 				focus: () => {
 					host.focused(this)
@@ -295,7 +302,7 @@ class StoryView {
 
 		if (data === null || this.view.dragging === null || this.host.editor.view === RevisionView.Markup) return
 
-		const content = this.clipboardContent()
+		const content = this.input.serialized()
 
 		if (content === undefined) return
 
@@ -440,7 +447,8 @@ class StoryView {
 					codeShown: field => host.editor.fieldCodeShown(field),
 					codeScan: this.windowed ? this.codeScan : undefined,
 					shownTables: this.shownTables,
-					formattingMarks: host.formattingMarks
+					formattingMarks: host.formattingMarks,
+					pictureBullet: (bullet, width, height) => pictureBulletWidget(host, bullet, width, height)
 				})
 
 		return state
@@ -514,7 +522,7 @@ class StoryView {
 		return this.input.deleteSelection()
 	}
 
-	paste(content: { readonly html?: string; readonly text?: string }): boolean {
+	paste(content: PastedContent): boolean {
 		return this.input.paste(content)
 	}
 
@@ -680,7 +688,8 @@ class ShownStory {
 			tables: table => sourceTable(part, table),
 			codeShown: field => host.editor.fieldCodeShown(field),
 			codeScan: undefined,
-			formattingMarks: host.formattingMarks
+			formattingMarks: host.formattingMarks,
+			pictureBullet: (bullet, width, height) => pictureBulletWidget(host, bullet, width, height)
 		})
 	}
 
@@ -699,7 +708,7 @@ export class ReflowView implements ReflowNodeHost {
 	readonly editor: PagedEditor
 	readonly scroller: HTMLElement
 	readonly heights = new BlockHeights()
-	readonly cut: CutMemory
+	readonly clipboard: ClipboardMemory
 	readonly main: StoryView
 	private options: ReflowViewOptions
 	private readonly layoutFaces: LayoutFaces
@@ -744,7 +753,7 @@ export class ReflowView implements ReflowNodeHost {
 		this.editor = editor
 		this.scroller = scroller
 		this.options = options
-		this.cut = cutMemory(editor)
+		this.clipboard = clipboardMemory(editor)
 		this.layoutFaces = new LayoutFaces(editor)
 		this.layoutFaces.refresh()
 		this.width = scroller.clientWidth > 0 ? scroller.clientWidth : DEFAULT_WIDTH
@@ -1622,7 +1631,7 @@ export class ReflowView implements ReflowNodeHost {
 		return (this.activeView() ?? this.main).deleteSelection()
 	}
 
-	paste(content: { readonly html?: string; readonly text?: string }): boolean {
+	paste(content: PastedContent): boolean {
 		return (this.activeView() ?? this.main).paste(content)
 	}
 

@@ -6,10 +6,35 @@ import { NO_SOURCE, docxSchema } from "../../edit/schema"
 import type { DrawingInfo } from "../../model/drawings"
 import { Item, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
-import type { DocxCrop } from "../../edit/commands/drawings"
-import { drawingEdit, drawingState, graphicTransform, pictureFill, sameCrop, sourceDrawing, type DrawingState } from "../../objects/edit"
+import { galleryPresetOf } from "../../../presentation/edit/commands/insert"
+import { isDocxShapePreset, type DocxCrop, type DocxShapeColor } from "../../edit/commands/drawings"
+import {
+	TEXT_BOX_INSET_X,
+	TEXT_BOX_LINE,
+	TEXT_BOX_INSET_Y,
+	WORD_ART_SIZE,
+	drawingEdit,
+	drawingState,
+	drawingZ,
+	graphicTransform,
+	isLinePreset,
+	isNewChart,
+	isNewDiagram,
+	isNewGroup,
+	isNewPicture,
+	isNewShape,
+	pictureFill,
+	sameCrop,
+	shapeProperties,
+	sourceDrawing,
+	textBoxLines,
+	type DrawingState
+} from "../../objects/edit"
 import { sniffImage } from "../../objects/images"
-import type { Out } from "../markup"
+import { pendingMediaRelationship } from "../../pendingMedia"
+import { textElement, type Out } from "../markup"
+import { chartRelationship } from "../parts/charts"
+import { diagramRelationships } from "../parts/diagrams"
 import { mediaRelationship } from "../parts/media"
 import { src } from "../source"
 import type { StoryWriting } from "../story"
@@ -22,7 +47,8 @@ import type { AtomWriter } from "./index"
 // everything the editor does not model stays as it was. A drawing inside mc:AlternateContent also has its VML
 // fallback (the copy Word keeps for older readers) brought in line: its style's size, rotation, position and
 // wrapping, its picture's crop and its alt text. A new picture is a DrawingML inline (or anchored) picture as Word writes one, its bytes a
-// media part of the save (parts/media.ts).
+// media part of the save (parts/media.ts); a new chart a graphic frame naming its chart part (parts/charts.ts); a new
+// SmartArt graphic one naming its diagram parts (parts/diagrams.ts).
 
 const nodes = docxSchema.nodes
 const WP_URI = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -31,6 +57,10 @@ const PIC_URI = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 const R_URI = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 const W10_URI = "urn:schemas-microsoft-com:office:word"
 const SVG_URI = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+const WPS_URI = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+const C_URI = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+const DGM_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+const WPG_URI = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
 // The a:blip extension holding an SVG picture's own bytes ([MS-ODRAWXML] 2.3.10 svgBlip).
 const SVG_EXTENSION = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
 const EMU_PER_POINT = 12700
@@ -197,33 +227,6 @@ function rotationReach(cx: number, cy: number, degrees: number): [number, number
 	return [Math.round((cx * cos + cy * sin - cx) / 2), Math.round((cx * sin + cy * cos - cy) / 2)]
 }
 
-// The z orders (wp:anchor relativeHeight) given to drawings made floating, by drawing (`key`), and the largest
-// of the document's, read once: a drawing gets one above every other once, the same at every write after.
-const zOrders = new WeakMap<DocxEditContext, { highest: number; readonly given: Map<string, number> }>()
-
-function zOrder(context: DocxEditContext, key: string): number {
-	let orders = zOrders.get(context)
-
-	if (orders === undefined) {
-		let highest = 251658240
-
-		for (const drawing of context.model.drawings) highest = Math.max(highest, drawing?.anchor?.relativeHeight ?? 0)
-
-		orders = { highest, given: new Map() }
-		zOrders.set(context, orders)
-	}
-
-	let z = orders.given.get(key)
-
-	if (z === undefined) {
-		z = Math.min(orders.highest + 1024, 0x7fffffff)
-		orders.highest = z
-		orders.given.set(key, z)
-	}
-
-	return z
-}
-
 // A wrap element for `mode` (behind and in front of text: wrapNone), keeping the source's polygon of a tight or
 // through wrapping where the mode still has one, and its wrapText side.
 function wrapMarkup(part: StoryPart, wp: string, mode: string, source: number): string {
@@ -386,12 +389,14 @@ function frameEdits(
 		else edits.push({ from: document.end(blip), to: document.end(blip), text: markup })
 	}
 
-	placementEdits(w, part, drawing, base, state, edits)
+	placementEdits(w, part, node, drawing, base, state, edits)
+	shapePropertyEdits(part, drawing, base, state, edits)
 }
 
 function placementEdits(
 	w: StoryWriting,
 	part: StoryPart,
+	node: Node,
 	drawing: DrawingInfo,
 	base: DrawingState,
 	state: DrawingState,
@@ -448,6 +453,8 @@ function placementEdits(
 			if (drawing.anchor?.simplePos === true) setAttribute(document, frame, "simplePos", "0", edits)
 		}
 
+		if (state.z !== undefined && state.z !== base.z) setAttribute(document, frame, "relativeHeight", String(state.z), edits)
+
 		return
 	}
 
@@ -455,7 +462,7 @@ function placementEdits(
 		// Inline to floating: an anchor with Word's defaults, the inline's other attributes (wp14 ids) kept.
 		const kept = keptAttributes(document, frame, new Set(["distT", "distB", "distL", "distR"]))
 		const behind = state.wrap === "behind" ? "1" : "0"
-		const z = zOrder(w.env.context, `source:${String(drawing.index)}`)
+		const z = drawingZ(w.env.context, node, state)
 
 		edits.push({
 			from: document.start(frame),
@@ -607,6 +614,9 @@ function fallbackEdits(
 
 	if (state.rot !== base.rot) changes.set("rotation", state.rot === 0 ? null : String(state.rot))
 
+	// A z order of its own, behind the text below zero (as Word writes VML z-index).
+	const restacked = state.z !== undefined && state.z !== base.z
+
 	const moved = state.posX !== base.posX || state.posY !== base.posY || state.relH !== base.relH || state.relV !== base.relV
 
 	if (state.wrap === "inline" && base.wrap !== "inline") {
@@ -623,8 +633,10 @@ function fallbackEdits(
 		changes.set("mso-position-vertical", "absolute")
 		changes.set("mso-position-vertical-relative", VML_RELATIVE_V[state.relV] ?? "text")
 
-		if (state.wrap !== base.wrap) changes.set("z-index", state.wrap === "behind" ? "-251658240" : "251659264")
+		if (state.wrap !== base.wrap && !restacked) changes.set("z-index", state.wrap === "behind" ? "-251658240" : "251659264")
 	}
+
+	if (restacked && state.wrap !== "inline") changes.set("z-index", String(state.wrap === "behind" ? -(state.z ?? 0) : (state.z ?? 0)))
 
 	if (changes.size > 0) setAttribute(document, shape, "style", editStyle(attributeOf(document, shape, "style") ?? "", changes), edits)
 
@@ -645,6 +657,19 @@ function fallbackEdits(
 	}
 
 	if (state.descr !== base.descr) setAttribute(document, shape, "alt", state.descr === "" ? null : state.descr, edits)
+
+	// Its fill and stroke (VML fillcolor / stroke attributes, ECMA-376 Part 4 §19.1.2.19).
+	if (state.fill !== undefined) {
+		setAttribute(document, shape, "filled", state.fill === "none" ? "f" : "t", edits)
+		if (state.fill !== "none") setAttribute(document, shape, "fillcolor", `#${state.fill}`, edits)
+	}
+
+	if (state.line !== undefined) {
+		setAttribute(document, shape, "stroked", state.line === "none" ? "f" : "t", edits)
+		if (state.line !== "none") setAttribute(document, shape, "strokecolor", `#${state.line}`, edits)
+	}
+
+	if (state.lineWidth !== undefined) setAttribute(document, shape, "strokeweight", points(state.lineWidth), edits)
 
 	// Its wrapping: w10:wrap for text that flows around it, none for inline, behind and in front.
 	if (state.wrap !== base.wrap) {
@@ -673,6 +698,85 @@ function fallbackEdits(
 			}
 		}
 	}
+}
+
+// ---- a shape's fill and outline --------------------------------------------------------------------------------
+
+// EG_FillProperties, and those a:ln takes (EG_LineFillProperties).
+const FILLS = new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"])
+const LINE_FILLS = new Set(["noFill", "solidFill", "gradFill", "pattFill"])
+// What comes before a fill in CT_ShapeProperties.
+const BEFORE_FILL = new Set(["xfrm", "custGeom", "prstGeom"])
+
+// A DrawingML fill of `color` (a:noFill, or a:solidFill of an a:srgbClr), qualified by `q`.
+function colorFill(q: (local: string) => string, color: DocxShapeColor, declare = ""): string {
+	return color === "none"
+		? `<${q("noFill")}${declare}/>`
+		: `<${q("solidFill")}${declare}><${q("srgbClr")} val="${color}"/></${q("solidFill")}>`
+}
+
+// The a:spPr of a changed shape with its fill and outline as commands set them, everything else in it kept.
+function shapePropertyEdits(part: StoryPart, drawing: DrawingInfo, base: DrawingState, state: DrawingState, edits: Edit[]): void {
+	const filled = state.fill !== base.fill && state.fill !== undefined
+	const lined = state.line !== base.line && state.line !== undefined
+	const widened = state.lineWidth !== base.lineWidth && state.lineWidth !== undefined
+
+	if (!filled && !lined && !widened) return
+
+	const spPr = shapeProperties(part, drawing)
+
+	if (spPr < 0 || (filled && !base.fillable) || ((lined || widened) && !base.outlinable))
+		throw new DocxWriteError("unsupported", "A changed fill or outline of a drawing without shape properties")
+
+	const document = part.document
+	const reader = part.reader
+	const bound = reader.namespaces.prefixFor(spPr, A_URI)
+	const prefix = bound ?? "a"
+	// Elements written into a part that binds no prefix to DrawingML declare it.
+	const declare = bound === undefined ? ` xmlns:a="${A_URI}"` : ""
+	const q = (local: string): string => (prefix === "" ? local : `${prefix}:${local}`)
+	const kids = children(document, spPr).filter(child => reader.group(child) === Ns.A)
+	const fill = kids.find(child => FILLS.has(document.localName(child))) ?? -1
+	const ln = kids.find(child => document.localName(child) === "ln") ?? -1
+	let before = -1
+
+	for (const child of kids) if (BEFORE_FILL.has(document.localName(child))) before = child
+
+	// Where new children go: after the fill (or what comes before one), else first.
+	const at = fill >= 0 ? document.end(fill) : before >= 0 ? document.end(before) : document.openEnd(spPr)
+	let inserted = ""
+
+	if (filled) {
+		const markup = colorFill(q, state.fill as DocxShapeColor, declare)
+
+		if (fill >= 0) edits.push({ from: document.start(fill), to: document.end(fill), text: markup })
+		else inserted += markup
+	}
+
+	if (ln >= 0) {
+		if (widened) setAttribute(document, ln, "w", int(state.lineWidth ?? 0), edits)
+
+		if (lined) {
+			const markup = colorFill(q, state.line as DocxShapeColor, declare)
+			const lineFill =
+				children(document, ln).find(child => reader.group(child) === Ns.A && LINE_FILLS.has(document.localName(child))) ?? -1
+
+			if (lineFill >= 0) edits.push({ from: document.start(lineFill), to: document.end(lineFill), text: markup })
+			else if (document.isSelfClosing(ln))
+				edits.push({ from: document.openEnd(ln) - 2, to: document.openEnd(ln), text: `>${markup}</${document.name(ln)}>` })
+			else edits.push({ from: document.openEnd(ln), to: document.openEnd(ln), text: markup })
+		}
+	} else {
+		const width = widened ? ` w="${int(state.lineWidth ?? 0)}"` : ""
+
+		inserted += `<${q("ln")}${width}${declare}>${lined ? colorFill(q, state.line as DocxShapeColor) : ""}</${q("ln")}>`
+	}
+
+	if (inserted === "") return
+
+	if (document.isSelfClosing(spPr))
+		edits.push({ from: document.openEnd(spPr) - 2, to: document.openEnd(spPr), text: `>${inserted}</${document.name(spPr)}>` })
+	else edits.push({ from: at, to: at, text: inserted })
 }
 
 function writeChangedDrawing(w: StoryWriting, out: Out, node: Node): void {
@@ -713,7 +817,7 @@ function writeChangedDrawing(w: StoryWriting, out: Out, node: Node): void {
 function pictureRelationship(w: StoryWriting, handle: number): string {
 	const parts = w.env.parts
 
-	return parts === undefined ? `filenMedia${String(handle)}` : mediaRelationship(parts, w.part.name, handle)
+	return parts === undefined ? pendingMediaRelationship(handle) : mediaRelationship(parts, w.part.name, handle)
 }
 
 // Extensions of a blip about its picture, gone with it: the SVG it stands for, artistic effects of it.
@@ -831,13 +935,13 @@ function uniqueDocPr(w: StoryWriting, docPr: number): number {
 	return id
 }
 
-function writeNewPicture(w: StoryWriting, out: Out, node: Node): void {
+// A new picture's pic:pic (`r` the relationships prefix in scope); `at`: its place in a group's space.
+function newPictureElement(w: StoryWriting, node: Node, state: DrawingState, name: string, r: string, at?: Offset): string {
 	const context = w.env.context
 	const edit = drawingEdit(node)
 	const media = edit?.media
-	const docPr = edit?.docPr
 
-	if (edit === null || typeof media !== "number" || typeof docPr !== "number") throw new DocxWriteError("missingSource", "A new drawing")
+	if (edit === null || typeof media !== "number") throw new DocxWriteError("missingSource", "A new drawing")
 
 	const bytes = context.media.bytes(media)
 	const image = bytes === undefined ? undefined : sniffImage(bytes)
@@ -849,45 +953,460 @@ function writeNewPicture(w: StoryWriting, out: Out, node: Node): void {
 
 	if (svg && typeof fallback !== "number") throw new DocxWriteError("missingSource", "An SVG picture without its PNG")
 
-	const state = drawingState(context, node)
 	const part = w.part
 	const parts = w.env.parts
 	// While laying out edits there is no save to add parts to: the picture is drawn as its frame.
 	const relationship = (handle: number): string =>
-		parts === undefined ? `filenMedia${String(handle)}` : mediaRelationship(parts, part.name, handle)
-	const wp = prefixOf(part, WP_URI, "wp")
-	const r = prefixOf(part, R_URI, "r")
-	const q = (local: string): string => `${wp.prefix}:${local}`
+		parts === undefined ? pendingMediaRelationship(handle) : mediaRelationship(parts, part.name, handle)
+	const descr = state.descr === "" ? "" : ` descr="${escapeAttribute(state.descr)}"`
+	const blip = svg
+		? `<a:blip ${r}:embed="${relationship(fallback as number)}"><a:extLst><a:ext uri="${SVG_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r}:embed="${relationship(media)}"/></a:ext></a:extLst></a:blip>`
+		: `<a:blip ${r}:embed="${relationship(media)}"/>`
+
+	return (
+		`<pic:pic xmlns:pic="${PIC_URI}">` +
+		`<pic:nvPicPr><pic:cNvPr id="0" name="${escapeAttribute(name)}"${descr}/><pic:cNvPicPr><a:picLocks noChangeAspect="1" noChangeArrowheads="1"/></pic:cNvPicPr></pic:nvPicPr>` +
+		`<pic:blipFill>${blip}${state.crop.left === 0 && state.crop.top === 0 && state.crop.right === 0 && state.crop.bottom === 0 ? "" : srcRectMarkup("a", state.crop)}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+		`<pic:spPr bwMode="auto">${xfrmMarkup(state, at)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${lineMarkup(state.line, state.lineWidth, "")}</pic:spPr>` +
+		"</pic:pic>"
+	)
+}
+
+function writeNewPicture(w: StoryWriting, out: Out, node: Node): void {
+	const docPr = drawingEdit(node)?.docPr
+
+	if (typeof docPr !== "number") throw new DocxWriteError("missingSource", "A new drawing")
+
+	const state = drawingState(w.env.context, node)
+	const r = prefixOf(w.part, R_URI, "r")
 	// Copies keep the original's z order (layout writes, which see no save, give them its id).
 	const id = uniqueDocPr(w, docPr)
 	const name = `Picture ${String(id)}`
+	const graphic = `<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${PIC_URI}">${newPictureElement(w, node, state, name, r.prefix)}</a:graphicData></a:graphic>`
+
+	out.text(newFrame(w, node, state, id, name, `<a:graphicFrameLocks xmlns:a="${A_URI}" noChangeAspect="1"/>`, graphic, r.declare))
+}
+
+// Where a member of a group stands in its space (EMUs), and the size of a group's space.
+interface Offset {
+	readonly x: number
+	readonly y: number
+}
+
+// The a:xfrm of a new drawing (its own box, turned; at `at` in a group's space); a group's with its own space
+// (`space`: chOff 0 0, chExt).
+function xfrmMarkup(state: DrawingState, at: Offset = { x: 0, y: 0 }, space?: Offset): string {
+	const child = space === undefined ? "" : `<a:chOff x="0" y="0"/><a:chExt cx="${int(space.x)}" cy="${int(space.y)}"/>`
+
+	return `<a:xfrm${state.rot === 0 ? "" : ` rot="${int(state.rot * 60000)}"`}><a:off x="${int(at.x)}" y="${int(at.y)}"/><a:ext cx="${int(state.cx)}" cy="${int(state.cy)}"/>${child}</a:xfrm>`
+}
+
+// An a:ln of `color` (undefined: the style's) and `width` (EMUs), with `ends` (arrowheads); "" when it says nothing.
+function lineMarkup(color: DocxShapeColor | undefined, width: number | undefined, ends: string): string {
+	const fill = color === undefined ? "" : colorFill(local => `a:${local}`, color)
+
+	if (fill === "" && width === undefined && ends === "") return ""
+
+	return `<a:ln${width === undefined ? "" : ` w="${int(width)}"`}>${fill}${ends}</a:ln>`
+}
+
+// A new drawing's w:drawing: its inline or anchor frame (wp:docPr `id`, `name`; `locks` in its
+// wp:cNvGraphicFramePr) around a:graphic `graphic`, `declare` on the w:drawing.
+function newFrame(
+	w: StoryWriting,
+	node: Node,
+	state: DrawingState,
+	id: number,
+	name: string,
+	locks: string,
+	graphic: string,
+	declare: string
+): string {
+	const context = w.env.context
+	const part = w.part
+	const wp = prefixOf(part, WP_URI, "wp")
+	const q = (local: string): string => `${wp.prefix}:${local}`
 	const descr = state.descr === "" ? "" : ` descr="${escapeAttribute(state.descr)}"`
-	const cx = int(state.cx)
-	const cy = int(state.cy)
-	const blip = svg
-		? `<a:blip ${r.prefix}:embed="${relationship(fallback as number)}"><a:extLst><a:ext uri="${SVG_EXTENSION}"><asvg:svgBlip xmlns:asvg="${SVG_URI}" ${r.prefix}:embed="${relationship(media)}"/></a:ext></a:extLst></a:blip>`
-		: `<a:blip ${r.prefix}:embed="${relationship(media)}"/>`
 	const [reachH, reachV] = rotationReach(state.cx, state.cy, state.rot)
-	const graphic =
-		`<${q("extent")} cx="${cx}" cy="${cy}"/><${q("effectExtent")} l="${int(reachH)}" t="${int(reachV)}" r="${int(reachH)}" b="${int(reachV)}"/>` +
+	const inner =
+		`<${q("extent")} cx="${int(state.cx)}" cy="${int(state.cy)}"/><${q("effectExtent")} l="${int(reachH)}" t="${int(reachV)}" r="${int(reachH)}" b="${int(reachV)}"/>` +
 		`${state.wrap === "inline" ? "" : wrapMarkup(part, wp.prefix, state.wrap, -1)}` +
-		`<${q("docPr")} id="${String(id)}" name="${name}"${descr}/>` +
-		`<${q("cNvGraphicFramePr")}><a:graphicFrameLocks xmlns:a="${A_URI}" noChangeAspect="1"/></${q("cNvGraphicFramePr")}>` +
-		`<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${PIC_URI}"><pic:pic xmlns:pic="${PIC_URI}">` +
-		`<pic:nvPicPr><pic:cNvPr id="0" name="${name}"${descr}/><pic:cNvPicPr><a:picLocks noChangeAspect="1" noChangeArrowheads="1"/></pic:cNvPicPr></pic:nvPicPr>` +
-		`<pic:blipFill>${blip}${state.crop.left === 0 && state.crop.top === 0 && state.crop.right === 0 && state.crop.bottom === 0 ? "" : srcRectMarkup("a", state.crop)}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-		`<pic:spPr bwMode="auto"><a:xfrm${state.rot === 0 ? "" : ` rot="${int(state.rot * 60000)}"`}><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
-		"</pic:pic></a:graphicData></a:graphic>"
+		`<${q("docPr")} id="${String(id)}" name="${escapeAttribute(name)}"${descr}/>` +
+		(locks === "" ? `<${q("cNvGraphicFramePr")}/>` : `<${q("cNvGraphicFramePr")}>${locks}</${q("cNvGraphicFramePr")}>`) +
+		graphic
 	const frame =
 		state.wrap === "inline"
-			? `<${q("inline")} distT="0" distB="0" distL="0" distR="0"${wp.declare}>${graphic}</${q("inline")}>`
-			: `<${q("anchor")} distT="0" distB="0" distL="${String(FLOAT_DISTANCE)}" distR="${String(FLOAT_DISTANCE)}" simplePos="0" relativeHeight="${String(zOrder(context, `new:${String(docPr)}`))}" behindDoc="${state.wrap === "behind" ? "1" : "0"}" locked="0" layoutInCell="1" allowOverlap="1"${wp.declare}>` +
+			? `<${q("inline")} distT="0" distB="0" distL="0" distR="0"${wp.declare}>${inner}</${q("inline")}>`
+			: `<${q("anchor")} distT="0" distB="0" distL="${String(FLOAT_DISTANCE)}" distR="${String(FLOAT_DISTANCE)}" simplePos="0" relativeHeight="${String(drawingZ(context, node, state))}" behindDoc="${state.wrap === "behind" ? "1" : "0"}" locked="0" layoutInCell="1" allowOverlap="1"${wp.declare}>` +
 				`<${q("simplePos")} x="0" y="0"/>${positionMarkup(wp.prefix, "H", state.relH, state.posX ?? 0)}${positionMarkup(wp.prefix, "V", state.relV, state.posY ?? 0)}` +
-				// The wrap element goes after the effect extent (CT_Anchor), which the graphic markup starts with.
-				graphic +
+				// The wrap element goes after the effect extent (CT_Anchor), which the inner markup starts with.
+				inner +
 				`</${q("anchor")}>`
 
-	out.text(`<${w.names.el("drawing")}${r.declare}>${frame}</${w.names.el("drawing")}>`)
+	return `<${w.names.el("drawing")}${declare}>${frame}</${w.names.el("drawing")}>`
+}
+
+// ---- a new shape, text box or WordArt --------------------------------------------------------------------------
+
+// The look Word gives a new shape (its wps:style: the theme's accent 1, a darker outline, white text), a new line
+// (accent 1, its outline only) and a new text box (white with a thin black outline, dark text; ECMA-376 Part 1
+// §20.1.4.2.19-.20 style matrix references).
+const SHAPE_STYLE =
+	'<a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>' +
+	'<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef>'
+const LINE_STYLE =
+	'<a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef>' +
+	'<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef>'
+const TEXT_BOX_STYLE =
+	'<a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef>' +
+	'<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="dk1"/></a:fontRef>'
+const ARROW_HEAD = 'type="triangle"'
+
+// A new text box's paragraphs (WordArt: centred, bold, large, in accent 1), as w:txbxContent holds them.
+function textBoxContent(w: StoryWriting, text: string, wordArt: boolean): string {
+	const names = w.names
+	const pPr = wordArt ? `<${names.el("pPr")}>${names.val("jc", "center")}</${names.el("pPr")}>` : ""
+	const rPr = wordArt
+		? `<${names.el("rPr")}>${names.empty("b")}${names.empty("color", [
+				["val", "4472C4"],
+				["themeColor", "accent1"]
+			])}${names.val("sz", String(WORD_ART_SIZE))}${names.val("szCs", String(WORD_ART_SIZE))}</${names.el("rPr")}>`
+		: ""
+	let out = ""
+
+	for (const line of textBoxLines(text)) {
+		let runs = ""
+
+		line.split("\t").forEach((piece, k) => {
+			if (k > 0) runs += `<${names.el("r")}>${rPr}${names.empty("tab")}</${names.el("r")}>`
+			if (piece !== "") runs += `<${names.el("r")}>${rPr}${textElement(names, piece, false)}</${names.el("r")}>`
+		})
+
+		out += `<${names.el("p")}>${pPr}${runs}</${names.el("p")}>`
+	}
+
+	return `<${names.el("txbxContent")}>${out}</${names.el("txbxContent")}>`
+}
+
+// A new shape's wps:wsp; `member`: its wps:cNvPr id and name and its place in a group's space.
+function newShapeElement(
+	w: StoryWriting,
+	node: Node,
+	state: DrawingState,
+	member?: { readonly id: number; readonly name: string; readonly at: Offset }
+): string {
+	const edit = drawingEdit(node)
+	const preset = edit?.shape
+
+	if (edit === null || typeof preset !== "string" || !isDocxShapePreset(preset)) throw new DocxWriteError("missingSource", "A new shape")
+
+	const line = isLinePreset(preset)
+	const text = edit.text
+	const wordArt = text !== undefined && edit.wordArt === true
+	const ends =
+		(edit.arrows === "both" ? `<a:headEnd ${ARROW_HEAD}/>` : "") + (edit.arrows === undefined ? "" : `<a:tailEnd ${ARROW_HEAD}/>`)
+	// A fill and outline a command set, else Word's for a text box and WordArt (none from the style).
+	const fill =
+		state.fill !== undefined
+			? colorFill(local => `a:${local}`, state.fill)
+			: wordArt
+				? "<a:noFill/>"
+				: text !== undefined
+					? '<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>'
+					: ""
+	// A text box's style draws no outline (lnRef idx="0"), so its a:ln always states the width.
+	const width = text !== undefined && !wordArt ? (state.lineWidth ?? TEXT_BOX_LINE) : state.lineWidth
+	const outline =
+		state.line === undefined && text !== undefined
+			? wordArt
+				? lineMarkup("none", width, "")
+				: `<a:ln w="${int(width ?? TEXT_BOX_LINE)}"><a:solidFill><a:prstClr val="black"/></a:solidFill></a:ln>`
+			: lineMarkup(state.line, width, ends)
+	const style = wordArt ? "" : `<wps:style>${line ? LINE_STYLE : text !== undefined ? TEXT_BOX_STYLE : SHAPE_STYLE}</wps:style>`
+	const insets = `lIns="${String(TEXT_BOX_INSET_X)}" tIns="${String(TEXT_BOX_INSET_Y)}" rIns="${String(TEXT_BOX_INSET_X)}" bIns="${String(TEXT_BOX_INSET_Y)}"`
+	const body = line
+		? "<wps:bodyPr/>"
+		: text !== undefined
+			? `<wps:bodyPr rot="0" vert="horz" wrap="${wordArt ? "none" : "square"}" ${insets} anchor="t" anchorCtr="0"><a:spAutoFit/></wps:bodyPr>`
+			: `<wps:bodyPr rot="0" vert="horz" wrap="square" ${insets} anchor="ctr" anchorCtr="0"><a:noAutofit/></wps:bodyPr>`
+
+	return (
+		`<wps:wsp xmlns:wps="${WPS_URI}">` +
+		(member === undefined ? "" : `<wps:cNvPr id="${String(member.id)}" name="${escapeAttribute(member.name)}"/>`) +
+		(line ? "<wps:cNvCnPr/>" : text !== undefined ? '<wps:cNvSpPr txBox="1"/>' : "<wps:cNvSpPr/>") +
+		`<wps:spPr>${xfrmMarkup(state, member?.at)}<a:prstGeom prst="${escapeAttribute(galleryPresetOf(preset, "pptx"))}"><a:avLst/></a:prstGeom>${line ? "" : fill}${outline}</wps:spPr>` +
+		style +
+		(text === undefined ? "" : `<wps:txbx>${textBoxContent(w, text, wordArt)}</wps:txbx>`) +
+		body +
+		"</wps:wsp>"
+	)
+}
+
+// The name Word gives a new shape.
+function shapeName(node: Node, id: number): string {
+	const edit = drawingEdit(node)
+
+	return `${edit?.text !== undefined ? "Text Box" : isLinePreset(edit?.shape ?? "") ? "Straight Connector" : "Shape"} ${String(id)}`
+}
+
+function writeNewShape(w: StoryWriting, out: Out, node: Node): void {
+	const docPr = drawingEdit(node)?.docPr
+
+	if (typeof docPr !== "number") throw new DocxWriteError("missingSource", "A new shape")
+
+	const state = drawingState(w.env.context, node)
+	const id = uniqueDocPr(w, docPr)
+	const graphic = `<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${WPS_URI}">${newShapeElement(w, node, state)}</a:graphicData></a:graphic>`
+
+	out.text(newFrame(w, node, state, id, shapeName(node, id), "", graphic, ""))
+}
+
+// ---- a new chart ------------------------------------------------------------------------------------------------
+
+// A new chart as Word writes one: a graphic frame naming its chart part (parts/charts.ts), which names its workbook.
+function writeNewChart(w: StoryWriting, out: Out, node: Node): void {
+	const context = w.env.context
+	const edit = drawingEdit(node)
+	const chart = edit?.chart
+	const workbook = edit?.workbook
+	const docPr = edit?.docPr
+
+	if (typeof chart !== "number" || typeof workbook !== "number" || typeof docPr !== "number")
+		throw new DocxWriteError("missingSource", "A new chart")
+
+	const parts = w.env.parts
+	// While laying out edits there is no save to add parts to: the layout reads the chart from the media store.
+	const relationship = parts === undefined ? pendingMediaRelationship(chart) : chartRelationship(parts, w.part.name, chart, workbook)
+	const r = prefixOf(w.part, R_URI, "r")
+	const state = drawingState(context, node)
+	const id = uniqueDocPr(w, docPr)
+	const graphic =
+		`<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${C_URI}">` +
+		`<c:chart xmlns:c="${C_URI}"${r.declare} ${r.prefix}:id="${relationship}"/>` +
+		"</a:graphicData></a:graphic>"
+
+	out.text(newFrame(w, node, state, id, `Chart ${String(id)}`, "", graphic, ""))
+}
+
+// ---- a new SmartArt graphic --------------------------------------------------------------------------------------
+
+// A new SmartArt graphic as Word writes one: a graphic frame naming its data, layout, quick style and colours parts
+// (dgm:relIds, ECMA-376 Part 1 §21.4.2.4); its data names its drawing.
+function writeNewDiagram(w: StoryWriting, out: Out, node: Node): void {
+	const context = w.env.context
+	const edit = drawingEdit(node)
+	const docPr = edit?.docPr
+	const handles =
+		edit === null
+			? undefined
+			: {
+					data: edit.diagramData,
+					layout: edit.diagramLayout,
+					style: edit.diagramStyle,
+					colors: edit.diagramColors,
+					drawing: edit.diagramDrawing
+				}
+
+	if (
+		handles === undefined ||
+		typeof docPr !== "number" ||
+		typeof handles.data !== "number" ||
+		typeof handles.layout !== "number" ||
+		typeof handles.style !== "number" ||
+		typeof handles.colors !== "number" ||
+		typeof handles.drawing !== "number"
+	)
+		throw new DocxWriteError("missingSource", "A new SmartArt graphic")
+
+	const parts = w.env.parts
+	// While laying out edits there is no save to add parts to: the layout reads the parts from the media store.
+	const ids =
+		parts === undefined
+			? {
+					data: pendingMediaRelationship(handles.data),
+					layout: pendingMediaRelationship(handles.layout),
+					style: pendingMediaRelationship(handles.style),
+					colors: pendingMediaRelationship(handles.colors)
+				}
+			: diagramRelationships(parts, w.part.name, {
+					data: handles.data,
+					layout: handles.layout,
+					style: handles.style,
+					colors: handles.colors,
+					drawing: handles.drawing
+				})
+	const r = prefixOf(w.part, R_URI, "r")
+	const state = drawingState(context, node)
+	const id = uniqueDocPr(w, docPr)
+	const graphic =
+		`<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${DGM_URI}">` +
+		`<dgm:relIds xmlns:dgm="${DGM_URI}"${r.declare} ${r.prefix}:dm="${ids.data}" ${r.prefix}:lo="${ids.layout}" ${r.prefix}:qs="${ids.style}" ${r.prefix}:cs="${ids.colors}"/>` +
+		"</a:graphicData></a:graphic>"
+
+	out.text(newFrame(w, node, state, id, `Diagram ${String(id)}`, "", graphic, ""))
+}
+
+// ---- a new group ---------------------------------------------------------------------------------------------------
+
+// The xmlns declarations in scope at `element` from its ancestors below the part's root (a copy of it elsewhere in
+// the part keeps them), less those it declares itself.
+function inheritedDeclarations(document: XmlDocument, element: number): string {
+	const bytes = document.bytes
+	const declared = new Set<string>()
+	const root = document.documentElement()
+	let out = ""
+
+	for (let node = element; node >= 0 && node !== root; node = document.parent(node)) {
+		const spans = document.attributeSpans(node)
+
+		for (let k = 0; k < spans.length; k += 4) {
+			const name = decodeUtf8(bytes, spans[k] ?? 0, spans[k + 1] ?? 0)
+
+			if (name !== "xmlns" && !name.startsWith("xmlns:")) continue
+			if (declared.has(name)) continue
+
+			declared.add(name)
+
+			if (node !== element) out += ` ${decodeUtf8(bytes, spans[k] ?? 0, (spans[k + 3] ?? 0) + 1)}`
+		}
+	}
+
+	return out
+}
+
+// A source drawing's own element (its wps:wsp, pic:pic or wpg:wgp, the last a wpg:grpSp in a group) as a member of
+// a group at `at` in its space: its transform anew (size and turn as commands set them, mirroring and a group's own
+// space kept), its fill, outline, crop and picture as commands set them; the rest, text box stories included, as
+// the source has it.
+function sourceMemberElement(w: StoryWriting, out: Out, member: Node, at: Offset): void {
+	const context = w.env.context
+	const part = w.part
+	const drawing = sourceDrawing(context, member)
+
+	if (drawing === undefined || drawing.part !== part.index || drawing.graphicData < 0)
+		throw new DocxWriteError("missingSource", "A grouped drawing without its DrawingML")
+
+	const document = part.document
+	const reader = part.reader
+	const element = document.firstChildElement(drawing.graphicData)
+	const xfrm = graphicTransform(part, drawing)
+
+	if (element < 0 || xfrm < 0) throw new DocxWriteError("unsupported", "A grouped drawing without a transform")
+
+	const base = drawingState(context, member.type.create({ ...member.attrs, overrides: null }))
+	const state = drawingState(context, member)
+	const edits: Edit[] = []
+	const a = document.prefix(xfrm)
+	const q = (local: string): string => (a === "" ? local : `${a}:${local}`)
+	const space = children(document, xfrm)
+		.filter(child => reader.group(child) === Ns.A && (document.localName(child) === "chOff" || document.localName(child) === "chExt"))
+		.map(child => decodeUtf8(document.bytes, document.start(child), document.end(child)))
+		.join("")
+	const kept = keptAttributes(document, xfrm, new Set(["rot"]))
+
+	edits.push({
+		from: document.start(xfrm),
+		to: document.end(xfrm),
+		text: `<${q("xfrm")}${state.rot === 0 ? "" : ` rot="${int(state.rot * 60000)}"`}${kept}><${q("off")} x="${int(at.x)}" y="${int(at.y)}"/><${q("ext")} cx="${int(state.cx)}" cy="${int(state.cy)}"/>${space}</${q("xfrm")}>`
+	})
+
+	// The element's start tag takes the declarations its ancestors made; a top-level group becomes a nested one.
+	const qname = document.name(element)
+	const nameEnd = document.start(element) + 1 + qname.length
+	const declarations = inheritedDeclarations(document, element)
+	const nested = document.localName(element) === "wgp"
+	const prefix = document.prefix(element)
+	const renamed = prefix === "" ? "grpSp" : `${prefix}:grpSp`
+
+	edits.push({ from: document.start(element) + 1, to: nameEnd, text: `${nested ? renamed : qname}${declarations}` })
+
+	if (nested && !document.isSelfClosing(element)) {
+		const close = `</${qname}>`
+		const end = document.end(element)
+
+		if (decodeUtf8(document.bytes, end - close.length, end) !== close)
+			throw new DocxWriteError("unsupported", "A grouped group whose end tag cannot be renamed")
+
+		edits.push({ from: end - close.length, to: end, text: `</${renamed}>` })
+	}
+
+	if (!sameCrop(state.crop, base.crop) && typeof drawingEdit(member)?.media !== "number") {
+		const fill = pictureFill(part, drawing)
+		const blip = fill < 0 ? -1 : reader.child(fill, Ns.A, "blip")
+
+		if (blip < 0) throw new DocxWriteError("unsupported", "A cropped drawing without a picture fill")
+
+		const rect = reader.child(fill, Ns.A, "srcRect")
+		const markup = srcRectMarkup(document.prefix(blip), state.crop)
+
+		if (rect >= 0) edits.push({ from: document.start(rect), to: document.end(rect), text: markup })
+		else edits.push({ from: document.end(blip), to: document.end(blip), text: markup })
+	}
+
+	pictureEdits(w, part, member, drawing, edits)
+	shapePropertyEdits(part, drawing, base, state, edits)
+	writeEdited(w, out, document.start(element), document.end(element), edits)
+}
+
+// The members of a group this editor made, each in its place in the group's space.
+function groupMembers(w: StoryWriting, out: Out, node: Node, r: string): void {
+	const context = w.env.context
+
+	for (const member of drawingEdit(node)?.group ?? []) {
+		const state = drawingState(context, member)
+		const at = { x: state.posX ?? 0, y: state.posY ?? 0 }
+		const docPr = drawingEdit(member)?.docPr
+
+		if (member.attrs["src"] !== NO_SOURCE) sourceMemberElement(w, out, member, at)
+		else if (typeof docPr !== "number") throw new DocxWriteError("missingSource", "A grouped drawing")
+		else if (isNewPicture(member)) out.text(newPictureElement(w, member, state, `Picture ${String(uniqueDocPr(w, docPr))}`, r, at))
+		else if (isNewShape(member)) {
+			const id = uniqueDocPr(w, docPr)
+
+			out.text(newShapeElement(w, member, state, { id, name: shapeName(member, id), at }))
+		} else if (isNewGroup(member)) {
+			const id = uniqueDocPr(w, docPr)
+
+			out.text(
+				`<wpg:grpSp><wpg:cNvPr id="${String(id)}" name="Group ${String(id)}"/><wpg:cNvGrpSpPr/><wpg:grpSpPr>${groupTransform(member, state, at)}</wpg:grpSpPr>`
+			)
+			groupMembers(w, out, member, r)
+			out.text("</wpg:grpSp>")
+		} else throw new DocxWriteError("unsupported", "A grouped drawing of a kind a group cannot hold")
+	}
+}
+
+function groupTransform(node: Node, state: DrawingState, at?: Offset): string {
+	const edit = drawingEdit(node)
+
+	return xfrmMarkup(state, at, { x: edit?.chCx ?? state.cx, y: edit?.chCy ?? state.cy })
+}
+
+// Where newFrame puts the graphic, for a group's written as its members go (no character XML text can hold).
+const GRAPHIC_SLOT = "\u0000"
+
+// A group this editor made as Word writes one: a wp:anchor of a wpg:wgp ([MS-DOCX] 2.6.3) holding its members.
+function writeNewGroup(w: StoryWriting, out: Out, node: Node): void {
+	const docPr = drawingEdit(node)?.docPr
+
+	if (typeof docPr !== "number") throw new DocxWriteError("missingSource", "A new group")
+
+	const state = drawingState(w.env.context, node)
+	const r = prefixOf(w.part, R_URI, "r")
+	const id = uniqueDocPr(w, docPr)
+	const name = `Group ${String(id)}`
+	// Its members are written as they go (a source member's text box stories with them), into the frame's graphic.
+	const frame = newFrame(w, node, state, id, name, "", GRAPHIC_SLOT, r.declare)
+	const slot = frame.indexOf(GRAPHIC_SLOT)
+	const head = frame.slice(0, slot)
+	const tail = frame.slice(slot + GRAPHIC_SLOT.length)
+
+	out.text(
+		`${head}<a:graphic xmlns:a="${A_URI}"><a:graphicData uri="${WPG_URI}"><wpg:wgp xmlns:wpg="${WPG_URI}" xmlns:wps="${WPS_URI}">` +
+			`<wpg:cNvGrpSpPr/><wpg:grpSpPr>${groupTransform(node, state)}</wpg:grpSpPr>`
+	)
+	groupMembers(w, out, node, r.prefix)
+	out.text(`</wpg:wgp></a:graphicData></a:graphic>${tail}`)
 }
 
 export const drawingAtoms: readonly AtomWriter[] = [
@@ -895,8 +1414,13 @@ export const drawingAtoms: readonly AtomWriter[] = [
 		type: nodes.drawing,
 		edited: (node: Node) => (node.attrs["overrides"] ?? null) !== null,
 		write(w, out, node) {
-			if (src(node) === NO_SOURCE) writeNewPicture(w, out, node)
-			else writeChangedDrawing(w, out, node)
+			if (src(node) === NO_SOURCE) {
+				if (isNewShape(node)) writeNewShape(w, out, node)
+				else if (isNewChart(node)) writeNewChart(w, out, node)
+				else if (isNewDiagram(node)) writeNewDiagram(w, out, node)
+				else if (isNewGroup(node)) writeNewGroup(w, out, node)
+				else writeNewPicture(w, out, node)
+			} else writeChangedDrawing(w, out, node)
 		}
 	}
 ]

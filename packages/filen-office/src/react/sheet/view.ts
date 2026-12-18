@@ -1,9 +1,23 @@
 import { TILE_COLS, TILE_ROWS, type SheetLayout, type SheetRange } from "../../core/sheet/protocol"
 import { shownIndex, shownStep, shownTiles, type GridAxis } from "./axis"
 import type { GridAxes } from "./model"
+import {
+	OUTLINE_BUTTON,
+	OUTLINE_STEP,
+	axisOutline,
+	buttonGroup,
+	groupsIn,
+	levelCenter,
+	outlineGutter,
+	toggleEdit,
+	type AxisOutline,
+	type OutlineHit
+} from "./outline"
 
 // Where things are on screen for one scroll position: the header bands, the frozen rows and columns, and the
-// scrolled body, per axis. Painting, hit-testing, revealing a cell and placing the editor all read this.
+// scrolled body, per axis. Painting, hit-testing, revealing a cell and placing the editor all read this. The outline
+// bar of an axis's groups is the outer part of the other axis's header band: the rows' left of the row headers, the
+// columns' above the column headers.
 
 export const COL_HEADER_HEIGHT = 20
 // Tile rows and columns fetched past the edges of what is on screen, in shown indices.
@@ -18,8 +32,11 @@ const HEADER_PADDING = 12
 
 export interface AxisView {
 	readonly axis: GridAxis
-	// The header band (0 when the sheet hides headings).
+	// The header band (0 when the sheet hides headings and no outline bar shows), outline bar included.
 	readonly header: number
+	// This axis's groups, and the thickness of their outline bar (0: none), the leading part of the other axis's band.
+	readonly outline: AxisOutline
+	readonly gutter: number
 	// The frozen indices: `frozen` of them from `frozenFirst` (to `frozenEnd`, exclusive). Those before
 	// `frozenFirst` are not shown (Excel's view of a sheet frozen while scrolled).
 	readonly frozen: number
@@ -41,6 +58,11 @@ export interface AxisView {
 export interface GridView {
 	readonly rows: AxisView
 	readonly cols: AxisView
+	// Row and column headings are drawn (SheetLayout.headings): without them a header band only holds the other bar's
+	// level buttons, and takes no press.
+	readonly headings: boolean
+	// The outline bars' buttons are drawn and pressed: false where no write is taken (a view-only file).
+	readonly outlineButtons: boolean
 	readonly width: number
 	readonly height: number
 }
@@ -55,7 +77,15 @@ export function bodyTotal(view: AxisView): number {
 	return Math.max(0, view.axis.total - view.bodyStart)
 }
 
-function axisView(axis: GridAxis, header: number, frozenFrom: number, frozenCount: number, scroll: number, viewSize: number): AxisView {
+function axisView(
+	axis: GridAxis,
+	outline: AxisOutline,
+	header: number,
+	frozenFrom: number,
+	frozenCount: number,
+	scroll: number,
+	viewSize: number
+): AxisView {
 	const frozenFirst = frozenCount > 0 ? Math.min(frozenFrom, axis.count) : 0
 	const frozenEnd = Math.min(frozenFirst + frozenCount, axis.count)
 	const frozen = frozenEnd - frozenFirst
@@ -68,7 +98,22 @@ function axisView(axis: GridAxis, header: number, frozenFrom: number, frozenCoun
 	const last =
 		frozenEnd >= axis.count || bodyView <= 0 ? first - 1 : Math.min(axis.lastShown, axis.indexAt(bodyStart + clamped + bodyView - 1))
 
-	return { axis, header, frozen, frozenFirst, frozenEnd, frozenSize, bodyStart, scroll: clamped, view: viewSize, bodyView, first, last }
+	return {
+		axis,
+		header,
+		outline,
+		gutter: outlineGutter(outline),
+		frozen,
+		frozenFirst,
+		frozenEnd,
+		frozenSize,
+		bodyStart,
+		scroll: clamped,
+		view: viewSize,
+		bodyView,
+		first,
+		last
+	}
 }
 
 export function gridView(
@@ -76,15 +121,39 @@ export function gridView(
 	layout: SheetLayout,
 	scroll: { readonly top: number; readonly left: number },
 	width: number,
-	height: number
+	height: number,
+	outlineButtons = true
 ): GridView {
 	const headings = layout.headings
-	const rowHeader = rowHeaderWidth(axes.rows.count, headings)
-	const colHeader = headings ? COL_HEADER_HEIGHT : 0
+	const rowOutline = axisOutline(layout.rows, layout.summaryAbove !== true)
+	const colOutline = axisOutline(layout.cols, layout.summaryLeft !== true)
+	const rowGutter = outlineGutter(rowOutline)
+	const colGutter = outlineGutter(colOutline)
+	// Without headings, the corner still holds the other bar's level buttons where they are drawn.
+	const rowHeader = headings ? rowHeaderWidth(axes.rows.count, true) : outlineButtons && colGutter > 0 ? ROW_HEADER_MIN : 0
+	const colHeader = headings || (outlineButtons && rowGutter > 0) ? COL_HEADER_HEIGHT : 0
 
 	return {
-		rows: axisView(axes.rows, colHeader, layout.pane?.firstRow ?? 0, layout.pane?.rows ?? 0, scroll.top, height),
-		cols: axisView(axes.cols, rowHeader, layout.pane?.firstCol ?? 0, layout.pane?.cols ?? 0, scroll.left, width),
+		rows: axisView(
+			axes.rows,
+			rowOutline,
+			colGutter + colHeader,
+			layout.pane?.firstRow ?? 0,
+			layout.pane?.rows ?? 0,
+			scroll.top,
+			height
+		),
+		cols: axisView(
+			axes.cols,
+			colOutline,
+			rowGutter + rowHeader,
+			layout.pane?.firstCol ?? 0,
+			layout.pane?.cols ?? 0,
+			scroll.left,
+			width
+		),
+		headings,
+		outlineButtons,
 		width,
 		height
 	}
@@ -95,6 +164,41 @@ export function screenOf(view: AxisView, index: number): number {
 	return index < view.frozenEnd
 		? view.header + view.axis.offset(index) - view.axis.offset(view.frozenFirst)
 		: view.header + view.frozenSize + view.axis.offset(index) - view.bodyStart - view.scroll
+}
+
+// A press in an outline bar, at `x` as laid out and `y`: a level button, or a group's button or bracket. Null
+// elsewhere, outside the bars, and where the buttons are not drawn.
+export function outlineHit(view: GridView, x: number, y: number): OutlineHit | null {
+	if (!view.outlineButtons) return null
+	if (view.rows.gutter > 0 && x >= 0 && x < view.rows.gutter) return barHit(view.rows, view.cols, "rows", x, y)
+	if (view.cols.gutter > 0 && y >= 0 && y < view.cols.gutter) return barHit(view.cols, view.rows, "cols", y, x)
+
+	return null
+}
+
+// `across`: the position across the bar (which level's strip); `along`: along the axis.
+function barHit(own: AxisView, other: AxisView, axis: "rows" | "cols", across: number, along: number): OutlineHit | null {
+	const level = Math.floor(across / OUTLINE_STEP) + 1
+
+	if (along < own.header) {
+		// The level buttons sit in the other bar's heading part of the corner.
+		return along >= other.gutter && level <= own.outline.depth + 1 ? { axis, edit: { op: "level", level } } : null
+	}
+
+	const hit = hitAxis(own, along)
+
+	if (hit === null || hit.part === "header" || level > own.outline.depth) return null
+
+	const onButton = Math.abs(across - levelCenter(level)) <= OUTLINE_BUTTON / 2 + 2
+	const button = onButton ? buttonGroup(own.outline, level, hit.index) : undefined
+
+	if (button !== undefined) return { axis, edit: toggleEdit(own.axis, button) }
+
+	// The bracket along a shown group's detail collapses it, as Excel's does.
+	for (const group of groupsIn(own.outline, hit.index, hit.index))
+		if (group.level === level && group.start <= hit.index && group.end >= hit.index) return { axis, edit: toggleEdit(own.axis, group) }
+
+	return null
 }
 
 export type AxisHit = { readonly part: "header" } | { readonly part: "frozen" | "body"; readonly index: number }

@@ -1,6 +1,6 @@
 import type { NewRelationship, Relationship, Relationships } from "../../opc/relationships"
 import { partKey, resolvePartName } from "../../opc/partNames"
-import type { SheetId } from "../../sheet/protocol"
+import type { SheetId, SheetRange } from "../../sheet/protocol"
 import { XlsxReadError } from "../read/errors"
 import type {
 	WorksheetSection,
@@ -15,6 +15,7 @@ import type {
 
 interface SheetChanges extends XlsxSheetChanges {
 	rows: boolean
+	edited: boolean
 	readonly sections: Map<WorksheetSection | (string & {}), XlsxSectionWriter | null>
 }
 
@@ -34,6 +35,12 @@ export class ChangeLog implements XlsxChangeLog {
 	styles = false
 	dropCalcChain = false
 	fullCalcOnLoad = false
+	// Some edit began (editBegun) or marked rows (sheetRows): results the engine stores or shows since may follow from it.
+	private editing = false
+	// Where those results lie, by sheet (calculatedIn), widened in place.
+	private readonly calculated = new Map<SheetId, { startRow: number; startCol: number; endRow: number; endCol: number }>()
+	// Copies of sheets edited since open (sheetCopied): they hold what those edits left.
+	private readonly copiedEdits = new Set<SheetId>()
 	// Highest numeric rId handed out per source part (removed ones included), so an id is never reused.
 	private readonly highest = new Map<string, number>()
 	// Added relationships removed again, by source and identity, latest last: added once more without an id, each
@@ -68,7 +75,7 @@ export class ChangeLog implements XlsxChangeLog {
 		let changes = this.sheets.get(id)
 
 		if (changes === undefined) {
-			changes = { rows: false, sections: new Map() }
+			changes = { rows: false, edited: false, sections: new Map() }
 			this.sheets.set(id, changes)
 		}
 
@@ -76,7 +83,53 @@ export class ChangeLog implements XlsxChangeLog {
 	}
 
 	sheetRows(sheet: SheetId): void {
+		const changes = this.sheet(sheet)
+
+		changes.rows = true
+		changes.edited = true
+		this.editing = true
+	}
+
+	editBegun(): void {
+		this.editing = true
+	}
+
+	sheetResults(sheet: SheetId, area: SheetRange): void {
 		this.sheet(sheet).rows = true
+		this.resultsShown(sheet, area)
+	}
+
+	resultsShown(sheet: SheetId, area: SheetRange): void {
+		if (!this.editing) return
+
+		const known = this.calculated.get(sheet)
+
+		if (known === undefined) {
+			this.calculated.set(sheet, { ...area })
+
+			return
+		}
+
+		if (area.startRow < known.startRow) known.startRow = area.startRow
+		if (area.startCol < known.startCol) known.startCol = area.startCol
+		if (area.endRow > known.endRow) known.endRow = area.endRow
+		if (area.endCol > known.endCol) known.endCol = area.endCol
+	}
+
+	calculatedIn(sheet: SheetId): SheetRange | null {
+		return this.calculated.get(sheet) ?? null
+	}
+
+	sheetCopied(from: SheetId, to: SheetId): void {
+		if (this.editedIn(from)) this.copiedEdits.add(to)
+
+		const calculated = this.calculated.get(from)
+
+		if (calculated !== undefined) this.resultsShown(to, calculated)
+	}
+
+	editedIn(sheet: SheetId): boolean {
+		return this.sheets.get(sheet)?.edited === true || this.copiedEdits.has(sheet)
 	}
 
 	sheetSection(sheet: SheetId, section: WorksheetSection | (string & {}), writer?: XlsxSectionWriter): void {

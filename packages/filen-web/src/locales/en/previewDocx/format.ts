@@ -54,6 +54,56 @@ export const previewDocxFormat = {
 	previewDocxIndents: "Indents",
 	/** Docx editor — label of the hanging indent command (Ctrl+T / Ctrl+Shift+T) */
 	previewDocxHangingIndent: "Hanging indent",
+	/** Docx editor — label of the tab stops command (the Tabs dialog) */
+	previewDocxTabs: "Tabs",
+	/** Docx editor — Paragraph dialog button opening the Tabs dialog */
+	previewDocxTabsAction: "Tabs…",
+	/** Docx editor — Tabs dialog title */
+	previewDocxTabsTitle: "Tabs",
+	/** Docx editor — Tabs dialog description */
+	previewDocxTabsBody: "Tab stops of the selected paragraphs. Type a position, then set or clear the stop there.",
+	/** Docx editor — Tabs dialog field: the tab stop position; {{unit}} is in or cm */
+	previewDocxTabPosition: "Tab stop position ({{unit}})",
+	/** Docx editor — Tabs dialog: accessible name of the list of tab stops */
+	previewDocxTabList: "Tab stops",
+	/** Docx editor — Tabs dialog: the paragraphs have no tab stops (or differ) */
+	previewDocxTabNone: "No tab stops",
+	/** Docx editor — Tabs dialog list entry: a stop's position ({{position}} {{unit}}), alignment and leader */
+	previewDocxTabStopEntry: "{{position}} {{unit}} · {{alignment}} · {{leader}}",
+	/** Docx editor — Tabs dialog field: the stop's alignment */
+	previewDocxTabAlignment: "Alignment",
+	/** Docx editor — tab stop alignment */
+	previewDocxTabLeft: "Left",
+	/** Docx editor — tab stop alignment */
+	previewDocxTabCenter: "Center",
+	/** Docx editor — tab stop alignment */
+	previewDocxTabRight: "Right",
+	/** Docx editor — tab stop alignment: aligns numbers on their decimal point */
+	previewDocxTabDecimal: "Decimal",
+	/** Docx editor — tab stop alignment: draws a vertical bar */
+	previewDocxTabBar: "Bar",
+	/** Docx editor — Tabs dialog field: the characters filling the space before the stop */
+	previewDocxTabLeader: "Leader",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderNone: "None",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderDot: "Dots ……",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderHyphen: "Dashes ------",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderUnderscore: "Underline ______",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderHeavy: "Heavy line",
+	/** Docx editor — tab leader */
+	previewDocxTabLeaderMiddleDot: "Middle dots ·······",
+	/** Docx editor — Tabs dialog button: adds the stop at the typed position */
+	previewDocxTabSet: "Set",
+	/** Docx editor — Tabs dialog button: removes the stop at the typed position */
+	previewDocxTabClear: "Clear",
+	/** Docx editor — Tabs dialog button: removes every stop */
+	previewDocxTabClearAll: "Clear all",
+	/** Docx editor — Tabs dialog error: the position is no number within 22 inches, or there are too many stops */
+	previewDocxTabInvalid: "Enter a position within 22 inches (55.88 cm); a paragraph holds at most 64 tab stops.",
 	/** Docx editor — label of applying the format painter's formatting */
 	previewDocxPasteFormatting: "Paste formatting",
 	/** Docx editor — toolbar menu holding the other character formatting (sub/superscript, caps, spacing) */
@@ -105,7 +155,7 @@ export const previewDocxFormat = {
 	/** Docx editor — Paragraph dialog title */
 	previewDocxParagraphTitle: "Paragraph",
 	/** Docx editor — Paragraph dialog description */
-	previewDocxParagraphBody: "Indents and spacing of the selected paragraphs. Fields left as they are don't change.",
+	previewDocxParagraphBody: "Indents, spacing and page breaks of the selected paragraphs. Fields left as they are don't change.",
 	/** Docx editor — Paragraph dialog field: indent before the text (left in left-to-right text); {{unit}} is in or cm */
 	previewDocxIndentStart: "Indent before text ({{unit}})",
 	/** Docx editor — Paragraph dialog field: indent after the text; {{unit}} is in or cm */
@@ -135,5 +185,47 @@ export const previewDocxFormat = {
 	/** Docx editor — Paragraph dialog field: the line spacing value (lines for a multiple, else points) */
 	previewDocxLineSpacingAt: "At",
 	/** Docx editor — Paragraph dialog error: a field holds no valid number */
-	previewDocxInvalidNumber: "Some values aren't valid numbers."
+	previewDocxInvalidNumber: "Some values aren't valid numbers.",
+	/** Docx editor — label of the command setting how paragraphs break across pages (Word's Line and Page Breaks) */
+	previewDocxParagraphFlow: "Line and page breaks",
+	/** Docx editor — Paragraph dialog tab: indents, spacing and outline level */
+	previewDocxParagraphIndentsTab: "Indents and spacing",
+	/** Docx editor — Paragraph dialog tab: how the paragraphs break across pages */
+	previewDocxParagraphBreaksTab: "Line and page breaks",
+	/** Docx editor — Paragraph dialog switch: no single line of a paragraph left alone at the top or bottom of a page */
+	previewDocxWidowControl: "Widow/orphan control",
+	/** Docx editor — Paragraph dialog switch: the paragraph stays on the page of the next one */
+	previewDocxKeepNext: "Keep with next",
+	/** Docx editor — Paragraph dialog switch: the paragraph's lines stay on one page */
+	previewDocxKeepLines: "Keep lines together",
+	/** Docx editor — Paragraph dialog switch: the paragraph starts a new page */
+	previewDocxPageBreakBefore: "Page break before",
+	/** Docx editor — Paragraph dialog switch: no space between paragraphs of the same style */
+	previewDocxContextualSpacing: "Don't add space between paragraphs of the same style",
+	/** Docx editor — Paragraph dialog field: the paragraphs' outline level */
+	previewDocxOutlineLevel: "Outline level",
+	/** Docx editor — outline level option: no level */
+	previewDocxOutlineBodyText: "Body text",
+	/** Docx editor — outline level option; {{level}} is 1 to 9 */
+	previewDocxOutlineLevelValue: "Level {{level}}",
+	/** Docx editor — Paragraph group menu: the paragraphs' borders */
+	previewDocxParagraphBorders: "Borders",
+	/** Docx editor — Borders menu item: a border below the paragraphs */
+	previewDocxBorderBottom: "Bottom border",
+	/** Docx editor — Borders menu item: a border above the paragraphs */
+	previewDocxBorderTop: "Top border",
+	/** Docx editor — Borders menu item: a border before the text (left in left-to-right text) */
+	previewDocxBorderStart: "Left border",
+	/** Docx editor — Borders menu item: a border after the text (right in left-to-right text) */
+	previewDocxBorderEnd: "Right border",
+	/** Docx editor — Borders menu item: removes every border */
+	previewDocxBorderNone: "No border",
+	/** Docx editor — Borders menu item: borders on every side and between the paragraphs */
+	previewDocxBorderAll: "All borders",
+	/** Docx editor — Borders menu item: a box around the paragraphs */
+	previewDocxBorderOutside: "Outside borders",
+	/** Docx editor — Borders menu item: borders between the paragraphs */
+	previewDocxBorderInside: "Inside horizontal border",
+	/** Docx editor — Paragraph group button: the paragraphs' background colour */
+	previewDocxParagraphShading: "Shading"
 } as const

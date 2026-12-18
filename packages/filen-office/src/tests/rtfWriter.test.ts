@@ -550,15 +550,19 @@ describe("RTF writer, large documents", () => {
 			)
 		)
 
+		// A definition of its own (a copy of the first list's): a new list table entry.
+		const numbering = strFromU8(await source.translation.read("word/numbering.xml"))
+		const first = /<w:abstractNum w:abstractNumId="0">.*?<\/w:abstractNum>/su.exec(numbering)?.[0] ?? ""
+		const copy = first.replace('w:abstractNumId="0"', 'w:abstractNumId="200000"')
 		const written = await writeRtf(source, {
 			parts: new Map([
 				[
 					"word/numbering.xml",
-					await replaced(
-						source,
-						"word/numbering.xml",
-						"</w:numbering>",
-						'<w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num></w:numbering>'
+					strToU8(
+						numbering.replace(
+							"</w:numbering>",
+							`${copy}<w:num w:numId="2"><w:abstractNumId w:val="200000"/></w:num></w:numbering>`
+						)
 					)
 				],
 				[

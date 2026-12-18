@@ -9,7 +9,8 @@ import {
 	type SpellingChecker,
 	type SpellingMark
 } from "@filen/office/core/docx/spelling"
-import { ParagraphScanner, addressSpans, spellingQuery } from "../core/docx/spelling/scan"
+import { ParagraphScanner } from "../core/docx/spelling/scan"
+import { addressSpans, spellingQuery } from "../core/spelling/words"
 import { STYLES_PART, sessionOf } from "./docxEditFixtures"
 import { budget, cpuMs } from "./timing"
 import type { SyntheticDocx } from "./docxSynthetic"

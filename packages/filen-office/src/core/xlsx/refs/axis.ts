@@ -100,11 +100,6 @@ export function splits(start: number, end: number, shift: AxisShift): boolean {
 	return shift.at <= end && last >= start && (shift.at > start || last < end)
 }
 
-// Whether the edit moves or removes anything of a span ending at `end`.
-export function reaches(end: number, shift: AxisShift): boolean {
-	return shift.at <= end
-}
-
 // Whether an index of the other axis is in the edit's band (always, for whole rows or columns).
 export function crossInBand(index: number, shift: AxisShift): boolean {
 	return shift.band === undefined || (index >= shift.band.start && index <= shift.band.end)

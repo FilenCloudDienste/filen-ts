@@ -172,10 +172,16 @@ export function noteShapeMarkup(p: Prefixes, id: number, z: number, row: number,
 	)
 }
 
-// A legacy drawing of its own for a sheet's first note shapes, with id block `block`.
-export function newVml(block: number, cells: readonly { readonly row: number; readonly col: number }[]): Uint8Array {
+// A legacy drawing of its own for a sheet's first note shapes, with id block `block`; a note is hidden (shown on
+// hover) unless its cell says `shown`.
+export function newVml(
+	block: number,
+	cells: readonly { readonly row: number; readonly col: number; readonly shown?: boolean }[]
+): Uint8Array {
 	const p = prefixes(null)
-	const shapes = cells.map((cell, k) => noteShapeMarkup(p, block * BLOCK + 1 + k, k + 1, cell.row, cell.col, false)).join("")
+	const shapes = cells
+		.map((cell, k) => noteShapeMarkup(p, block * BLOCK + 1 + k, k + 1, cell.row, cell.col, cell.shown === true))
+		.join("")
 
 	return encodeUtf8(
 		`<xml xmlns:v="${VML_NAMESPACE}" xmlns:o="${OFFICE_NAMESPACE}" xmlns:x="${EXCEL_NAMESPACE}">` +
@@ -202,7 +208,7 @@ function freeIds(part: VmlPart, blocks: readonly number[], count: number): numbe
 // own blocks are full. Null when they cannot get ids (a part without an idmap, or a full one with no spare).
 export function addNoteShapes(
 	part: VmlPart,
-	cells: readonly { readonly row: number; readonly col: number }[],
+	cells: readonly { readonly row: number; readonly col: number; readonly shown?: boolean }[],
 	spare: number | null
 ): Uint8Array | null {
 	if (part.idmap < 0) return null
@@ -227,7 +233,7 @@ export function addNoteShapes(
 	let markup = part.noteType ? "" : shapeTypeMarkup(p)
 
 	cells.forEach((cell, k) => {
-		markup += noteShapeMarkup(p, ids[k] ?? 0, part.shapeCount + k + 1, cell.row, cell.col, false)
+		markup += noteShapeMarkup(p, ids[k] ?? 0, part.shapeCount + k + 1, cell.row, cell.col, cell.shown === true)
 	})
 
 	editor.append(root, markup)
@@ -245,13 +251,27 @@ export function removeNoteShapes(part: VmlPart, keys: ReadonlySet<number>): Uint
 
 // A note shown all the time or only on hover: x:Visible, and the shape's visibility style.
 export function showNoteShape(part: VmlPart, key: number, shown: boolean): Uint8Array | null {
-	const shape = part.notes.get(key)
+	return showNoteShapes(part, new Map([[key, shown]]))
+}
 
-	if (shape === undefined) return null
-	if (shape.shown === shown) return null
+// Notes' visibility, by cell key, set in one write; null when no shape changes.
+export function showNoteShapes(part: VmlPart, visibility: ReadonlyMap<number, boolean>): Uint8Array | null {
+	const editor = new XmlEditor(part.document)
+	let changed = false
 
-	const { document } = part
-	const editor = new XmlEditor(document)
+	for (const [key, shown] of visibility) {
+		const shape = part.notes.get(key)
+
+		if (shape === undefined || shape.shown === shown) continue
+
+		restyleShape(part.document, editor, shape, shown)
+		changed = true
+	}
+
+	return changed ? editor.serialize() : null
+}
+
+function restyleShape(document: XmlDocument, editor: XmlEditor, shape: NoteShape, shown: boolean): void {
 	const style = document.attribute(shape.node, "style") ?? ""
 	const visibility = `visibility:${shown ? "visible" : "hidden"}`
 	const restyled = /visibility\s*:\s*\w+/i.test(style)
@@ -283,6 +303,4 @@ export function showNoteShape(part: VmlPart, key: number, shown: boolean): Uint8
 		for (let child = document.firstChildElement(shape.clientData); child >= 0; child = document.nextSiblingElement(child))
 			if (document.localName(child) === "Visible") editor.remove(child)
 	}
-
-	return editor.serialize()
 }

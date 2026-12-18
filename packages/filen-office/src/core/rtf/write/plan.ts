@@ -7,6 +7,18 @@ import type { EmitContext, NoteKind } from "./emit"
 import { RtfOut, RtfWriteRefusal, joinChunks } from "./out"
 import type { RtfSource } from "./writer"
 
+// A list an edit added (a w:num the source has not).
+export interface AddedList {
+	// The \listid of the source's list it is an instance of; undefined: its definition is new.
+	readonly listId: number | undefined
+	// Its new definition: the lists of one are instances of one \list.
+	readonly definition: string
+	// Writes the \list of its definition.
+	list(out: RtfOut, listId: number): void
+	// Writes its \listoverride (its level overrides) as \ls `ls`.
+	override(out: RtfOut, listId: number, ls: number): void
+}
+
 // One run of the writer over the source (Plan): where each changed block is spliced in, and the table entries added.
 
 // A colour as the colour table is keyed: "auto" or six upper-case hex digits.
@@ -67,8 +79,7 @@ export class Plan implements EmitContext {
 	private readonly source: RtfSource
 	private readonly notes: ReadonlyMap<string, RtfContainer>
 	private readonly pictures: (document: XmlDocument, drawing: number) => Uint8Array
-	private readonly newLists: ReadonlyMap<number, (out: RtfOut, listId: number) => void>
-	private readonly listOverride: (out: RtfOut, listId: number, ls: number) => void
+	private readonly newLists: ReadonlyMap<number, AddedList>
 	private readonly comments: CommentWriter
 
 	constructor(
@@ -77,8 +88,7 @@ export class Plan implements EmitContext {
 		pictures: (document: XmlDocument, drawing: number) => Uint8Array,
 		newStyles: ReadonlyMap<string, number>,
 		styleEntry: (id: string, out: RtfOut) => void,
-		newLists: ReadonlyMap<number, (out: RtfOut, listId: number) => void>,
-		listOverride: (out: RtfOut, listId: number, ls: number) => void,
+		newLists: ReadonlyMap<number, AddedList>,
 		links: (document: XmlDocument, id: string) => string = () => {
 			throw new RtfWriteRefusal("hyperlink", "no relationships")
 		},
@@ -92,7 +102,6 @@ export class Plan implements EmitContext {
 		this.newStyles = newStyles
 		this.styleEntry = styleEntry
 		this.newLists = newLists
-		this.listOverride = listOverride
 		const facts = source.read.facts
 
 		this.facts = facts
@@ -341,15 +350,28 @@ export class Plan implements EmitContext {
 			let ids = Math.max(0, maxOf(this.facts.listIds)) + 1
 			const lists = new RtfOut()
 			const overrides = new RtfOut()
+			// Lists on one definition are overrides of one \list (they count on together).
+			const shared = new Map<string, number>()
 
 			for (const numId of this.listsAdded) {
-				const listId = ids++
+				const added = this.newLists.get(numId)
 
-				this.newLists.get(numId)?.(lists, listId)
-				this.listOverride(overrides, listId, numId)
+				if (added === undefined) continue
+
+				let listId = added.listId ?? shared.get(added.definition)
+
+				if (listId === undefined) {
+					listId = ids++
+					shared.set(added.definition, listId)
+					added.list(lists, listId)
+				}
+
+				added.override(overrides, listId, numId)
 			}
 
-			append("listtable", asString(joinChunks(lists.finish())), "{\\*\\listtable$}")
+			const entries = asString(joinChunks(lists.finish()))
+
+			if (entries !== "") append("listtable", entries, "{\\*\\listtable$}")
 			append("listoverridetable", asString(joinChunks(overrides.finish())), "{\\*\\listoverridetable$}")
 		}
 

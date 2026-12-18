@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { customGeometry, enhancedPath, Evaluator, GeometryError, parseFormula, svgPath } from "../core/odt/geometry"
 import { transformMatrix } from "../core/odf/transform"
 import { xfrmOf } from "../core/odp/read/shapes"
-import { documentXml, translated } from "./odtFixtures"
+import { documentXml, partText, translated } from "./odtFixtures"
 import { png } from "./security/generate"
 
 const WRAP = (mode: string): string =>
@@ -26,27 +26,55 @@ describe("ODT frames", () => {
 		expect(await documentXml({ automatic: WRAP("parallel"), body: FRAME(0.2) })).toContain('<wp:wrapSquare wrapText="bothSides"/>')
 	})
 
-	it("shows an embedded object's replacement image, or a placeholder box, and counts the objects", async () => {
-		const manifest =
-			'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.chart"/><manifest:file-entry manifest:full-path="Object 2/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>'
+	it("shows an embedded object's replacement image (StarView too), or a placeholder box, and counts the objects", async () => {
+		const chart = (n: number): string =>
+			`<manifest:file-entry manifest:full-path="Object ${String(n)}/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>`
+		const frame = (n: number): string =>
+			`<draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:object xlink:href="./Object ${String(n)}"/><draw:image xlink:href="./ObjectReplacements/Object ${String(n)}"/></draw:frame>`
 		const svm = new Uint8Array([0x56, 0x43, 0x4c, 0x4d, 0x54, 0x46, 0, 0])
 		const translation = await translated({
-			body:
-				'<text:p><draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:object xlink:href="./Object 1"/><draw:image xlink:href="./ObjectReplacements/Object 1"/></draw:frame>' +
-				'<draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:object xlink:href="./Object 2"/><draw:image xlink:href="./ObjectReplacements/Object 2"/></draw:frame></text:p>',
+			body: `<text:p>${frame(1)}${frame(2)}${frame(3)}</text:p>`,
 			extra: [
 				{ name: "ObjectReplacements/Object 1", data: png(4, 3) },
-				{ name: "ObjectReplacements/Object 2", data: svm }
+				{ name: "ObjectReplacements/Object 2", data: svm },
+				{ name: "ObjectReplacements/Object 3", data: new Uint8Array([1, 2, 3, 4]) }
 			],
-			manifestExtra: manifest
+			manifestExtra: chart(1) + chart(2) + chart(3)
 		})
 		const xml = new TextDecoder().decode(translation.parts.get("word/document.xml") as Uint8Array)
 
-		expect(xml).toContain("<pic:pic>")
+		expect(xml.split("<pic:pic>")).toHaveLength(3)
 		expect(xml).toContain('<a:srgbClr val="F2F2F2"/>')
-		expect(translation.objects.get("chart")).toBe(2)
+		expect(translation.objects.get("chart")).toBe(3)
 		expect(translation.parts.has("word/media/image1.png")).toBe(true)
+		expect(translation.parts.has("word/media/image2.svm")).toBe(true)
+		expect(partText(translation, "[Content_Types].xml")).toContain('<Default Extension="svm" ContentType="image/x-svm"/>')
 		expect(translation.origins[0]?.lossy).toContain("embeddedObject")
+	})
+
+	it("reports an embedded object as lost only when its replacement image is not drawn", async () => {
+		const svm = new Uint8Array([0x56, 0x43, 0x4c, 0x4d, 0x54, 0x46, 0, 0])
+		const translation = await translated({
+			body: '<text:p><draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:object xlink:href="./Object 1"/><draw:image xlink:href="./ObjectReplacements/Object 1"/></draw:frame></text:p>',
+			extra: [{ name: "ObjectReplacements/Object 1", data: svm }],
+			manifestExtra:
+				'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.formula"/>'
+		})
+
+		expect(translation.objects.get("formula")).toBe(1)
+		expect(translation.origins[0]?.lossy ?? []).not.toContain("embeddedObject")
+	})
+
+	it("carries a StarView picture as a picture, not a placeholder", async () => {
+		const svm = new Uint8Array([0x56, 0x43, 0x4c, 0x4d, 0x54, 0x46, 0, 0])
+		const translation = await translated({
+			body: '<text:p><draw:frame text:anchor-type="as-char" svg:width="4cm" svg:height="3cm"><draw:image xlink:href="Pictures/1.svm"/></draw:frame></text:p>',
+			extra: [{ name: "Pictures/1.svm", data: svm }]
+		})
+
+		expect(partText(translation, "word/document.xml")).toContain("<pic:pic>")
+		expect(translation.parts.has("word/media/image1.svm")).toBe(true)
+		expect(translation.origins[0]?.lossy ?? []).not.toContain("unsupportedImage")
 	})
 
 	it("draws a custom shape from its enhanced geometry", async () => {

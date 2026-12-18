@@ -1,7 +1,8 @@
 import { chartOf, translateChart } from "../../ods/charts/read"
-import { objectRows, rowsCells, rowsWorkbook } from "../../presentation/edit/apply/chart"
+import { objectRows, rowsWorkbook } from "../../presentation/edit/apply/chart"
 import type { Slicing } from "../../slicing"
 import { refreshChartCaches } from "../../xlsx/charts/cache"
+import { CHART_WORKBOOK_ID, rowsCells } from "../../xlsx/charts/rows"
 import { encodeUtf8, parseXml, XmlError } from "../../xml/index"
 
 // An ODF chart object (ODF 1.3 Part 3 §11: office:chart reading its own table, §11.1) as a PresentationML chart part
@@ -12,8 +13,6 @@ import { encodeUtf8, parseXml, XmlError } from "../../xml/index"
 
 // The sheet the embedded workbook holds the object's table as (PowerPoint's own name for a chart's data).
 export const CHART_SHEET = "Sheet1"
-// The chart part's relationship to its workbook.
-export const CHART_WORKBOOK_ID = "rId1"
 
 export interface OdpChartPart {
 	readonly chart: Uint8Array

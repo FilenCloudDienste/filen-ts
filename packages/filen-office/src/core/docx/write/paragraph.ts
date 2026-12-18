@@ -1,8 +1,16 @@
 import type { Mark, Node } from "prosemirror-model"
 import { decodeUtf8 } from "../../xml/index"
 import type { RunBase } from "../edit/formatting"
-import { NO_SOURCE, docxSchema, inlineLevel } from "../edit/schema"
-import type { BorderProps, ParagraphProps, TabStop } from "../props/index"
+import { NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, inlineLevel } from "../edit/schema"
+import {
+	MAX_TAB_POSITION,
+	TAB_ALIGNMENTS,
+	TAB_LEADERS,
+	type BorderProps,
+	type ParagraphProps,
+	type ShadingProps,
+	type TabStop
+} from "../props/index"
 import { paragraphAttrs, paragraphChange, type ParagraphAttrs, type ParagraphChange, type RevisionStamp } from "../review/track"
 import { Item, RevisionFlag } from "../model/index"
 import { Ns } from "../model/namespaces"
@@ -35,6 +43,7 @@ import {
 	oneOf,
 	optionalOneOf,
 	paragraphBorders as checkBorders,
+	shading as checkShading,
 	spacing as checkSpacing
 } from "./values"
 import { isRevisionWrapper, paragraphOf, sourceWrappers, transition, wrappersOf } from "./wrappers"
@@ -136,7 +145,7 @@ function attributeChanges(
 	const names = w.names
 	const reader = w.part.reader
 	const changes = new Map<string, string>()
-	const { styleId, numId, ilvl, align, indent, spacing, borders } = attrs
+	const { styleId, numId, ilvl, align, indent, spacing, borders, tabs } = attrs
 
 	if (styleId !== (props.styleId ?? null)) {
 		if (styleId !== null) checkName("w:pStyle", styleId)
@@ -209,6 +218,29 @@ function attributeChanges(
 		changes.set("pBdr", sides.length === 0 ? "" : `<${names.el("pBdr")}>${sides.join("")}</${names.el("pBdr")}>`)
 	}
 
+	if (tabs !== (props.tabs ?? null)) changes.set("tabs", tabs === null ? "" : tabsElement(names, tabs))
+
+	for (const flag of PARAGRAPH_FLAGS) {
+		const value = attrs[flag] ?? null
+
+		if (value !== (props[flag] ?? null)) changes.set(flag, value === null ? "" : value ? names.empty(flag) : names.val(flag, "0"))
+	}
+
+	const outlineLevel = attrs.outlineLevel ?? null
+
+	if (outlineLevel !== (props.outlineLevel ?? null)) {
+		if (outlineLevel !== null) integer("w:outlineLvl", outlineLevel, 0, 9)
+
+		changes.set("outlineLvl", outlineLevel === null ? "" : names.val("outlineLvl", String(outlineLevel)))
+	}
+
+	const shading = attrs.shading ?? null
+
+	if (shading !== (props.shading ?? null)) {
+		checkShading(shading)
+		changes.set("shd", shading === null ? "" : shadingElement(names, shading))
+	}
+
 	if (indent !== (props.indent ?? null)) {
 		checkIndent(indent)
 		changes.set(
@@ -231,12 +263,29 @@ function attributeChanges(
 	return changes
 }
 
+// w:shd (CT_Shd): its pattern, pattern colour and fill, each colour with its theme colour and tone.
+function shadingElement(names: Names, shading: ShadingProps): string {
+	const { color, fill } = shading
+
+	return names.empty("shd", [
+		["val", shading.pattern],
+		["color", color === undefined ? undefined : (color.val ?? "auto")],
+		["themeColor", color?.themeColor],
+		["themeTint", hex2(color?.themeTint)],
+		["themeShade", hex2(color?.themeShade)],
+		["fill", fill === undefined ? undefined : (fill.val ?? "auto")],
+		["themeFill", fill?.themeColor],
+		["themeFillTint", hex2(fill?.themeTint)],
+		["themeFillShade", hex2(fill?.themeShade)]
+	])
+}
+
 // w:tabs from the editor's tab stops (ST_TabJc, ST_TabTlc, twips), checked.
 function tabsElement(names: Names, tabs: readonly TabStop[]): string {
 	const out = tabs.map(tab => {
 		oneOf("w:tab/@w:val", TAB_ALIGNMENTS, tab.alignment)
 		optionalOneOf("w:tab/@w:leader", TAB_LEADERS, tab.leader)
-		integer("w:tab/@w:pos", tab.position, -31680, 31680)
+		integer("w:tab/@w:pos", tab.position, -MAX_TAB_POSITION, MAX_TAB_POSITION)
 
 		return names.empty("tab", [
 			["val", tab.alignment],
@@ -247,9 +296,6 @@ function tabsElement(names: Names, tabs: readonly TabStop[]): string {
 
 	return out.length === 0 ? "" : `<${names.el("tabs")}>${out.join("")}</${names.el("tabs")}>`
 }
-
-const TAB_ALIGNMENTS: ReadonlySet<string> = new Set(["clear", "start", "left", "center", "end", "right", "decimal", "bar", "num"])
-const TAB_LEADERS: ReadonlySet<string> = new Set(["none", "dot", "hyphen", "underscore", "heavy", "middleDot"])
 
 function onOff(value: boolean | undefined): string | undefined {
 	return value === undefined ? undefined : value ? "1" : "0"
@@ -389,11 +435,6 @@ function writeParagraphProperties(w: StoryWriting, out: Out, node: Node, source:
 	const container = change?.source === "reject" && sourceChange >= 0 ? rejected : pPr
 	const props = w.env.context.store.paragraph(document, container)
 	const changes = attributeChanges(w, paragraphAttrs(node), props, owner, sourceNumPr)
-	// Tab stops a command set (a table of contents' right tab; absent from schemas without the attribute).
-	const tabs = node.attrs["tabs"] as readonly TabStop[] | null | undefined
-
-	if (tabs !== null && tabs !== undefined) changes.set("tabs", tabsElement(names, tabs))
-
 	const hasSection = row >= 0 && (part.paragraphs.sectPr[row] ?? -1) >= 0
 	const sectionEdit = sectionEditOf(node)
 

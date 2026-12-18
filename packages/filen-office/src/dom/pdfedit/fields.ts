@@ -18,6 +18,11 @@ export interface FieldRecord {
 	readonly widget: PDFObject | null
 	// Every widget as listed (the field itself when merged, then its kids without /T), unresolved.
 	readonly widgets: readonly PDFObject[]
+	// Where the walk found the field: the array that lists it (/AcroForm /Fields or its parent's /Kids, resolved),
+	// its index there, and the field above it as walked (unresolved; null at the root).
+	readonly listing: PDFObject
+	readonly index: number
+	readonly above: PDFObject | null
 }
 
 export interface SignatureField extends FieldRecord {
@@ -96,7 +101,15 @@ export function collectFields(document: PDFDocument): { readonly fields: FieldRe
 	const seen = new Set<number>()
 	const roots = at(document.getTrailer(), "Root", "AcroForm", "Fields")
 
-	const visit = (field: PDFObject, parent: string | null, inheritedType: string | null, depth: number): void => {
+	const visit = (
+		field: PDFObject,
+		parent: string | null,
+		inheritedType: string | null,
+		depth: number,
+		listing: PDFObject,
+		index: number,
+		above: PDFObject | null
+	): void => {
 		const fieldNum = num(field)
 		const dict = deref(field)
 
@@ -111,7 +124,7 @@ export function collectFields(document: PDFDocument): { readonly fields: FieldRe
 		const fullName = partial === null ? parent : parent === null ? partial : `${parent}.${partial}`
 		const type = name(ref(dict, "FT")) ?? inheritedType
 		const kids = at(dict, "Kids")
-		const childFields: PDFObject[] = []
+		const childFields: number[] = []
 		const merged = name(ref(dict, "Subtype")) === "Widget"
 		const widgets: PDFObject[] = merged ? [field] : []
 		let widget: PDFObject | null = merged ? dict : null
@@ -129,20 +142,32 @@ export function collectFields(document: PDFDocument): { readonly fields: FieldRe
 					const kidNum = num(kid)
 
 					if (kidNum !== null && fullName !== null) names.set(kidNum, fullName)
-				} else childFields.push(kid)
+				} else childFields.push(i)
 			}
 		}
 
 		if (fullName !== null) {
 			if (fieldNum !== null) names.set(fieldNum, fullName)
 			if (childFields.length === 0)
-				fields.push({ name: fullName, partialName: partial ?? "", type, dict, ref: field, num: fieldNum, widget, widgets })
+				fields.push({
+					name: fullName,
+					partialName: partial ?? "",
+					type,
+					dict,
+					ref: field,
+					num: fieldNum,
+					widget,
+					widgets,
+					listing,
+					index,
+					above
+				})
 		}
 
-		for (const child of childFields) visit(child, fullName, type, depth + 1)
+		for (const child of childFields) visit(ref(kids, child), fullName, type, depth + 1, kids, child, field)
 	}
 
-	if (roots.isArray()) for (let i = 0; i < roots.length; i++) visit(ref(roots, i), null, null, 0)
+	if (roots.isArray()) for (let i = 0; i < roots.length; i++) visit(ref(roots, i), null, null, 0, roots, i, null)
 
 	return { fields, names }
 }

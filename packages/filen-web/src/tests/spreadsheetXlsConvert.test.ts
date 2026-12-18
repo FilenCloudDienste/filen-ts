@@ -13,7 +13,7 @@ const XLS = new Uint8Array(readFileSync(join(__dirname, "fixtures/spreadsheet/bu
 
 describe("xlsToXlsx", () => {
 	it("converts every sheet's values into an .xlsx that opens", async () => {
-		const workbook = await openXlsx(await xlsToXlsx(XLS))
+		const workbook = await openXlsx((await xlsToXlsx(XLS)).xlsx)
 
 		expect(workbook.sheets.map(sheet => sheet.name)).toEqual(["Budget", "Notes"])
 		expect(workbook.sheets[0]?.rows).toEqual([
@@ -23,6 +23,22 @@ describe("xlsToXlsx", () => {
 			["Total", 1500]
 		])
 		expect(workbook.sheets[1]?.rows).toEqual([["second sheet"]])
+	})
+
+	// FORMULA ([MS-XLS] §2.4.127): row, column, XF, the cached result, flags, chn, then the parsed formula
+	// (PtgRef A1, PtgInt 2, PtgMul).
+	it("keeps a BIFF8 formula with its cached result, and reports nothing lost", async () => {
+		const tokens = [0x24, 0, 0, 0, 0xc0, 0x1e, 2, 0, 0x05]
+		const result = new Uint8Array(8)
+
+		new DataView(result.buffer).setFloat64(0, 24, true)
+
+		const formula = xlsRecord(0x0006, Uint8Array.of(0, 0, 1, 0, 0, 0, ...result, 0, 0, 0, 0, 0, 0, tokens.length, 0, ...tokens))
+		const converted = await xlsToXlsx(await xlsFile(xlsWorkbookStream([{ name: "Data", records: [xlsNumber(0, 0, 12), formula] }])))
+		const workbook = await openXlsx(converted.xlsx)
+
+		expect(converted.lossy).toEqual([])
+		expect(workbook.sheets[0]?.cells?.get("0,1")).toMatchObject({ formula: "A1*2", formulaResult: 24 })
 	})
 
 	// A chart's series caches are NUMBER/LABEL records inside its own BOF…EOF substream ([MS-XLS] §2.4.21).
@@ -37,7 +53,7 @@ describe("xlsToXlsx", () => {
 				]
 			}
 		])
-		const workbook = await openXlsx(await xlsToXlsx(await xlsFile(stream)))
+		const workbook = await openXlsx((await xlsToXlsx(await xlsFile(stream))).xlsx)
 
 		expect(workbook.sheets[0]?.rows).toEqual([["Title"], [12.5]])
 	})
@@ -63,7 +79,7 @@ describe("xlsToXlsx", () => {
 				]
 			}
 		])
-		const workbook = await openXlsx(await xlsToXlsx(await xlsFile(stream)))
+		const workbook = await openXlsx((await xlsToXlsx(await xlsFile(stream))).xlsx)
 
 		expect(workbook.sheets[0]?.rows).toEqual([["2 Wow"], ["10"], ["plain"]])
 	})
@@ -94,7 +110,7 @@ describe("xlsToXlsx", () => {
 			{ name: "Data", records: [xlsNumber(0, 0, 1)] },
 			{ name: "Chart1", dt: XLS_CHART, records: [xlsNumber(0, 0, 2), xlsNumber(1, 0, 3), xlsNumber(2, 0, 4)] }
 		])
-		const workbook = await openXlsx(await xlsToXlsx(await xlsFile(stream)))
+		const workbook = await openXlsx((await xlsToXlsx(await xlsFile(stream))).xlsx)
 
 		expect(workbook.sheets.map(sheet => sheet.name)).toEqual(["Data", "Chart1"])
 		expect(workbook.sheets[0]?.rows).toEqual([[1]])

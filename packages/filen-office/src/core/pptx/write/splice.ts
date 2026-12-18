@@ -55,6 +55,7 @@ import {
 } from "./parts"
 import { isRawPart, type RawPart } from "../../presentation/edit/ops"
 import { copiedWithoutNotes } from "../../presentation/edit/apply/slide"
+import { galleryDesigns } from "../../presentation/edit/apply/design"
 import { diagramDrawingRelId, diagramRelationshipOwner, notePackageDrawingRel } from "../../presentation/edit/apply/smartart"
 import type { EmitPiece, EmitRequest, EmitResult, PptxPartIndex, PptxSaveInput, PptxSnapshot, PptxSource } from "./types"
 import { normalSlide, type GateExpectation, type NormalSlide } from "./verify"
@@ -84,6 +85,10 @@ const DIAGRAM_DRAWING_RELATIONSHIP = "http://schemas.microsoft.com/office/2007/r
 const MAX_DIAGRAM_DEPTH = 128
 const DIAGRAM_KINDS: ReadonlySet<string> = new Set(["diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors", "diagramDrawing"])
 const LAYOUT_RELATIONSHIP = `${RELATIONSHIPS}slideLayout`
+const MASTER_RELATIONSHIP = `${RELATIONSHIPS}slideMaster`
+// p:sldMasterId@id and p:sldLayoutId@id share one space from 2^31 (ECMA-376 Part 1 §19.2.1.34, §19.3.1.41).
+const FIRST_LAYOUT_ID = 2_147_483_648
+const LAST_LAYOUT_ID = 4_294_967_295
 const P14_URI = URIS["p14"] ?? ""
 
 export interface SpliceSnapshot extends PptxSnapshot {
@@ -421,6 +426,11 @@ class Splice {
 	private writtenSections: { name: string; id: string; slides: string[] }[] | undefined
 	// Each slide's p:sldId as presentation.xml is written.
 	private writtenIds = new Map<SlideRef, number>()
+	// Masters whose p:sldLayoutIdLst this save rewrites (a layout added, copied or removed), by part key: the list
+	// element and its markup, placed where the master is written.
+	private readonly layoutLists = new Map<string, { readonly node: number; readonly markup: string }>()
+	// The first master or layout id no part of the package uses after the layout step (the design step's next).
+	private nextLayoutId = FIRST_LAYOUT_ID
 
 	constructor(input: PptxSaveInput, writer: PackageWriter) {
 		this.input = input
@@ -589,7 +599,15 @@ class Splice {
 			if (result !== undefined) return result
 		}
 
-		const removedParts = this.baseSlides.filter(slide => this.removedSlides.has(partKey(slide.part))).map(slide => slide.part)
+		// The layouts the Slide Master view added, copied or removed, and each master's layout list.
+		const removedLayouts = await this.layouts()
+
+		if (isRefused(removedLayouts)) return removedLayouts
+
+		const removedParts = [
+			...this.baseSlides.filter(slide => this.removedSlides.has(partKey(slide.part))).map(slide => slide.part),
+			...removedLayouts
+		]
 		const planned = removedParts.length > 0 ? await writer.planRemoval(removedParts) : new Set<string>()
 		const skipped: string[] = []
 
@@ -616,6 +634,17 @@ class Splice {
 
 			if (result !== undefined) return result
 		}
+
+		// The layout lists of masters no edit rewrote.
+		for (const [key, list] of this.layoutLists) {
+			const master = this.input.deck.masters
+				.map(ref => this.deck.nodes.get(ref))
+				.find(node => node !== undefined && partKey(zipName(node.part)) === key)
+
+			if (master !== undefined) writer.editor(zipName(master.part)).replace(list.node, list.markup)
+		}
+
+		this.layoutLists.clear()
 
 		// Chart parts a frame no longer names (its chart written into another part), with what only they kept.
 		await writer.removeUnrelated((source, relationship) => this.dangling(source, relationship))
@@ -659,7 +688,8 @@ class Splice {
 			deck,
 			changes: this.input.changes,
 			mainPart: this.mainPart,
-			slidePart: ref => this.finalParts.get(ref)
+			slidePart: ref => this.finalParts.get(ref),
+			firstId: this.nextLayoutId
 		})
 
 		if (designResult !== undefined) return designResult
@@ -721,6 +751,240 @@ class Splice {
 			notices: [...this.notices, ...writer.notices],
 			source: this.source
 		}
+	}
+
+	// The layouts the Slide Master view changed (presentation "layoutList"): each master the package has (a gallery
+	// master is the design step's) gets its p:sldLayoutIdLst in the model's order, its kept entries as written, a new
+	// layout's part written (a copy from its source's markup, else from the model) and related; the parts of the layouts
+	// it no longer lists are returned for removal. Ids stay unique across the masters and their layouts.
+	private async layouts(): Promise<string[] | Refused> {
+		const { writer, deck } = this
+
+		if (!this.input.changes.presentation.has("layoutList")) return []
+
+		const gallery = galleryDesigns(deck)
+		const presentation = await writer.loadDocument(this.mainPart)
+		const pr = partReader(presentation)
+		let next = FIRST_LAYOUT_ID
+
+		for (const entry of pr.children(pr.child(presentation.documentElement(), G.P, "sldMasterIdLst"), G.P, "sldMasterId"))
+			next = Math.max(next, (pr.int(entry, "id") ?? 0) + 1)
+
+		const masters: {
+			readonly node: SlideNode
+			readonly name: string
+			readonly document: XmlDocument
+			readonly entries: BaseSlide[]
+		}[] = []
+
+		for (const ref of deck.masters) {
+			const node = deck.nodes.get(ref)
+
+			if (node === undefined || gallery.has(ref)) continue
+
+			const name = zipName(node.part)
+
+			if (!writer.opc.has(name) || this.index.refOf(modelName(name)) !== ref) continue
+
+			const document = await writer.loadDocument(name)
+			const relationships = await writer.opc.relationships(name)
+			const r = partReader(document)
+			const entries: BaseSlide[] = []
+
+			await writer.loadRelationships(name)
+
+			for (const entry of r.children(r.child(document.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId")) {
+				const id = r.int(entry, "id") ?? 0
+				const rId = r.rel(entry, "id")
+				const target = rId === undefined ? undefined : relationships.byId(rId)
+
+				next = Math.max(next, id + 1)
+
+				if (rId !== undefined && target?.partName !== undefined && !target.external)
+					entries.push({ id, rId, part: target.partName, node: entry })
+			}
+
+			masters.push({ node, name, document, entries })
+		}
+
+		// The package's layout parts the model keeps (parsed once, whichever masters list them).
+		const held = new Set<string>()
+
+		for (const ref of deck.layouts) {
+			const part = this.index.partOf(ref)
+
+			if (part === undefined) continue
+
+			const name = zipName(part)
+
+			if (writer.opc.has(name) && this.changesOf(name)?.change !== "added") held.add(partKey(name))
+		}
+
+		const removed: string[] = []
+
+		for (const { node: master, name, document, entries } of masters) {
+			const r = partReader(document)
+			const root = document.documentElement()
+			const list = r.child(root, G.P, "sldLayoutIdLst")
+			const byKey = new Map<string, BaseSlide>()
+
+			for (const entry of entries) {
+				const key = partKey(entry.part)
+
+				if (!byKey.has(key)) byKey.set(key, entry)
+			}
+
+			const used = new Set<BaseSlide>()
+			const p = r.namespaces.prefixFor(root, P_MAIN) ?? "p"
+			const rel = r.namespaces.prefixFor(root, URIS["r"] ?? "") ?? "r"
+			const q = (local: string): string => (p === "" ? local : `${p}:${local}`)
+			const markupOf = (entry: BaseSlide): string =>
+				decodeUtf8(document.bytes.subarray(document.start(entry.node), document.end(entry.node)))
+			const markups: string[] = []
+			// The new list's entries in order, undefined for one written here.
+			const kept: (BaseSlide | undefined)[] = []
+
+			for (const ref of deck.layouts) {
+				const layout = deck.nodes.get(ref)
+
+				if (layout?.parent !== master.ref) continue
+
+				const indexed = this.index.partOf(ref)
+				const own = indexed === undefined ? undefined : zipName(indexed)
+				const base = own === undefined ? undefined : byKey.get(partKey(own))
+
+				if (base !== undefined && !used.has(base) && this.changesOf(base.part)?.change !== "added") {
+					used.add(base)
+					markups.push(markupOf(base))
+					kept.push(base)
+
+					continue
+				}
+
+				if (next > LAST_LAYOUT_ID) return refused("tooLarge", "No free layout id")
+
+				// A layout of the package this master does not list (a damaged deck's, reached through its slides): its
+				// part as it is, listed here.
+				const written = own !== undefined && held.has(partKey(own)) ? own : await this.addLayout(layout, name)
+
+				if (isRefused(written)) return written
+
+				const rId = writer.relate(name, written, LAYOUT_RELATIONSHIP)
+
+				markups.push(`<${q("sldLayoutId")} id="${String(next++)}" ${rel}:id="${escapeAttribute(rId)}"/>`)
+				kept.push(undefined)
+			}
+
+			for (const entry of entries) {
+				if (used.has(entry)) continue
+
+				// A part listed twice, or by another master too: the model keeps it, so does this list.
+				if (held.has(partKey(entry.part))) {
+					markups.push(markupOf(entry))
+					kept.push(entry)
+
+					continue
+				}
+
+				removed.push(entry.part)
+			}
+
+			const changed = kept.length !== entries.length || kept.some((entry, index) => entry !== entries[index])
+
+			if (!changed) continue
+			if (list < 0) return refused("malformed", `The master ${name} has no p:sldLayoutIdLst`)
+
+			this.layoutLists.set(partKey(name), {
+				node: list,
+				markup: `<${q("sldLayoutIdLst")}>${markups.join("")}</${q("sldLayoutIdLst")}>`
+			})
+		}
+
+		this.nextLayoutId = next
+
+		return removed
+	}
+
+	// A layout new in this save under its model name: a copy of the layout it duplicates (its relationships, its master
+	// with them; the copy's edits spliced in), or written whole from the model and related to its master.
+	private async addLayout(node: SlideNode, masterName: string): Promise<string | Refused> {
+		const writer = this.writer
+		const own = zipName(node.part)
+
+		if (own === "" || writer.opc.has(own) || !writer.claim(own)) return refused("failed", `The new layout's part ${node.part} is taken`)
+
+		// A layout restored by an undo after the save it was deleted in: its parts' bytes as the session holds them.
+		if (node.src?.format === "pptx" && isRawPart(node.src.part)) {
+			const raw = this.source.raw?.part(node.src.part)
+
+			if (raw === undefined) return refused("stale", `The restored layout ${node.src.part} is not held`)
+
+			const refusal = await this.addRawSlide(own, node, raw, undefined)
+
+			if (refusal !== undefined) return refusal
+
+			await this.retarget(own, masterName, "slideMaster", MASTER_RELATIONSHIP)
+
+			return own
+		}
+
+		const original =
+			node.src?.format === "pptx" && node.src.epoch === this.index.epoch && !isRawPart(node.src.part)
+				? zipName(node.src.part)
+				: undefined
+
+		if (original !== undefined && writer.opc.has(original)) {
+			writer.add(own, writer.typeOf(original) ?? PART_CONTENT_TYPES.slideLayout, await writer.opc.read(original))
+			await writer.copyRelationships(original, own, original, own)
+
+			const refusal = await this.writeFromSource(
+				own,
+				node,
+				modelName(original),
+				await writer.opc.relationships(original),
+				this.index.epoch,
+				false
+			)
+
+			if (refusal !== undefined) return refusal
+
+			if (writer.hasReleasedMedia(original)) writer.restoreMedia(own, await writer.writtenText(own), original)
+
+			await writer.dropUnnamedCopies(own)
+
+			return own
+		}
+
+		if (node.src !== undefined) return refused("stale", `The new layout ${node.part} reads from markup no longer held`)
+
+		await writer.loadRelationships(own)
+		writer.add(own, PART_CONTENT_TYPES.slideLayout, undefined)
+
+		const drawings = await this.diagramDrawings(own, node.shapes, 0)
+
+		if (drawings !== undefined) return drawings
+
+		writer.relate(own, masterName, MASTER_RELATIONSHIP)
+
+		const context: EmitContext = {
+			deck: this.deck,
+			document: undefined,
+			parts: writer.api(modelName(own)),
+			mode: "model",
+			slidePart: this.slidePart,
+			dispatch,
+			...(this.source.raw === undefined ? {} : { rawDocument: this.source.raw.document.bind(this.source.raw) })
+		}
+		const result = markupOf(slideRoot(context, node))
+
+		if (isRefused(result)) return result
+
+		writer.replace(own, concatBytes([encodeUtf8(XML_DECLARATION), assemble(undefined, result)]))
+		this.expect(own, node)
+
+		if (writer.hasReleasedMedia(own)) writer.restoreMedia(own, await writer.writtenText(own))
+
+		return own
 	}
 
 	// A surviving part's relationship to a removed slide: a slide jump becomes "next slide" (reported); the
@@ -1131,8 +1395,9 @@ class Splice {
 		return undefined
 	}
 
-	// A slide restored by an undo after the save that removed it, from the parts the session holds (RawSources.parts:
-	// the slide first, then the parts it owned and the shared ones its removal took). Every held part the slide reaches
+	// A slide (or a layout) restored by an undo after the save that removed it, from the parts the session holds
+	// (RawSources.parts: the slide first, then the parts it owned and the shared ones its removal took). Every held part
+	// the slide reaches
 	// is written again under a free name (the notes slide under its node's), with the relationships between them
 	// rewritten; a shared one the package still has with the same bytes is reused. A relationship to a part that is
 	// neither held nor in the package refuses the save (never a dangling relationship); one to a slide gone since
@@ -1329,14 +1594,19 @@ class Splice {
 		return pristine
 	}
 
-	private async retargetLayout(name: string, layoutPart: string): Promise<void> {
+	private retargetLayout(name: string, layoutPart: string): Promise<void> {
+		return this.retarget(name, layoutPart, "slideLayout", LAYOUT_RELATIONSHIP)
+	}
+
+	// `name`'s relationship of `kind` pointed at `target` (added when it has none).
+	private async retarget(name: string, target: string, kind: "slideLayout" | "slideMaster", type: string): Promise<void> {
 		const edit = await this.writer.loadRelationships(name)
-		const current = edit.all().find(relationship => relationship.type.endsWith("/slideLayout"))
+		const current = edit.all().find(relationship => relationship.type.endsWith(`/${kind}`))
 
 		if (current === undefined) {
-			edit.add(LAYOUT_RELATIONSHIP, zipName(layoutPart), false)
-		} else if (partKey(current.target) !== partKey(zipName(layoutPart))) {
-			edit.retarget(current.id, zipName(layoutPart))
+			edit.add(type, zipName(target), false)
+		} else if (partKey(current.target) !== partKey(zipName(target))) {
+			edit.retarget(current.id, zipName(target))
 		}
 	}
 
@@ -1444,6 +1714,11 @@ class Splice {
 			if (layout !== undefined) await this.retargetLayout(name, layout)
 		}
 
+		// A master's layout list this save rewrites, in place inside the master as written.
+		const layoutList = this.layoutLists.get(partKey(name))
+
+		this.layoutLists.delete(partKey(name))
+
 		if (!surgical) {
 			const result = markupOf(slideRoot(context, node))
 
@@ -1452,6 +1727,7 @@ class Splice {
 			const alternates = this.alternateXfrms(context, r, node.shapes)
 
 			if (isRefused(alternates)) return alternates
+			if (layoutList !== undefined) alternates.set(layoutList.node, layoutList.markup)
 
 			replaceChanged(editor, document, root, assemble(document, result, alternates))
 			this.expect(name, node)
@@ -1464,6 +1740,7 @@ class Splice {
 		const overlay = this.alternateXfrms(context, r, node.shapes)
 
 		if (isRefused(overlay)) return overlay
+		if (layoutList !== undefined) overlay.set(layoutList.node, layoutList.markup)
 
 		for (const [at, markup] of overlay) editor.replace(at, markup)
 

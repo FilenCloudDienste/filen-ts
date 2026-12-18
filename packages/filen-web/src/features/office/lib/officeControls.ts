@@ -39,3 +39,6 @@ export const STANDARD_SWATCHES: readonly DocxSwatch[] = (
 		["7030A0", "previewOfficeColorPurple"]
 	] as const
 ).map(([rgb, name]) => ({ key: rgb, rgb, label: { name }, color: { kind: "rgb", value: rgb } }))
+
+// Word's and PowerPoint's Shape Outline > Weight, in points.
+export const OUTLINE_WEIGHTS: readonly number[] = [0.25, 0.5, 0.75, 1, 1.5, 2.25, 3, 4.5, 6]

@@ -2,6 +2,7 @@ import { appendAll, minOf } from "../arrays"
 import type { OdfElement } from "../odf/tree"
 import { parseColor } from "../odf/units"
 import { parseRelationships, type Relationship } from "../opc/relationships"
+import { CF_EXT, DATA_BAR_EXT, X14_NS, XM_NS } from "../sheet/cf/rules"
 import { columnIndex } from "../sheet/refs/cellRef"
 import { escapeAttribute, escapeText } from "../xml/index"
 import type { XlsxDefinedName, XlsxDxf, XlsxSection } from "../xlsx/model/types"
@@ -778,10 +779,88 @@ function dxfOf(styles: OdsCellStyles, name: string): XlsxDxf {
 	return dxf
 }
 
-// A table's calcext:conditional-formats as its conditionalFormatting sections, their looks as dxfs.
-export function conditionalSections(formats: readonly OdfElement[], tableName: string, styles: OdsCellStyles, issues: OdsIssues): string[] {
+// A table's conditional formatting as SpreadsheetML: its conditionalFormatting sections, and an extLst holding the
+// Excel 2010 halves of data bars LibreOffice gives properties a 2007 bar has none of (null for none).
+export interface ConditionalSections {
+	readonly blocks: readonly string[]
+	readonly ext: string | null
+}
+
+// Conditional formatting sections as one markup: the blocks, then their extLst.
+export function conditionalMarkup(sections: ConditionalSections): string {
+	return sections.blocks.join("") + (sections.ext ?? "")
+}
+
+// A data bar's entry as an Excel 2010 cfvo ([MS-XLSX] §2.6.26 CT_Cfvo, its value an xm:f).
+function x14Cfvo(entry: OdfElement): string {
+	const type = entry.attributes.get("calcext:type") ?? "number"
+	const value = entry.attributes.get("calcext:value") ?? "0"
+	const named: Readonly<Record<string, string>> = {
+		minimum: "min",
+		"auto-minimum": "autoMin",
+		maximum: "max",
+		"auto-maximum": "autoMax"
+	}
+	const bare = named[type]
+
+	if (bare !== undefined) return `<x14:cfvo type="${bare}"/>`
+
+	const kind = type === "percentile" || type === "percent" || type === "formula" ? type : "num"
+	const said = type === "formula" ? (expression(value) ?? "0") : value
+
+	return `<x14:cfvo type="${kind}"><xm:f>${escapeText(said)}</xm:f></x14:cfvo>`
+}
+
+// LibreOffice's data bar properties a 2007 bar cannot hold (fill, negative and axis colours, axis position, lengths).
+const BAR_EXTENDED = [
+	"calcext:gradient",
+	"calcext:negative-color",
+	"calcext:axis-color",
+	"calcext:axis-position",
+	"calcext:min-length",
+	"calcext:max-length"
+] as const
+
+// A calcext:data-bar's Excel 2010 half ([MS-XLSX] §2.6.30 CT_DataBar), null where a 2007 bar says all it holds.
+function barHalf(rule: OdfElement, entries: readonly OdfElement[], positive: string): string | null {
+	const attributes = rule.attributes
+
+	if (!BAR_EXTENDED.some(name => attributes.has(name))) return null
+
+	// LibreOffice's lengths are percentages of the cell, 0 and 100 when not written.
+	const length = (name: string, fallback: number): number => {
+		const value = Number(attributes.get(name) ?? fallback)
+
+		return Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : fallback
+	}
+	const position = attributes.get("calcext:axis-position")
+	const negative = argb(attributes.get("calcext:negative-color"))
+	const axis = argb(attributes.get("calcext:axis-color"))
+
+	return (
+		`<x14:dataBar minLength="${length("calcext:min-length", 0)}" maxLength="${length("calcext:max-length", 100)}"` +
+		`${attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}` +
+		`${attributes.get("calcext:gradient") === "false" ? ' gradient="0"' : ""}` +
+		`${position === "middle" || position === "none" ? ` axisPosition="${position}"` : ""}` +
+		// Without a negative colour LibreOffice draws negative bars in the positive one.
+		`${negative === null ? ' negativeBarColorSameAsPositive="1"' : ""}>` +
+		`${entries.map(x14Cfvo).join("")}<x14:fillColor rgb="${positive}"/>` +
+		`${negative === null ? "" : `<x14:negativeFillColor rgb="${negative}"/>`}` +
+		`${axis === null ? "" : `<x14:axisColor rgb="${axis}"/>`}</x14:dataBar>`
+	)
+}
+
+// A table's calcext:conditional-formats as conditional formatting sections, their looks as dxfs.
+export function conditionalSections(
+	formats: readonly OdfElement[],
+	tableName: string,
+	styles: OdsCellStyles,
+	issues: OdsIssues
+): ConditionalSections {
 	const out: string[] = []
+	const halves: string[] = []
 	let priority = 1
+	let extended = 0
 
 	for (const container of formats) {
 		for (const format of container.children) {
@@ -797,6 +876,17 @@ export function conditionalSections(formats: readonly OdfElement[], tableName: s
 
 			const sqref = target.parts.map(part => withoutSheet(part).replaceAll("$", "")).join(" ")
 			const rules: string[] = []
+			const blockHalves: string[] = []
+			// An Excel 2010 half for this block, named by an id unique in the sheet.
+			const extend = (bar: string): string => {
+				extended++
+
+				const id = `{00000000-0000-4000-8000-${extended.toString(16).toUpperCase().padStart(12, "0")}}`
+
+				blockHalves.push(`<x14:cfRule type="dataBar" id="${id}">${bar}</x14:cfRule>`)
+
+				return id
+			}
 			// The top-left cell of the rectangle around the ranges, which SpreadsheetML's formulas are for (a whole column
 			// starts at row 1, a whole row at column A).
 			const corners = sqref.split(" ").map(item => /^([A-Z]{0,3})(\d*)$/.exec(item.split(":")[0] ?? ""))
@@ -809,7 +899,7 @@ export function conditionalSections(formats: readonly OdfElement[], tableName: s
 					rule.name === "calcext:condition"
 						? baseShift(rule.attributes.get("calcext:base-cell-address"), originRow, originCol)
 						: undefined
-				const markup = cfRule(rule, styles, issues, tableName, priority, first, shift)
+				const markup = cfRule(rule, styles, issues, tableName, priority, first, shift, extend)
 
 				if (markup !== null) {
 					rules.push(markup)
@@ -819,10 +909,21 @@ export function conditionalSections(formats: readonly OdfElement[], tableName: s
 
 			if (rules.length > 0)
 				out.push(`<conditionalFormatting xmlns="${MAIN}" sqref="${sqref}">${rules.join("")}</conditionalFormatting>`)
+
+			if (blockHalves.length > 0)
+				halves.push(
+					`<x14:conditionalFormatting xmlns:xm="${XM_NS}">${blockHalves.join("")}<xm:sqref>${sqref}</xm:sqref></x14:conditionalFormatting>`
+				)
 		}
 	}
 
-	return out
+	return {
+		blocks: out,
+		ext:
+			halves.length === 0
+				? null
+				: `<extLst xmlns="${MAIN}"><ext uri="${CF_EXT}" xmlns:x14="${X14_NS}"><x14:conditionalFormattings>${halves.join("")}</x14:conditionalFormattings></ext></extLst>`
+	}
 }
 
 function cfRule(
@@ -832,9 +933,19 @@ function cfRule(
 	table: string,
 	priority: number,
 	first: string,
-	shift: ReferenceShift | undefined
+	shift: ReferenceShift | undefined,
+	// Adds a data bar's Excel 2010 half to the block, giving its id.
+	extend: (bar: string) => string
 ): string | null {
-	const dxfId = (name: string | undefined): number => (name === undefined ? -1 : styles.table.appendDxf(dxfOf(styles, name)))
+	const dxfId = (name: string | undefined): number => {
+		if (name === undefined) return -1
+
+		const id = styles.table.appendDxf(dxfOf(styles, name))
+
+		if (!styles.conditionStyles.has(id)) styles.conditionStyles.set(id, name)
+
+		return id
+	}
 
 	switch (rule.name) {
 		case "calcext:condition": {
@@ -940,7 +1051,14 @@ function cfRule(
 				return null
 			}
 
-			return `<cfRule type="dataBar" priority="${priority}"><dataBar>${entries.map(cfvo).join("")}<color rgb="${argb(rule.attributes.get("calcext:positive-color")) ?? "FF638EC6"}"/></dataBar></cfRule>`
+			const positive = argb(rule.attributes.get("calcext:positive-color")) ?? "FF638EC6"
+			const half = barHalf(rule, entries, positive)
+			const link =
+				half === null
+					? ""
+					: `<extLst><ext uri="${DATA_BAR_EXT}" xmlns:x14="${X14_NS}"><x14:id>${extend(half)}</x14:id></ext></extLst>`
+
+			return `<cfRule type="dataBar" priority="${priority}"><dataBar${rule.attributes.get("calcext:show-value") === "false" ? ' showValue="0"' : ""}>${entries.map(cfvo).join("")}<color rgb="${positive}"/></dataBar>${link}</cfRule>`
 		}
 		case "calcext:icon-set": {
 			const type = rule.attributes.get("calcext:icon-set-type") ?? ""
@@ -1154,8 +1272,9 @@ export function* featurePartsSteps(
 
 		if (filter !== undefined) sections.push(section("autoFilter", filter))
 
-		for (const markup of conditionalSections(table.conditionalFormats, table.name, styles, issues))
-			sections.push(section("conditionalFormatting", markup))
+		const conditions = conditionalSections(table.conditionalFormats, table.name, styles, issues)
+
+		for (const markup of conditions.blocks) sections.push(section("conditionalFormatting", markup))
 
 		const validationNames = new Map<string, string>()
 		const validations = yield* validationsSection(
@@ -1184,6 +1303,9 @@ export function* featurePartsSteps(
 
 			appendAll(sections, sheetCharts.sections(ids))
 		}
+
+		// The worksheet's last element (§18.3.1.99).
+		if (conditions.ext !== null) sections.push(section("extLst", conditions.ext))
 
 		const relationshipsName = `xl/worksheets/_rels/sheet${index + 1}.xml.rels`
 		const bytes = relationshipsPart(relationships)

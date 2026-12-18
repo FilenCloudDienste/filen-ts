@@ -14,10 +14,10 @@ import { OFF } from "./shared"
 // fields to their results (PAGE and NUMPAGES as simple fields, HYPERLINK as a hyperlink); moves as insertions and
 // deletions; symbols as characters; page and column breaks as paragraph breaks; highlighting as shading; theme fonts
 // as the fonts they name; properties without an ODF form left out, and each counted. Drawings come out in one
-// normalized form the converter's picture writer reads (an inline or an anchor holding a picture's blip or a text
-// box's lowered content); text a drawing holds that no frame can show is written after its paragraph. Relationship
-// ids become ids of the whole package (hyperlinks "h…", pictures "i…"). Element and attribute names keep the prefixes
-// the converter declares (w, r, wp, a).
+// normalized form the converter's picture writer reads (an inline or an anchor holding a picture's blip, a text
+// box's lowered content, or a shape, group, chart or diagram as `drawn` lowers them); text a drawing holds that
+// nothing written can show is written after its paragraph. Relationship ids become ids of the whole package
+// (hyperlinks "h…", pictures "i…"). Element and attribute names keep the prefixes the converter declares (w, r, wp, a).
 
 export const LOWERED_NAMESPACES =
 	'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
@@ -38,6 +38,13 @@ export class LoweredIds {
 	readonly pictures = new Map<string, string>()
 	// Pictures (by part) shown cropped: the writer needs their own size for fo:clip.
 	readonly cropped = new Set<string>()
+	// Chart parts the stories lowered since the drawings last read them show, with how many frames show each.
+	readonly charts = new Map<string, number>()
+	// SmartArt data parts shown since then, each with the relationships of the part showing it (its drawing, named by
+	// the data's dsp:dataModelExt@relId, is among them) and how many frames show it.
+	readonly diagrams = new Map<string, { readonly links: PartLinks; uses: number }>()
+	// Whether a lowered story shows a shape, group, chart or diagram (the theme is read for their colours).
+	drawn = false
 	private readonly byTarget = new Map<string, string>()
 
 	hyperlink(target: string): string {
@@ -94,6 +101,13 @@ const HIGHLIGHTS: Readonly<Record<string, string>> = {
 }
 
 const KEPT_PREFIXES = new Set(["w", "r", "wp", "a", "xml"])
+// Groups and canvases (wpg:wgp, a member's grpSp, wpc:wpc, lc:lockedCanvas), and their own properties' elements.
+const GROUPS = new Set(["wgp", "grpSp", "wpc", "lockedCanvas"])
+const GROUP_PROPERTIES = new Set(["nvGrpSpPr", "cNvPr", "cNvGrpSpPr", "grpSpPr", "extLst"])
+// Nesting of groups lowered; Office itself nests far less.
+const MAX_GROUP_DEPTH = 32
+
+const CROP_SIDES = ["l", "t", "r", "b"] as const
 // Lowered markup that shows something.
 const VISIBLE = /<w:(?:t|delText|tab|br|cr|drawing|sym|footnoteReference|endnoteReference|softHyphen|noBreakHyphen)\b/u
 
@@ -1390,7 +1404,6 @@ export class Lowering {
 		const embed = blip < 0 ? undefined : (document.attribute(blip, "r:embed") ?? document.attribute(blip, "r:link"))
 		const relationship = embed === undefined ? undefined : this.links.relationship(embed)
 		const boxes = this.descendants(holder, "txbxContent")
-		const shapes = this.descendants(holder, "wsp").length
 		const keep = ["extent", "docPr", "positionH", "positionV", "simplePos", "effectExtent"]
 		const wraps = ["wrapNone", "wrapSquare", "wrapTight", "wrapThrough", "wrapTopAndBottom"]
 		let inner = ""
@@ -1412,14 +1425,28 @@ export class Lowering {
 			"layoutInCell"
 		])
 
-		// A picture, or a single text box shape: a frame of its own.
-		if (relationship !== undefined && !relationship.external && boxes.length === 0 && picture >= 0) {
+		const data = this.descendant(holder, "graphicData")
+		const top = data < 0 ? -1 : document.firstChildElement(data)
+		const grouped = top >= 0 && GROUPS.has(document.localName(top))
+
+		// A picture: a frame of its own.
+		if (relationship !== undefined && !relationship.external && boxes.length === 0 && picture >= 0 && !grouped) {
 			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${this.pictureLook(holder, blip, relationship.target)}</wp:${placement}></w:drawing></w:r>`
 
 			return
 		}
 
-		if (boxes.length === 1 && shapes === 1 && this.descendants(holder, "wgp").length === 0) {
+		// A lone rectangular text box shape: a frame of its own.
+		const outline = this.descendant(holder, "prstGeom")
+		const preset = outline < 0 ? undefined : document.attribute(outline, "prst")
+
+		if (
+			top >= 0 &&
+			document.localName(top) === "wsp" &&
+			boxes.length === 1 &&
+			(preset === undefined || preset === "rect") &&
+			this.descendant(holder, "custGeom") < 0
+		) {
 			const content = this.boxBlocks(boxes[0] ?? -1)
 
 			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${this.boxLook(holder)}<w:txbxContent>${content}</w:txbxContent></wp:${placement}></w:drawing></w:r>`
@@ -1427,10 +1454,279 @@ export class Lowering {
 			return
 		}
 
-		// Shapes, groups, charts, diagrams: not drawn; the text they hold written after the paragraph.
+		// A shape, group, canvas, chart or diagram: drawn by the converter's shape writer.
+		const drawn = this.drawn(top, state, 0)
+
+		if (drawn !== "") {
+			state.out += `${runOpen}<w:drawing><wp:${placement}${attributes}>${inner}${drawn}</wp:${placement}></w:drawing></w:r>`
+
+			return
+		}
+
+		// Anything else (ink, a 3D model, a part that is missing): not drawn; the text it holds written after the paragraph.
 		this.lossy.add("drawing")
 
 		for (const box of boxes) state.after.push(this.boxBlocks(box))
+	}
+
+	// A drawing's graphic in the lowered form the converter's shape writer reads, "" for one it has none for:
+	//   - a:sp, a shape: its a:spPr (a custom outline as a:custGeom beside it, the a:spPr holding a rectangle), its
+	//     a:style, a:bodyPr and a:lineEnds (the a:ln's ends), and its text as w:txbxContent (or DrawingML's a:txBody);
+	//   - a:cxnSp, a straight line or connector, the same;
+	//   - a:grpSp, a group or drawing canvas: its a:grpSpPr's a:xfrm (none for a canvas) and its members;
+	//   - a:pic, a member picture: its a:spPr's a:xfrm and a:blip (r:embed a package picture id);
+	//   - a:chart (part, the chart part) and a:diagram (data, the SmartArt data part), a member's with its a:xfrm.
+	private drawn(node: number, state: ParagraphOut, depth: number): string {
+		if (node < 0) return ""
+
+		const document = this.document
+		const local = document.localName(node)
+
+		switch (local) {
+			case "wsp":
+			case "sp":
+			case "cxnSp":
+				return this.shape(node, state)
+			case "pic":
+				return this.memberPicture(node)
+			case "graphicFrame": {
+				const data = this.descendant(node, "graphicData")
+				const top = data < 0 ? -1 : document.firstChildElement(data)
+
+				return top < 0 ? "" : this.graphicPart(top, this.xfrm(this.child(node, "xfrm")))
+			}
+			case "chart":
+			case "relIds":
+				return this.graphicPart(node, "")
+			default:
+				return GROUPS.has(local) ? this.group(node, state, depth) : ""
+		}
+	}
+
+	// A chart or SmartArt reference: the part it names, read before the frame showing it is written.
+	private graphicPart(node: number, xfrm: string): string {
+		const document = this.document
+		const local = document.localName(node)
+		const id = document.attribute(node, local === "chart" ? "r:id" : "r:dm")
+		const relationship = id === undefined ? undefined : this.links.relationship(id)
+
+		if (relationship === undefined || relationship.external || (local !== "chart" && local !== "relIds")) return ""
+
+		this.ids.drawn = true
+
+		if (local === "chart") {
+			this.ids.charts.set(relationship.target, (this.ids.charts.get(relationship.target) ?? 0) + 1)
+
+			return `<a:chart part="${escapeAttribute(relationship.target)}">${xfrm}</a:chart>`
+		}
+
+		const shown = this.ids.diagrams.get(relationship.target)
+
+		if (shown === undefined) this.ids.diagrams.set(relationship.target, { links: this.links, uses: 1 })
+		else shown.uses++
+
+		return `<a:diagram data="${escapeAttribute(relationship.target)}">${xfrm}</a:diagram>`
+	}
+
+	// An a:xfrm (or wpg:xfrm) as a:xfrm: its turn, flips, offset, extent and child space.
+	private xfrm(node: number): string {
+		if (node < 0) return ""
+
+		const document = this.document
+		let inner = ""
+
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+			const local = document.localName(child)
+
+			if (local === "off" || local === "chOff") inner += `<a:${local}${this.attributes(child, ["x", "y"])}/>`
+			else if (local === "ext" || local === "chExt") inner += `<a:${local}${this.attributes(child, ["cx", "cy"])}/>`
+		}
+
+		return `<a:xfrm${this.attributes(node, ["rot", "flipH", "flipV"])}>${inner}</a:xfrm>`
+	}
+
+	// A shape (wps:wsp, a locked canvas's a:sp, a connector) lowered: see `drawn`.
+	private shape(node: number, state: ParagraphOut): string {
+		const document = this.document
+		const properties = this.child(node, "spPr")
+		const geometry = properties < 0 ? -1 : this.child(properties, "prstGeom")
+		const preset = geometry < 0 ? undefined : document.attribute(geometry, "prst")
+		const line = document.localName(node) === "cxnSp" || preset === "line" || preset === "straightConnector1"
+		let shape = ""
+		let custom = ""
+		let ends = ""
+
+		for (
+			let child = properties < 0 ? -1 : document.firstChildElement(properties);
+			child >= 0;
+			child = document.nextSiblingElement(child)
+		) {
+			switch (document.localName(child)) {
+				case "xfrm":
+					shape += this.xfrm(child)
+					break
+				case "custGeom":
+					custom = this.clean(child)
+					shape += '<a:prstGeom prst="rect"/>'
+					break
+				case "blipFill":
+					// A picture fill: drawn without a fill.
+					this.lossy.add("drawing")
+					break
+				case "ln": {
+					let lineInner = ""
+
+					for (let part = document.firstChildElement(child); part >= 0; part = document.nextSiblingElement(part)) {
+						const local = document.localName(part)
+
+						if (local === "headEnd" || local === "tailEnd") ends += this.clean(part)
+						else lineInner += this.clean(part)
+					}
+
+					shape += `<a:ln${this.attributes(child)}>${lineInner}</a:ln>`
+					break
+				}
+				default:
+					shape += this.clean(child)
+			}
+		}
+
+		const style = this.child(node, "style")
+		let styleInner = ""
+
+		for (let child = style < 0 ? -1 : document.firstChildElement(style); child >= 0; child = document.nextSiblingElement(child))
+			styleInner += this.clean(child)
+
+		const body = this.child(node, "bodyPr")
+
+		// Vertical or turned text is written horizontal.
+		if (body >= 0 && ((document.attribute(body, "vert") ?? "horz") !== "horz" || Number(document.attribute(body, "rot") ?? "0") !== 0))
+			this.lossy.add("drawing")
+
+		const box = this.descendant(node, "txbxContent")
+		const drawingText = box < 0 ? this.descendant(node, "txBody") : -1
+		let text = ""
+
+		if (box >= 0) {
+			// A line holds no text: written after the paragraph.
+			if (line) {
+				this.lossy.add("drawing")
+				state.after.push(this.boxBlocks(box))
+			} else text = `<w:txbxContent>${this.boxBlocks(box)}</w:txbxContent>`
+		} else if (drawingText >= 0 && !line) {
+			let inner = ""
+
+			for (let child = document.firstChildElement(drawingText); child >= 0; child = document.nextSiblingElement(child))
+				inner += this.clean(child)
+
+			text = `<a:txBody>${inner}</a:txBody>`
+		}
+
+		this.ids.drawn = true
+
+		const tag = line ? "a:cxnSp" : "a:sp"
+
+		return (
+			`<${tag}><a:spPr>${shape}</a:spPr>${style < 0 ? "" : `<a:style>${styleInner}</a:style>`}` +
+			`${body < 0 ? "" : `<a:bodyPr${this.attributes(body, ["lIns", "tIns", "rIns", "bIns", "anchor", "wrap"])}/>`}` +
+			`${ends === "" ? "" : `<a:lineEnds>${ends}</a:lineEnds>`}${custom}${text}</${tag}>`
+		)
+	}
+
+	// A group, drawing canvas or locked canvas lowered: see `drawn`. A member with no lowered form is counted, its
+	// text written after the paragraph.
+	private group(node: number, state: ParagraphOut, depth: number): string {
+		if (depth >= MAX_GROUP_DEPTH) {
+			this.lossy.add("drawing")
+
+			return ""
+		}
+
+		const document = this.document
+		const properties = this.child(node, "grpSpPr")
+		let members = ""
+		const visit = (parent: number): void => {
+			for (let child = document.firstChildElement(parent); child >= 0; child = document.nextSiblingElement(child)) {
+				const local = document.localName(child)
+
+				if (local === "AlternateContent") {
+					const chosen = this.alternate(child)
+
+					if (chosen >= 0) visit(chosen)
+
+					continue
+				}
+
+				if (GROUP_PROPERTIES.has(local)) continue
+
+				// A canvas's background and outline (wpc:bg, wpc:whole): drawn only when they show nothing.
+				if (local === "bg" || local === "whole") {
+					if (["solidFill", "gradFill", "blipFill", "pattFill"].some(fill => this.descendant(child, fill) >= 0))
+						this.lossy.add("drawing")
+
+					continue
+				}
+
+				const lowered = this.drawn(child, state, depth + 1)
+
+				if (lowered !== "") {
+					members += lowered
+
+					continue
+				}
+
+				this.lossy.add("drawing")
+
+				for (const box of this.descendants(child, "txbxContent")) state.after.push(this.boxBlocks(box))
+			}
+		}
+
+		visit(node)
+
+		if (members === "") return ""
+
+		this.ids.drawn = true
+
+		return `<a:grpSp>${properties < 0 ? "" : `<a:grpSpPr>${this.xfrm(this.child(properties, "xfrm"))}</a:grpSpPr>`}${members}</a:grpSp>`
+	}
+
+	// A picture in a group: its place, turn, flips and picture; its crop and adjustments are not kept, counted.
+	private memberPicture(node: number): string {
+		const document = this.document
+		const blip = this.descendant(node, "blip")
+		const embed = blip < 0 ? undefined : (document.attribute(blip, "r:embed") ?? document.attribute(blip, "r:link"))
+		const relationship = embed === undefined ? undefined : this.links.relationship(embed)
+
+		if (relationship === undefined || relationship.external) return ""
+		let effects = false
+
+		for (let effect = document.firstChildElement(blip); effect >= 0; effect = document.nextSiblingElement(effect))
+			if (document.localName(effect) !== "extLst") effects = true
+
+		// An empty a:srcRect, or one of zeros, is no crop.
+		const fill = this.child(node, "blipFill")
+		const source = fill < 0 ? -1 : this.child(fill, "srcRect")
+
+		if (effects || (source >= 0 && this.percentages(source, CROP_SIDES) !== "")) this.lossy.add("drawing")
+
+		const properties = this.child(node, "spPr")
+
+		this.ids.drawn = true
+
+		return `<a:pic><a:spPr>${this.xfrm(properties < 0 ? -1 : this.child(properties, "xfrm"))}</a:spPr><a:blip r:embed="${this.ids.picture(relationship.target)}"/></a:pic>`
+	}
+
+	// The named ST_Percentage attributes (thousandths of a percent, or "50%" in Strict) that are set and not zero.
+	private percentages(node: number, names: readonly string[]): string {
+		let out = ""
+
+		for (const name of names) {
+			const value = parseFraction(this.document.attribute(node, name) ?? "", Number.NaN) * 100000
+
+			if (Number.isFinite(value) && value !== 0) out += ` ${name}="${String(Math.round(value))}"`
+		}
+
+		return out
 	}
 
 	// A picture's blip as the converter's picture writer reads it: its id with the adjustments ODF has a form for
@@ -1439,18 +1735,6 @@ export class Lowering {
 	// style:mirror). Any other effect on the picture is counted.
 	private pictureLook(holder: number, blip: number, part: string): string {
 		const document = this.document
-		const numbers = (node: number, names: readonly string[]): string => {
-			let out = ""
-
-			for (const name of names) {
-				// ST_Percentage: thousandths of a percent, or "50%" (Strict).
-				const value = parseFraction(document.attribute(node, name) ?? "", Number.NaN) * 100000
-
-				if (Number.isFinite(value) && value !== 0) out += ` ${name}="${String(Math.round(value))}"`
-			}
-
-			return out
-		}
 		let effects = ""
 		let lost = false
 
@@ -1467,7 +1751,7 @@ export class Lowering {
 					effects += "<a:biLevel/>"
 					break
 				case "lum":
-					effects += `<a:lum${numbers(effect, ["bright", "contrast"])}/>`
+					effects += `<a:lum${this.percentages(effect, ["bright", "contrast"])}/>`
 					break
 				case "extLst":
 					// Artistic effects (a14:imgEffect); the other extensions (local DPI, photo editing) change nothing shown.
@@ -1487,10 +1771,10 @@ export class Lowering {
 
 		const fill = picture < 0 ? -1 : this.child(picture, "blipFill")
 		const source = fill < 0 ? -1 : this.child(fill, "srcRect")
-		const crop = source < 0 ? "" : numbers(source, ["l", "t", "r", "b"])
+		const crop = source < 0 ? "" : this.percentages(source, CROP_SIDES)
 		const shape = picture < 0 ? -1 : this.child(picture, "spPr")
 		const xfrm = shape < 0 ? -1 : this.child(shape, "xfrm")
-		const turn = xfrm < 0 ? "" : numbers(xfrm, ["rot"])
+		const turn = xfrm < 0 ? "" : this.percentages(xfrm, ["rot"])
 		const flips =
 			xfrm < 0 ? "" : ["flipH", "flipV"].map(name => (isTrue(document.attribute(xfrm, name)) ? ` ${name}="1"` : "")).join("")
 

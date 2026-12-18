@@ -44,7 +44,7 @@ export function engineSet(document: XlsxDocument, sheet: SheetId, cells: readonl
 }
 
 // A sheet's cells whose formula a plan changed, at their positions after it.
-export function planCellsOf(plan: RefPlan, sheet: SheetId): { row: number; col: number }[] {
+export function planCellsOf(plan: Pick<RefPlan, "formulaCells">, sheet: SheetId): { row: number; col: number }[] {
 	const pairs = plan.formulaCells.get(sheet) ?? []
 	const cells: { row: number; col: number }[] = []
 

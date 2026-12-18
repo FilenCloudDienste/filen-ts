@@ -17,7 +17,7 @@ import { controlAround, pictureSwap, typeable } from "../forms/controls"
 import type { PropsStore } from "../props/index"
 import { SetAttrsStep } from "./attrs"
 import { RebuildStep } from "./invariants/core"
-import { DOCX_PARAGRAPH_STYLES, PARAGRAPH_STYLE_NAMES, type DocxEditorCommandType, type DocxParagraphStyle } from "./commands"
+import type { DocxEditorCommandType } from "./commands"
 import { canonicalStyleName } from "../styles/styles"
 import type { DocxEditContext } from "./context"
 import { docxSchema, NO_SOURCE, REVISION_MARKS, type MarkerKind, type MarkerList } from "./schema"
@@ -241,12 +241,17 @@ const COMMENTING = new Set<DocxEditorCommandType>([
 	"comment.next",
 	"comment.prev"
 ])
+// Refused under enforced tracked-changes protection: the track switch, accepting or rejecting changes, and style
+// definitions, which change the document's formatting with no revision recorded. With tracking merely on (no
+// protection), definitions change untracked, as anyone may switch tracking off.
 const NOT_WHILE_TRACKED = new Set<DocxEditorCommandType>([
 	"review.track",
 	"review.accept",
 	"review.reject",
 	"review.acceptAll",
-	"review.rejectAll"
+	"review.rejectAll",
+	"style.create",
+	"style.modify"
 ])
 
 // Commands that apply direct formatting: to text and paragraphs, tables and pictures.
@@ -280,8 +285,14 @@ const DOCUMENT_WIDE = new Set<DocxEditorCommandType>([
 	"header.differentOddEven",
 	"header.linkToPrevious",
 	"footer.edit",
-	"footer.remove"
+	"footer.remove",
+	"style.create",
+	"style.modify"
 ])
+
+// Commands that change style definitions: refused under enforced formatting restrictions, which keep the
+// document's styles as they are (Word's "Limit formatting to a selection of styles").
+const STYLE_DEFINITIONS: ReadonlySet<DocxEditorCommandType> = new Set<DocxEditorCommandType>(["style.create", "style.modify"])
 
 // Enforced formatting restrictions (w:documentProtection w:formatting): no direct formatting, as Word allows only
 // styles then ("Limit formatting to a selection of styles", Microsoft Q&A answers by Word MVPs).
@@ -293,9 +304,9 @@ export function formattingRestricted(context: DocxEditContext): boolean {
 // not define by its w:lsdException, else w:latentStyles w:defLockedState, §17.7.4.5): under enforced formatting
 // restrictions only unlocked styles apply (Word's "Limit formatting to a selection of styles"). `name`: a style
 // added for a command and not yet in the styles part.
-export function styleLocked(context: DocxEditContext, id: string | null, type: "paragraph" | "table" = "paragraph"): boolean {
+export function styleLocked(context: DocxEditContext, id: string | null, type: "paragraph" | "character" | "table" = "paragraph"): boolean {
 	const styles = context.styles
-	const style = id === null ? styles.defaultOf(type) : styles.byId(id)
+	const style = id === null ? styles.defaultOf(type) : (styles.byId(id) ?? context.resolver.styles.byId(id))
 
 	if (style !== undefined) return style.locked
 
@@ -306,23 +317,6 @@ export function styleLocked(context: DocxEditContext, id: string | null, type: "
 	const latent = styles.latent
 
 	return latent.exceptions.get(canonicalStyleName(name))?.locked ?? latent.defaultLocked
-}
-
-// The paragraph styles a style picker offers: under enforced formatting restrictions, only unlocked ones.
-export function offeredParagraphStyles(context: DocxEditContext): readonly DocxParagraphStyle[] {
-	if (!formattingRestricted(context)) return DOCX_PARAGRAPH_STYLES
-
-	const styles = context.styles
-	const latent = styles.latent
-
-	return DOCX_PARAGRAPH_STYLES.filter(style => {
-		if (style === "normal") return !(styles.defaultOf("paragraph")?.locked ?? false)
-
-		const name = PARAGRAPH_STYLE_NAMES[style]
-		const defined = styles.byName(name, "paragraph")
-
-		return !(defined !== undefined ? defined.locked : (latent.exceptions.get(canonicalStyleName(name))?.locked ?? latent.defaultLocked))
-	})
 }
 
 // Why a transaction applies a locked style under enforced formatting restrictions, or undefined.
@@ -352,7 +346,7 @@ export function commandAllowed(session: DocxEditorSession, type: DocxEditorComma
 	const protection = protectionOf(session.context)
 
 	// Direct formatting under enforced formatting restrictions (w:formatting): Word applies only styles then.
-	if (formattingRestricted(session.context) && DIRECT_FORMATTING.test(type)) return false
+	if (formattingRestricted(session.context) && (DIRECT_FORMATTING.test(type) || STYLE_DEFINITIONS.has(type))) return false
 
 	switch (protection.mode) {
 		case "none":

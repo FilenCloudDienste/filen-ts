@@ -40,8 +40,10 @@ export const REF_CATALOGUE = {
 	commentShapes: "Note and form control shapes in the legacy drawing: anchor, cell, linked formulas",
 	threadedComments: "Threaded comment references (dropped with their cells)",
 	formControls: "Form control properties: linked cell, input range",
-	pivotSources: "Pivot cache worksheet sources: locked (an edit that would move one is refused), renamed with the sheet",
-	pivotTables: "Pivot table locations: locked",
+	pivotSources:
+		"Pivot cache worksheet sources: moved, grown and shrunk like a reference (refused when deleted whole or moved in part), renamed with the sheet",
+	pivotTables:
+		"Pivot table locations: moved whole, with their report filters; a table deleted whole goes, with the cache only it reads (refused when the edit would insert into, delete part of or move part of one, or a slicer, timeline or pivot chart reads the table deleted)",
 	slicerSources: "Slicer sources (table columns, pivot tables): an edit that would remove one is refused",
 	timelineSources: "Timeline sources (pivot tables): an edit that would remove one is refused",
 	connections: "Query parameters bound to cells",

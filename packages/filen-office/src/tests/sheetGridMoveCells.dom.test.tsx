@@ -70,6 +70,68 @@ async function drag(
 	await settleGrid()
 }
 
+describe("a selection let go while the Format Painter is on or off", () => {
+	it("says nothing for a border drag or a right-click", async () => {
+		let ends = 0
+		const mounted = await mount({
+			onSelectEnd: () => {
+				ends++
+
+				return true
+			}
+		})
+		const { model, handle, scroller } = mounted
+
+		selectCell(model, 0, 0)
+		await drag(mounted, rightEdge(handle, 0, 0), center(handle, 4, 4))
+		expect(moves(mounted.commands)).toHaveLength(1)
+
+		pointer(scroller, "pointerdown", { ...center(handle, 2, 2), button: 2 })
+		pointer(scroller, "pointerup", { ...center(handle, 2, 2), button: 2 })
+
+		expect(ends).toBe(0)
+	})
+
+	it("painting, selects from a press on the border, hides the fill handle and says select-all", async () => {
+		let ends = 0
+		const mounted = await mount({
+			painting: true,
+			onSelectEnd: () => {
+				ends++
+
+				return true
+			}
+		})
+		const { model, handle, scroller, root, paint } = mounted
+
+		selectCell(model, 0, 0)
+		paint()
+
+		expect(root.querySelector<HTMLElement>(".fo-sheet-fill-handle")?.hidden).toBe(true)
+
+		pointer(scroller, "pointermove", { ...rightEdge(handle, 0, 0), buttons: 0 })
+		expect(root.dataset["cursor"]).toBe("")
+
+		await drag(mounted, rightEdge(handle, 0, 0), center(handle, 0, 2))
+
+		expect(moves(mounted.commands)).toHaveLength(0)
+		expect(ends).toBe(1)
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }])
+
+		const view = handle.renderer.currentView()
+
+		if (view === null) throw new Error("no view")
+
+		const corner = { clientX: view.cols.header / 2, clientY: view.rows.header / 2 }
+
+		pointer(scroller, "pointerdown", corner)
+		pointer(scroller, "pointerup", corner)
+
+		expect(ends).toBe(2)
+		expect(model.getSnapshot().selection.ranges[0]).toMatchObject({ startRow: 0, startCol: 0 })
+	})
+})
+
 describe("the selection's border", () => {
 	it("shows the move cursor over the border, none inside the cell", async () => {
 		const { model, handle, scroller, root } = await mount()

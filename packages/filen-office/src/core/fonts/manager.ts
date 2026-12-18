@@ -291,6 +291,9 @@ export class FontManager {
 	private readonly localProbes = new Map<string, Promise<void>>()
 	private readonly localStyleProbes = new Map<string, Promise<boolean>>()
 	private localCount = 0
+	// Probes made since the budget was last renewed, and the families left unprobed once it ran out.
+	private probesUsed = 0
+	private readonly unprobed = new Set<string>()
 
 	// Asset file -> load result.
 	private readonly assetLoads = new Map<string, Promise<boolean>>()
@@ -407,6 +410,23 @@ export class FontManager {
 		}
 
 		return font
+	}
+
+	// A fresh probe budget (FontLimits.maxLocalProbes), for a manager that serves one document after another: families
+	// left unprobed under the last budget are probed again when next prepared.
+	renewProbes(): void {
+		this.assertLive()
+		this.probesUsed = 0
+
+		if (this.unprobed.size === 0) return
+
+		for (const lower of this.unprobed) {
+			this.local.delete(lower)
+			this.localProbes.delete(lower)
+		}
+
+		this.unprobed.clear()
+		this.resolved.clear()
 	}
 
 	registrations(): readonly FaceRegistration[] {
@@ -677,11 +697,20 @@ export class FontManager {
 	private async probeFamily(name: string): Promise<void> {
 		const lower = name.toLowerCase()
 
-		if (this.localCount >= this.limits.maxLocalProbes || name.length > MAX_LOCAL_NAME || !printable(name)) {
+		if (name.length > MAX_LOCAL_NAME || !printable(name)) {
 			this.local.set(lower, null)
 
 			return
 		}
+
+		if (this.probesUsed >= this.limits.maxLocalProbes) {
+			this.local.set(lower, null)
+			this.unprobed.add(lower)
+
+			return
+		}
+
+		this.probesUsed++
 
 		const family: LocalFamily = { alias: `${this.prefix}-l${++this.localCount}`, name, styles: new Set() }
 

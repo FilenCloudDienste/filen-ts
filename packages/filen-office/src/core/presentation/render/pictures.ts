@@ -1,8 +1,7 @@
 import { ITEM_FLOATS, ITEM_INTS, ItemFloat, ItemInt, multiply, type DrawingList, type ImageTile } from "../../drawingml/displayList"
 import { MAX_IMAGE_BYTES, sniffImage } from "../../docx/objects/images"
 import { MetafileCache } from "../../metafile/cache"
-import { MAX_METAFILE_BYTES, expandMetafiles, hasMetafileImages } from "../../metafile/index"
-import { convertPresentationMetafile } from "../../metafile/legacy"
+import { MAX_METAFILE_BYTES, convertMetafile, expandMetafiles, hasMetafileImages } from "../../metafile/index"
 import type { RenderReport } from "./effects"
 import type { RenderServices } from "./services"
 
@@ -36,7 +35,7 @@ function cacheOf(services: RenderServices, read: NonNullable<RenderServices["byt
 				return undefined
 			}
 
-			return bytes === undefined || bytes.length > MAX_METAFILE_BYTES ? undefined : convertPresentationMetafile(bytes)
+			return bytes === undefined || bytes.length > MAX_METAFILE_BYTES ? undefined : convertMetafile(bytes)
 		})
 		caches.set(services, cache)
 	}

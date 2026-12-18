@@ -293,6 +293,9 @@ function presentationValue(deck: Deck, what: string): unknown {
 			return deck.show
 		case "authors":
 			return deck.authors
+		// Each master's layouts in order (p:sldLayoutIdLst).
+		case "layoutList":
+			return deck.layouts.map(ref => [ref, deck.nodes.get(ref)?.parent])
 		default:
 			return undefined
 	}

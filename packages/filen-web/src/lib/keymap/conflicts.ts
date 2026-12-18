@@ -250,6 +250,13 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	// text element, where the transport never fires.
 	["audio.seekBack", "presentation.text.promote"],
 	["audio.seekForward", "presentation.text.demote"],
+	// The sheet's Group and Ungroup (Alt+Shift+Arrow, Option on a Mac) act on the grid's own keydown. The audio transport
+	// stands down while a dialog is open, and the sheet is a body of the preview overlay, which shows one file at a time,
+	// so a slide body's outline keys never mount with it.
+	["sheet.groupOutline", "audio.seekForward"],
+	["sheet.ungroupOutline", "audio.seekBack"],
+	["sheet.groupOutline", "presentation.text.demote"],
+	["sheet.ungroupOutline", "presentation.text.promote"],
 	// The preview overlay's own keys take a key pressed in its layer only, never one something inside took (a viewer's
 	// own, the archive list's, the running show's) nor one in a field or an editing surface; the listings under it
 	// (drive, photos, chats) and the notes route (which never mounts it) stand down while a dialog is open.
@@ -439,6 +446,9 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	["sheet.hyperlink", "editor.link"],
 	["sheet.pasteValues", "editor.togglePreview"],
 	["sheet.pasteValues", "presentation.pasteFormat"],
+	["sheet.pasteSpecial", "editor.toggleLivePreview"],
+	["sheet.formatAsTable", "presentation.text.alignLeft"],
+	["sheet.formatAsTable", "presentation.show.laser"],
 	["sheet.undo", "preview.imageUndo"],
 	["sheet.undo", "presentation.undo"],
 	["sheet.redo", "preview.imageRedo"],
@@ -693,6 +703,7 @@ export const RESOLVED_COLLISIONS: readonly (readonly [string, string])[] = [
 	// editor's, the spreadsheet's, the presentation's, the archive browser's) are never mounted together.
 	["archive.back", "docx.shrinkFontPoint"],
 	["archive.openMenu", "sheet.contextMenu"],
+	["docx.alignLeft", "sheet.formatAsTable"],
 	["docx.alignRight", "sheet.fillRight"],
 	["docx.bulletList", "sheet.filter"],
 	["docx.changeCase", "editor.findPrevious"],

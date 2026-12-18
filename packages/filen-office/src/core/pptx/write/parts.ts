@@ -147,9 +147,10 @@ const COPIED_KINDS: ReadonlySet<string> = new Set([
 ])
 
 const MODERN_COMMENTS = "http://schemas.microsoft.com/office/2018/10/relationships/comments"
+const CHARTEX = "http://schemas.microsoft.com/office/2014/relationships/chartEx"
 
 export function copiedKind(type: string): boolean {
-	return type === MODERN_COMMENTS || COPIED_KINDS.has(relationshipKind(type) ?? "")
+	return type === MODERN_COMMENTS || type === CHARTEX || COPIED_KINDS.has(relationshipKind(type) ?? "")
 }
 
 export interface PendingRelationship {

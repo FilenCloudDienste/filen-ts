@@ -3,6 +3,7 @@ import { BytePieces, bytesSource, memorySink, resolvePartName, writeZip } from "
 import { runSliced, type SliceClock } from "../../slicing"
 import { RenderStyleTable } from "../../sheet/session"
 import type { SheetStyles } from "../../sheet/style/resolve"
+import { isAutomaticBackground } from "../../sheet/style/palette"
 import { dateSerial, type DateBase } from "../../sheet/numfmt/date"
 import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute } from "../../xml/index"
 import { encodeXstring, XlsxDocument } from "../../xlsx/edit/document"
@@ -711,7 +712,8 @@ function prepareStyles(styles: XlsxStyleTable, used: ReadonlySet<number>, report
 
 		if (fill !== undefined && fill.kind === "pattern" && fill.pattern !== "none" && fill.pattern !== "solid") {
 			if (!fixedFills.has(xf.fillId)) {
-				const color = fill.bg ?? fill.fg
+				// An automatic background is the window colour an unfilled cell already shows.
+				const color = isAutomaticBackground(fill.bg) ? undefined : (fill.bg ?? fill.fg)
 				fills[xf.fillId] =
 					color === undefined ? { kind: "pattern", pattern: "none" } : { kind: "pattern", pattern: "solid", fg: color }
 				fixedFills.add(xf.fillId)

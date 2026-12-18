@@ -26,7 +26,7 @@ import { log } from "@/lib/log"
 // is exported is what the pages show: the file laid out again in the worker (Final view), or the editor's
 // layout with its unsaved edits.
 
-// `untranslated` (file and editor): what the file shows that the document exported leaves out (an RTF's equations,
+// `untranslated` (file, held and editor): what the file shows that the document exported leaves out (an RTF's equations,
 // DocxRtfDocument.untranslated), which the PDF's report counts.
 export type DocxPdfSource =
 	// The file as downloaded (not password-protected); an OpenDocument text file is laid out as the viewer does.
@@ -40,6 +40,9 @@ export type DocxPdfSource =
 	  }
 	// A password-protected file's decrypted package, unlocked for this export.
 	| { readonly kind: "unlocked"; readonly document: DocxUnlockedDocument }
+	// The package a document held where the engine runs is shown from (an RTF file, a password-encrypted
+	// OpenDocument one), a copy taken for this export.
+	| { readonly kind: "held"; readonly take: () => Promise<Uint8Array>; readonly untranslated?: number }
 	// The editor's document, unsaved edits included, in the Final view; `markup`: the editor shows tracked changes or
 	// comments, which the PDF leaves out (the toast says so).
 	| {
@@ -88,6 +91,8 @@ async function inputOf(source: DocxPdfSource, fileName: string, signal: AbortSig
 			return { kind: "bytes", bytes: source.owned === true ? source.bytes : source.bytes.slice(), fontUrls: DOCX_FONT_URLS }
 		case "unlocked":
 			return { kind: "bytes", bytes: (await source.document.take({ signal })).bytes, fontUrls: DOCX_FONT_URLS }
+		case "held":
+			return { kind: "bytes", bytes: await source.take(), fontUrls: DOCX_FONT_URLS }
 		case "editor": {
 			const live = await source.live(signal)
 

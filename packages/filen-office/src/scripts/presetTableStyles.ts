@@ -1,0 +1,157 @@
+import { createHash } from "node:crypto"
+import { readFileSync, writeFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import { unzipSync } from "fflate"
+import { formatGenerated } from "./formatGenerated"
+import { builtInTableStyle } from "../core/sheet/tables"
+import { readDxf } from "../core/xlsx/read/styleRecords"
+import type { XlsxDxf } from "../core/xlsx/model/types"
+import { parseXml, type XmlDocument } from "../core/xml/index"
+
+// Generates src/core/xlsx/edit/tableStyles.generated.ts from the preset table styles that ship with ECMA-376 Part 1
+// (5th edition, OfficeOpenXML-SpreadsheetMLStyles.zip, presetTableStyles.xml): the 60 built-in table styles, each
+// element's differential format. Every archive layer is checked against its pinned SHA-256.
+//
+//   pnpm run generate:table-styles [<ECMA-376-1 zip | OfficeOpenXML-SpreadsheetMLStyles.zip | presetTableStyles.xml>]
+//
+// Without an argument the Part 1 archive is downloaded from ecma-international.org.
+
+export const OUTPUT = fileURLToPath(new URL("../core/xlsx/edit/tableStyles.generated.ts", import.meta.url))
+
+export const SOURCE = {
+	url: "https://ecma-international.org/wp-content/uploads/ECMA-376-1_5th_edition_december_2016.zip",
+	sha256: "9d0bcad9cf06054785b03762fcfadbf6bab7e54a5f9d69434e34b7fd464d4129",
+	styles: "OfficeOpenXML-SpreadsheetMLStyles.zip",
+	stylesSha256: "bfe5b222db0c12494350b6c36cf0c24ebad3c8ef0cd470d18a0d96a316bbc0c9",
+	presets: "presetTableStyles.xml",
+	presetsSha256: "74c6cf73d551bb2bd33a51690d4922095260b6647b2a38fcbc0d6da6c6275d7e"
+} as const
+
+function sha256(bytes: Uint8Array): string {
+	return createHash("sha256").update(bytes).digest("hex")
+}
+
+function extract(archive: Uint8Array, name: string, expected: string): Uint8Array {
+	const entry = unzipSync(archive, { filter: file => file.name === name })[name]
+
+	if (entry === undefined) throw new Error(`${name} is missing from the archive`)
+	if (sha256(entry) !== expected) throw new Error(`${name} does not match its pinned SHA-256`)
+
+	return entry
+}
+
+// The preset file from whichever layer `bytes` is.
+export function presetDefinitions(bytes: Uint8Array): Uint8Array {
+	const digest = sha256(bytes)
+
+	if (digest === SOURCE.presetsSha256) return bytes
+	if (digest === SOURCE.stylesSha256) return extract(bytes, SOURCE.presets, SOURCE.presetsSha256)
+	if (digest === SOURCE.sha256) return extract(extract(bytes, SOURCE.styles, SOURCE.stylesSha256), SOURCE.presets, SOURCE.presetsSha256)
+
+	throw new Error("Input matches none of the pinned ECMA-376 files")
+}
+
+function elements(document: XmlDocument, node: number): number[] {
+	const out: number[] = []
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) out.push(child)
+
+	return out
+}
+
+function child(document: XmlDocument, node: number, local: string): number {
+	return elements(document, node).find(element => document.localName(element) === local) ?? -1
+}
+
+export interface PresetTable {
+	// Unique formats, referenced by index.
+	readonly dxfs: XlsxDxf[]
+	// Style name -> its elements as [type, format index, stripe size].
+	readonly styles: Map<string, [string, number, number][]>
+}
+
+export function presetTable(definitions: Uint8Array): PresetTable {
+	const document = parseXml(definitions)
+	const dxfs: XlsxDxf[] = []
+	const byKey = new Map<string, number>()
+	const styles = new Map<string, [string, number, number][]>()
+
+	for (const wrapper of elements(document, document.documentElement())) {
+		const name = document.localName(wrapper)
+
+		if (!builtInTableStyle(name)) continue
+
+		const local = elements(document, child(document, wrapper, "dxfs")).map(node => readDxf(document, node))
+		const style = child(document, child(document, wrapper, "tableStyles"), "tableStyle")
+
+		// The wrapper names the style: two inner names carry typos ("TableStyleLight14 ", "TableStyleDark9 2").
+		if (style < 0) throw new Error(`${name}: no tableStyle`)
+
+		const parts: [string, number, number][] = []
+
+		for (const element of elements(document, style)) {
+			const type = document.attribute(element, "type") ?? ""
+			// The file numbers each style's own dxfs from 1.
+			const format = local[Number(document.attribute(element, "dxfId") ?? "0") - 1]
+
+			if (format === undefined) throw new Error(`${name} ${type}: dxfId out of range`)
+
+			const key = JSON.stringify(format)
+			let index = byKey.get(key)
+
+			if (index === undefined) {
+				index = dxfs.length
+				dxfs.push(format)
+				byKey.set(key, index)
+			}
+
+			parts.push([type, index, Number(document.attribute(element, "size") ?? "1")])
+		}
+
+		styles.set(name, parts)
+	}
+
+	if (styles.size !== 60) throw new Error(`Expected 60 built-in table styles, found ${styles.size}`)
+
+	return { dxfs, styles }
+}
+
+export async function renderTable(table: PresetTable): Promise<string> {
+	const names = [...table.styles.keys()].sort((a, b) => a.localeCompare(b, "en", { numeric: true }))
+	const source = [
+		"// Generated by `pnpm run generate:table-styles` from ECMA-376 Part 1 (5th edition) presetTableStyles.xml",
+		`// (SHA-256 ${SOURCE.presetsSha256}), © Ecma International, see THIRD_PARTY_NOTICES.md.`,
+		"// Do not edit.",
+		"",
+		'import type { XlsxDxf } from "../model/types"',
+		"",
+		"export const PRESET_TABLE_STYLE_DXFS: readonly XlsxDxf[] = " + JSON.stringify(table.dxfs),
+		"",
+		"// Each built-in style's elements: [type, index into PRESET_TABLE_STYLE_DXFS, stripe size].",
+		"export const PRESET_TABLE_STYLES: Readonly<Record<string, readonly (readonly [string, number, number])[]>> = {",
+		...names.map(name => `${name}: ${JSON.stringify(table.styles.get(name))},`),
+		"}",
+		""
+	].join("\n")
+
+	return formatGenerated(OUTPUT, source)
+}
+
+async function main(): Promise<void> {
+	const path = process.argv[2]
+	let bytes: Uint8Array
+
+	if (path !== undefined) {
+		bytes = new Uint8Array(readFileSync(path))
+	} else {
+		const response = await fetch(SOURCE.url)
+
+		if (!response.ok) throw new Error(`${SOURCE.url}: HTTP ${response.status}`)
+
+		bytes = new Uint8Array(await response.arrayBuffer())
+	}
+
+	writeFileSync(OUTPUT, await renderTable(presetTable(presetDefinitions(bytes))))
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main()

@@ -16,6 +16,12 @@ export interface Story {
 	readonly owner: number
 }
 
+// Whether a story holds charts and floating shapes: the body, headers and footers (Word places none in a text box,
+// comment or note).
+export function drawingStory(kind: StoryKind): boolean {
+	return kind === "body" || kind === "header" || kind === "footer"
+}
+
 const NOTE_TYPES = new Set<string>(["normal", "separator", "continuationSeparator", "continuationNotice"])
 
 export function noteType(value: string | undefined): NoteType {

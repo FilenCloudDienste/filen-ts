@@ -18,9 +18,9 @@ import {
 	type DocxEditorCommand,
 	type DocxEditorCommandType,
 	type DocxEditorSnapshot,
-	type DocxFontChoice,
-	type DocxParagraphStyle
+	type DocxFontChoice
 } from "@filen/office/core/docx/edit"
+import type { DocxStyleEntry } from "@filen/office/core/docx/paged"
 import { cn } from "@filen/shared"
 import {
 	COMMAND_LABELS,
@@ -72,7 +72,7 @@ export interface DocxMiniToolbarProps {
 	readOnly: boolean
 	execute: (command: DocxEditorCommand) => void
 	fonts: readonly DocxFontChoice[]
-	styles: readonly DocxParagraphStyle[]
+	styleEntries: readonly DocxStyleEntry[]
 	theme: readonly (readonly DocxSwatch[])[]
 	// Hidden; with focus to the document (Escape) or left where it is.
 	onClose: (focusDocument: boolean) => void
@@ -334,10 +334,9 @@ export function DocxMiniToolbar(props: DocxMiniToolbarProps) {
 				)}
 				{SIZE_STEPS.map(step => button(step.type, step.icon, false))}
 				<StylePicker
-					styles={props.styles}
-					style={snapshot?.paragraph.style ?? null}
-					styleName={snapshot?.paragraph.styleName ?? ""}
-					disabled={off("style.set")}
+					entries={props.styleEntries}
+					paragraph={snapshot?.paragraph}
+					disabled={off("style.apply")}
 					execute={props.execute}
 				/>
 			</div>

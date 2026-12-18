@@ -113,7 +113,7 @@ describe("results calculated again on open", () => {
 
 	it("calculates every formula under calcPr fullCalcOnLoad, a held one keeping its stored result", async () => {
 		const body =
-			'<sheetData><row r="1"><c r="A1"><f>C1*2</f><v>0</v></c><c r="B1"><f>GETPIVOTDATA(C1,C3)</f><v>7</v></c>' +
+			'<sheetData><row r="1"><c r="A1"><f>C1*2</f><v>0</v></c><c r="B1"><f>FINDB(C1,C3)</f><v>7</v></c>' +
 			'<c r="C1"><v>4</v></c><c r="D1"><f>A1+1</f><v>0</v></c></row></sheetData>'
 		const stale = await opened(body)
 

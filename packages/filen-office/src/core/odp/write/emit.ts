@@ -1,7 +1,7 @@
 import type { PartBytes } from "../../opc/index"
 import type { XmlDocument, XmlEditor } from "../../xml/index"
 import type { DeckOpFamily } from "../../presentation/edit/ops"
-import type { Deck } from "../../presentation/model"
+import type { Deck, Geometry, ShapeNode } from "../../presentation/model"
 import type { EmitRequest, EmitResult } from "../../pptx/write/types"
 import { emitOdpSlide } from "./emit/slide"
 import { emitOdpShape } from "./emit/shape"
@@ -58,6 +58,10 @@ export interface OdpEmitContext {
 	// The text:p elements a by-paragraph effect targets that had no xml:id, with the document-unique id the save gives
 	// them (by odpParagraphKey).
 	readonly paragraphIds?: ReadonlyMap<string, string>
+	// Counts what the page is written as only an approximation of (a converted deck's report).
+	readonly approximated?: (what: string) => void
+	// A shape's outline where its props do not hold it (a converted deck's, from its source).
+	readonly outline?: (shape: ShapeNode) => Geometry | undefined
 }
 
 export interface OdpEmitFamily {

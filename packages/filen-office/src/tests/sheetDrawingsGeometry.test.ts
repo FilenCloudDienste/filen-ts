@@ -93,6 +93,8 @@ describe("drawing geometry", () => {
 	it("places a box in the scrolled pane below the frozen rows, and one on a frozen row over them", () => {
 		const layout = {
 			headings: true,
+			rows: axisLayout(20),
+			cols: axisLayout(64),
 			pane: { rows: 2, cols: 0, firstRow: 0, firstCol: 0 }
 		} as unknown as SheetLayout
 		const view = gridView(axes(), layout, { top: 100, left: 0 }, 800, 600)

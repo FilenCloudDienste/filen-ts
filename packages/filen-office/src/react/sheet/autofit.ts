@@ -45,7 +45,7 @@ export async function autofitSizes(
 
 		sample?.texts.forEach((text, i) => {
 			const style = model.style(sample.styles[i] ?? 0)
-			const font = textFont(style, base, fallback, 1)
+			const font = textFont(style, base, fallback, 1, measurer.faces)
 			const wraps = (sample.wraps[i] ?? 0) !== 0
 
 			if (axis === "cols") {

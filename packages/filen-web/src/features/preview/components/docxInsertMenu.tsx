@@ -1,6 +1,20 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
-import { ArrowLeftRightIcon, HashIcon, ImageIcon, SeparatorHorizontalIcon, SquareCheckIcon, TableIcon } from "lucide-react"
+import {
+	ArrowLeftRightIcon,
+	BaselineIcon,
+	ChartColumnIcon,
+	HashIcon,
+	ImageIcon,
+	NetworkIcon,
+	SeparatorHorizontalIcon,
+	ShapesIcon,
+	SquareCheckIcon,
+	TableIcon
+} from "lucide-react"
+import { DOCX_SHAPE_GALLERY, type DocxShapeGalleryGroup } from "@filen/office/core/docx/edit"
+import { INSERT_CHART_TYPES } from "@filen/office/core/presentation"
+import { SMARTART_LAYOUTS, type SmartArtCategory } from "@filen/office/core/smartart"
 import { cn } from "@filen/shared"
 import { TABLE_GRID, useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import {
@@ -11,12 +25,24 @@ import {
 	type DocxCommandProps
 } from "@/features/preview/components/docxRibbon.logic"
 import { DocxCommandMenu } from "@/features/preview/components/docxRibbonControls"
-import { RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
+import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
+import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
+import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
+import { CHART_ICONS, sampleCells } from "@/features/presentation/components/ribbon/insertCharts"
+import { SMARTART_CATEGORY_KEYS } from "@/features/presentation/components/ribbon/insertSmartArt"
+import { typeKey } from "@/features/spreadsheet/charts/chartPanel.logic"
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuGroup,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuSeparator
+} from "@/components/ui/dropdown-menu"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Word ribbon's Insert, Layout and References dropdowns (docxRibbonGroups.tsx places them): tables, pictures,
-// page numbers, form controls, breaks and converting notes. Items needing input ask for it through the input channel
+// shapes, WordArt, SmartArt, charts, page numbers, form controls, breaks and converting notes. Items needing input ask for it through the input channel
 // (the dialogs in docxInsertDialogs.tsx, the picture sources in docxImageInsert.tsx).
 
 // Insert ▸ Table: a grid of sizes to click.
@@ -166,6 +192,197 @@ export function PicturesMenu(props: DocxCommandProps) {
 			]}
 			execute={props.execute}
 			requestInput={props.requestInput}
+		/>
+	)
+}
+
+// Shapes ▾: Word's gallery, a grid of thumbnails by group, each named for assistive technology and on hover. A shape
+// goes in front of the text where the caret is, selected.
+export function ShapesMenu(props: DocxCommandProps) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const command = slotCommand(props.commands, "shape.insert")
+
+	if (command === undefined) {
+		return null
+	}
+
+	const off = commandOff(props.commands, props.snapshot, props.readOnly, "shape.insert")
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t(command.label)}
+				icon={<ShapesIcon />}
+				text={t(command.label)}
+				disabled={off}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+				className="max-h-96 w-[19.5rem] overflow-y-auto"
+			>
+				{(Object.keys(DOCX_SHAPE_GALLERY) as DocxShapeGalleryGroup[]).map((group, index) => (
+					<DropdownMenuGroup key={group}>
+						{index === 0 ? null : <DropdownMenuSeparator />}
+						<DropdownMenuLabel>{t(SHAPE_GROUP_KEYS[group])}</DropdownMenuLabel>
+						<div className="grid grid-cols-9 gap-0.5 px-1 pb-1">
+							{DOCX_SHAPE_GALLERY[group].map(preset => {
+								const label = t(SHAPE_PRESET_LABELS[preset])
+
+								return (
+									<DropdownMenuItem
+										key={preset}
+										aria-label={label}
+										title={label}
+										disabled={off}
+										className="size-8 justify-center p-0"
+										onClick={() => {
+											props.execute({ type: "shape.insert", preset })
+											focus.ran()
+										}}
+									>
+										<ShapeThumbnail preset={preset} />
+									</DropdownMenuItem>
+								)
+							})}
+						</div>
+					</DropdownMenuGroup>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// Chart ▾: a chart of each type over sample data in the user's language (Word's Insert > Chart), inline where the
+// caret is and selected; its data is embedded as a workbook.
+export function ChartMenu(props: DocxCommandProps) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const command = slotCommand(props.commands, "chart.insert")
+
+	if (command === undefined) {
+		return null
+	}
+
+	const off = commandOff(props.commands, props.snapshot, props.readOnly, "chart.insert")
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t(command.label)}
+				icon={<ChartColumnIcon />}
+				text={t(command.label)}
+				disabled={off}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
+				<DropdownMenuGroup>
+					<DropdownMenuLabel>{t("previewPptxInsertChartTypes")}</DropdownMenuLabel>
+					{INSERT_CHART_TYPES.map(({ type }) => {
+						const Icon = CHART_ICONS[type]
+
+						return (
+							<DropdownMenuItem
+								key={type}
+								disabled={off}
+								onClick={() => {
+									props.execute({ type: "chart.insert", chart: type, cells: sampleCells(type, t) })
+									focus.ran()
+								}}
+							>
+								<Icon />
+								{t(typeKey(type))}
+							</DropdownMenuItem>
+						)
+					})}
+				</DropdownMenuGroup>
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// The gallery's categories in Word's order, those with layouts.
+const SMARTART_CATEGORIES: readonly SmartArtCategory[] = (
+	["list", "process", "cycle", "hierarchy", "relationship", "matrix", "pyramid", "picture"] as const
+).filter(category => SMARTART_LAYOUTS.some(layout => layout.category === category))
+
+// SmartArt ▾: the gallery's layouts by category (Word's Insert > SmartArt); the one chosen asks for its text (an
+// outline, a shape per line) and goes inline where the caret is, selected.
+export function SmartArtMenu(props: DocxCommandProps) {
+	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
+	const command = slotCommand(props.commands, "smartArt.insert")
+
+	if (command === undefined || SMARTART_LAYOUTS.length === 0) {
+		return null
+	}
+
+	const off = commandOff(props.commands, props.snapshot, props.readOnly, "smartArt.insert")
+
+	return (
+		<DropdownMenu
+			onOpenChange={focus.opened}
+			onOpenChangeComplete={focus.closed}
+		>
+			<RibbonMenuTrigger
+				label={t(command.label)}
+				icon={<NetworkIcon />}
+				text={t("previewPptxSmartArtGroup")}
+				disabled={off}
+			/>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+				className="max-h-96 overflow-y-auto"
+			>
+				{SMARTART_CATEGORIES.map((category, index) => (
+					<DropdownMenuGroup key={category}>
+						{index === 0 ? null : <DropdownMenuSeparator />}
+						<DropdownMenuLabel>{t(SMARTART_CATEGORY_KEYS[category])}</DropdownMenuLabel>
+						{SMARTART_LAYOUTS.filter(layout => layout.category === category).map(layout => (
+							<DropdownMenuItem
+								key={layout.uniqueId}
+								disabled={off}
+								onClick={() => {
+									props.requestInput("smartArt.insert", layout.uniqueId)
+									focus.ran()
+								}}
+							>
+								{t(layout.nameKey as PreviewKey)}
+							</DropdownMenuItem>
+						))}
+					</DropdownMenuGroup>
+				))}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// WordArt: a text box of large styled text, its text asked for first.
+export function WordArtButton(props: DocxCommandProps) {
+	const { t } = useTranslation("preview")
+
+	if (slotCommand(props.commands, "textBox.insert") === undefined) {
+		return null
+	}
+
+	return (
+		<RibbonButton
+			label={t("previewDocxInsertWordArt")}
+			icon={<BaselineIcon />}
+			disabled={commandOff(props.commands, props.snapshot, props.readOnly, "textBox.insert")}
+			onClick={() => {
+				props.requestInput("textBox.insert", "wordArt")
+			}}
 		/>
 	)
 }

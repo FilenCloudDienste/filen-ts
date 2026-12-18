@@ -28,12 +28,23 @@ import {
 	SuperscriptIcon,
 	TableCellsMergeIcon,
 	TableIcon,
-	TableOfContentsIcon
+	TableOfContentsIcon,
+	TypeIcon
 } from "lucide-react"
 import type { DocxEditorCommandType } from "@filen/office/core/docx/edit"
 import type { DocxMarkupMode } from "@filen/office/dom/docx"
 import type { DocxToolbarCommand, DocxToolbarSlotProps } from "@/features/preview/components/docxEditor.logic"
-import { ConvertNotesMenu, FormControlMenu, PageNumbersMenu, PicturesMenu, TableMenu } from "@/features/preview/components/docxInsertMenu"
+import {
+	ChartMenu,
+	ConvertNotesMenu,
+	FormControlMenu,
+	PageNumbersMenu,
+	PicturesMenu,
+	ShapesMenu,
+	SmartArtMenu,
+	TableMenu,
+	WordArtButton
+} from "@/features/preview/components/docxInsertMenu"
 import { slotCommand } from "@/features/preview/components/docxRibbon.logic"
 import { DocxCommandButton } from "@/features/preview/components/docxRibbonControls"
 import { DecideMenu, MarkupMenu, NewCommentButton, StepButton, TrackChangesButton } from "@/features/preview/components/docxReviewMenu"
@@ -102,15 +113,21 @@ export function docxInsertGroups(
 		})
 	}
 
-	if (has(props.commands, "image.insert")) {
+	if (has(props.commands, "image.insert", "shape.insert", "chart.insert", "smartArt.insert")) {
 		groups.push({
 			id: "illustrations",
 			label: t("previewOfficeRibbonIllustrations"),
 			icon: ImageIcon,
-			width: 92,
+			width: 340,
 			priority: 6,
-			single: true,
-			content: <PicturesMenu {...props} />
+			content: (
+				<>
+					<PicturesMenu {...props} />
+					<ShapesMenu {...props} />
+					<SmartArtMenu {...props} />
+					<ChartMenu {...props} />
+				</>
+			)
 		})
 	}
 
@@ -164,15 +181,17 @@ export function docxInsertGroups(
 		})
 	}
 
-	if (has(props.commands, "insert.date", "insert.field", "control.insert")) {
+	if (has(props.commands, "textBox.insert", "insert.date", "insert.field", "control.insert")) {
 		groups.push({
 			id: "text",
 			label: t("previewDocxRibbonText"),
 			icon: BracesIcon,
-			width: 104,
+			width: 170,
 			priority: 2,
 			content: (
 				<>
+					{button("textBox.insert", <TypeIcon />, true, false)}
+					<WordArtButton {...props} />
 					{button("insert.date", <CalendarIcon />, true, false)}
 					{button("insert.field", <BracesIcon />, true, false)}
 					<FormControlMenu {...props} />

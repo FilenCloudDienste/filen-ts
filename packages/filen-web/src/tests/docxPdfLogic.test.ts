@@ -37,6 +37,28 @@ describe("Download as PDF", () => {
 		expect(pdfReportKey({ missing: [], refused: [["untranslated", 0]] })).toBeNull()
 	})
 
+	it("tells about shape effects left out after pictures, before unshaped text", () => {
+		expect(pdfReportKey({ missing: [], refused: [["effects", 2]] })).toBe("previewDocxPdfEffectsLeftOut")
+		expect(
+			pdfReportKey({
+				missing: [],
+				refused: [
+					["effects", 1],
+					["shaping", 1]
+				]
+			})
+		).toBe("previewDocxPdfEffectsLeftOut")
+		expect(
+			pdfReportKey({
+				missing: [],
+				refused: [
+					["effects", 1],
+					["image", 1]
+				]
+			})
+		).toBe("previewDocxPdfSimplified")
+	})
+
 	it("tells about text drawn without its font's shaping", () => {
 		expect(pdfReportKey({ missing: [], refused: [["shaping", 1]] })).toBe("previewDocxPdfUnshaped")
 		expect(

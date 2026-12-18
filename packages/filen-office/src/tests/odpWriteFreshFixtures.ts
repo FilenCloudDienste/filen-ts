@@ -3,7 +3,8 @@ import { openPptx } from "../core/pptx/package"
 import { pptxServices } from "../core/convert/presentation/pptxServices"
 import { writeFreshOdp, type FreshReport } from "../core/odp/write/fresh"
 import type { Refused } from "../core/presentation/model"
-import { AVERAGE_MEASURER, relayoutDiagram } from "../dom/presentation/engine/smartart"
+import { relayoutDiagram } from "../dom/presentation/engine/smartart"
+import { AVERAGE_MEASURER } from "../core/smartart/relayout"
 
 // A pptx deck converted by the fresh ODP writer, with the services a pptx source gives it (its themes, its shapes'
 // DrawingML groups read as the model's types, its pictures' bytes).

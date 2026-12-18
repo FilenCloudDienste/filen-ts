@@ -7,6 +7,8 @@ import { casesText, paragraphCss, runCss, type CssFaces } from "../../../core/do
 import { cellTables, tableLook, type LaidTable } from "../../../core/docx/reflow/tables"
 import { ReviewKind, reviewIndexKept } from "../../../core/docx/review/index"
 import { SECTION_SHIFT, sectionBreakFlags } from "../../../core/docx/layout/output"
+import { halfPoints } from "../../../core/docx/layout/units"
+import type { PictureBullet } from "../../../core/docx/numbering/index"
 import { bodySections, endsSection, sectionNode } from "../../../core/docx/stories/sections"
 import type { DocxEditorMark } from "../edit/surface"
 import { gapRowCount, type StoryStarts } from "../edit/window"
@@ -455,6 +457,13 @@ export interface StoryDecorations {
 	readonly shownTables?: ReadonlyMap<number, Node>
 	// Word's formatting marks shown (Show/Hide ¶), with the words breaks are labelled with; undefined: hidden.
 	readonly formattingMarks?: DocxMarkLabels | undefined
+	// A list marker's picture `width` x `height` px, drawn in its place; without it the marker's text shows.
+	readonly pictureBullet?: (bullet: PictureBullet, width: number, height: number) => PictureBulletWidget
+}
+
+export interface PictureBulletWidget {
+	readonly toDOM: () => HTMLElement
+	readonly destroy: (dom: globalThis.Node) => void
 }
 
 function spaceMark(text: string): () => HTMLElement {
@@ -661,12 +670,33 @@ export function storyDecorations(input: StoryDecorations): DecorationSet {
 			from,
 			to,
 			positionOf,
-			(pos, text, paragraph) => {
+			(pos, text, paragraph, _suffix, _value, picture) => {
 				if (!held(pos)) return
 
 				const run = session.context.resolver.listMarker(session.formats.paragraph(paragraph))
-				const shown = markerText(session, paragraph, text)
 				const css = run === undefined ? "" : runCss(run, faces)
+
+				// A picture bullet as tall as the marker's font size, as the pages draw it.
+				if (picture !== undefined && input.pictureBullet !== undefined) {
+					const height = halfPoints(run?.size ?? 22)
+					const width = height * picture.aspect
+					const widget = input.pictureBullet(picture, width, height)
+
+					decorations.push(
+						Decoration.widget(pos, widget.toDOM, {
+							side: -1,
+							// w:numPicBulletId is renumbered as lists come and go: the picture's relationship tells pictures apart.
+							key: `p${String(picture.id)}\u0000${picture.relationshipId ?? ""}\u0000${String(width)}\u0000${String(height)}\u0000${css}`,
+							marks: [],
+							ignoreSelection: true,
+							destroy: widget.destroy
+						})
+					)
+
+					return
+				}
+
+				const shown = markerText(session, paragraph, text)
 
 				decorations.push(
 					Decoration.widget(pos, markerElement(shown, css, run !== undefined && casesText(run)), {

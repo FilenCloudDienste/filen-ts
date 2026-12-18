@@ -17,6 +17,7 @@ import { installTableLookups, installWildcardMatch, LookupFunctions } from "./lo
 import { MathFunctions } from "./math"
 import { MatrixFunctions } from "./matrix"
 import { MiscFunctions } from "./misc"
+import { PivotDataFunctions } from "./pivotData"
 import { installNamedReferenceArguments, installSheetPositions, ReferenceFunctions } from "./reference"
 import { SpillFunctions } from "./spill"
 import { RegexFunctions } from "./regex"
@@ -53,6 +54,7 @@ const PLUGINS: readonly FunctionPluginDefinition[] = [
 	Text2Functions,
 	ConvertFunctions,
 	MiscFunctions,
+	PivotDataFunctions,
 	RegexFunctions,
 	MathFunctions
 ]

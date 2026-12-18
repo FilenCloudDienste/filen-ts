@@ -1,7 +1,16 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { Transaction } from "prosemirror-state"
 import { DEFAULT_EDIT_STRINGS, type DocxEditContext } from "../edit/context"
-import { NO_MARKERS, NO_SOURCE, docxSchema, markerNodeAttrs, survivorsOf, type MarkerList, type SpacingAttrs } from "../edit/schema"
+import {
+	NO_MARKERS,
+	NO_SOURCE,
+	docxSchema,
+	markerNodeAttrs,
+	paragraphAttrsOf,
+	survivorsOf,
+	type MarkerList,
+	type SpacingAttrs
+} from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import { FieldCharType, Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
@@ -715,7 +724,12 @@ function tocStyle(context: DocxEditContext, level: number, figures: boolean): st
 	const base = figures ? "TableofFigures" : `TOC${String(level)}`
 	let id = base
 
-	for (let n = 1; context.styles.byId(id) !== undefined || context.newStyles.has(id); n++) id = `${base}${String(n)}`
+	for (
+		let n = 1;
+		context.styles.byId(id) !== undefined || context.newStyles.has(id) || context.createdStyleIds.has(id.toLowerCase());
+		n++
+	)
+		id = `${base}${String(n)}`
 
 	context.newStyles.set(id, name)
 
@@ -748,9 +762,6 @@ function textWidth(session: DocxEditorSession, host: FieldHost, pos: number): nu
 
 	return Math.max(720, Math.round((width - props.columns.space * (columns - 1)) / columns))
 }
-
-// Paragraph tab stops are written once the schema has them (see the proposed `tabs` attribute).
-const SUPPORTS_TABS = "tabs" in (nodes.paragraph.spec.attrs ?? {})
 
 export interface TocBuildInput {
 	readonly session: DocxEditorSession
@@ -903,21 +914,12 @@ function entryParagraph(
 		const row = part.aux[template] ?? -1
 		const props: ParagraphProps = context.store.paragraph(part.document, part.paragraphs.pPr[row] ?? -1)
 
-		Object.assign(attrs, {
-			src: template,
-			styleId: props.styleId ?? null,
-			numId: props.numbering?.numId ?? null,
-			ilvl: props.numbering?.ilvl ?? null,
-			align: props.alignment ?? null,
-			indent: props.indent ?? null,
-			spacing: props.spacing ?? null,
-			borders: props.borders ?? null
-		})
+		Object.assign(attrs, { src: template, ...paragraphAttrsOf(props) })
 	} else if (styleId === null) {
 		Object.assign(attrs, figures ? { spacing: FIGURES_SPACING } : { spacing: TOC_SPACING, indent: tocIndent(level) })
 	}
 
-	if (tab && template === undefined && SUPPORTS_TABS) {
+	if (tab && template === undefined) {
 		const tabs = session.formats.styleParagraph(styleId).props.tabs
 
 		if (!tabs.some(stop => stop.alignment === "end"))

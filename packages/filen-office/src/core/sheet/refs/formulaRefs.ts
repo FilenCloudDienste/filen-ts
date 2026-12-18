@@ -1103,6 +1103,124 @@ export function renameSheetInFormula(formula: string, from: string, to: string):
 	})
 }
 
+// A defined name renamed, as a formula on sheet `own` (null: one of no sheet, such as a workbook name's) refers to
+// it: `scope` is the sheet a local name belongs to (null: a workbook name). A name without a sheet resolves to
+// `own`'s local name first, then to the workbook's; "Sheet!Name" to that sheet's.
+export interface NameRename {
+	readonly from: string
+	readonly to: string
+	readonly scope: string | null
+	// For a workbook name: whether a sheet holds a local name of the same name, which hides it there.
+	readonly hidden: (sheet: string) => boolean
+}
+
+// A word qualified by a reference into another workbook ([1]Sheet!Name, [1]!Name): never this workbook's name.
+const EXTERNAL_QUALIFIER = "\u0000"
+
+// The formula with every reference to the renamed name written with its new name, a call of it too (a name holding a
+// LAMBDA); the same string when none. Strings, quoted sheet names, structured references, errors, worksheet function
+// calls, table names and names of other workbooks are left as they are.
+export function renameNameInFormula(formula: string, own: string | null, rename: NameRename): string {
+	const upper = rename.from.toUpperCase()
+
+	if (!formula.toUpperCase().includes(upper)) return formula
+
+	// A call of the name ("MyFn(2)") is one of it when no worksheet function has its name: a name holding a LAMBDA.
+	const called = sheetFunction(upper) === undefined
+	const matches = (qualifier: string | null): boolean => {
+		if (qualifier === EXTERNAL_QUALIFIER) return false
+
+		const sheet = qualifier ?? own
+
+		if (rename.scope !== null) return sheet !== null && sameSheet(sheet, rename.scope)
+
+		return sheet === null || !rename.hidden(sheet)
+	}
+
+	let out = ""
+	let pending = 0
+	let index = 0
+	// The sheet named before the "!" just passed (EXTERNAL_QUALIFIER for another workbook's), null for none.
+	let qualifier: string | null = null
+	// A bracketed workbook index just passed: what follows up to "!" is another workbook's.
+	let external = false
+
+	while (index < formula.length) {
+		const code = formula.charCodeAt(index)
+
+		if (code === QUOTE) {
+			index = skipQuoted(formula, index, code)
+			qualifier = null
+			external = false
+		} else if (code === APOSTROPHE) {
+			const end = skipQuoted(formula, index, code)
+
+			if (formula.charCodeAt(end) === 33) {
+				const sheet = formula.slice(index + 1, end - 1).replaceAll("''", "'")
+
+				qualifier = sheet.startsWith("[") ? EXTERNAL_QUALIFIER : sheet
+				external = false
+				index = end + 1
+
+				continue
+			}
+
+			index = end
+			qualifier = null
+		} else if (code === BRACKET_OPEN) {
+			const end = skipBracket(formula, index)
+			const next = formula.charCodeAt(end)
+
+			external = next === 33 || isWordChar(next)
+			qualifier = null
+			index = end
+		} else if (code === HASH) {
+			index = skipError(formula, index)
+			qualifier = null
+			external = false
+		} else if (code === 33) {
+			// "[1]!Name": a name of another workbook.
+			qualifier = external ? EXTERNAL_QUALIFIER : null
+			external = false
+			index++
+
+			continue
+		} else if (isWordChar(code)) {
+			const end = readWord(formula, index)
+			const next = formula.charCodeAt(end)
+
+			if (next === 33) {
+				qualifier = external ? EXTERNAL_QUALIFIER : formula.slice(index, end)
+				external = false
+				index = end + 1
+
+				continue
+			}
+
+			if (
+				next !== BRACKET_OPEN &&
+				!external &&
+				formula.slice(index, end).toUpperCase() === upper &&
+				(next !== 40 || called) &&
+				matches(qualifier)
+			) {
+				out += `${formula.slice(pending, index)}${rename.to}`
+				pending = end
+			}
+
+			qualifier = null
+			external = false
+			index = end
+		} else {
+			qualifier = null
+			external = false
+			index++
+		}
+	}
+
+	return pending === 0 ? formula : `${out}${formula.slice(pending)}`
+}
+
 // What a file stores before a function's name (Excel reads the bare name of a newer function as unknown,
 // #NAME?), as the function catalogue gives it. _xlfn.SINGLE is how a file stores the implicit intersection
 // operator (@), which the catalogue does not list.
@@ -2152,7 +2270,10 @@ export const MAX_ARRAY_CELLS = 200_000
 export const MAX_RANGE_CELLS = 2_097_152
 
 // Whether the formula calls an array-returning function over more cells than MAX_ARRAY_CELLS, going by
-// its literal sizes (SEQUENCE(1000,1000)) and the largest range it names.
+// its literal sizes (SEQUENCE(1000,1000)) and the largest block it names. A whole column or row counts for nothing
+// here: the engine reads it only to the end of its sheet's cells (formula/wholeRanges.ts), past which a function
+// over its empty rest gives Excel's result or none, and an array function refuses one read past MAX_ARRAY_CELLS
+// when it calculates (functions/blankTails.ts).
 function arrayTooLarge(formula: string): boolean {
 	if (!BUILDS_ARRAY.test(formula)) {
 		return false
@@ -2170,10 +2291,10 @@ function arrayTooLarge(formula: string): boolean {
 		if (typeof part === "string" || part.ref.area === null) return false
 
 		const area = part.ref.area
-		const rows = area.kind === "cols" ? MAX_ROWS : Math.abs(area.endRow - area.startRow) + 1
-		const cols = area.kind === "rows" ? MAX_COLUMNS : Math.abs(area.endCol - area.startCol) + 1
 
-		return rows * cols > MAX_ARRAY_CELLS
+		if (area.kind !== "cell") return false
+
+		return (Math.abs(area.endRow - area.startRow) + 1) * (Math.abs(area.endCol - area.startCol) + 1) > MAX_ARRAY_CELLS
 	})
 }
 

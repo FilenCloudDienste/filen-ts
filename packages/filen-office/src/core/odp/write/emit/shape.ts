@@ -3,7 +3,10 @@ import type { EmitPiece, EmitRequest, EmitResult } from "../../../pptx/write/typ
 import {
 	refused,
 	type Action,
+	type FillProps,
 	type Geometry,
+	type LineEnd,
+	type LineProps,
 	type PlaceholderType,
 	type Refused,
 	type ShapeNode,
@@ -14,7 +17,9 @@ import { NodeKind, decodeUtf8, encodeUtf8, escapeAttribute, escapeText } from ".
 import { inScope, rootScope } from "../../../anim/prune"
 import type { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
-import { odpTargetId, odpTargetIds } from "../../../anim/odf"
+import { odpTargetId } from "../../../anim/odf"
+import { connectorRoute, connectorType, isStraightConnector, odpNamedShapes, type ConnectorRoute } from "./connector"
+import { boxPoint, odfGlueAt, shownShapes, siteAt, type ShownShape } from "../../../presentation/connectors"
 import {
 	OdpStyles,
 	WRITTEN_NAMESPACES,
@@ -36,7 +41,7 @@ import { transformMatrix, xfrmOf } from "../../read/shapes"
 import { resourceFillChanges, resourceLineChanges } from "../resources"
 import { BOXED, LENGTHS, LINES, changedLengths, emuOf } from "./box"
 import { textScaleOf } from "../../../presentation/edit/apply/design"
-import { keptTextNames, odpKeptTextMarkup, odpScaledTextChanges, type KeptTextNames } from "./design"
+import { keptTextNames, odpKeptTextMarkup, odpResourceFill, odpResourceLine, odpScaledTextChanges, type KeptTextNames } from "./design"
 import { isRefused } from "../../../presentation/refusal"
 
 // A shape as ODF drawing markup (ODF 1.3 Part 3 §10.3 draw:frame, §10.6 draw:custom-shape, §10.4 shapes, §10.3.14
@@ -173,6 +178,19 @@ export function canonicalBox(shape: ShapeNode, box: Xfrm): Xfrm {
 
 const SYMMETRIC: ReadonlySet<string> = new Set(["rect", "roundRect", "ellipse"])
 
+// The route of a straight connector (svg:d, svg:viewBox in 1/100 mm) between ends in EMU.
+function straightRoute(x1: number, y1: number, x2: number, y2: number): { readonly d: string; readonly viewBox: string } {
+	const at = (emu: number): string => String(Math.round(emu / 360))
+
+	return {
+		d: `M${at(x1)} ${at(y1)} L${at(x2)} ${at(y2)}`,
+		viewBox: `0 0 ${String(Math.max(1, Math.round(Math.abs(x2 - x1) / 360)))} ${String(Math.max(1, Math.round(Math.abs(y2 - y1) / 360)))}`
+	}
+}
+
+// A rectangle's connection sites (top, left, bottom, right) as ODF's glue points (top, right, bottom, left).
+const RECT_GLUE: readonly number[] = [0, 3, 2, 1]
+
 // A picture's horizontal flip (canonicalBox turns a vertical one into it) as its graphic style's style:mirror (ODF 1.3
 // Part 3 §20.355); undefined for none.
 export function pictureMirror(box: Xfrm): string | undefined {
@@ -211,6 +229,8 @@ export interface Aspects {
 	readonly name?: boolean
 	readonly hidden?: boolean
 	readonly actions?: boolean
+	// A connector's glued ends.
+	readonly connection?: boolean
 	// The frame's content (a table's cells): its family writes the element.
 	readonly frame?: boolean
 	// The shape as the source holds it (what a line's ends and dashes were).
@@ -228,7 +248,8 @@ const ALL: Aspects = {
 	alt: true,
 	name: true,
 	hidden: true,
-	actions: true
+	actions: true,
+	connection: true
 }
 
 function aspectsOfDirt(request: EmitRequest): Aspects {
@@ -332,8 +353,10 @@ export class OdpShapeWriter {
 	// Each shape's aspects that differ from its source (undefined: none).
 	private readonly aspectsOf: (shape: ShapeNode) => Aspects | undefined
 	private readonly idPrefix: string
-	// The shapes the slide's timing animates (walked once a writer).
+	// The shapes the slide's timing animates and its connectors are glued to (walked once a writer).
 	private targets: ReadonlySet<number> | undefined = undefined
+	// The slide's shapes by id with their boxes on the slide (walked once a writer, for glued connector ends).
+	private shown: ReadonlyMap<number, ShownShape> | undefined = undefined
 	// The scaled copies of kept shapes' text styles this writer made (odpKeptTextMarkup).
 	private readonly keptNames: KeptTextNames = keptTextNames()
 
@@ -527,13 +550,39 @@ export class OdpShapeWriter {
 		if (target !== undefined && !ids.has("xml:id") && !ids.has("draw:id"))
 			changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
 
-		if (aspects.xfrm === true && name !== "draw:g") {
+		// A connector's outline is its route, written with its ends.
+		const route = aspects.geometry === true && LINES.has(name)
+
+		if ((aspects.xfrm === true || route) && name !== "draw:g") {
 			const box = this.boxChanges(shape, name, m, fragment.attributes(node), aspects.pristine?.xfrm)
 
 			if (isRefused(box)) return box
 
 			appendAll(changes, this.lengthSpellings(shape, changedLengths(box, fragment.attributes(node)), fragment.attributes(node)))
 		}
+
+		// A connector's glued ends that changed; a line glued to a shape becomes a connector (draw:line has no ends to glue).
+		let renamed: string | undefined
+
+		if (aspects.connection === true && LINES.has(name)) {
+			const glue = this.glueChanges(shape, m, aspects.pristine)
+
+			appendAll(changes, glue)
+
+			if (name === "draw:line" && glue.some(change => change.value !== null))
+				renamed = document.name(node).replace(/line$/u, "connector")
+		}
+
+		// A line given a route becomes a connector too; a connector's kind follows its outline.
+		if (name === "draw:line" && route && !isStraightConnector(shape)) renamed = document.name(node).replace(/line$/u, "connector")
+		// (LibreOffice's "lines", straight segments in steps, is an elbow's kind too.)
+		const kind = fragment.attributes(node).get("draw:type") ?? "standard"
+
+		if (
+			renamed !== undefined ||
+			(route && name === "draw:connector" && (kind === "lines" ? "standard" : kind) !== connectorType(shape))
+		)
+			changes.push({ name: "draw:type", value: connectorType(shape) })
 
 		// The box the element holds: the shape's own placed by the groups it moved with (a mirrored group mirrors it).
 		const box = shape.xfrm === undefined ? undefined : placed(shape.xfrm, m)
@@ -571,7 +620,7 @@ export class OdpShapeWriter {
 		if (isRefused(style)) return style
 		if (style !== undefined) changes.push(style)
 
-		const outline = aspects.geometry === true ? "rewrite" : this.boxOutline(shape, node, name, aspects, box)
+		const outline = aspects.geometry === true && !route ? "rewrite" : this.boxOutline(shape, node, name, aspects, box)
 		let mirrors: AttributeChange[] | undefined
 
 		if (outline === "rewrite") {
@@ -628,8 +677,8 @@ export class OdpShapeWriter {
 		if (isRefused(children)) return children
 
 		// An element the source closes on its own start tag, still empty, is written so again.
-		if (children.length === 0 && document.isSelfClosing(node)) pieces.push(this.startTag(node, changes, true))
-		else pieces.push(this.startTag(node, changes, false), ...children, `</${document.name(node)}>`)
+		if (children.length === 0 && document.isSelfClosing(node)) pieces.push(this.startTag(node, changes, true, renamed))
+		else pieces.push(this.startTag(node, changes, false, renamed), ...children, `</${renamed ?? document.name(node)}>`)
 
 		if (wrapped && wrapper !== null) pieces.push(`</${document.name(outer)}>`)
 
@@ -639,7 +688,7 @@ export class OdpShapeWriter {
 	// The element's start tag with attribute changes (and the namespace declarations new attributes need). Changes are
 	// matched to the element's attributes by expanded name, so an attribute the file spells under another prefix is
 	// changed in place, never written a second time.
-	private startTag(node: number, changes: readonly AttributeChange[], selfClose: boolean): string {
+	private startTag(node: number, changes: readonly AttributeChange[], selfClose: boolean, renamed?: string): string {
 		const fragment = this.fragment as Fragment
 		const document = fragment.document
 		const namespaces = fragment.namespaces
@@ -676,7 +725,7 @@ export class OdpShapeWriter {
 
 			return prefix === "xml" ? name : canonicalName(namespaces.uri(node, prefix), name.slice(colon + 1))
 		})
-		let out = `<${document.name(node)}`
+		let out = `<${renamed ?? document.name(node)}`
 		// A box attribute the element lacks goes where LibreOffice writes it, before the first of the box's later ones the
 		// element has (svg:x and svg:y back before svg:width, as they were before a turn took them out).
 		const present = new Set(canonicals)
@@ -908,17 +957,29 @@ export class OdpShapeWriter {
 		if (xfrm === undefined) return []
 
 		if (LINES.has(name)) {
-			if (attributes.has("svg:d")) return refused("unsupported", "a routed connector moved")
+			// A routed connector's route goes with it: its outline drawn in the box it has now (a straight one the segment
+			// between its ends), its ends where the route starts and ends. A measure line has none.
+			const routed = attributes.has("svg:d") || !isStraightConnector(shape)
 
-			const [x1, y1, x2, y2] = lineEnds(xfrm, m)
+			if (routed && name === "draw:measure") return refused("unsupported", "a routed measure line")
 
-			return [
+			const drawn = routed ? connectorRoute(shape, xfrm, m) : undefined
+			const [x1, y1, x2, y2] = drawn?.ends ?? lineEnds(xfrm, m)
+			const out: AttributeChange[] = [
 				{ name: "svg:x1", value: cm(x1) },
 				{ name: "svg:y1", value: cm(y1) },
 				{ name: "svg:x2", value: cm(x2) },
 				{ name: "svg:y2", value: cm(y2) },
 				{ name: "draw:transform", value: null }
 			]
+
+			if (routed) {
+				const route = drawn ?? straightRoute(x1, y1, x2, y2)
+
+				out.push({ name: "svg:viewBox", value: route.viewBox }, { name: "svg:d", value: route.d })
+			}
+
+			return out
 		}
 
 		if (!BOXED.has(name)) return refused("unsupported", `the box of ${name}`)
@@ -1018,7 +1079,7 @@ export class OdpShapeWriter {
 				group === "fill"
 					? this.fillAgain(shape, node, aspects, changes)
 					: group === "ln"
-						? lineChanges(changes, props.ln, aspects.pristine?.props?.ln)
+						? this.lineAgain(changes, props.ln, aspects.pristine?.props?.ln)
 						: group === "effects"
 							? effectChanges(changes, props.effects)
 							: bodyChanges(changes, props.bodyPr ?? {}, frame)
@@ -1110,9 +1171,83 @@ export class OdpShapeWriter {
 		const held = values?.get(key)
 		const kept = held === undefined ? undefined : (JSON.parse(held) as { fill: unknown; attributes: [string, string | null][] })
 
-		if (kept === undefined || JSON.stringify(kept.fill) !== JSON.stringify(fill ?? null)) return fillChanges(changes, fill)
+		if (kept === undefined || JSON.stringify(kept.fill) !== JSON.stringify(fill ?? null)) return this.fillChanges(changes, fill)
 
 		for (const [name, value] of kept.attributes) setProperty(changes, "graphic", name, value)
+
+		return undefined
+	}
+
+	// A shape's fill: solid and none the style's own; a gradient, pattern or picture a drawing resource (the new
+	// package's styles, or the source's styles.xml).
+	private fillChanges(changes: StyleChanges, fill: FillProps | "none" | undefined): Refused | undefined {
+		if (fill === undefined || fill === "none" || fill.kind === "solid" || fill.kind === "group") return fillChanges(changes, fill)
+
+		const resources = this.styles.resources
+
+		if (resources !== undefined && resourceFillChanges(changes, fill, resources)) return undefined
+
+		return odpResourceFill(changes, fill, this.context, "graphic")
+	}
+
+	// A shape's line over `kept` (what its style holds now): its width, colour, caps and joins the style's own; a new
+	// dash or new ends drawing resources, ends taken off by taking their properties out. A dash or ends as they were stay
+	// as the style writes them.
+	private lineAgain(
+		changes: StyleChanges,
+		line: LineProps | "none" | undefined,
+		kept: LineProps | "none" | undefined
+	): Refused | undefined {
+		if (line === undefined || line === "none") return lineChanges(changes, line, kept)
+
+		const before = kept === "none" ? undefined : kept
+		const same = (a: unknown, b: unknown): boolean =>
+			JSON.stringify(a instanceof Float64Array ? [...a] : a) === JSON.stringify(b instanceof Float64Array ? [...b] : b)
+		const preset = line.dash !== undefined && line.dash !== "solid"
+		// The model holds a dash and end sizes relative to the width, ODF may hold them as lengths: a new width writes
+		// them again.
+		const resized = line.w !== undefined && before?.w !== undefined && line.w !== before.w
+		const ended = (end: LineEnd | undefined): boolean => end !== undefined && end.type !== "none"
+		const dashKept =
+			!preset && !(resized && line.custDash !== undefined) && line.dash === before?.dash && same(line.custDash, before?.custDash)
+		const endsKept =
+			!(resized && (ended(line.head) || ended(line.tail))) && same(line.head, before?.head) && same(line.tail, before?.tail)
+
+		if (dashKept && endsKept) return lineChanges(changes, line, kept)
+
+		const { dash, custDash, head, tail, ...plain } = line
+		const { dash: _dash, custDash: _custDash, head: _head, tail: _tail, ...keptPlain } = before ?? {}
+		const failed = lineChanges(
+			changes,
+			dashKept && custDash !== undefined ? { ...plain, custDash } : plain,
+			before === undefined ? kept : dashKept && custDash !== undefined ? { ...keptPlain, custDash } : keptPlain
+		)
+
+		if (failed !== undefined) return failed
+
+		const dashed = !dashKept && (preset || custDash !== undefined)
+
+		if (!dashKept && !dashed) setProperty(changes, "graphic", "draw:stroke-dash", null)
+
+		if (!endsKept)
+			for (const [end, side] of [
+				[head, "start"],
+				[tail, "end"]
+			] as const)
+				if (end === undefined || end.type === "none")
+					for (const name of [`draw:marker-${side}`, `draw:marker-${side}-width`, `draw:marker-${side}-center`])
+						setProperty(changes, "graphic", name, null)
+
+		const resource: LineProps = {
+			...(plain.w === undefined ? {} : { w: plain.w }),
+			...(dashed ? { ...(dash === undefined ? {} : { dash }), ...(custDash === undefined ? {} : { custDash }) } : {}),
+			...(endsKept ? {} : { ...(head === undefined ? {} : { head }), ...(tail === undefined ? {} : { tail }) })
+		}
+		const resources = this.styles.resources
+
+		if (resources === undefined) return odpResourceLine(changes, resource, this.context)
+
+		resourceLineChanges(changes, resource, resources)
 
 		return undefined
 	}
@@ -1375,17 +1510,34 @@ export class OdpShapeWriter {
 				return `<draw:g${common}>${alt}${listeners}${members}</draw:g>`
 			}
 			case "cxnSp": {
-				const geometry = shape.props?.geometry
+				if (shape.xfrm === undefined) return refused("unsupported", "a connector without a box")
 
-				if (shape.xfrm === undefined || (geometry !== undefined && (geometry.kind !== "preset" || geometry.preset !== "line")))
-					return refused("unsupported", "a connector other than a straight line")
+				const straight = isStraightConnector(shape)
+				const route = straight ? undefined : connectorRoute(shape, shape.xfrm, m)
 
-				const [x1, y1, x2, y2] = lineEnds(shape.xfrm, m)
+				if (!straight && route === undefined) return refused("unsupported", "a connector whose route has no outline")
+
+				const [x1, y1, x2, y2] = route?.ends ?? lineEnds(shape.xfrm, m)
 				const style = this.newStyle(shape)
 
 				if (isRefused(style)) return style
 
-				return `<draw:line${common}${style} svg:x1="${cm(x1)}" svg:y1="${cm(y1)}" svg:x2="${cm(x2)}" svg:y2="${cm(y2)}">${alt}${listeners}<text:p/></draw:line>`
+				const ends = `svg:x1="${cm(x1)}" svg:y1="${cm(y1)}" svg:x2="${cm(x2)}" svg:y2="${cm(y2)}"`
+				let glue = ""
+
+				for (const which of ["start", "end"] as const) {
+					const end = this.glueEnd(shape, which, m, route)
+
+					if (end !== undefined)
+						glue += ` draw:${which}-shape="${escapeAttribute(end.ref)}" draw:${which}-glue-point="${String(end.point)}"`
+				}
+
+				// A straight connector glued to nothing is a line (draw:line).
+				if (straight && glue === "") return `<draw:line${common}${style} ${ends}>${alt}${listeners}<text:p/></draw:line>`
+
+				const path = route === undefined ? "" : ` svg:viewBox="${route.viewBox}" svg:d="${route.d}"`
+
+				return `<draw:connector${common}${style} draw:type="${connectorType(shape)}"${glue} ${ends}${path}>${alt}${listeners}<text:p/></draw:connector>`
 			}
 			case "sp":
 				return this.newSp(shape, m, common, alt, listeners)
@@ -1479,8 +1631,80 @@ export class OdpShapeWriter {
 
 	// The id a new element the slide's timing animates is named by: the one the save gave it (OdpEmitContext.targetIds,
 	// unique in the document), else its target id (core/anim/odf.ts odpTargetId).
+	// A connector's end glued to a shape of the slide: the id the shape is written with, and the ODF glue point its
+	// connection site is at (a shape whose box is not known: the one a rectangle's site of that index is at; a site
+	// past the shape's, where the end is). ODF gives every shape only the middles of its sides: an end on another site
+	// is written unglued (and counted approximated), as Impress would move a glued end to the glue point it names.
+	private glueEnd(
+		shape: ShapeNode,
+		which: "start" | "end",
+		m: Affine,
+		route?: ConnectorRoute
+	): { readonly ref: string; readonly point: number } | undefined {
+		const glued = shape.connection?.[which]
+
+		if (glued === undefined || shape.xfrm === undefined) return undefined
+
+		this.shown ??= shownShapes(this.slide.shapes)
+
+		const found = this.shown.get(glued.id)
+		const target = found?.shape
+
+		if (target === undefined || target === shape) return undefined
+
+		const ref = this.targetIdOf(target)
+
+		if (ref === undefined) return undefined
+
+		const box = found?.box ?? this.inheritedBox(target)
+		let point: number | undefined
+
+		if (box === undefined) point = RECT_GLUE[glued.idx]
+		else {
+			const [x1, y1, x2, y2] =
+				route?.ends ??
+				(isStraightConnector(shape) ? undefined : connectorRoute(shape, shape.xfrm, m)?.ends) ??
+				lineEnds(shape.xfrm, m)
+			const outline = target.props?.geometry === undefined ? this.context.outline?.(target) : undefined
+			const sited = outline === undefined ? target : { ...target, props: { ...target.props, geometry: outline } }
+			const site = siteAt(sited, box, glued.idx) ?? (which === "start" ? { x: x1, y: y1 } : { x: x2, y: y2 })
+			const local = boxPoint(box, site)
+
+			point = odfGlueAt(box.cx, box.cy, local.x, local.y)
+		}
+
+		if (point === undefined) {
+			this.context.approximated?.("connector glued to a point other than a side's middle")
+
+			return undefined
+		}
+
+		return { ref, point }
+	}
+
+	// The glue attributes of a connector's ends that differ from `pristine`'s (null: an end no longer glued).
+	private glueChanges(shape: ShapeNode, m: Affine, pristine: ShapeNode | undefined): AttributeChange[] {
+		const out: AttributeChange[] = []
+
+		for (const which of ["start", "end"] as const) {
+			const now = shape.connection?.[which]
+			const was = pristine?.connection?.[which]
+
+			if (now?.id === was?.id && now?.idx === was?.idx) continue
+
+			const end = this.glueEnd(shape, which, m)
+
+			out.push(
+				{ name: `draw:${which}-shape`, value: end?.ref ?? null },
+				{ name: `draw:${which}-glue-point`, value: end === undefined ? null : String(end.point) }
+			)
+		}
+
+		return out
+	}
+
 	private targetIdOf(shape: ShapeNode): string | undefined {
-		this.targets ??= odpTargetIds(this.slide.timing)
+		this.targets ??= odpNamedShapes(this.slide)
 
 		if (!this.targets.has(shape.id)) return undefined
 
@@ -1540,29 +1764,16 @@ export class OdpShapeWriter {
 		const changes = styleChanges()
 		const props = shape.props
 
-		const resources = this.styles.resources
-
 		if (props?.fill !== undefined) {
-			const written = resources !== undefined && props.fill !== "none" && resourceFillChanges(changes, props.fill, resources)
-			const failed = written ? undefined : fillChanges(changes, props.fill)
+			const failed = this.fillChanges(changes, props.fill)
 
 			if (failed !== undefined) return failed
 		}
 
 		if (props?.ln !== undefined) {
-			// Dashes and ends are drawing resources: written as such where the package's styles take new ones.
-			const ln = props.ln
-			const {
-				dash: _dash,
-				custDash: _custDash,
-				head: _head,
-				tail: _tail,
-				...plain
-			} = ln === "none" ? { dash: undefined, custDash: undefined, head: undefined, tail: undefined } : ln
-			const failed = lineChanges(changes, resources === undefined || ln === "none" ? ln : plain, undefined)
+			const failed = this.lineAgain(changes, props.ln, undefined)
 
 			if (failed !== undefined) return failed
-			if (resources !== undefined && ln !== "none") resourceLineChanges(changes, ln, resources)
 		}
 
 		if (props?.effects !== undefined) {

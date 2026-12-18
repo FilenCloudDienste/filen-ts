@@ -4,7 +4,7 @@ import { refused, type Deck, type EdgeFractions, type FillProps, type Refused, t
 import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
 import { cloneModel, findShape } from "../changes"
 import type { InsertedImage, OpOf, PictureAdjust, PictureOp } from "../ops"
-import { applyShape } from "./shape"
+import { applyShape, restoringProps } from "./shape"
 import { isRefused } from "../../refusal"
 
 // The picture ops on the model, in place. A picture's image, crop and adjustments are its typed picture fill
@@ -338,7 +338,7 @@ function odpCropSized(deck: Deck, fill: PictureFill): boolean {
 	return fill.part !== undefined && sourcePictureSize(deck, fill.part) !== undefined
 }
 
-function checkImage(image: InsertedImage): Refused | undefined {
+export function checkImage(image: InsertedImage): Refused | undefined {
 	if (!IMAGE_TYPES.has(image.contentType)) return refused("unsupported", `an image of type ${image.contentType}`)
 	if (image.bytes.length === 0 || !(image.width > 0) || !(image.height > 0)) return refused("malformed", "an empty image")
 	if (image.width * image.height > DEFAULT_PRESENTATION_BUDGETS.decodedPixels || !imageWithinBudget(image.bytes))
@@ -402,12 +402,7 @@ function validAdjust(adjust: PictureAdjust): boolean {
 
 function setFill(found: Found, op: Exclude<PictureOp, { kind: "insert" }>, fill: PictureFill): ApplyResult<typeof op> {
 	const prior = pictureFillOf(found.shape)
-	const back = {
-		family: "shape",
-		kind: "setProps",
-		target: op.target,
-		props: { fill: prior === undefined ? undefined : cloneModel(prior) }
-	} as const
+	const back = restoringProps(op.target, { fill: prior === undefined ? undefined : cloneModel(prior) })
 
 	found.shape.props = { ...found.shape.props, fill }
 	found.node.revision++

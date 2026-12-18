@@ -3,14 +3,19 @@ import { FULL_TURN, childInParent, fittedGroupXfrm, fromParent, holdingGroups, t
 import type { TimeNode } from "../../../anim/model"
 import { holdMarkup, timingTargets, withoutShapes } from "../../../anim/prune"
 import { matchShapes } from "./match"
+import { regluedCopies, validConnection, withGluedEnds, withoutDanglingEnds } from "./connectors"
 import { applyMotionPath, lockedPathOps } from "./motionPath"
 import { classifyHref } from "../../actions"
 import { motionBehaviors } from "../../../anim/motionEdit"
 import { inheritLevels, nearestGroup, resolveShape } from "../../inherit"
+import { themeOf } from "../../theme"
 import {
 	refused,
+	type ColorModel,
 	type Deck,
+	type EffectList,
 	type FillProps,
+	type Geometry,
 	type LineProps,
 	type Refused,
 	type ShapeNode,
@@ -19,6 +24,7 @@ import {
 	type SlideNode,
 	type SlideRef,
 	type SourceRef,
+	type StyleMatrixRef,
 	type Xfrm
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
@@ -26,7 +32,10 @@ import { cloneModel, findShape, sameDigest } from "../changes"
 import { heldBytes, type CarriedRelationship, type DeckOp, type OpOf, type ShapeOp } from "../ops"
 import { xmlCarries } from "../xmlText"
 import { isRefused } from "../../refusal"
-import { namesLostImage, reinstateInsertedImage } from "./picture"
+import { checkImage, namesLostImage, registerInsertedImage, reinstateInsertedImage } from "./picture"
+import { withoutStyles } from "./design"
+import { odpEffectsRefusal } from "../../../odp/write/styles"
+import { odpHeldLine } from "../../../odp/write/resources"
 import { sameBytes } from "../../../docx/write/bytes"
 
 // The shape ops on the model, in place. Inverses follow ops.ts: typed values where the prior state was an edit
@@ -45,6 +54,13 @@ export interface SourceReading extends ApplyContext {
 	movable(shape: ShapeNode): boolean
 	// A pptx shape's own a:ln (its spPr's) as the source holds it, read as the model's type; undefined when it has none.
 	sourceLine?(src: SourceRef): LineProps | undefined | Refused
+	// A pptx shape's own a:effectLst (its spPr's) as the source holds it; undefined when it has none. Refused when it
+	// holds what the model does not read (a list written from the model would drop it).
+	sourceEffects?(src: SourceRef): EffectList | undefined | Refused
+	// The effects of a theme part's effect style `idx` (1-based, a:effectStyleLst), as sourceEffects reads a list.
+	styleEffects?(theme: string, idx: number): EffectList | undefined | Refused
+	// The line of a theme part's line style `idx` (1-based, a:lnStyleLst), as sourceLine reads one.
+	styleLine?(theme: string, idx: number): LineProps | undefined | Refused
 	// Pasted markup and the relationships it names given to `slide` (pptx): each relationship under an id the slide has
 	// free (its own where it is), the markup renamed to match, a part of another deck named in this one. Applied again
 	// (a redo), the op as applied keeps its ids.
@@ -715,7 +731,7 @@ function setProps(
 
 		for (const group of groups) prior[group] = at.shape.props?.[group] === undefined ? undefined : clone(at.shape.props[group])
 
-		back = { ops: [{ family: "shape", kind: "setProps", target: op.target, props: prior as ShapePropsEdit }], bytes: 0 }
+		back = { ops: [restoringProps(op.target, prior as ShapePropsEdit)], bytes: 0 }
 	} else {
 		back = replaceInverse(node.ref, at, context)
 	}
@@ -739,7 +755,8 @@ function setProps(
 	return { kind: "applied", inverse: back, op }
 }
 
-const BLACK: FillProps = { kind: "solid", color: { kind: "srgb", rgb: "000000" } }
+const BLACK_COLOR: ColorModel = { kind: "srgb", rgb: "000000" }
+const BLACK: FillProps = { kind: "solid", color: BLACK_COLOR }
 
 // The line as drawn now with the op's fields replaced, set as one setProps: the nearest level's line (an edit's value,
 // else its pptx source a:ln, stopping at a level with its own p:style, which then gives the rest). A line turned on
@@ -767,13 +784,264 @@ function patchLine(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "pat
 
 	if (current !== undefined && isRefused(current)) return current
 
-	const line: LineProps = { ...(current === undefined || current === "none" ? {} : current), ...op.line }
+	const base: LineProps = current === undefined || current === "none" ? {} : current
+	// A preset dash and a custom one are one choice (CT_LineProperties): either given replaces both.
+	const { dash: _dash, custDash: _custDash, ...undashed } = base
+	const line: LineProps = { ...(op.line.dash !== undefined || op.line.custDash !== undefined ? undashed : base), ...op.line }
 	const off =
 		current === "none" || current?.fill === "none" || (current === undefined && !levels.some(level => level.shape.style !== undefined))
-	const ln = op.line.fill === undefined && off ? { ...line, fill: BLACK } : line
+	const filled = op.line.fill === undefined && off ? { ...line, fill: BLACK } : line
+	const drawn = op.alpha === undefined || op.line.fill !== undefined ? filled : alphaLine(deck, node, levels, filled, op.alpha, source)
+
+	if (isRefused(drawn)) return drawn
+
+	// An ODF line as its style holds it (a preset dash as lengths, ends as long as wide).
+	const ln = deck.format === "odp" ? odpHeldLine(drawn) : drawn
 	const result = setProps(node, { family: "shape", kind: "setProps", target: op.target, props: { ln } }, context, deck.format)
 
 	return isRefused(result) ? result : { kind: "applied", inverse: result.inverse, op }
+}
+
+// The shape's effects with those of the op's kinds replaced, set as one setProps: the nearest level's list (an edit's
+// value, else its pptx source a:effectLst), else the theme effect style of the nearest level's own p:style (an
+// a:effectLst written on the shape replaces that style's effects, §20.1.4.2.8), as patchLine resolves a line.
+function patchEffects(
+	deck: Deck,
+	node: SlideNode,
+	op: OpOf<"shape"> & { kind: "patchEffects" },
+	context: ApplyContext
+): ApplyResult<typeof op> {
+	const at = findShape(node.shapes, op.target.id)
+
+	if (at === undefined) return refused("notFound", `shape ${String(op.target.id)}`)
+	if (op.effects.some(effect => !op.kinds.includes(effect.kind)))
+		return refused("malformed", "an effect of a kind the op does not replace")
+
+	const { levels } = inheritLevels(deck, node, at.shape)
+	const source = reading(context)
+	let current: EffectList | Refused | undefined
+
+	for (const level of levels) {
+		const own = level.shape.props?.effects
+		const src = level.shape.src
+
+		if (own !== undefined) current = own
+		else if (src?.format === "pptx" && level.shape.formatReset !== true)
+			current = source?.sourceEffects === undefined ? refused("notImplemented", "a source effect list") : source.sourceEffects(src)
+
+		if (current !== undefined) break
+
+		const style = level.shape.style
+
+		if (style !== undefined) {
+			current = styleEffects(deck, node, style.effect, source)
+
+			break
+		}
+	}
+
+	if (current !== undefined && isRefused(current)) return current
+
+	// CT_EffectList holds each kind once.
+	const kept = (current?.effects ?? []).filter(effect => !op.kinds.includes(effect.kind))
+	const effects: EffectList = { effects: [...kept, ...op.effects.map(effect => cloneModel(effect))] }
+	const held = deck.format === "odp" ? odpEffects(effects) : effects
+
+	if (isRefused(held)) return held
+
+	const result = setProps(node, { family: "shape", kind: "setProps", target: op.target, props: { effects: held } }, context, deck.format)
+
+	return isRefused(result) ? result : { kind: "applied", inverse: result.inverse, op }
+}
+
+// The effects of a theme effect style a p:style a:effectRef names (§20.1.4.2.8), its phClr as the reference's colour.
+function styleEffects(
+	deck: Deck,
+	node: SlideNode,
+	ref: StyleMatrixRef,
+	source: SourceReading | undefined
+): EffectList | Refused | undefined {
+	if (ref.idx <= 0) return undefined
+
+	const theme = themeOf(deck.nodes, node)
+
+	if (theme === undefined) return undefined
+	if (source?.styleEffects === undefined) return refused("notImplemented", "a theme effect style")
+
+	const list = source.styleEffects(theme.part, ref.idx)
+
+	if (list === undefined || isRefused(list)) return list
+
+	return { effects: list.effects.map(effect => ("color" in effect ? { ...effect, color: placed(ref, effect.color) } : effect)) }
+}
+
+// A theme style's colour with its phClr as the style reference's colour (§20.1.4.2).
+function placed(ref: StyleMatrixRef, color: ColorModel): ColorModel {
+	if (color.kind !== "scheme" || color.slot !== "phClr") return color
+
+	const base = ref.color ?? BLACK_COLOR
+	const mods = [...(base.mods ?? []), ...(color.mods ?? [])]
+
+	return { ...base, ...(mods.length === 0 ? {} : { mods }) }
+}
+
+// The fill of a theme line style a p:style a:lnRef names (§20.1.4.2.19), its phClr as the reference's colour.
+function styleLineFill(
+	deck: Deck,
+	node: SlideNode,
+	ref: StyleMatrixRef,
+	source: SourceReading | undefined
+): FillProps | "none" | Refused | undefined {
+	if (ref.idx <= 0) return undefined
+
+	const theme = themeOf(deck.nodes, node)
+
+	if (theme === undefined) return undefined
+	if (source?.styleLine === undefined) return refused("notImplemented", "a theme line style")
+
+	const line = source.styleLine(theme.part, ref.idx)
+
+	if (line === undefined || isRefused(line)) return line
+
+	return line.fill === undefined || line.fill === "none" ? line.fill : mappedFill(line.fill, color => placed(ref, color))
+}
+
+// A fill with each colour mapped; a picture holds none.
+function mappedFill(fill: FillProps, map: (color: ColorModel) => ColorModel): FillProps {
+	switch (fill.kind) {
+		case "solid":
+			return { ...fill, color: map(fill.color) }
+		case "gradient":
+			return { ...fill, stops: fill.stops.map(stop => ({ ...stop, color: map(stop.color) })) }
+		case "pattern":
+			return { ...fill, fg: map(fill.fg), bg: map(fill.bg) }
+		default:
+			return fill
+	}
+}
+
+// A colour with its a:alpha replaced; opaque takes it off.
+function withAlpha(color: ColorModel, alpha: number): ColorModel {
+	const kept = (color.mods ?? []).filter(mod => mod.name !== "alpha")
+	const mods = alpha >= 100_000 ? kept : [...kept, { name: "alpha", value: alpha }]
+	const { mods: _mods, ...bare } = color
+
+	return mods.length === 0 ? bare : { ...bare, mods }
+}
+
+// The line with its colours' alpha replaced: its own fill, else the theme line of the nearest level's p:style. A line
+// that draws no fill stays as it is.
+function alphaLine(
+	deck: Deck,
+	node: SlideNode,
+	levels: readonly { readonly shape: ShapeNode }[],
+	line: LineProps,
+	alpha: number,
+	source: SourceReading | undefined
+): LineProps | Refused {
+	if (!Number.isFinite(alpha)) return refused("malformed", "a line alpha")
+
+	const style = levels.find(level => level.shape.style !== undefined)?.shape.style
+	const fill = line.fill ?? (style === undefined ? undefined : styleLineFill(deck, node, style.ln, source))
+
+	if (fill !== undefined && fill !== "none" && isRefused(fill)) return fill
+	if (fill === undefined || fill === "none") return line
+
+	const value = Math.min(100_000, Math.max(0, Math.round(alpha)))
+
+	return { ...line, fill: mappedFill(fill, color => withAlpha(color, value)) }
+}
+
+// An effect list as an ODF graphic style holds it (§20.299 draw:shadow: one outer shadow, which keeps no alignment
+// and never turns with its shape, as its reader takes it), else refused.
+function odpEffects(effects: EffectList): EffectList | Refused {
+	const unheld = odpEffectsRefusal(effects)
+
+	if (unheld !== undefined) return unheld
+
+	return {
+		...effects,
+		effects: effects.effects.map(effect => (effect.kind === "outerShdw" ? { ...effect, algn: "tl", rotWithShape: false } : effect))
+	}
+}
+
+// The setProps an inverse makes to put property groups back as they were: applied as given, since what the shape
+// held is what its file holds (a fill or line setPropsOf would refuse or rewrite as new). Known by the op object, as
+// replacingDelete.
+const RESTORING = new WeakSet<object>()
+
+export function restoringProps(target: ShapeRef, props: ShapePropsEdit): OpOf<"shape"> & { kind: "setProps" } {
+	const op = { family: "shape", kind: "setProps", target, props } as const
+
+	RESTORING.add(op)
+
+	return op
+}
+
+// A setProps whose picture fill brings its image: the image registered, the fill naming it by its registry id (the
+// op as applied keeps the id, so a redo names the same). In an ODP deck a new fill, line or effect list as an ODF
+// graphic style holds it, else refused: a fill held as a drawing resource needs styles.xml.
+function setPropsOf(
+	deck: Deck,
+	node: SlideNode,
+	op: OpOf<"shape"> & { kind: "setProps" },
+	context: ApplyContext
+): (OpOf<"shape"> & { kind: "setProps" }) | Refused {
+	if (RESTORING.has(op)) return op
+
+	const fill = op.props.fill
+	const picture = fill !== undefined && fill !== "none" && fill.kind === "picture" ? fill : undefined
+	const ln = op.props.ln
+	const effects = op.props.effects
+
+	if (deck.format === "odp") {
+		// An ODF line as its style holds it (a preset dash as lengths, ends as long as wide).
+		if (ln !== undefined && ln !== "none") {
+			const held = odpHeldLine(ln)
+
+			if (!sameDigest(held, ln)) return setPropsOf(deck, node, { ...op, props: { ...op.props, ln: held } }, context)
+		}
+
+		if (effects !== undefined) {
+			const held = odpEffects(effects)
+
+			if (isRefused(held)) return held
+			if (!sameDigest(held, effects)) return setPropsOf(deck, node, { ...op, props: { ...op.props, effects: held } }, context)
+		}
+
+		// A picture's fill is its image, not a drawing resource of its style.
+		const resource =
+			fill !== undefined && fill !== "none" && fill.kind !== "solid" && findShape(node.shapes, op.target.id)?.shape.kind !== "pic"
+
+		if (resource) {
+			// ODF writes a pattern as a bitmap tile (draw:fill-image), which reads back as a picture, not the pattern.
+			if (fill.kind === "pattern") return refused("unsupported", "a pattern fill on an ODF shape")
+
+			const stylesless = withoutStyles(deck, context)
+
+			if (stylesless !== undefined) return stylesless
+			// An ODF gradient turns with its shape (as its reader takes it).
+			if (fill.kind === "gradient" && fill.rotWithShape !== true)
+				return setPropsOf(deck, node, { ...op, props: { ...op.props, fill: { ...fill, rotWithShape: true } } }, context)
+		}
+	}
+
+	if (op.image === undefined) {
+		if (picture !== undefined && picture.part === undefined && picture.inserted === undefined)
+			return refused("malformed", "a picture fill without its image")
+
+		return op
+	}
+
+	if (picture === undefined) return refused("malformed", "an image without a picture fill")
+
+	const checked = checkImage(op.image)
+
+	if (checked !== undefined) return checked
+
+	const { part: _part, ...rest } = picture
+
+	return { ...op, props: { ...op.props, fill: { ...rest, inserted: registerInsertedImage(deck, op.image, picture.inserted) } } }
 }
 
 // setStyle, setAlt and setAction: a typed inverse for a shape an op made, a replacement for one backed by source.
@@ -978,23 +1246,32 @@ function duplicate(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "dup
 		return next
 	}
 	const ids: number[] = []
+	const renamed = new Map<number, number>()
 
 	copies.forEach(({ copy, siblings }, k) => {
 		const wanted = op.ids?.[k]
 
 		copy.id = wanted !== undefined && wanted > 0 && !used.has(wanted) ? wanted : fresh()
+		renamed.set(op.shapes[k] ?? 0, copy.id)
 		used.add(copy.id)
 		ids.push(copy.id)
 
 		if (copy.children !== undefined) {
 			eachShape(copy.children, child => {
+				const was = child.id
+
 				child.id = fresh()
+				renamed.set(was, child.id)
 				used.add(child.id)
 			})
 		}
 
 		siblings.push(copy)
 	})
+	regluedCopies(
+		copies.map(({ copy }) => copy),
+		renamed
+	)
 
 	if (deck.format === "odp") refitGroups(node.shapes, new Set(ids))
 
@@ -1081,17 +1358,24 @@ function paste(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "paste" 
 		return next
 	}
 	const ids: number[] = []
+	// The ids the copies were read with (their markup's, as copied) to the ones they are given.
+	const renamed = new Map<number, number>()
 
 	copies.forEach((copy, k) => {
 		const wanted = op.ids?.[k]
+		const was = copy.id
 
 		copy.id = wanted !== undefined && wanted > 0 && !used.has(wanted) ? wanted : fresh()
+		if (!renamed.has(was)) renamed.set(was, copy.id)
 		used.add(copy.id)
 		ids.push(copy.id)
 
 		if (copy.children !== undefined) {
 			eachShape(copy.children, child => {
+				const before = child.id
+
 				if (child.id <= 0 || used.has(child.id)) child.id = fresh()
+				if (!renamed.has(before)) renamed.set(before, child.id)
 
 				used.add(child.id)
 			})
@@ -1099,6 +1383,7 @@ function paste(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "paste" 
 
 		node.shapes.push(copy)
 	})
+	regluedCopies(copies, renamed)
 
 	if (deck.format === "odp") refitGroups(node.shapes, new Set(ids))
 
@@ -1365,16 +1650,26 @@ function setXfrms(node: SlideNode, op: OpOf<"shape"> & { kind: "setXfrms" }, con
 		shapes.push(shape)
 	}
 
-	const back: { id: number; xfrm: Xfrm | undefined }[] = []
+	const back: { id: number; xfrm: Xfrm | undefined; geometry?: Geometry }[] = []
 
-	op.xfrms.forEach(({ xfrm }, index) => {
+	op.xfrms.forEach(({ xfrm, geometry }, index) => {
 		const shape = shapes[index] as ShapeNode
 		const prior = shape.xfrm
+		// A connector's route is set with its box only in place of a route it has.
+		const held = shape.props?.geometry
+		const route = geometry?.kind === "custom" && shape.kind === "cxnSp" && held?.kind === "custom" ? held : undefined
 
-		back.push({ id: shape.id, xfrm: prior === undefined ? undefined : { ...prior } })
+		back.push({
+			id: shape.id,
+			xfrm: prior === undefined ? undefined : { ...prior },
+			...(route === undefined ? {} : { geometry: route })
+		})
 
 		if (xfrm === undefined) delete shape.xfrm
 		else shape.xfrm = shape.kind === "grpSp" ? withChildSpace(xfrm, prior) : { ...xfrm }
+
+		// A connector's route set with its box (an end dragged, a re-route undone).
+		if (route !== undefined && geometry !== undefined) shape.props = { ...shape.props, geometry }
 	})
 	bump(node)
 
@@ -1510,6 +1805,38 @@ function fitted<O extends ShapeOp>(
 	}
 }
 
+// A move that carries the connectors glued to what it moves along (connectors.ts).
+function glued<O extends ShapeOp>(deck: Deck, node: SlideNode, context: ApplyContext, run: () => ApplyResult<O>): ApplyResult<O> {
+	return withGluedEnds(deck, node, context, (shape, at) => moveLock(shape, at) === undefined, run)
+}
+
+// A connector's glued ends. Ends the slide cannot hold (validConnection) are dropped; the op as applied carries what
+// was set.
+function setConnection(node: SlideNode, op: OpOf<"shape"> & { kind: "setConnection" }): ApplyResult<typeof op> {
+	const at = findShape(node.shapes, op.target.id)
+
+	if (at === undefined) return refused("notFound", `shape ${String(op.target.id)}`)
+	if (at.shape.kind !== "cxnSp") return refused("malformed", "not a connector")
+
+	const locked = contentLock(at.shape)
+
+	if (locked !== undefined) return locked
+
+	const prior = at.shape.connection
+	const next = validConnection(node.shapes, at.shape, op.connection)
+
+	if (next === undefined) delete at.shape.connection
+	else at.shape.connection = next
+
+	bump(node)
+
+	return {
+		kind: "applied",
+		inverse: { ops: [{ family: "shape", kind: "setConnection", target: op.target, connection: prior }], bytes: 0 },
+		op: { ...op, connection: next }
+	}
+}
+
 function applied<O extends ShapeOp>(back: Inverse | Refused, op: O): ApplyResult<O> {
 	return isRefused(back) ? back : { kind: "applied", inverse: back, op }
 }
@@ -1524,30 +1851,52 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 	switch (op.kind) {
 		case "insert":
 			return namesLostImage(deck, op.shape) ? refused("notFound", "an image no longer held") : insert(node, op, context)
-		case "delete":
-			return fitted(deck, node, op.shapes, context, () => remove(node, op, context))
+		case "delete": {
+			const run = (): ApplyResult<ShapeOp> => fitted(deck, node, op.shapes, context, () => remove(node, op, context))
+
+			// An inverse's delete is followed by the insert of the same ids: the ends glued to them stay.
+			return REPLACING.has(op) ? run() : withoutDanglingEnds(node, run)
+		}
 		case "setXfrm":
 			return refitted(
 				deck,
 				node,
 				[op.target.id],
-				fitted(deck, node, [op.target.id], context, () => withLockedPaths(deck, node, () => setXfrm(node, op, context), context))
+				glued(deck, node, context, () =>
+					fitted(deck, node, [op.target.id], context, () =>
+						withLockedPaths(deck, node, () => setXfrm(node, op, context), context)
+					)
+				)
 			)
 		case "setXfrms": {
 			const ids = op.xfrms.map(each => each.id)
 			const move = (): ApplyResult<ShapeOp> => withLockedPaths(deck, node, () => setXfrms(node, op, context), context)
 
-			return refitted(deck, node, ids, op.exact === true ? move() : fitted(deck, node, ids, context, move))
+			return refitted(
+				deck,
+				node,
+				ids,
+				op.exact === true ? move() : glued(deck, node, context, () => fitted(deck, node, ids, context, move))
+			)
 		}
+		case "setConnection":
+			return setConnection(node, op)
 		case "restore":
 			return restore(node, op, context)
-		case "setProps":
+		case "setProps": {
+			const given = setPropsOf(deck, node, op, context)
+
+			if (isRefused(given)) return given
+
 			// A fill or line the page held (a picture fill naming an image the registry let go of) no save could write.
-			return namesLostImage(deck, op.props)
+			return namesLostImage(deck, given.props)
 				? refused("notFound", "an image no longer held")
-				: setProps(node, op, context, deck.format)
+				: setProps(node, given, context, deck.format)
+		}
 		case "patchLine":
 			return patchLine(deck, node, op, context)
+		case "patchEffects":
+			return patchEffects(deck, node, op, context)
 		case "setStyle":
 			return applied(
 				setField(
@@ -1661,9 +2010,9 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 		case "paste":
 			return paste(deck, node, op, context)
 		case "align":
-			return fitted(deck, node, op.shapes, context, () => align(deck, node, op, context))
+			return glued(deck, node, context, () => fitted(deck, node, op.shapes, context, () => align(deck, node, op, context)))
 		case "distribute":
-			return fitted(deck, node, op.shapes, context, () => distribute(deck, node, op, context))
+			return glued(deck, node, context, () => fitted(deck, node, op.shapes, context, () => distribute(deck, node, op, context)))
 	}
 }
 
@@ -1684,6 +2033,7 @@ function shapeTouches(op: ShapeOp): readonly Touch[] {
 		case "setName":
 		case "setAlt":
 		case "setAction":
+		case "setConnection":
 			return [nodeTouch(op.target.slide, op.target.id)]
 		case "setProps":
 			return (Object.keys(op.props) as (keyof ShapePropsEdit)[]).map(group => ({
@@ -1694,6 +2044,8 @@ function shapeTouches(op: ShapeOp): readonly Touch[] {
 			}))
 		case "patchLine":
 			return [{ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "props", group: "ln" } }]
+		case "patchEffects":
+			return [{ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "props", group: "effects" } }]
 		case "setStyle":
 			return [{ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "props", group: "style" } }]
 		case "group":

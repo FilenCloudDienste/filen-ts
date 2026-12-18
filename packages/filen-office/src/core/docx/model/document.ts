@@ -1,5 +1,6 @@
 import { OpcError, Relationships, ZipError, partKey } from "../../opc/index"
-import { XmlError, sliceClock, type Slicing, type XmlDocument } from "../../xml/index"
+import { XmlError, parseXml, sliceClock, type Slicing, type XmlDocument } from "../../xml/index"
+import { PENDING_MEDIA, pendingMediaTarget } from "../pendingMedia"
 import type { DocxPackage } from "../package"
 import { ModelTables, buildPart, buildPartSliced, type BuildCounts, type MaxIds } from "./build"
 import {
@@ -98,6 +99,8 @@ export interface ModelInit {
 // edits gives them (see DocumentEdits).
 export interface PendingMedia {
 	media(partName: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined
+	// An XML part a new drawing names the same way (a new chart's chart part, a new SmartArt graphic's parts).
+	part?(partName: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined
 }
 
 // The growable lists of a derived model (DocxModel.derive): entries added at the end, removed as undefined.
@@ -283,13 +286,17 @@ export class DocxModel {
 	async smartArtDrawingPart(drawing: DrawingInfo): Promise<string | undefined> {
 		const dataId = drawing.diagram?.data
 		const data = dataId === undefined ? undefined : this.mediaRef(drawing.part, dataId)
+		const dataPart = data?.partName
 
-		if (data?.partName === undefined) return undefined
+		if (dataPart === undefined) return undefined
 
 		let document: XmlDocument
 
 		try {
-			document = await this.package.xml(data.partName)
+			// A new diagram the editor holds: its parts are in the editor's media store until a save.
+			const pending = this.package.has(dataPart) ? undefined : this.pendingMedia?.part?.(dataPart)
+
+			document = pending === undefined ? await this.package.xml(dataPart) : parseXml(pending.bytes)
 		} catch (error) {
 			if (isDocumentError(error)) return undefined
 
@@ -303,7 +310,16 @@ export class DocxModel {
 
 			const relId = reader.attr(node, Ns.None, "relId")
 
-			if (relId !== undefined) return this.mediaRef(drawing.part, relId)?.partName
+			if (relId === undefined) continue
+
+			const found = this.mediaRef(drawing.part, relId)?.partName
+
+			if (found !== undefined || !relId.startsWith(PENDING_MEDIA)) return found
+
+			// A new diagram's drawing, which the story's markup does not name.
+			const story = this.parts[drawing.part]?.name ?? ""
+
+			return `${story.slice(0, story.lastIndexOf("/") + 1)}${pendingMediaTarget(relId)}`
 		}
 
 		return undefined

@@ -151,6 +151,7 @@ describe("accepting a form fill", () => {
 			type: "text",
 			field: `f${String(id)}`,
 			label: "",
+			tooltip: "",
 			value,
 			selected: [],
 			onState: null,

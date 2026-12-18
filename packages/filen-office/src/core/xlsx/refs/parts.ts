@@ -1,7 +1,7 @@
 import type { SheetRange } from "../../sheet/protocol"
 import { decodeUtf8, transcodeUtf16, type XmlDocument } from "../../xml/index"
 import { sameSheet } from "../../sheet/refs/formulaRefs"
-import { axisLimit, meetsMoved, reaches, shiftCell, type AxisShift } from "./axis"
+import { axisLimit, inBand, meetsMoved, shiftCell, shiftRange, splits, straddles, type AxisShift } from "./axis"
 import { shiftAnchor, shiftVmlAnchor } from "./anchors"
 import { refuse, type RefConstruct } from "./catalogue"
 import {
@@ -17,6 +17,8 @@ import {
 import { BANG, bytesAre, GT, isSpace, localIs, LT, nameEnd, QUESTION, Scanner, SLASH } from "../read/scan"
 import { XlsxReadError } from "../read/errors"
 import { parseRef } from "./sqref"
+import type { PivotMove } from "../pivot/moves"
+import { pivotArea, rangeText } from "../pivot/parts"
 
 // The other parts that refer to cells (ECMA-376 Part 1 §20.5 drawings, §21.2 charts, §18.7 comments, §18.10
 // pivot tables, MS-XLSX threaded comments, slicers, timelines and form controls). Each rewrite returns the part's
@@ -253,20 +255,97 @@ export function rewriteSingleCells(bytes: Uint8Array, job: RefJob, part: string)
 	return edited.editor.changed ? edited.editor.serialize() : bytes
 }
 
-// A pivot table on the edited sheet is locked: an edit that would move it or cut through it refuses.
-export function checkPivotTable(bytes: Uint8Array, shift: AxisShift, part: string, touch: (construct: RefConstruct) => void): void {
-	const { document } = editMarkup(bytes, `pivot table ${part}`)
-	const location = childByLocal(document, document.documentElement(), "location")
-	const range = parseRef(document.attribute(location, "ref") ?? "")
+// A pivot table on the edited sheet moves whole with the edit (its location rewritten; the cells move with their rows
+// and columns), or goes when the edit deletes every row (column) of it, as Excel deletes it: null when the edit
+// leaves it where it is. An edit that would insert into it, delete part of it, move only part of it or push it off
+// the sheet refuses, as Excel refuses to change part of a pivot table.
+export function shiftPivotTable(
+	bytes: Uint8Array,
+	shift: AxisShift,
+	part: string,
+	touch: (construct: RefConstruct) => void
+): PivotTableShift | null {
+	const edited = editMarkup(bytes, `pivot table ${part}`)
+	const { document, editor } = edited
+	const root = document.documentElement()
+	const location = childByLocal(document, root, "location")
+	const ref = location < 0 ? null : parseRef(document.attribute(location, "ref") ?? "")
 
-	if (location < 0 || range === null) refuse("pivot", "pivotTables: location")
+	if (location < 0 || ref === null) refuse("pivot", "pivotTables: location")
 
 	touch("pivotTables")
 
-	const rows = shift.axis === "rows"
+	const pages = pageCount(document.attribute(location, "rowPageCount"))
+	const columns = pageCount(document.attribute(location, "colPageCount"))
+	const area = pivotArea({ ref, rowPageCount: pages, colPageCount: columns })
 
-	if (shift.band !== undefined ? meetsMoved(range, shift) : reaches(rows ? range.endRow : range.endCol, shift))
+	if (!meetsMoved(area, shift)) return null
+
+	const rows = shift.axis === "rows"
+	const start = rows ? area.startRow : area.startCol
+	const end = rows ? area.endRow : area.endCol
+
+	if (shift.type === "delete" && inBand(area, shift) && shift.at <= start && shift.at + shift.count - 1 >= end)
+		return { kind: "removed", name: document.attribute(root, "name") ?? "", before: { part, range: ref, area } }
+
+	if (!inBand(area, shift) || splits(start, end, shift) || (shift.type === "delete" && shift.at + shift.count > start))
 		refuse("pivot", "pivotTables")
+
+	const by = shift.type === "insert" ? shift.count : -shift.count
+
+	if (end + by >= axisLimit(shift.axis)) refuse("pivot", "pivotTables")
+
+	const moved: SheetRange = rows
+		? { ...ref, startRow: ref.startRow + by, endRow: ref.endRow + by }
+		: { ...ref, startCol: ref.startCol + by, endCol: ref.endCol + by }
+
+	editor.setAttribute(location, "ref", rangeText(moved))
+
+	return {
+		kind: "moved",
+		bytes: editor.serialize(),
+		before: { part, range: ref, area },
+		after: { part, range: moved, area: pivotArea({ ref: moved, rowPageCount: pages, colPageCount: columns }) }
+	}
+}
+
+export type PivotTableShift =
+	| { readonly kind: "moved"; readonly bytes: Uint8Array; readonly before: PivotMove; readonly after: PivotMove }
+	// Every row (column) of it deleted: the table's name, and what it covered.
+	| { readonly kind: "removed"; readonly name: string; readonly before: PivotMove }
+
+// rowPageCount, colPageCount: a count, 0 when it does not read.
+function pageCount(value: string | undefined): number {
+	const count = Number(value ?? "0")
+
+	return Number.isInteger(count) && count > 0 ? count : 0
+}
+
+// The pivot table a chart reads (c:pivotSource: "[book]Sheet!Name", the book optional), null for a chart of cells.
+export function chartPivotSource(bytes: Uint8Array): { readonly sheet: string | null; readonly name: string } | null {
+	const text = decodeUtf8(bytes)
+	const match = /<(?:[\w.-]+:)?pivotSource\b[^>]*>\s*<(?:[\w.-]+:)?name\b[^>]*>([^<]*)</.exec(text)
+
+	if (match === null) return null
+
+	const full = unescapeMarkup(match[1] ?? "").trim()
+	const bang = full.lastIndexOf("!")
+
+	if (bang < 0) return { sheet: null, name: full }
+
+	let sheet = full.slice(0, bang).replace(/^'?\[[^\]]*\]/, "")
+
+	if (sheet.startsWith("'")) sheet = sheet.slice(1)
+	if (sheet.endsWith("'")) sheet = sheet.slice(0, -1)
+
+	return { sheet: sheet.replaceAll("''", "'"), name: full.slice(bang + 1) }
+}
+
+// Markup text or an attribute value with the predefined entities read.
+export function unescapeMarkup(text: string): string {
+	return text.replace(/&(lt|gt|amp|quot|apos);/g, (_, entity: string) =>
+		entity === "lt" ? "<" : entity === "gt" ? ">" : entity === "amp" ? "&" : entity === "quot" ? '"' : "'"
+	)
 }
 
 export interface PivotSource {
@@ -423,17 +502,40 @@ function doctypeEnd(scanner: Scanner, start: number): number {
 	return at + 1
 }
 
-// A pivot cache sourced from cells is locked: an edit that would move or cut its source refuses; a rename of its
-// sheet renames the source.
-export function checkPivotSource(source: PivotSource, sheet: string, shift: AxisShift, touch: (construct: RefConstruct) => void): void {
-	if (source.ref === null || source.sheet === null || !sameSheet(source.sheet, sheet)) return
+// A pivot cache sourced from cells on the edited sheet: its source as the edit leaves it, as a reference moves (an insert
+// inside it grows it, a delete shrinks it), null when the edit leaves it as it is. Its records stay as they were
+// until the table is refreshed, as in Excel. An edit that would delete all of it, or move only part of it, refuses.
+export function shiftPivotSource(
+	source: PivotSource,
+	sheet: string,
+	shift: AxisShift,
+	touch: (construct: RefConstruct) => void
+): SheetRange | null {
+	if (source.ref === null || source.sheet === null || !sameSheet(source.sheet, sheet)) return null
 
 	touch("pivotSources")
 
-	const rows = shift.axis === "rows"
+	if (straddles(source.ref, shift)) refuse("pivot", "pivotSources")
 
-	if (shift.band !== undefined ? meetsMoved(source.ref, shift) : reaches(rows ? source.ref.endRow : source.ref.endCol, shift))
-		refuse("pivot", "pivotSources")
+	const moved = shiftRange(source.ref, shift)
+
+	if (moved === null) refuse("pivot", "pivotSources")
+
+	return moved === source.ref ? null : moved
+}
+
+// The cache's worksheet source set to `ref`.
+export function setPivotSourceRef(bytes: Uint8Array, ref: SheetRange, part: string): Uint8Array {
+	const edited = editMarkup(bytes, `pivot cache ${part}`)
+	const { document, editor } = edited
+	const source = childByLocal(document, document.documentElement(), "cacheSource")
+	const worksheet = source < 0 ? -1 : childByLocal(document, source, "worksheetSource")
+
+	if (worksheet < 0) refuse("pivot", "pivotSources")
+
+	editor.setAttribute(worksheet, "ref", rangeText(ref))
+
+	return editor.changed ? editor.serialize() : bytes
 }
 
 export function renamePivotSource(bytes: Uint8Array, from: string, to: string, part: string): Uint8Array {
@@ -444,6 +546,18 @@ export function renamePivotSource(bytes: Uint8Array, from: string, to: string, p
 	const sheet = worksheet < 0 ? undefined : document.attribute(worksheet, "sheet")
 
 	if (sheet !== undefined && sameSheet(sheet, from)) editor.setAttribute(worksheet, "sheet", to)
+
+	return editor.changed ? editor.serialize() : bytes
+}
+
+// A pivot cache's named source (worksheetSource name) under its new name.
+export function renamePivotSourceName(bytes: Uint8Array, to: string, part: string): Uint8Array {
+	const edited = editMarkup(bytes, `pivot cache ${part}`)
+	const { document, editor } = edited
+	const source = childByLocal(document, document.documentElement(), "cacheSource")
+	const worksheet = source < 0 ? -1 : childByLocal(document, source, "worksheetSource")
+
+	if (worksheet >= 0 && document.attribute(worksheet, "name") !== undefined) editor.setAttribute(worksheet, "name", to)
 
 	return editor.changed ? editor.serialize() : bytes
 }

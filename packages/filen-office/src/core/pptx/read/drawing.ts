@@ -1,31 +1,33 @@
 import { EMU_PER_PX, type TextBodyProps, type TextUnderline } from "../../drawingml/index"
 import type { Relationships } from "../../opc/index"
 import type { DeckTally } from "../../presentation/budget"
-import type {
-	Action,
-	Bullet,
-	ColorMod,
-	ColorModel,
-	Effect,
-	EffectList,
-	FillProps,
-	FontRef,
-	LineEnd,
-	LineProps,
-	ListStyle,
-	Paragraph,
-	ParaProps,
-	Run,
-	RunProps,
-	SchemeSlot,
-	SourceRef,
-	Spacing,
-	TableCell,
-	TableCellProps,
-	TableModel,
-	TableRow,
-	TextBody,
-	Xfrm
+import {
+	refused,
+	type Action,
+	type Bullet,
+	type ColorMod,
+	type ColorModel,
+	type Effect,
+	type EffectList,
+	type FillProps,
+	type FontRef,
+	type LineEnd,
+	type LineProps,
+	type ListStyle,
+	type Paragraph,
+	type ParaProps,
+	type Refused,
+	type Run,
+	type RunProps,
+	type SchemeSlot,
+	type SourceRef,
+	type Spacing,
+	type TableCell,
+	type TableCellProps,
+	type TableModel,
+	type TableRow,
+	type TextBody,
+	type Xfrm
 } from "../../presentation/model"
 import { tooLarge } from "../../presentation/refusal"
 import { G, type PartReader } from "./xml"
@@ -361,6 +363,33 @@ export function readLine(context: ReadContext, node: number): LineProps {
 }
 
 const BLACK: ColorModel = { kind: "srgb", rgb: "000000" }
+
+const MODELLED_EFFECTS: ReadonlySet<string> = new Set(["outerShdw", "innerShdw", "prstShdw", "glow", "softEdge", "blur", "reflection"])
+
+// The effect list of an spPr or a theme a:effectStyle as the model holds it, undefined for none; refused when it holds
+// what the model does not read (an a:effectDag, an a:fillOverlay, a repeated kind), which a list written from the
+// model would drop.
+export function heldEffects(context: ReadContext, parent: number): EffectList | undefined | Refused {
+	const r = context.reader
+
+	if (r.child(parent, G.A, "effectDag") >= 0) return refused("unsupported", "an effect DAG")
+
+	const list = r.child(parent, G.A, "effectLst")
+
+	if (list < 0) return undefined
+
+	const seen = new Set<string>()
+
+	for (let child = r.first(list); child >= 0; child = r.next(child)) {
+		const name = r.local(child)
+
+		if (r.group(child) !== G.A || !MODELLED_EFFECTS.has(name) || seen.has(name)) return refused("unsupported", `effect ${name}`)
+
+		seen.add(name)
+	}
+
+	return readEffects(context, list)
+}
 
 // a:effectLst (§20.1.8.26) with the effects the model names; anything else stays in the source (`src`).
 export function readEffects(context: ReadContext, node: number): EffectList {

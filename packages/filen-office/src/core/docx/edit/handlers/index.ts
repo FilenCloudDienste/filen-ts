@@ -5,15 +5,19 @@ import { FIELD_HANDLERS } from "./fields"
 import { FORMS_AFTER, FORMS_BEFORE, FORM_HANDLERS } from "./forms"
 import { FORMATTING_HANDLERS } from "./formatting"
 import { INSERT_HANDLERS } from "./insert"
+import { LIST_HANDLERS } from "./lists"
 import { MATH_HANDLERS } from "./math"
 import { NOTE_HANDLERS } from "./notes"
 import { REVIEW_HANDLERS, REVIEW_TRANSFORMER } from "./review"
 import { SECTION_HANDLERS } from "./sections"
+import { STYLE_HANDLERS } from "./styles"
 import { TABLE_HANDLERS } from "./tables"
 
 // Every feature's handlers (base commands are the session's own).
 export const FEATURE_HANDLERS: readonly FeatureHandlers[] = [
+	LIST_HANDLERS,
 	FORMATTING_HANDLERS,
+	STYLE_HANDLERS,
 	INSERT_HANDLERS,
 	COMMENT_HANDLERS,
 	REVIEW_HANDLERS,

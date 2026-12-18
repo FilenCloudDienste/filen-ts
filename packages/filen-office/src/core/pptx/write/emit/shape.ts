@@ -1,9 +1,12 @@
 import { colorXml, effectsXml, fillXml, geometryXml, lineXml } from "../../../presentation/render/markup"
 import { isRawPart } from "../../../presentation/edit/ops"
+import { isRefused } from "../../../presentation/refusal"
+import { imageId } from "./picture"
 import { RELATIONSHIPS } from "../parts"
 import {
 	refused,
 	type Action,
+	type ConnectionEnd,
 	type Effect,
 	type EffectList,
 	type FillProps,
@@ -11,6 +14,7 @@ import {
 	type Paragraph,
 	type Placeholder,
 	type Refused,
+	type ShapeConnection,
 	type ShapeNode,
 	type ShapeStyleRefs,
 	type SlideNode,
@@ -22,7 +26,7 @@ import {
 import { partKey, type Relationships } from "../../../opc/index"
 import { NodeKind, encodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
 import { readXfrm } from "../../read/drawing"
-import { styleOf } from "../../read/slide"
+import { connectionOf, styleOf } from "../../read/slide"
 import { G, partReader, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitRequest, EmitResult, PptxEmitContext, PptxEmitFamily } from "../types"
 
@@ -404,7 +408,14 @@ function hasUnstoredPicture(fill: FillProps | "none" | undefined): boolean {
 	return fill !== undefined && fill !== "none" && fill.kind === "picture" && fill.part === undefined
 }
 
+// A picture fill an edit gave its image (an inserted image) relates the part the save adds for it.
 export function fillMarkup(context: EmitContext, fill: FillProps | "none"): string | Refused {
+	if (fill !== "none" && fill.kind === "picture" && fill.part === undefined && fill.inserted !== undefined) {
+		const id = imageId(context, fill)
+
+		return isRefused(id) ? id : fillXml(fill, () => id)
+	}
+
 	if (hasUnstoredPicture(fill)) return refused("notImplemented", "A picture fill whose image is not stored yet")
 
 	return fillXml(fill, picture => pictureId(context, picture))
@@ -569,7 +580,8 @@ function nvSame(shape: ShapeNode, pristine: ShapeNode): boolean {
 		sameModel(shape.alt, pristine.alt) &&
 		sameModel(shape.ph, pristine.ph) &&
 		shape.txBox === pristine.txBox &&
-		sameModel(shape.actions, pristine.actions)
+		sameModel(shape.actions, pristine.actions) &&
+		sameModel(shape.connection, pristine.connection)
 	)
 }
 
@@ -682,7 +694,12 @@ function nvXml(context: EmitContext, shape: ShapeNode, source: number, pristine:
 	const txBox = shape.kind === "sp" && shape.txBox === true
 
 	// An absent txBox is false (CT_NonVisualDrawingShapeProps).
-	if (cNv >= 0 && document !== undefined && (shape.kind !== "sp" || (r?.bool(cNv, "txBox") ?? false) === txBox)) {
+	if (
+		shape.kind === "cxnSp" &&
+		(cNv < 0 || r === undefined || document === undefined || !sameModel(shape.connection, connectionOf(r, cNv)))
+	) {
+		out.append(connectorPropsXml(context, shape.connection, cNv).out)
+	} else if (cNv >= 0 && document !== undefined && (shape.kind !== "sp" || (r?.bool(cNv, "txBox") ?? false) === txBox)) {
 		out.hole(cNv)
 	} else if (cNv >= 0 && document !== undefined) {
 		// txBox changed: the locks stay.
@@ -717,6 +734,29 @@ function nvXml(context: EmitContext, shape: ShapeNode, source: number, pristine:
 	}
 
 	return out.text(`</${prefix}:${names.nv}>`)
+}
+
+// p:cNvCxnSpPr with the model's glued ends (CT_NonVisualConnectorProperties: a:cxnSpLocks, a:stCxn, a:endCxn, a:extLst
+// in that order); the source's locks and extension list kept.
+function connectorPropsXml(context: EmitContext, connection: ShapeConnection | undefined, source: number): Pieces {
+	const r = readerOf(context)
+	const out = new Pieces()
+	const kept = (local: string): number =>
+		r === undefined || context.document === undefined || source < 0 ? -1 : r.child(source, G.A, local)
+	const locks = kept("cxnSpLocks")
+	const extLst = kept("extLst")
+	const end = (tag: string, at: ConnectionEnd | undefined): string =>
+		at === undefined ? "" : `<a:${tag}${attr("id", at.id)}${attr("idx", at.idx)}/>`
+	const ends = end("stCxn", connection?.start) + end("endCxn", connection?.end)
+
+	if (locks < 0 && extLst < 0 && ends === "") return out.text("<p:cNvCxnSpPr/>")
+
+	out.text("<p:cNvCxnSpPr>")
+	if (locks >= 0) out.hole(locks)
+	out.text(ends)
+	if (extLst >= 0) out.hole(extLst)
+
+	return out.text("</p:cNvCxnSpPr>")
 }
 
 const FILL_LOCALS: ReadonlySet<string> = new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"])

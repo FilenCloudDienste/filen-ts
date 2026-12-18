@@ -39,6 +39,9 @@ export interface PdfCommand<A> {
 	// It removes content from the file (deleted pages, redacted, cropped-away or replaced content, ...): a save in place
 	// leaves the removed content in the file's earlier versions, which the user is told.
 	readonly removesContent?: true
+	// It adds, removes or renames the form's fields: the snapshot's form is read again after it, and after an undo or
+	// redo while the history holds it.
+	readonly changesForm?: true
 	// The argument holding the object number of the annotation (or widget) on the arguments' `page` it works on: the
 	// history logs it by name instead (stepKeys.ts), and a run again finds it by that name.
 	readonly target?: "id" | "widget"

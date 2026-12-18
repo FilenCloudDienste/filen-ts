@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
+import { toast } from "sonner"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { preview } from "@/locales/en/preview"
 import { bar, file, goTo, openViewer as openSheetViewer, sheetBytes, stubSheetCanvas, typeInBar } from "@/tests/support/sheetViewerHarness"
@@ -303,6 +304,43 @@ describe("the name box", () => {
 			expect(bar().value).toBe("far")
 		})
 		expect(nameLists.count).toBe(counted)
+	})
+
+	it("defines a name typed over a selection, which it then goes to", async () => {
+		await openBook({
+			name: "Data",
+			rows: [
+				["one", "two"],
+				["three", "four"]
+			]
+		})
+		await goTo("B2")
+		enter("Total")
+		// Defined, the grid takes focus back.
+		await waitFor(() => {
+			expect(document.activeElement).not.toBe(nameBox())
+		})
+		await goTo("A1")
+		enter("Total")
+		await waitFor(() => {
+			expect(nameBox().value).toBe("B2")
+			expect(bar().value).toBe("four")
+		})
+	})
+
+	it("defines no name in a text file: an unknown name is refused as one", async () => {
+		const error = vi.spyOn(toast, "error").mockImplementation(() => "")
+
+		try {
+			await openSheetViewer(Uint8Array.from(new TextEncoder().encode("a,b\r\n1,2\r\n")), { name: "rows.csv", documentKey: "rows" })
+			enter("Total")
+			await waitFor(() => {
+				expect(error).toHaveBeenCalledWith(preview.previewSheetNameBoxInvalid)
+			})
+			expect(error).not.toHaveBeenCalledWith(preview.previewSheetUnsupported)
+		} finally {
+			error.mockRestore()
+		}
 	})
 
 	it("refuses a range on a protected sheet whose cells may not be selected", async () => {

@@ -8,9 +8,19 @@ import { openOdtSource } from "../../core/odt/write/source"
 import { OdtWriteRefusal, proveOdt, writeOdt } from "../../core/odt/write/writer"
 import type { DocxEngineServices } from "./engine"
 import { inThreadDocxHost, macrotaskYield } from "./host"
-import { heldSource } from "./protection"
+import { heldSource, type DocxAbortSignal } from "./protection"
 import type { DocxOpenOptions } from "./protocol"
-import { DocxRtfRefusal, type DocxRtf, type DocxRtfEdits, type DocxRtfSaved, type RtfLockedBlock } from "./rtf"
+import {
+	DocxRtfRefusal,
+	type DocxPasswordCheck,
+	type DocxRtf,
+	type DocxRtfEdits,
+	type DocxRtfLock,
+	type DocxRtfSaved,
+	type RtfLockedBlock
+} from "./rtf"
+import { checkOdfPassword, unlockOdfPackage, type OdfSealing } from "../../core/odf/crypto"
+import { odfPasswordState } from "../../core/odf/encryption"
 import { BytePieces, OpcPackage, bytesSource, memorySink, writeZip } from "../../core/opc/index"
 import { nativeDeflate } from "../../core/docx/write/zip"
 import { convertOdtEditToDocx, type TextConversion } from "../../core/convert/text/index"
@@ -40,6 +50,15 @@ interface SourceDocument {
 	// The document as edited converted to .docx: its package with the edits, never through its own writer.
 	convertEdited?(edits: DocxRtfEdits, turns: RtfTurns): Promise<TextConversion>
 	readonly bytes: Uint8Array
+	// Opened with its password: whether the whole package was authenticated as one.
+	readonly integrity?: "verified" | "unchecked"
+	// Opened with its password: whether another password opens the file.
+	readonly checkPassword?: (password: string, signal: { readonly aborted: boolean }) => Promise<DocxPasswordCheck>
+}
+
+// A password-encrypted file that did not open.
+interface SourceLock {
+	readonly lock: DocxRtfLock
 }
 
 // An error the span's writing of an RTF save threw, the whole file written in its place: logged where the worker has a
@@ -83,7 +102,83 @@ function undrawn(read: RtfReadResult): number {
 	return count
 }
 
-async function openSource(format: DocxSourceFormat, bytes: Uint8Array, turns: RtfTurns): Promise<SourceDocument | undefined> {
+// An ODF text document, through its password when it is encrypted: the package it holds opened and written as any
+// other, each written file sealed again with the password (an untouched one is the file itself).
+async function openOdt(bytes: Uint8Array, turns: RtfTurns, password: string | undefined): Promise<SourceDocument | SourceLock | undefined> {
+	let opened = await openOdtSource(bytes, turns)
+	let sealing: OdfSealing | undefined
+	let integrity: "verified" | "unchecked" | undefined
+
+	if (!opened.ok && opened.reason === "encrypted") {
+		// An encryption no password opens here (OpenPGP keys, the zip's own, an unknown cipher) asks for none.
+		if ((await odfPasswordState(bytesSource(bytes))) !== "password") return { lock: "unsupported" }
+		if (password === undefined) return { lock: "needsPassword" }
+
+		const unlocked = await unlockOdfPackage(bytesSource(bytes), password, { signal: turns.signal })
+
+		if (!unlocked.ok) return unlocked.reason === "aborted" ? undefined : { lock: unlocked.reason }
+
+		opened = await openOdtSource(unlocked.bytes, turns)
+
+		if (!opened.ok) return { lock: "damaged" }
+
+		sealing = unlocked.sealing
+		integrity = unlocked.integrity
+	}
+
+	if (!opened.ok) return undefined
+
+	const source = opened.source
+	const deflate = nativeDeflate()
+
+	return {
+		docx: source.docx,
+		// The engine lays out the same translation an ODT file is shown and exported as.
+		untranslated: 0,
+		// Opened view-only and saved only as a new file: an edit saved in place would leave its signatures invalid.
+		gate: odtGate(source.translation.facts),
+		bytes,
+		...(integrity === undefined ? {} : { integrity }),
+		...(sealing === undefined
+			? {}
+			: {
+					checkPassword: async (candidate: string, signal: { readonly aborted: boolean }): Promise<DocxPasswordCheck> => {
+						const checked = await checkOdfPassword(bytesSource(bytes), candidate, { signal })
+
+						return checked.ok
+							? "accepted"
+							: checked.reason === "wrongPassword"
+								? "wrong"
+								: checked.reason === "aborted"
+									? "aborted"
+									: "failed"
+					}
+				}),
+		prove: async proofTurns => (await proveOdt(source, proofTurns)).locked,
+		write: async (edits, writeTurns) => {
+			const written = await writeOdt(source, { parts: new Map(edits.parts), removed: edits.removed }, { turns: writeTurns })
+			const sealed =
+				written.bytes === source.bytes
+					? bytes
+					: sealing === undefined
+						? written.bytes
+						: await sealing.seal(written.bytes, deflate === undefined ? {} : { deflate })
+
+			return {
+				bytes: sealed,
+				...(written.notices === undefined || written.notices.length === 0 ? {} : { notices: written.notices })
+			}
+		},
+		convertEdited: async (edits, convertTurns) => convertOdtEditToDocx(await editedPackage(source.docx, edits), { turns: convertTurns })
+	}
+}
+
+async function openSource(
+	format: DocxSourceFormat,
+	bytes: Uint8Array,
+	turns: RtfTurns,
+	password: string | undefined
+): Promise<SourceDocument | SourceLock | undefined> {
 	if (format === "rtf") {
 		if (!isRtf(bytes)) return undefined
 
@@ -129,47 +224,34 @@ async function openSource(format: DocxSourceFormat, bytes: Uint8Array, turns: Rt
 				}
 	}
 
-	const opened = await openOdtSource(bytes, turns)
-
-	if (!opened.ok) return undefined
-
-	const source = opened.source
-
-	return {
-		docx: source.docx,
-		// The engine lays out the same translation an ODT file is shown and exported as.
-		untranslated: 0,
-		// Opened view-only and saved only as a new file: an edit saved in place would leave its signatures invalid.
-		gate: odtGate(source.translation.facts),
-		bytes: source.bytes,
-		prove: async proofTurns => (await proveOdt(source, proofTurns)).locked,
-		write: async (edits, writeTurns) => {
-			const written = await writeOdt(source, { parts: new Map(edits.parts), removed: edits.removed }, { turns: writeTurns })
-
-			return {
-				bytes: written.bytes,
-				...(written.notices === undefined || written.notices.length === 0 ? {} : { notices: written.notices })
-			}
-		},
-		convertEdited: async (edits, convertTurns) => convertOdtEditToDocx(await editedPackage(source.docx, edits), { turns: convertTurns })
-	}
+	return openOdt(bytes, turns, password)
 }
 
 export type DocxRtfOpened =
-	| { readonly ok: true; readonly size: number; readonly untranslated: number; readonly gate: readonly DocxGateReason[] }
-	| { readonly ok: false; readonly notRtf: boolean }
+	| {
+			readonly ok: true
+			readonly size: number
+			readonly untranslated: number
+			readonly gate: readonly DocxGateReason[]
+			readonly integrity?: "verified" | "unchecked"
+	  }
+	| { readonly ok: false; readonly notRtf: boolean; readonly lock?: DocxRtfLock }
 
 export type DocxRtfWritten =
 	| ({ readonly ok: true } & DocxRtfSaved)
 	| { readonly ok: false; readonly reason: string; readonly message: string }
 
 export interface DocxRtfServer {
-	open(id: number, bytes: Uint8Array, format?: DocxSourceFormat): Promise<DocxRtfOpened>
+	// `password`: an encrypted OpenDocument file's.
+	open(id: number, bytes: Uint8Array, format?: DocxSourceFormat, password?: string): Promise<DocxRtfOpened>
 	// The translation of an open document, for an engine session opened on it.
 	package(id: number): Uint8Array | undefined
 	// What makes an open document view-only that its translation does not say, for an engine session opened on it.
 	gate(id: number): readonly DocxGateReason[] | undefined
 	take(id: number): Uint8Array
+	// Whether `password` opens a document a password opened ("failed" for one that was not); `call` names the
+	// request for abort(), `signal` ends it too (in-thread callers).
+	checkPassword(id: number, call: number, password: string, signal?: { readonly aborted: boolean }): Promise<DocxPasswordCheck>
 	prove(id: number): Promise<readonly RtfLockedBlock[]>
 	write(id: number, edits: DocxRtfEdits): Promise<DocxRtfWritten>
 	// The document as edited converted to .docx; `call` names the request for abort().
@@ -193,7 +275,7 @@ let realmSlicing: Slicing | undefined
 // `slicing`: how proofs and writes give the thread back (default a macrotask turn every 12 ms).
 export function docxRtfServer(slicing?: Slicing): DocxRtfServer {
 	const held = new Map<number, Held>()
-	// convertEdited requests by "<document>:<call>", aborted by the page.
+	// convertEdited and checkPassword requests by "<document>:<call>", aborted by the page.
 	const requests = new Map<string, { aborted: boolean }>()
 	const slices = slicing ?? (realmSlicing ??= { pause: macrotaskYield(), sliceMs: 12, now: () => Date.now() })
 	const holding = (): Held => {
@@ -232,33 +314,43 @@ export function docxRtfServer(slicing?: Slicing): DocxRtfServer {
 	}
 
 	return {
-		async open(id, bytes, format = "rtf") {
+		async open(id, bytes, format = "rtf", password) {
 			if (format === "rtf" && !isRtf(bytes)) return { ok: false, notRtf: true }
 
 			const opening = holding()
 
 			held.set(id, opening)
 
-			let source: SourceDocument | undefined
+			let source: SourceDocument | SourceLock | undefined
 
 			try {
-				source = await openSource(format, bytes, opening.turns)
+				source = await openSource(format, bytes, opening.turns, password)
 			} catch (error) {
 				if (!(error instanceof RtfAborted)) throw error
 			}
 
 			// Closed while reading (the read ended at its next slice): nothing is kept.
-			if (opening.closed || source === undefined) {
+			if (opening.closed || source === undefined || "lock" in source) {
 				if (held.get(id) === opening) held.delete(id)
 
-				return { ok: false, notRtf: !opening.closed }
+				return {
+					ok: false,
+					notRtf: !opening.closed,
+					...(!opening.closed && source !== undefined && "lock" in source ? { lock: source.lock } : {})
+				}
 			}
 
 			const document = opening
 
 			document.source = source
 
-			return { ok: true, size: source.docx.length, untranslated: source.untranslated, gate: source.gate }
+			return {
+				ok: true,
+				size: source.docx.length,
+				untranslated: source.untranslated,
+				gate: source.gate,
+				...(source.integrity === undefined ? {} : { integrity: source.integrity })
+			}
 		},
 		package(id) {
 			return held.get(id)?.source?.docx
@@ -273,6 +365,28 @@ export function docxRtfServer(slicing?: Slicing): DocxRtfServer {
 
 			// The reader's package is already deflated; the copy crosses to the page, the held one stays.
 			return sourceOf(document).docx.slice()
+		},
+		async checkPassword(id, call, password, signal) {
+			const document = held.get(id)
+			const check = document?.source?.checkPassword
+
+			if (document === undefined || check === undefined) return "failed"
+
+			const key = `${String(id)}:${String(call)}`
+			const request = { aborted: false }
+
+			requests.set(key, request)
+
+			try {
+				// Read-only on the file held: not queued behind the document's writes.
+				return await check(password, {
+					get aborted() {
+						return document.closed || request.aborted || signal?.aborted === true
+					}
+				})
+			} finally {
+				requests.delete(key)
+			}
 		},
 		prove(id) {
 			return inTurn(id, async document => sourceOf(document).prove(document.turns))
@@ -341,9 +455,10 @@ export function inThreadDocxRtf(services: (options: DocxOpenOptions) => DocxEngi
 			if (options.signal?.aborted === true) return { kind: "aborted" }
 
 			const server = docxRtfServer()
-			const opened = await server.open(0, bytes.slice(), format)
+			const opened = await server.open(0, bytes.slice(), format, options.password)
 
-			if (!opened.ok) return opened.notRtf ? { kind: "notRtf" } : { kind: "aborted" }
+			if (!opened.ok)
+				return opened.notRtf ? { kind: "notRtf", ...(opened.lock === undefined ? {} : { lock: opened.lock }) } : { kind: "aborted" }
 
 			const engines = inThreadDocxHost(services, opened.gate)
 
@@ -355,6 +470,18 @@ export function inThreadDocxRtf(services: (options: DocxOpenOptions) => DocxEngi
 					bytes: heldSource(opened.size),
 					untranslated: opened.untranslated,
 					gate: opened.gate,
+					...(opened.integrity === undefined
+						? {}
+						: {
+								integrity: opened.integrity,
+								checkPassword: async (
+									password: string,
+									checkOptions: { readonly signal?: DocxAbortSignal } = {}
+								): Promise<DocxPasswordCheck> =>
+									checkOptions.signal?.aborted === true
+										? "aborted"
+										: server.checkPassword(0, 0, password, checkOptions.signal)
+							}),
 					take: () => Promise.resolve(server.take(0)),
 					prove: () => server.prove(0),
 					async write(edits) {

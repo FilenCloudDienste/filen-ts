@@ -7,7 +7,8 @@ import type { DocxEditingBackend } from "@/features/preview/lib/docxEditing"
 import type { PreviewKey } from "@/lib/i18n"
 
 // A refusal of what the file's format cannot hold at all, whichever blocks are taken back (a reply to a comment or
-// a resolved comment in RTF, whose annotations have neither): the toast says what to change.
+// a resolved comment in RTF, whose annotations have neither; a changed definition of an RTF file's own style): the
+// toast says what to change.
 export class FormatSaveError extends DocxSaveError {
 	readonly messageKey: PreviewKey
 
@@ -53,6 +54,10 @@ export function rtfEditingBackend(
 					throw new FormatSaveError("previewDocxSaveRefusedRtfComments", `${format}: ${error.message}`)
 				}
 
+				if (error.reason === "styleDefinition") {
+					throw new FormatSaveError("previewDocxSaveRefusedRtfStyles", `${format}: ${error.message}`)
+				}
+
 				throw new DocxSaveError("write", `${format}: ${error.message}`)
 			}
 
@@ -80,7 +85,7 @@ export function rtfEditingBackend(
 	return {
 		untranslated: document.untranslated,
 		gate: document.gate,
-		...(format === "ODT" ? { format: "odt" as const } : {}),
+		format: format === "ODT" ? "odt" : "rtf",
 		// Converts to .docx as edited where the document is held (its package with the docx writer's parts), never
 		// through its own writer.
 		convertEdited: async (prepared: DocxPreparedSave, signal: AbortSignal) =>

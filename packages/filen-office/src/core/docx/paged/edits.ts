@@ -13,6 +13,8 @@ import { SetAttrsStep } from "../edit/attrs"
 import { knowOrigins } from "../edit/origin"
 import { tableMap } from "../edit/tables/map"
 import type { NewList } from "../edit/formats"
+import { choiceKey, definitionKey } from "../edit/listLibrary"
+import { NO_STYLE_CHANGES, type DocxStyleChanges } from "../edit/styleChanges"
 import { ref, refItem, refPart, type BodyBlocks, type DirtyBlock, type LayoutEdits } from "../layout/index"
 import type { Compaction } from "../layout/edits"
 import { tableRows } from "../layout/table"
@@ -30,11 +32,14 @@ import {
 } from "../model/index"
 import { StringTable } from "../model/columns"
 import { Ns, STRICT_WORDPROCESSINGML } from "../model/namespaces"
-import { DocxWriteError, StoryWriter, planNumbering, stylesWithDefinitions, type WriteEnvironment } from "../write/index"
+import { DocxWriteError, StoryWriter, pendingPictures, planNumbering, stylesWithDefinitions, type WriteEnvironment } from "../write/index"
 import { inCell, sectionWritten, untouchedEmpty } from "../write/story"
 import type { StoryTemplate } from "../stories/clone"
 import { EditedSections, finalSectionEnd, inheritedSections, sameSection, sectionEndOf, type SectionEnd } from "../stories/sections"
 import { sniffImage } from "../objects/images"
+import { PENDING_MEDIA, PENDING_MEDIA_IDS, pendingMediaHandle, pendingMediaTarget } from "../pendingMedia"
+import { CHART_CONTENT_TYPE } from "../objects/chart"
+import { DIAGRAM_CONTENT_TYPES } from "../objects/smartart"
 import type { NestedSplice } from "../write/nested"
 import { noteCopyTarget, registerNoteCopy } from "../write/parts/notes"
 
@@ -46,7 +51,8 @@ import { noteCopyTarget, registerNoteCopy } from "../write/parts/notes"
 const nodes = docxSchema.nodes
 const HYPERLINK = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
 const IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
-const PENDING_PICTURE = "filenMedia"
+// The XML parts a new drawing names by a placeholder (a chart's, a SmartArt graphic's).
+const PENDING_PART_TYPES: ReadonlySet<string> = new Set([CHART_CONTENT_TYPE, ...Object.values(DIAGRAM_CONTENT_TYPES)])
 
 const WORDPROCESSINGML = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 const MARKUP_COMPATIBILITY_URI = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -340,6 +346,20 @@ function isCompatibility(bytes: Uint8Array, start: number, end: number): boolean
 	return false
 }
 
+// What the numbering planned for lists commands made depends on.
+function keyOfLists(lists: ReadonlyMap<number, NewList>): string {
+	let key = ""
+
+	for (const [id, list] of lists) {
+		key +=
+			`${id}:${list.kind}:${String(list.basedOn)}:${list.library === undefined ? "" : choiceKey(list.library)}:` +
+			`${list.start?.level ?? ""}:${list.start?.value ?? ""}:${list.levels?.map(choiceKey).join("/") ?? ""}:` +
+			`${list.defined?.map(definitionKey).join("/") ?? ""},`
+	}
+
+	return key
+}
+
 // One document's edits for layout: the derived model the layout reads (overlay parts added), the
 // substitutions and block lists of every edited story.
 export class DocumentEdits implements LayoutEdits {
@@ -377,8 +397,16 @@ export class DocumentEdits implements LayoutEdits {
 	private ownStore: PropsStore | undefined = undefined
 	// The w:numId each list a command started will get when saved (the overlays write them).
 	numIds: ReadonlyMap<number, number> = new Map()
+	// The numbering last planned for the lists commands made, by their key and the styles it was read with.
+	private listPlan: { readonly key: string; readonly styles: DocxStyles; readonly numbering: Numbering | undefined } | undefined =
+		undefined
 	private definitions: EditDefinitions | undefined = undefined
-	private plannedKey = ""
+	// No lists or styles added: the definitions as opened.
+	private plannedLists = ""
+	private plannedMissing = ""
+	private plannedChanges: DocxStyleChanges = NO_STYLE_CHANGES
+	// The styles last planned (kept while the styles they come from are the same).
+	private plannedStyles: DocxStyles | undefined = undefined
 	// Relationship ids of hyperlinks commands inserted, per source part, and the parts' relationships with them.
 	private readonly links = new Map<string, Map<string, string>>()
 	private readonly relationships = new Map<string, Relationships>()
@@ -721,50 +749,91 @@ export class DocumentEdits implements LayoutEdits {
 
 		const store = definitions.context.media
 
-		// New pictures are laid out from the editor's media store (see pendingMedia).
+		// New pictures, charts and SmartArt graphics are laid out from the editor's media store (see pendingMedia).
 		this.model.pendingMedia = {
 			media(partName) {
-				const handle = /\/media\/filen-media-(\d+)$/.exec(partName)?.[1]
-				const bytes = handle === undefined ? undefined : store.bytes(Number(handle))
+				const handle = pendingMediaHandle(partName)
+				const bytes = handle === undefined ? undefined : store.bytes(handle)
 				const image = bytes === undefined ? undefined : sniffImage(bytes)
 
 				return bytes === undefined || image === undefined || typeof image === "string"
 					? undefined
 					: { bytes, contentType: image.contentType }
+			},
+			part(partName) {
+				const handle = pendingMediaHandle(partName)
+				const entry = handle === undefined ? undefined : store.get(handle)
+				const contentType = entry?.info.contentType
+
+				return entry === undefined || contentType === undefined || !PENDING_PART_TYPES.has(contentType)
+					? undefined
+					: { bytes: entry.bytes, contentType }
 			}
 		}
 	}
 
-	// Plans the definitions for `lists` and `missing` (the sessions' new lists and styles); the styles and
-	// numbering to lay out with when they changed, else undefined.
+	// Plans the definitions for `lists`, `missing` (the sessions' new lists and styles) and `changes` (the style
+	// definitions edits created or changed); the styles and numbering to lay out with when they changed, else
+	// undefined. `restyled`: style definitions changed (what every paragraph looks like may have).
 	plan(
 		lists: ReadonlyMap<number, NewList>,
-		missing: ReadonlyMap<string, string>
-	): { readonly styles: DocxStyles; readonly numbering: Numbering | undefined } | undefined {
+		missing: ReadonlyMap<string, string>,
+		changes: DocxStyleChanges = NO_STYLE_CHANGES
+	): { readonly styles: DocxStyles; readonly numbering: Numbering | undefined; readonly restyled: boolean } | undefined {
 		const definitions = this.definitions
 
 		if (definitions === undefined) return undefined
 
-		const key =
-			[...lists].map(([id, list]) => `${id}:${list.kind}:${String(list.basedOn)}`).join(",") + "|" + [...missing.keys()].join(",")
+		const listsKey = keyOfLists(lists)
+		const missingKey = [...missing.keys()].join(",")
+		const restyled = changes !== this.plannedChanges
+		const stylesSame = missingKey === this.plannedMissing && !restyled
 
-		if (key === this.plannedKey) return undefined
+		if (listsKey === this.plannedLists && stylesSame) return undefined
 
-		this.plannedKey = key
+		this.plannedLists = listsKey
+		this.plannedMissing = missingKey
+		this.plannedChanges = changes
 
 		const context = definitions.context
-		const stylesBytes =
-			missing.size === 0 ? null : stylesWithDefinitions(definitions.styles, context.styles, missing, context.newStyleWidths)
-		const styles = stylesBytes === null ? context.styles : parseStyles(parseXml(stylesBytes), context.store)
-		const numbering = planNumbering(definitions.numbering, context.numbering, lists)
-		const numberingBytes = numbering.bytes()
+		let styles = stylesSame ? this.plannedStyles : undefined
 
-		this.numIds = numbering.numIds
+		// Only lists changed: the styles planned before hold (a new DocxStyles would redefine every session).
+		if (styles === undefined) {
+			const stylesBytes =
+				missing.size === 0 && Object.keys(changes).length === 0
+					? null
+					: stylesWithDefinitions(definitions.styles, context.styles, missing, context.newStyleWidths, changes)
 
-		return {
-			styles,
-			numbering: numberingBytes === null ? context.numbering : parseNumbering(parseXml(numberingBytes), context.store, styles)
+			styles = stylesBytes === null ? context.styles : parseStyles(parseXml(stylesBytes), context.store)
+			this.plannedStyles = styles
 		}
+
+		return { styles, numbering: this.listNumbering(lists, styles), restyled }
+	}
+
+	// The numbering to lay out and count with: the document's, with `lists` as a save writes them (their w:numIds
+	// are numIds); kept while they and the styles it is read with are the same. Undefined before define().
+	listNumbering(lists: ReadonlyMap<number, NewList>, styles?: DocxStyles): Numbering | undefined {
+		const definitions = this.definitions
+
+		if (definitions === undefined) return undefined
+
+		const context = definitions.context
+		const key = keyOfLists(lists)
+		const readWith = styles ?? this.plannedStyles ?? context.styles
+		const last = this.listPlan
+
+		if (last !== undefined && last.key === key && last.styles === readWith) return last.numbering
+
+		const planned = planNumbering(definitions.numbering, context.numbering, lists, pendingPictures(context.media))
+		const bytes = planned.bytes()
+		const numbering = bytes === null ? context.numbering : parseNumbering(parseXml(bytes), context.store, readWith)
+
+		this.numIds = planned.numIds
+		this.listPlan = { key, styles: readWith, numbering }
+
+		return numbering
 	}
 
 	// The relationship id overlays write for a hyperlink a command inserted (the save assigns its own; the
@@ -793,16 +862,16 @@ export class DocumentEdits implements LayoutEdits {
 	private withPictures(source: StoryPart, bytes: Uint8Array): Relationships {
 		const relationships = this.relationshipsOf(source)
 
-		if (!containsAscii(bytes, PENDING_PICTURE)) return relationships
+		if (!containsAscii(bytes, PENDING_MEDIA)) return relationships
 
-		const handles = new Set(decodeUtf8(bytes).match(/filenMedia\d+/g) ?? [])
+		const handles = new Set(decodeUtf8(bytes).match(PENDING_MEDIA_IDS) ?? [])
 		const folder = source.name.slice(0, source.name.lastIndexOf("/") + 1)
 		const added = [...handles].map(id => ({
 			id,
 			type: IMAGE,
-			target: `media/filen-media-${id.slice(PENDING_PICTURE.length)}`,
+			target: pendingMediaTarget(id),
 			external: false,
-			partName: `${folder}media/filen-media-${id.slice(PENDING_PICTURE.length)}`
+			partName: `${folder}${pendingMediaTarget(id)}`
 		}))
 
 		return new Relationships([...relationships.all, ...added])

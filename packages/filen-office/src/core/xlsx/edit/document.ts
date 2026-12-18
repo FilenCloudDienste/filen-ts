@@ -1,4 +1,5 @@
 import { appendAll } from "../../arrays"
+import type { SheetLossyFeature } from "../../ods/convert/report"
 import type { RawCellContent } from "hyperformula"
 import { isSealedOfficeFile } from "../../encryption/index"
 import { drain, sliceClock, type SliceClock, type Slicing } from "../../slicing"
@@ -8,7 +9,6 @@ import {
 	CYCLE,
 	FormulaEngine,
 	HeldResult,
-	previewable,
 	previewFormula,
 	UNPARSEABLE,
 	type EngineCell,
@@ -41,6 +41,7 @@ import {
 	type SheetAbortSignal,
 	type SheetAxisLayout,
 	type SheetCell,
+	type SheetCellDetail,
 	type SheetCommand,
 	type SheetDocumentProperties,
 	type SheetEncryption,
@@ -80,7 +81,8 @@ import {
 	MAX_ARRAY_CELLS,
 	type RefArea,
 	sameSheet,
-	shownFormula
+	shownFormula,
+	wellFormedFormula
 } from "../../sheet/refs/formulaRefs"
 import { localizedInput } from "../../sheet/input/locale"
 import { sheetFunction } from "../../sheet/functions/catalogue"
@@ -121,7 +123,11 @@ import { readEntry } from "./cells"
 import type { ChangeLog } from "../model/changes"
 import { RefRefused } from "../refs/catalogue"
 import { refState } from "../refs/state"
+import { loadPivotRecords, pivotSnapshotAt } from "../pivot/directory"
+import { CALLS_PIVOT } from "../../sheet/formula/functions/pivotData"
 import { tableName, tablePart } from "../refs/tables"
+import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/convert/structured"
+import { ENGINE_SLICE } from "./format"
 import { ABSENT, cellKeyOf, cellState, type CellLog, type CellState, type ShownResult } from "./history"
 import { dynamicArrayCm, ODS_DYNAMIC_ARRAYS, readDynamicArrays, type DynamicArrays, type MadeMetadata } from "./spill"
 
@@ -148,6 +154,8 @@ export interface XlsxDocumentOptions {
 	readonly settings?: SheetSessionSettings
 	readonly writeUnlocked?: boolean
 	readonly encryption?: SheetEncryption
+	// What converting a legacy workbook to SpreadsheetML left out (SheetSessionOptions.legacyLosses).
+	readonly legacyLosses?: readonly SheetLossyFeature[]
 	// The writer of the format a workbook not read from SpreadsheetML was (an OpenDocument spreadsheet).
 	readonly writer?: XlsxFormatWriter
 }
@@ -469,12 +477,52 @@ function decodeAscii(bytes: Uint8Array, from: number, to: number): string {
 	return text
 }
 
+// The tables of `before` that `after` lacks or holds in another shape, and those `after` adds (both as they are in
+// each); `moved`: whether one of the rest stands elsewhere. A table only moved (rows or columns inserted or deleted
+// beside it) is not reshaped: the engine moved what read it.
+function reshapedTables(
+	before: readonly XlsxTableRange[],
+	after: readonly XlsxTableRange[]
+): { reshaped: XlsxTableRange[]; moved: boolean } {
+	const byName = new Map(after.map(table => [table.name, table]))
+	const kept = new Set<string>()
+	const reshaped: XlsxTableRange[] = []
+	let moved = false
+
+	for (const table of before) {
+		const other = byName.get(table.name)
+
+		if (
+			other !== undefined &&
+			table.sheet === other.sheet &&
+			table.range.endRow - table.range.startRow === other.range.endRow - other.range.startRow &&
+			table.range.endCol - table.range.startCol === other.range.endCol - other.range.startCol &&
+			table.headerRows === other.headerRows &&
+			table.totalsRows === other.totalsRows &&
+			table.columns.length === other.columns.length &&
+			table.columns.every((column, at) => column === other.columns[at])
+		) {
+			kept.add(table.name)
+			moved ||= table.range.startRow !== other.range.startRow || table.range.startCol !== other.range.startCol
+		} else reshaped.push(table)
+	}
+
+	for (const table of after) if (!kept.has(table.name)) reshaped.push(table)
+
+	return { reshaped, moved }
+}
+
 export interface XlsxTableRange {
 	// Upper case.
 	readonly name: string
 	readonly sheet: SheetId
 	readonly range: SheetRange
 	readonly headerRows: number
+	readonly totalsRows: number
+	// Column names in order, as structured references name them.
+	readonly columns: readonly string[]
+	// The table part.
+	readonly part: string
 }
 
 export class XlsxDocument {
@@ -487,6 +535,8 @@ export class XlsxDocument {
 	readonly encryption: SheetEncryption | undefined
 	readonly writeUnlocked: boolean
 	readonly writer: XlsxFormatWriter | undefined
+	// What converting a legacy workbook to SpreadsheetML left out; undefined when its converter does not say.
+	readonly legacyLosses: readonly SheetLossyFeature[] | undefined
 	private ownSettings: SheetSessionSettings
 	// Formula results the session shows that the file keeps none for, by sheet and cell (cellKeyOf).
 	readonly shownResults = new Map<SheetId, Map<number, ShownResult>>()
@@ -524,6 +574,7 @@ export class XlsxDocument {
 		this.encryption = options.encryption
 		this.writeUnlocked = options.writeUnlocked === true
 		this.writer = options.writer
+		this.legacyLosses = options.legacyLosses
 		this.ownSettings = this.entrySettings(options.settings ?? {})
 		this.shownLocale = options.settings?.locale?.numFmt
 		this.interner = interner
@@ -615,6 +666,8 @@ export class XlsxDocument {
 	// the build yields to the host between parts.
 	async prepare(changes: SheetChangeSink, editing = true, slicing?: Slicing): Promise<void> {
 		await this.loadTables()
+
+		if (editing) await this.loadPivots()
 
 		if (this.closed) return
 
@@ -1632,7 +1685,9 @@ export class XlsxDocument {
 			headings: view.headings,
 			rightToLeft: view.rightToLeft,
 			// The model shown (a preview's while the sheet is parsed), as its tiles flag locked cells.
-			protection: model.protection === null ? null : { hasPassword: hasHash(model.protection.hash), allows: model.protection.allows }
+			protection: model.protection === null ? null : { hasPassword: hasHash(model.protection.hash), allows: model.protection.allows },
+			...(model.summaryAbove === true && { summaryAbove: true }),
+			...(model.summaryLeft === true && { summaryLeft: true })
 		}
 	}
 
@@ -1656,6 +1711,8 @@ export class XlsxDocument {
 
 		store.setCell(row, col, write.kind, write.value, write.style, write.formula, write.origin)
 		this.wrote(sheet, write.delta, write.formulaChanged)
+
+		if (this.storingResults) this.workbook.changes.sheetResults(sheet, { startRow: row, startCol: col, endRow: row, endCol: col })
 	}
 
 	// write for many cells of one sheet, each named once: the store rebuilds each block they fall in once
@@ -1692,6 +1749,19 @@ export class XlsxDocument {
 
 		store.setCells(writes)
 		this.wrote(sheet, delta, formulaChanged)
+
+		if (this.storingResults) {
+			const area = { startRow: SHEET_MAX_ROWS, startCol: SHEET_MAX_COLS, endRow: -1, endCol: -1 }
+
+			for (const { row, col } of cells) {
+				area.startRow = Math.min(area.startRow, row)
+				area.startCol = Math.min(area.startCol, col)
+				area.endRow = Math.max(area.endRow, row)
+				area.endCol = Math.max(area.endCol, col)
+			}
+
+			this.workbook.changes.sheetResults(sheet, area)
+		}
 	}
 
 	// What write gives the store for one cell (its old content read before anything is written), with the shown
@@ -1742,11 +1812,12 @@ export class XlsxDocument {
 		}
 	}
 
-	// The change log after cells were written: their rows, the shared strings' references, the formulas.
+	// The change log after cells were written: their rows (results being stored marked where they lie, by the caller),
+	// the shared strings' references, the formulas.
 	private wrote(sheet: SheetId, delta: number, formulaChanged: boolean): void {
 		const strings = this.workbook.sharedStrings
 
-		this.workbook.changes.sheetRows(sheet)
+		if (!this.storingResults) this.workbook.changes.sheetRows(sheet)
 
 		if (delta !== 0) strings.adjustReferences(delta)
 		if (delta !== 0 || strings.length > strings.sourceLength) this.workbook.changes.sharedStringsAppended()
@@ -1881,13 +1952,14 @@ export class XlsxDocument {
 		return ref !== null && (ref.endRow > ref.startRow || ref.endCol > ref.startCol) && !this.isDynamicArray(formula.cellMetadata)
 	}
 
-	// Whether a formula typed on a sheet gives an array as the engine calculates it now (a function lifted over a
-	// range: LEN(A1:A3)); false without an engine to ask.
-	givesArray(sheet: SheetId, formula: string): boolean {
+	// Whether a formula typed on a sheet, at `row`, `col`, gives an array as the engine calculates it now (a function
+	// lifted over a range: LEN(A1:A3), a table's column: Table1[Amount]*2); false without an engine to ask.
+	givesArray(sheet: SheetId, formula: string, row: number, col: number): boolean {
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
-		const text =
-			engine === null || index < 0 || holdsBracket(formula) ? null : engineArrayFormula(formula, this.nameAliases, this.lambdaNames)
+		const model = this.model(sheet)
+		const plain = engine === null || index < 0 || model === null ? null : this.withoutBrackets(model, formula, row, col)
+		const text = plain === null ? null : engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
 
 		return text !== null && engine !== null && engine.givesArray(index, text)
 	}
@@ -1902,7 +1974,7 @@ export class XlsxDocument {
 		slicing?: Slicing,
 		signal?: SheetAbortSignal
 	): Promise<SheetQueryResult<"formulaPreview">> {
-		if (!previewable(formula)) return { refused: "formula" }
+		if (!wellFormedFormula(formula)) return { refused: "formula" }
 
 		if (this.engine === null) {
 			if (!this.allReady) await this.readyAllSheets(slicing, signal)
@@ -1919,10 +1991,18 @@ export class XlsxDocument {
 
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
+		const model = this.model(sheet)
 
-		return engine === null || index < 0
-			? { refused: "unavailable" }
-			: previewFormula(engine, index, formula, this.nameAliases, this.lambdaNames)
+		if (engine === null || index < 0 || model === null) return { refused: "unavailable" }
+
+		if (holdsBracket(formula)) await this.loadTables()
+
+		if (this.closed || this.engine !== engine) return { refused: "unavailable" }
+
+		// Written to no cell: a structured reference to this row ([@Amount]) names nothing.
+		const plain = this.withoutBrackets(model, formula, -1, -1)
+
+		return plain === null ? { refused: "formula" } : previewFormula(engine, index, plain, this.nameAliases, this.lambdaNames)
 	}
 
 	// The cell metadata a new dynamic array is written with (the metadata part made for it first), or null when the
@@ -2029,6 +2109,7 @@ export class XlsxDocument {
 	// again (loadTables) and what each held result reads is worked out again when next needed.
 	structureChanged(): void {
 		this.tables = null
+		this.structuredCache = null
 		this.aloneInputs.clear()
 	}
 
@@ -2078,12 +2159,285 @@ export class XlsxDocument {
 				const ref = markup.attribute(root, "ref")
 				const range = ref === undefined ? null : parseRange(ref)
 				const headerRows = Number(markup.attribute(root, "headerRowCount") ?? "1")
+				const totalsRows = Number(markup.attribute(root, "totalsRowCount") ?? "0")
 
-				if (name !== undefined && range !== null) tables.push({ name: name.toUpperCase(), sheet: entry.id, range, headerRows })
+				if (name !== undefined && range !== null)
+					tables.push({
+						name: name.toUpperCase(),
+						sheet: entry.id,
+						range,
+						headerRows,
+						totalsRows,
+						columns: tableColumnNames(markup, root),
+						part: relationship.partName
+					})
 			}
 		}
 
+		// Formulas the engine was given with structured references read the tables as they were: those naming a table
+		// that changed shape are given again once the edit is done (settle).
+		const before = this.resolvedTables
+
+		if (before !== null) {
+			const { reshaped, moved } = reshapedTables(before, tables)
+
+			if (this.readsTables) appendAll(this.reshaped, reshaped)
+
+			// Cells resolved against the tables as they were read them as they are.
+			if (reshaped.length === 0 && !moved) this.staleCells.clear()
+		}
+
 		this.tables = tables
+		this.resolvedTables = tables
+	}
+
+	// The tables as structured references resolve against them (resolveStructured), by upper-case name: as last read,
+	// those an edit is changing until they are read again (settle gives what read them then again). Null before they
+	// are first read. Kept until the tables are read again or sheets are added, removed or renamed (structureChanged).
+	private structuredTables(): ReadonlyMap<string, SheetTable> | null {
+		const tables = this.tables ?? this.resolvedTables
+
+		if (tables === null) return null
+
+		const cached = this.structuredCache
+
+		if (cached !== null && cached.tables === tables) return cached.map
+
+		const map = new Map<string, SheetTable>()
+
+		for (const table of tables) {
+			const sheet = this.entry(table.sheet)
+
+			if (sheet !== undefined)
+				map.set(table.name, {
+					name: table.name,
+					sheet: sheet.name,
+					ref: table.range,
+					headerRows: table.headerRows,
+					totalsRows: table.totalsRows,
+					columns: table.columns
+				})
+		}
+
+		this.structuredCache = { tables, map }
+
+		return map
+	}
+
+	private structuredCache: { readonly tables: readonly XlsxTableRange[]; readonly map: ReadonlyMap<string, SheetTable> } | null = null
+	// The tables last read, kept through structureChanged: what the engine's structured references were resolved against.
+	private resolvedTables: readonly XlsxTableRange[] | null = null
+	// Whether the engine was given a formula with a structured reference (resolved to its cells, or naming a table not
+	// there yet).
+	private readsTables = false
+	// Tables that changed shape since the engine was given the formulas naming them, as before and as after.
+	private reshaped: XlsxTableRange[] = []
+	// Cells whose structured references were resolved against tables an edit was changing (by sheet, row *
+	// SHEET_MAX_COLS + col): given again once the tables are read, unless they read as before.
+	private staleCells = new Map<SheetId, Set<number>>()
+
+	// A formula's text as the engine can read it: its structured references (Table1[Amount], [@Amount]) as the cells
+	// they name now, for the formula at `row`, `col` of `model` (no cell: row -1). Null when it holds a bracket that
+	// cannot be resolved (a table or column not there, a this-row reference outside the table's rows, another workbook).
+	private withoutBrackets(model: XlsxSheetModel, text: string, row: number, col: number): string | null {
+		if (!holdsBracket(text)) return text
+
+		const tables = this.structuredTables()
+		const sheet = this.entry(model.id)
+		const resolved = tables === null || sheet === undefined ? null : resolveStructured(text, tables, { sheet: sheet.name, row, col })
+
+		if (this.tables === null && this.resolvedTables !== null && row >= 0) {
+			let cells = this.staleCells.get(model.id)
+
+			if (cells === undefined) {
+				cells = new Set()
+				this.staleCells.set(model.id, cells)
+			}
+
+			cells.add(row * SHEET_MAX_COLS + col)
+		}
+
+		// One naming a table not there yet reads it once a table of that name is made.
+		this.readsTables = true
+
+		if (resolved === null || holdsBracket(resolved)) return null
+
+		return resolved
+	}
+
+	// After an edit, its undo or redo: the tables an edit changed read again under a live engine, and the formulas
+	// whose structured references named them as they were given to it again, in parts of ENGINE_SLICE cells with
+	// evaluation held between them when the host slices. A table that only moved is left: the engine moved what read it.
+	async settle(changes: SheetChangeSink): Promise<void> {
+		if (this.tables === null && this.engine !== null && this.resolvedTables !== null) await this.loadTables()
+
+		if (this.reshaped.length === 0 && this.staleCells.size === 0) return
+
+		const reshaped = this.reshaped
+		const stale = this.staleCells
+
+		this.reshaped = []
+		this.staleCells = new Map()
+
+		const engine = this.engine
+
+		// An engine built from here on resolves every structured reference anew.
+		if (engine === null || this.closed || this.tables === null) return
+
+		const clock = this.hostClock()
+		const bySheet = await this.cellsReadingTables(reshaped, stale, clock)
+
+		if (this.engine !== engine || this.closed) return
+
+		// Only the cells whose references now resolve to other cells are given again: the engine already moved and
+		// recalculated the rest (a row inserted or deleted inside a table).
+		const given = new Map<SheetId, { row: number; col: number }[]>()
+		let results: RecalculatedCell[]
+
+		try {
+			if (clock !== undefined) engine.holdEvaluation()
+
+			for (const [sheet, list] of bySheet) {
+				const model = this.model(sheet)
+				const index = this.engineIndex(sheet)
+
+				if (model === null || index < 0) continue
+
+				const changed: { row: number; col: number }[] = []
+
+				for (let start = 0; start < list.length; start += ENGINE_SLICE) {
+					const cells: EngineCell[] = []
+
+					for (let k = start; k < Math.min(start + ENGINE_SLICE, list.length); k++) {
+						const at = list[k]
+
+						if (at === undefined) continue
+
+						const cell = this.engineCell(model, at.row, at.col)
+
+						if (engine.holds(index, cell)) continue
+
+						cells.push(cell)
+						changed.push(at)
+					}
+
+					if (clock !== undefined) {
+						if (cells.length > 0) engine.set(index, cells)
+
+						if (clock.due) await clock.pause()
+					}
+				}
+
+				if (changed.length > 0) given.set(sheet, changed)
+			}
+
+			results = clock === undefined ? [] : await engine.releaseEvaluation(true, clock)
+		} catch {
+			// Built again from the cells when next needed, as a failing recalculate leaves it.
+			this.dropEngine()
+
+			return
+		}
+
+		if (this.engine !== engine || this.closed) return
+
+		if (clock === undefined) {
+			for (const [sheet, list] of given) this.recalculate(sheet, list, null, changes)
+
+			return
+		}
+
+		let first = true
+
+		for (const [sheet, list] of given) {
+			await this.applyRecalculatedSliced(sheet, list, first ? results : [], null, changes, clock)
+			first = false
+		}
+	}
+
+	// The formula cells holding a bracket outside strings that name one of `tables` (Table1[...]) or stand in one's
+	// range (a reference without a table name), with the cells of `also`, by sheet. A shared formula's text is judged
+	// once, by its master. Yields to `clock` between blocks once its slice is up.
+	private async cellsReadingTables(
+		tables: readonly XlsxTableRange[],
+		also: ReadonlyMap<SheetId, ReadonlySet<number>>,
+		clock: SliceClock | undefined
+	): Promise<Map<SheetId, { row: number; col: number }[]>> {
+		const bySheet = new Map<SheetId, { row: number; col: number }[]>()
+		const names = [...new Set(tables.map(table => `${table.name}[`))]
+		// 0: no bracket; 1: a bracket, no table named; 2: a table named.
+		const judge = (formulas: XlsxFormulaTable, id: number): number => {
+			if (!(formulas instanceof FormulaTable ? formulas.holdsBracket(id) : holdsBracket(formulas.text(id)))) return 0
+
+			const upper = formulas.text(id).toUpperCase()
+
+			return names.some(name => upper.includes(name)) ? 2 : 1
+		}
+
+		for (const entry of this.workbook.sheets) {
+			const store = entry.model?.store as SheetStore | undefined
+			const extra = also.get(entry.id)
+
+			if (store === undefined || this.engineIndex(entry.id) < 0) continue
+
+			const list: { row: number; col: number }[] = []
+			const areas = tables.filter(table => table.sheet === entry.id).map(table => table.range)
+
+			if (names.length > 0) {
+				const formulas = store.formulas
+				const sharedJudged = new Map<number, number>()
+
+				for (const block of store.blocks) {
+					if (clock?.due === true) await clock.pause()
+
+					if (block.formulas === null) continue
+
+					for (let i = 0; i < block.rowCount; i++) {
+						const row = block.firstRow + (block.rows[i] ?? 0)
+
+						for (let k = block.rowStarts[i] ?? 0; k < (block.rowStarts[i + 1] ?? 0); k++) {
+							const id = block.formulas[k] ?? -1
+
+							if (id < 0) continue
+
+							const kind = formulas.kind(id)
+							let judged: number
+
+							if (kind === FormulaKind.SHARED_CHILD || kind === FormulaKind.SHARED_MASTER) {
+								const shared = formulas.sharedIndex(id)
+								const known = sharedJudged.get(shared)
+
+								if (known === undefined) {
+									const master = formulas instanceof FormulaTable ? formulas.master(shared) : id
+
+									judged = master >= 0 ? judge(formulas, master) : 0
+									sharedJudged.set(shared, judged)
+								} else judged = known
+							} else judged = judge(formulas, id)
+
+							if (judged === 0) continue
+
+							const col = block.cols[k] ?? 0
+
+							if (extra?.has(row * SHEET_MAX_COLS + col) === true) continue
+
+							if (
+								judged === 2 ||
+								areas.some(area => row >= area.startRow && row <= area.endRow && col >= area.startCol && col <= area.endCol)
+							)
+								list.push({ row, col })
+						}
+					}
+				}
+			}
+
+			if (extra !== undefined)
+				for (const key of extra) list.push({ row: Math.floor(key / SHEET_MAX_COLS), col: key % SHEET_MAX_COLS })
+
+			if (list.length > 0) bySheet.set(entry.id, list)
+		}
+
+		return bySheet
 	}
 
 	// A sheet's tables as edits left them.
@@ -2333,11 +2687,12 @@ export class XlsxDocument {
 			if (ref !== null && ref.startRow === row && ref.startCol === col && (dynamic || this.legacyBlock(array))) {
 				const spill = { rows: ref.endRow - ref.startRow + 1, cols: ref.endCol - ref.startCol + 1 }
 				const text = this.formulaText(model, formula, row, col)
+				const plain = this.withoutBrackets(model, text, row, col)
 				// A block larger than the engine makes an array of keeps the file's results.
 				const content =
-					holdsBracket(text) || (!dynamic && spill.rows * spill.cols > MAX_ARRAY_CELLS)
+					plain === null || (!dynamic && spill.rows * spill.cols > MAX_ARRAY_CELLS)
 						? null
-						: engineSpillFormula(dynamic ? text : legacyBlockFormula(text, spill), this.nameAliases, this.lambdaNames)
+						: engineSpillFormula(dynamic ? plain : legacyBlockFormula(plain, spill), this.nameAliases, this.lambdaNames)
 
 				if (content === null || engineLacks(text, this.unknownNames.size === 0 ? undefined : this.unknownName, this.lambdaNames))
 					return this.held(model, row, col, stored ?? NAME_ERROR, spill)
@@ -2368,12 +2723,15 @@ export class XlsxDocument {
 		const text = this.formulaText(model, formula, row, col)
 		// A legacy array formula is evaluated as an array, its cell taking the first value (Excel's for one cell).
 		const array = formulaKind === FormulaKind.ARRAY
-		// A structured or external reference is known not to parse there: not given to it, which spares a failed parse.
-		const engineText = holdsBracket(text)
-			? null
-			: array
-				? engineArrayFormula(text, this.nameAliases, this.lambdaNames)
-				: engineCellFormula(text, this.nameAliases, this.lambdaNames)
+		// Structured references are given as the cells they name; one that names nothing, or a reference into another
+		// workbook, is known not to parse there: not given to it, which spares a failed parse.
+		const plain = this.withoutBrackets(model, text, row, col)
+		const engineText =
+			plain === null
+				? null
+				: array
+					? engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
+					: engineCellFormula(plain, this.nameAliases, this.lambdaNames)
 		const content = array && engineText !== null ? `=INDEX(${engineText.slice(1)},1,1)` : engineText
 
 		const lacks = engineLacks(text, this.unknownNames.size === 0 ? undefined : this.unknownName, this.lambdaNames)
@@ -2388,7 +2746,7 @@ export class XlsxDocument {
 
 		// An array constant gives an array too ({1,2}, IF(A1,{1,2},0)): its first value, as Excel reads an ordinary
 		// formula.
-		const read = !array && holdsArrayConstant(text) ? `=INDEX((${content.slice(1)}),1,1)` : content
+		const read = !array && holdsArrayConstant(plain ?? text) ? `=INDEX((${content.slice(1)}),1,1)` : content
 
 		return stored === undefined ? { row, col, content: read } : { row, col, content: read, fallback: stored }
 	}
@@ -2914,6 +3272,12 @@ export class XlsxDocument {
 
 		if (this.engine !== null || this.closed) return
 
+		await this.loadPivots()
+
+		while (this.slicedBuild !== null) await this.slicedBuild
+
+		if (this.engine !== null || this.closed) return
+
 		const run = this.runBuild(this.buildingEngine(changes, undefined, true), clock)
 
 		this.slicedBuild = run
@@ -2923,6 +3287,36 @@ export class XlsxDocument {
 		} finally {
 			if (this.slicedBuild === run) this.slicedBuild = null
 		}
+	}
+
+	// The pivot tables GETPIVOTDATA reads, known before an engine for edits first calculates it, when a formula of the
+	// workbook calls it (an OpenDocument file's are not read: its formulas keep their results).
+	private async loadPivots(): Promise<void> {
+		if (!this.pivotsRead && this.callsPivotData()) await this.loadPivotTables()
+	}
+
+	// Whether the tables were read (loadPivotTables).
+	private pivotsRead = false
+
+	// The pivot tables GETPIVOTDATA reads, read before a formula calling it is written (typed or pasted).
+	async loadPivotTables(): Promise<void> {
+		if (this.workbook.format === "ods" || !this.allReady || this.pivotsRead) return
+
+		await loadPivotRecords(this)
+		this.pivotsRead = true
+	}
+
+	// Whether a formula of the workbook calls GETPIVOTDATA (a shared formula's text judged by its master).
+	private callsPivotData(): boolean {
+		for (const entry of this.workbook.sheets) {
+			const formulas = entry.model?.store.formulas
+
+			if (formulas === undefined) continue
+
+			for (let id = 0; id < formulas.length; id++) if (CALLS_PIVOT.test(formulas.text(id))) return true
+		}
+
+		return false
 	}
 
 	// The sliced build under way (buildEngineSliced), if any.
@@ -3078,7 +3472,14 @@ export class XlsxDocument {
 				? { count: this.workbook.calc.iterateCount, delta: this.workbook.calc.iterateDelta, recalculateOnLoad: fullCalc }
 				: null,
 			this.unknownNames,
-			true
+			true,
+			this.workbook.format === "ods"
+				? undefined
+				: (index, row, col) => {
+						const sheet = sheetAt(index)
+
+						return sheet === undefined ? undefined : pivotSnapshotAt(this, sheet, row, col)
+					}
 		)
 
 		yield* engine.buildSteps()
@@ -3214,6 +3615,7 @@ export class XlsxDocument {
 		else if (results?.get(key)?.recalculated === true) {
 			this.traceShown(sheet, key)
 			results.delete(key)
+			this.workbook.changes.resultsShown(sheet, { startRow: row, startCol: col, endRow: row, endCol: col })
 		} else return
 
 		changes?.content(sheet, { startRow: row, startCol: col, endRow: row, endCol: col })
@@ -3256,6 +3658,7 @@ export class XlsxDocument {
 
 	private setShown(sheet: SheetId, row: number, col: number, result: ShownResult): void {
 		this.traceShown(sheet, cellKeyOf(row, col))
+		this.workbook.changes.resultsShown(sheet, { startRow: row, startCol: col, endRow: row, endCol: col })
 
 		let map = this.shownResults.get(sheet)
 
@@ -3766,8 +4169,35 @@ export class XlsxDocument {
 	// (giving what it gave then), and the results the edit stored come back from its log. An edit made with no engine
 	// logged none: what the engine now gives is stored.
 	rowsRestored(log: CellLog, which: "before" | "after", changes: SheetChangeSink): void {
+		this.notedRestored(log, which, changes, engine => engine.rowsChanged())
+	}
+
+	// The pivot tables changed: GETPIVOTDATA calculated again, its results stored as recalculate stores them (logged
+	// first).
+	pivotsChanged(log: CellLog | null, changes: SheetChangeSink): void {
 		const engine = this.engine
-		const results = engine === null ? [] : this.guarded(() => engine.rowsChanged())
+
+		if (engine !== null)
+			this.apply(
+				this.guarded(() => engine.pivotsChanged()),
+				log,
+				changes
+			)
+	}
+
+	// pivotsChanged's results undone or redone, as rowsRestored restores rowsChanged's.
+	pivotsRestored(log: CellLog, which: "before" | "after", changes: SheetChangeSink): void {
+		this.notedRestored(log, which, changes, engine => engine.pivotsChanged())
+	}
+
+	private notedRestored(
+		log: CellLog,
+		which: "before" | "after",
+		changes: SheetChangeSink,
+		again: (engine: FormulaEngine) => RecalculatedCell[]
+	): void {
+		const engine = this.engine
+		const results = engine === null ? [] : this.guarded(() => again(engine))
 
 		if (log.size === 0) {
 			this.apply(results, null, changes)
@@ -3897,6 +4327,21 @@ export class XlsxDocument {
 	// Stores recalculated results in their formula cells. A result the engine failed on itself keeps the file's
 	// stored one; with none stored, it is shown, the cell keeps no result and Excel is asked to recalculate.
 	apply(results: readonly RecalculatedCell[], log: CellLog | null, changes: SheetChangeSink): void {
+		const storing = this.storingResults
+
+		this.storingResults = true
+
+		try {
+			this.storeResults(results, log, changes)
+		} finally {
+			this.storingResults = storing
+		}
+	}
+
+	// Results being stored (apply): the change log records them as calculated, not as an edit of their sheet.
+	private storingResults = false
+
+	private storeResults(results: readonly RecalculatedCell[], log: CellLog | null, changes: SheetChangeSink): void {
 		// The values dynamic arrays spill, by sheet: written together (writeCells), as one write per cell rebuilds its
 		// row block each time.
 		const spilled = new Map<SheetId, { row: number; col: number; state: CellState }[]>()
@@ -4317,14 +4762,24 @@ export class XlsxDocument {
 		return bytes
 	}
 
-	cellDetail(cell: SheetCell): { input: string; numFmt: string; style: number; flags: number } {
+	cellDetail(cell: SheetCell): Omit<SheetCellDetail, "details"> {
 		const view = this.cellView(cell.sheet, cell.row, cell.col)
 
-		return { input: view.input ?? view.text, numFmt: this.styles.numFmtCode(view.xf), style: view.style, flags: view.flags }
+		return {
+			input: view.input ?? view.text,
+			numFmt: this.styles.numFmtCode(view.xf),
+			style: view.style,
+			flags: view.flags,
+			locked: this.styles.locked(view.xf),
+			formulaHidden: this.styles.formulaHidden(view.xf),
+			fill: this.styles.fill(view.xf)
+		}
 	}
 
-	// Whether the format's writer can hold what an edit just did (an OpenDocument spreadsheet's).
+	// Results stored from now on may follow from the edit; and whether the format's writer can hold what it does (an
+	// OpenDocument spreadsheet's).
 	beginEdit(command: SheetCommand): void {
+		this.workbook.changes.editBegun()
 		this.writer?.begin?.(this, command)
 	}
 

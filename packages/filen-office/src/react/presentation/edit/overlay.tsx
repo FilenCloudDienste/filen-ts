@@ -7,7 +7,6 @@ import {
 	ROTATE_SNAP,
 	deleteOp,
 	duplicateOp,
-	lineEnds,
 	nudgedShapes,
 	steppedShapes,
 	turnedShapes,
@@ -15,7 +14,19 @@ import {
 	type PlacedShape
 } from "../../../core/presentation/edit/commands/shape"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
-import type { ShapeRef, SlideGrid, SlideRef, Xfrm } from "../../../core/presentation/model"
+import {
+	PATH_CLOSE,
+	PATH_CUBIC,
+	PATH_LINE,
+	PATH_MOVE,
+	PATH_QUAD,
+	type Geometry,
+	type ShapeRef,
+	type SlideGrid,
+	type SlideRef,
+	type Xfrm
+} from "../../../core/presentation/model"
+import { sitePoint } from "../../../core/presentation/connectors"
 import type { SlideRender } from "../../../core/presentation/output"
 import type { CommandResult, PresentationSessionApi } from "../../../dom/presentation/protocol"
 import { snapThreshold, type Guide, type Spacing } from "./guides"
@@ -26,6 +37,7 @@ import {
 	ShapeDrag,
 	boxHandles,
 	boxPoint,
+	endsOf,
 	handleAt,
 	handleCursor,
 	handlePoint,
@@ -35,6 +47,7 @@ import {
 	previewMatrix,
 	rotatePoint,
 	type DragModifiers,
+	type GlueTarget,
 	type HandleHit,
 	type Point,
 	type ShapeDragOptions
@@ -153,12 +166,17 @@ function oneBody(shape: SlideShape): boolean {
 
 // A selected shape as the commands take it: the box the editor shows (an op's, until its render arrives), with the
 // file's locks and whether it is a line.
-function placedOf(shape: SlideShape, expected: ReadonlyMap<number, Xfrm> | undefined): PlacedShape {
+function placedOf(shape: SlideShape, expected: ReadonlyMap<number, PlacedShape> | undefined): PlacedShape {
+	const box = expected?.get(shape.id)
+	const route = box?.route ?? shape.route
+
 	return {
 		id: shape.id,
-		xfrm: expected?.get(shape.id) ?? shape.xfrm,
+		xfrm: box?.xfrm ?? shape.xfrm,
+		...(route === undefined ? {} : { route }),
 		...(shape.locks === undefined ? {} : { locks: shape.locks }),
 		...(shape.line === true ? { line: true as const } : {}),
+		...(shape.connection === undefined ? {} : { connection: shape.connection }),
 		...(shape.space === undefined ? {} : { space: shape.space })
 	}
 }
@@ -180,6 +198,9 @@ function outermostOf(render: SlideRender | undefined, shape: SlideShape): SlideS
 
 // The app's one Mac test (Mod is Cmd), shared with its keymap so the canvas and the app agree.
 const isApple = isMacPlatform
+
+// A preview matrix that draws nothing.
+const HIDDEN: readonly number[] = [0, 0, 0, 0, 0, 0]
 
 function cssMatrix(matrix: readonly number[]): string {
 	return `matrix(${matrix.map(value => String(Math.round((Number.isFinite(value) ? value : 0) * 10000) / 10000)).join(",")})`
@@ -222,9 +243,10 @@ function framePaths(shapes: readonly PlacedShape[], scale: number, handles: bool
 
 		// A line shows as itself with a handle on each end (PowerPoint), any other shape as its box.
 		if (shape.line === true) {
-			const ends = lineEnds(xfrm)
+			const ends = endsOf(shape)
+			const route = shape.route === undefined ? undefined : routeOutline(shape.route, xfrm, k)
 
-			outline += `M${at(ends.start)}L${at(ends.end)}`
+			outline += route ?? `M${at(ends.start)}L${at(ends.end)}`
 
 			if (handles && hasEndHandles(shape)) squares += dot(ends.start) + dot(ends.end)
 
@@ -252,6 +274,60 @@ function framePaths(shapes: readonly PlacedShape[], scale: number, handles: bool
 	}
 
 	return { outline, handles: squares, rotate }
+}
+
+// A connector's route as an SVG path (screen px, `k` px per EMU): each point placed through its box; undefined for one
+// holding an arc.
+function routeOutline(route: Geometry, xfrm: Xfrm, k: number): string | undefined {
+	if (route.kind !== "custom") return undefined
+
+	let out = ""
+
+	for (const path of route.paths) {
+		const kx = path.w > 0 ? xfrm.cx / path.w : 1
+		const ky = path.h > 0 ? xfrm.cy / path.h : 1
+		const coords = path.coords
+		let at = 0
+		const point = (): string => {
+			const placed = sitePoint(xfrm, (coords[at] ?? 0) * kx, (coords[at + 1] ?? 0) * ky)
+
+			at += 2
+
+			return `${(placed.x * k).toFixed(1)} ${(placed.y * k).toFixed(1)}`
+		}
+
+		for (const command of path.commands) {
+			if (command === PATH_MOVE) out += `M${point()}`
+			else if (command === PATH_LINE) out += `L${point()}`
+			else if (command === PATH_CUBIC) out += `C${point()} ${point()} ${point()}`
+			else if (command === PATH_QUAD) out += `Q${point()} ${point()}`
+			else if (command === PATH_CLOSE) out += "Z"
+			else return undefined
+		}
+	}
+
+	return out
+}
+
+// A connector end's glue marks (screen px): the connection sites of the shape under it, and the one it glues to.
+const SITE_RADIUS_PX = 3
+const GLUED_RADIUS_PX = 4
+
+function sitesPath(points: readonly Point[], scale: number, radius: number): string {
+	const k = scale / EMU_PER_PX
+	let path = ""
+
+	for (const point of points) {
+		// A site the deck's format cannot glue to is not one (NaN).
+		if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue
+
+		const x = point.x * k
+		const y = point.y * k
+
+		path += `M${(x - radius).toFixed(1)} ${y.toFixed(1)}a${String(radius)} ${String(radius)} 0 1 0 ${String(2 * radius)} 0a${String(radius)} ${String(radius)} 0 1 0 ${String(-2 * radius)} 0`
+	}
+
+	return path
 }
 
 function guidePath(guides: readonly Guide[], spacing: readonly Spacing[], scale: number): string {
@@ -300,6 +376,8 @@ export function ShapeEditLayer({
 	const handlesRef = useRef<SVGPathElement | null>(null)
 	const rotateRef = useRef<SVGPathElement | null>(null)
 	const guidesRef = useRef<SVGPathElement | null>(null)
+	const sitesRef = useRef<SVGPathElement | null>(null)
+	const gluedRef = useRef<SVGPathElement | null>(null)
 	const marqueeRef = useRef<SVGRectElement | null>(null)
 	const dragRef = useRef<ShapeDrag | undefined>(undefined)
 	const pendingRef = useRef<Pending | undefined>(undefined)
@@ -310,7 +388,7 @@ export function ShapeEditLayer({
 	// Painted layer elements transformed by a preview, with the transform they had.
 	const previewedRef = useRef(new Map<HTMLElement, string>())
 	// Boxes an op wrote that the render does not show yet, and the commands still running.
-	const [expected, setExpected] = useState<ReadonlyMap<number, Xfrm> | undefined>(undefined)
+	const [expected, setExpected] = useState<ReadonlyMap<number, PlacedShape> | undefined>(undefined)
 	const inflightRef = useRef(0)
 	const missesRef = useRef(0)
 	// The formatting keys' runs on selected shapes, one after another.
@@ -357,7 +435,13 @@ export function ShapeEditLayer({
 
 			if (shape === undefined || shape.parent !== undefined) continue
 
-			const delta = sameBox(shape.xfrm, box.xfrm) ? undefined : previewMatrix(shape.xfrm, box.xfrm)
+			// A connector given a new route shows only as its outline (its painted route is not the new one).
+			const delta =
+				box.route !== undefined && box.route !== shape.route
+					? HIDDEN
+					: sameBox(shape.xfrm, box.xfrm)
+						? undefined
+						: previewMatrix(shape.xfrm, box.xfrm)
 
 			for (const index of shape.layers) {
 				const element = elements.get(index)
@@ -372,13 +456,21 @@ export function ShapeEditLayer({
 		}
 	}
 
-	const drawFrames = (boxes: readonly PlacedShape[], guides: readonly Guide[], spacing: readonly Spacing[]): void => {
+	const drawFrames = (
+		boxes: readonly PlacedShape[],
+		guides: readonly Guide[],
+		spacing: readonly Spacing[],
+		sites?: readonly Point[],
+		glued?: Point
+	): void => {
 		const paths = framePaths(boxes, scale, editable && boxes.length <= HANDLES_LIMIT)
 
 		outlineRef.current?.setAttribute("d", paths.outline)
 		handlesRef.current?.setAttribute("d", paths.handles)
 		rotateRef.current?.setAttribute("d", paths.rotate)
 		guidesRef.current?.setAttribute("d", guidePath(guides, spacing, scale))
+		sitesRef.current?.setAttribute("d", sitesPath(sites ?? [], scale, SITE_RADIUS_PX))
+		gluedRef.current?.setAttribute("d", sitesPath(glued === undefined ? [] : [glued], scale, GLUED_RADIUS_PX))
 	}
 
 	// The render arrived: follow the slide, keep what it still has, and drop the boxes it now shows.
@@ -390,7 +482,7 @@ export function ShapeEditLayer({
 
 		if (expected === undefined) return
 
-		const shown = [...expected].every(([id, xfrm]) => {
+		const shown = [...expected].every(([id, { xfrm }]) => {
 			const now = shapeOf(render, id)
 
 			// A member's box comes back through its group's child space, rounded on the way there and back.
@@ -409,7 +501,7 @@ export function ShapeEditLayer({
 		}
 
 		// SlideView paints this render in its own layout effect, after this one: preview on the new layers then.
-		const boxes = [...expected].map(([id, xfrm]) => ({ id, xfrm }))
+		const boxes = [...expected.values()]
 
 		queueMicrotask(() => {
 			previewedRef.current.clear()
@@ -428,7 +520,7 @@ export function ShapeEditLayer({
 		if (boxes !== undefined) {
 			const next = new Map(expected)
 
-			for (const box of boxes) next.set(box.id, box.xfrm)
+			for (const box of boxes) next.set(box.id, box)
 
 			setExpected(next)
 			preview(boxes)
@@ -488,13 +580,24 @@ export function ShapeEditLayer({
 		const others: Bounds[] = []
 
 		for (const shape of shapes)
-			if (!ids.has(shape.id) && shape.id !== outer) others.push(boundsOf(expected?.get(shape.id) ?? shape.xfrm))
+			if (!ids.has(shape.id) && shape.id !== outer) others.push(boundsOf(expected?.get(shape.id)?.xfrm ?? shape.xfrm))
 
 		if (outer !== undefined)
 			for (const shape of siblingShapes(render, first))
-				if (!ids.has(shape.id)) others.push(boundsOf(expected?.get(shape.id) ?? shape.xfrm))
+				if (!ids.has(shape.id)) others.push(boundsOf(expected?.get(shape.id)?.xfrm ?? shape.xfrm))
 
 		return others
+	}
+
+	// The slide's shapes a connector's end glues to: every other top-level shape with connection sites, back to front.
+	const glueTargets = (connector: number): GlueTarget[] => {
+		const out: GlueTarget[] = []
+
+		for (const shape of shapes)
+			if (shape.id !== connector && shape.sites !== undefined && shape.sites.length > 0)
+				out.push({ id: shape.id, xfrm: expected?.get(shape.id)?.xfrm ?? shape.xfrm, sites: shape.sites })
+
+		return out
 	}
 
 	const startDrag = (hit: HandleHit, start: Point): void => {
@@ -511,7 +614,10 @@ export function ShapeEditLayer({
 			...(hit.kind === "end" ? { end: hit.end } : {}),
 			start,
 			snap: snapOf(others),
-			threshold: snapThreshold(scale, EMU_PER_PX)
+			threshold: snapThreshold(scale, EMU_PER_PX),
+			...(hit.kind === "end" && placed.some(shape => shape.id === hit.id && shape.connection !== undefined)
+				? { glue: glueTargets(hit.id) }
+				: {})
 		})
 	}
 
@@ -530,7 +636,7 @@ export function ShapeEditLayer({
 			if (moved.copy === true) restorePreview()
 			else preview(moved.shapes)
 
-			drawFrames(moved.shapes, moved.guides, moved.spacing)
+			drawFrames(moved.shapes, moved.guides, moved.spacing, moved.sites, moved.glued)
 
 			return
 		}
@@ -735,6 +841,8 @@ export function ShapeEditLayer({
 
 		rafRef.current = 0
 		guidesRef.current?.setAttribute("d", "")
+		sitesRef.current?.setAttribute("d", "")
+		gluedRef.current?.setAttribute("d", "")
 
 		if (marqueeRef.current !== null) marqueeRef.current.style.display = "none"
 		if (pointer !== undefined && root?.hasPointerCapture(pointer) === true) root.releasePointerCapture(pointer)
@@ -1063,7 +1171,7 @@ export function ShapeEditLayer({
 	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT)
 	// The group whose members are selected, framed dashed (its box as an op left it until the render shows it).
 	const groupOutline =
-		group === undefined ? "" : framePaths([{ id: group.id, xfrm: expected?.get(group.id) ?? group.xfrm }], scale, false).outline
+		group === undefined ? "" : framePaths([{ id: group.id, xfrm: expected?.get(group.id)?.xfrm ?? group.xfrm }], scale, false).outline
 	const announcement = labels.describe(selected)
 	const keysId = useId()
 
@@ -1142,6 +1250,20 @@ export function ShapeEditLayer({
 					strokeWidth={1}
 					strokeDasharray="4 3"
 					d={groupOutline}
+				/>
+				<path
+					ref={sitesRef}
+					fill="var(--fo-handle, #fff)"
+					stroke={FRAME}
+					strokeWidth={1}
+					d=""
+				/>
+				<path
+					ref={gluedRef}
+					fill={FRAME}
+					stroke={FRAME}
+					strokeWidth={1}
+					d=""
 				/>
 				<rect
 					ref={marqueeRef}

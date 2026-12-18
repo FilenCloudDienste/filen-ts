@@ -1,11 +1,24 @@
 import type { Node } from "prosemirror-model"
+import { XLSX_CONTENT_TYPE } from "../../../xlsx/charts/rows"
+import { CHART_CONTENT_TYPE, newChartParts } from "../../objects/chart"
+import { canGroup, canUngroup, groupDrawings, selectedDrawingPositions, ungroupDrawing } from "../../objects/group"
+import { DIAGRAM_CONTENT_TYPES, namedDrawing, newDiagramParts } from "../../objects/smartart"
+import { pendingMediaRelationship } from "../../pendingMedia"
 import {
+	canInsertFrame,
 	canInsertPicture,
+	canInsertShape,
 	changeDrawing,
 	croppedExtent,
+	drawingEdit,
 	drawingState,
 	floatingPosition,
+	isNewDiagram,
+	frameExtent,
+	insertFrame,
 	insertPicture,
+	insertShape,
+	orderDrawing,
 	pictureRefusal,
 	resizedExtent,
 	sameCrop,
@@ -13,12 +26,17 @@ import {
 	settleMedia,
 	sourceState,
 	type DrawingChanges,
+	type DrawingEdit,
 	type DrawingState
 } from "../../objects/edit"
+import type { DocxEditContext } from "../context"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
-// Pictures, shapes, charts and text boxes as objects: insert a picture, and resize, move, wrap, rotate, crop,
-// describe or delete the drawing the selection is (a node selection of it). Document commands: a drawing in
+// Pictures, shapes, charts, SmartArt and text boxes as objects: insert a picture, a shape, a text box, WordArt, a chart
+// or a SmartArt graphic, and resize,
+// move, wrap, rotate, crop, describe, restack, fill, outline or delete the drawing the selection is (a node
+// selection of it); group the drawings selected (a drawings selection) and ungroup a group this editor made.
+// Document commands: a drawing in
 // a header or text box changes in that story's session, one undo step each.
 //
 // Changes to a drawing's size, position, wrapping, rotation, crop and alt text are never tracked, as in Word:
@@ -41,6 +59,57 @@ function selected(context: DocumentCommandContext): Selected | undefined {
 	const found = selectedDrawing(session.state)
 
 	return found === undefined ? undefined : { ...found, state: drawingState(context.context, found.node) }
+}
+
+// A SmartArt graphic of gallery layout `layout` holding `outline`, laid out in cx × cy EMUs, its parts registered as
+// media (its data naming its drawing); undefined when it cannot be made.
+function diagramParts(context: DocxEditContext, layout: string, outline: string, cx: number, cy: number): DrawingEdit | undefined {
+	const parts = newDiagramParts(layout, outline, cx, cy)
+
+	if (parts === undefined) return undefined
+
+	const media = context.media
+	const drawing = media.add(parts.drawing, { contentType: DIAGRAM_CONTENT_TYPES.drawing })
+	// Laid out before a save, the data names its drawing by the drawing's placeholder; the writer names its part.
+	const data =
+		drawing === undefined
+			? undefined
+			: media.add(namedDrawing(parts.data, pendingMediaRelationship(drawing)), { contentType: DIAGRAM_CONTENT_TYPES.data })
+	const layoutPart = data === undefined ? undefined : media.add(parts.layout, { contentType: DIAGRAM_CONTENT_TYPES.layout })
+	const style = layoutPart === undefined ? undefined : media.add(parts.style, { contentType: DIAGRAM_CONTENT_TYPES.style })
+	const colors = style === undefined ? undefined : media.add(parts.colors, { contentType: DIAGRAM_CONTENT_TYPES.colors })
+
+	settleMedia(context, [drawing, data, layoutPart, style, colors])
+
+	if (drawing === undefined || data === undefined || layoutPart === undefined || style === undefined || colors === undefined)
+		return undefined
+
+	return {
+		diagram: layout,
+		text: outline,
+		diagramData: data,
+		diagramLayout: layoutPart,
+		diagramStyle: style,
+		diagramColors: colors,
+		diagramDrawing: drawing
+	}
+}
+
+// A SmartArt graphic this editor inserted laid out anew for `changes` (its outline, its size).
+function relaidDiagram(context: DocxEditContext, found: Selected, changes: DrawingChanges): DrawingChanges | undefined {
+	const layout = drawingEdit(found.node)?.diagram
+
+	if (layout === undefined) return undefined
+
+	const parts = diagramParts(
+		context,
+		layout,
+		changes.text ?? found.state.text ?? "",
+		changes.cx ?? found.state.cx,
+		changes.cy ?? found.state.cy
+	)
+
+	return parts === undefined ? undefined : { ...changes, ...parts }
 }
 
 function apply(context: DocumentCommandContext, found: Selected, changes: DrawingChanges): boolean {
@@ -71,7 +140,15 @@ const document: DocumentHandlers = {
 
 			if (found?.state.resizable !== true) return false
 
-			return apply(context, found, resizedExtent(found.state, command.cx, command.cy, command.keepRatio === true))
+			const extent = resizedExtent(found.state, command.cx, command.cy, command.keepRatio === true)
+
+			if (!isNewDiagram(found.node)) return apply(context, found, extent)
+			if (extent.cx === found.state.cx && extent.cy === found.state.cy) return false
+
+			// A diagram's drawing is laid out for its size.
+			const relaid = relaidDiagram(context.context, found, extent)
+
+			return relaid !== undefined && apply(context, found, relaid)
 		}
 	},
 	"drawing.position": {
@@ -149,12 +226,134 @@ const document: DocumentHandlers = {
 			)
 		}
 	},
-	"drawing.delete": {
-		enabled: context => selected(context) !== undefined,
-		run: context => {
-			if (selected(context) === undefined) return false
+	"shape.insert": {
+		enabled: context => !context.session.readOnly && canInsertShape(context),
+		run: (context, command) => {
+			const tr = context.session.readOnly ? null : insertShape(context, { preset: command.preset })
 
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"textBox.insert": {
+		enabled: context => !context.session.readOnly && canInsertShape(context),
+		run: (context, command) => {
+			const tr = context.session.readOnly
+				? null
+				: insertShape(context, { preset: "rect", text: command.text, ...(command.wordArt === true ? { wordArt: true } : {}) })
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"drawing.text": {
+		enabled: context => selected(context)?.state.text !== undefined,
+		run: (context, command) => {
+			const found = selected(context)
+
+			// WordArt is its text.
+			if (found?.state.text === undefined || (command.text.trim() === "" && drawingEdit(found.node)?.wordArt === true)) return false
+			if (!isNewDiagram(found.node)) return apply(context, found, { text: command.text })
+			if (command.text === found.state.text) return false
+
+			const relaid = relaidDiagram(context.context, found, { text: command.text })
+
+			return relaid !== undefined && apply(context, found, relaid)
+		}
+	},
+	"drawing.order": {
+		enabled: context => {
+			const state = selected(context)?.state
+
+			return state !== undefined && state.placeable && state.wrap !== "inline"
+		},
+		run: (context, command) => {
+			const found = selected(context)
+
+			if (found === undefined) return false
+
+			const tr = orderDrawing(context.session.state, context.context, found.pos, found.node, command.to)
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"drawing.fill": {
+		enabled: context => selected(context)?.state.fillable === true,
+		run: (context, command) => {
+			const found = selected(context)
+
+			return found?.state.fillable === true && apply(context, found, { fill: command.color })
+		}
+	},
+	"drawing.outline": {
+		enabled: context => selected(context)?.state.outlinable === true,
+		run: (context, command) => {
+			const found = selected(context)
+
+			if (found?.state.outlinable !== true) return false
+
+			return apply(context, found, {
+				...(command.color === undefined ? {} : { line: command.color }),
+				...(command.width === undefined ? {} : { lineWidth: command.width })
+			})
+		}
+	},
+	"chart.insert": {
+		enabled: context => !context.session.readOnly && canInsertFrame(context),
+		run: async (context, command) => {
+			if (context.session.readOnly || !canInsertFrame(context)) return false
+
+			const made = await newChartParts(command.cells, command.chart, command.grouping)
+
+			// The selection may have moved on while the workbook was made.
+			if (made === undefined || context.session.readOnly || !canInsertFrame(context)) return false
+
+			const media = context.context.media
+			const chart = media.add(made.chart, { contentType: CHART_CONTENT_TYPE })
+			const workbook = chart === undefined ? undefined : media.add(made.workbook, { contentType: XLSX_CONTENT_TYPE })
+
+			settleMedia(context.context, [chart, workbook])
+
+			if (chart === undefined || workbook === undefined) return false
+
+			const tr = insertFrame(context, { chart, workbook })
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"smartArt.insert": {
+		enabled: context => !context.session.readOnly && canInsertFrame(context),
+		run: (context, command) => {
+			if (context.session.readOnly || !canInsertFrame(context)) return false
+
+			const extent = frameExtent(context)
+			const parts = diagramParts(context.context, command.layout, command.text, extent.cx, extent.cy)
+			const tr = parts === undefined ? null : insertFrame(context, parts, extent)
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"drawing.group": {
+		enabled: canGroup,
+		run: context => {
+			const tr = groupDrawings(context)
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	"drawing.ungroup": {
+		enabled: canUngroup,
+		run: context => {
+			const tr = ungroupDrawing(context)
+
+			return tr !== null && context.session.dispatch(tr)
+		}
+	},
+	// The drawing selected, or all of the drawings selected.
+	"drawing.delete": {
+		enabled: context => !context.session.readOnly && selectedDrawingPositions(context.session.state).length > 0,
+		run: context => {
 			const session = context.session
+
+			if (session.readOnly || selectedDrawingPositions(session.state).length === 0) return false
 
 			return session.dispatch(session.state.tr.deleteSelection())
 		}

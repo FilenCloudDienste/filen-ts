@@ -2,6 +2,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import {
 	formulaTranslator,
 	pointsInto,
+	renameNameInFormula,
 	renameSheetInFormula,
 	rewriteFormula,
 	sameSheet,
@@ -9,6 +10,7 @@ import {
 	shiftSpan
 } from "../../sheet/refs/formulaRefs"
 import type { AxisShift } from "./axis"
+import { isWordChar } from "../../sheet/refs/scan"
 import { moveReference, type CellMove } from "./moveRefs"
 import { quickShift } from "./quick"
 import { rewriteStructured, type TableEdit } from "./structured"
@@ -22,6 +24,8 @@ import { rewriteStructured, type TableEdit } from "./structured"
 //   the next sheet inside, and one losing every sheet becomes #REF!.
 // - a sheet renamed: references name it anew (quoted when the name needs it).
 // - a sheet moved: a 3-D span whose ends swapped order is written in sheet order.
+// - a defined name renamed: references to it name it anew, where they resolve to it (a local name hides a workbook
+//   name of the same name on its sheet).
 // Structured references (Table1[Col]) name tables and columns, not cells: they become #REF! only when their
 // table or a column they name is deleted.
 
@@ -32,6 +36,15 @@ export type FormulaOp =
 	| { readonly kind: "moveSheet"; readonly order: readonly string[] }
 	// Cells cut and pasted: `target` is the cut range's sheet.
 	| { readonly kind: "moveCells"; readonly target: string; readonly move: CellMove }
+	// `target`: the name's present name; `scope`: the sheet a local name belongs to; `hiding`: for a workbook name,
+	// the sheets holding a local name of the same name.
+	| {
+			readonly kind: "renameName"
+			readonly target: string
+			readonly name: string
+			readonly scope: string | null
+			readonly hiding: readonly string[]
+	  }
 
 // No sheet name holds U+0000 (XML 1.0 cannot carry it), so a reference given it as its sheet is one whose sheet
 // was deleted; the rendered `'\0'!` becomes `#REF!`.
@@ -102,6 +115,18 @@ function unescaped(markup: string): string {
 	})
 }
 
+// Whether text holds `word` (any case) as a whole word: not part of a longer name, element or attribute name.
+function holdsWord(text: string, word: string): boolean {
+	const upper = text.toUpperCase()
+	const target = word.toUpperCase()
+
+	for (let at = upper.indexOf(target); at >= 0; at = upper.indexOf(target, at + 1)) {
+		if (!isWordChar(upper.charCodeAt(at - 1)) && !isWordChar(upper.charCodeAt(at + target.length))) return true
+	}
+
+	return false
+}
+
 function indexOfSheet(order: readonly string[], name: string): number {
 	return order.findIndex(candidate => sameSheet(candidate, name))
 }
@@ -138,6 +163,8 @@ export class FormulaShift {
 		const text = unescaped(markup)
 		const op = this.op
 
+		if (op.kind === "renameName") return holdsWord(text, op.target)
+
 		if (this.tables.size > 0 && text.includes("[")) {
 			const upper = text.toUpperCase()
 
@@ -171,6 +198,7 @@ export class FormulaShift {
 
 		if (op.kind === "axis" && own !== null && sameSheet(own, op.target)) return true
 		if (op.kind === "moveCells" && own !== null && (sameSheet(own, op.target) || sameSheet(own, op.move.to))) return true
+		if (op.kind === "renameName") return holdsWord(text, op.target)
 		if (!text.includes("!")) return false
 		if (op.kind === "moveSheet") return text.includes(":")
 
@@ -219,6 +247,16 @@ export class FormulaShift {
 				)
 			case "renameSheet":
 				return renameSheetInFormula(text, op.target, op.name)
+			case "renameName": {
+				const hiding = op.hiding
+
+				return renameNameInFormula(text, own, {
+					from: op.target,
+					to: op.name,
+					scope: op.scope,
+					hidden: sheet => hiding.some(name => sameSheet(name, sheet))
+				})
+			}
 			case "deleteSheet": {
 				const deleted = indexOfSheet(op.order, op.target)
 				const out = rewriteFormula(text, ref => {

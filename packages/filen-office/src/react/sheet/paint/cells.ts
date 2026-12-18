@@ -834,7 +834,7 @@ function runOnCover(
 			if (run === null || (run.left === run.x && run.right === run.x + run.width)) return
 
 			const { content } = run
-			const font = textFont(content.style, base, theme.font, scale)
+			const font = textFont(content.style, base, theme.font, scale, measurer.faces)
 			const indent = (content.style.indent ?? 0) > 0 ? (content.style.indent ?? 0) * measurer.width(font.css, "   ") : 0
 			const [line] = layoutText(measurer, content.text, content.runs, content.style, {
 				wrap: false,
@@ -925,7 +925,7 @@ function drawCellText(
 	const style = content.style
 	const base = model.style(0)
 	const padding = Math.max(1, Math.round(TEXT_PADDING * scale))
-	const font = textFont(style, base, theme.font, scale)
+	const font = textFont(style, base, theme.font, scale, measurer.faces)
 	const indent = (style.indent ?? 0) > 0 ? (style.indent ?? 0) * measurer.width(font.css, "   ") : 0
 	const avail = Math.max(0, box.width - 2 * padding - indent - 1)
 	const onFill = hasFill(style)

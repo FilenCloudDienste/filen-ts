@@ -95,6 +95,7 @@ const WRITTEN: readonly (readonly [string, string])[] = [
 	["xlink", OdfNs.xlink],
 	["dc", OdfNs.dc],
 	["svg", OdfNs.svg],
+	["draw", OdfNs.draw],
 	["calcext", OdfNs.calcext],
 	["of", OdfNs.of]
 ]
@@ -103,8 +104,12 @@ export interface ContentPlan {
 	readonly source: OdsSource
 	readonly document: XlsxDocument
 	readonly styles: OdsStyleWriter
-	// table:shapes written again, by source table index (charts moved or changed).
+	// table:shapes written again, by source table index (objects on the page moved, deleted or added).
 	readonly shapes?: ReadonlyMap<number, string>
+	// The table:shapes of sheets the source has no table of (a copy's objects), by sheet.
+	readonly freshShapes?: ReadonlyMap<number, string>
+	// Their objects anchored to cells, by sheet: markup by "row,col".
+	readonly freshFrames?: ReadonlyMap<number, ReadonlyMap<string, string>>
 	// Notes and links an edit changed, by sheet.
 	readonly features?: ReadonlyMap<number, SheetFeatures>
 	// Defined names an edit changed, by scope (null: the workbook's, else the sheet's id).
@@ -120,6 +125,8 @@ export interface ContentPlan {
 	readonly shifter?: Shifter | null
 	// What new tables hold beyond the model, by sheet.
 	readonly newTables?: ReadonlyMap<number, NewTable>
+	// calcext:conditional-formats written anew ("" for none), by sheet: in place of a source table's, or added.
+	readonly conditions?: ReadonlyMap<number, string>
 	// The styles planned for every row that could name one, not only those whose tag changes: the plan when the exact
 	// one missed a style (StyleUnplanned).
 	readonly broadStyles?: boolean
@@ -150,11 +157,15 @@ interface TableState {
 	rowsDone: boolean
 	// Row groups open (each one's depth), for outline levels.
 	readonly groups: number[]
+	// The depth of a table:table-rows left out (-1: none), rows regrouped.
+	rowsWrapper: number
 	captureStart: number
 	captureDepth: number
 	// The table's index in the source, and the depth of a table:shapes being replaced (-1: none).
 	readonly index: number
 	shapesDepth: number
+	// Its shapes are written (in place of the source's, or before its columns where it has none).
+	shapesDone: boolean
 	// Its protection is written anew: the source's protection element is not copied.
 	readonly protectionChanged: boolean
 }
@@ -224,6 +235,10 @@ export class ContentWriter implements StreamHandler {
 	private patchDepth = -1
 	// The source table whose calcext:conditional-formats is under way (those moved), null for an element outside.
 	private patchTable: string | null = null
+	// What the element under way is replaced with (formats written anew), null for it patched.
+	private patchWith: string | null = null
+	// Sheets whose formats written anew went out.
+	private readonly conditionsDone = new Set<number>()
 
 	constructor(plan: ContentPlan) {
 		this.plan = plan
@@ -285,6 +300,21 @@ export class ContentWriter implements StreamHandler {
 		return patched
 	}
 
+	// What a new table holds beyond the model: the plan's, with the objects its drawing anchors to its cells.
+	private newTable(entry: XlsxSheetEntry): NewTable {
+		const table = this.plan.newTables?.get(entry.id) ?? NO_NEW_TABLE
+		const objects = this.plan.freshFrames?.get(entry.id)
+
+		if (objects === undefined) return table
+		if (table.frames === undefined) return { ...table, frames: objects }
+
+		const frames = new Map(table.frames)
+
+		for (const [cell, markup] of objects) frames.set(cell, (frames.get(cell) ?? "") + markup)
+
+		return { ...table, frames }
+	}
+
 	private sourceOf(entry: XlsxSheetEntry): OdsTableSource | undefined {
 		return sourceTableOf(this.plan.source, entry) ?? undefined
 	}
@@ -297,7 +327,7 @@ export class ContentWriter implements StreamHandler {
 
 		writer.features = this.plan.features?.get(entry.id) ?? NO_FEATURES
 
-		if (source === null) writer.fresh = this.plan.newTables?.get(entry.id) ?? NO_NEW_TABLE
+		if (source === null) writer.fresh = this.newTable(entry)
 		writer.unheldRows = rows ?? null
 
 		if (this.shifter !== null && source !== null && rows !== undefined)
@@ -378,7 +408,7 @@ export class ContentWriter implements StreamHandler {
 
 			writer.features = this.plan.features?.get(entry.id) ?? NO_FEATURES
 
-			if (source === null) writer.fresh = added ?? NO_NEW_TABLE
+			if (source === null) writer.fresh = this.newTable(entry)
 
 			// Rows past the source's (a merge, a note or a link reaching there): written whole, a row without
 			// properties at the sheet's default height.
@@ -487,16 +517,21 @@ export class ContentWriter implements StreamHandler {
 	private endPatched(end: number): void {
 		const element = decodeUtf8(this.stream.bytes(this.patchStart, end))
 
+		if (this.patchWith !== null) this.replacedWhole()
+
 		this.ownStructure(
-			this.patchTable === null
-				? this.moved(element, (local, value, shifter) =>
-						ADDRESS_ATTRIBUTES.get(local) === "address" ? shifter.address(value) : undefined
-					)
-				: this.movedConditions(element, this.patchTable)
+			this.patchWith !== null
+				? this.patchWith
+				: this.patchTable === null
+					? this.moved(element, (local, value, shifter) =>
+							ADDRESS_ATTRIBUTES.get(local) === "address" ? shifter.address(value) : undefined
+						)
+					: this.movedConditions(element, this.patchTable)
 		)
 		this.patchStart = -1
 		this.patchDepth = -1
 		this.patchTable = null
+		this.patchWith = null
 		this.copyFrom = end
 	}
 
@@ -779,10 +814,11 @@ export class ContentWriter implements StreamHandler {
 			protection
 		)
 
-		const head = `${tag}${protectionChild(protection, this.plan.source.prefixes)}${writer.columns()}`
+		// Its shapes before its columns (ODF 1.3 schema, table:table).
+		const head = `${tag}${protectionChild(protection, this.plan.source.prefixes)}${this.plan.freshShapes?.get(entry.id) ?? ""}${writer.columns()}`
 		// The sheet's own names, after its rows (ODF 1.3 Part 3 §9.1.2).
 		const names = this.namesChanged(entry.id) ? (this.plan.names?.get(entry.id)?.added ?? []) : []
-		const end = this.plan.newTables?.get(entry.id)?.end ?? ""
+		const end = `${this.plan.conditions?.get(entry.id) ?? ""}${this.plan.newTables?.get(entry.id)?.end ?? ""}`
 
 		this.namesDone.add(entry.id)
 
@@ -1057,7 +1093,7 @@ export class ContentWriter implements StreamHandler {
 
 		if (table !== null) {
 			if (name === N["table:table"] && this.stack.length === table.depth) this.closeTable(table, start, end)
-			else this.endInTable(table, name, end)
+			else this.endInTable(table, name, start, end)
 
 			return
 		}
@@ -1154,10 +1190,12 @@ export class ContentWriter implements StreamHandler {
 				columnsDone: true,
 				rowsDone: true,
 				groups: [],
+				rowsWrapper: -1,
 				captureStart: -1,
 				captureDepth: -1,
 				index,
 				shapesDepth: -1,
+				shapesDone: false,
 				protectionChanged: false
 			}
 
@@ -1206,10 +1244,12 @@ export class ContentWriter implements StreamHandler {
 			columnsDone: false,
 			rowsDone: false,
 			groups: [],
+			rowsWrapper: -1,
 			captureStart: -1,
 			captureDepth: -1,
 			index,
 			shapesDepth: -1,
+			shapesDone: false,
 			protectionChanged
 		}
 
@@ -1258,6 +1298,8 @@ export class ContentWriter implements StreamHandler {
 		if (child && name === N["table:shapes"] && shapes !== undefined) {
 			this.flush(start)
 			this.ownStructure(shapes)
+			this.replacedWhole()
+			table.shapesDone = true
 			this.copyFrom = -1
 
 			if (empty) this.copyFrom = end
@@ -1265,6 +1307,18 @@ export class ContentWriter implements StreamHandler {
 
 			return
 		}
+		// A table the source has no table:shapes in: its shapes before its columns (ODF 1.3 schema, table:table).
+		if (
+			child &&
+			shapes !== undefined &&
+			!table.shapesDone &&
+			(COLUMN_NAMES.has(name) || name === N["table:table-row"] || ROW_WRAPPERS.has(name))
+		) {
+			this.flush(start)
+			this.ownStructure(shapes)
+			table.shapesDone = true
+		}
+
 		const inRows = depth > table.depth && this.stack.slice(table.depth, depth - 1).every(id => ROW_WRAPPERS.has(id))
 
 		if (child && COLUMN_NAMES.has(name) && !table.columnsDone) {
@@ -1282,9 +1336,36 @@ export class ContentWriter implements StreamHandler {
 		if (child && table.columnsStart >= 0 && !table.columnsDone) this.endColumns(table, writer, start)
 		if (child && !table.columnsDone && (name === N["table:table-row"] || ROW_WRAPPERS.has(name))) this.endColumns(table, writer, start)
 
+		// Rows regrouped: the source's groups left out, and table:table-rows with them (a wrapper of no meaning, holding
+		// rows alone as table:table-header-rows does, ODF 1.3 schema); the header rows' wrapper inside the groups of its
+		// rows' level.
+		if (inRows && writer.regroup && ROW_WRAPPERS.has(name)) {
+			this.flush(start)
+
+			if (name === N["table:table-header-rows"]) {
+				this.own(writer.headerRowsStart())
+
+				if (empty) writer.headerRowsEnd()
+			} else {
+				if (this.copyFrom >= 0) this.copyFrom = end
+
+				if (!empty) {
+					if (name === N["table:table-row-group"]) table.groups.push(depth)
+					else table.rowsWrapper = depth
+				}
+
+				return
+			}
+		}
+
 		if (name === N["table:table-row"] && inRows) {
 			const tag = this.stream.bytes(start, end)
 			const decision = writer.rowStart(tag, table.groups.length)
+
+			if (decision === "pass" && writer.passNest !== "") {
+				this.flush(start)
+				this.own(writer.passNest)
+			}
 
 			// Nothing inside a row matters here (its cells are the writer's): its end is looked for alone.
 			if (!empty) {
@@ -1325,13 +1406,21 @@ export class ContentWriter implements StreamHandler {
 			table.rowsDone = true
 		}
 
-		// Its conditional formats, where the sheets moved: taken whole and written again moved.
-		if (child && name === N["calcext:conditional-formats"] && this.shifter !== null) {
+		// Its conditional formats, where the sheets moved: taken whole and written again moved; where they are written
+		// anew, replaced (a second element of the table left out).
+		const anew = child && name === N["calcext:conditional-formats"] ? this.plan.conditions?.get(writer.entry.id) : undefined
+
+		if (child && name === N["calcext:conditional-formats"] && (this.shifter !== null || anew !== undefined)) {
 			this.flush(start)
 			this.copyFrom = -1
 			this.patchStart = start
 			this.patchDepth = depth
 			this.patchTable = this.plan.source.tables[table.index]?.name ?? ""
+
+			if (anew !== undefined) {
+				this.patchWith = this.conditionsDone.has(writer.entry.id) ? "" : anew
+				this.conditionsDone.add(writer.entry.id)
+			}
 
 			if (empty) this.endPatched(end)
 		}
@@ -1365,7 +1454,7 @@ export class ContentWriter implements StreamHandler {
 		writer.hasRowsStarted = true
 	}
 
-	private endInTable(table: TableState, name: number, end: number): void {
+	private endInTable(table: TableState, name: number, start: number, end: number): void {
 		const writer = table.writer
 
 		if (writer === null) return
@@ -1391,7 +1480,26 @@ export class ContentWriter implements StreamHandler {
 			return
 		}
 
-		if (name === N["table:table-row-group"] && table.groups[table.groups.length - 1] === this.stack.length) table.groups.pop()
+		if (name === N["table:table-row-group"] && table.groups[table.groups.length - 1] === this.stack.length) {
+			table.groups.pop()
+
+			if (writer.regroup) {
+				this.flush(start)
+				if (this.copyFrom >= 0) this.copyFrom = end
+			}
+
+			return
+		}
+
+		if (name === N["table:table-rows"] && table.rowsWrapper === this.stack.length) {
+			table.rowsWrapper = -1
+			this.flush(start)
+			if (this.copyFrom >= 0) this.copyFrom = end
+
+			return
+		}
+
+		if (writer.regroup && name === N["table:table-header-rows"] && !table.rowsDone) writer.headerRowsEnd()
 	}
 
 	private endRow(table: TableState, writer: TableWriter, end: number): void {
@@ -1433,6 +1541,14 @@ export class ContentWriter implements StreamHandler {
 		if (!table.rowsDone) this.own(writer.rowsEnd())
 
 		this.newNames(writer.entry.id, start)
+
+		// Formats written anew for a table the source held none in: after its names, as LibreOffice writes them.
+		const conditions = this.plan.conditions?.get(writer.entry.id)
+
+		if (conditions !== undefined && !this.conditionsDone.has(writer.entry.id)) {
+			this.conditionsDone.add(writer.entry.id)
+			this.ownStructure(conditions)
+		}
 
 		this.flush(end)
 		this.table = null

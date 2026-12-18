@@ -39,6 +39,18 @@ export function readSheetTable(bytes: Uint8Array, sheet: string): SheetTable | n
 
 	if (ref === undefined || name === undefined) return null
 
+	return {
+		name: decodeXstring(name),
+		sheet,
+		ref,
+		headerRows: Number(document.attribute(root, "headerRowCount") ?? "1"),
+		totalsRows: Number(document.attribute(root, "totalsRowCount") ?? "0"),
+		columns: tableColumnNames(document, root)
+	}
+}
+
+// A table part's column names in order, their _xHHHH_ escapes undone.
+export function tableColumnNames(document: XmlDocument, root: number): string[] {
 	const columns: string[] = []
 
 	for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
@@ -48,14 +60,7 @@ export function readSheetTable(bytes: Uint8Array, sheet: string): SheetTable | n
 			if (document.localName(column) === "tableColumn") columns.push(decodeXstring(document.attribute(column, "name") ?? ""))
 	}
 
-	return {
-		name: decodeXstring(name),
-		sheet,
-		ref,
-		headerRows: Number(document.attribute(root, "headerRowCount") ?? "1"),
-		totalsRows: Number(document.attribute(root, "totalsRowCount") ?? "0"),
-		columns
-	}
+	return columns
 }
 
 function quotedSheet(sheet: string): string {
@@ -194,12 +199,19 @@ function areaOf(table: SheetTable, specifier: string, row: number): SheetRange |
 	}
 }
 
+// A name before a bracket, from where it is matched: a table name may hold any letter (Umsätze[Betrag]).
+const WORD = /[\p{L}_\\][\p{L}\p{N}_.\\]*/uy
+// Another workbook's index, from where it is matched ([1]Sheet!A1).
+const WORKBOOK = /\[\d+\]/y
+
 // `text` with every structured reference as the range it names; null when one cannot be said. `here` is the cell
-// the formula is in (a this-row reference, and a reference without a table name inside its own table).
+// the formula is in (a this-row reference, and a reference without a table name inside its own table). With `only`
+// (a table's upper-case name), references to that table alone are resolved and the others kept as they are.
 export function resolveStructured(
 	text: string,
 	tables: ReadonlyMap<string, SheetTable>,
-	here: { readonly sheet: string; readonly row: number; readonly col: number }
+	here: { readonly sheet: string; readonly row: number; readonly col: number },
+	only?: string
 ): string | null {
 	let out = ""
 	let at = 0
@@ -219,11 +231,15 @@ export function resolveStructured(
 			continue
 		}
 
-		const word = /^[A-Za-z_\\][\w.\\]*/.exec(text.slice(at))?.[0] ?? ""
+		WORD.lastIndex = at
+
+		const word = WORD.exec(text)?.[0] ?? ""
 		const open = at + word.length
 
 		// [1]Sheet!A1 names another workbook, not a table.
-		if (word === "" && /^\[\d+\]/.test(text.slice(at))) {
+		WORKBOOK.lastIndex = at
+
+		if (word === "" && WORKBOOK.test(text)) {
 			const end = text.indexOf("]", at) + 1
 
 			out += text.slice(at, end)
@@ -232,7 +248,7 @@ export function resolveStructured(
 			continue
 		}
 
-		if (text[open] === "[" && (word === "" ? /[\s(,;=+\-*/&^<>:%!]$|^$/.test(out) : !/[\w.!$]$/.test(out))) {
+		if (text[open] === "[" && (word === "" ? /[\s(,;=+\-*/&^<>:%!]$|^$/.test(out) : !/[\p{L}\p{N}_.!$]$/u.test(out))) {
 			const end = bracketEnd(text, open)
 			const table =
 				word === ""
@@ -245,6 +261,13 @@ export function resolveStructured(
 								here.col <= candidate.ref.endCol
 						)
 					: tables.get(word.toUpperCase())
+
+			if (only !== undefined && end >= 0 && (table === undefined || table.name.toUpperCase() !== only)) {
+				out += text.slice(at, end)
+				at = end
+
+				continue
+			}
 
 			if (end < 0 || table === undefined) return null
 

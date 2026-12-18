@@ -1,10 +1,17 @@
 import type { Node } from "prosemirror-model"
 import { docxSchema, type DocxEditorSession } from "../edit/index"
-import { listMarkerText, markVanishes } from "../layout/content"
+import { drawnPictureBullet, listMarkerText, markVanishes } from "../layout/content"
 import { numberText } from "../layout/fields"
 import { NoteNumbering, type NoteNumberingSnapshot } from "../layout/notes"
 import { revisionHidden } from "../model/kinds"
-import { NumberingCounters, sameCounts, type CounterSnapshot } from "../numbering/index"
+import {
+	NumberingCounters,
+	sameCounts,
+	type CounterSnapshot,
+	type ListMarker,
+	type Numbering,
+	type PictureBullet
+} from "../numbering/index"
 import type { PagedEditor } from "../paged/index"
 import { symbolTable, symbolText } from "../../fonts/index"
 import type { NotePositionProps } from "../props/index"
@@ -47,7 +54,6 @@ export function markerCopy(session: CountedStory, paragraph: Node, text: string,
 // The counting state before a row of a long table.
 interface RowState {
 	readonly lists: CounterSnapshot | undefined
-	readonly news: ReadonlyMap<string, number>
 	readonly notes: NoteNumberingSnapshot
 }
 
@@ -59,10 +65,6 @@ interface TableCount {
 }
 
 function sameState(a: RowState, b: RowState): boolean {
-	if (a.news.size !== b.news.size) return false
-
-	for (const [key, value] of a.news) if (b.news.get(key) !== value) return false
-
 	return (
 		a.notes.footnoteNext === b.notes.footnoteNext &&
 		a.notes.endnoteNext === b.notes.endnoteNext &&
@@ -75,7 +77,6 @@ function sameState(a: RowState, b: RowState): boolean {
 interface Checkpoint {
 	readonly index: number
 	readonly lists: CounterSnapshot | undefined
-	readonly news: ReadonlyMap<string, number>
 	readonly notes: NoteNumberingSnapshot
 	// The paragraph before it hid its mark (it joins this block's first paragraph).
 	readonly joined: boolean
@@ -89,6 +90,16 @@ function continued(node: Node): boolean {
 	return node.type === nodes.table_cell && node.attrs["vMerge"] === "continue"
 }
 
+// The marker of a list a command made: a symbol font's codes as the characters they draw (the paragraph's
+// formatting does not know the definition before a save, so markerText cannot).
+function plannedMarkerText(counted: ListMarker): string {
+	const text = listMarkerText(counted)
+	const font = counted.level.run.fonts?.ascii
+	const table = font === undefined ? undefined : symbolTable(font)
+
+	return table === undefined ? text : symbolText(table, text)
+}
+
 // What counting reads of a story: its document, its formats and its part (a session's, or a story only shown).
 export type CountedStory = Pick<DocxEditorSession, "formats" | "context" | "story">
 
@@ -96,7 +107,9 @@ export type CountedStory = Pick<DocxEditorSession, "formats" | "context" | "stor
 // before the first one asked for. Checkpoints after a block that changed are dropped (see invalidate).
 export class StoryCounters {
 	private readonly editor: PagedEditor
-	private readonly counters: NumberingCounters | undefined
+	private counters: NumberingCounters | undefined
+	// The definitions counted with: the document's, with the lists commands made as a save writes them.
+	private numbering: Numbering | undefined
 	private readonly notes: NoteNumbering
 	// Sections of the document give notes properties of their own (else the document's apply throughout).
 	private readonly sectioned: boolean
@@ -111,6 +124,7 @@ export class StoryCounters {
 		const part = session.story.part
 
 		this.editor = editor
+		this.numbering = numbering
 		this.counters = numbering === undefined ? undefined : new NumberingCounters(numbering)
 		this.notes = new NoteNumbering(model)
 		this.sectioned =
@@ -162,7 +176,8 @@ export class StoryCounters {
 		return { footnotes: props.footnotes, endnotes: props.endnotes }
 	}
 
-	// Calls `marker` for each paragraph showing a list marker and `note` for each note reference of blocks
+	// Calls `marker` for each paragraph showing a list marker (with its counter value and the picture it draws in
+	// place of its text, if any) and `note` for each note reference of blocks
 	// [from, to) of `doc` (positions from `positionOf`); of a long table's rows, only those `wanted` says hold
 	// positions asked for (all of them without it).
 	count(
@@ -171,11 +186,18 @@ export class StoryCounters {
 		from: number,
 		to: number,
 		positionOf: (index: number) => number,
-		marker: (pos: number, text: string, paragraph: Node, suffix: MarkerSuffix) => void,
+		marker: (
+			pos: number,
+			text: string,
+			paragraph: Node,
+			suffix: MarkerSuffix,
+			value: number,
+			picture: PictureBullet | undefined
+		) => void,
 		note: (pos: number, text: string) => void,
 		wanted?: (from: number, to: number) => boolean
 	): void {
-		const counters = this.counters
+		const counters = this.countersFor(session)
 		const notes = this.notes
 		const view = this.editor.view
 		const body = session.story.story.kind === "body"
@@ -184,7 +206,6 @@ export class StoryCounters {
 		while (k >= 0 && (this.checkpoints[k]?.index ?? 0) > from) k--
 
 		const checkpoint = k >= 0 ? this.checkpoints[k] : undefined
-		const news = new Map(checkpoint?.news ?? [])
 
 		if (checkpoint?.lists === undefined) counters?.reset()
 		else counters?.restore(checkpoint.lists)
@@ -209,28 +230,17 @@ export class StoryCounters {
 				revisionHidden(typeof revision === "number" ? revision : 0, view) || markVanishes(resolver.paragraphMark(format), false)
 
 			if (!joined && typeof direct === "number" && direct < 0) {
-				// A list a command made (not in the numbering part until saved): Word's first bullet or decimal level.
-				const list = formats.newLists.get(direct)
+				// A list a command made: counted with the definitions the pages lay out with (those a save writes).
+				const planned = this.editor.edits.numIds.get(direct)
 				const ilvl = paragraph.attrs["ilvl"]
-				const key = `${String(direct)}:${String(typeof ilvl === "number" ? ilvl : 0)}`
-				const value = (news.get(key) ?? 0) + 1
+				const counted =
+					planned === undefined || counters === undefined
+						? undefined
+						: counters.next(planned, typeof ilvl === "number" ? ilvl : 0)
+				const text = counted === undefined ? "" : plannedMarkerText(counted)
 
-				news.set(key, value)
-
-				// The first level of one AutoFormat started counts from its typed number in its format.
-				const first = typeof ilvl === "number" && ilvl > 0 ? undefined : list?.first
-
-				if (shown && list !== undefined)
-					marker(
-						pos + 1,
-						list.kind === "bullet"
-							? "•"
-							: first === undefined
-								? `${String(value)}.`
-								: `${numberText(first.start + value - 1, first.format)}${first.suffix}`,
-						paragraph,
-						"tab"
-					)
+				if (shown && counted !== undefined && (text.length > 0 || counted.suffix !== "nothing"))
+					marker(pos + 1, text, paragraph, counted.suffix, counted.value, drawnPictureBullet(counted))
 			} else if (!joined) {
 				const numbering = format.props.numbering
 
@@ -248,7 +258,7 @@ export class StoryCounters {
 						run !== undefined &&
 						!run.vanish
 					)
-						marker(pos + 1, text, paragraph, counted.suffix)
+						marker(pos + 1, text, paragraph, counted.suffix, counted.value, drawnPictureBullet(counted))
 				}
 			}
 
@@ -280,14 +290,10 @@ export class StoryCounters {
 				}
 			})
 		}
-		const state = (): RowState => ({ lists: counters?.snapshot(), news: new Map(news), notes: notes.snapshot() })
+		const state = (): RowState => ({ lists: counters?.snapshot(), notes: notes.snapshot() })
 		const restore = (to: RowState): void => {
 			if (to.lists === undefined) counters?.reset()
 			else counters?.restore(to.lists)
-
-			news.clear()
-
-			for (const [key, value] of to.news) news.set(key, value)
 
 			notes.restore(to.notes)
 		}
@@ -365,7 +371,7 @@ export class StoryCounters {
 
 		for (let index = checkpoint?.index ?? 0; index < to && index < doc.childCount; index++) {
 			if (index % CHECKPOINT === 0 && (this.checkpoints.at(-1)?.index ?? -1) < index)
-				this.checkpoints.push({ index, lists: counters?.snapshot(), news: new Map(news), notes: notes.snapshot(), joined })
+				this.checkpoints.push({ index, lists: counters?.snapshot(), notes: notes.snapshot(), joined })
 
 			const block = doc.child(index)
 			const start = positionOf(index)
@@ -390,6 +396,24 @@ export class StoryCounters {
 				notes.startSection(section.footnotes, section.endnotes, false)
 			}
 		}
+	}
+
+	// The counters, counting with the definitions planned now (lists commands made added): the counts kept stay
+	// valid, by abstract definition.
+	private countersFor(session: CountedStory): NumberingCounters | undefined {
+		const numbering =
+			session.context.newLists.size === 0
+				? session.context.numbering
+				: (this.editor.edits.listNumbering(session.context.newLists) ?? session.context.numbering)
+
+		if (numbering !== this.numbering && numbering !== undefined) {
+			if (this.counters === undefined) this.counters = new NumberingCounters(numbering)
+			else this.counters.use(numbering)
+		}
+
+		this.numbering = numbering
+
+		return this.counters
 	}
 
 	// Whether `node` holds anything counted (a numbered paragraph, a note reference): kept per node, so a long
@@ -420,4 +444,41 @@ export class StoryCounters {
 
 		return found
 	}
+}
+
+// The number the list item at the caret shows (what Set Numbering Value starts from), counted as the pages count
+// it, over the story up to the caret's top-level block; undefined where no list marker shows.
+export function listValueAtCaret(editor: PagedEditor): number | undefined {
+	const session = editor.session
+	const state = session.state
+	const $from = state.selection.$from
+
+	if ($from.parent.type !== nodes.paragraph || $from.depth < 1) return undefined
+
+	const doc = state.doc
+	const index = $from.index(0)
+	const target = $from.before() + 1
+	const starts: number[] = []
+	let pos = 0
+	let value: number | undefined
+
+	for (let k = 0; k <= index; k++) {
+		starts.push(pos)
+		pos += doc.child(k).nodeSize
+	}
+
+	new StoryCounters(editor, session).count(
+		session,
+		doc,
+		index,
+		index + 1,
+		at => starts[at] ?? pos,
+		(at, _text, _paragraph, _suffix, counted) => {
+			if (at === target) value = counted
+		},
+		() => undefined,
+		(from, to) => from <= target && target < to
+	)
+
+	return value
 }

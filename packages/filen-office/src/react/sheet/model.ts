@@ -31,6 +31,7 @@ import {
 	type SheetWorkbookInfo,
 	type SheetWritability
 } from "../../core/sheet/protocol"
+import { tableExpansion } from "../../core/sheet/tables"
 import { createGridAxis, type GridAxis } from "./axis"
 import { checkEntry, type SheetEntryHook } from "./layers"
 import { RowFitter, type TextMeasure } from "./rowFit"
@@ -232,6 +233,12 @@ export function cellsEditable(snapshot: Pick<SheetGridSnapshot, "sheets" | "shee
 	return kind === undefined || kind === "worksheet"
 }
 
+// Whether the sheet's structure takes an edit (an outline button's press): not view-only, the session alive, a
+// worksheet. Its protection is the session's to refuse.
+export function structureEditable(snapshot: SheetGridSnapshot): boolean {
+	return !snapshot.readOnly && snapshot.failed === null && snapshot.writability.state !== "viewOnly" && cellsEditable(snapshot)
+}
+
 // Whether an entry can start in the active cell: not view-only, the session alive, a worksheet, the cell not locked.
 export function canEditSnapshot(snapshot: SheetGridSnapshot): boolean {
 	const { writability, failed, active, readOnly } = snapshot
@@ -285,6 +292,8 @@ export class SheetGridModel {
 	// leaves it alone.
 	private readonly pendingOwners = new Map<string, number>()
 	private commits = 0
+	// The table AutoExpansions in flight, run in turn.
+	private expansion: Promise<void> = Promise.resolve()
 	private readonly mergeMemo = new WeakMap<Uint32Array, SheetRange[]>()
 	private axesMemo: {
 		layout: SheetLayout
@@ -314,6 +323,7 @@ export class SheetGridModel {
 	// The latest copy or cut, and whether its moving border shows (until Esc, an edit, or a cut's paste).
 	private clip: SheetGridClip | null = null
 	private clipShown = false
+	private readonly clipListeners = new Set<() => void>()
 	// Rows without a height of their own fitted to the wrapped text an edit changes (rowFit.ts).
 	private readonly fitter = new RowFitter(this)
 
@@ -1210,7 +1220,35 @@ export class SheetGridModel {
 
 		this.repaint()
 
+		if (checked.text !== "") {
+			// One after another: each reads the tables as the one before left them (its answer carries the layout).
+			const expansion = this.expansion.then(() => this.expandTable(editing.sheet, editing.row, editing.col))
+
+			this.expansion = expansion
+			await expansion
+		}
+
 		return true
+	}
+
+	// An entry typed just below or right of a table grows it (Excel's AutoExpansion), as an undo step of its own; one
+	// the session refuses (the table cannot grow there) leaves the entry as it was.
+	private async expandTable(sheet: SheetId, row: number, col: number): Promise<void> {
+		if (this.disposed) return
+
+		const tables = this.layouts.get(sheet)?.extensions?.tables?.tables
+
+		if (tables === undefined) return
+
+		const grow = tableExpansion(tables, row, col)
+
+		if (grow === null) return
+
+		try {
+			await this.command({ type: "table.resize", sheet, row: grow.row, col: grow.col, range: grow.range }, false)
+		} catch {
+			// The session failed: a "failed" event says so.
+		}
 	}
 
 	// --- Clipboard ---
@@ -1220,6 +1258,20 @@ export class SheetGridModel {
 		this.clip = clip
 		this.clipShown = true
 		this.repaint()
+		this.clipChanged()
+	}
+
+	// The moving border showing another copy or none (setClip, cancelClip, an edit, undo, redo); returns the detach.
+	onClip(listener: () => void): () => void {
+		this.clipListeners.add(listener)
+
+		return () => {
+			this.clipListeners.delete(listener)
+		}
+	}
+
+	private clipChanged(): void {
+		for (const listener of this.clipListeners) listener()
 	}
 
 	// The id a paste of the latest copy names; none once a cut was cancelled.
@@ -1242,6 +1294,7 @@ export class SheetGridModel {
 		if (this.clip?.cut === true) this.clip = null
 
 		this.repaint()
+		this.clipChanged()
 
 		return true
 	}
@@ -1254,12 +1307,13 @@ export class SheetGridModel {
 		if (clip === null || !this.clipShown) return
 
 		if ((command.type === "clipboard.paste" || command.type === "clipboard.pasteHtml") && command.clip === clip.id) {
-			// Paste Values pastes a cut as a copy: the cut still waits.
-			if (!clip.cut || (command.type === "clipboard.paste" && command.values === true)) return
+			// Paste Values and Paste Special paste a cut as a copy: the cut still waits.
+			if (!clip.cut || (command.type === "clipboard.paste" && (command.values === true || command.special !== undefined))) return
 
 			this.clip = { ...clip, cut: false }
 			this.clipShown = false
 			this.repaint()
+			this.clipChanged()
 
 			return
 		}

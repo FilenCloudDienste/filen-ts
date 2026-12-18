@@ -17,6 +17,30 @@ export const previewSheetRibbon = {
 	previewSheetRibbonNotes: "Notes",
 	/** Spreadsheet editor — ribbon group on the Data tab: sorting and filtering */
 	previewSheetRibbonSortFilter: "Sort and filter",
+	/** Spreadsheet editor — ribbon group on the Data tab: grouping rows and columns under outline levels */
+	previewSheetRibbonOutline: "Outline",
+	/** Spreadsheet editor — Outline dropdown: puts the selected rows or columns in a group that can be collapsed */
+	previewSheetRibbonGroup: "Group",
+	/** Group dropdown item — groups the selected rows */
+	previewSheetRibbonGroupRows: "Group rows",
+	/** Group dropdown item — groups the selected columns */
+	previewSheetRibbonGroupColumns: "Group columns",
+	/** Spreadsheet editor — Outline dropdown: takes the selected rows or columns out of their group */
+	previewSheetRibbonUngroup: "Ungroup",
+	/** Ungroup dropdown item — ungroups the selected rows */
+	previewSheetRibbonUngroupRows: "Ungroup rows",
+	/** Ungroup dropdown item — ungroups the selected columns */
+	previewSheetRibbonUngroupColumns: "Ungroup columns",
+	/** Group dropdown item — builds row and column groups from the sheet's summary formulas (SUM of the rows above, etc.) */
+	previewSheetRibbonAutoOutline: "Auto outline",
+	/** Ungroup dropdown item — removes every row and column group of the sheet */
+	previewSheetRibbonClearOutline: "Clear outline",
+	/** Spreadsheet editor — Outline group button: expands the collapsed group whose summary row or column is selected */
+	previewSheetRibbonShowDetail: "Show detail",
+	/** Spreadsheet editor — Outline group button: collapses the group at the selected row or column */
+	previewSheetRibbonHideDetail: "Hide detail",
+	/** Toast when Auto outline finds nothing to group: no formula sums up a range of the rows or columns next to it */
+	previewSheetNoOutline: "Can't create an outline. No formula here sums up the rows or columns next to it.",
 	/** Spreadsheet editor — ribbon group on the Data tab: data validation */
 	previewSheetRibbonDataTools: "Data tools",
 	/** Spreadsheet editor — ribbon group on the Review tab: protecting the sheet or the workbook */

@@ -448,6 +448,7 @@ describe.skipIf(!existsSync(WORKSHOP) || !existsSync(LIFECYCLE))("ODP layouts an
 	})
 })
 
+// Every preset the gallery offers; ODP writes them all.
 const PRESETS = Object.values(SHAPE_GALLERY).flat()
 
 describe("inserting preset shapes on ODP", () => {

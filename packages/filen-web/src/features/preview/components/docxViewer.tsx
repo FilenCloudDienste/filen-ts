@@ -261,22 +261,34 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 						</DocxPasswordBoundary>
 					)
 
-				return format === "rtf" || (format === "odt" && edit && editing !== undefined) ? (
+				// An OpenDocument file is probed for a password where it is shown only: one without opens as any other.
+				return format === "rtf" || format === "odt" ? (
 					<RtfDocument
 						item={item}
+						name={alt}
 						bytes={ready.bytes}
 						edit={edit && editing !== undefined}
 						format={format === "odt" ? "odt" : "rtf"}
 						{...(format === "odt" ? { unopened: standard } : {})}
 					>
 						{rtf => {
+							// Download as ▸ PDF: the package the viewer shows, laid out again in the PDF worker; a
+							// password-encrypted file's password is asked and checked first, then protects the PDF.
+							const pdf: DocxPdfExportTarget = {
+								fileName: alt,
+								source: () => ({ kind: "held", take: rtf.take, untranslated: rtf.untranslated }),
+								...(rtf.integrity === undefined || rtf.checkPassword === undefined
+									? {}
+									: { encryptedFile: ready.bytes, checkPassword: rtf.checkPassword })
+							}
 							const viewer = (
 								<DocxDocumentView
 									content={{ host: rtf.host, bytes: rtf.bytes, file: null }}
 									alt={alt}
 									format="docx"
-									encrypted={undefined}
+									encrypted={rtf.integrity}
 									context={{ anon, archive, linked: isLinkedEmbedItem(item), origin }}
+									pdf={pdf}
 								/>
 							)
 
@@ -286,6 +298,11 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 								<DocxEditView
 									bytes={rtf.editing.docx}
 									backend={rtf.editing.backend}
+									encryptionIntegrity={rtf.integrity}
+									// A PDF asks for and checks the password and is protected with it; no unprotected copy.
+									{...(rtf.integrity === undefined || rtf.checkPassword === undefined
+										? {}
+										: { encryptedFile: ready.bytes, checkPassword: rtf.checkPassword })}
 									alt={alt}
 									writable={editing.writable}
 									renamed={editing.renamed}

@@ -18,6 +18,7 @@ import { rasterOpaque, rasterSize } from "../../../core/docx/objects/images"
 import { DocxMediaCache } from "../../docx/media"
 import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
+import { paintDrawingEffects } from "../../docx/paint/effects"
 import type { SheetGridModel } from "../model"
 import type { SheetGridHandle } from "../SheetGrid"
 import { settled } from "../settled"
@@ -1187,11 +1188,14 @@ function ObjectDrawing(props: {
 			})
 			// A sheet has no font loading of its own: text draws in the fonts installed by the names it gives, as cells do.
 			const runFonts = installedRunFonts(rendered.drawing.texts)
+			const idPrefix = paintId()
 			const svg = paintDrawing(runFonts === undefined ? rendered.drawing : { ...rendered.drawing, runFonts }, {
 				document,
-				idPrefix: paintId(),
+				idPrefix,
 				imageUrl: image => inline.get(image) ?? partUrls.get(image.svgPartName ?? image.partName ?? "")
 			})
+
+			paintDrawingEffects(svg, rendered.drawing.effects, rendered.drawing.width, rendered.drawing.height, idPrefix)
 
 			host.current?.replaceChildren(svg)
 			release(shownMedia.current)

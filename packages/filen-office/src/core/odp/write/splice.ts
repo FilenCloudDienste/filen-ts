@@ -40,7 +40,8 @@ import { odpDesignStyles } from "./emit/design"
 import { IDENTITY, OdpShapeWriter, hasAspects, type Aspects } from "./emit/shape"
 import { newPage, pageAspects, pageChanges, startTag, timingPieces } from "./emit/slide"
 import { odpTransitionPar, odpTransitionSound, pageIdOf, placeTransitionPar, transitionParOf, withTransitionPar } from "./emit/transition"
-import { odpOwnParagraphSource, odpParagraphKey, odpParagraphTargets, odpTargetIds, odpTimingRoot } from "../../anim/odf"
+import { odpOwnParagraphSource, odpParagraphKey, odpParagraphTargets, odpTimingRoot } from "../../anim/odf"
+import { odpGlueTargets, odpNamedShapes } from "./emit/connector"
 import { newSettingsMarkup, pageNames, renameIds, settingsMarkup } from "./integrity"
 import { withManifestEntries } from "./manifestPrune"
 import { settingsAttributes, type SettingsAttribute } from "./emit/presentation"
@@ -61,7 +62,7 @@ import {
 import { isRefused } from "../../presentation/refusal"
 import { sameBytes } from "../../docx/write/bytes"
 
-// The splice of an ODP save (§1.5.4): content.xml is written as the pages of the deck in order, each untouched page
+// The splice of an ODP save: content.xml is written as the pages of the deck in order, each untouched page
 // copied as its byte span of the source (no parse), each touched page parsed as its fragment and spliced element by
 // element (only the shapes that differ from the source's reading of the same page are written, the rest copied by
 // span), a page an op made written whole. New automatic styles go at the end of office:automatic-styles; custom shows
@@ -337,6 +338,7 @@ export function shapeAspects(target: readonly ShapeNode[], pristine: readonly Sh
 			...(shape.name === was.name ? {} : { name: true }),
 			...(shape.hidden === was.hidden ? {} : { hidden: true }),
 			...(sameDigest(shape.actions, was.actions) ? {} : { actions: true }),
+			...(sameDigest(shape.connection, was.connection) ? {} : { connection: true }),
 			...((shape.frame?.kind === "table" || shape.frame?.kind === "chart") && !sameDigest(shape.frame, was.frame)
 				? { frame: true }
 				: {})
@@ -700,19 +702,21 @@ class Splicer {
 		// The ids this save gives source elements, set on them below, and carried by any copy of them a rewrite makes.
 		const given = new Map<number, (readonly [string, string])[]>()
 
-		if (aspects.timing === true) {
-			for (const [id, name] of targetIds) {
-				const src = shapeById(node.shapes, id)?.src
+		// A shape a connector is glued to is named whether or not the page's timing is written.
+		const glued = targetIds.size === 0 ? undefined : odpGlueTargets(node.shapes)
 
-				if (src?.format === "odp" && src.fragment === fragment.offset)
-					given.set(src.node, [
-						["xml:id", name],
-						["draw:id", name]
-					])
-			}
+		for (const [id, name] of targetIds) {
+			const src = aspects.timing === true || glued?.has(id) === true ? shapeById(node.shapes, id)?.src : undefined
 
-			for (const entry of paragraphIds.values()) if (entry.node >= 0) given.set(entry.node, [["xml:id", entry.name]])
+			if (src?.format === "odp" && src.fragment === fragment.offset)
+				given.set(src.node, [
+					["xml:id", name],
+					["draw:id", name]
+				])
 		}
+
+		if (aspects.timing === true)
+			for (const entry of paragraphIds.values()) if (entry.node >= 0) given.set(entry.node, [["xml:id", entry.name]])
 
 		this.given = given.size === 0 ? undefined : { document, ids: given }
 
@@ -817,13 +821,14 @@ class Splicer {
 		return bytes
 	}
 
-	// Every shape the page's timing targets that has no id of its own gets one unique in the document.
+	// Every shape the page's timing targets or its connectors are glued to that has no id of its own gets one unique in
+	// the document.
 	private targetIds(fragment: Fragment, node: SlideNode): Map<number, string> {
 		const out = new Map<number, string>()
 
 		this.ids ??= contentIds(this.parts.content.bytes)
 
-		for (const id of odpTargetIds(node.timing)) {
+		for (const id of odpNamedShapes(node)) {
 			const shape = shapeById(node.shapes, id)
 
 			if (shape === undefined) continue

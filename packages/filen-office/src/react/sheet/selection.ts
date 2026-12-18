@@ -8,6 +8,7 @@ import {
 	type SheetRange,
 	type SheetSelectionState
 } from "../../core/sheet/protocol"
+import type {} from "../../core/xlsx/edit/outline"
 
 // A sheet's selection as Excel keeps it: one or more ranges (Ctrl adds one), the active cell inside the last, and
 // the last range's anchor and moving end (Shift extends from the anchor, the active cell staying put).
@@ -127,6 +128,28 @@ export function axisMove(
 	const move = only !== undefined ? { sheet, axis, ...only } : { sheet, axis, spans }
 
 	return type === "axis.insert" ? { type, ...move } : { type, ...move }
+}
+
+// The rows (columns) of every range grouped or ungrouped, as Excel's Group and Ungroup: whole columns selected group
+// columns, anything else rows, unless `axis` names one.
+export function outlineCommand(
+	op: "group" | "ungroup",
+	sheet: SheetId,
+	ranges: readonly SheetRange[],
+	axis: SheetAxis = ranges.length > 0 && ranges.every(range => rangeAxis(range) === "cols") ? "cols" : "rows"
+): SheetCommandOf<"axis.outline"> {
+	const spans = ranges.map(range =>
+		axis === "rows" ? { start: range.startRow, end: range.endRow } : { start: range.startCol, end: range.endCol }
+	)
+
+	return { type: "axis.outline", sheet, axis, edit: { op, spans } }
+}
+
+// Excel's Show Detail and Hide Detail at the active cell: on its column when whole columns are selected, else its row.
+export function detailCommand(op: "showDetail" | "hideDetail", sheet: SheetId, selection: GridSelection): SheetCommandOf<"axis.outline"> {
+	const axis = selection.ranges.every(range => rangeAxis(range) === "cols") ? "cols" : "rows"
+
+	return { type: "axis.outline", sheet, axis, edit: { op, at: axis === "rows" ? selection.active.row : selection.active.col } }
 }
 
 export function toSelectionState(selection: GridSelection): SheetSelectionState {

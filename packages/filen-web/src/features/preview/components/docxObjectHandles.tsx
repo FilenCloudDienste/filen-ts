@@ -1,7 +1,7 @@
 import { isImeKeydown } from "@filen/shared/keymap"
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react"
 import type { DocxDrawingContext, DocxEditorCommand } from "@filen/office/core/docx/edit"
-import { hitObject, type PagedEditor } from "@filen/office/core/docx/paged"
+import { drawingPageBoxes, hitObject, type PagedEditor } from "@filen/office/core/docx/paged"
 import {
 	CropDrag,
 	DRAWING_HANDLES,
@@ -161,6 +161,11 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 		listener => editor.subscribe(listener),
 		() => editor.snapshot().context.drawing
 	)
+	// Several drawings selected (shift and a press on each): a frame around each, no handles.
+	const several = useSyncExternalStore(
+		listener => editor.subscribe(listener),
+		() => editor.snapshot().context.drawings
+	)
 	const crop = useDrawingCrop(execute)
 	const [frame, setFrame] = useState(() => pressedFrame(press, page.index))
 	const [preview, setPreview] = useState<Preview | null>(null)
@@ -206,6 +211,15 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 			}
 
 			editor.exitStory()
+		}
+
+		const context = editor.snapshot().context
+
+		// Shift and a press adds the drawing to those selected, or takes it out.
+		if (press.shiftKey && (context.drawing !== null || context.drawings !== null)) {
+			editor.select({ pos: hit.pos, affinity: 1, page: page.index, line: 0, atom: true }, true)
+
+			return
 		}
 
 		const selection = editor.selection()
@@ -262,6 +276,25 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 			})
 		})
 	}, [shown, editor, page.index, page.zoom])
+
+	if (several !== null) {
+		const frames = [...drawingPageBoxes(editor, several)].filter(([, found]) => found.page === page.index)
+
+		return frames.length === 0 ? null : (
+			<div
+				data-docx-object-handles
+				style={{ "--fo-object-frame": "var(--primary)" } as CSSProperties}
+			>
+				{frames.map(([pos, found]) => (
+					<div
+						key={pos}
+						data-fo-object-frame
+						style={{ left: found.box.x, top: found.box.y, width: found.box.width, height: found.box.height }}
+					/>
+				))}
+			</div>
+		)
+	}
 
 	if (shown === null || drawing === null) {
 		return null

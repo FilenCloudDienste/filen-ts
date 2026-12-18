@@ -6,13 +6,8 @@ import { singleReference } from "../../sheet/refs/formulaRefs"
 import { cellName } from "../../sheet/refs/cellRef"
 import { chartBook } from "../../xlsx/charts/book"
 import { readChartInfo, type ChartInfo, type ChartPlotInfo, type ChartType } from "../../xlsx/charts/model"
-import type { DrawingAnchor } from "../../xlsx/drawings/anchor"
-import { readDrawingPart } from "../../xlsx/drawings/read"
-import { drawingStore } from "../../xlsx/drawings/store"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { Namespaces, XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
-import { EMU_PER_PT } from "../convert/shapes"
-import { parseCaptured } from "../read/captured"
 import { odsSource, type OdsSource } from "../source"
 import { addressBoxes } from "../unheld"
 import { ofSheetName } from "../formula/toOf"
@@ -20,21 +15,18 @@ import { ODF_LEGENDS, chartOf, labelProperties, translateChart, type OdsChartSou
 
 // What a save writes of the charts an edit changed. A chart the editor changed is its object's content.xml patched
 // where the chart part now differs from what was read (title, legend, plot type and grouping, axes, series and their
-// cells, data labels), every other part of the object kept as it is; a page-anchored frame moved, resized or deleted
-// is its table's table:shapes with that frame's attributes changed. The patched object is read back and must give the
-// chart as edited. Anything else refuses (ChartRefused), and a chart the reading could not carry whole
-// (OdsChartSource.refusal) is never written.
+// cells, data labels), every other part of the object kept as it is (its frame is the drawing's, drawings/write.ts).
+// The patched object is read back and must give the chart as edited. Anything else refuses (ChartRefused), and a
+// chart the reading could not carry whole (OdsChartSource.refusal) is never written.
 
 export class ChartRefused extends Error {}
 
 export interface OdsChartWrite {
 	// Object parts written again (Object 1/content.xml...).
 	readonly replace: readonly PartChange[]
-	// table:shapes written again, by source table index.
-	readonly shapes: ReadonlyMap<number, string>
 }
 
-export const NO_CHART_WRITE: OdsChartWrite = { replace: [], shapes: new Map() }
+export const NO_CHART_WRITE: OdsChartWrite = { replace: [] }
 
 function refuse(why: string): never {
 	throw new ChartRefused(`A chart edit cannot be written to the OpenDocument file: ${why}`)
@@ -596,18 +588,6 @@ interface Proof<T> {
 }
 
 const chartProofs = new WeakMap<OdsChartSource, Proof<Uint8Array | null>>()
-const frameProofs = new WeakMap<OdsSource, Map<string, Proof<string | null>>>()
-
-function frameProofsOf(source: OdsSource): Map<string, Proof<string | null>> {
-	let proofs = frameProofs.get(source)
-
-	if (proofs === undefined) {
-		proofs = new Map()
-		frameProofs.set(source, proofs)
-	}
-
-	return proofs
-}
 
 function proved<T>(known: Proof<T> | undefined, now: Uint8Array, ownSheet: string, prove: () => T, keep: (proof: Proof<T>) => void): T {
 	if (known !== undefined && known.now === now && known.ownSheet === ownSheet) {
@@ -672,124 +652,17 @@ export function odsChartsRefusal(document: XlsxDocument): string | null {
 	}
 }
 
-// --- Frames ---
-
-function anchorKey(anchor: DrawingAnchor | null | undefined): string {
-	return JSON.stringify(anchor ?? null)
-}
-
-function points(emu: number): string {
-	return `${Math.round((emu / EMU_PER_PT) * 1e6) / 1e6}pt`
-}
-
-// A table's table:shapes with its page-anchored frames moved or deleted as the drawing now has them; null when none
-// changed.
-function framesWritten(source: OdsSource, charts: readonly OdsChartSource[], read: Uint8Array, now: Uint8Array | null): string | null {
-	const before = readDrawingPart(parseXml(read)).objects
-	const after = now === null ? [] : readDrawingPart(parseXml(now)).objects
-
-	// What a frame says of itself beside its place (its name, alternative text, whether hidden) is not written.
-	for (const object of after) {
-		const was = before.find(candidate => candidate.chartRelationship === object.chartRelationship)
-
-		if (was !== undefined && (was.name !== object.name || was.alt !== object.alt || was.hidden !== object.hidden))
-			refuse("a frame's name, alternative text or visibility")
-	}
-
-	if (before.length === after.length && before.every((object, k) => anchorKey(object.anchor) === anchorKey(after[k]?.anchor))) return null
-	if (after.some(object => object.chartRelationship === null || !charts.some(chart => chart.relationship === object.chartRelationship)))
-		refuse("objects added to the sheet")
-
-	const markup = charts[0]?.shapes
-	const captured = markup === undefined ? null : parseCaptured(markup, source.prefixes)
-	const editor = captured === null ? null : new XmlEditor(captured.document)
-	const frames: number[] = []
-
-	if (captured !== null)
-		for (let node = captured.document.firstChildElement(captured.node); node >= 0; node = captured.document.nextSiblingElement(node))
-			frames.push(node)
-
-	let changed = false
-
-	for (const chart of charts) {
-		const was = before[chart.anchor]
-		const moved = after.find(object => object.chartRelationship === chart.relationship)
-
-		if (anchorKey(was?.anchor) === anchorKey(moved?.anchor)) continue
-		if (chart.place.kind !== "page" || editor === null) refuse("a frame anchored to a cell moved or deleted")
-
-		const frame = frames[chart.place.frame] ?? -1
-
-		if (frame < 0) refuse("a frame the sheet lacks")
-
-		changed = true
-
-		if (moved === undefined) {
-			editor.remove(frame)
-
-			continue
-		}
-
-		const anchor = moved.anchor
-
-		if (anchor === null || anchor.mode !== "absolute") refuse("a frame anchored to the page given another anchor")
-
-		editor.setAttribute(frame, "svg:x", points(anchor.x))
-		editor.setAttribute(frame, "svg:y", points(anchor.y))
-		editor.setAttribute(frame, "svg:width", points(anchor.cx))
-		editor.setAttribute(frame, "svg:height", points(anchor.cy))
-	}
-
-	if (!changed || editor === null) return null
-
-	const serialized = decodeUtf8(editor.serialize())
-
-	return serialized.slice(serialized.indexOf(">") + 1, serialized.lastIndexOf("</captured>"))
-}
-
 function written(document: XlsxDocument, source: OdsSource): OdsChartWrite {
 	const book = chartBook(document.workbook)
 	const replace: PartChange[] = []
-	const shapes = new Map<number, string>()
-	const drawings = new Map<string, OdsChartSource[]>()
 
 	for (const chart of source.charts) {
 		const object = chartObject(source, chart, book.bytes(chart.part))
 
 		if (object !== null) replace.push({ name: `${chart.object}/content.xml`, bytes: object })
-
-		const list = drawings.get(chart.drawing)
-
-		if (list === undefined) drawings.set(chart.drawing, [chart])
-		else list.push(chart)
 	}
 
-	const store = drawingStore(document.workbook)
-	const proofs = frameProofsOf(source)
-
-	for (const [name, charts] of drawings) {
-		const read = source.parts.get(name)
-		const now = store.bytes(name)
-
-		if (read === undefined || now === undefined || now === read) continue
-
-		// A drawing removed holds no bytes to key a proof on: proved each time.
-		const markup =
-			now === null
-				? framesWritten(source, charts, read, null)
-				: proved(
-						proofs.get(name),
-						now,
-						"",
-						() => framesWritten(source, charts, read, now),
-						proof => proofs.set(name, proof)
-					)
-		const table = charts[0]?.table
-
-		if (markup !== null && table !== undefined) shapes.set(table, markup)
-	}
-
-	return { replace, shapes }
+	return { replace }
 }
 
 export async function writeOdsCharts(document: XlsxDocument, source: OdsSource): Promise<OdsChartWrite> {

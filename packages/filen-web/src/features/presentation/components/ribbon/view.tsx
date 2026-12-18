@@ -1,9 +1,10 @@
 import { useTranslation } from "react-i18next"
-import { MaximizeIcon, PanelLeftIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react"
+import { LayoutTemplateIcon, MaximizeIcon, PanelLeftIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react"
 import { canZoomIn, canZoomOut } from "@filen/office/dom/docx"
 import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
 import { PaneToggles } from "@/features/presentation/components/slideControls"
+import { SlideMasterViewButton } from "@/features/presentation/components/ribbon/slideMaster"
 import { usePresentationEditor, type PresentationZoomView } from "@/features/presentation/hooks/usePresentationSession"
 import { StatusZoomMenu, ZoomControls, type FitShortcuts } from "@/features/preview/components/commandBarControls"
 import { ZOOM_CONTROLS_WIDTH, type ZoomFit } from "@/features/preview/components/commandBar.logic"
@@ -19,6 +20,21 @@ const FITS: readonly ZoomFit[] = ["fitPage"]
 const FIT_SHORTCUTS: FitShortcuts = { fitPage: "presentation.zoomFit" }
 
 export const viewGroups: PresentationGroups = context => [
+	// The Slide Master view: a PowerPoint deck's masters and layouts, edited where the deck can be (not at phone widths,
+	// where the slide takes the screen).
+	...(context.editor?.info.format === "pptx" && context.editable && !context.phone
+		? [
+				{
+					id: "masterViews",
+					label: context.t("previewPptxRibbonMasterViews", { ns: "preview" }),
+					icon: LayoutTemplateIcon,
+					width: 116,
+					priority: 1,
+					single: true,
+					content: <SlideMasterViewButton />
+				}
+			]
+		: []),
 	{
 		id: "panes",
 		label: context.t("previewPptxRibbonPanes", { ns: "preview" }),

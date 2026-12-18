@@ -25,8 +25,10 @@ export interface PdfWidgetSummary {
 	readonly type: PdfWidgetType
 	// The field's fully qualified name (never shown to the user, never used as a DOM name).
 	readonly field: string
-	// The field's tooltip (/TU), its accessible name; "" without one.
+	// The field's accessible name: its tooltip (/TU), else its partial name.
 	readonly label: string
+	// The field's own tooltip (/TU); "" without one.
+	readonly tooltip: string
 	// Text, the first chosen option's export value, a checkbox's or radio button's state ("Off" when off).
 	readonly value: string
 	// A choice field's chosen export values (several in a multiple-selection list).

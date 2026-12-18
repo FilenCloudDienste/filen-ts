@@ -7,11 +7,12 @@ import type { DrawingAnchor, DrawingMarker } from "../../xlsx/drawings/anchor"
 import { readDrawingPart, type DrawingObjectRecord } from "../../xlsx/drawings/read"
 import { ColFlag, RowFlag, rowRunAt, type XlsxColRange, type XlsxSheetModel } from "../../xlsx/model/types"
 import type { XlsxWorkbook } from "../../xlsx/model/workbook"
-import { decodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
+import { decodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import type { SheetView } from "../write/sheet"
 import { chartObject } from "./chart"
 import { EMU_PER_PT, ShapeStyles, ShapeWriter, cmLength } from "./shapes"
 import { drawingReader } from "../../drawingml/reader"
+import { BLIP_EMBED, frameMarkup, imageMarkup, objectMarkup } from "../drawings/frame"
 
 // A sheet's drawing (ECMA-376 Part 1 §20.5) as frames anchored to their cells (ODF 1.3 Part 3 §10.4.3 draw:frame
 // in a table:table-cell, at its offset in the cell, LibreOffice's form): pictures as draw:image of the package's
@@ -297,10 +298,7 @@ export async function sheetFrames(
 
 	const add = (object: DrawingObjectRecord, inner: string, box: ReturnType<typeof placement>): void => {
 		const key = `${String(box.row)},${String(box.col)}`
-		const frame =
-			`<draw:frame draw:z-index="${String(z++)}"${object.name === "" ? "" : ` draw:name="${escapeAttribute(object.name)}"`}` +
-			` svg:width="${cmLength(Math.max(0, box.cx))}" svg:height="${cmLength(Math.max(0, box.cy))}" svg:x="${cmLength(Math.max(0, box.x))}" svg:y="${cmLength(Math.max(0, box.y))}">` +
-			`${inner}${object.alt === "" ? "" : `<svg:desc>${escapeText(object.alt)}</svg:desc>`}</draw:frame>`
+		const frame = frameMarkup(z++, object.name, box, cmLength, inner, object.alt)
 
 		frames.set(key, (frames.get(key) ?? "") + frame)
 	}
@@ -326,7 +324,7 @@ export async function sheetFrames(
 
 		if (object.kind === "picture") {
 			const markup = decodeUtf8(document.raw(object.content))
-			const embed = /<(?:\w+:)?blip\b[^>]*\s(?:\w+:)?embed="([^"]*)"/.exec(markup)?.[1]
+			const embed = BLIP_EMBED.exec(markup)?.[1]
 			const part = target(embed)
 			const entry = part === undefined ? undefined : workbook.parts.get(part)
 
@@ -340,11 +338,7 @@ export async function sheetFrames(
 
 			const path = files.pictureAt(part) ?? files.picture(part, await workbook.parts.read(part), entry.contentType)
 
-			add(
-				object,
-				`<draw:image xlink:href="${escapeAttribute(path)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="${escapeAttribute(entry.contentType)}"/>`,
-				box
-			)
+			add(object, imageMarkup(path, entry.contentType), box)
 
 			continue
 		}
@@ -368,11 +362,7 @@ export async function sheetFrames(
 
 			const name = files.object(written.content)
 
-			add(
-				object,
-				`<draw:object draw:notify-on-update-of-ranges="${escapeAttribute(written.ranges)}" xlink:href="./${escapeAttribute(name)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>`,
-				box
-			)
+			add(object, objectMarkup(written.ranges, name), box)
 
 			continue
 		}

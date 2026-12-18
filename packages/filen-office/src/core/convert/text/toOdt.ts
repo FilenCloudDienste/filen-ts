@@ -3,7 +3,16 @@ import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { OdfStyleResolver, readContentPrologue } from "../../odf/index"
 import { OdfStyleSheet } from "../../odf/styles"
 import { boxAttributes } from "../../odp/write/emit/shape"
-import { BytePieces, bytesSource, deflatesWell, memorySink, writeZip, type Relationships, type ZipPlanItem } from "../../opc/index"
+import {
+	BytePieces,
+	bytesSource,
+	deflatesWell,
+	memorySink,
+	writeZip,
+	type Relationships,
+	type Slicing,
+	type ZipPlanItem
+} from "../../opc/index"
 import { entryPictureSize, type PictureSize } from "../../opc/pictureSize"
 import { StyleMapper } from "../../odt/styles"
 import {
@@ -23,6 +32,7 @@ import { StyleChains } from "../../odt/write/meaning"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import { LOWERED_NAMESPACES, LoweredIds, Lowering, MAX_TABLE_COLUMNS, type PartLinks, type Theme } from "./lower"
+import { graphicAttributes, OdtDrawings, SHAPE_STYLE_NAME, type DrawingHost } from "./odtDrawings"
 import { convertLists, convertStyles, FontFaces, pt, StyleNames, type ConvertedLists } from "./odtStyles"
 import { LossyCounts, TextConversionError, type TextRefusalReason } from "./report"
 import { isOn, NUMBER_FORMATS } from "./shared"
@@ -31,8 +41,9 @@ import { docToDocx } from "./toDocx"
 // A WordprocessingML document (.docx, .docm, .dotx, .dotm) as an OpenDocument text (ODF 1.3): each story lowered to
 // what the ODF writer's emitter writes (lower.ts), the styles, lists and sections converted (odtStyles.ts), the blocks
 // written by the emitter the ODT writer rewrites blocks with (core/odt/write/emit.ts), pictures and text boxes as
-// frames, headers and footers in master pages. A block the emitter cannot write is written with its text and
-// paragraph style only, and counted; nothing is dropped silently.
+// frames, shapes, groups, charts and SmartArt as drawing shapes and chart objects (odtDrawings.ts), headers and footers
+// in master pages. A block the emitter cannot write is written with its text and paragraph style only, and counted;
+// nothing is dropped silently.
 
 export interface ToOdtOptions {
 	readonly turns?: RtfTurns | undefined
@@ -186,6 +197,9 @@ const FOOTNOTE_POSITIONS: Readonly<Record<string, string>> = {
 	sectEnd: "section",
 	docEnd: "document"
 }
+// The lowered forms of a shape, group, chart or diagram (lower.ts `drawn`).
+const DRAWN = new Set(["sp", "cxnSp", "grpSp", "chart", "diagram"])
+
 function child(document: XmlDocument, node: number, local: string): number {
 	for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at))
 		if (document.localName(at) === local) return at
@@ -251,13 +265,17 @@ function partLinks(relationships: Relationships | undefined): PartLinks {
 	}
 }
 
-async function themeOf(pkg: DocxPackage): Promise<Theme | undefined> {
+// The theme part's fonts, and the part as read (the drawings take their colours from it).
+async function themeOf(
+	pkg: DocxPackage,
+	slicing: Slicing | undefined
+): Promise<{ readonly fonts: Theme | undefined; readonly document: XmlDocument | undefined }> {
 	const part = pkg.part("theme")
 
-	if (part === undefined) return undefined
+	if (part === undefined) return { fonts: undefined, document: undefined }
 
 	try {
-		const document = await pkg.xml(part)
+		const document = await pkg.xml(part, slicing)
 		const scheme = (local: "majorFont" | "minorFont"): Theme["major"] => {
 			const font = descendant(document, document.documentElement(), local)
 			const face = (name: string): string | undefined => {
@@ -276,7 +294,7 @@ async function themeOf(pkg: DocxPackage): Promise<Theme | undefined> {
 			}
 		}
 
-		return { major: scheme("majorFont"), minor: scheme("minorFont") }
+		return { fonts: { major: scheme("majorFont"), minor: scheme("minorFont") }, document }
 	} finally {
 		pkg.release(part)
 	}
@@ -321,11 +339,13 @@ class Converter {
 	private readonly ids = new LoweredIds()
 	private readonly fonts = new FontFaces()
 	private readonly taken = new Set<string>()
-	private readonly names = new StyleNames(this.taken)
+	private readonly names = new StyleNames(this.taken, SHAPE_STYLE_NAME)
 	// Pictures by source part: their path in the ODF package.
 	private readonly media = new Map<string, string>()
 	// Cropped pictures' own sizes (points) by source part, from their headers; undefined for a size no header states.
 	private readonly pictureSizes = new Map<string, PictureSize | undefined>()
+	// Shapes, groups, charts and diagrams.
+	private readonly drawings = new OdtDrawings()
 	// Tracked changes' regions as written (text:tracked-changes), and those whose blocks are still being written.
 	private readonly changes: Uint8Array[] = []
 	private pendingChanges: { readonly open: string; readonly deleted: string; readonly close: string }[] = []
@@ -346,6 +366,13 @@ class Converter {
 
 	private async xml(part: string | undefined): Promise<XmlDocument | undefined> {
 		return part === undefined ? undefined : this.pkg.xml(part, this.job?.aborting)
+	}
+
+	// What the frames lowered since the last call need before they are written: cropped pictures' sizes, the parts
+	// and theme the shapes, charts and diagrams draw from.
+	private async readDrawn(): Promise<void> {
+		await this.sizeCropped()
+		await this.drawings.read(this.pkg, this.ids, this.job?.aborting)
 	}
 
 	// The own size of each picture lowering found cropped since the last call (fo:clip is in lengths of it), read
@@ -400,8 +427,10 @@ class Converter {
 		const evenAndOdd = settings !== undefined && child(settings, settingsRoot, "evenAndOddHeaders") >= 0
 		const protection = this.protection(settings)
 		const tracking = protection.tracking || (settings !== undefined && isOn(settings, child(settings, settingsRoot, "trackRevisions")))
-		const theme = await themeOf(pkg)
-		const lowering = new Lowering(lossy, this.ids, theme)
+		const theme = await themeOf(pkg, this.job?.aborting)
+		const lowering = new Lowering(lossy, this.ids, theme.fonts)
+
+		this.drawings.useTheme(theme.document)
 
 		lowering.budget(LOWERED_BUDGET)
 		const normalized = async (kind: string): Promise<XmlDocument | undefined> => {
@@ -445,7 +474,7 @@ class Converter {
 			const lowered = lowering.notes(await pkg.xml(part, this.job?.aborting), await this.links(part), kind)
 
 			pkg.release(part)
-			await this.sizeCropped()
+			await this.readDrawn()
 			this.lowered.set(kind, parseXml(encodeUtf8(lowered)))
 			await turn(this.job)
 		}
@@ -555,7 +584,7 @@ class Converter {
 
 			const lowered = lowering.lowerBlocks(body.blocks.slice(from, to), to >= body.blocks.length)
 
-			await this.sizeCropped()
+			await this.readDrawn()
 
 			const document = parseXml(encodeUtf8(lowered.xml))
 			const nodes = children(document, child(document, document.documentElement(), "body"))
@@ -648,7 +677,7 @@ class Converter {
 		const masterText = this.continuable(this.resolved(stylesStream, masterStyles))
 		const stylesXml =
 			`${XML_DECLARATION}<office:document-styles ${ROOT_NAMESPACES} office:version="1.3">${this.fonts.markup()}` +
-			`<office:styles>${commonStyles}${notesConfiguration}</office:styles>` +
+			`<office:styles>${commonStyles}${notesConfiguration}${this.drawings.stylesMarkup()}</office:styles>` +
 			`<office:automatic-styles>${masters.layouts}${stylesStream.registry.used([masterText])}</office:automatic-styles>` +
 			`<office:master-styles>${masterText}</office:master-styles></office:document-styles>`
 		const settingsXml =
@@ -807,7 +836,7 @@ class Converter {
 
 			document = parseXml(encodeUtf8(lowering.story(source, await this.links(part), root)))
 			this.pkg.release(part)
-			await this.sizeCropped()
+			await this.readDrawn()
 		}
 
 		this.stories.set(part, document)
@@ -996,7 +1025,7 @@ class Converter {
 	): AsyncGenerator<string> {
 		const parts = lowering.tableStream(table)
 
-		await this.sizeCropped()
+		await this.readDrawn()
 
 		const lowered = (inner: string): XmlDocument =>
 			parseXml(encodeUtf8(`<w:document ${LOWERED_NAMESPACES}><w:body>${inner}</w:body></w:document>`))
@@ -1024,7 +1053,7 @@ class Converter {
 
 			const rows = lowering.tableRows(parts.rows.slice(from, from + STREAMED_ROWS), parts.width)
 
-			await this.sizeCropped()
+			await this.readDrawn()
 
 			const document = lowered(`${parts.head}${rows}</w:tbl>`)
 			const node = child(document, child(document, document.documentElement(), "body"), "tbl")
@@ -1114,7 +1143,7 @@ class Converter {
 		if (last) {
 			const tail = lowering.lowerBlocks([], true)
 
-			await this.sizeCropped()
+			await this.readDrawn()
 
 			const document = parseXml(encodeUtf8(tail.xml))
 
@@ -1344,9 +1373,16 @@ class Converter {
 						break
 					}
 					case "drawing": {
-						const box = descendant(document, item, "txbxContent")
+						// Every text box and shape's text, after the paragraph.
+						const boxes = (node: number): void => {
+							for (const at of children(document, node)) {
+								if (document.localName(at) === "txbxContent")
+									for (const block of children(document, at)) after.push(this.plainBlock(stream, document, block))
+								else boxes(at)
+							}
+						}
 
-						if (box >= 0) for (const block of children(document, box)) after.push(this.plainBlock(stream, document, block))
+						boxes(item)
 
 						break
 					}
@@ -1420,26 +1456,22 @@ class Converter {
 			if (value > 0) graphic.set(`fo:margin-${side}`, cm(value))
 		}
 
+		const titled = `${title === "" ? "" : `<svg:title>${escapeText(title)}</svg:title>`}${description === "" ? "" : `<svg:desc>${escapeText(description)}</svg:desc>`}`
+		const drawn = children(document, holder).find(node => DRAWN.has(document.localName(node)))
+
+		if (drawn !== undefined)
+			return this.drawings.write(
+				document,
+				drawn,
+				{ anchor, position, graphic, box: { x: offsetX ?? 0, y: offsetY ?? 0, cx: width, cy: height }, titled },
+				this.drawingHost(stream)
+			)
+
 		const box = child(document, holder, "txbxContent")
 		let content: string
 
 		if (box >= 0) {
-			const blocks = children(document, box)
-			// An emitter of its own: the text box's lists and spans are its own.
-			const nested = new OdfEmitter(stream.context)
-			const notes = stream.context.notes?.size ?? 0
-			let markup: string
-
-			try {
-				markup = nested.blocks(document, blocks)
-			} catch (error) {
-				if (!(error instanceof OdtWriteRefusal)) throw error
-
-				stream.context.notes?.rollback(notes)
-				this.lossy.add("blockFormat")
-				markup = blocks.map(block => this.plainBlock(stream, document, block)).join("")
-			}
-
+			const markup = this.boxText(stream, document, box)
 			const insets = child(document, holder, "bodyPr")
 
 			for (const [side, attribute, fallback] of [
@@ -1470,14 +1502,7 @@ class Converter {
 				return ""
 			}
 
-			let path = this.media.get(part)
-
-			if (path === undefined) {
-				const extension = (/\.([A-Za-z0-9]+)$/u.exec(part)?.[1] ?? "png").toLowerCase()
-
-				path = `Pictures/${String(this.media.size + 1)}.${extension}`
-				this.media.set(part, path)
-			}
+			const path = this.mediaPath(part)
 
 			this.pictureLook(document, holder, blip, part, graphic)
 
@@ -1504,15 +1529,79 @@ class Converter {
 			content = `<draw:image xlink:href="${escapeAttribute(path)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>`
 		}
 
-		const attributes = [...graphic]
-			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-			.map(([name, value]) => ` ${name}="${escapeAttribute(value)}"`)
-			.join("")
-		const style = stream.registry.style("graphic", "fr", "", `<style:graphic-properties${attributes}/>`)
+		const style = stream.registry.style("graphic", "fr", "", `<style:graphic-properties${graphicAttributes(graphic)}/>`)
 		const name = stream.registry.name(box >= 0 ? "Frame" : "Image", true)
-		const titled = `${title === "" ? "" : `<svg:title>${escapeText(title)}</svg:title>`}${description === "" ? "" : `<svg:desc>${escapeText(description)}</svg:desc>`}`
 
 		return `<draw:frame draw:style-name="${escapeAttribute(style)}" draw:name="${escapeAttribute(name)}"${anchor}${position} svg:width="${cm(width)}" svg:height="${cm(height)}"${turned}>${content}${titled}</draw:frame>`
+	}
+
+	// The package path a picture part is copied to.
+	private mediaPath(part: string): string {
+		let path = this.media.get(part)
+
+		if (path === undefined) {
+			const extension = (/\.([A-Za-z0-9]+)$/u.exec(part)?.[1] ?? "png").toLowerCase()
+
+			path = `Pictures/${String(this.media.size + 1)}.${extension}`
+			this.media.set(part, path)
+		}
+
+		return path
+	}
+
+	// A text box's blocks, by an emitter of its own (its lists and spans are its own); a run the emitter refuses as
+	// plain blocks, counted.
+	private boxText(stream: Stream, document: XmlDocument, box: number): string {
+		const blocks = children(document, box)
+		const nested = new OdfEmitter(stream.context)
+		const notes = stream.context.notes?.size ?? 0
+
+		try {
+			return nested.blocks(document, blocks)
+		} catch (error) {
+			if (!(error instanceof OdtWriteRefusal)) throw error
+
+			stream.context.notes?.rollback(notes)
+			this.lossy.add("blockFormat")
+
+			return blocks.map(block => this.plainBlock(stream, document, block)).join("")
+		}
+	}
+
+	// What the drawing writer writes a stream's shapes, groups, charts and diagrams with. A shape holds paragraphs and
+	// lists only (ODF 1.3 Part 3 §10.6.1): text holding a table is written as the paragraphs of its cells, counted.
+	private drawingHost(stream: Stream): DrawingHost {
+		return {
+			style: (attributes, properties) => stream.registry.style("graphic", "gr", attributes, properties),
+			text: (document, content) => {
+				const notes = stream.context.notes?.size ?? 0
+				const markup = this.boxText(stream, document, content)
+
+				if (!markup.includes("<table:table")) return markup
+
+				// The notes the discarded markup registered are written again with the paragraphs.
+				stream.context.notes?.rollback(notes)
+				this.lossy.add("drawing")
+
+				const paragraphs: number[] = []
+				const visit = (node: number): void => {
+					for (const at of children(document, node)) {
+						if (document.localName(at) === "p") paragraphs.push(at)
+						else visit(at)
+					}
+				}
+
+				visit(content)
+
+				return paragraphs.map(paragraph => this.plainBlock(stream, document, paragraph)).join("")
+			},
+			picture: id => {
+				const part = this.ids.pictures.get(id)
+
+				return part === undefined ? undefined : this.mediaPath(part)
+			},
+			lose: (count = 1) => this.lossy.add("drawing", count)
+		}
 	}
 
 	// A lowered picture's look as its frame's graphic properties: its adjustments (draw:image-opacity,
@@ -1878,6 +1967,11 @@ class Converter {
 			pictures.push({ name: path, item: { kind: "data", name: path, bytes, compress: deflatesWell(type) }, type })
 		}
 
+		// Chart objects (ODF 1.3 Part 2 §4.3: a sub-document's directory, its own media type).
+		const objects = this.drawings.objects
+
+		for (const object of objects) this.spend(object.content.length)
+
 		const manifest =
 			`${XML_DECLARATION}<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">` +
 			`<manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="${MEDIA_TYPE}"/>` +
@@ -1888,6 +1982,13 @@ class Converter {
 				.map(
 					picture =>
 						`<manifest:file-entry manifest:full-path="${escapeAttribute(picture.name)}" manifest:media-type="${picture.type}"/>`
+				)
+				.join("") +
+			objects
+				.map(
+					object =>
+						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.chart"/>` +
+						`<manifest:file-entry manifest:full-path="${escapeAttribute(object.path)}/content.xml" manifest:media-type="text/xml"/>`
 				)
 				.join("") +
 			"</manifest:manifest>"
@@ -1903,6 +2004,12 @@ class Converter {
 					{ kind: "data", name: "content.xml", bytes: BytePieces.of(content), compress: true },
 					...streams.map(([name, bytes]) => ({ kind: "data" as const, name, bytes, compress: true })),
 					...pictures.map(picture => picture.item),
+					...objects.map(object => ({
+						kind: "data" as const,
+						name: `${object.path}/content.xml`,
+						bytes: object.content,
+						compress: true
+					})),
 					{ kind: "data", name: "META-INF/manifest.xml", bytes: encodeUtf8(manifest), compress: true }
 				]
 			},

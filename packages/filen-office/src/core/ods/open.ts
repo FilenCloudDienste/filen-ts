@@ -2,7 +2,7 @@ import { OdfPackage } from "../odf/package"
 import { readStyleSheet } from "../odf/load"
 import { metaTitle } from "../odf/meta"
 import { OdfStyleResolver } from "../odf/resolve"
-import { OpcPackage } from "../opc/package"
+import { OpcPackage, type LinkedPart } from "../opc/package"
 import type { ByteSource } from "../opc/io"
 import type { InflateHook } from "../opc/zipReader"
 import { runSliced, sliceClock, type Slicing } from "../slicing"
@@ -118,7 +118,8 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		.find(({ name }) => name.endsWith(":version") && prefixes.get(name.slice(0, -8)) === OdfNs.office)?.value
 
 	const issues = new OdsIssues()
-	const styles = new OdsCellStyles(sheet, new OdfStyleResolver(sheet), issues)
+	const resolver = new OdfStyleResolver(sheet)
+	const styles = new OdsCellStyles(sheet, resolver, issues)
 	const sharedStrings = SharedStrings.empty(() => null)
 	const reader = new ContentReader(styles, issues, sharedStrings, prefixes, prologue.bodyStart, limits.maxCells, limits.maxSheets)
 	let content: OdsContent
@@ -140,10 +141,13 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		tables: content.tables.map((table, index) => ({ index, name: table.name, shapes: table.shapes, frames: table.frames })),
 		issues,
 		clock,
-		signal: options.signal
+		signal: options.signal,
+		graphics: resolver
 	})
 	const built: OdsWorkbookParts = await runSliced(buildSheetsSteps(content, styles, settings, issues, prefixes, charts), clock)
-	const opc = OpcPackage.fromParts(built.parts)
+	const opc = OpcPackage.fromParts(
+		charts.media.size === 0 ? built.parts : new Map<string, Uint8Array | LinkedPart>([...built.parts, ...charts.media])
+	)
 	const parts = new XlsxParts(opc, await opc.contentTypes())
 	const models = new Map<number, XlsxSheetModel>()
 
@@ -239,6 +243,19 @@ async function open(source: ByteSource, options: OdsOpenOptions): Promise<OdsOpe
 		}),
 		parts: built.parts,
 		charts: charts.charts,
+		drawings: {
+			objects: charts.drawings,
+			media: charts.media,
+			shapes: charts.shapes,
+			z: charts.z,
+			undrawn:
+				content.undrawn.size === 0
+					? charts.undrawn
+					: new Set([
+							...charts.undrawn,
+							...content.tables.flatMap((table, index) => (content.undrawn.has(table.name) ? [index] : []))
+						])
+		},
 		definedNames: [...definedNames],
 		protection: built.protection,
 		activeTab: built.activeTab,

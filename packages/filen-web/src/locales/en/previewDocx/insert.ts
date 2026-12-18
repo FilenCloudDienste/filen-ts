@@ -92,6 +92,56 @@ export const previewDocxInsert = {
 	/** Docx editor — alt text dialog's field label */
 	previewDocxAltTextLabel: "Description",
 
+	// ── Shapes, text boxes and WordArt ───────────────────────────────────────
+	/** Docx editor — Insert tab menu: the preset shapes gallery */
+	previewDocxInsertShapes: "Shapes",
+	/** Docx editor — Insert tab button and command: a text box (asks for its text) */
+	previewDocxInsertTextBox: "Text Box",
+	/** Docx editor — Insert tab button: WordArt, large decorative text (asks for its text) */
+	previewDocxInsertWordArt: "WordArt",
+	/** Docx editor — text box and WordArt dialog description */
+	previewDocxTextBoxDescription: "Each line becomes a paragraph.",
+	/** Docx editor — text box and WordArt dialog's field label */
+	previewDocxTextBoxText: "Text",
+	/** Docx editor — contextual tab's name while a shape, text box or chart is selected */
+	previewDocxShapeFormatGroup: "Shape Format",
+	/** Docx editor — Shape Format button and command: the text of a text box inserted since the document opened (opens a dialog) */
+	previewDocxShapeEditText: "Edit text…",
+	/** Docx editor — Shape Format menu and command: the selected shape's fill colour */
+	previewDocxShapeFill: "Shape fill",
+	/** Docx editor — fill picker choice: no fill */
+	previewDocxShapeNoFill: "No fill",
+	/** Docx editor — Shape Format menu and command: the selected drawing's outline colour and weight */
+	previewDocxShapeOutline: "Shape outline",
+	/** Docx editor — outline picker choice: no outline */
+	previewDocxShapeNoOutline: "No outline",
+	/** Docx editor — outline picker heading: the outline's thickness */
+	previewDocxShapeOutlineWeight: "Weight",
+	/** Docx editor — Shape Format menu and command: the drawing's place in the stacking order */
+	previewDocxShapeArrange: "Arrange",
+	/** Docx editor — arrange choice: one step closer to the front */
+	previewDocxBringForward: "Bring forward",
+	/** Docx editor — arrange choice: in front of every other object */
+	previewDocxBringToFront: "Bring to front",
+	/** Docx editor — arrange choice: one step further back */
+	previewDocxSendBackward: "Send backward",
+	/** Docx editor — arrange choice: behind every other object */
+	previewDocxSendToBack: "Send to back",
+	/** Docx editor — Shape Format button and command: the objects selected (shift and a click on each) as one group */
+	previewDocxShapeGroup: "Group",
+	/** Docx editor — Shape Format button and command: the selected group back into its objects */
+	previewDocxShapeUngroup: "Ungroup",
+	/** Docx editor — contextual tab's name while several objects are selected */
+	previewDocxShapesSelected: "Objects",
+
+	// ── SmartArt ─────────────────────────────────────────────────────────────
+	/** Docx editor — SmartArt text dialog title, after a layout is chosen in Insert ▸ SmartArt */
+	previewDocxSmartArtTextTitle: "SmartArt text",
+	/** Docx editor — SmartArt text dialog description: how the outline becomes the graphic's shapes */
+	previewDocxSmartArtTextDescription: "Each line becomes a shape. Start a line with a tab to put it a level below the line before.",
+	/** Docx editor — SmartArt text dialog's field label */
+	previewDocxSmartArtTextLabel: "Text",
+
 	// ── Tables ───────────────────────────────────────────────────────────────
 	/** Docx editor — Insert menu submenu: a table */
 	previewDocxInsertTable: "Table",

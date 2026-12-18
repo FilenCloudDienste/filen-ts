@@ -381,6 +381,24 @@ describe("hostile DrawingML", () => {
 })
 
 describe("SmartArt", () => {
+	it("carries its shapes' own effects when asked, as no host draws around them", () => {
+		const document = xml(
+			`<dsp:drawing ${NS}><dsp:spTree>
+				<dsp:sp modelId="{1}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr>
+					<dsp:spPr><a:xfrm><a:off x="95250" y="95250"/><a:ext cx="476250" cy="285750"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+					<a:effectLst><a:glow rad="19050"><a:srgbClr val="FF0000"/></a:glow></a:effectLst></dsp:spPr></dsp:sp>
+			</dsp:spTree></dsp:drawing>`
+		)
+		const own = convertSmartArt(context(true), document, 100 * EMU, 50 * EMU, { ownEffects: true })
+		const hosted = convertSmartArt(context(true), document, 100 * EMU, 50 * EMU)
+
+		expect(own?.list.elementEffects).toEqual([
+			{ effects: [{ kind: "glow", color: rgba("FF0000"), radius: 2 }], parent: -1, x: 10, y: 10, width: 50, height: 30 }
+		])
+		expect(own?.list.itemEffect(0)).toBe(0)
+		expect(hosted?.list.elementEffects).toEqual([])
+	})
+
 	it("draws the cached dsp:drawing with its text", () => {
 		const document = xml(
 			`<dsp:drawing ${NS}><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/>

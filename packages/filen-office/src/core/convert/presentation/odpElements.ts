@@ -5,8 +5,9 @@ import type { FreshForeignParts } from "../../pptx/write/fresh"
 import type { EmitRequest, EmitResult } from "../../pptx/write/types"
 import type { Deck, ShapeNode } from "../../presentation/model"
 import type { Slicing } from "../../slicing"
-import { heldChart, isHeldChart, XLSX_CONTENT_TYPE } from "../../presentation/edit/apply/chart"
-import { CHART_WORKBOOK_ID, odpChartPart, type OdpChartPart } from "./odpChart"
+import { heldChart, isHeldChart } from "../../presentation/edit/apply/chart"
+import { CHART_WORKBOOK_ID, XLSX_CONTENT_TYPE } from "../../xlsx/charts/rows"
+import { odpChartPart, type OdpChartPart } from "./odpChart"
 import type { ConversionReport } from "./report"
 
 // What an ODF deck holds in objects of its own, written as PresentationML elements by the conversion: a chart object

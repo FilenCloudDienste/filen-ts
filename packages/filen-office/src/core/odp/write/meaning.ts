@@ -2,6 +2,7 @@ import { INSERTED_PREFIX } from "../../presentation/inserted"
 import { digestOf, sameDigest } from "../../presentation/edit/changes"
 import type {
 	Action,
+	EffectList,
 	FrameRef,
 	Geometry,
 	MediaRef,
@@ -19,6 +20,7 @@ import type {
 import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex } from "./emit/text"
 import { IDENTITY, canonicalBox, compose, groupAffine, lineEnds, placed, type Affine } from "./emit/shape"
+import { connectorRoute, isStraightConnector } from "./emit/connector"
 import { isRefused } from "../../presentation/refusal"
 
 // What a written page means, compared with what the session holds (proof gate 2 for ODP: the touched pages of the
@@ -26,7 +28,7 @@ import { isRefused } from "../../presentation/refusal"
 // what differs only in form left out:
 //   - shape ids (the reader numbers shapes in page order), field ids, source refs and locks;
 //   - a box in EMU within 2 (lengths go through centimetres), a group's own box (it is its members' bounds), a
-//     line by its ends;
+//     line by its ends, a routed connector by its route (its outline drawn on the page);
 //   - what the session leaves to inheritance (an undefined property group, bullet, margin or indent of a paragraph)
 //     against whatever the file inherits;
 //   - adjacent runs of the same properties as one, an empty paragraph's bullet, the autofit scale DrawingML caches
@@ -70,10 +72,32 @@ function boxDiffers(wanted: Xfrm, got: Xfrm): boolean {
 	)
 }
 
+// A connector drawn as the segment between its ends.
 function isLine(shape: ShapeNode): boolean {
-	const geometry = shape.props?.geometry
+	return shape.kind === "cxnSp" && isStraightConnector(shape)
+}
 
-	return shape.kind === "cxnSp" && (geometry === undefined || (geometry.kind === "preset" && geometry.preset === "line"))
+// A routed connector's route against the file's: the same commands through points within the tolerance (1/100 mm).
+function routeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Affine): boolean {
+	const want = expected.xfrm === undefined ? undefined : connectorRoute(expected, expected.xfrm, m)
+	const got = read.xfrm === undefined ? undefined : connectorRoute(read, read.xfrm, readM)
+
+	if (want === undefined || got === undefined) return want !== got
+
+	const a = want.d.split(" ")
+	const b = got.d.split(" ")
+
+	return (
+		a.length !== b.length ||
+		a.some((token, k) => {
+			const other = b[k] ?? ""
+			const letter = /^[A-Z]/u.test(token) ? (token[0] ?? "") : ""
+
+			if (letter !== (/^[A-Z]/u.test(other) ? (other[0] ?? "") : "")) return true
+
+			return !near(Number(token.slice(letter.length)), Number(other.slice(letter.length)))
+		})
+	)
 }
 
 // Where a page's jumps land, by index in the deck: a text link names a page, so a relative jump the session holds is
@@ -259,7 +283,9 @@ function shapeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Af
 	if (!same(actionsLanding(expected.actions, sides?.expected), actionsLanding(read.actions, sides?.read))) return "actions"
 
 	if (expected.kind !== "grpSp" && expected.xfrm !== undefined && read.xfrm !== undefined) {
-		if (isLine(expected)) {
+		if (expected.kind === "cxnSp" && !isLine(expected)) {
+			if (routeDiffers(expected, read, m, readM)) return "route"
+		} else if (isLine(expected)) {
 			const want = lineEnds(expected.xfrm, m)
 			const got = lineEnds(read.xfrm, readM)
 
@@ -277,7 +303,20 @@ function shapeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Af
 		const want = expected.props?.[group]
 
 		if (want === undefined) continue
-		if (group === "fill" && expected.kind === "pic") {
+		// A connector's outline is its route (compared above) or the segment between its ends.
+		if (group === "geometry" && expected.kind === "cxnSp") {
+			if (read.kind !== "cxnSp" || isLine(expected) !== isLine(read)) return group
+
+			continue
+		}
+		// No effects (draw:shadow="hidden") reads back as no effect list.
+		if (group === "effects" && (want as EffectList).effects.length === 0) {
+			if ((read.props?.effects?.effects.length ?? 0) > 0) return group
+
+			continue
+		}
+		// A picture fill (of a picture, or of a shape) by what it shows, not what names its image.
+		if (group === "fill" && (expected.kind === "pic" || pictureFilled(expected))) {
 			if (!same(pictureMeaning(want), pictureMeaning(read.props?.fill))) return group
 
 			continue
@@ -364,6 +403,12 @@ function sameGeometry(want: Geometry, got: Geometry | undefined): boolean {
 			same(written.commands, Array.from(other.commands))
 		)
 	})
+}
+
+function pictureFilled(shape: ShapeNode): boolean {
+	const fill = shape.props?.fill
+
+	return fill !== undefined && fill !== "none" && fill.kind === "picture"
 }
 
 function pictureMeaning(fill: unknown): unknown {

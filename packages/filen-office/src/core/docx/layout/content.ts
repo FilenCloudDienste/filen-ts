@@ -4,11 +4,24 @@ import { BreakClear, BreakType, FieldCharType, Item, RevisionView } from "../mod
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
 import type { CounterSetSnapshot, ListMarker, NumberingCounters } from "../numbering/counter"
+import type { PictureBullet } from "../numbering/numbering"
 import { EMPTY_RUN } from "../props/parse"
 import type { PropsStore } from "../props/store"
 import type { ResolvedRunProps, RunProps } from "../props/types"
 import type { CellFormat, ParagraphFormat, PropertyResolver } from "../styles/resolve"
-import { FieldKind, dateTimeText, fieldInfo, formFieldLook, macroButtonText, numberText, type FieldCodes, type FieldInfo } from "./fields"
+import {
+	FieldKind,
+	dateTimeText,
+	fieldInfo,
+	formFieldLook,
+	macroButtonText,
+	numberText,
+	styleRefKey,
+	styleRefText,
+	type FieldCodes,
+	type FieldInfo,
+	type StyleRefHit
+} from "./fields"
 import { TAB_LEADERS } from "./geometry"
 import { objectAt, ObjectKind, type ObjectSizer, type ObjectTable } from "./objects"
 import { TrackedLook, revisionLook, shadingDark, type RunStyles } from "./styles"
@@ -29,7 +42,18 @@ export interface PageValues {
 	// The chapter number and its separator page numbers begin with (w:pgNumType chapStyle, chapSep), absent
 	// without one.
 	chapter?: string | undefined
+	// What STYLEREF fields in the page's header and footer find, by styleRefKey: absent where nothing is found
+	// (the field shows its stored result).
+	styleRefs?: StyleRefTexts | undefined
 }
+
+// The paragraph in a style first and last on a page (or, without one there, the last before it).
+export interface StyleRefPage {
+	readonly first: StyleRefHit
+	readonly last: StyleRefHit
+}
+
+export type StyleRefTexts = ReadonlyMap<string, StyleRefPage>
 
 // A page number as fields and page lists show it: the chapter prefix, then the number in `format` (words in
 // `language`, numberText).
@@ -272,6 +296,13 @@ export function listMarkerText(marker: ListMarker): string {
 	return marker.pictureBullet !== undefined && marker.text === "" ? "\u2022" : marker.text
 }
 
+// The picture a list marker draws in place of its text: a picture bullet whose image is named.
+export function drawnPictureBullet(marker: ListMarker): PictureBullet | undefined {
+	const picture = marker.pictureBullet
+
+	return picture?.relationshipId === undefined ? undefined : picture
+}
+
 function sizedRun(direct: RunProps, size: number): RunProps {
 	let sizes = SIZED_RUNS.get(direct)
 	let sized = sizes?.get(size)
@@ -301,6 +332,7 @@ interface FieldValue {
 }
 
 const NO_VALUE: FieldValue = { format: undefined, text: undefined, run: undefined }
+const OTHER_FIELD: FieldInfo = { kind: FieldKind.OTHER, format: undefined }
 
 // Decoded text of text items by part, while editing: a relayout lays the paragraphs around an edit out again
 // keystroke after keystroke, and their text is decoded once. Bounded by characters (cleared when full); a part
@@ -527,10 +559,18 @@ export class ContentBuilder {
 		if (run === undefined || (run.vanish && !this.showHidden)) return
 
 		const builder = this.builder
-		const text = listMarkerText(marker)
+		const picture = drawnPictureBullet(marker)
+		const text = picture === undefined ? listMarkerText(marker) : ""
 		const start = builder.length
 
-		if (text !== "") {
+		// A picture bullet as tall as the marker's font size, as Word scales one, standing on the baseline.
+		if (picture !== undefined) {
+			const height = halfPoints(run.size)
+			const width = height * picture.aspect
+
+			builder.object(services.styles.style(run, "ascii"), width, height, 0, services.objects.idOfBullet(picture, width, height))
+			this.out.markerWidth += width
+		} else if (text !== "") {
 			services.styles.forEachStyle(text, run, TrackedLook.NONE, (from, to, style) => {
 				const drawn = services.styles.drawn(style, text.slice(from, to))
 
@@ -647,7 +687,7 @@ export class ContentBuilder {
 					break
 				case Item.FieldSimple: {
 					const instruction = part.fieldInstruction(part.aux[item] ?? -1, view)
-					const info = fieldInfo(instruction, part, item)
+					const info = this.pageInfo(fieldInfo(instruction, part, item))
 
 					if (this.codes !== undefined && this.codeShown(part, item)) {
 						if (this.hidden === 0) this.text(`{${instruction}}`, run, revision)
@@ -912,7 +952,7 @@ export class ContentBuilder {
 
 			const field = part.fieldOf(item)
 			const instruction = field < 0 ? "" : part.fieldInstruction(field, view)
-			const info = field < 0 ? undefined : fieldInfo(instruction, part, item)
+			const info = field < 0 ? undefined : this.pageInfo(fieldInfo(instruction, part, item))
 			const kind = info?.kind ?? FieldKind.OTHER
 
 			kinds.push(kind)
@@ -1021,11 +1061,46 @@ export class ContentBuilder {
 		}
 	}
 
-	// A computed field's value: a page field's \* format, or a DATE or TIME field's text as of the layout's clock
-	// in the language of `run` (its first run's), computed once per field as it is laid out.
+	// A STYLEREF in a header or footer: its text on this page, else (none found, or anywhere else) its stored result.
+	// It depends on the page either way, so the header or footer is laid out again when what it finds changes.
+	private pageInfo(info: FieldInfo): FieldInfo {
+		const code = info.styleRef
+
+		if (code === undefined) return info
+		if (!this.inRunningStory()) return OTHER_FIELD
+
+		this.out.fieldFlags |= FieldFlag.PAGE
+
+		const found = this.page.styleRefs?.get(styleRefKey(code.style))
+		const hit: StyleRefHit | undefined = found === undefined ? undefined : code.last ? found.last : found.first
+		const text = hit === undefined ? undefined : styleRefText(code, hit)
+
+		return text === undefined ? OTHER_FIELD : { ...info, shown: text }
+	}
+
+	// Whether the story being built is a header or footer, or a text box in one.
+	private inRunningStory(): boolean {
+		const stories = this.services.model.stories
+		let story = this.story === undefined ? undefined : stories[this.story.story]
+
+		for (let depth = 0; story !== undefined && depth < 8; depth++) {
+			if (story.kind === "header" || story.kind === "footer") return true
+			if (story.kind !== "textbox") return false
+
+			story = stories[story.parent]
+		}
+
+		return false
+	}
+
+	// A computed field's value: a page field's \* format, a DATE or TIME field's text as of the layout's clock in
+	// the language of `run` (its first run's), or a STYLEREF's text (pageInfo), computed once per field as it is
+	// laid out.
 	private computedValue(info: FieldInfo, instruction: string, run: ResolvedRunProps): FieldValue {
 		if (info.kind === FieldKind.DATE || info.kind === FieldKind.TIME)
 			return { format: undefined, text: dateTimeText(instruction, this.services.now, run.lang), run: undefined }
+
+		if (info.kind === FieldKind.STYLEREF) return { format: undefined, text: info.shown ?? "", run: undefined }
 
 		return info.format === undefined ? NO_VALUE : { format: info.format, text: undefined, run: undefined }
 	}
@@ -1040,7 +1115,7 @@ export class ContentBuilder {
 			return
 		}
 
-		if (kind === FieldKind.DROPDOWN || kind === FieldKind.DATE || kind === FieldKind.TIME) {
+		if (kind === FieldKind.DROPDOWN || kind === FieldKind.DATE || kind === FieldKind.TIME || kind === FieldKind.STYLEREF) {
 			this.text(value.text ?? "", value.run ?? run, revision)
 
 			return

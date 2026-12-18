@@ -59,7 +59,7 @@ export interface DesignReading {
 
 // ODP: a design op that puts something in styles.xml (a gallery master page, the page layouts' size, a drawing
 // resource) refused on a package without one (ODF 1.3 Part 2 §3.1), when it is sent rather than by the save.
-function withoutStyles(deck: Deck, context: ApplyContext): Refused | undefined {
+export function withoutStyles(deck: Deck, context: ApplyContext): Refused | undefined {
 	const reading = deck.format === "odp" ? designReadingOf(context) : undefined
 
 	return reading?.stylesBytes !== undefined && reading.stylesBytes() === undefined

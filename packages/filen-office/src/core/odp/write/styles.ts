@@ -241,22 +241,36 @@ export function lineChanges(
 	return undefined
 }
 
+// What of an effect list a shape's graphic style cannot hold (§20.299 draw:shadow: one outer shadow, unscaled and
+// unskewed), else undefined.
+export function odpEffectsRefusal(effects: EffectList | undefined): Refused | undefined {
+	const list = effects?.effects ?? []
+	const effect = list[0]
+
+	if (effect === undefined) return undefined
+	if (list.length > 1 || effect.kind !== "outerShdw") return refused("unsupported", "effects other than one outer shadow")
+	if ((effect.sx !== undefined && effect.sx !== 100_000) || (effect.sy !== undefined && effect.sy !== 100_000))
+		return refused("unsupported", "a scaled shadow")
+	if ((effect.kx ?? 0) !== 0 || (effect.ky ?? 0) !== 0) return refused("unsupported", "a skewed shadow")
+
+	return undefined
+}
+
 // A shadow (§20.299): the reader's one outer shadow, or none.
 export function effectChanges(changes: StyleChanges, effects: EffectList | undefined): Refused | undefined {
 	const list = effects?.effects ?? []
+	const effect = list[0]
 
-	if (list.length === 0) {
+	if (effect === undefined) {
 		setProperty(changes, "graphic", "draw:shadow", "hidden")
 
 		return undefined
 	}
 
-	const effect = list[0]
+	const unheld = odpEffectsRefusal(effects)
 
-	if (list.length > 1 || effect?.kind !== "outerShdw") return refused("unsupported", "effects other than one outer shadow")
-	if ((effect.sx !== undefined && effect.sx !== 100_000) || (effect.sy !== undefined && effect.sy !== 100_000))
-		return refused("unsupported", "a scaled shadow")
-	if ((effect.kx ?? 0) !== 0 || (effect.ky ?? 0) !== 0) return refused("unsupported", "a skewed shadow")
+	if (unheld !== undefined) return unheld
+	if (effect.kind !== "outerShdw") return refused("unsupported", "effects other than one outer shadow")
 
 	const color = hexColor(effect.color)
 

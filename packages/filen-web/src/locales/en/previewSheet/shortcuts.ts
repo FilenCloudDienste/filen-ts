@@ -35,6 +35,8 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutDeleteCells: "Delete cells",
 	/** Keyboard shortcut (spreadsheet) — pastes the clipboard's values without formats or formulas */
 	previewSheetShortcutPasteValues: "Paste values",
+	/** Keyboard shortcut (spreadsheet) — opens the Paste Special dialog (what of the copy to paste, arithmetic, transpose) */
+	previewSheetShortcutPasteSpecial: "Paste special",
 	/** Keyboard shortcut (spreadsheet) — removes the selection's formats, keeping its contents */
 	previewSheetShortcutClearFormats: "Clear formats",
 	/** Keyboard shortcut (spreadsheet) — removes the selection's contents and formats */
@@ -113,6 +115,10 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutMergeCenter: "Merge and center",
 	/** Keyboard shortcut (spreadsheet) — splits the merged cells of the selection */
 	previewSheetShortcutUnmerge: "Unmerge cells",
+	/** Keyboard shortcut (spreadsheet) — groups the selected rows (whole columns selected: columns) under an outline level */
+	previewSheetShortcutGroupOutline: "Group",
+	/** Keyboard shortcut (spreadsheet) — takes the selected rows (whole columns selected: columns) out of their group */
+	previewSheetShortcutUngroupOutline: "Ungroup",
 	/** Keyboard shortcut (spreadsheet) — hides the selected rows */
 	previewSheetShortcutHideRows: "Hide rows",
 	/** Keyboard shortcut (spreadsheet) — hides the selected columns */
@@ -169,6 +175,12 @@ export const previewSheetShortcuts = {
 	previewSheetShortcutSortDescending: "Sort Z to A",
 	/** Keyboard shortcut (spreadsheet) — opens the data validation dialog */
 	previewSheetShortcutDataValidation: "Data validation",
+	/** Keyboard shortcut (spreadsheet) — opens the Remove duplicates dialog */
+	previewSheetShortcutRemoveDuplicates: "Remove duplicates",
+	/** Keyboard shortcut (spreadsheet) — opens the Text to columns dialog */
+	previewSheetShortcutTextToColumns: "Text to columns",
+	/** Keyboard shortcut (spreadsheet) — opens the Create table dialog (Format as table) */
+	previewSheetShortcutFormatAsTable: "Create table",
 	/** Keyboard shortcut (spreadsheet) — opens the active cell's drop-down (a filter's menu, a validation list) */
 	previewSheetShortcutOpenDropdown: "Open the cell's drop-down",
 	/** Keyboard shortcut (spreadsheet) — inserts or edits a link in the active cell */

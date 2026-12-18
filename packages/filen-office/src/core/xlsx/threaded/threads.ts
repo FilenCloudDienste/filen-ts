@@ -2,6 +2,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { encodeUtf8, escapeAttribute, escapeText, XmlEditor, type XmlDocument } from "../../xml/index"
 import { encodeXstring } from "../edit/document"
 import { cellKeyOf } from "../edit/history"
+import { newGuid } from "../edit/sheetCopy"
 import { decodeXstring } from "../model/strings"
 import { DECLARATION, THREADED_NAMESPACE } from "../comments/parts"
 import { cellRef, parseCellRef } from "../write/text"
@@ -167,6 +168,35 @@ export function addPerson(part: PersonsPart, person: Person): Uint8Array {
 	return editor.serialize()
 }
 
+// A mention ([MS-XLSX] §2.6.209 CT_Mention): a person named at an offset into the comment's text.
+export interface MentionWrite {
+	readonly personId: string
+	readonly startIndex: number
+	readonly length: number
+}
+
+// A comment's mentions, its id of each left behind: an id is unique to the comment it is written in.
+export function readMentions(part: ThreadedPart, comment: ThreadComment): MentionWrite[] {
+	const { document } = part
+	const mentions = child(document, comment.node, "mentions")
+	const read: MentionWrite[] = []
+
+	if (mentions < 0) return read
+
+	for (let node = document.firstChildElement(mentions); node >= 0; node = document.nextSiblingElement(node)) {
+		if (document.localName(node) !== "mention") continue
+
+		const personId = document.attribute(node, "mentionpersonId") ?? ""
+		const startIndex = Number(document.attribute(node, "startIndex") ?? "")
+		const length = Number(document.attribute(node, "length") ?? "")
+
+		if (personId !== "" && Number.isSafeInteger(startIndex) && startIndex >= 0 && Number.isSafeInteger(length) && length >= 0)
+			read.push({ personId, startIndex, length })
+	}
+
+	return read
+}
+
 export interface CommentWrite {
 	readonly row: number
 	readonly col: number
@@ -175,6 +205,10 @@ export interface CommentWrite {
 	readonly personId: string
 	readonly date: string
 	readonly text: string
+	// The thread resolved (its first comment's done).
+	readonly done?: boolean
+	// Written each under a new mention id.
+	readonly mentions?: readonly MentionWrite[]
 }
 
 function textMarkup(text: string, prefix: string): string {
@@ -185,13 +219,30 @@ function textMarkup(text: string, prefix: string): string {
 	return `<${prefix}text${preserve ? ' xml:space="preserve"' : ""}>${escapeText(encoded)}</${prefix}text>`
 }
 
+function mentionsMarkup(mentions: readonly MentionWrite[] | undefined, prefix: string): string {
+	if (mentions === undefined || mentions.length === 0) return ""
+
+	const each = mentions.map(
+		mention =>
+			`<${prefix}mention mentionpersonId="${escapeAttribute(mention.personId)}" mentionId="${newGuid()}" startIndex="${String(mention.startIndex)}" length="${String(mention.length)}"/>`
+	)
+
+	return `<${prefix}mentions>${each.join("")}</${prefix}mentions>`
+}
+
+function commentMarkup(write: CommentWrite, prefix: string): string {
+	return (
+		`<${prefix}threadedComment ref="${cellRef(write.row, write.col)}" dT="${escapeAttribute(write.date)}" personId="${escapeAttribute(write.personId)}" id="${write.id}"` +
+		`${write.parentId === null ? "" : ` parentId="${write.parentId}"`}${write.done === true ? ' done="1"' : ""}>${textMarkup(write.text, prefix)}` +
+		`${mentionsMarkup(write.mentions, prefix)}</${prefix}threadedComment>`
+	)
+}
+
 // A comment added: a new thread at the end, a reply after its thread's last comment.
 export function addComment(part: ThreadedPart, write: CommentWrite): Uint8Array {
 	const { document, prefix } = part
 	const editor = new XmlEditor(document)
-	const markup =
-		`<${prefix}threadedComment ref="${cellRef(write.row, write.col)}" dT="${write.date}" personId="${write.personId}" id="${write.id}"` +
-		`${write.parentId === null ? "" : ` parentId="${write.parentId}"`}>${textMarkup(write.text, prefix)}</${prefix}threadedComment>`
+	const markup = commentMarkup(write, prefix)
 	let after = -1
 	let last = -1
 
@@ -233,6 +284,19 @@ export function removeComments(part: ThreadedPart, ids: ReadonlySet<string>): Ui
 
 	for (const { comment } of part.comments.values())
 		if (ids.has(comment.id) || (comment.parentId !== null && ids.has(comment.parentId))) editor.remove(comment.node)
+
+	return editor.serialize()
+}
+
+// Threads replaced in one write: those whose first comment's id is in `removed` go with their replies, and `added`
+// (each thread's first comment before its replies) goes at the end.
+export function replaceThreads(part: ThreadedPart, removed: ReadonlySet<string>, added: readonly CommentWrite[]): Uint8Array {
+	const editor = new XmlEditor(part.document)
+
+	for (const { comment } of part.comments.values())
+		if (removed.has(comment.id) || (comment.parentId !== null && removed.has(comment.parentId))) editor.remove(comment.node)
+
+	if (added.length > 0) editor.append(part.document.documentElement(), added.map(write => commentMarkup(write, part.prefix)).join(""))
 
 	return editor.serialize()
 }

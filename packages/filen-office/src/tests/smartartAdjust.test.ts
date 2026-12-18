@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest"
 import { D, drawingReader } from "../core/drawingml/reader"
 import { adjustGuideValue } from "../core/smartart/adjust"
 import { parseXml } from "../core/xml/index"
-import { AVERAGE_MEASURER, relayoutDiagram } from "../dom/presentation/engine/smartart"
+import { relayoutDiagram } from "../dom/presentation/engine/smartart"
+import { AVERAGE_MEASURER } from "../core/smartart/relayout"
 import { CORPUS_DIR } from "./corpusDir"
 
 // The guides of every prstGeom of `preset` in a diagram drawing, in document order.

@@ -10,6 +10,7 @@ import type {
 	SheetSessionApi
 } from "../../core/sheet/protocol"
 import type { SheetFeature } from "../../core/sheet/registry"
+import type { SheetLossyFeature } from "../../core/ods/convert/report"
 import type { XlsxDocument } from "../../core/xlsx/edit/document"
 import { XlsxReadError } from "../../core/xlsx/read/errors"
 import { decryptXlsWorkbook, xlsEncryption, type XlsEncryption } from "../../core/xls/decrypt"
@@ -17,15 +18,21 @@ import { decryptionOf } from "../encryption/legacyDecryption"
 import { packageSealer } from "../encryption/seal"
 import { DEFAULT_OFFICE_PASSWORD, passwordOfficeKey } from "../encryption/webCrypto"
 
-// Excel 97–2003 workbooks (.xls, .xlt), opened view-only from the .xlsx `convert` makes of them. One with a password to
-// open ([MS-XLS] §2.4.117 FilePass: XOR, RC4, CryptoAPI RC4) is decrypted first: with Excel's default password
-// ("VelvetSweatshop", a write-protected workbook) without asking, else with the one the user gives. Its session seals
-// every save (Save as .xlsx) as an Agile package under that same password, as a Word 97–2003 document's .docx is
-// sealed; the password itself is not kept. A cipher none of these is refused "unsupported", before any password.
+// Excel 97–2003 workbooks (.xls, .xlt), opened view-only from the .xlsx `convert` makes of them, with what that left
+// out. One with a password to open ([MS-XLS] §2.4.117 FilePass: XOR, RC4, CryptoAPI RC4) is decrypted first: with
+// Excel's default password ("VelvetSweatshop", a write-protected workbook) without asking, else with the one the user
+// gives. Its session seals every save (Save as .xlsx) as an Agile package under that same password, as a Word 97–2003
+// document's .docx is sealed; the password itself is not kept. A cipher none of these is refused "unsupported",
+// before any password.
 
-// The .xlsx of an Excel 97–2003 compound file (web: hucre's BIFF8 reader); throws what it cannot read, an
-// XlsxReadError "tooLarge" for a sheet past the cell limit.
-export type LegacyWorkbookConverter = (file: Uint8Array) => Promise<Uint8Array>
+// The .xlsx of an Excel 97–2003 compound file (core/xls for BIFF8), with what it could not carry over; bare bytes are a
+// copy of its values alone. Throws what it cannot read, an XlsxReadError "tooLarge" for a workbook past the cell limit.
+export interface LegacyWorkbookConversion {
+	readonly xlsx: Uint8Array
+	readonly lossy: readonly SheetLossyFeature[]
+}
+
+export type LegacyWorkbookConverter = (file: Uint8Array) => Promise<Uint8Array | LegacyWorkbookConversion>
 
 type Encrypted = Extract<XlsEncryption, { kind: "encrypted" }>
 
@@ -50,10 +57,15 @@ function opened(result: XlsxSessionOpen, track: (session: SheetSessionApi) => vo
 
 type Failed = Extract<SheetOpenResult, { kind: "failed" }>
 
-// The .xlsx of `file`, or why it is not one.
-async function converted(file: Uint8Array, convert: LegacyWorkbookConverter): Promise<Uint8Array | Failed> {
+// The .xlsx of `file` and the session options that say what it lacks, or why it is not one.
+async function converted(
+	file: Uint8Array,
+	convert: LegacyWorkbookConverter
+): Promise<{ readonly xlsx: Uint8Array; readonly legacyLosses?: readonly SheetLossyFeature[] } | Failed> {
 	try {
-		return await convert(file)
+		const result = await convert(file)
+
+		return result instanceof Uint8Array ? { xlsx: result } : { xlsx: result.xlsx, legacyLosses: result.lossy }
 	} catch (error) {
 		const reason = error instanceof XlsxReadError && error.code === "tooLarge" ? "tooLarge" : "malformed"
 
@@ -86,14 +98,19 @@ async function unlockWith(file: Uint8Array, encryption: Encrypted, password: str
 
 	decrypted.file.fill(0)
 
-	if (!(xlsx instanceof Uint8Array)) return { kind: "opened", result: xlsx }
+	if ("kind" in xlsx) return { kind: "opened", result: xlsx }
 	if (context.options.signal?.aborted === true) return { kind: "opened", result: { kind: "aborted" } }
 
 	const sealing = await sealedUnder(password)
 	let result: XlsxSessionOpen
 
 	try {
-		result = await openXlsxSession(bytesSource(xlsx), { ...context.options, encryption: sealing }, context.onEvent, context.features)
+		result = await openXlsxSession(
+			bytesSource(xlsx.xlsx),
+			{ ...context.options, encryption: sealing, ...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }) },
+			context.onEvent,
+			context.features
+		)
 	} catch (error) {
 		sealing.release()
 
@@ -167,9 +184,11 @@ export async function openLegacyWorkbook(source: ByteSource, context: LegacyCont
 		case "plain": {
 			const xlsx = await converted(file, context.convert)
 
-			if (!(xlsx instanceof Uint8Array)) return xlsx
+			if ("kind" in xlsx) return xlsx
 
-			return opened(await openXlsxSession(bytesSource(xlsx), context.options, context.onEvent, context.features), context.track)
+			const options = { ...context.options, ...(xlsx.legacyLosses !== undefined && { legacyLosses: xlsx.legacyLosses }) }
+
+			return opened(await openXlsxSession(bytesSource(xlsx.xlsx), options, context.onEvent, context.features), context.track)
 		}
 		case "encrypted":
 			break

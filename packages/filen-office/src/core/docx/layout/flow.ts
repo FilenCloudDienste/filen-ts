@@ -774,13 +774,7 @@ export class BlockFlow {
 			if (kind === Item.Paragraph || kind === Item.Table) {
 				this.push(part.index, item, substitutes)
 				item = part.end(item)
-			} else if (
-				kind === Item.Sdt ||
-				kind === Item.CustomXml ||
-				kind === Item.AlternateContent ||
-				((kind === Item.Insertion || kind === Item.MoveTo) && view !== RevisionView.Original) ||
-				((kind === Item.Deletion || kind === Item.MoveFrom) && view !== RevisionView.Final)
-			) {
+			} else if (entersBlocks(kind, view)) {
 				item++
 			} else {
 				item = part.end(item)
@@ -3018,3 +3012,15 @@ function verticalPosition(spec: FloatSpec, area: Area, paragraphTop: number, hei
 }
 
 export type { NumberingCounters }
+
+// Whether a flow of blocks enters an item of `kind` for the blocks in it: content controls, custom XML,
+// alternate content, and revisions view `view` shows.
+export function entersBlocks(kind: number, view: RevisionView): boolean {
+	return (
+		kind === Item.Sdt ||
+		kind === Item.CustomXml ||
+		kind === Item.AlternateContent ||
+		((kind === Item.Insertion || kind === Item.MoveTo) && view !== RevisionView.Original) ||
+		((kind === Item.Deletion || kind === Item.MoveFrom) && view !== RevisionView.Final)
+	)
+}

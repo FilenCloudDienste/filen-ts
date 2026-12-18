@@ -4,7 +4,18 @@ import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToo
 
 // What the ribbon shows of its commands: which are offered, the note's state, the selected object's kind and tools.
 export function ribbonShape(commands: SheetRibbonCommands): string {
-	const { newComment, note, fillSeries, dataValidation, object, editChart } = commands
+	const {
+		newComment,
+		note,
+		fillSeries,
+		dataValidation,
+		removeDuplicates,
+		textToColumns,
+		formatAsTable,
+		conditionalFormat,
+		object,
+		editChart
+	} = commands
 	const flag = (present: boolean): string => (present ? "1" : "0")
 
 	return [
@@ -12,6 +23,10 @@ export function ribbonShape(commands: SheetRibbonCommands): string {
 		note === undefined ? "-" : flag(note.exists) + flag(note.shown),
 		flag(fillSeries !== undefined),
 		flag(dataValidation !== undefined),
+		flag(removeDuplicates !== undefined),
+		flag(textToColumns !== undefined),
+		flag(formatAsTable !== undefined),
+		flag(conditionalFormat !== undefined),
 		object === undefined ? "-" : flag(object.chart) + flag(object.altText !== undefined) + flag(object.remove !== undefined),
 		flag(editChart !== undefined)
 	].join("")
@@ -80,6 +95,30 @@ class RibbonRelay {
 			}
 		}
 
+		if (shown.removeDuplicates !== undefined) {
+			commands.removeDuplicates = () => {
+				this.commands().removeDuplicates?.()
+			}
+		}
+
+		if (shown.textToColumns !== undefined) {
+			commands.textToColumns = () => {
+				this.commands().textToColumns?.()
+			}
+		}
+
+		if (shown.formatAsTable !== undefined) {
+			commands.formatAsTable = () => {
+				this.commands().formatAsTable?.()
+			}
+		}
+
+		if (shown.conditionalFormat !== undefined) {
+			commands.conditionalFormat = action => {
+				this.commands().conditionalFormat?.(action)
+			}
+		}
+
 		if (shown.object !== undefined) {
 			commands.object = {
 				chart: shown.object.chart,
@@ -110,6 +149,9 @@ class RibbonRelay {
 			},
 			paste: values => {
 				this.latest?.paste(values)
+			},
+			pasteSpecial: () => {
+				this.latest?.pasteSpecial()
 			},
 			shortcut: shortcut => {
 				this.latest?.shortcut(shortcut)

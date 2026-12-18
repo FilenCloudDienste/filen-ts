@@ -341,7 +341,7 @@ const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISR
 const MAX_NAME_DEPTH = 16
 
 // The parts of the engine's plugin instance a defined name is looked up with (protected on the class).
-interface NameHost {
+export interface NameHost {
 	readonly interpreter: {
 		readonly namedExpressions: {
 			nearestNamedExpression(name: string, sheet: number): { readonly address: SimpleCellAddress } | undefined
@@ -365,7 +365,7 @@ const REFERENCES: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE",
 // and columns inserted and removed), names it is defined by followed, and the vertex of the name it is the expression
 // of; null for anything else. A name holds absolute references alone (the engine refuses others), which read the same
 // from any cell.
-function nameExpression(host: NameHost, ast: PluginAst, sheet: number): { expression: PluginAst; vertex: object } | null {
+export function nameExpression(host: NameHost, ast: PluginAst, sheet: number): { expression: PluginAst; vertex: object } | null {
 	let node = unwrap(ast) as PluginAst & { readonly expressionName?: string }
 	let vertex: object | undefined
 

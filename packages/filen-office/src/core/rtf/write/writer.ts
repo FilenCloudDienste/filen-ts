@@ -35,7 +35,7 @@ import {
 	type SourceTableWords
 } from "./emit"
 import { RtfOut, RtfWriteRefusal, joinChunks, latin1Bytes } from "./out"
-import { Plan, key } from "./plan"
+import { Plan, key, type AddedList } from "./plan"
 import { writeNewPicture } from "./picture"
 import { childNamed, idOfName, sameNames, styleChain, styleDefinition, styleElement, styleNames } from "./styles"
 import { descendant } from "./wml"
@@ -96,6 +96,15 @@ const COMMENTS_PART = "word/comments.xml"
 // resolved (MS-DOCX 2.5.3.1). An RTF annotation (RTF 1.9.1, "Comments (Annotations)") holds none of it: a reply or a
 // resolved comment is refused (commentStates).
 const COMMENTS_EXTENDED_PART = "word/commentsExtended.xml"
+// List levels an \listoverride can override (\listoverridecount 9).
+const LFO_LEVELS = 9
+
+// A w:lvlOverride: its start override and w:lvl element.
+interface LevelOverride {
+	readonly start: number | undefined
+	readonly level: number | undefined
+}
+
 const IGNORED_PARTS = new Set(["[Content_Types].xml", "docProps/core.xml", "docProps/app.xml", "word/fontTable.xml"])
 const MAX_ROUNDS = 8
 // Blocks Gate 1 plans between looks at its slice clock.
@@ -568,9 +577,6 @@ class RtfWriter {
 			this.newStyles,
 			(id, out) => this.styleEntry(id, plan, out),
 			this.newLists(),
-			(out, listId, ls) => {
-				out.rtf("{").word("listoverride").word("listid", listId).word("listoverridecount", 0).word("ls", ls).rtf("}")
-			},
 			(document, id) => this.link(document, id),
 			{ reference: (id, target, out) => this.commentReference(id, target, out), tag: id => this.commentTag(id) }
 		)
@@ -1678,7 +1684,9 @@ class RtfWriter {
 			const known = before.get(id)
 
 			if (known !== undefined) {
-				if (known !== canonical(styles, child)) throw new RtfWriteRefusal("style", `the edit changed ${id}`)
+				// The body states a style's formatting at every use: a changed definition would not reach it.
+				if (known !== canonical(styles, child))
+					throw new RtfWriteRefusal(local === "style" ? "styleDefinition" : "style", `the edit changed ${id}`)
 
 				continue
 			}
@@ -1763,21 +1771,27 @@ class RtfWriter {
 		out.bytes(latin1Bytes(`${encoded.rtf};`)).rtf("}")
 	}
 
-	// Lists the edit added (w:num ids the source's numbering does not have), each written as a list table entry.
-	private newLists(): Map<number, (out: RtfOut, listId: number) => void> {
-		const out = new Map<number, (out: RtfOut, listId: number) => void>()
+	// Lists the edit added (w:num ids the source's numbering does not have): each an instance of the source's list
+	// whose definition it shares, else of a list table entry written for its definition (one for the lists on
+	// it); its w:lvlOverride elements are the \lfolevel entries of its \listoverride.
+	private newLists(): Map<number, AddedList> {
+		const out = new Map<number, AddedList>()
 		const numbering = this.numbering
 
 		if (numbering === undefined) return out
 
 		const original = new Set<string>()
+		const originalAbstracts = new Set<string>()
 		const originalNumbering = this.originalNumbering
 
 		if (originalNumbering !== undefined) {
 			const root = originalNumbering.documentElement()
 
 			for (let child = originalNumbering.firstChildElement(root); child >= 0; child = originalNumbering.nextSiblingElement(child)) {
-				if (originalNumbering.localName(child) === "num") original.add(originalNumbering.attribute(child, "w:numId") ?? "")
+				const local = originalNumbering.localName(child)
+
+				if (local === "num") original.add(originalNumbering.attribute(child, "w:numId") ?? "")
+				else if (local === "abstractNum") originalAbstracts.add(originalNumbering.attribute(child, "w:abstractNumId") ?? "")
 			}
 		}
 
@@ -1788,6 +1802,8 @@ class RtfWriter {
 			if (numbering.localName(child) === "abstractNum") abstracts.set(numbering.attribute(child, "w:abstractNumId") ?? "", child)
 		}
 
+		const listIds = this.source.read.facts.listIds
+
 		for (let child = numbering.firstChildElement(root); child >= 0; child = numbering.nextSiblingElement(child)) {
 			if (numbering.localName(child) !== "num") continue
 
@@ -1796,16 +1812,49 @@ class RtfWriter {
 			if (original.has(numId)) continue
 
 			const abstractId = childNamed(numbering, child, "abstractNumId")
-			const abstract = abstracts.get(abstractId < 0 ? "" : (numbering.attribute(abstractId, "w:val") ?? ""))
+			const definition = abstractId < 0 ? "" : (numbering.attribute(abstractId, "w:val") ?? "")
+			const abstract = abstracts.get(definition)
 
 			if (abstract === undefined) continue
 
+			const levels = new Map<number, LevelOverride>()
+
 			for (let inner = numbering.firstChildElement(child); inner >= 0; inner = numbering.nextSiblingElement(inner)) {
-				if (numbering.localName(inner) !== "abstractNumId")
-					throw new RtfWriteRefusal("numbering", `a list's ${numbering.localName(inner)}`)
+				const local = numbering.localName(inner)
+
+				if (local === "abstractNumId") continue
+				if (local !== "lvlOverride") throw new RtfWriteRefusal("numbering", `a list's ${local}`)
+
+				const ilvl = Number(numbering.attribute(inner, "w:ilvl"))
+
+				if (!Number.isInteger(ilvl) || ilvl < 0 || ilvl >= LFO_LEVELS)
+					throw new RtfWriteRefusal("numbering", "a list's lvlOverride level")
+
+				let start: number | undefined
+				let level: number | undefined
+
+				for (let part = numbering.firstChildElement(inner); part >= 0; part = numbering.nextSiblingElement(part)) {
+					const name = numbering.localName(part)
+					const value = Number(numbering.attribute(part, "w:val"))
+
+					if (name === "startOverride" && Number.isInteger(value)) start = value
+					else if (name === "lvl") level = part
+					else throw new RtfWriteRefusal("numbering", `a list's lvlOverride/${name}`)
+				}
+
+				levels.set(ilvl, { start, level })
 			}
 
-			out.set(Number(numId), (target, listId) => this.listEntry(numbering, abstract, listId, target))
+			// The translation numbers the source's lists' definitions in list table order.
+			const index = Number(definition)
+			const listId = originalAbstracts.has(definition) && Number.isInteger(index) ? listIds[index] : undefined
+
+			out.set(Number(numId), {
+				listId,
+				definition,
+				list: (target, id) => this.listEntry(numbering, abstract, id, target),
+				override: (target, id, ls) => this.listOverride(numbering, levels, id, ls, target)
+			})
 		}
 
 		return out
@@ -1825,6 +1874,41 @@ class RtfWriter {
 		}
 
 		out.rtf("{").word("listname").rtf(" ;}").word("listid", listId).rtf("}")
+	}
+
+	// A \listoverride of list `listId` as \ls `ls`: an \lfolevel per level from the first (1 or 9 of them, as
+	// \listoverridecount allows), with its start override and level definition.
+	private listOverride(
+		numbering: XmlDocument,
+		levels: ReadonlyMap<number, LevelOverride>,
+		listId: number,
+		ls: number,
+		out: RtfOut
+	): void {
+		let last = -1
+
+		for (const level of levels.keys()) last = Math.max(last, level)
+
+		const count = last < 0 ? 0 : last === 0 ? 1 : LFO_LEVELS
+
+		out.rtf("{").word("listoverride").word("listid", listId).word("listoverridecount", count)
+
+		for (let level = 0; level < count; level++) {
+			const entry = levels.get(level)
+
+			out.rtf("{").word("lfolevel")
+
+			if (entry?.start !== undefined) out.word("listoverridestartat").word("levelstartat", entry.start)
+
+			if (entry?.level !== undefined) {
+				out.word("listoverrideformat")
+				this.levelEntry(numbering, entry.level, out)
+			}
+
+			out.rtf("}")
+		}
+
+		out.word("ls", ls).rtf("}")
 	}
 
 	private levelEntry(numbering: XmlDocument, level: number, out: RtfOut): void {
@@ -2490,9 +2574,13 @@ function readBackRefusal(what: string, actual: string | undefined, expected: str
 }
 
 // The levels of list `numId` (its w:num's abstract definition), canonical.
+// A w:num's levels, with the levels it redefines (w:lvlOverride/w:lvl) in place of the definition's and its start
+// overrides as the levels' starts (an RTF list has its own levels).
 function levelsOf(numbering: XmlDocument, numId: string): string | undefined {
 	const root = numbering.documentElement()
 	let abstractId: string | undefined
+	const starts = new Map<string, string>()
+	const redefined = new Map<string, number>()
 
 	for (let child = numbering.firstChildElement(root); child >= 0; child = numbering.nextSiblingElement(child)) {
 		if (numbering.localName(child) !== "num" || numbering.attribute(child, "w:numId") !== numId) continue
@@ -2500,6 +2588,17 @@ function levelsOf(numbering: XmlDocument, numId: string): string | undefined {
 		const reference = childNamed(numbering, child, "abstractNumId")
 
 		abstractId = reference < 0 ? undefined : numbering.attribute(reference, "w:val")
+
+		for (let override = numbering.firstChildElement(child); override >= 0; override = numbering.nextSiblingElement(override)) {
+			if (numbering.localName(override) !== "lvlOverride") continue
+
+			const ilvl = numbering.attribute(override, "w:ilvl") ?? ""
+			const start = childNamed(numbering, override, "startOverride")
+			const level = childNamed(numbering, override, "lvl")
+
+			if (start >= 0) starts.set(ilvl, numbering.attribute(start, "w:val") ?? "")
+			if (level >= 0) redefined.set(ilvl, level)
+		}
 	}
 
 	if (abstractId === undefined) return undefined
@@ -2510,7 +2609,13 @@ function levelsOf(numbering: XmlDocument, numId: string): string | undefined {
 		let out = ""
 
 		for (let level = numbering.firstChildElement(child); level >= 0; level = numbering.nextSiblingElement(level))
-			if (numbering.localName(level) === "lvl") out += canonical(numbering, level).replace(/ w:tplc="[^"]*"/u, "")
+			if (numbering.localName(level) === "lvl") {
+				const ilvl = numbering.attribute(level, "w:ilvl") ?? ""
+				const start = starts.get(ilvl)
+				const written = canonical(numbering, redefined.get(ilvl) ?? level).replace(/ w:tplc="[^"]*"/u, "")
+
+				out += start === undefined ? written : written.replace(/(<start w:val=")[^"]*"/u, `$1${start}"`)
+			}
 
 		return out
 	}

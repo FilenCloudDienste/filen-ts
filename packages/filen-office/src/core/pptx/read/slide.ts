@@ -7,12 +7,14 @@ import type {
 	Background,
 	ClrMap,
 	ClrMapKey,
+	ConnectionEnd,
 	FrameRef,
 	HeaderFooterFlags,
 	ListStyle,
 	Placeholder,
 	PlaceholderType,
 	SchemeSlot,
+	ShapeConnection,
 	ShapeKind,
 	ShapeLocks,
 	ShapeNode,
@@ -257,6 +259,26 @@ function lockedBy(r: PartReader, nv: number, nvGroup: G): { locks?: ShapeLocks }
 	return {}
 }
 
+// A connector's glued ends from its p:cNvCxnSpPr (a:stCxn, a:endCxn; CT_Connection: id and idx both required, an end
+// without them is not glued). Undefined when neither end is.
+export function connectionOf(r: PartReader, cNvCxnSpPr: number): ShapeConnection | undefined {
+	if (cNvCxnSpPr < 0) return undefined
+
+	const end = (local: string): ConnectionEnd | undefined => {
+		const node = r.child(cNvCxnSpPr, G.A, local)
+		const id = node < 0 ? undefined : r.int(node, "id")
+		const idx = node < 0 ? undefined : r.int(node, "idx")
+
+		return id === undefined || idx === undefined || id < 0 || idx < 0 ? undefined : { id, idx }
+	}
+	const start = end("stCxn")
+	const finish = end("endCxn")
+
+	if (start === undefined && finish === undefined) return undefined
+
+	return { ...(start === undefined ? {} : { start }), ...(finish === undefined ? {} : { end: finish }) }
+}
+
 class ShapeReader {
 	private readonly context: ReadContext
 	private readonly input: SlideReadInput
@@ -409,6 +431,7 @@ class ShapeReader {
 		const clickAction = click < 0 ? undefined : context.action(click)
 		const hoverAction = hover < 0 ? undefined : context.action(hover)
 		const style = styleOf(r, r.child(node, G.P, "style"))
+		const connection = kind === "cxnSp" ? connectionOf(r, r.child(nv, nvGroup, "cNvCxnSpPr")) : undefined
 		const shape: ShapeNode = {
 			id: r.int(cNvPr, "id") ?? 0,
 			name: r.attr(cNvPr, "name") ?? "",
@@ -426,6 +449,7 @@ class ShapeReader {
 			...(ph === undefined ? {} : { ph }),
 			...(kind === "sp" && r.bool(r.child(nv, nvGroup, "cNvSpPr"), "txBox") === true ? { txBox: true as const } : {}),
 			...lockedBy(r, nv, nvGroup),
+			...(connection === undefined ? {} : { connection }),
 			...(xfrm === undefined ? {} : { xfrm }),
 			...(style === undefined ? {} : { style }),
 			...(clickAction !== undefined || hoverAction !== undefined

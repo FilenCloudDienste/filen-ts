@@ -114,7 +114,7 @@ describe("sheet session: a legacy array formula over a block", () => {
 
 	it("keeps the file's results over a block calling a function the engine lacks", async () => {
 		const { session, sheet, texts } = await block(
-			'<row r="1"><c r="A1"><v>1</v></c><c r="D1"><f t="array" ref="D1:D2">GETPIVOTDATA(A1,A2)</f><v>5</v></c></row>' +
+			'<row r="1"><c r="A1"><v>1</v></c><c r="D1"><f t="array" ref="D1:D2">FINDB(A1,A2)</f><v>5</v></c></row>' +
 				'<row r="2"><c r="A2"><v>2</v></c><c r="D2"><v>6</v></c></row>'
 		)
 

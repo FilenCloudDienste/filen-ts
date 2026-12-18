@@ -11,7 +11,7 @@ export interface RowSpan {
 }
 
 // The first span ending at or after `row` (binary search).
-function spanFrom(hidden: readonly RowSpan[], row: number): number {
+export function spanFrom(hidden: readonly RowSpan[], row: number): number {
 	let low = 0
 	let high = hidden.length
 

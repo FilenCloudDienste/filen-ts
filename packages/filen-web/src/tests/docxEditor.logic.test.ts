@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from "vitest"
 import { Schema } from "prosemirror-model"
 import { EditorState } from "prosemirror-state"
 import { RevisionView } from "@filen/office/core/docx"
+import type { DocxDrawingContext } from "@filen/office/core/docx/edit"
 import {
 	DOCX_EDITOR_COMMANDS,
 	DOCX_PARAGRAPH_STYLES,
@@ -73,6 +74,7 @@ const CONTEXT: DocxEditorSnapshot["context"] = {
 	story: { kind: "body", index: 0 },
 	table: null,
 	drawing: null,
+	drawings: null,
 	control: null,
 	field: null,
 	link: null,
@@ -93,7 +95,7 @@ function snapshot(overrides: Partial<DocxEditorSnapshot> = {}): DocxEditorSnapsh
 		canRedo: false,
 		selection: { empty: true, from: 1, to: 1, locked: null, paragraphs: 1 },
 		formats: { bold: "on", italic: "mixed", underline: "off", strike: "off" },
-		paragraph: { style: "normal", styleName: null, align: "center", list: "bullet", level: 0 },
+		paragraph: { style: "normal", styleName: null, styleId: null, characterStyleId: null, align: "center", list: "bullet", level: 0 },
 		values: VALUES,
 		context: CONTEXT,
 		review: REVIEW,
@@ -223,7 +225,9 @@ describe("docx command catalogue", () => {
 		const offered = new Set(tabs.flatMap(tab => slotCommands(tab).map(command => command.info.type)))
 
 		for (const feature of Object.keys(DOCX_COMMAND_CATALOGUE) as (keyof typeof DOCX_COMMAND_CATALOGUE)[]) {
-			if (feature === "base" || feature === "forms" || !featureLanded(feature)) {
+			// Styles are applied and edited from the Styles gallery and pane (Home > Styles), list formats from Home >
+			// Paragraph's list menus.
+			if (feature === "base" || feature === "styles" || feature === "lists" || feature === "forms" || !featureLanded(feature)) {
 				continue
 			}
 
@@ -511,7 +515,15 @@ describe("formatting, tables and page setup logic", () => {
 			...VALUES,
 			indent: { start: 720, end: 0, firstLine: 0, hanging: 360 },
 			spacing: { before: 0, after: 160 },
-			lineSpacing: { rule: "auto" as const, value: 276 }
+			lineSpacing: { rule: "auto" as const, value: 276 },
+			flow: {
+				keepNext: "mixed" as const,
+				keepLines: false,
+				pageBreakBefore: false,
+				widowControl: true,
+				contextualSpacing: false,
+				outlineLevel: 9
+			}
 		}
 		const initial = paragraphForm(values, "in")
 
@@ -523,7 +535,13 @@ describe("formatting, tables and page setup logic", () => {
 			before: "0",
 			after: "8",
 			rule: "auto",
-			at: "1.15"
+			at: "1.15",
+			keepNext: "mixed",
+			keepLines: false,
+			pageBreakBefore: false,
+			widowControl: true,
+			contextualSpacing: false,
+			outlineLevel: "9"
 		})
 		expect(paragraphCommands(initial, initial, "in")).toEqual([])
 		expect(paragraphCommands(initial, { ...initial, start: "1" }, "in")).toEqual([{ type: "paragraph.indent", start: 1440 }])
@@ -534,6 +552,12 @@ describe("formatting, tables and page setup logic", () => {
 			{ type: "paragraph.spacing", after: 240 },
 			{ type: "paragraph.lineSpacing", rule: "exact", value: 280 }
 		])
+		// Line and page breaks: only the switches moved (a mixed one left alone changes nothing), and the level.
+		expect(paragraphCommands(initial, { ...initial, keepLines: true, widowControl: false, outlineLevel: "0" }, "in")).toEqual([
+			{ type: "paragraph.flow", keepLines: true, widowControl: false, outlineLevel: 0 }
+		])
+		expect(paragraphCommands(initial, { ...initial, keepNext: true }, "in")).toEqual([{ type: "paragraph.flow", keepNext: true }])
+		expect(paragraphForm(VALUES, "in")).toMatchObject({ keepNext: "mixed", outlineLevel: "" })
 		expect(paragraphCommands(initial, { ...initial, before: "lots" }, "in")).toBeNull()
 		// Out of the command parser's bounds: no commands, as for a non-number.
 		expect(paragraphCommands(initial, { ...initial, at: "200" }, "in")).toBeNull()
@@ -676,6 +700,29 @@ describe("context menu and row room for pictures and links", () => {
 		expect(commandVariants("drawing.wrap")?.length).toBeGreaterThan(0)
 	})
 
+	it("offers a numbered list item's Restart at 1, Continue Numbering and Set Numbering Value", () => {
+		const items = contextCommands(snapshot(), false).filter(command => command.info.type.startsWith("list."))
+
+		expect(items.map(command => [command.info.type, command.label, command.action])).toEqual([
+			["list.restart", "previewDocxRestartNumbering", "run"],
+			["list.continue", "previewDocxContinueNumbering", "run"],
+			["list.restart", "previewDocxSetNumberingValueAction", "input"]
+		])
+		// At a list's first item (nothing to continue), Set Numbering Value follows Restart at 1.
+		const first = snapshot({ enabled: { ...snapshot().enabled, "list.continue": false } })
+
+		expect(
+			contextCommands(first, false)
+				.filter(command => command.info.type.startsWith("list."))
+				.map(command => command.label)
+		).toEqual(["previewDocxRestartNumbering", "previewDocxSetNumberingValueAction"])
+		// Outside a numbered list (the commands are off there), and read-only, none.
+		const outside = snapshot({ enabled: { ...snapshot().enabled, "list.restart": false, "list.continue": false } })
+
+		expect(contextCommands(outside, false).some(command => command.info.type.startsWith("list."))).toBe(false)
+		expect(contextCommands(snapshot(), true).some(command => command.info.type.startsWith("list."))).toBe(false)
+	})
+
 	it("offers editing and removing the link at the caret", () => {
 		const link = { target: "https://filen.io", anchor: null, text: "Filen" }
 		const actions = Object.fromEntries(
@@ -723,12 +770,51 @@ describe("context menu and row room for pictures and links", () => {
 	it("offers the Picture tab's items in Word's order, without cropping in Mobile view", () => {
 		expect(drawingItems(slotCommands("picture"), "pages")).toEqual([
 			"drawing.wrap",
+			"drawing.order",
 			"drawing.rotate",
 			"drawing.crop",
 			"drawing.altText",
 			"drawing.delete"
 		])
 		expect(drawingItems(slotCommands("picture"), "reflow")).not.toContain("drawing.crop")
+	})
+
+	it("offers Group and Delete for several drawings selected, and Ungroup for a group", () => {
+		expect(drawingItems(slotCommands("picture"), "pages", null, true)).toEqual(["drawing.group", "drawing.delete"])
+
+		const group: DocxDrawingContext = {
+			kind: "group",
+			anchored: true,
+			wrap: "inFront",
+			cx: 914400,
+			cy: 914400,
+			x: 0,
+			y: 0,
+			relH: "page",
+			relV: "page",
+			rotation: 0,
+			flipH: false,
+			flipV: false,
+			crop: { left: 0, top: 0, right: 0, bottom: 0 },
+			altText: "",
+			resizable: true,
+			rotatable: true,
+			placeable: true,
+			croppable: false,
+			fillable: false,
+			outlinable: false,
+			orderable: true,
+			fill: null,
+			line: null,
+			lineWidth: null,
+			text: null,
+			lockAspect: false,
+			pos: 1
+		}
+
+		expect(drawingItems(slotCommands("picture"), "pages", group)).toContain("drawing.ungroup")
+		expect(drawingItems(slotCommands("picture"), "pages", group)).not.toContain("drawing.group")
+		expect(drawingItems(slotCommands("picture"), "pages")).not.toContain("drawing.ungroup")
 	})
 })
 

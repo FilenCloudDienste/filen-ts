@@ -5353,7 +5353,8 @@ function runAttributesOrRefuse(local: string, value: PropertyValue, fonts: { fac
 }
 
 // A list style for a w:num the edit added: the translation's own where it restarts one of its lists, else written
-// from its definition's levels (Part 3 §16.32).
+// from its definition's levels (Part 3 §16.32), a level the w:num redefines (w:lvlOverride/w:lvl, §17.9.8) as it
+// gives it: ODF has no per-list level, so such a w:num takes a list style of its own.
 function newListStyle(
 	numbering: XmlDocument,
 	numId: string,
@@ -5364,17 +5365,25 @@ function newListStyle(
 ): ListTarget | undefined {
 	const root = numbering.documentElement()
 	let abstractId: string | undefined
+	const redefined = new Map<string, number>()
 
 	for (let child = numbering.firstChildElement(root); child >= 0; child = numbering.nextSiblingElement(child)) {
-		if (numbering.localName(child) === "num" && numbering.attribute(child, "w:numId") === numId) {
-			abstractId = numbering.attribute(childNamed(numbering, child, "abstractNumId"), "w:val")
+		if (numbering.localName(child) !== "num" || numbering.attribute(child, "w:numId") !== numId) continue
+
+		abstractId = numbering.attribute(childNamed(numbering, child, "abstractNumId"), "w:val")
+		redefined.clear()
+
+		for (let override = numbering.firstChildElement(child); override >= 0; override = numbering.nextSiblingElement(override)) {
+			const level = numbering.localName(override) === "lvlOverride" ? childNamed(numbering, override, "lvl") : -1
+
+			if (level >= 0) redefined.set(numbering.attribute(override, "w:ilvl") ?? "0", level)
 		}
 	}
 
 	if (abstractId === undefined) return undefined
 
 	// An abstract definition the translation made: its list style (a new instance of it).
-	const translated = translation.parts.get("word/numbering.xml")
+	const translated = redefined.size === 0 ? translation.parts.get("word/numbering.xml") : undefined
 
 	if (translated instanceof Uint8Array) {
 		const document = parseXml(translated)
@@ -5403,7 +5412,12 @@ function newListStyle(
 	for (let level = numbering.firstChildElement(abstract); level >= 0; level = numbering.nextSiblingElement(level)) {
 		if (numbering.localName(level) !== "lvl") continue
 
-		const markup = levelStyle(numbering, level, fonts, "text:list-level-style")
+		const markup = levelStyle(
+			numbering,
+			redefined.get(numbering.attribute(level, "w:ilvl") ?? "0") ?? level,
+			fonts,
+			"text:list-level-style"
+		)
 
 		if (markup === undefined) return undefined
 

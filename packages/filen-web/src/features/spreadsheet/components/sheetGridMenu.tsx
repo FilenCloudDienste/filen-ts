@@ -69,7 +69,7 @@ const HIDE_ITEMS = [
 // The ribbon's own handlers, so the clipboard with its refusals, and the dialogs, are reached one way.
 export type SheetGridMenuActions = Pick<
 	SheetRibbonActions,
-	"copy" | "paste" | "insertCells" | "deleteCells" | "freeze" | "freezeOrigin"
+	"copy" | "paste" | "pasteSpecial" | "insertCells" | "deleteCells" | "freeze" | "freezeOrigin"
 > & {
 	formatCells: () => void
 }
@@ -191,13 +191,18 @@ export function SheetGridMenu({
 									</ContextMenuItem>
 									{/* A text file holds no formats: its paste is values already. */}
 									{textFile ? null : (
-										<ContextMenuItem
-											onClick={() => {
-												actions.paste(true)
-											}}
-										>
-											{t("previewSheetRibbonPasteValues")}
-										</ContextMenuItem>
+										<>
+											<ContextMenuItem
+												onClick={() => {
+													actions.paste(true)
+												}}
+											>
+												{t("previewSheetRibbonPasteValues")}
+											</ContextMenuItem>
+											<ContextMenuItem onClick={actions.pasteSpecial}>
+												{t("previewSheetPasteSpecialMenu")}
+											</ContextMenuItem>
+										</>
 									)}
 								</>
 							) : null}

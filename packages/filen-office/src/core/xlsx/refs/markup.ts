@@ -12,6 +12,8 @@ export interface RefJob {
 	// Set when positions on this sheet move.
 	readonly shift: AxisShift | null
 	readonly formulas: FormulaShift
+	// The sheet's relationship ids of the pivot tables the edit removes (their views' pivot selections go).
+	readonly removedPivots?: ReadonlySet<string>
 	touch(construct: RefConstruct): void
 }
 

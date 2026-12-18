@@ -161,6 +161,8 @@ export class OdsCellStyles {
 	// the writer names them by again.
 	private readonly names = new Map<number, string>()
 	private readonly dataStyles = new Map<number, string>()
+	// The style each conditional format's look (a dxf) was first read from: what the writer names it by again.
+	readonly conditionStyles = new Map<number, string>()
 	// The cell style a cell without one takes: "Default" when the file has it (LibreOffice writes it).
 	private readonly fallback: string | undefined
 	// The default cell style's style:decimal-places (§20.258): how many decimals General shows, -1 for no limit.

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { slideRef, type DeckOp } from "@filen/office/core/presentation"
 import type { CommandResult, SlideRender } from "@filen/office/dom/presentation"
-import { createShapeSelection, createTextEditing, type ShapeSelection } from "@filen/office/react/presentation"
+import { createShapeSelection, createTextEditing, type ShapeSelection, type TextEditing } from "@filen/office/react/presentation"
 import "@/lib/i18n"
 import { SlideCanvasContextMenu } from "@/features/presentation/components/contextMenu"
 import { contextMenuPoint, isContextMenuKey } from "@/features/presentation/components/contextMenu.logic"
@@ -50,14 +50,24 @@ interface Harness {
 	readonly runs: unknown[]
 	readonly edits: unknown[]
 	readonly add: ReturnType<typeof vi.fn>
+	readonly paste: ReturnType<typeof vi.fn>
+	readonly text: TextEditing
 }
 
-function mount({ editable = true, disabled = false }: { editable?: boolean; disabled?: boolean } = {}): Harness {
+const LAYOUT = slideRef(900)
+
+// `master`: the Slide Master view is open on a layout (the canvas shows it; the slide in view stays the rail's).
+function mount({
+	editable = true,
+	disabled = false,
+	master = false
+}: { editable?: boolean; disabled?: boolean; master?: boolean } = {}): Harness {
 	const selection = createShapeSelection()
 	const commands: DeckOp[] = []
 	const runs: unknown[] = []
 	const edits: unknown[] = []
 	const add = vi.fn()
+	const text = createTextEditing()
 	const ribbon = {
 		info: { size: { cx: 960 * EMU, cy: 540 * EMU }, editable: true },
 		render: slideRender(),
@@ -68,7 +78,7 @@ function mount({ editable = true, disabled = false }: { editable?: boolean; disa
 			return Promise.resolve({ ok: true, revision: 1, dirty: true } as CommandResult)
 		},
 		session: {},
-		text: createTextEditing()
+		text
 	} as unknown as PresentationRibbonEditor
 	const editor = {
 		editable,
@@ -86,7 +96,12 @@ function mount({ editable = true, disabled = false }: { editable?: boolean; disa
 		},
 		go: vi.fn()
 	} as unknown as PresentationEditor
-	const scope = { editor, view: {} } as unknown as PresentationEditorScope
+	const paste = vi.fn()
+	const scope = {
+		editor,
+		view: { master: master ? { ref: LAYOUT } : {} },
+		clipboard: { copy: vi.fn(), paste, scope: () => undefined }
+	} as unknown as PresentationEditorScope
 
 	selection.show(SLIDE)
 	render(
@@ -120,7 +135,7 @@ function mount({ editable = true, disabled = false }: { editable?: boolean; disa
 		</PresentationEditorContext>
 	)
 
-	return { selection, commands, runs, edits, add }
+	return { selection, commands, runs, edits, add, paste, text }
 }
 
 function rightClick(element: Element, x = 10, y = 10): MouseEvent {
@@ -191,6 +206,23 @@ describe("the slide canvas context menu", () => {
 		expect(harness.runs).toEqual([[{ family: "slide", kind: "reset", slide: SLIDE }]])
 	})
 
+	it("in the Slide Master view offers no slide command on the layout shown, its Paste pasting there", async () => {
+		const harness = mount({ master: true })
+
+		rightClick(screen.getByTestId("canvas"))
+
+		const paste = await screen.findByRole("menuitem", { name: /^Paste/u })
+
+		for (const name of ["New slide", "Layout", "Reset slide", "Format background"])
+			expect(screen.queryByRole("menuitem", { name })).toBeNull()
+
+		fireEvent.click(paste)
+
+		expect(harness.paste).toHaveBeenCalledWith("shapes")
+		expect(harness.runs).toEqual([])
+		expect(harness.add).not.toHaveBeenCalled()
+	})
+
 	it("opens with Shift+F10 and the Menu key, at the selection, keeping the selection", async () => {
 		const harness = mount()
 
@@ -231,6 +263,85 @@ describe("the slide canvas context menu", () => {
 
 		mount({ disabled: true })
 		expect(rightClick(screen.getByTestId("layer")).defaultPrevented).toBe(false)
+		expect(screen.queryByRole("menu")).toBeNull()
+	})
+})
+
+describe("the slide canvas menu on a marked word", () => {
+	// A body being edited whose words from 1 to 5 are marked; its box notes where a right click lands (as the editor's
+	// own listener does, before the menu's).
+	function editBody(text: TextEditing): { readonly ignoreAll: ReturnType<typeof vi.fn> } {
+		const ignoreAll = vi.fn()
+		const issue = { from: 1, to: 5, kind: "spelling", word: "teh", language: "en-US", dictionary: "en_US" }
+		const controller = {
+			menuAt: undefined as { readonly event: Event; readonly pos: number; readonly readOnly: boolean } | undefined,
+			spelling: {
+				spellingAt: (pos: number) => (pos >= issue.from && pos <= issue.to ? issue : undefined),
+				suggestions: () => Promise.resolve(["the", "ten"]),
+				ignoreAll
+			},
+			subscribe: () => () => undefined
+		}
+		const body = screen.getByTestId("body")
+
+		body.addEventListener("contextmenu", event => {
+			controller.menuAt = { event, pos: event.clientX, readOnly: false }
+		})
+		act(() => {
+			text.set(controller as unknown as Parameters<TextEditing["set"]>[0])
+		})
+
+		return { ignoreAll }
+	}
+
+	it("offers the word's corrections and Ignore All instead of the slide's commands", async () => {
+		const harness = mount()
+		const { ignoreAll } = editBody(harness.text)
+		const event = rightClick(screen.getByTestId("body"), 3)
+
+		expect(event.defaultPrevented).toBe(true)
+		expect(await screen.findByRole("menuitem", { name: "the" })).toBeTruthy()
+		expect(screen.queryByRole("menuitem", { name: "New slide" })).toBeNull()
+		expect(screen.queryByRole("menuitem", { name: /^Paste/u })).toBeNull()
+
+		fireEvent.click(screen.getByRole("menuitem", { name: "Ignore all" }))
+		expect(ignoreAll).toHaveBeenCalledWith(3)
+	})
+
+	it("offers the slide's commands on a long press after a word's menu", async () => {
+		const harness = mount()
+
+		editBody(harness.text)
+		rightClick(screen.getByTestId("body"), 3)
+		expect(await screen.findByRole("menuitem", { name: "the" })).toBeTruthy()
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		vi.useFakeTimers()
+
+		try {
+			const layer = screen.getByTestId("layer")
+
+			fireEvent.touchStart(layer, { touches: [{ clientX: 150, clientY: 150 }] })
+			act(() => {
+				vi.advanceTimersByTime(600)
+			})
+		} finally {
+			vi.useRealTimers()
+		}
+
+		expect(await screen.findByRole("menuitem", { name: "New slide" })).toBeTruthy()
+		expect(screen.queryByRole("menuitem", { name: "the" })).toBeNull()
+		expect(screen.queryByRole("menuitem", { name: "Ignore all" })).toBeNull()
+	})
+
+	it("keeps the browser's menu on a word that is not marked", () => {
+		const harness = mount()
+
+		editBody(harness.text)
+		expect(rightClick(screen.getByTestId("body"), 9).defaultPrevented).toBe(false)
 		expect(screen.queryByRole("menu")).toBeNull()
 	})
 })

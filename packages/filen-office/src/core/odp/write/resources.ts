@@ -315,6 +315,28 @@ const DASHES: Readonly<Record<string, readonly number[]>> = {
 	sysDashDotDot: [3, 1, 1, 1, 1, 1]
 }
 
+// A line as an ODF graphic style holds it and its reader takes it back: a preset dash as its dash and space lengths
+// (a:custDash, 1/1,000 % of the width), an end as long as it is wide, no end for "none".
+export function odpHeldLine(line: LineProps): LineProps {
+	const { dash, head, tail, ...rest } = line
+	const pattern = dash === undefined || dash === "solid" || line.custDash !== undefined ? undefined : DASHES[dash]
+	const end = (value: LineEnd | undefined): LineEnd | undefined =>
+		value === undefined || value.type === "none" ? undefined : { ...value, len: value.w }
+	const start = end(head)
+	const finish = end(tail)
+
+	return {
+		...rest,
+		...(pattern === undefined
+			? dash === undefined || dash === "solid"
+				? {}
+				: { dash }
+			: { custDash: Float64Array.from(pattern, value => value * 100_000) }),
+		...(start === undefined ? {} : { head: start }),
+		...(finish === undefined ? {} : { tail: finish })
+	}
+}
+
 // A dash pattern (in line widths, dash and space pairs) as draw:stroke-dash: up to two runs of equal dashes and one
 // space between all (§16.43); another shape is its nearest (its first dash and space).
 function dashAttributes(pattern: readonly number[], sink: DrawResourceSink): string | undefined {

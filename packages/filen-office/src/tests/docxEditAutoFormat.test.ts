@@ -303,7 +303,7 @@ describe("docx lists and the List Paragraph style", () => {
 	})
 
 	it("writes an AutoFormat list's first level from its typed number", () => {
-		const xml = abstractNumbering(new Names("w", ""), 7, "numbered", { format: "upperRoman", suffix: ")", start: 4 })
+		const xml = abstractNumbering(new Names("w", ""), 7, { kind: "numbered", first: { format: "upperRoman", suffix: ")", start: 4 } })
 
 		expect(xml).toContain(
 			'<w:lvl w:ilvl="0"><w:start w:val="4"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1)"/><w:lvlJc w:val="right"/>'

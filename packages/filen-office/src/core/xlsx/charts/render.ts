@@ -65,7 +65,7 @@ export async function renderChart(
 		}
 		const theme = await workbookDrawingTheme(document.workbook)
 		const result = convertChart(
-			{ list: new DrawingList(), theme, images, effects: false },
+			{ list: new DrawingList(), theme, images, effects: true },
 			shown.changed ? parseXml(shown.bytes) : source,
 			Math.min(MAX_FRAME, Math.max(0, width)),
 			Math.min(MAX_FRAME, Math.max(0, height)),
@@ -183,7 +183,7 @@ export async function nestedChartFrames(
 		if (found === undefined) return false
 
 		return convertChart(
-			{ list, theme, images: found.images, effects: false },
+			{ list, theme, images: found.images, effects: true },
 			found.document,
 			Math.min(MAX_FRAME, width),
 			Math.min(MAX_FRAME, height),

@@ -24,7 +24,7 @@ import { emitFamilyOf, emitPptx } from "./emit"
 import { slideRoot } from "./emit/slide"
 import { freshViewPr, spliceShowPr } from "./emit/presentation"
 import { listStyleXml } from "./emit/text"
-import { XLSX_CONTENT_TYPE } from "../../presentation/edit/apply/chart"
+import { XLSX_CONTENT_TYPE } from "../../xlsx/charts/rows"
 import { PART_CONTENT_TYPES, PackageWriter, RELATIONSHIPS, XML_DECLARATION, modelName, zipName } from "./parts"
 import type { EmitPiece, EmitRequest, EmitResult, FreshPptx, PptxSaveOptions, PptxSaveOutcome, PptxSource } from "./types"
 

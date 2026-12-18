@@ -4,8 +4,9 @@ import { NO_SOURCE, docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "../paged/editor"
 import type { PagedGeometry } from "../paged/geometry"
-import { numberSwitchFormat, numberText } from "../layout/fields"
-import { BreakType, FieldCharType, Item, RevisionView, TRANSPARENT, type Story, type StoryPart } from "../model/index"
+import { delimiters, numberSwitchFormat, numberText, styleRefKey } from "../layout/fields"
+import { FieldCharType, Item, RevisionView, type Story, type StoryPart } from "../model/index"
+import { sourceText } from "./sourceText"
 import { Ns } from "../model/namespaces"
 import { NumberingCounters, formatNumber, type Numbering } from "../numbering/index"
 import { englishLanguage } from "../numbering/formats"
@@ -293,83 +294,6 @@ function deleted(marks: readonly Mark[]): boolean {
 	return DELETED.some(type => type.isInSet(marks) !== undefined)
 }
 
-// What source items [first, last) of `part` read as in the final view, as rangeText reads the document (content
-// kept as its bytes: a locked block).
-export function sourceText(part: StoryPart, first: number, last: number): string {
-	let out = ""
-	// From inside a paragraph, the next one starts a new line.
-	let paragraphs = part.kinds[first] === Item.Paragraph || part.kinds[first] === Item.Table ? 0 : 1
-	let depth = 0
-	let code = 0
-	const codes: number[] = []
-
-	for (let item = first; item < last;) {
-		const kind = part.kinds[item] ?? 0
-
-		if (part.hidden(item, RevisionView.Final)) {
-			item = part.end(item)
-
-			continue
-		}
-
-		switch (kind) {
-			case Item.FieldChar: {
-				const type = part.fieldCharType(item)
-
-				if (type === FieldCharType.Begin) {
-					codes.push(code)
-					code = ++depth
-				} else if (type === FieldCharType.Separate) code = codes[codes.length - 1] ?? 0
-				else if (type === FieldCharType.End && depth > 0) {
-					depth--
-					code = codes.pop() ?? 0
-				}
-
-				break
-			}
-			case Item.Text:
-				if (code === 0) out += part.text(item)
-
-				break
-			case Item.Tab:
-			case Item.PositionalTab:
-				if (code === 0) out += "\t"
-
-				break
-			case Item.Break:
-				if (code === 0 && part.breakType(item) === BreakType.TextWrapping) out += "\n"
-
-				break
-			case Item.CarriageReturn:
-				if (code === 0) out += "\n"
-
-				break
-			case Item.NoBreakHyphen:
-				if (code === 0) out += "‑"
-
-				break
-			case Item.Symbol: {
-				const char = part.aux[item] ?? -1
-
-				if (code === 0 && char > 0 && char <= 0x10ffff) out += String.fromCodePoint(char)
-
-				break
-			}
-			case Item.Paragraph:
-				if (paragraphs++ > 0) out += "\n"
-
-				break
-		}
-
-		item =
-			TRANSPARENT[kind] === 1 || kind === Item.Paragraph || kind === Item.Table || kind === Item.Row || kind === Item.Cell
-				? item + 1
-				: part.end(item)
-	}
-
-	return out
-}
-
 // A bookmark's start and end as source items (NO_SOURCE: not in a locked block's bytes) of `part`, for the text
 // of locked blocks it starts, ends or runs through.
 export interface RangeSource {
@@ -571,7 +495,8 @@ export const UPDATABLE_FIELDS: ReadonlySet<string> = new Set([
 	"TIME",
 	"REF",
 	"PAGEREF",
-	"SEQ"
+	"SEQ",
+	"STYLEREF"
 ])
 
 // Fields numbering by a list of their own (§17.16.5.37, §17.16.5.4-6), which an update does not count.
@@ -627,6 +552,9 @@ export class FieldEvaluation {
 	// Whether counting the sequences walked this story's document.
 	private sequenceReached = false
 	private readonly lists = new Map<DocxEditorSession, ListNumbers>()
+	// Positions of `doc`'s paragraphs (outside locked blocks) by paragraph style id, in order: what STYLEREF
+	// fields search, read once.
+	private styled: Map<string, number[]> | undefined = undefined
 	// The [from, to) of `doc` this update recomputes, when it recomputes a range of fields.
 	private readonly scope: { readonly from: number; readonly to: number } | undefined
 
@@ -715,6 +643,8 @@ export class FieldEvaluation {
 				return code.type === "REF" ? this.reference(code, pos) : this.pageReference(code, pos, language)
 			case "SEQ":
 				return this.sequence(code, pos, language)
+			case "STYLEREF":
+				return this.styleReference(code, pos)
 			default:
 				return undefined
 		}
@@ -901,6 +831,69 @@ export class FieldEvaluation {
 		if (hasSwitch(code, "p")) text = numbered ? `${text} ${this.relative(bookmark, pos)}` : this.relative(bookmark, pos)
 
 		return caseFormat(text, code)
+	}
+
+	// STYLEREF in the body (§17.16.5.59): the text of the nearest paragraph in the paragraph style before the field,
+	// else of the first after it. In a header or footer layout shows each page's own; list numbers (\n, \r, \w)
+	// and character styles keep the stored result, as does a style the document lacks.
+	private styleReference(code: FieldCode, pos: number): string | undefined {
+		const name = code.args[0]?.trim()
+
+		if (this.session !== this.host.body.session || name === undefined || name === "") return undefined
+		if (hasSwitch(code, "n") || hasSwitch(code, "r") || hasSwitch(code, "w")) return undefined
+
+		const resolver = this.session.context.resolver
+		const style = resolver.styles.byName(styleRefKey(name))
+
+		if (style?.type !== "paragraph") return undefined
+
+		const positions = this.styledParagraphs().get(style.id)
+
+		if (positions === undefined) return undefined
+
+		let low = 0
+		let high = positions.length
+
+		while (low < high) {
+			const middle = (low + high) >>> 1
+
+			if ((positions[middle] ?? 0) < pos) low = middle + 1
+			else high = middle
+		}
+
+		const at = positions[low > 0 ? low - 1 : 0]
+		const found = at === undefined ? null : this.doc.nodeAt(at)
+
+		if (at === undefined || found === null) return undefined
+
+		const text = rangeText(this.doc, at + 1, at + found.nodeSize - 1, undefined, this.results)
+
+		return caseFormat(text.replace(/[\t\n]/g, " ").trim(), code)
+	}
+
+	private styledParagraphs(): ReadonlyMap<string, readonly number[]> {
+		if (this.styled !== undefined) return this.styled
+
+		const resolver = this.session.context.resolver
+		const styled = new Map<string, number[]>()
+
+		this.doc.descendants((node, at) => {
+			if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block
+
+			const id = resolver.paragraphStyle((node.attrs["styleId"] as string | null) ?? undefined)?.id
+
+			if (id !== undefined) {
+				const positions = styled.get(id)
+
+				if (positions === undefined) styled.set(id, [at])
+				else positions.push(at)
+			}
+
+			return false
+		})
+		this.styled = styled
+
+		return styled
 	}
 
 	// PAGEREF (§17.16.5.43): the page number of the bookmark's start in its section's format (or a \* format);
@@ -1269,11 +1262,6 @@ function levelSegments(numbering: Numbering, entry: ListEntry, level: number): N
 	if (previous !== undefined) previous.after = template.slice(from)
 
 	return out
-}
-
-// What delimits numbers in `text`: what is neither a letter nor a space (\t).
-function delimiters(text: string): string {
-	return text.replace(/[\p{L}\s]/gu, "")
 }
 
 // A SEQ field counted in an update: where it counts in the root document, its code, and its position in the

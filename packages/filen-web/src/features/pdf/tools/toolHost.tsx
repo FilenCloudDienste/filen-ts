@@ -7,7 +7,7 @@ import { PDF_TOOLS } from "@/features/pdf/tools"
 import { toolInEffect, toolVariant, type PdfToolPanelSlot } from "@/features/pdf/tools/registry"
 
 // Where the viewer mounts the tools: the tool in effect's Overlay on each page (the idle tool's while none is active),
-// and every tool's Panel in its slot (beside the pages, or above them).
+// and every tool's Panel in its slot (beside the pages, or above them), and its Aside beside them.
 
 export function PdfToolOverlay({
 	edit,
@@ -42,9 +42,11 @@ export function PdfToolOverlay({
 export function PdfToolPanels({ edit, document, slot }: { edit: PdfEditView; document: PdfDomDocument; slot: PdfToolPanelSlot }) {
 	const phone = usePhoneWidth()
 
-	return PDF_TOOLS.map(tool =>
-		tool.Panel === undefined || (tool.panelSlot ?? "side") !== slot ? null : (
-			<tool.Panel
+	return PDF_TOOLS.map(tool => {
+		const Panel = (tool.panelSlot ?? "side") === slot ? tool.Panel : slot === "side" ? tool.Aside : undefined
+
+		return Panel === undefined ? null : (
+			<Panel
 				key={tool.id}
 				context={edit.toolContext}
 				document={document}
@@ -52,5 +54,5 @@ export function PdfToolPanels({ edit, document, slot }: { edit: PdfEditView; doc
 				phone={phone}
 			/>
 		)
-	)
+	})
 }

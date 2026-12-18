@@ -27,8 +27,19 @@ export {
 	type DocxShortcutEntry
 } from "./commands"
 export type { CommentCommand } from "./commands/comments"
-export { CROP_WHOLE } from "./commands/drawings"
-export type { DocxCrop, DocxRelativeH, DocxRelativeV, DocxWrapMode, DrawingCommand } from "./commands/drawings"
+export { CROP_WHOLE, DOCX_SHAPE_GALLERY, MAX_LINE_WIDTH } from "./commands/drawings"
+export type {
+	DocxChartCell,
+	DocxCrop,
+	DocxDrawingOrder,
+	DocxRelativeH,
+	DocxRelativeV,
+	DocxShapeColor,
+	DocxShapeGalleryGroup,
+	DocxShapePreset,
+	DocxWrapMode,
+	DrawingCommand
+} from "./commands/drawings"
 export { DATE_FIELD_CODE, FIELD_CATALOGUE, TIME_FIELD_CODE, fieldCodeType, type FieldCommand } from "./commands/fields"
 export { MAX_BOOKMARK_NAME, sessionBookmarks, validBookmarkName, type BookmarkIndex, type DocxBookmark } from "../fields/bookmarks"
 export {
@@ -49,13 +60,51 @@ export {
 	DOCX_FONT_SIZES,
 	DOCX_THEME_BODY_FONT,
 	DOCX_THEME_HEADINGS_FONT,
+	DOCX_TAB_ALIGNMENTS,
+	DOCX_TAB_LEADERS,
+	DOCX_BORDER_STYLES,
+	DOCX_PARAGRAPH_BORDER_SIDES,
+	MAX_BORDER_SIZE,
+	MAX_BORDER_SPACE,
+	MAX_TAB_STOPS,
+	MIN_BORDER_SIZE,
+	type DocxBorderStyle,
 	type DocxHighlightColor,
+	type DocxParagraphBorder,
+	type DocxParagraphBorderSide,
+	type DocxShadingFill,
 	type DocxLineSpacingRule,
+	type DocxTabAlignment,
+	type DocxTabLeader,
+	type DocxTabStop,
 	type DocxTextColor,
 	type DocxThemeColor,
 	type FormattingCommand
 } from "./commands/formatting"
+export { MAX_TAB_POSITION } from "../props/index"
 export { linkTargetRefusal, type DocxLinkTargetRefusal, type InsertCommand } from "./commands/insert"
+export {
+	DOCX_BULLET_LIBRARY,
+	DOCX_MULTILEVEL_LIBRARY,
+	DOCX_NUMBER_LIBRARY,
+	DOCX_LIST_ALIGNMENTS,
+	DOCX_LIST_LEVELS,
+	DOCX_LIST_NUMBER_FORMATS,
+	MAX_LIST_INDENT,
+	MAX_LIST_TEXT,
+	MAX_LIST_VALUE,
+	docxBulletText,
+	docxListMarkerSample,
+	docxListTextAllowed,
+	type DocxBulletLibrary,
+	type DocxListAlignment,
+	type DocxListLevelDefinition,
+	type DocxListNumberFormat,
+	type DocxListLibrary,
+	type DocxMultilevelLibrary,
+	type DocxNumberLibrary,
+	type ListCommand
+} from "./commands/lists"
 export { MAX_LATEX, type MathCommand } from "./commands/math"
 export {
 	DOCX_NOTE_NUMBER_FORMATS,
@@ -81,6 +130,15 @@ export {
 	type SectionCommand
 } from "./commands/sections"
 export { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type DocxCellVAlign, type DocxTableAlign, type TableCommand } from "./commands/tables"
+export {
+	MAX_STYLE_NAME,
+	parseStyleDefinition,
+	type DocxStyleDefinition,
+	type DocxStyleFormat,
+	type DocxStyleKind,
+	type DocxStyleLineSpacing,
+	type StyleCommand
+} from "./commands/styles"
 export type { ViewCommand } from "./commands/view"
 export {
 	DocxIds,
@@ -127,7 +185,6 @@ export {
 	commandAllowed,
 	documentProtectionOf,
 	formattingRestricted,
-	offeredParagraphStyles,
 	protectionMode,
 	protectionAvailable,
 	protectionOf,
@@ -152,7 +209,14 @@ export {
 } from "../protection/hash"
 export { NO_VALUES } from "./snapshot/formats"
 export { DOCX_COMMON_FONTS, docxFontList, type DocxFontChoice, type DocxFontKind } from "./fontList"
-export type { DocxFormatValue, DocxIndentValue, DocxLineSpacingValue, DocxParagraphSpacingValue } from "./snapshot/formats"
+export type {
+	DocxFormatValue,
+	DocxIndentValue,
+	DocxLineSpacingValue,
+	DocxParagraphBordersValue,
+	DocxParagraphFlowValue,
+	DocxParagraphSpacingValue
+} from "./snapshot/formats"
 export { NO_REVIEW } from "./snapshot/review"
 export type {
 	DocxCommentContext,

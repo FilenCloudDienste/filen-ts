@@ -85,6 +85,8 @@ export class AnnotationWrites {
 	// A relationship removed, with itself when an edit had added it (an undo adds it back with its id).
 	private readonly removed: { source: string; id: string; added: Relationship | undefined }[] = []
 	private readonly sections: { model: XlsxSheetModel; name: string; before: readonly string[]; after: readonly string[] }[] = []
+	// A part taken out of the package: the bytes an edit had left it with, and whether the source holds it.
+	private readonly dropped: { name: string; contentType: string; held: Uint8Array | undefined; source: boolean }[] = []
 	private bytesKept = 0
 
 	constructor(workbook: XlsxWorkbookModel) {
@@ -102,6 +104,23 @@ export class AnnotationWrites {
 		this.parts.push({ name, contentType, before, after: bytes })
 		this.bytesKept += bytes.length + (before?.length ?? 0)
 		state.setPart(name, contentType, bytes)
+	}
+
+	// The part goes from the package: one the source holds is left out of the save, one an edit added is no longer
+	// written.
+	removePart(name: string, contentType: string): void {
+		const held = refState(this.workbook).heldPart(name)
+		const entry = { name, contentType, held, source: this.workbook.parts.get(name) !== undefined }
+
+		this.dropped.push(entry)
+		this.bytesKept += held?.length ?? 0
+		this.drop(entry)
+	}
+
+	private drop(entry: { name: string; contentType: string; source: boolean }): void {
+		refState(this.workbook).setPart(entry.name, entry.contentType, undefined)
+
+		if (entry.source) this.workbook.changes.removePart(entry.name)
 	}
 
 	addRelationship(source: string, relationship: NewRelationship): Relationship {
@@ -153,6 +172,15 @@ export class AnnotationWrites {
 			if (added !== undefined) changes.removeRelationship(added.source, added.relationship.id)
 		}
 
+		for (let k = this.dropped.length - 1; k >= 0; k--) {
+			const part = this.dropped[k]
+
+			if (part === undefined) continue
+
+			if (part.source) changes.restorePart(part.name)
+			if (part.held !== undefined) state.setPart(part.name, part.contentType, part.held)
+		}
+
 		for (let k = this.parts.length - 1; k >= 0; k--) {
 			const part = this.parts[k]
 
@@ -165,6 +193,7 @@ export class AnnotationWrites {
 		const changes = this.workbook.changes
 
 		for (const part of this.parts) state.setPart(part.name, part.contentType, part.after)
+		for (const part of this.dropped) this.drop(part)
 
 		for (const added of this.added) changes.readdRelationship(added.source, added.relationship)
 

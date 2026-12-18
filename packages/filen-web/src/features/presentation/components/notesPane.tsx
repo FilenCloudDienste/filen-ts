@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react"
+import { TextSpellingContextMenu } from "@/features/presentation/components/textSpellingMenu"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { NotesPanel, PresentationTextEditor } from "@filen/office/react/presentation"
+import { NotesPanel, PresentationTextEditor, type PresentationTextSpelling } from "@filen/office/react/presentation"
 import type { SlideRef, SlideReview } from "@filen/office/core/presentation"
 import { useElementSize } from "@/lib/useElementSize"
 import {
@@ -38,7 +39,8 @@ function NotesEditor({
 	text,
 	otherEditing,
 	onEditStart,
-	onDraft
+	onDraft,
+	spelling
 }: {
 	editor: PresentationRibbonEditor
 	text: string
@@ -46,6 +48,8 @@ function NotesEditor({
 	onEditStart?: () => void
 	// Offered on empty notes: drafts them from the slide's text.
 	onDraft?: (() => void) | undefined
+	// The deck's, shared with its slides' bodies.
+	spelling?: PresentationTextSpelling | undefined
 }) {
 	const { t } = useTranslation("preview")
 	const bindings = usePresentationTextBindings()
@@ -247,28 +251,31 @@ function NotesEditor({
 					className="relative m-1 rounded-sm bg-white ring-1 ring-border"
 					style={{ height: box.height * scale + 2 * INSET, width: box.width * scale + 2 * INSET }}
 				>
-					<div
-						className="absolute"
-						style={{ left: INSET - box.x * scale, top: INSET - box.y * scale, width: 0, height: 0 }}
-					>
-						<PresentationTextEditor
-							key={`${String(notes.slide)}:${String(notes.id)}`}
-							session={editor.session}
-							shape={notes}
-							scale={scale}
-							editing={editing}
-							bindings={bindings}
-							labels={{ editor: t("previewPptxNotesEditor") }}
-							{...(opened.at === undefined ? {} : { at: opened.at })}
-							onExit={() => {
-								refocus.current = true
-								setOpened(null)
-							}}
-							onRefused={reason => {
-								toast.error(t(refusalKey(reason)))
-							}}
-						/>
-					</div>
+					<TextSpellingContextMenu editing={editing}>
+						<div
+							className="absolute"
+							style={{ left: INSET - box.x * scale, top: INSET - box.y * scale, width: 0, height: 0 }}
+						>
+							<PresentationTextEditor
+								key={`${String(notes.slide)}:${String(notes.id)}`}
+								session={editor.session}
+								shape={notes}
+								scale={scale}
+								editing={editing}
+								bindings={bindings}
+								{...(spelling === undefined ? {} : { spelling })}
+								labels={{ editor: t("previewPptxNotesEditor") }}
+								{...(opened.at === undefined ? {} : { at: opened.at })}
+								onExit={() => {
+									refocus.current = true
+									setOpened(null)
+								}}
+								onRefused={reason => {
+									toast.error(t(refusalKey(reason)))
+								}}
+							/>
+						</div>
+					</TextSpellingContextMenu>
 				</div>
 			</div>
 		)
@@ -348,13 +355,16 @@ export function PresentationNotesPane({
 	editor,
 	otherEditing = false,
 	onEditStart,
-	draft
+	draft,
+	spelling
 }: {
 	text: string
 	phone: boolean
 	collapsed: boolean
 	onCollapsedChange: (collapsed: boolean) => void
 	editor?: PresentationRibbonEditor | undefined
+	// The deck's spelling (usePresentationSpelling), shared with its slides' bodies.
+	spelling?: PresentationTextSpelling | undefined
 	otherEditing?: boolean
 	onEditStart?: () => void
 	draft?: {
@@ -441,6 +451,7 @@ export function PresentationNotesPane({
 										text={text}
 										otherEditing={otherEditing}
 										onDraft={draft?.onStart}
+										spelling={spelling}
 										{...(onEditStart === undefined ? {} : { onEditStart })}
 									/>
 								)

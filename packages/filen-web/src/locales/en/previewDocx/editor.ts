@@ -29,6 +29,72 @@ export const previewDocxEditor = {
 	previewDocxStyleHeading: "Heading {{level}}",
 	/** Docx editor — paragraph style: Word's Quote style */
 	previewDocxStyleQuote: "Quote",
+	/** Docx editor — command name: apply one of the document's styles */
+	previewDocxApplyStyle: "Apply style",
+	/** Docx editor — command name: create a new style */
+	previewDocxNewStyle: "New style",
+	/** Docx editor — command name: change a style's definition */
+	previewDocxModifyStyle: "Modify style",
+	/** Docx editor — the Styles pane (lists every style of the document); also its toggle button */
+	previewDocxStylesPane: "Styles",
+	/** Docx editor — Styles pane: close button */
+	previewDocxStylesPaneClose: "Close styles pane",
+	/** Docx editor — Styles pane: filter box placeholder */
+	previewDocxStylesFilter: "Filter styles",
+	/** Docx editor — Styles pane: no style matches the filter */
+	previewDocxStylesNone: "No matching styles",
+	/** Docx editor — Styles pane: accessible name of a style's menu button */
+	previewDocxStyleActions: "Actions for {{name}}",
+	/** Docx editor — Styles pane menu: open the Modify Style dialog */
+	previewDocxModifyStyleAction: "Modify…",
+	/** Docx editor — Styles pane menu: make the style look like the selected text */
+	previewDocxUpdateStyleToMatch: "Update to match selection",
+	/** Docx editor — Styles pane menu note under the disabled Modify and Update items: an RTF file's own styles can't be changed (new styles can) */
+	previewDocxStyleKeptInRtf: "RTF files keep their own styles as they are. Create a new style to change the look.",
+	/** Docx editor — Styles pane button: open the New Style dialog */
+	previewDocxNewStyleAction: "New style…",
+	/** Docx editor — New Style dialog: the name a new style starts with, numbered so no style has it ("Style1") */
+	previewDocxNewStyleName: "Style{{number}}",
+	/** Docx editor — New Style dialog title */
+	previewDocxNewStyleTitle: "Create new style",
+	/** Docx editor — Modify Style dialog title */
+	previewDocxModifyStyleTitle: "Modify style",
+	/** Docx editor — New/Modify Style dialog description */
+	previewDocxStyleDialogBody: "Changes apply to all text in this style.",
+	/** Docx editor — New Style dialog: submit button */
+	previewDocxNewStyleSubmit: "Create",
+	/** Docx editor — style dialog field: the style's name */
+	previewDocxStyleName: "Name",
+	/** Docx editor — style dialog field: paragraph or character style */
+	previewDocxStyleType: "Style type",
+	/** Docx editor — style type: formats whole paragraphs */
+	previewDocxStyleTypeParagraph: "Paragraph",
+	/** Docx editor — style type: formats selected characters */
+	previewDocxStyleTypeCharacter: "Character",
+	/** Docx editor — style dialog field: the style this one inherits from */
+	previewDocxStyleBasedOn: "Based on",
+	/** Docx editor — style dialog "Based on" choice: inherits from no style */
+	previewDocxStyleNoBase: "(no style)",
+	/** Docx editor — style dialog "Based on" choice for a character style: the document's default character formatting */
+	previewDocxStyleDefaultCharacterBase: "Default Paragraph Font",
+	/** Docx editor — style dialog field: the style of the paragraph after one in this style */
+	previewDocxStyleNext: "Style for following paragraph",
+	/** Docx editor — style dialog "following paragraph" choice: the same style again */
+	previewDocxStyleNextSame: "(this style)",
+	/** Docx editor — style dialog field: font name */
+	previewDocxStyleFont: "Font",
+	/** Docx editor — style dialog field: font size in points */
+	previewDocxStyleSize: "Size (pt)",
+	/** Docx editor — style dialog: text colour button */
+	previewDocxStyleColor: "Font color",
+	/** Docx editor — style dialog field: paragraph alignment */
+	previewDocxStyleAlignment: "Alignment",
+	/** Docx editor — style dialog alignment choice: as the style it is based on */
+	previewDocxStyleAlignInherit: "As based on",
+	/** Docx editor — style dialog: a field holds no valid value or the name is empty */
+	previewDocxStyleInvalid: "Check the name and the values.",
+	/** Docx editor — style dialog: another style (or a built-in one) already has the name typed */
+	previewDocxStyleNameTaken: "A style with this name already exists.",
 	/** Docx editor — toolbar button: align paragraph to the start (left in left-to-right text) */
 	previewDocxAlignStart: "Align left",
 	/** Docx editor — toolbar button: center paragraph */
@@ -45,6 +111,114 @@ export const previewDocxEditor = {
 	previewDocxIndent: "Increase indent",
 	/** Docx editor — toolbar button: move list item one level out */
 	previewDocxOutdent: "Decrease indent",
+	/** Docx editor — command name: give the list a format from the bullet, numbering or multilevel library */
+	previewDocxListLibrary: "List format",
+	/** Docx editor — toolbar menu: bullet glyphs for a bulleted list */
+	previewDocxBulletLibrary: "Bullet library",
+	/** Docx editor — toolbar menu: number formats for a numbered list, and restarting or continuing its numbers */
+	previewDocxNumberingLibrary: "Numbering library",
+	/** Docx editor — toolbar menu: list formats numbering every level (1, 1.1, 1.1.1) */
+	previewDocxMultilevelList: "Multilevel list",
+	/** Docx editor — accessible name of a list format in a library menu; {{sample}} shows its first markers, e.g. "1. 2. 3." */
+	previewDocxListFormatSample: "List format {{sample}}",
+	/** Docx editor — menu item: number this list item 1 again (Word's "Restart at 1") */
+	previewDocxRestartNumbering: "Restart at 1",
+	/** Docx editor — menu item: join this list item to the numbered list before it (Word's "Continue Numbering") */
+	previewDocxContinueNumbering: "Continue numbering",
+	/** Docx editor — menu item opening the dialog that sets a list item's number */
+	previewDocxSetNumberingValueAction: "Set numbering value…",
+	/** Docx editor — Set numbering value dialog title */
+	previewDocxSetNumberingValueTitle: "Set numbering value",
+	/** Docx editor — Set numbering value dialog text */
+	previewDocxSetNumberingValueBody: "The number this list item shows. The items after it count on from it.",
+	/** Docx editor — Set numbering value dialog field label */
+	previewDocxSetNumberingValueLabel: "Set value to",
+	/** Docx editor — Set numbering value dialog error: {{max}} is the largest number allowed */
+	previewDocxSetNumberingValueInvalid: "Enter a whole number from 0 to {{max}}.",
+	/** Docx editor — Set numbering value dialog submit button */
+	previewDocxSetNumberingValueSubmit: "Set value",
+	/** Docx editor — command name: give the list a bullet, number format or multilevel definition of the user's own */
+	previewDocxDefineListAction: "Define new list format",
+	/** Docx editor — bullet library menu item opening the dialog to define a bullet */
+	previewDocxDefineBulletAction: "Define new bullet…",
+	/** Docx editor — numbering library menu item opening the dialog to define a number format */
+	previewDocxDefineNumberAction: "Define new number format…",
+	/** Docx editor — multilevel list menu item opening the dialog to define every level of a list */
+	previewDocxDefineMultilevelAction: "Define new multilevel list…",
+	/** Docx editor — Define new bullet dialog title */
+	previewDocxDefineBulletTitle: "Define new bullet",
+	/** Docx editor — Define new bullet dialog text */
+	previewDocxDefineBulletBody: "Pick the character the list items start with.",
+	/** Docx editor — Define new number format dialog title */
+	previewDocxDefineNumberTitle: "Define new number format",
+	/** Docx editor — Define new number format dialog text */
+	previewDocxDefineNumberBody: "Choose how the list items are numbered.",
+	/** Docx editor — Define new multilevel list dialog title */
+	previewDocxDefineMultilevelTitle: "Define new multilevel list",
+	/** Docx editor — Define new multilevel list dialog text */
+	previewDocxDefineMultilevelBody: "Pick a level, then choose how its items are numbered and indented.",
+	/** Docx editor — list definition dialog field label: the bullet character */
+	previewDocxDefineBulletCharacter: "Bullet character",
+	/** Docx editor — accessible name of the grid of bullet characters to pick from */
+	previewDocxDefineBulletSymbols: "Bullet characters",
+	/** Docx editor — list definition dialog button: pick a picture from this device as the bullet */
+	previewDocxDefineBulletPicture: "Picture…",
+	/** Docx editor — list definition dialog button: pick another picture for the bullet */
+	previewDocxDefineBulletPictureChange: "Change picture…",
+	/** Docx editor — list definition dialog button: use the bullet character instead of the picture */
+	previewDocxDefineBulletPictureRemove: "Remove picture",
+	/** Docx editor — alternative text of the picture chosen as the bullet */
+	previewDocxDefineBulletPictureAlt: "Picture bullet",
+	/** Docx editor — list definition dialog note under a picture bullet */
+	previewDocxDefineBulletPictureHint: "The bullet character shows where the picture cannot.",
+	/** Docx editor — list definition dialog error: the bullet field holds more than one character or a % sign */
+	previewDocxDefineBulletInvalid: "Enter one character, not %.",
+	/** Docx editor — list definition dialog field label: the numbering style (1, 2, 3 or a, b, c and so on) */
+	previewDocxDefineNumberStyle: "Number style",
+	/** Docx editor — list definition dialog field label: the first number of the list */
+	previewDocxDefineStartAt: "Start at",
+	/** Docx editor — list definition dialog field label: text shown before the number, e.g. "(" */
+	previewDocxDefineTextBefore: "Text before number",
+	/** Docx editor — list definition dialog field label: text shown after the number, e.g. "." */
+	previewDocxDefineTextAfter: "Text after number",
+	/** Docx editor — list definition dialog switch: show the numbers of the levels above before this level's, e.g. 1.2.3 */
+	previewDocxDefineWithAbove: "Include numbers of the levels above",
+	/** Docx editor — list definition dialog field label: where the number sits relative to its position */
+	previewDocxDefineAlignment: "Number alignment",
+	/** Docx editor — list definition dialog field label: the indent of the item's text; {{unit}} is in or cm */
+	previewDocxDefineTextIndent: "Text indent ({{unit}})",
+	/** Docx editor — list definition dialog field label: how far the number hangs before the text; {{unit}} is in or cm */
+	previewDocxDefineHanging: "Hanging ({{unit}})",
+	/** Docx editor — accessible name of the row of level buttons in the multilevel list dialog */
+	previewDocxDefineLevel: "Level",
+	/** Docx editor — accessible name of one level button; {{level}} is 1 to 9 */
+	previewDocxDefineLevelNumber: "Level {{level}}",
+	/** Docx editor — list definition dialog heading of the sample markers */
+	previewDocxDefinePreview: "Preview",
+	/** Docx editor — list definition dialog error when a field holds a value no list can take */
+	previewDocxDefineInvalid: "Check the fields: a number needs a start from 0 to 32767, text without %, and indents up to 22 inches.",
+	/** Docx editor — number style: a bullet instead of a number */
+	previewDocxListFormatBullet: "Bullet",
+	/** Docx editor — number style: 1, 2, 3 */
+	previewDocxListFormatDecimal: "1, 2, 3",
+	/** Docx editor — number style: 01, 02, 03 */
+	previewDocxListFormatDecimalZero: "01, 02, 03",
+	/** Docx editor — number style: I, II, III */
+	previewDocxListFormatUpperRoman: "I, II, III",
+	/** Docx editor — number style: i, ii, iii */
+	previewDocxListFormatLowerRoman: "i, ii, iii",
+	/** Docx editor — number style: A, B, C */
+	previewDocxListFormatUpperLetter: "A, B, C",
+	/** Docx editor — number style: a, b, c */
+	previewDocxListFormatLowerLetter: "a, b, c",
+	/** Docx editor — number style: 1st, 2nd, 3rd (English ordinals as Word writes them) */
+	previewDocxListFormatOrdinal: "1st, 2nd, 3rd",
+	/** Docx editor — number style: numbers spelled out (One, Two, Three) */
+	previewDocxListFormatCardinalText: "One, Two, Three",
+	/** Docx editor — number style: ordinals spelled out (First, Second, Third) */
+	previewDocxListFormatOrdinalText: "First, Second, Third",
+	/** Docx editor — number style: no number, only the text before and after it */
+	previewDocxListFormatNone: "(none)",
 	/** Docx editor — overflow menu checkbox: save changes automatically after a pause in editing */
 	previewDocxAutosave: "Save automatically",
 	/** Docx editor — toolbar button opening find with the replace field */
@@ -104,6 +278,9 @@ export const previewDocxEditor = {
 	/** Docx editor — toast when saving an RTF file refuses because it holds a reply to a comment or a resolved comment, which RTF comments cannot have; the edits stay open and unsaved */
 	previewDocxSaveRefusedRtfComments:
 		"RTF files can't keep replies to comments or resolved comments. Delete the replies and reopen the comments to save, or use Download as to keep them in a Word document.",
+	/** Docx editor — toast when saving an RTF file refuses because an edit changed a style the file defines, which RTF cannot hold (each paragraph states its style's formatting); the edits stay open and unsaved */
+	previewDocxSaveRefusedRtfStyles:
+		"RTF files can't keep changes to their own styles. Undo the style changes to save, or use Download as to keep them in a Word document.",
 	/** Docx editor — toast once an OpenDocument save is stored: the file's older format version (ODF 1.0/1.1) can't mark which text a comment covers, so the comment was saved at the start of that text, for one */
 	previewDocxSaveCommentPoint_one:
 		"This document's older OpenDocument version can't mark which text a comment covers, so {{count}} comment was saved at the start of its text.",

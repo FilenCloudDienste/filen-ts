@@ -267,6 +267,45 @@ describe("SheetGrid under a finger", () => {
 		expect(menu.at(-1)).toBe(false)
 	})
 
+	it("asks for no menu when the app takes the selection let go: a tap on the sole cell or the start handle's drag", async () => {
+		let ends = 0
+		const { scroller, model, handle, root, menu, paint } = await mount({
+			onSelectEnd: () => {
+				ends++
+
+				return true
+			}
+		})
+
+		tap(scroller, cellCenter(handle, 3, 3))
+		await wait(DOUBLE_TAP_MS + 50)
+		// The cell that is the selection, tapped again once no double tap is coming.
+		tap(scroller, cellCenter(handle, 3, 3), 2)
+		await wait(DOUBLE_TAP_MS + 50)
+
+		expect(ends).toBe(2)
+		expect(menu.includes(true)).toBe(false)
+
+		paint()
+
+		const element = startHandle(root)
+		const target = cellCenter(handle, 1, 1)
+
+		pointer(element, "pointerdown", { ...target, pointerId: 4 })
+		pointer(element, "pointermove", { ...target, pointerId: 4 })
+		pointer(element, "pointerup", { ...target, pointerId: 4 })
+
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 1, startCol: 1, endRow: 3, endCol: 3 }])
+		expect(ends).toBe(3)
+		expect(menu.includes(true)).toBe(false)
+
+		// A drag the handle lets go of with a cancel is no selection let go.
+		pointer(element, "pointerdown", { ...target, pointerId: 5 })
+		pointer(element, "pointercancel", { ...target, pointerId: 5 })
+
+		expect(ends).toBe(3)
+	})
+
 	it("opens the entry from the handle's editActive, and refuses it read-only", async () => {
 		const { model, handle } = await mount()
 

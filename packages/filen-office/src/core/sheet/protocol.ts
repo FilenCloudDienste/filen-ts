@@ -1,4 +1,5 @@
 import type { ChartText } from "../drawingml/chart/builder"
+import type { SheetLossyFeature } from "../ods/convert/report"
 import type { ByteSource } from "../opc/io"
 import type { Slicing } from "../slicing"
 import type { NumFmtLocale } from "./numfmt/locale"
@@ -368,6 +369,22 @@ export const AxisFlag = {
 	TEXT_FORMAT: 1 << 7
 } as const
 
+// Rows (columns) grouped and their detail shown or hidden (the "axis.outline" command), as Excel's Group, Ungroup and
+// outline buttons do. Spans are inclusive.
+//   group, ungroup  the spans' outline level raised or lowered by one (0 to 7); ungrouped hidden detail of a collapsed
+//                   group is shown again
+//   collapse        the detail of the group of `level` holding `at` hidden, its summary marked collapsed
+//   expand          that detail shown, apart from groups inside it that stay collapsed
+//   level           the outline shown to `level` (1 to 8): deeper detail hidden, the rest shown
+//   hideDetail      Excel's Hide Detail at index `at`: the group `at` is the summary of collapsed, else the innermost
+//                   group holding `at`
+//   showDetail      Excel's Show Detail at `at`: the outermost collapsed group `at` is the summary of expanded
+export type SheetOutlineEdit =
+	| { readonly op: "group" | "ungroup"; readonly spans: readonly { readonly start: number; readonly end: number }[] }
+	| { readonly op: "collapse" | "expand"; readonly at: number; readonly level: number }
+	| { readonly op: "level"; readonly level: number }
+	| { readonly op: "showDetail" | "hideDetail"; readonly at: number }
+
 export interface SheetPane {
 	// Frozen rows and columns (0 for none), from `firstRow` and `firstCol`: the first frozen row and column, which
 	// need not be the sheet's first (the rows above and the columns left of them are not shown, as in Excel).
@@ -428,6 +445,10 @@ export interface SheetLayout {
 	readonly headings: boolean
 	readonly rightToLeft: boolean
 	readonly protection: SheetProtectionState | null
+	// A group's summary row sits above it, its summary column left of it (sheetPr outlinePr summaryBelow and
+	// summaryRight false): its expand and collapse button is drawn there. Absent: after it.
+	readonly summaryAbove?: boolean
+	readonly summaryLeft?: boolean
 	readonly extensions?: SheetLayoutExtensions
 }
 
@@ -551,7 +572,8 @@ export interface SheetCommandMap {
 	// values in full and formulas' results, without formats; a cut is then a copy. `target` is the paste area, the
 	// selection starting at `at`: one whose height and width are whole multiples of the pasted block takes it that
 	// many times, as Excel fills it (each copy's relative references moved to its own origin); a cut, any other area,
-	// or one whose copies would cut through a merged cell takes it once.
+	// or one whose copies would cut through a merged cell takes it once. `special` (Paste Special) takes the place of
+	// `values`.
 	"clipboard.paste": {
 		readonly sheet: SheetId
 		readonly at: { readonly row: number; readonly col: number }
@@ -559,6 +581,7 @@ export interface SheetCommandMap {
 		readonly clip?: number
 		readonly values?: boolean
 		readonly target?: SheetRange
+		readonly special?: SheetPasteSpecial
 	}
 	// Rows of `range` (columns when `orientation` is "cols") ordered by `keys`, the first key first. Values order as
 	// Excel does: numbers, text, booleans, errors, then blanks, whatever the direction.
@@ -571,6 +594,24 @@ export interface SheetCommandMap {
 		// Column (row) indices in the sheet.
 		readonly keys: readonly { readonly index: number; readonly descending: boolean }[]
 	}
+}
+
+// Paste Special, as Excel's and Calc's dialogs offer it. `paste`: what of the copy is pasted. "all" is a paste's
+// entries and formats; "formulas" its entries (formulas moved) without formats; "values" its values and formulas'
+// results; "formats" its formats alone, the cells' contents kept; "comments" its notes and threaded comments alone
+// (a cell pasted from one without any keeps its own); "validation" its data validation alone (a cell pasted from one
+// without any loses its own); "columnWidths" its columns' widths alone; "link" a formula referring to each copied
+// cell. Formats, comments, validation, column widths and links need the session's own copy: a paste of other text,
+// or of a copy whose text the clipboard no longer holds, is refused ("unsupported", detail "pasteSpecialCopy").
+// `operation`: a number pasted combines with the number in the cell it lands on (cell op pasted), a formula on
+// either side combining into one formula, a blank pasted counting as 0; text pasted replaces the cell, and a cell
+// holding text, a boolean or an error is left as it is. `skipBlanks`: a blank pasted leaves its cell as it is.
+// `transpose`: rows pasted as columns, references into the copied cells following them. A cut pastes as a copy.
+export interface SheetPasteSpecial {
+	readonly paste: "all" | "formulas" | "values" | "formats" | "comments" | "validation" | "columnWidths" | "link"
+	readonly operation: "none" | "add" | "subtract" | "multiply" | "divide"
+	readonly skipBlanks: boolean
+	readonly transpose: boolean
 }
 
 // `count` rows (columns) from `at`.
@@ -608,6 +649,14 @@ export interface SheetFormatPatch {
 	readonly size?: number | null
 	readonly color?: SheetColorInput | null
 	readonly fill?: SheetColorInput | null
+	// A patterned fill (§18.8.32): `color` drawn over `background` (null: the system background). Takes the place
+	// of `fill` when both are given.
+	readonly pattern?: {
+		readonly type: SheetPatternType
+		// null: the automatic colour (indexed 64).
+		readonly color: SheetColorInput | null
+		readonly background: SheetColorInput | null
+	}
 	readonly align?: SheetHorizontalAlign | null
 	readonly valign?: SheetVerticalAlign | null
 	readonly wrap?: boolean
@@ -728,7 +777,22 @@ export interface SheetCellDetail {
 	readonly numFmt: string
 	readonly style: number
 	readonly flags: number
+	// The cell's protection format (§18.8.33), whether or not the sheet is protected; absent for a text file, whose
+	// cells hold Excel's default (locked, formula shown).
+	readonly locked?: boolean
+	readonly formulaHidden?: boolean
+	// The cell's fill as its format names its colours; absent for a text file, which has none.
+	readonly fill?: SheetCellFill
 	readonly details?: SheetCellDetails
+}
+
+// A fill (§18.8.20) with its colours as references (a theme colour stays one), so an edit of one part writes the
+// others back as they were. A null colour is automatic: the system foreground for `color`, the system background
+// for `background` (both indexed 64 in a file). "solid": `color` alone; "gradient": shown, not described.
+export interface SheetCellFill {
+	readonly pattern: SheetPatternType | "none" | "solid" | "gradient"
+	readonly color: SheetColorInput | null
+	readonly background: SheetColorInput | null
 }
 
 // Per-cell data features add to SheetCellDetail (a note's text, a hyperlink, a validation's list), by name, as
@@ -1057,6 +1121,8 @@ export interface SheetEncryption {
 export interface SheetSessionOptions extends SheetOpenOptions {
 	// The file was password-protected and is opened from its decrypted package.
 	readonly encryption?: SheetEncryption
+	// An Excel 97–2003 workbook opened from the .xlsx it was converted to: what that conversion left out.
+	readonly legacyLosses?: readonly SheetLossyFeature[]
 }
 
 // A decrypted package held where it was unlocked (a protection worker), for a session in another realm: `take`

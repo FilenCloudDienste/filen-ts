@@ -21,6 +21,7 @@ const CELL_COMMANDS: readonly ((sheet: number) => SheetCommand)[] = [
 	sheet => ({ type: "axis.delete", sheet, axis: "cols", at: 0, count: 1 }),
 	sheet => ({ type: "axis.resize", sheet, axis: "cols", indices: Uint32Array.of(0), sizes: Float32Array.of(200) }),
 	sheet => ({ type: "axis.hide", sheet, axis: "rows", spans: [{ start: 0, end: 0 }], hidden: true }),
+	sheet => ({ type: "axis.outline", sheet, axis: "rows", edit: { op: "group", spans: [{ start: 0, end: 0 }] } }),
 	sheet => ({ type: "merge.cells", sheet, ranges: [A1], mode: "center" }),
 	sheet => ({ type: "merge.unmerge", sheet, ranges: [A1] }),
 	sheet => ({

@@ -315,6 +315,10 @@ export async function expandMetafiles(
 	out.height = list.height
 
 	const host = new ListCopier(out, list, [1, 0, 0, 1, 0, 0], -1)
+
+	// Element effects keep their indices: each item, and what a picture expands to, is drawn in its item's.
+	for (const entry of list.elementEffects) out.addElementEffects(entry)
+
 	let pixels = MAX_TOTAL_DECODE_PIXELS
 	const budget: PixelBudget = {
 		spend: count => {
@@ -328,6 +332,8 @@ export async function expandMetafiles(
 
 	for (let item = 0; item < list.itemCount; item++) {
 		if (starts !== undefined && item < starts.length) starts[item] = out.itemCount
+
+		out.effectScope = list.itemEffect(item)
 
 		const ref = list.kind(item) === ItemKind.IMAGE ? list.itemInt(item, ItemInt.REF) : -1
 		const conversion = ref >= 0 && (list.itemInt(item, ItemInt.FLAGS) & ItemFlag.HIDDEN) === 0 ? conversions.get(ref) : undefined
@@ -343,6 +349,8 @@ export async function expandMetafiles(
 	}
 
 	if (starts !== undefined && list.itemCount < starts.length) starts[list.itemCount] = out.itemCount
+
+	out.effectScope = -1
 
 	return out
 }

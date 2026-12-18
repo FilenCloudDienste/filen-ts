@@ -16,6 +16,7 @@ import {
 	type SheetHorizontalAlign,
 	type SheetRenderStyle,
 	type SheetRgb,
+	type SheetUnderline,
 	type SheetVerticalAlign
 } from "@filen/office/core/sheet"
 import { STANDARD_SWATCHES, type DocxSwatch } from "@/features/office/lib/officeControls"
@@ -32,10 +33,13 @@ export interface ActiveFormat {
 	readonly bold: boolean
 	readonly italic: boolean
 	readonly underline: boolean
+	readonly underlineType: SheetUnderline | undefined
 	readonly strike: boolean
+	readonly script: "superscript" | "subscript" | undefined
 	// 0xRRGGBB; undefined for automatic text and no fill.
 	readonly color: SheetRgb | undefined
 	readonly fill: SheetRgb | undefined
+	readonly pattern: SheetRenderStyle["pattern"]
 	readonly align: SheetHorizontalAlign | "general"
 	readonly valign: SheetVerticalAlign
 	readonly wrap: boolean
@@ -61,9 +65,12 @@ export function activeFormat(style: SheetRenderStyle, base: SheetRenderStyle, nu
 		bold: style.bold === true,
 		italic: style.italic === true,
 		underline: style.underline !== undefined,
+		underlineType: style.underline,
 		strike: style.strike === true,
+		script: style.script,
 		color: style.color,
 		fill: style.fill,
+		pattern: style.pattern,
 		align: style.align ?? "general",
 		valign: style.valign ?? "bottom",
 		wrap: style.wrap === true,
@@ -323,7 +330,7 @@ export function valignPatch(valign: SheetVerticalAlign): SheetFormatPatch {
 }
 
 // Excel's most indent levels.
-const MAX_INDENT = 15
+export const MAX_INDENT = 15
 
 // Increase or Decrease Indent: a level more or less; an indent needs an alignment that takes one, so General and
 // the centred ones become left as in Excel. Null when there is no level to take away.

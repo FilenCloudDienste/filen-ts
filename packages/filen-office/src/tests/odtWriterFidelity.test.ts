@@ -106,6 +106,49 @@ describe("ODT writer fidelity", () => {
 		// no continuation, LibreOffice numbers three 1.); only text:continue-list (§19.785) names the first.
 		expect(xml).toMatch(/<text:list [^>]*text:continue-list="[^"]+"[^>]*><text:list-item><text:p>three/u)
 	})
+	it("a one-level numbering format on a list saves as a list style showing that format", async () => {
+		const LS =
+			'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>'
+		const bytes = await save(
+			{
+				automatic: LS,
+				body: `<text:list text:style-name="L1">${["one", "two", "three"].map(x => `<text:list-item><text:p>${x}</text:p></text:list-item>`).join("")}</text:list>`
+			},
+			async e => {
+				select(e, paragraphAt(e, 0) + 2)
+				expect(await e.editor.execute({ type: "list.library", format: "lowerLetterParen" })).toBe(true)
+			}
+		)
+		const xml = await zipPartText(bytes)
+		const style = /<text:list [^>]*text:style-name="([^"]+)"[^>]*><text:list-item><text:p>one/u.exec(xml)?.[1]
+
+		expect(style).toBeDefined()
+		expect(style).not.toBe("L1")
+		expect(xml).toMatch(
+			new RegExp(
+				`<text:list-style [^>]*style:name="${style}"[^>]*><text:list-level-style-number text:level="1" style:num-format="a"[^>]* style:num-suffix="\\)"`,
+				"u"
+			)
+		)
+	})
+	it("a one-level numbering format on a list the editor made saves as a list style showing that format", async () => {
+		const bytes = await save({ body: "<text:p>one</text:p><text:p>two</text:p>" }, async e => {
+			select(e, paragraphAt(e, 0) + 1, paragraphAt(e, 1) + 2)
+			await e.editor.execute({ type: "list.numbered" })
+			select(e, paragraphAt(e, 0) + 2)
+			expect(await e.editor.execute({ type: "list.library", format: "upperRomanPeriod" })).toBe(true)
+		})
+		const xml = await zipPartText(bytes)
+		const style = /<text:list [^>]*text:style-name="([^"]+)"[^>]*><text:list-item><text:p>one/u.exec(xml)?.[1]
+
+		expect(style).toBeDefined()
+		expect(xml).toMatch(
+			new RegExp(
+				`<text:list-style [^>]*style:name="${style}"[^>]*><text:list-level-style-number text:level="1" style:num-format="I"[^>]* style:num-suffix="\\."`,
+				"u"
+			)
+		)
+	})
 	it("refuses a list continuing past another one in a document of ODF 1.0, which has no text:continue-list", async () => {
 		const LS =
 			'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>'

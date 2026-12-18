@@ -6,7 +6,7 @@ import { useState } from "react"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
-import type { SheetOpened, SheetRenderStyle } from "@filen/office/core/sheet"
+import { AxisFlag, type SheetOpened, type SheetRenderStyle } from "@filen/office/core/sheet"
 import { createSheetGrid, useSheetGrid, type SheetGridModel } from "@filen/office/react/sheet"
 import { act } from "react"
 import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
@@ -170,15 +170,15 @@ async function pick(menu: string, item: string | RegExp, role = "menuitem"): Pro
 }
 
 describe("spreadsheet ribbon", () => {
-	it("lays out Excel's tabs and Home's groups: undo, clipboard, font, formatting, alignment, number, cells, editing", async () => {
+	it("lays out Excel's tabs and Home's groups: undo, clipboard, font, formatting, alignment, number, styles, cells, editing", async () => {
 		await mounted()
 
-		expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["Home", "Insert", "Data", "Review", "View"])
+		expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["Home", "Insert", "Formulas", "Data", "Review", "View"])
 		expect(
 			within(commands())
 				.getAllByRole("group")
 				.map(group => group.getAttribute("aria-label"))
-		).toEqual(["Undo", "Clipboard", "Font", "Formatting", "Alignment", "Number", "Cells", "Editing"])
+		).toEqual(["Undo", "Clipboard", "Font", "Formatting", "Alignment", "Number", "Styles", "Cells", "Editing"])
 	})
 
 	it("toggles bold on the selection as the active cell shows it", async () => {
@@ -481,6 +481,52 @@ describe("spreadsheet ribbon", () => {
 		expect(toggle).toHaveBeenCalledTimes(1)
 		fireEvent.click(screen.getByRole("button", { name: "Protect sheet…" }))
 		expect(requests.tab).toHaveBeenLastCalledWith(expect.anything(), "protectSheet")
+	})
+
+	it("groups and ungroups the selected rows from the Data tab's Outline group", async () => {
+		const { open } = await mounted()
+		const sheet = open.info.activeSheet
+		const level = async (row: number): Promise<number> => {
+			const rows = (await open.session.layout(sheet)).rows
+			const k = [...rows.indices].indexOf(row)
+
+			return k < 0 ? 0 : ((rows.flags[k] ?? 0) & AxisFlag.OUTLINE_MASK) >> AxisFlag.OUTLINE_SHIFT
+		}
+
+		fireEvent.click(screen.getByRole("tab", { name: "Data" }))
+		await pick("Group", "Group rows")
+		await waitFor(async () => {
+			expect(await level(0)).toBe(1)
+		})
+		await pick("Ungroup", "Ungroup rows")
+		await waitFor(async () => {
+			expect(await level(0)).toBe(0)
+		})
+	})
+
+	it("hides a group's detail and clears the outline from the Outline group", async () => {
+		const { open } = await mounted()
+		const sheet = open.info.activeSheet
+		const flags = async (row: number): Promise<number> => {
+			const rows = (await open.session.layout(sheet)).rows
+			const k = [...rows.indices].indexOf(row)
+
+			return k < 0 ? 0 : (rows.flags[k] ?? 0)
+		}
+
+		fireEvent.click(screen.getByRole("tab", { name: "Data" }))
+		await pick("Group", "Group rows")
+		await waitFor(async () => {
+			expect((await flags(0)) & AxisFlag.OUTLINE_MASK).not.toBe(0)
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Hide detail" }))
+		await waitFor(async () => {
+			expect((await flags(0)) & AxisFlag.HIDDEN).not.toBe(0)
+		})
+		await pick("Ungroup", "Clear outline")
+		await waitFor(async () => {
+			expect((await flags(0)) & (AxisFlag.OUTLINE_MASK | AxisFlag.HIDDEN)).toBe(0)
+		})
 	})
 
 	it("labels the workbook button by the structure protection the sheet tabs read", async () => {

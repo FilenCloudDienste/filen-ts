@@ -459,7 +459,7 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 
 // a:custGeom (§20.1.9.8) as the model's custom outline for a box of `box` EMU: its guides evaluated for the box, each
 // path's commands in its own w × h space (the box's EMU without one), its text rectangle in EMU.
-function customGeometry(reader: DrawingReader, node: number, box: { readonly cx: number; readonly cy: number }): Geometry {
+export function customGeometry(reader: DrawingReader, node: number, box: { readonly cx: number; readonly cy: number }): Geometry {
 	const program = compileCustomGeometry(reader, node)
 	const w = Math.max(0, box.cx)
 	const h = Math.max(0, box.cy)

@@ -20,7 +20,8 @@ import { odpParts } from "./open/odp"
 import { pptLosses, pptPassword } from "./open/ppt"
 import { pptxParts } from "./open/pptx"
 import { pptxSaveSource, sealPptx } from "./save"
-import { AVERAGE_MEASURER, relayoutDiagram } from "./smartart"
+import { relayoutDiagram } from "./smartart"
+import { AVERAGE_MEASURER } from "../../../core/smartart/relayout"
 
 // freshParts: the session's deck, unsaved edits included, written as a new package of the other format (or a
 // Transitional copy of a gated PresentationML deck) and streamed to the port (@filen/shared/savePort; the page reads it or an

@@ -162,7 +162,7 @@ export const previewSheetFormat = {
 	/** Format Cells dialog — title */
 	previewSheetFormatCellsTitle: "Format cells",
 	/** Format Cells dialog — description under the title */
-	previewSheetFormatCellsBody: "Choose how numbers in the selected cells are shown.",
+	previewSheetFormatCellsBody: "Choose how the selected cells look, and whether they stay locked when the sheet is protected.",
 	/** Format Cells dialog — label of the list of number format categories */
 	previewSheetFormatCategory: "Category",
 	/** Format Cells dialog — number field: digits after the decimal point */
@@ -196,5 +196,84 @@ export const previewSheetFormat = {
 	/** Format Cells dialog — error under the format code field: it holds a control character (pasted) a file cannot store */
 	previewSheetFormatCodeCharacters: "Remove the control characters from the format code.",
 	/** Format Cells dialog — button applying the format */
-	previewSheetFormatApply: "Apply"
+	previewSheetFormatApply: "Apply",
+	/** Format Cells dialog — tab: number formats */
+	previewSheetFormatTabNumber: "Number",
+	/** Format Cells dialog — tab: text alignment, orientation and control */
+	previewSheetFormatTabAlignment: "Alignment",
+	/** Format Cells dialog — tab: underline and font effects */
+	previewSheetFormatTabFont: "Font",
+	/** Format Cells dialog — tab: background colour and pattern */
+	previewSheetFormatTabFill: "Fill",
+	/** Format Cells dialog — tab: locked cells and hidden formulas */
+	previewSheetFormatTabProtection: "Protection",
+	/** Format Cells dialog — number field: indent levels of the text */
+	previewSheetFormatIndent: "Indent",
+	/** Format Cells dialog — number field: how far the text is turned, counterclockwise (-90 to 90) */
+	previewSheetFormatDegrees: "Degrees",
+	/** Format Cells dialog — underline style picker */
+	previewSheetFormatUnderline: "Underline",
+	/** Format Cells dialog — underline style: none */
+	previewSheetUnderlineNone: "None",
+	/** Format Cells dialog — underline style */
+	previewSheetUnderlineSingle: "Single",
+	/** Format Cells dialog — underline style */
+	previewSheetUnderlineDouble: "Double",
+	/** Format Cells dialog — underline style: a single line under the whole cell width, as accounting formats use */
+	previewSheetUnderlineSingleAccounting: "Single accounting",
+	/** Format Cells dialog — underline style: a double line under the whole cell width */
+	previewSheetUnderlineDoubleAccounting: "Double accounting",
+	/** Format Cells dialog — font effect switch */
+	previewSheetFormatSuperscript: "Superscript",
+	/** Format Cells dialog — font effect switch */
+	previewSheetFormatSubscript: "Subscript",
+	/** Format Cells dialog — background colour picker */
+	previewSheetFormatBackground: "Background color",
+	/** Format Cells dialog — fill pattern picker */
+	previewSheetFormatPatternStyle: "Pattern style",
+	/** Format Cells dialog — colour of the fill pattern's lines or dots */
+	previewSheetFormatPatternColor: "Pattern color",
+	/** Format Cells dialog — fill pattern: none (a plain background) */
+	previewSheetPatternNone: "None",
+	/** Format Cells dialog — fill pattern: dots covering 75 % */
+	previewSheetPatternDarkGray: "75% gray",
+	/** Format Cells dialog — fill pattern: dots covering 50 % */
+	previewSheetPatternMediumGray: "50% gray",
+	/** Format Cells dialog — fill pattern: dots covering 25 % */
+	previewSheetPatternLightGray: "25% gray",
+	/** Format Cells dialog — fill pattern: dots covering 12.5 % */
+	previewSheetPatternGray125: "12.5% gray",
+	/** Format Cells dialog — fill pattern: dots covering 6.25 % */
+	previewSheetPatternGray0625: "6.25% gray",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternDarkHorizontal: "Horizontal stripe",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternDarkVertical: "Vertical stripe",
+	/** Format Cells dialog — fill pattern: stripes from top left to bottom right */
+	previewSheetPatternDarkDown: "Reverse diagonal stripe",
+	/** Format Cells dialog — fill pattern: stripes from bottom left to top right */
+	previewSheetPatternDarkUp: "Diagonal stripe",
+	/** Format Cells dialog — fill pattern: horizontal and vertical lines */
+	previewSheetPatternDarkGrid: "Grid",
+	/** Format Cells dialog — fill pattern: crossing diagonal lines */
+	previewSheetPatternDarkTrellis: "Trellis",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightHorizontal: "Thin horizontal stripe",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightVertical: "Thin vertical stripe",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightDown: "Thin reverse diagonal stripe",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightUp: "Thin diagonal stripe",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightGrid: "Thin grid",
+	/** Format Cells dialog — fill pattern */
+	previewSheetPatternLightTrellis: "Thin trellis",
+	/** Format Cells dialog — switch: the cells can't be changed while the sheet is protected */
+	previewSheetFormatLocked: "Locked",
+	/** Format Cells dialog — switch: the cells' formulas don't show while the sheet is protected */
+	previewSheetFormatFormulaHidden: "Hide formulas",
+	/** Format Cells dialog — note on the Protection tab */
+	previewSheetFormatProtectionNote:
+		"Locking cells or hiding formulas takes effect only once the sheet is protected (Review ▸ Protect sheet). Unlock the cells people should still fill in before protecting it."
 }

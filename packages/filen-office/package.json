@@ -146,6 +146,7 @@
 		"generate:symbols": "tsx src/scripts/symbolTables.ts",
 		"generate:wml-order": "tsx src/scripts/wmlOrder.ts",
 		"generate:sml-order": "tsx src/scripts/smlOrder.ts",
+		"generate:table-styles": "tsx src/scripts/presetTableStyles.ts",
 		"oracles:sheet-suites": "tsx src/tests/oracles/sheet/functionSuites.ts --fetch",
 		"corpus:manifest": "tsx src/scripts/corpusManifest.ts",
 		"corpus:fetch": "tsx src/scripts/fetchCorpus.ts",

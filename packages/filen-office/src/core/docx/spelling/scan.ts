@@ -1,11 +1,12 @@
 import type { Mark, Node } from "prosemirror-model"
-import { WORD_KANA, WORD_LETTER, WORD_LOWER, WORD_NUMBER, WORD_UPPER, wordSegments } from "../../text/index"
+import type { SpellingChecker } from "../../spelling/checker"
+import { DictionaryChoice, type ParagraphScan, ParagraphWords, type RelativeIssue, spellingQuery } from "../../spelling/words"
+import { WORD_LETTER, wordSegments } from "../../text/index"
 import type { DocxEditContext } from "../edit/context"
 import { FormatResolver } from "../edit/formats"
 import { docxSchema } from "../edit/schema"
 import type { StoryPart } from "../model/index"
 import type { ParagraphFormat } from "../styles/index"
-import type { SpellingChecker, SpellingKind } from "./checker"
 
 // The words of one paragraph node to check, by Word's proofing rules: language from each run's w:lang slot
 // for the word's script (styles and docDefaults included), nothing in noProof, hidden or deleted text,
@@ -23,27 +24,6 @@ const SOFT_HYPHEN = "­"
 const OBJECT = "￼"
 const INVISIBLE = /[⁠­]/g
 
-// Longer "words" (identifiers, encoded data) are not checked.
-export const MAX_WORD_LENGTH = 100
-
-const RIGHT_QUOTE = "\u2019"
-// Combining diacritical marks: text with them may be decomposed (NFD), while dictionaries and the user's
-// dictionary hold precomposed (NFC) words.
-const COMBINING_MARK = /[\u0300-\u036f]/
-
-// The form a word is looked up in: NFC, with typographic apostrophes as ASCII ones, which every dictionary
-// lists (some also map U+2019 themselves, others do not). Only words with a combining mark are normalised.
-export function spellingQuery(word: string): string {
-	const composed = COMBINING_MARK.test(word) ? word.normalize("NFC") : word
-
-	return composed.includes(RIGHT_QUOTE) ? composed.replaceAll(RIGHT_QUOTE, "'") : composed
-}
-
-// Suggestions in the apostrophe style of the word they replace.
-export function inWordStyle(word: string, suggestions: readonly string[]): readonly string[] {
-	return word.includes(RIGHT_QUOTE) ? suggestions.map(suggestion => suggestion.replaceAll("'", RIGHT_QUOTE)) : suggestions
-}
-
 export interface ScanOptions {
 	// For text whose runs and styles name no language.
 	readonly defaultLanguage: string | undefined
@@ -51,22 +31,6 @@ export interface ScanOptions {
 	readonly ignoreWordsWithNumbers: boolean
 	readonly ignoreAddresses: boolean
 	readonly flagRepeated: boolean
-}
-
-// Offsets relative to the paragraph's content start.
-export interface RelativeIssue {
-	readonly from: number
-	readonly to: number
-	readonly kind: SpellingKind
-	readonly word: string
-	readonly language: string
-	readonly dictionary: string
-}
-
-export interface ParagraphScan {
-	readonly issues: readonly RelativeIssue[]
-	// Every word had a verdict: the result stays right until the paragraph or the verdicts change.
-	readonly complete: boolean
 }
 
 interface RunFacts {
@@ -96,70 +60,6 @@ function scriptSlot(cp: number): number {
 	return SLOT_LATIN
 }
 
-// Internet and file addresses, Word's way: whitespace-separated tokens that are URLs (a scheme with "://",
-// or www., mailto:, file:), e-mail addresses, or Windows, UNC and Unix paths. Each test is anchored or an
-// indexOf on one token, so the cost stays linear however long a token is (encoded data, say).
-const TOKEN = /[^\s\ufffc]+/g
-const MAYBE_ADDRESS = /[:@\\/]|www/i
-const SCHEME_CHAR = /[a-z0-9+.-]/i
-const LETTER = /[a-z]/i
-const PREFIX = /^(?:www\d{0,3}\.|mailto:|file:)/i
-const DRIVE = /^[a-z]:\\/i
-const LEADING_PUNCTUATION = /^[("'<[{\u201c\u2018]*/
-
-function isAddress(token: string): boolean {
-	const scheme = token.indexOf("://")
-
-	if (scheme > 0) {
-		// The scheme: the scheme characters right before "://", from their first letter.
-		let start = scheme
-
-		while (start > 0 && SCHEME_CHAR.test(token.charAt(start - 1))) start--
-		while (start < scheme && !LETTER.test(token.charAt(start))) start++
-
-		if (start < scheme) return true
-	}
-
-	const at = token.indexOf("@")
-
-	if (at > 0 && token.indexOf(".", at + 2) > at + 1) return true
-
-	const body = token.slice(LEADING_PUNCTUATION.exec(token)?.[0].length ?? 0)
-
-	if (PREFIX.test(body) || DRIVE.test(body) || body.startsWith("\\\\")) return true
-
-	// A Unix path: "/" or "~/" first and a second "/" after a name ("/usr/bin", not "and/or").
-	const path = body.startsWith("~/") ? 1 : body.startsWith("/") ? 0 : -1
-
-	return path >= 0 && body.length > path + 1 && body[path + 1] !== "/" && body.indexOf("/", path + 2) > path + 1
-}
-
-export function addressSpans(text: string): number[] {
-	const spans: number[] = []
-
-	if (!MAYBE_ADDRESS.test(text)) return spans
-
-	TOKEN.lastIndex = 0
-
-	for (let match = TOKEN.exec(text); match !== null; match = TOKEN.exec(text)) {
-		const token = match[0]
-
-		if (MAYBE_ADDRESS.test(token) && isAddress(token)) spans.push(match.index, match.index + token.length)
-	}
-
-	return spans
-}
-
-function spacesOnly(text: string, from: number, to: number): boolean {
-	for (let i = from; i < to; i++) {
-		const code = text.charCodeAt(i)
-
-		if (code !== 0x20 && code !== 0xa0 && code !== 0x2060) return false
-	}
-
-	return from < to
-}
-
 const FACTS_LIMIT = 512
 
 export class ParagraphScanner {
@@ -170,23 +70,14 @@ export class ParagraphScanner {
 	// Run facts by marks (a text node's mark set), the last few hundred: a plain map (no weak references to
 	// trace), emptied when full.
 	private readonly facts = new Map<readonly Mark[], { readonly paragraph: ParagraphFormat; readonly facts: RunFacts }>()
-	private readonly dictionaries = new Map<string, string | undefined>()
+	private readonly dictionaries: DictionaryChoice
 
 	constructor(context: DocxEditContext, part: StoryPart, checker: SpellingChecker, options: ScanOptions) {
 		this.context = context
 		this.formats = new FormatResolver(context, part)
 		this.checker = checker
 		this.options = options
-	}
-
-	private dictionaryFor(language: string): string | undefined {
-		if (this.dictionaries.has(language)) return this.dictionaries.get(language)
-
-		const dictionary = this.checker.dictionaryFor(language)
-
-		this.dictionaries.set(language, dictionary)
-
-		return dictionary
+		this.dictionaries = new DictionaryChoice(checker)
 	}
 
 	private runFacts(paragraph: ParagraphFormat, marksOf: readonly Mark[]): RunFacts {
@@ -265,27 +156,13 @@ export class ParagraphScanner {
 		if (runStarts.length === 0) return { issues, complete: true }
 
 		const options = this.options
-		const addresses = options.ignoreAddresses ? addressSpans(text) : []
-		const collect = (dictionary: string, word: string): void => {
-			let words = unknown.get(dictionary)
-
-			if (words === undefined) {
-				words = new Set()
-				unknown.set(dictionary, words)
-			}
-
-			words.add(word)
-		}
+		const words = new ParagraphWords(text, options, this.checker, unknown)
 		let run = 0
-		let address = 0
 		let complete = true
-		// The previous word (lower case) and where it ended, for repeated words.
-		let previous: string | undefined
-		let previousEnd = 0
 
 		wordSegments(text, (start, end, flags) => {
 			if ((flags & WORD_LETTER) === 0) {
-				if (!spacesOnly(text, start, end)) previous = undefined
+				words.between(start, end)
 
 				return
 			}
@@ -295,7 +172,7 @@ export class ParagraphScanner {
 			const facts = runStarts[run] !== undefined && (runStarts[run] ?? 0) <= start ? (runFacts[run] ?? SKIPPED) : SKIPPED
 
 			if (facts.skip) {
-				previous = undefined
+				words.skipped()
 
 				return
 			}
@@ -310,14 +187,10 @@ export class ParagraphScanner {
 				(slot === SLOT_COMPLEX ? facts.bidi : slot === SLOT_EAST_ASIA ? facts.eastAsia : facts.latin) ?? options.defaultLanguage
 
 			if (options.flagRepeated) {
-				const lower = word.toLowerCase()
-				const repeated = previous === lower && spacesOnly(text, previousEnd, start) && !ignoredRepeats.has(lower)
+				const repeated = words.repeats(word, start, end)
 
-				previous = lower
-				previousEnd = end
-
-				if (repeated) {
-					const dictionary = language === undefined ? undefined : this.dictionaryFor(language)
+				if (repeated !== undefined && !ignoredRepeats.has(repeated)) {
+					const dictionary = language === undefined ? undefined : this.dictionaries.for(language)
 
 					issues.push({ from: start, to: end, kind: "repeated", word, language: language ?? "", dictionary: dictionary ?? "" })
 
@@ -325,34 +198,19 @@ export class ParagraphScanner {
 				}
 			}
 
-			if ((flags & WORD_KANA) !== 0) return
-			if (options.ignoreWordsWithNumbers && (flags & WORD_NUMBER) !== 0) return
-			if (options.ignoreUppercase && (flags & WORD_UPPER) !== 0 && (flags & WORD_LOWER) === 0) return
-			// Internal dots and underscores: abbreviations (e.g), domain names, identifiers.
-			if (word.length > MAX_WORD_LENGTH || word.includes(".") || word.includes("_")) return
+			if (!words.looksUp(word, start, end, flags)) return
 
-			while (address < addresses.length && (addresses[address + 1] ?? 0) <= start) address += 2
-
-			if (address < addresses.length && (addresses[address] ?? 0) < end) return
 			const query = spellingQuery(word)
 
 			if (language === undefined || ignored.has(query)) return
 
-			const dictionary = this.dictionaryFor(language)
+			const dictionary = this.dictionaries.for(language)
 
 			if (dictionary === undefined) return
 
-			// Dictionaries list abbreviations with their period ("etc."): a word before a period may be one.
-			const dotted = text.charCodeAt(end) === 0x2e
-			let correct = this.checker.known(dictionary, query)
-
-			if (correct === false && dotted) correct = this.checker.known(dictionary, `${query}.`)
+			const correct = words.verdict(dictionary, query, end)
 
 			if (correct === undefined) {
-				collect(dictionary, query)
-
-				if (dotted) collect(dictionary, `${query}.`)
-
 				complete = false
 			} else if (!correct) {
 				issues.push({ from: start, to: end, kind: "spelling", word, language, dictionary })

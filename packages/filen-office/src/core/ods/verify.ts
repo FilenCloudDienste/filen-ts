@@ -252,7 +252,16 @@ function namesKey(document: XlsxDocument): string {
 	)
 }
 
-export async function verifyOds(document: XlsxDocument, written: ByteSource, inflate?: InflateHook, clock?: SliceClock): Promise<OdsProof> {
+export async function verifyOds(
+	document: XlsxDocument,
+	written: ByteSource,
+	inflate?: InflateHook,
+	clock?: SliceClock,
+	// Shapes' end cells the save placed anew (shapeEndKey).
+	shapeEnds?: ReadonlySet<string>,
+	// Sheets whose conditional formats the save wrote anew.
+	conditionsWritten?: ReadonlySet<number>
+): Promise<OdsProof> {
 	const opened = await openOds(written, { ...(inflate !== undefined && { inflate }), ...(clock !== undefined && { slicing: clock }) })
 
 	if (!opened.ok) return { ok: false, message: `The save does not open: ${opened.reason}`, detail: opened.message }
@@ -318,9 +327,10 @@ export async function verifyOds(document: XlsxDocument, written: ByteSource, inf
 			if (filter(document.workbook, modelA) !== filter(again.workbook, modelB))
 				return { ok: false, message: `${entryA.name}: filter` }
 
-			// Conditional formats of a source table (a new one's are a conversion's, which reports what it could not say).
+			// Conditional formats of a source table or written anew (a new table's otherwise are a conversion's, which
+			// reports what it could not say).
 			if (
-				sourceTableOf(sourceA, entryA) !== null &&
+				(sourceTableOf(sourceA, entryA) !== null || conditionsWritten?.has(entryA.id) === true) &&
 				!sameConditions(
 					currentConditions(document.workbook, modelA),
 					document.workbook.styles.dxfs,
@@ -350,8 +360,13 @@ export async function verifyOds(document: XlsxDocument, written: ByteSource, inf
 	const sourceB = odsSource(again.workbook)
 
 	if (sourceA !== undefined && sourceB !== undefined) {
-		const stale = unheldDifference(document.workbook, sourceA, sourceB, (sheet, row, col) =>
-			cellPrint(document.workbook.sheets.find(entry => entry.name === sheet)?.model, document.workbook.sharedStrings, row, col)
+		const stale = unheldDifference(
+			document.workbook,
+			sourceA,
+			sourceB,
+			(sheet, row, col) =>
+				cellPrint(document.workbook.sheets.find(entry => entry.name === sheet)?.model, document.workbook.sharedStrings, row, col),
+			shapeEnds
 		)
 
 		// Its difference may quote a formula or a range as written (string literals in it): on detail only.

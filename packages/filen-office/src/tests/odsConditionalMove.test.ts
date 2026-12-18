@@ -9,7 +9,8 @@ import { budget, cpuMs } from "./timing"
 
 // An OpenDocument sheet's conditional formats (LibreOffice's calcext:conditional-formats) follow rows and columns
 // inserted or deleted, the sheet renamed or moved, as LibreOffice moves them: every other byte of them kept (style
-// names, rules the model cannot show). An edit that changes them otherwise is refused, never saved without them.
+// names, rules the model cannot show). An edit that changes them otherwise writes them anew as the model holds them,
+// each rule that reads as a source rule still written as that rule was.
 
 const STYLES =
 	'<style:style style:name="Default" style:family="table-cell"/>' +
@@ -175,9 +176,10 @@ describe("ODS conditional formats moved with the cells", () => {
 		session.close()
 	})
 
-	it("refuses an edit that moves a format otherwise than LibreOffice would", async () => {
+	it("writes the formats as the model moved them when an edit moves them otherwise than LibreOffice would", async () => {
 		const { session, sheet } = await open()
-		const result = await run(session, {
+
+		await ok(session, {
 			type: "cells.shift",
 			sheet,
 			range: { startRow: 0, startCol: 2, endRow: 0, endCol: 2 },
@@ -185,15 +187,30 @@ describe("ODS conditional formats moved with the cells", () => {
 			axis: "rows"
 		})
 
-		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "conditionalFormatting" })
+		const written = formats(await saved(session))
+
+		expect(written).toContain(
+			'<calcext:conditional-format calcext:target-range-address="S.C2:S.C7"><calcext:condition calcext:apply-style-name="Bad" calcext:value=">3" calcext:base-cell-address="S.C2"/>' +
+				'<calcext:condition calcext:apply-style-name="Good" calcext:value="formula-is([.C2]>[.$C$3])" calcext:base-cell-address="S.C2"/></calcext:conditional-format>'
+		)
+		// The formats the shift left as they were keep their elements, LibreOffice's own colours with them.
+		expect(written).toContain('calcext:negative-color="#ff0000" calcext:axis-color="#000000"')
+		expect(written).toContain('<calcext:icon-set calcext:icon-set-type="3Arrows">')
 		session.close()
 	})
 
-	it("refuses a copy of the sheet, which would be written without them", async () => {
+	it("writes a copy of the sheet with its formats", async () => {
 		const { session, sheet } = await open()
-		const result = await run(session, { type: "sheet.duplicate", sheet })
 
-		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "conditionalFormatting" })
+		await ok(session, { type: "sheet.duplicate", sheet })
+
+		const xml = decoded(await saved(session))
+		const all = [...xml.matchAll(/<calcext:conditional-formats>[\s\S]*?<\/calcext:conditional-formats>/g)].map(match => match[0])
+
+		expect(all).toHaveLength(2)
+		expect(all[1]).toContain("calcext:target-range-address=\"'S (2)'.C1:'S (2)'.C6\"")
+		expect(all[1]).toContain('calcext:value="formula-is([.C1]>[.$C$2])" calcext:base-cell-address="\'S (2)\'.C1"')
+		expect(all[1]).toContain('calcext:negative-color="#ff0000" calcext:axis-color="#000000"')
 		session.close()
 	})
 
@@ -211,11 +228,15 @@ describe("ODS conditional formats moved with the cells", () => {
 		session.close()
 	})
 
-	it("refuses deleting the row a relative reference names, which LibreOffice would turn to an error", async () => {
+	it("writes a relative reference as the model moved it when the row it names is deleted", async () => {
 		const { session, sheet } = await open()
-		const result = await run(session, { type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 })
 
-		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "conditionalFormatting" })
+		await ok(session, { type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 })
+
+		const written = formats(await saved(session))
+
+		expect(written).toContain('calcext:value="formula-is([.C1]>[.$C$1])" calcext:base-cell-address="S.C1"')
+		expect(written).toContain('calcext:target-range-address="S.B1:S.B5"')
 		session.close()
 	})
 
@@ -245,12 +266,12 @@ describe("ODS conditional formats moved with the cells", () => {
 
 	it("takes edits again once a refused one is undone, and writes the moved formats", async () => {
 		const { session, sheet } = await open()
+		const listed = await session.query("conditionalFormat.rules", { sheet })
+		// Stop If True: LibreOffice has no form for it.
 		const refused = await run(session, {
-			type: "cells.shift",
+			type: "conditionalFormat.manage",
 			sheet,
-			range: { startRow: 0, startCol: 2, endRow: 0, endCol: 2 },
-			edit: "insert",
-			axis: "rows"
+			rules: (listed?.rules ?? []).map((rule, index) => ({ id: rule.id, ranges: rule.ranges, stopIfTrue: index === 0, rule: null }))
 		})
 
 		expect(refused.ok).toBe(false)

@@ -1,7 +1,8 @@
 import { minOf } from "../../arrays"
 import type { SheetStyles } from "../../sheet/style/resolve"
-import type { XlsxColor, XlsxDxf, XlsxStyleTable } from "../../xlsx/model/types"
+import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxStyleTable } from "../../xlsx/model/types"
 import { parseRangeRef } from "../../xlsx/write/text"
+import { CF_EXT, DATA_BAR_EXT } from "../../sheet/cf/rules"
 import { columnName } from "../../sheet/refs/cellRef"
 import { encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { DATES } from "../features"
@@ -46,16 +47,41 @@ function expression(formula: string): string | null {
 	return "refused" in written ? null : written.text.replace(/^of:=/, "")
 }
 
+// fo:border-* (§20.183) for a border edge's style, read back as that style (styles/cell.ts borderEdge).
+const BORDER_LINES: Readonly<Record<string, string>> = {
+	thin: "0.74pt solid",
+	medium: "1.76pt solid",
+	thick: "2.49pt solid",
+	dashed: "0.74pt dashed",
+	dotted: "0.74pt dotted",
+	double: "2.01pt double",
+	mediumDashed: "1.76pt dashed",
+	dashDot: "0.74pt dot-dash",
+	mediumDashDot: "1.76pt dot-dash",
+	dashDotDot: "0.74pt dot-dot-dash",
+	mediumDashDotDot: "1.76pt dot-dot-dash"
+}
+
+// Style names a package holds: a style added takes another name, and a look read from one of its styles (by dxf)
+// names that style again.
+export interface ConditionStyleNames {
+	readonly taken: (name: string) => boolean
+	readonly read: ReadonlyMap<number, string>
+}
+
 // Named styles for rules' looks, in styles.xml.
 export class ConditionStyles {
 	private readonly names = new Map<number, string>()
 	private readonly elements: string[] = []
 	private readonly dxfs: readonly XlsxDxf[]
 	private readonly color: (color: XlsxColor) => number
+	private readonly package: ConditionStyleNames | undefined
+	private next = 1
 
-	constructor(styles: XlsxStyleTable, sheetStyles: SheetStyles) {
+	constructor(styles: XlsxStyleTable, sheetStyles: SheetStyles, names?: ConditionStyleNames) {
 		this.dxfs = styles.dxfs
 		this.color = color => sheetStyles.color(color)
+		this.package = names
 	}
 
 	hex(color: XlsxColor): string | null {
@@ -69,7 +95,7 @@ export class ConditionStyles {
 	}
 
 	name(dxf: number): string | undefined {
-		let name = this.names.get(dxf)
+		let name = this.names.get(dxf) ?? this.package?.read.get(dxf)
 
 		if (name !== undefined) return name
 
@@ -101,9 +127,25 @@ export class ConditionStyles {
 
 		const fill = record.fill
 		const background = fill?.kind === "pattern" && fill.pattern !== "none" ? hex(fill.bg ?? fill.fg) : undefined
-		const cell = background === undefined ? "" : `<style:table-cell-properties fo:background-color="${background}"/>`
+		const cellProperties: string[] = background === undefined ? [] : [` fo:background-color="${background}"`]
+		const edge = (side: string, line: XlsxBorderEdge | undefined): void => {
+			const written = line?.style === undefined ? undefined : BORDER_LINES[line.style]
+			const color = hex(line?.color)
 
-		name = `ConditionalStyle_${String(this.names.size + 1)}`
+			if (written !== undefined) cellProperties.push(` fo:border-${side}="${written}${color === undefined ? "" : ` ${color}`}"`)
+		}
+
+		edge("left", record.border?.left)
+		edge("right", record.border?.right)
+		edge("top", record.border?.top)
+		edge("bottom", record.border?.bottom)
+
+		const cell = cellProperties.length === 0 ? "" : `<style:table-cell-properties${cellProperties.join("")}/>`
+
+		name = `ConditionalStyle_${String(this.next++)}`
+
+		while (this.package?.taken(name) === true) name = `ConditionalStyle_${String(this.next++)}`
+
 		this.names.set(dxf, name)
 		this.elements.push(
 			`<style:style style:name="${name}" style:family="table-cell">${cell}${text.length === 0 ? "" : `<style:text-properties${text.join("")}/>`}</style:style>`
@@ -113,13 +155,14 @@ export class ConditionStyles {
 	}
 }
 
-// A cfvo (§18.3.1.11) as a calcext entry's type and value.
-function entry(document: XmlDocument, node: number, element: string, color?: string): string | null {
+// A cfvo (§18.3.1.11) as a calcext entry's type and value; `automatic`: a data bar end its Excel 2010 half has
+// Excel work out ([MS-XLSX] §2.6.75 autoMin, autoMax).
+function entry(document: XmlDocument, node: number, element: string, color?: string, automatic = false): string | null {
 	const type = document.attribute(node, "type") ?? "num"
 	const value = document.attribute(node, "val") ?? "0"
 	const types: Readonly<Record<string, string>> = {
-		min: "minimum",
-		max: "maximum",
+		min: automatic ? "auto-minimum" : "minimum",
+		max: automatic ? "auto-maximum" : "maximum",
 		percentile: "percentile",
 		percent: "percent",
 		num: "number"
@@ -129,12 +172,77 @@ function entry(document: XmlDocument, node: number, element: string, color?: str
 
 	if (said === null || kind === undefined) return null
 
-	return `<calcext:${element} calcext:value="${escapeAttribute(kind === "minimum" || kind === "maximum" ? "0" : said)}" calcext:type="${kind}"${color === undefined ? "" : ` calcext:color="${color}"`}/>`
+	return `<calcext:${element} calcext:value="${escapeAttribute(type === "min" || type === "max" ? "0" : said)}" calcext:type="${kind}"${color === undefined ? "" : ` calcext:color="${color}"`}/>`
+}
+
+// The Excel 2010 data bar halves of conditional formatting sections parsed under one root ([MS-XLSX] §2.6.2): each
+// x14 data bar's x14:dataBar by its rule's id (upper case), and every other element of their extLst (other x14 rules,
+// other extensions), which LibreOffice has no form for.
+export interface BarHalves {
+	readonly bars: ReadonlyMap<string, number>
+	readonly others: readonly number[]
+}
+
+export const NO_HALVES: BarHalves = { bars: new Map(), others: [] }
+
+export function barHalves(document: XmlDocument): BarHalves {
+	const bars = new Map<string, number>()
+	const others: number[] = []
+	const root = document.documentElement()
+
+	for (const list of children(document, root, "extLst")) {
+		for (let ext = document.firstChildElement(list); ext >= 0; ext = document.nextSiblingElement(ext)) {
+			const formats =
+				document.localName(ext) === "ext" && (document.attribute(ext, "uri") ?? "").toUpperCase() === CF_EXT
+					? children(document, ext, "conditionalFormattings")
+					: []
+
+			if (formats.length === 0) {
+				others.push(ext)
+
+				continue
+			}
+
+			for (const format of formats)
+				for (let block = document.firstChildElement(format); block >= 0; block = document.nextSiblingElement(block)) {
+					for (let rule = document.firstChildElement(block); rule >= 0; rule = document.nextSiblingElement(rule)) {
+						const local = document.localName(rule)
+
+						if (local === "sqref") continue
+
+						const id = document.attribute(rule, "id")?.trim().toUpperCase()
+						const bar =
+							local === "cfRule" && document.attribute(rule, "type") === "dataBar"
+								? children(document, rule, "dataBar")[0]
+								: undefined
+
+						if (id === undefined || bar === undefined || bars.has(id)) others.push(rule)
+						else bars.set(id, bar)
+					}
+				}
+		}
+	}
+
+	return { bars, others }
+}
+
+// The id (upper case) of the Excel 2010 half a 2007 rule's extLst names, null for none.
+export function halfId(document: XmlDocument, rule: number): string | null {
+	for (const list of children(document, rule, "extLst"))
+		for (const ext of children(document, list, "ext")) {
+			if ((document.attribute(ext, "uri") ?? "").toUpperCase() !== DATA_BAR_EXT) continue
+
+			const id = children(document, ext, "id")[0]
+
+			if (id !== undefined) return document.textContent(id).trim().toUpperCase()
+		}
+
+	return null
 }
 
 // A colour scale, data bar or icon set (§18.3.1.16, §18.3.1.28, §18.3.1.49) as LibreOffice's; undefined for any other
 // rule, null for one it cannot say.
-function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyles): string | null | undefined {
+function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyles, halves: BarHalves): string | null | undefined {
 	const type = document.attribute(rule, "type")
 	const colorOf = (node: number | undefined): string | null => {
 		if (node === undefined) return null
@@ -177,12 +285,24 @@ function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyle
 
 		if (bar === undefined) return null
 
-		const values = children(document, bar, "cfvo").map(node => entry(document, node, "formatting-entry"))
+		const id = halfId(document, rule)
+		const half = id === null ? undefined : halves.bars.get(id)
+		const automatic =
+			half === undefined
+				? []
+				: children(document, half, "cfvo").map(node => /^auto(?:Min|Max)$/.test(document.attribute(node, "type") ?? ""))
+		const values = children(document, bar, "cfvo").map((node, k) =>
+			entry(document, node, "formatting-entry", undefined, automatic[k] === true)
+		)
 		const color = colorOf(children(document, bar, "color")[0])
 
 		if (values.length !== 2 || values.some(item => item === null) || color === null) return null
 
-		return `<calcext:data-bar calcext:positive-color="${color}">${values.join("")}</calcext:data-bar>`
+		const extended = half === undefined ? "" : barAttributes(document, half, colorOf)
+
+		if (extended === null) return null
+
+		return `<calcext:data-bar calcext:positive-color="${color}"${extended}${document.attribute(bar, "showValue") === "0" ? ' calcext:show-value="false"' : ""}>${values.join("")}</calcext:data-bar>`
 	}
 
 	if (type === "iconSet") {
@@ -198,6 +318,55 @@ function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyle
 	}
 
 	return undefined
+}
+
+// An Excel 2010 data bar's properties LibreOffice holds ([MS-XLSX] §2.6.30, defaults as its schema's) as calcext
+// attributes; null for one it cannot say (a direction of its own, a colour of no RGB). Borders it has no form for.
+function barAttributes(document: XmlDocument, bar: number, colorOf: (node: number | undefined) => string | null): string | null {
+	const direction = document.attribute(bar, "direction")
+
+	if (direction !== undefined && direction !== "context") return null
+
+	const out: string[] = []
+
+	if (document.attribute(bar, "gradient") === "0" || document.attribute(bar, "gradient") === "false")
+		out.push(' calcext:gradient="false"')
+
+	if (
+		document.attribute(bar, "negativeBarColorSameAsPositive") !== "1" &&
+		document.attribute(bar, "negativeBarColorSameAsPositive") !== "true"
+	) {
+		const node = children(document, bar, "negativeFillColor")[0]
+		const negative = node === undefined ? "#ff0000" : colorOf(node)
+
+		if (negative === null) return null
+
+		out.push(` calcext:negative-color="${negative}"`)
+	}
+
+	const position = document.attribute(bar, "axisPosition")
+
+	if (position === "middle" || position === "none") out.push(` calcext:axis-position="${position}"`)
+
+	const axisNode = children(document, bar, "axisColor")[0]
+	const axis = axisNode === undefined ? "#000000" : colorOf(axisNode)
+
+	if (axis === null) return null
+
+	out.push(` calcext:axis-color="${axis}"`)
+
+	const length = (name: string, fallback: number): number => {
+		const value = Number(document.attribute(bar, name) ?? fallback)
+
+		return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback
+	}
+	const min = length("minLength", 10)
+	const max = length("maxLength", 90)
+
+	if (min !== 0) out.push(` calcext:min-length="${min}"`)
+	if (max !== 100) out.push(` calcext:max-length="${max}"`)
+
+	return out.join("")
 }
 
 // One rule's calcext:condition value, null for a rule it has no form for.
@@ -270,6 +439,61 @@ function conditionValue(document: XmlDocument, rule: number): string | null {
 	}
 }
 
+// A conditionalFormatting section's sqref on `sheet` as calcext:target-range-address, with the cell its formulas are
+// for (SpreadsheetML's: the top-left cell of the rectangle around the ranges); null for no range.
+export function conditionTarget(sqref: string, sheet: string): { readonly target: string; readonly base: string } | null {
+	const ranges = sqref.split(/\s+/).flatMap(text => {
+		const range = parseRangeRef(text)
+
+		return range === null || range === undefined ? [] : [range]
+	})
+
+	if (ranges.length === 0) return null
+
+	const name = ofSheetName(sheet)
+	const target = ranges
+		.map(
+			range =>
+				`${name}.${columnName(range.startCol)}${range.startRow + 1}${range.startRow === range.endRow && range.startCol === range.endCol ? "" : `:${name}.${columnName(range.endCol)}${range.endRow + 1}`}`
+		)
+		.join(" ")
+	const base = `${name}.${columnName(minOf(ranges.map(range => range.startCol)))}${minOf(ranges.map(range => range.startRow)) + 1}`
+
+	return { target, base }
+}
+
+// One cfRule as a calcext condition, colour scale, data bar, icon set or date condition, its formulas for `base`;
+// null for a rule LibreOffice has no form for.
+export function conditionMarkup(
+	document: XmlDocument,
+	rule: number,
+	base: string,
+	styles: ConditionStyles,
+	halves: BarHalves = NO_HALVES
+): string | null {
+	const scale = scaleMarkup(document, rule, styles, halves)
+
+	if (scale !== undefined) return scale
+
+	const dxf = Number(document.attribute(rule, "dxfId") ?? "-1")
+	const style = dxf >= 0 ? styles.name(dxf) : undefined
+
+	// A Date Occurring (§18.3.1.10 @timePeriod): calcext:date-is, which has no value or base cell.
+	if (document.attribute(rule, "type") === "timePeriod") {
+		const date = PERIODS.get(document.attribute(rule, "timePeriod") ?? "")
+
+		return date === undefined || style === undefined
+			? null
+			: `<calcext:date-is calcext:date="${date}" calcext:style="${escapeAttribute(style)}"/>`
+	}
+
+	const value = conditionValue(document, rule)
+
+	if (value === null || style === undefined) return null
+
+	return `<calcext:condition calcext:apply-style-name="${escapeAttribute(style)}" calcext:value="${escapeAttribute(value)}" calcext:base-cell-address="${escapeAttribute(base)}"/>`
+}
+
 // A sheet's conditional formatting sections as calcext:conditional-formats.
 export function sheetConditions(sections: readonly string[], sheet: string, styles: ConditionStyles): SheetConditions {
 	const formats: string[] = []
@@ -278,70 +502,29 @@ export function sheetConditions(sections: readonly string[], sheet: string, styl
 	for (const markup of sections) {
 		const document = parseXml(encodeUtf8(markup))
 		const root = document.documentElement()
-		const ranges = (document.attribute(root, "sqref") ?? "").split(/\s+/).flatMap(text => {
-			const range = parseRangeRef(text)
+		const place = conditionTarget(document.attribute(root, "sqref") ?? "", sheet)
 
-			return range === null || range === undefined ? [] : [range]
-		})
-		if (ranges.length === 0) {
+		if (place === null) {
 			lost += children(document, root, "cfRule").length
 
 			continue
 		}
 
-		const name = ofSheetName(sheet)
-		const target = ranges
-			.map(
-				range =>
-					`${name}.${columnName(range.startCol)}${range.startRow + 1}${range.startRow === range.endRow && range.startCol === range.endCol ? "" : `:${name}.${columnName(range.endCol)}${range.endRow + 1}`}`
-			)
-			.join(" ")
-		// SpreadsheetML's formulas are for the top-left cell of the rectangle around the ranges: the base cell.
-		const base = `${name}.${columnName(minOf(ranges.map(range => range.startCol)))}${minOf(ranges.map(range => range.startRow)) + 1}`
 		const rules = children(document, root, "cfRule").sort(
 			(a, b) => Number(document.attribute(a, "priority") ?? "0") - Number(document.attribute(b, "priority") ?? "0")
 		)
 		const conditions: string[] = []
 
 		for (const rule of rules) {
-			const scale = scaleMarkup(document, rule, styles)
+			const condition = conditionMarkup(document, rule, place.base, styles)
 
-			if (scale !== undefined) {
-				if (scale === null) lost++
-				else conditions.push(scale)
-
-				continue
-			}
-
-			const dxf = Number(document.attribute(rule, "dxfId") ?? "-1")
-			const style = dxf >= 0 ? styles.name(dxf) : undefined
-
-			// A Date Occurring (§18.3.1.10 @timePeriod): calcext:date-is, which has no value or base cell.
-			if (document.attribute(rule, "type") === "timePeriod") {
-				const date = PERIODS.get(document.attribute(rule, "timePeriod") ?? "")
-
-				if (date === undefined || style === undefined) lost++
-				else conditions.push(`<calcext:date-is calcext:date="${date}" calcext:style="${escapeAttribute(style)}"/>`)
-
-				continue
-			}
-
-			const value = conditionValue(document, rule)
-
-			if (value === null || style === undefined) {
-				lost++
-
-				continue
-			}
-
-			conditions.push(
-				`<calcext:condition calcext:apply-style-name="${escapeAttribute(style)}" calcext:value="${escapeAttribute(value)}" calcext:base-cell-address="${escapeAttribute(base)}"/>`
-			)
+			if (condition === null) lost++
+			else conditions.push(condition)
 		}
 
 		if (conditions.length > 0)
 			formats.push(
-				`<calcext:conditional-format calcext:target-range-address="${escapeAttribute(target)}">${conditions.join("")}</calcext:conditional-format>`
+				`<calcext:conditional-format calcext:target-range-address="${escapeAttribute(place.target)}">${conditions.join("")}</calcext:conditional-format>`
 			)
 	}
 

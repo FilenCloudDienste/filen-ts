@@ -4,14 +4,20 @@ import { AttrStep, ReplaceAroundStep, ReplaceStep, type Step } from "prosemirror
 import {
 	CROP_MAX_PAD,
 	CROP_WHOLE,
+	DOCX_SHAPE_GALLERY,
 	sensibleCrop,
 	type DocxCrop,
+	type DocxDrawingOrder,
 	type DocxRelativeH,
 	type DocxRelativeV,
+	type DocxShapeColor,
+	type DocxShapePreset,
 	type DocxWrapMode
 } from "../edit/commands/drawings"
+import { galleryLineEnds } from "../../presentation/edit/commands/insert"
 import type { DocxEditContext } from "../edit/context"
 import { markCommand } from "../edit/invariants/index"
+import { listPictures } from "../edit/listLibrary"
 import type { DocumentCommandContext } from "../edit/registry"
 import { NO_SOURCE, docxSchema, type DrawingOverrides } from "../edit/schema"
 import { tableCellMargins } from "../edit/tables/margins"
@@ -19,6 +25,7 @@ import { tableMap } from "../edit/tables/map"
 import { paddedGrid } from "../edit/tables/ops"
 import { vmlAltText, type DrawingInfo } from "../model/drawings"
 import { Ns } from "../model/namespaces"
+import { drawingStory } from "../model/story"
 import { resolveSection } from "../styles/resolve"
 import type { StoryPart } from "../model/index"
 import { EMU_PER_INCH, naturalExtent, sniffImage, type DocxImageInfo, type DocxImageRefusal } from "./images"
@@ -42,7 +49,7 @@ export interface DrawingEdit extends DrawingOverrides {
 	readonly cropBottom?: number
 }
 
-export type DrawingKind = "picture" | "shape" | "chart" | "group" | "textbox" | "object"
+export type DrawingKind = "picture" | "shape" | "chart" | "diagram" | "group" | "textbox" | "object"
 
 // A drawing as it is now (its source with the commands' overrides).
 export interface DrawingState {
@@ -73,6 +80,18 @@ export interface DrawingState {
 	// Mirrored (a:xfrm flipH / flipV): which side of the page a crop's side shows on.
 	readonly flipH: boolean
 	readonly flipV: boolean
+	// A floating drawing's z order (wp:anchor relativeHeight) as the source or a command set it; undefined while
+	// it is inline or takes the next one up when written (made floating, new).
+	readonly z: number | undefined
+	// Whether drawing.fill and drawing.outline may change its shape properties (a shape's fill; a shape's or
+	// picture's outline), and what they set (undefined: as the source has it).
+	readonly fillable: boolean
+	readonly outlinable: boolean
+	readonly fill: DocxShapeColor | undefined
+	readonly line: DocxShapeColor | undefined
+	readonly lineWidth: number | undefined
+	// A text box this editor inserted: its text, which drawing.text changes (others are edited as stories).
+	readonly text: string | undefined
 }
 
 export const NO_CROP: DocxCrop = Object.freeze({ left: 0, top: 0, right: 0, bottom: 0 })
@@ -102,6 +121,8 @@ function kindOf(drawing: DrawingInfo): DrawingKind {
 		case "chart":
 		case "chartEx":
 			return "chart"
+		case "smartArt":
+			return "diagram"
 		default:
 			return "object"
 	}
@@ -136,6 +157,29 @@ export function pictureFill(part: StoryPart, drawing: DrawingInfo): number {
 	const fill = picture < 0 ? -1 : reader.child(picture, Ns.Pic, "blipFill")
 
 	return fill >= 0 && reader.child(fill, Ns.A, "blip") >= 0 ? fill : -1
+}
+
+// The a:spPr of a drawing's shape or picture (wps:spPr, pic:spPr), or -1.
+export function shapeProperties(part: StoryPart, drawing: DrawingInfo): number {
+	if (drawing.graphicData < 0 || (drawing.graphic !== "shape" && drawing.graphic !== "picture")) return -1
+
+	const document = part.document
+	const top = document.firstChildElement(drawing.graphicData)
+
+	if (top < 0) return -1
+
+	for (let child = document.firstChildElement(top); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) === "spPr") return child
+	}
+
+	return -1
+}
+
+// Whether a shape is a connector (wps:cNvCnPr): a line, which has no fill.
+function isConnector(part: StoryPart, drawing: DrawingInfo): boolean {
+	const top = drawing.graphicData < 0 ? -1 : part.document.firstChildElement(drawing.graphicData)
+
+	return top >= 0 && part.reader.child(top, Ns.Wps, "cNvCnPr") >= 0
 }
 
 // The crop of blip fill `fill` (undefined: one the editor does not read, a side not a whole number).
@@ -217,6 +261,7 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 	const fill = part === undefined ? -1 : pictureFill(part, drawing)
 	const crop = fill < 0 || part === undefined ? undefined : cropOf(part, fill)
 	const flipped = (name: string): boolean => part !== undefined && xfrm >= 0 && part.reader.flag(xfrm, Ns.None, name)
+	const spPr = part === undefined ? -1 : shapeProperties(part, drawing)
 	// Charts and diagrams have no shape of their own: only their frame's size changes.
 	const known =
 		drawing.graphic !== "ink" &&
@@ -241,14 +286,21 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 			descr: part === undefined || drawing.docPr < 0 ? "" : (part.reader.attr(drawing.docPr, Ns.None, "descr") ?? ""),
 			rot: sourceRot,
 			resizable: known && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0,
-			rotatable: known && xfrm >= 0 && kind !== "chart" && kind !== "object",
+			rotatable: known && xfrm >= 0 && kind !== "chart" && kind !== "diagram" && kind !== "object",
 			placeable: known && drawing.frame >= 0 && drawing.docPr >= 0,
 			lockAspect: part !== undefined && locksAspect(part, drawing),
 			sourceRot,
 			crop: crop ?? NO_CROP,
 			croppable: known && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0 && crop !== undefined && sensibleCrop(crop),
 			flipH: flipped("flipH"),
-			flipV: flipped("flipV")
+			flipV: flipped("flipV"),
+			z: drawing.placement === "anchor" ? anchor?.relativeHeight : undefined,
+			fillable: known && spPr >= 0 && drawing.graphic === "shape" && part !== undefined && !isConnector(part, drawing),
+			outlinable: known && spPr >= 0,
+			fill: undefined,
+			line: undefined,
+			lineWidth: undefined,
+			text: undefined
 		}
 	}
 	facts.set(drawing, found)
@@ -275,7 +327,14 @@ const NONE: DrawingState = {
 	crop: NO_CROP,
 	croppable: false,
 	flipH: false,
-	flipV: false
+	flipV: false,
+	z: undefined,
+	fillable: false,
+	outlinable: false,
+	fill: undefined,
+	line: undefined,
+	lineWidth: undefined,
+	text: undefined
 }
 
 // What a drawing is to a reader, for comparing a written drawing read back with the editor's (gate 2): the
@@ -366,13 +425,77 @@ export function isNewPicture(node: Node): boolean {
 	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.media === "number"
 }
 
+// Whether the node is a shape, text box or WordArt a command inserted.
+export function isNewShape(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.shape === "string"
+}
+
+// Whether the node is a chart a command inserted.
+export function isNewChart(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.chart === "number"
+}
+
+// Whether the node is a SmartArt graphic a command inserted.
+export function isNewDiagram(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && typeof drawingEdit(node)?.diagram === "string"
+}
+
+// Whether the node is a group this editor made.
+export function isNewGroup(node: Node): boolean {
+	return node.type === nodes.drawing && node.attrs["src"] === NO_SOURCE && Array.isArray(drawingEdit(node)?.group)
+}
+
+function isNewDrawing(node: Node): boolean {
+	return isNewPicture(node) || isNewShape(node) || isNewChart(node) || isNewDiagram(node) || isNewGroup(node)
+}
+
+// The gallery entries drawn as lines (wps:cNvCnPr): no fill, the outline their look.
+const LINE_PRESETS: ReadonlySet<string> = new Set(DOCX_SHAPE_GALLERY.lines)
+
+export function isLinePreset(preset: string): boolean {
+	return LINE_PRESETS.has(preset)
+}
+
+// A new text box's outline width (EMUs): Word's 0.5 pt. Its style's lnRef idx="0" gives none, so the a:ln states it.
+export const TEXT_BOX_LINE = 6350
+
 // The drawing as it is now: what its source says with the commands' overrides on top.
 export function drawingState(context: DocxEditContext, node: Node): DrawingState {
 	const edit = drawingEdit(node)
 	let base: DrawingState
 
 	if (isNewPicture(node)) {
-		base = { ...NONE, kind: "picture", resizable: true, rotatable: true, placeable: true, lockAspect: true, croppable: true }
+		base = {
+			...NONE,
+			kind: "picture",
+			resizable: true,
+			rotatable: true,
+			placeable: true,
+			lockAspect: true,
+			croppable: true,
+			outlinable: true
+		}
+	} else if (isNewShape(node)) {
+		base = {
+			...NONE,
+			kind: edit?.text === undefined ? "shape" : "textbox",
+			resizable: true,
+			rotatable: true,
+			placeable: true,
+			fillable: !isLinePreset(edit?.shape ?? ""),
+			outlinable: true,
+			// WordArt has no outline.
+			lineWidth: edit?.text !== undefined && edit.wordArt !== true ? TEXT_BOX_LINE : undefined
+		}
+	} else if (isNewChart(node)) {
+		// A chart has no shape of its own: only its frame's size and place change.
+		base = { ...NONE, kind: "chart", resizable: true, placeable: true }
+	} else if (isNewGroup(node)) {
+		// Resized, its members scale with it; turned, they turn about its middle.
+		base = { ...NONE, kind: "group", resizable: true, rotatable: true, placeable: true }
+	} else if (isNewDiagram(node)) {
+		// Its outline is its text (drawing.text lays it out again, as a resize does).
+		base = { ...NONE, kind: "diagram", resizable: true, placeable: true, text: "" }
 	} else {
 		const drawing = sourceDrawing(context, node)
 
@@ -407,7 +530,12 @@ export function drawingState(context: DocxEditContext, node: Node): DrawingState
 		relV: edit.relV ?? base.relV,
 		descr: edit.descr ?? base.descr,
 		rot: edit.rot ?? base.rot,
-		crop: cropped
+		crop: cropped,
+		z: floating ? (edit.z ?? (base.wrap === "inline" ? undefined : base.z)) : undefined,
+		fill: edit.fill ?? base.fill,
+		line: edit.line ?? base.line,
+		lineWidth: edit.lineWidth ?? base.lineWidth,
+		text: edit.text ?? base.text
 	}
 }
 
@@ -432,6 +560,15 @@ export function changeDrawing(
 	node: Node,
 	changes: DrawingChanges
 ): Transaction | null {
+	const value = changedEdit(context, node, changes)
+
+	if (sameEdit(drawingEdit(node), value)) return null
+
+	return markCommand(state.tr.setNodeAttribute(pos, "overrides", value))
+}
+
+// The overrides of drawing `node` with `changes` made to them, values equal to the source's dropped.
+export function changedEdit(context: DocxEditContext, node: Node, changes: DrawingChanges): DrawingEdit | null {
 	const current = drawingEdit(node) ?? {}
 	const next: Record<string, unknown> = { ...current }
 
@@ -440,7 +577,7 @@ export function changeDrawing(
 		else next[key] = value
 	}
 
-	if (!isNewPicture(node)) {
+	if (!isNewDrawing(node)) {
 		const drawing = sourceDrawing(context, node)
 		const base = drawing === undefined ? undefined : sourceFacts(context, drawing).state
 
@@ -458,7 +595,8 @@ export function changeDrawing(
 				cropLeft: base.crop.left,
 				cropTop: base.crop.top,
 				cropRight: base.crop.right,
-				cropBottom: base.crop.bottom
+				cropBottom: base.crop.bottom,
+				z: base.z
 			}
 
 			for (const key of Object.keys(next)) if (next[key] === same[key]) delete next[key]
@@ -473,11 +611,7 @@ export function changeDrawing(
 		}
 	}
 
-	const value = Object.keys(next).length === 0 ? null : (Object.freeze(next) as DrawingEdit)
-
-	if (sameEdit(drawingEdit(node), value)) return null
-
-	return markCommand(state.tr.setNodeAttribute(pos, "overrides", value))
+	return Object.keys(next).length === 0 ? null : (Object.freeze(next) as DrawingEdit)
 }
 
 function sameEdit(a: DrawingEdit | null, b: DrawingEdit | null): boolean {
@@ -534,7 +668,7 @@ export function sameCrop(a: DocxCrop, b: DocxCrop): boolean {
 
 // The source state of a drawing node (its overrides aside), or undefined for a new picture.
 export function sourceState(context: DocxEditContext, node: Node): DrawingState | undefined {
-	if (isNewPicture(node)) return undefined
+	if (isNewDrawing(node)) return undefined
 
 	const drawing = sourceDrawing(context, node)
 
@@ -546,10 +680,7 @@ export function sourceState(context: DocxEditContext, node: Node): DrawingState 
 function addFromNode(node: Node, out: Set<number>): void {
 	const visit = (child: Node): boolean => {
 		if (child.type === nodes.drawing) {
-			const edit = drawingEdit(child)
-
-			if (typeof edit?.media === "number") out.add(edit.media)
-			if (typeof edit?.fallback === "number") out.add(edit.fallback)
+			addFromValue(drawingEdit(child), out)
 
 			return false
 		}
@@ -565,9 +696,23 @@ function addFromValue(value: unknown, out: Set<number>): void {
 
 	const edit = value as DrawingEdit
 
-	if (typeof edit.media === "number") out.add(edit.media)
-	if (typeof edit.fallback === "number") out.add(edit.fallback)
+	if (Array.isArray(edit.group)) for (const member of edit.group) addFromValue(drawingEdit(member), out)
+
+	for (const handle of [
+		edit.media,
+		edit.fallback,
+		edit.chart,
+		edit.workbook,
+		edit.diagramData,
+		edit.diagramLayout,
+		edit.diagramStyle,
+		edit.diagramColors,
+		edit.diagramDrawing
+	])
+		if (typeof handle === "number") out.add(handle)
 }
+
+const MEDIA_KEY = /"(?:media|fallback|chart|workbook|diagramData|diagramLayout|diagramStyle|diagramColors|diagramDrawing)":(\d+)/g
 
 function addFromStep(step: Step, out: Set<number>): void {
 	if (step instanceof ReplaceStep || step instanceof ReplaceAroundStep) {
@@ -578,9 +723,7 @@ function addFromStep(step: Step, out: Set<number>): void {
 		// Other steps (marks, attributes of blocks) carry no drawings; an unknown kind is read whole.
 		const json = JSON.stringify(step.toJSON())
 
-		if (json.includes('"media"') || json.includes('"fallback"')) {
-			for (const match of json.matchAll(/"(?:media|fallback)":(\d+)/g)) out.add(Number(match[1]))
-		}
+		for (const match of json.matchAll(MEDIA_KEY)) out.add(Number(match[1]))
 	}
 }
 
@@ -602,9 +745,13 @@ function historyBranches(state: EditorState): readonly HistoryBranch[] {
 }
 
 // Every media handle the states can still bring back: in their documents and in their undo and redo
-// histories (an undo restores a deleted picture). What a DocxMediaStore may release is everything else.
-export function mediaInUse(states: readonly EditorState[]): Set<number> {
+// histories (an undo restores a deleted picture), and the picture bullets of the lists commands made (kept for
+// the session: an undo brings back a paragraph in such a list). What a DocxMediaStore may release is everything
+// else.
+export function mediaInUse(states: readonly EditorState[], context?: DocxEditContext): Set<number> {
 	const out = new Set<number>()
+
+	if (context !== undefined) listPictures(context.newLists.values(), out)
 
 	for (const state of states) {
 		addFromNode(state.doc, out)
@@ -637,7 +784,7 @@ export function settleMedia(context: DocxEditContext, handles: readonly (number 
 // Releases the media no state can bring back (after a save, say), of the settled handles given out up to
 // `through`.
 export function releaseUnusedMedia(context: DocxEditContext, states: readonly EditorState[], through = Infinity): void {
-	const keep = mediaInUse(states)
+	const keep = mediaInUse(states, context)
 	const settled = settledMedia.get(context.media)
 	const last = Math.min(through, context.media.lastHandle)
 
@@ -825,6 +972,51 @@ export function insertPicture(
 	return state.tr.replaceSelectionWith(node, replaced === undefined).scrollIntoView()
 }
 
+// ---- inserting charts and SmartArt graphics -------------------------------------------------------------------
+
+// Word's size for a new chart or SmartArt graphic (6 in by 3.5 in), fitted into the box it goes into keeping its
+// proportions.
+const FRAME_WIDTH = 5486400
+const FRAME_HEIGHT = 3200400
+
+// Whether a chart or SmartArt graphic can go where the selection is: in a paragraph of a story that holds them.
+export function canInsertFrame(context: DocumentCommandContext): boolean {
+	return drawingStory(context.session.story.story.kind) && canInsertPicture(context.session.state)
+}
+
+// The extent (EMUs) a new chart or SmartArt graphic takes where the selection is.
+export function frameExtent(context: DocumentCommandContext): { readonly cx: number; readonly cy: number } {
+	const box = availableBox(context, context.session.state)
+	const scale = Math.min(1, box.width / FRAME_WIDTH, box.height / FRAME_HEIGHT)
+
+	return { cx: Math.max(1, Math.round(FRAME_WIDTH * scale)), cy: Math.max(1, Math.round(FRAME_HEIGHT * scale)) }
+}
+
+// The transaction inserting a new graphic frame of `overrides` (a chart's or a SmartArt graphic's parts, as media
+// handles) inline where the selection is, selected, `extent` its size (frameExtent's); null when it cannot go there.
+// An ordinary insertion: recorded as one while changes are tracked, and what it replaces is marked deleted.
+export function insertFrame(
+	context: DocumentCommandContext,
+	overrides: DrawingEdit,
+	extent: { readonly cx: number; readonly cy: number } = frameExtent(context)
+): Transaction | null {
+	const state = context.session.state
+
+	if (!canInsertFrame(context)) return null
+
+	const node = nodes.drawing.create({
+		src: NO_SOURCE,
+		kind: "drawing",
+		index: -1,
+		anchored: false,
+		overrides: Object.freeze({ ...overrides, cx: extent.cx, cy: extent.cy, docPr: context.context.ids.next("docPr") })
+	})
+	const tr = state.tr.replaceSelectionWith(node, false)
+	const at = tr.selection.from - 1
+
+	return (tr.doc.nodeAt(at) === node ? tr.setSelection(NodeSelection.create(tr.doc, at)) : tr).scrollIntoView()
+}
+
 // Where an inline drawing at `pos` stands, as the offsets of a floating one from its column and paragraph
 // (what Word keeps when the wrapping changes); empty when it is not laid out.
 export function floatingPosition(context: DocumentCommandContext, pos: number): DrawingChanges {
@@ -846,4 +1038,230 @@ export function floatingPosition(context: DocumentCommandContext, pos: number): 
 		posX: Math.round((box.x - column.left) * EMU_PER_PX),
 		posY: Math.round((box.top - top) * EMU_PER_PX)
 	}
+}
+
+// ---- stacking order ------------------------------------------------------------------------------------------
+
+// The largest relativeHeight a z order takes (ST_UnsignedInt as Word keeps it, a signed 32-bit value).
+const MAX_Z = 0x7fffffff
+
+// The z orders (wp:anchor relativeHeight) given to drawings made floating or inserted, by drawing (`key`), and the
+// largest of the document's, read once: a drawing gets one above every other once, the same at every write after.
+const zOrders = new WeakMap<DocxEditContext, { highest: number; readonly given: Map<string, number> }>()
+
+export function floatingZ(context: DocxEditContext, key: string): number {
+	let orders = zOrders.get(context)
+
+	if (orders === undefined) {
+		let highest = 251658240
+
+		for (const drawing of context.model.drawings) highest = Math.max(highest, drawing?.anchor?.relativeHeight ?? 0)
+
+		orders = { highest, given: new Map() }
+		zOrders.set(context, orders)
+	}
+
+	let z = orders.given.get(key)
+
+	if (z === undefined) {
+		z = Math.min(orders.highest + 1024, MAX_Z)
+		orders.highest = z
+		orders.given.set(key, z)
+	}
+
+	return z
+}
+
+// The key floatingZ knows a drawing by: a new one by its wp:docPr id (copies share it), a source one by its index.
+export function zKey(context: DocxEditContext, node: Node): string | undefined {
+	const docPr = drawingEdit(node)?.docPr
+
+	if (node.attrs["src"] === NO_SOURCE) return typeof docPr === "number" ? `new:${String(docPr)}` : undefined
+
+	const drawing = sourceDrawing(context, node)
+
+	return drawing === undefined ? undefined : `source:${String(drawing.index)}`
+}
+
+// The z order a floating drawing is written with: its own, or the one it gets above the others.
+export function drawingZ(context: DocxEditContext, node: Node, state: DrawingState = drawingState(context, node)): number {
+	if (state.z !== undefined) return state.z
+
+	const key = zKey(context, node)
+
+	return key === undefined ? 0 : floatingZ(context, key)
+}
+
+interface Stacked {
+	readonly pos: number
+	readonly node: Node
+	readonly z: number
+	readonly placeable: boolean
+}
+
+// The transaction moving drawing `node` at `pos` (floating) `to` in the stacking order of the floating drawings of
+// its layer (behind the text, or in front of it) in the story, as Word's Arrange commands do; null when it is
+// there already or cannot move. Paint order is ascending z, ties in document order. The drawing takes a z between
+// its new neighbours; only where there is none are the drawings above it raised as far as they must be.
+export function orderDrawing(
+	state: EditorState,
+	context: DocxEditContext,
+	pos: number,
+	node: Node,
+	to: DocxDrawingOrder
+): Transaction | null {
+	const own = drawingState(context, node)
+
+	if (own.wrap === "inline" || !own.placeable) return null
+
+	const behind = own.wrap === "behind"
+	const stack: Stacked[] = []
+
+	state.doc.descendants((child, at) => {
+		if (child.type !== nodes.drawing) return !child.isLeaf
+
+		const other = at === pos ? own : drawingState(context, child)
+
+		if (other.wrap !== "inline" && (other.wrap === "behind") === behind)
+			stack.push({ pos: at, node: child, z: drawingZ(context, child, other), placeable: other.placeable })
+
+		return false
+	})
+
+	stack.sort((a, b) => a.z - b.z || a.pos - b.pos)
+
+	const from = stack.findIndex(item => item.pos === pos)
+	const last = stack.length - 1
+	const target = to === "front" ? last : to === "back" ? 0 : to === "forward" ? Math.min(from + 1, last) : Math.max(from - 1, 0)
+
+	if (from < 0 || target === from) return null
+
+	const [self] = stack.splice(from, 1)
+
+	if (self === undefined) return null
+
+	stack.splice(target, 0, self)
+
+	const below = stack[target - 1]
+	const above = stack[target + 1]
+	const changes = new Map<number, number>()
+	const lower = below === undefined ? -1 : below.z
+	const upper = above === undefined ? MAX_Z + 1 : above.z
+
+	if (upper - lower >= 2) {
+		// Just past the drawing it moved over.
+		changes.set(target, to === "backward" || to === "back" ? upper - 1 : lower + 1)
+	} else {
+		let previous = lower
+
+		for (let k = target; k < stack.length; k++) {
+			const item = stack[k] as Stacked
+
+			if (k > target && item.z > previous) break
+
+			previous = previous + 1
+			changes.set(k, previous)
+		}
+	}
+
+	let tr = state.tr
+
+	for (const [k, z] of changes) {
+		const item = stack[k] as Stacked
+
+		if (z > MAX_Z || !item.placeable) return null
+
+		const next = changedEdit(context, item.node, { z })
+
+		if (!sameEdit(drawingEdit(item.node), next)) tr = tr.setNodeAttribute(item.pos, "overrides", next)
+	}
+
+	return tr.docChanged ? markCommand(tr.setSelection(NodeSelection.create(tr.doc, pos))) : null
+}
+
+// ---- inserting shapes and text boxes ---------------------------------------------------------------------------
+
+// Word's size for a shape inserted with a click (no drag): 1 in square (a line runs across it).
+const DEFAULT_SHAPE = EMU_PER_INCH
+// A text box's insets (wps:bodyPr lIns/rIns, tIns/bIns: Word's 0.1 in and 0.05 in).
+export const TEXT_BOX_INSET_X = 91440
+export const TEXT_BOX_INSET_Y = 45720
+// Text box and WordArt text, in half-points, and the line pitch a new box's height is estimated by (EMUs per
+// half-point of text at single spacing).
+export const TEXT_BOX_SIZE = 22
+export const WORD_ART_SIZE = 72
+const LINE_PITCH = 7700
+// The average advance of a character, as a share of the font size (EMUs per half-point).
+const CHARACTER_WIDTH = 3500
+
+export interface NewShape {
+	readonly preset: DocxShapePreset
+	readonly text?: string
+	readonly wordArt?: boolean
+}
+
+// Whether a shape can go where the selection is: anchored to the paragraph the selection starts in, in a story
+// that holds floating shapes.
+export function canInsertShape(context: DocumentCommandContext): boolean {
+	return drawingStory(context.session.story.story.kind) && context.session.state.selection.$from.parent.type === nodes.paragraph
+}
+
+// The lines of a text box's text: paragraphs split at line feeds.
+export function textBoxLines(text: string): string[] {
+	return text.split(/\r\n|\r|\n/)
+}
+
+// The extent of a new text box holding `text` (EMUs): as wide as its longest line, at least Word's 2 in (WordArt:
+// 1 in), at most `width`; as high as its lines.
+function textBoxExtent(text: string, wordArt: boolean, width: number): { readonly cx: number; readonly cy: number } {
+	const lines = textBoxLines(text)
+	const size = wordArt ? WORD_ART_SIZE : TEXT_BOX_SIZE
+	const longest = lines.reduce((max, line) => Math.max(max, line.length), 0)
+	const wide = longest * size * CHARACTER_WIDTH + 2 * TEXT_BOX_INSET_X
+	const cx = Math.max(1, Math.min(width, Math.max(wordArt ? EMU_PER_INCH : 2 * EMU_PER_INCH, Math.round(wide))))
+	const cy = Math.round(lines.length * size * LINE_PITCH + 2 * TEXT_BOX_INSET_Y)
+
+	return { cx, cy }
+}
+
+// The transaction inserting a new shape (a text box or WordArt with `text`) where the selection starts: in front of
+// the text, at the caret's place from its column and paragraph, and selected; null when it cannot go there. An
+// ordinary insertion: recorded as one while changes are tracked; nothing selected is replaced.
+export function insertShape(context: DocumentCommandContext, shape: NewShape): Transaction | null {
+	const state = context.session.state
+
+	if (!canInsertShape(context)) return null
+
+	const edit = context.context
+	const from = state.selection.from
+	const place = floatingPosition(context, from)
+	const extent =
+		shape.text === undefined
+			? { cx: DEFAULT_SHAPE, cy: DEFAULT_SHAPE }
+			: textBoxExtent(shape.text, shape.wordArt === true, availableBox(context, state).width)
+	const overrides: DrawingEdit = Object.freeze({
+		shape: shape.preset,
+		...(isLinePreset(shape.preset) ? arrowsOf(shape.preset) : {}),
+		...(shape.text === undefined ? {} : { text: shape.text }),
+		...(shape.wordArt === true ? { wordArt: true } : {}),
+		cx: extent.cx,
+		cy: extent.cy,
+		docPr: edit.ids.next("docPr"),
+		wrap: "inFront" as const,
+		relH: "column" as const,
+		relV: "paragraph" as const,
+		posX: place.posX ?? 0,
+		posY: place.posY ?? 0
+	})
+	const node = nodes.drawing.create({ src: NO_SOURCE, kind: "drawing", index: -1, anchored: true, overrides })
+	const tr = state.tr.insert(from, node)
+
+	return tr.setSelection(NodeSelection.create(tr.doc, from)).scrollIntoView()
+}
+
+// The arrowheads of a gallery line.
+function arrowsOf(preset: DocxShapePreset): { readonly arrows?: "end" | "both" } {
+	const ends = galleryLineEnds(preset)
+
+	return !ends.tail ? {} : { arrows: ends.head ? "both" : "end" }
 }

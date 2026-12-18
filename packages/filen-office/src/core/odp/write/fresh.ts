@@ -62,6 +62,8 @@ import {
 	type Affine
 } from "./emit/shape"
 import { odfWritesPreset } from "../../odf/presetShapes"
+import { presetProgram } from "../../drawingml/geometry/evaluate"
+import { odpNamedShapes, withoutDanglingGlue } from "./emit/connector"
 import { pageNames } from "./integrity"
 import { OdpStyles, cm, fillChanges, setProperty, styleChanges, type OdpWriteEnv, type StyleChanges } from "./styles"
 import { emitOdp, type OdpEmitContext } from "./emit"
@@ -70,7 +72,7 @@ import { DrawResources, resourceFillChanges } from "./resources"
 import { newSettingsAttributes, odfShow, settingsAttributes } from "./emit/presentation"
 import { isRefused } from "../../presentation/refusal"
 
-// The fresh writer (§1.5.7): a whole ODP package from the model, for conversions (a pptx deck to ODP), templates and
+// The fresh writer: a whole ODP package from the model, for conversions (a pptx deck to ODP), templates and
 // Save as. Everything a shape inherits is resolved and written on the shape (ODF's presentation styles are not the
 // model's chain): its box from its layout or master, its fill, line and shadow, its text with every paragraph and run
 // property resolved, theme colours and fonts as the values they stand for. A layout's and its master's shapes that
@@ -220,6 +222,13 @@ class Flattener {
 		if (source.kind === "props") return source.value
 
 		return this.services.group?.(kind, source.src, box)
+	}
+
+	// A shape's outline as its source and its own props give it (a glued connector end's sites are its).
+	outline(shape: ShapeNode, node: SlideNode): Geometry | undefined {
+		const resolved = resolveShape(this.deck, node.ref, shape, this.services.documents)
+
+		return this.group("geometry", resolved.geometry, resolved.xfrm) as Geometry | undefined
 	}
 
 	// The fills of the groups being written, innermost last: what a member's a:grpFill (§20.1.8.35) takes.
@@ -424,6 +433,7 @@ class Flattener {
 				bodyPr: { ...body, vertical }
 			},
 			...(text === undefined ? {} : { text }),
+			...(shape.kind === "cxnSp" && shape.connection !== undefined ? { connection: shape.connection } : {}),
 			...writableActions(shape, this.report)
 		}
 
@@ -541,6 +551,12 @@ class Flattener {
 		if (geometry.kind === "preset" && (geometry.preset === "rect" || geometry.preset === "line")) return { ...geometry, guides: [] }
 		if (geometry.kind === "preset" && shape.kind !== "cxnSp" && odfWritesPreset(geometry.preset, geometry.guides)) return geometry
 		if (geometry.kind === "custom" && shape.kind !== "cxnSp" && geometry.paths.length > 0) return geometry
+		// A connector's outline is its route (draw:connector's svg:d).
+		if (
+			shape.kind === "cxnSp" &&
+			(geometry.kind === "preset" ? presetProgram(geometry.preset) !== undefined : geometry.paths.length > 0)
+		)
+			return geometry
 
 		count(this.report.approximated, `outline ${geometry.kind === "preset" ? geometry.preset : "custom"}`)
 
@@ -932,13 +948,13 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 			count(report.omitted, "picture fill")
 	}
 
-	// The shapes each page's timing animates (walked once a page).
+	// The shapes each page's timing animates and its connectors are glued to (walked once a page).
 	const targets = new Map<SlideNode, ReadonlySet<number>>()
 	const targetsOf = (owner: SlideNode): ReadonlySet<number> => {
 		let held = targets.get(owner)
 
 		if (held === undefined) {
-			held = odpTargetIds(owner.timing)
+			held = odpNamedShapes(owner)
 			targets.set(owner, held)
 		}
 
@@ -1021,7 +1037,15 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		owner: SlideNode,
 		m: Affine = IDENTITY
 	): Promise<string | Refused> => {
-		const emit: OdpEmitContext = { deck, document: undefined, editor: undefined, styles, paragraphIds: paragraphIdsOf(owner) }
+		const emit: OdpEmitContext = {
+			deck,
+			document: undefined,
+			editor: undefined,
+			styles,
+			paragraphIds: paragraphIdsOf(owner),
+			approximated: what => count(report.approximated, what),
+			outline: shape => flattener.outline(shape, owner)
+		}
 		const writer = new OdpShapeWriter(emit, undefined, owner, () => undefined, idPrefix(owner))
 		let out = ""
 
@@ -1184,13 +1208,18 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 
 		if (isRefused(master)) return master
 
-		const shapes = await shapesMarkup(
+		const written = await shapesMarkup(
 			slide.shapes.map(shape => ({ shape, node: slide })),
 			contentStyles,
 			slide
 		)
 
-		if (isRefused(shapes)) return shapes
+		if (isRefused(written)) return written
+
+		// A connector glued to a shape the page could not hold is written unglued.
+		const { markup: shapes, dropped } = withoutDanglingGlue(written)
+
+		for (let k = dropped; k > 0; k--) count(report.approximated, "connector glued to a shape not written")
 
 		const changes = styleChanges()
 		const own = slide.background === undefined ? undefined : resolveBackground(deck, slide)

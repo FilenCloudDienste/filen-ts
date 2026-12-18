@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { useEffect, useRef } from "react"
-import { render } from "@testing-library/react"
+import { cleanup, render } from "@testing-library/react"
 import type { SheetCommand } from "@filen/office/core/sheet"
 import type { SheetGridClip, SheetGridModel } from "@filen/office/react/sheet"
 import { MAX_PASTE_HTML, sanitizeSheetClipboard } from "@/features/spreadsheet/clipboard/sheetClipboardSanitizer"
@@ -211,6 +211,35 @@ describe("useSheetClipboard", () => {
 				clip: 7,
 				values: true
 			}
+		])
+	})
+
+	it("pastes the session's own copy of blank cells, whose text is empty, and no empty text of another", async () => {
+		vi.stubGlobal("navigator", {
+			clipboard: {
+				read: vi.fn(() => Promise.reject(new Error("no read"))),
+				readText: vi.fn(() => Promise.resolve(""))
+			}
+		})
+
+		const SPECIAL = { paste: "formats", operation: "none", skipBlanks: false, transpose: false } as const
+		const foreign = mount({ startRow: 1, startCol: 1, endRow: 1, endCol: 1 })
+
+		expect(await foreign.clipboard?.pasteSpecial(SPECIAL)).toBe("done")
+		expect(await foreign.clipboard?.paste(true)).toBe("done")
+		expect(foreign.commands).toEqual([])
+
+		cleanup()
+
+		const own = mount({ startRow: 1, startCol: 1, endRow: 1, endCol: 1 })
+
+		own.clips.push({ id: 7, sheet: 0, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, cut: false })
+
+		expect(await own.clipboard?.pasteSpecial(SPECIAL)).toBe("done")
+		expect(await own.clipboard?.paste(false)).toBe("done")
+		expect(own.commands).toEqual([
+			{ type: "clipboard.paste", sheet: 0, at: { row: 1, col: 1 }, text: "", clip: 7, special: SPECIAL },
+			{ type: "clipboard.paste", sheet: 0, at: { row: 1, col: 1 }, text: "", clip: 7 }
 		])
 	})
 

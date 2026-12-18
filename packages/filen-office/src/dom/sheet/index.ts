@@ -1,5 +1,6 @@
 export { checkSheetPassword, sheetJobs, sheetWorkerHost, type SheetJobRunner, type SheetWorkerLike } from "./client"
 export { defaultSlicing, inThreadSheetHost, openWorkbook, workbookOpener, type SheetHostOptions } from "./host"
+export type { LegacyWorkbookConversion, LegacyWorkbookConverter } from "./legacy"
 export {
 	SHEET_PASSWORD_JOB,
 	transferables,

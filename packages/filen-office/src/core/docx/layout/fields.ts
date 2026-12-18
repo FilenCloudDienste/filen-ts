@@ -1,5 +1,6 @@
-import { dateTimeResult, parseFieldCode } from "../fields/code"
+import { caseFormat, dateTimeResult, hasSwitch, parseFieldCode, type FieldCode } from "../fields/code"
 import { Item } from "../model/kinds"
+import { canonicalStyleName } from "../styles/styles"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
 import { macroButtonText } from "../model/macroButton"
@@ -9,8 +10,19 @@ import type { ResolvedLanguage } from "../props/types"
 // Fields whose result layout computes instead of showing the cached result Word stored: page numbers per page,
 // legacy check boxes and drop-down lists, which Word draws from their w:ffData (ECMA-376 Part 1 §17.16.17), and
 // DATE and TIME, which Word shows as of the time the document is opened or printed unless the field is locked
-// (w:fldLock). CREATEDATE, SAVEDATE, PRINTDATE and EDITTIME keep their stored results.
-export const FieldKind = { OTHER: 0, PAGE: 1, NUMPAGES: 2, SECTIONPAGES: 3, CHECKBOX: 4, DROPDOWN: 5, DATE: 6, TIME: 7 } as const
+// (w:fldLock). CREATEDATE, SAVEDATE, PRINTDATE and EDITTIME keep their stored results. STYLEREF in a header or
+// footer shows the text of the page's paragraph in its style (§17.16.5.59), as Word recomputes it per page.
+export const FieldKind = {
+	OTHER: 0,
+	PAGE: 1,
+	NUMPAGES: 2,
+	SECTIONPAGES: 3,
+	CHECKBOX: 4,
+	DROPDOWN: 5,
+	DATE: 6,
+	TIME: 7,
+	STYLEREF: 8
+} as const
 
 export type FieldKind = (typeof FieldKind)[keyof typeof FieldKind]
 
@@ -18,6 +30,19 @@ export interface FieldInfo {
 	readonly kind: FieldKind
 	// The ST_NumberFormat a \* switch asks for, or undefined to use the section's (PAGE) or decimal.
 	readonly format: string | undefined
+	// What a STYLEREF looks for, and the text it shows on the page being laid out.
+	readonly styleRef?: StyleRefCode
+	readonly shown?: string
+}
+
+// A STYLEREF field (§17.16.5.59): the style it names (a style name, or 1-9 for Heading 1-9), from the bottom of
+// the page up (\l), and the paragraph's list number in place of its text (\n, \r, \w; \t without its words).
+export interface StyleRefCode {
+	readonly style: string
+	readonly last: boolean
+	readonly number: boolean
+	readonly plain: boolean
+	readonly code: FieldCode
 }
 
 const OTHER: FieldInfo = { kind: FieldKind.OTHER, format: undefined }
@@ -65,6 +90,27 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 	if (type === "DATE" || type === "TIME")
 		return part !== undefined && item >= 0 && fieldLocked(part, item) ? OTHER : type === "DATE" ? DATE : TIME
 
+	if (type === "STYLEREF") {
+		if (part !== undefined && item >= 0 && fieldLocked(part, item)) return OTHER
+
+		const code = parseFieldCode(instruction)
+		const style = code.args[0]?.trim()
+
+		if (style === undefined || style === "") return OTHER
+
+		return {
+			kind: FieldKind.STYLEREF,
+			format: undefined,
+			styleRef: {
+				style,
+				last: hasSwitch(code, "l"),
+				number: hasSwitch(code, "n") || hasSwitch(code, "r") || hasSwitch(code, "w"),
+				plain: hasSwitch(code, "t"),
+				code
+			}
+		}
+	}
+
 	const kind =
 		type === "PAGE"
 			? FieldKind.PAGE
@@ -89,6 +135,64 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 }
 
 export { macroButtonText }
+
+// The key a STYLEREF's style is looked up by: 1-9 stand for Heading 1-9, names match in any case and spacing.
+export function styleRefKey(style: string): string {
+	return /^[1-9]$/.test(style) ? `heading ${style}` : canonicalStyleName(style)
+}
+
+// What a STYLEREF shows of the paragraph it found: its text (tabs and line breaks as spaces), or its list number
+// as shown without the trailing period and space (\t: without the level text's words around the numbers), then
+// its \* case.
+export function styleRefText(code: StyleRefCode, hit: StyleRefHit): string | undefined {
+	if (code.number) {
+		if (hit.number === undefined) return undefined
+
+		const number = code.plain && hit.levelText !== undefined ? plainListNumber(hit.levelText, hit.number) : hit.number
+
+		return caseFormat(number.replace(/[.\s]+$/u, ""), code.code)
+	}
+
+	return caseFormat(hit.text.replace(/[\t\n]/g, " ").trim(), code.code)
+}
+
+// A paragraph (or the run of text in a character style) STYLEREF found: its text, and its list number as its
+// marker shows it ("" without one, undefined when not counted yet) with the w:lvlText it expands.
+export interface StyleRefHit {
+	readonly text: string
+	readonly number: string | undefined
+	readonly levelText: string | undefined
+}
+
+// A list number `text`, expanded from w:lvlText `template`, keeping the numbers and only the delimiters of the
+// template's literal text ("Chapter %1." shown as "Chapter iv." gives "iv."); `text` as is where it does not
+// follow the template.
+function plainListNumber(template: string, text: string): string {
+	const literals = template.split(/%[1-9]/u)
+	const lead = literals[0] ?? ""
+
+	if (!text.startsWith(lead)) return text
+
+	let out = delimiters(lead)
+	let cursor = lead.length
+
+	for (let index = 1; index < literals.length; index++) {
+		const literal = literals[index] ?? ""
+		const end = index === literals.length - 1 ? text.length - literal.length : literal === "" ? cursor : text.indexOf(literal, cursor)
+
+		if (end < cursor || (index === literals.length - 1 && !text.endsWith(literal))) return text
+
+		out += text.slice(cursor, end) + delimiters(literal)
+		cursor = end + literal.length
+	}
+
+	return out
+}
+
+// What delimits numbers in `text`: what is neither a letter nor a space (\t).
+export function delimiters(text: string): string {
+	return text.replace(/[\p{L}\s]/gu, "")
+}
 
 // Whether the field whose begin w:fldChar (or w:fldSimple) is `item` is locked (w:fldLock, §17.16.18, §17.16.19).
 export function fieldLocked(part: StoryPart, item: number): boolean {

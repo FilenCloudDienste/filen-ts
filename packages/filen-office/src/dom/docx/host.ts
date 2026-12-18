@@ -14,7 +14,15 @@ import {
 	type DocxProtectionOptions
 } from "./protection"
 import { docxProtectionServer, type DocxProtectVerdict, type DocxUnlockAnswer } from "./protectionWorker"
-import { DocxRtfRefusal, type DocxRtf, type DocxRtfEdits, type DocxRtfOpen, type RtfLockedBlock } from "./rtf"
+import {
+	DocxRtfRefusal,
+	type DocxPasswordCheck,
+	type DocxRtf,
+	type DocxRtfEdits,
+	type DocxRtfOpen,
+	type DocxRtfOpenOptions,
+	type RtfLockedBlock
+} from "./rtf"
 import { RtfAborted } from "../../core/rtf/write/writer"
 import { docxRtfServer, type DocxRtfOpened, type DocxRtfWritten, type DocxSourceFormat } from "./rtfWorker"
 import {
@@ -50,14 +58,14 @@ type Method = "objects" | "media" | "locate" | "find" | "annotations"
 // `doc` (no reads from the page). A Word binary document (legacy.ts) is one too: "convert" reads the page's bytes
 // once (with the password to open an encrypted one, kept for that request only), the package it becomes is held,
 // "take" copies it and engine sessions open it with `doc`. An RTF document (rtf.ts)
-// likewise: "rtf" hands the worker a copy of the file, read into its package and held with it; "rtfProve" and "rtfWrite"
-// are calls on it. An OpenDocument text document goes the same way ("rtf" with its format). A text conversion
+// likewise: "rtf" hands the worker a copy of the file, read into its package and held with it; "rtfProve", "rtfWrite"
+// and "rtfCheck" (a password tried on a file a password opened) are calls on it. An OpenDocument text document goes the same way ("rtf" with its format). A text conversion
 // (convert.ts) is a session too: "textConvert" hands the worker a copy of the file and "textConverted" the result.
 type ToWorker =
 	| { readonly t: "open"; readonly s: number; readonly size: number; readonly options: DocxOpenOptions; readonly doc?: number }
 	| { readonly t: "protect"; readonly s: number; readonly size: number }
 	| { readonly t: "convert"; readonly s: number; readonly size: number; readonly password?: string }
-	| { readonly t: "rtf"; readonly s: number; readonly bytes: Uint8Array; readonly format?: DocxSourceFormat }
+	| { readonly t: "rtf"; readonly s: number; readonly bytes: Uint8Array; readonly format?: DocxSourceFormat; readonly password?: string }
 	| {
 			readonly t: "textConvert"
 			readonly s: number
@@ -68,6 +76,7 @@ type ToWorker =
 			readonly password?: string
 	  }
 	| { readonly t: "rtfProve"; readonly s: number; readonly id: number }
+	| { readonly t: "rtfCheck"; readonly s: number; readonly id: number; readonly password: string }
 	| { readonly t: "rtfWrite"; readonly s: number; readonly id: number; readonly edits: DocxRtfEdits }
 	| { readonly t: "rtfConvert"; readonly s: number; readonly id: number; readonly edits: DocxRtfEdits }
 	| { readonly t: "unlock"; readonly s: number; readonly id: number; readonly password: string }
@@ -102,6 +111,7 @@ type FromWorker =
 			readonly error?: string
 	  }
 	| { readonly t: "rtfWritten"; readonly s: number; readonly id: number; readonly answer?: DocxRtfWritten; readonly error?: string }
+	| { readonly t: "rtfChecked"; readonly s: number; readonly id: number; readonly verdict: DocxPasswordCheck }
 	| { readonly t: "rtfConverted"; readonly s: number; readonly id: number; readonly answer?: TextConversion; readonly error?: string }
 	| { readonly t: "unlocked"; readonly s: number; readonly id: number; readonly answer?: DocxUnlockAnswer; readonly error?: string }
 	| {
@@ -278,7 +288,12 @@ export function serveDocxWorker(scope: DocxWorkerScope, services: (options: Docx
 			case "rtf": {
 				if (protectReads.has(id) || sessions.has(id) || !(message.bytes instanceof Uint8Array)) return
 
-				rtf.open(id, message.bytes, message.format === "odt" ? "odt" : "rtf").then(
+				rtf.open(
+					id,
+					message.bytes,
+					message.format === "odt" ? "odt" : "rtf",
+					message.format === "odt" && typeof message.password === "string" ? message.password : undefined
+				).then(
 					answer => post({ t: "rtfOpened", s: id, answer }),
 					(error: unknown) => {
 						rtf.close(id)
@@ -317,6 +332,16 @@ export function serveDocxWorker(scope: DocxWorkerScope, services: (options: Docx
 					(error: unknown) => {
 						if (!(error instanceof RtfAborted)) post({ t: "rtfProved", s: id, id: call, error: messageOf(error) })
 					}
+				)
+
+				break
+			}
+			case "rtfCheck": {
+				const call = message.id
+
+				rtf.checkPassword(id, call, typeof message.password === "string" ? message.password : "").then(
+					verdict => post({ t: "rtfChecked", s: id, id: call, verdict }),
+					() => post({ t: "rtfChecked", s: id, id: call, verdict: "failed" })
 				)
 
 				break
@@ -1152,7 +1177,7 @@ function openRtf(
 	pool: SessionPool,
 	openSession: OpenSession,
 	bytes: Uint8Array,
-	options: DocxProtectionOptions,
+	options: DocxRtfOpenOptions,
 	format: DocxSourceFormat
 ): Promise<DocxRtfOpen> {
 	if (options.signal?.aborted === true) return Promise.resolve({ kind: "aborted" })
@@ -1171,7 +1196,13 @@ function openRtf(
 				return
 			}
 
-			if (message.t === "taken" || message.t === "rtfProved" || message.t === "rtfWritten" || message.t === "rtfConverted") {
+			if (
+				message.t === "taken" ||
+				message.t === "rtfProved" ||
+				message.t === "rtfWritten" ||
+				message.t === "rtfConverted" ||
+				message.t === "rtfChecked"
+			) {
 				const pending = calls.get(message.id)
 
 				calls.delete(message.id)
@@ -1208,7 +1239,16 @@ function openRtf(
 
 	return new Promise<DocxRtfOpened>((resolve, reject) => {
 		opening = { resolve, reject }
-		worker.post({ t: "rtf", s: id, bytes: copy, ...(format === "odt" ? { format } : {}) } satisfies ToWorker, [copy.buffer])
+		worker.post(
+			{
+				t: "rtf",
+				s: id,
+				bytes: copy,
+				...(format === "odt" ? { format } : {}),
+				...(format === "odt" && options.password !== undefined ? { password: options.password } : {})
+			} satisfies ToWorker,
+			[copy.buffer]
+		)
 	})
 		.finally(() => options.signal?.removeEventListener?.("abort", abort))
 		.then(
@@ -1216,7 +1256,9 @@ function openRtf(
 				if (!answer.ok || options.signal?.aborted === true) {
 					close()
 
-					return answer.ok || !answer.notRtf ? { kind: "aborted" } : { kind: "notRtf" }
+					return answer.ok || !answer.notRtf
+						? { kind: "aborted" }
+						: { kind: "notRtf", ...(answer.lock === undefined ? {} : { lock: answer.lock }) }
 				}
 
 				return {
@@ -1226,6 +1268,46 @@ function openRtf(
 						bytes: heldSource(answer.size),
 						untranslated: answer.untranslated,
 						gate: answer.gate,
+						...(answer.integrity === undefined
+							? {}
+							: {
+									integrity: answer.integrity,
+									async checkPassword(
+										password: string,
+										checkOptions: { readonly signal?: DocxAbortSignal } = {}
+									): Promise<DocxPasswordCheck> {
+										const signal = checkOptions.signal
+
+										if (signal?.aborted === true) return "aborted"
+
+										let callId = 0
+										let onAbort: (() => void) | undefined
+										// An abort ends the key derivation in the worker at its next tick.
+										const aborted = new Promise<"aborted">(resolve => {
+											onAbort = () => {
+												if (!isClosed()) worker.post({ t: "abort", s: id, id: callId } satisfies ToWorker, [])
+
+												resolve("aborted")
+											}
+											signal?.addEventListener?.("abort", onAbort)
+										})
+
+										try {
+											const reply = await Promise.race([
+												call(next => {
+													callId = next
+
+													return { t: "rtfCheck", s: id, id: next, password }
+												}),
+												aborted
+											])
+
+											return reply === "aborted" ? "aborted" : reply.t === "rtfChecked" ? reply.verdict : "failed"
+										} finally {
+											if (onAbort !== undefined) signal?.removeEventListener?.("abort", onAbort)
+										}
+									}
+								}),
 						async take() {
 							const reply = await call(callId => ({ t: "take", s: id, id: callId }))
 

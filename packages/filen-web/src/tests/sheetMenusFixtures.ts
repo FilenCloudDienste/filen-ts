@@ -71,6 +71,7 @@ export function ribbonActions(): SheetRibbonActions {
 	return {
 		copy: vi.fn(),
 		paste: vi.fn(),
+		pasteSpecial: vi.fn(),
 		shortcut: vi.fn(),
 		insertCells: vi.fn(),
 		deleteCells: vi.fn(),

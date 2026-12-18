@@ -1215,7 +1215,15 @@ describe("docx tracked changes: recording details", () => {
 				align: null,
 				indent: null,
 				spacing: null,
-				borders: null
+				borders: null,
+				tabs: null,
+				keepNext: null,
+				keepLines: null,
+				pageBreakBefore: null,
+				widowControl: null,
+				contextualSpacing: null,
+				outlineLevel: null,
+				shading: null
 			})
 
 		const { xml } = await save(doc, [session])

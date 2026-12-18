@@ -379,7 +379,128 @@ const guarded = new WeakSet<object>()
 
 type PluginMethod = (this: unknown, ...args: unknown[]) => unknown
 
-// Every function the engine knows (its own and the app's, registered by now) gives a failure as its cell's error.
+// A condition as the engine's IF reads it: a logical value, its error, or undefined for text that is neither TRUE nor
+// FALSE (empty text is FALSE).
+export function truthOf(value: PluginScalar): boolean | CellError | undefined {
+	if (value instanceof CellError || typeof value === "boolean") return value
+	if (value === EmptyValue) return false
+	if (typeof value === "string") {
+		const upper = value.toUpperCase()
+
+		return upper === "TRUE" ? true : upper === "FALSE" || upper === "" ? false : undefined
+	}
+
+	return (rawNumber(value) ?? 0) !== 0
+}
+
+type Comparable = Parameters<Helper["eq"]>[0]
+
+// The arguments (by position) a selecting function's result is read from, given every argument's value; null where it
+// may read any of them (an array among them lifts the call position by position). Excel calculates only these: the
+// engine calculates every argument first, so an unmodeled error made in another one is not the result's.
+type Picker = (values: readonly PluginValue[], helper: Helper) => readonly number[] | null
+
+const PICKERS: Readonly<Record<string, { readonly method: string; readonly pick: Picker }>> = {
+	IF: {
+		method: "conditionalIf",
+		pick: values => {
+			const taken = truthOf(values[0] as PluginScalar)
+
+			return taken === true ? [0, 1] : taken === false ? [0, 2] : [0]
+		}
+	},
+	IFERROR: { method: "iferror", pick: values => (values[0] instanceof CellError ? [0, 1] : [0]) },
+	IFNA: { method: "ifna", pick: values => (values[0] instanceof CellError && values[0].type === ErrorType.NA ? [0, 1] : [0]) },
+	CHOOSE: {
+		method: "choose",
+		pick: values => {
+			const selector = values[0] as PluginScalar
+
+			if (selector instanceof CellError) return [0]
+
+			const index = typeof selector === "boolean" || typeof selector === "string" ? undefined : rawNumber(selector)
+
+			if (index === undefined) return null
+
+			const chosen = Math.trunc(index)
+
+			return chosen >= 1 && chosen < values.length ? [0, chosen] : [0]
+		}
+	},
+	SWITCH: {
+		method: "switch",
+		pick: (values, helper) => {
+			const selector = values[0] as PluginScalar
+
+			if (selector instanceof CellError) return [0]
+
+			const used = [0]
+			const raw = rawValue(selector) as Comparable
+			let index = 1
+
+			for (; index + 1 < values.length; index += 2) {
+				const value = values[index] as PluginScalar
+
+				used.push(index)
+
+				if (value instanceof CellError) continue
+				if (helper.eq(raw, value as Comparable)) return [...used, index + 1]
+			}
+
+			return index < values.length ? [...used, index] : used
+		}
+	}
+}
+
+// The engine's plugin members a selecting function's call reads (protected on the class).
+interface SelectingPlugin {
+	evaluateAst(ast: PluginAst, state: PluginState): PluginValue
+	readonly arithmeticHelper: Helper
+}
+
+// A selecting function's call with each argument calculated once, here, so an unmodeled error made by an argument its
+// result is not read from is set aside; the engine's own method then reads the values calculated.
+function selecting(run: PluginMethod, pick: Picker): PluginMethod {
+	return function (this: unknown, ...args: unknown[]) {
+		const plugin = this as SelectingPlugin
+		const [ast, state] = args as [PluginCall, PluginState]
+		const start = unmodeledMade
+		const values: PluginValue[] = []
+		const made: boolean[] = []
+
+		for (const arg of ast.args) {
+			const before = unmodeledMade
+
+			values.push(plugin.evaluateAst(arg, state))
+			made.push(unmodeledMade !== before)
+		}
+
+		const own = Object.prototype.hasOwnProperty.call(plugin, "evaluateAst") ? plugin.evaluateAst : undefined
+		const evaluate = plugin.evaluateAst
+
+		plugin.evaluateAst = (node, at) => {
+			const position = ast.args.indexOf(node)
+
+			return position === -1 ? evaluate.call(plugin, node, at) : (values[position] as PluginValue)
+		}
+
+		try {
+			return run.apply(this, args)
+		} finally {
+			if (own === undefined) Reflect.deleteProperty(plugin, "evaluateAst")
+			else plugin.evaluateAst = own
+
+			if (unmodeledMade !== start) {
+				const used = values.some(value => value instanceof SimpleRangeValue) ? null : pick(values, plugin.arithmeticHelper)
+
+				if (used !== null && !used.some(position => made[position] === true)) unmodeledMade = start
+			}
+		}
+	}
+}
+
+// Every function the engine knows (its own and the app's, registered by now) gives a failure as its cell's error, and
+// an unmodeled error made while it calculated as its result, so the formula keeps the file's result.
 // The engine calls them by method name on each plugin class's instance, so each class's methods are wrapped, once.
 // Text past MAX_TEXT characters is #VALUE! too. The engine's text functions are made Excel's first (installExcelText),
 // and its SEQUENCE bounded (installSequenceCap).
@@ -390,31 +511,41 @@ export function guardFunctionPlugins(): void {
 	for (const plugin of HyperFormula.getAllFunctionPlugins()) {
 		const prototype = plugin.prototype as unknown as Record<string, unknown>
 
-		for (const definition of Object.values(plugin.implementedFunctions)) {
-			for (const [name, failed] of [
-				[definition.method, thrown],
+		for (const [functionName, definition] of Object.entries(plugin.implementedFunctions)) {
+			const picker = PICKERS[functionName]
+
+			for (const [name, failed, value] of [
+				[definition.method, thrown, true],
 				[
 					definition.sizeOfResultArrayMethod,
 					(error: unknown) => {
 						if (error instanceof EvaluationSuspended) throw error
 
 						return ArraySize.scalar()
-					}
+					},
+					false
 				]
 			] as const) {
 				const method = name === undefined ? undefined : prototype[name]
 
 				if (name === undefined || typeof method !== "function" || guarded.has(method)) continue
 
-				const run = method as PluginMethod
+				const run =
+					value && picker !== undefined && picker.method === name
+						? selecting(method as PluginMethod, picker.pick)
+						: (method as PluginMethod)
 				const wrapped: PluginMethod = function (this: unknown, ...args: unknown[]) {
-					try {
-						const result = run.apply(this, args)
+					const made = unmodeledMade
+					let result: unknown
 
-						return typeof result === "string" && result.length > MAX_TEXT ? valueError() : result
+					try {
+						result = run.apply(this, args)
+						result = typeof result === "string" && result.length > MAX_TEXT ? valueError() : result
 					} catch (error) {
-						return failed(error)
+						result = failed(error)
 					}
+
+					return value && unmodeledMade !== made && !isUnmodeled(result) ? unmodeledError() : result
 				}
 
 				guarded.add(wrapped)
@@ -543,8 +674,18 @@ export function genericErrorText(error: { readonly type: ErrorType; readonly mes
 // result (formulaEngine.ts), or shows the engine failing on it.
 export const UNMODELED = "#FILEN.UNMODELED"
 
+// How many unmodeled errors were made: a function whose calculation made one gives one itself (guardFunctionPlugins),
+// as IFERROR, ISERROR or COUNT would read it as any other error and give a result that is not Excel's.
+let unmodeledMade = 0
+
 export function unmodeledError(): CellError {
+	unmodeledMade++
+
 	return new CellError(ErrorType.ERROR, UNMODELED)
+}
+
+function isUnmodeled(value: unknown): boolean {
+	return value instanceof CellError && value.type === ErrorType.ERROR && value.message === UNMODELED
 }
 
 // The workbook's date base as the engine's configuration gives it (formulaEngine.ts engineConfig): 1904, a Strict
@@ -566,6 +707,15 @@ export const ERROR_TEXT: Readonly<Partial<Record<ErrorType, string>>> = {
 	[ErrorType.NA]: "#N/A",
 	[ErrorType.REF]: "#REF!",
 	[ErrorType.SPILL]: "#SPILL!"
+}
+
+// The error an error's text stands for (ERROR_TEXT's and GENERIC_ERRORS'); #VALUE! for any other text.
+export function errorOfText(text: string): CellError {
+	if (GENERIC_ERRORS.has(text)) return new CellError(ErrorType.ERROR, text)
+
+	for (const [type, shown] of Object.entries(ERROR_TEXT)) if (shown === text) return new CellError(type as ErrorType)
+
+	return new CellError(ErrorType.VALUE)
 }
 
 // The plain number of an engine number (dates, percentages and currencies carry their format).

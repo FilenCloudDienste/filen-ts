@@ -78,6 +78,7 @@ async function renderControls(kind: SheetKind): Promise<void> {
 						grid={asKind(grid, kind)}
 						gridRef={createRef<SheetGridHandle>()}
 						canEdit
+						text={false}
 					>
 						{null}
 					</SheetFormulaBar>

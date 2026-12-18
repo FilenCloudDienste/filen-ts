@@ -105,6 +105,8 @@ export {
 	type DesignOp,
 	type EffectTiming,
 	type FileLike,
+	type FooterPlaceholderType,
+	type HeaderFooterSettings,
 	type InkOp,
 	type InkStroke,
 	type InsertedImage,
@@ -191,6 +193,19 @@ export { presentationHref, xmlSafeText } from "./edit/xmlText"
 export { canGroup, canUngroup, groupOp, ungroupOps } from "./edit/commands/group"
 export { oneStep } from "./edit/commands/batch"
 export {
+	MASTER_PLACEHOLDER_KINDS,
+	copyLayoutName,
+	hasFooters,
+	hasTitle,
+	insertPlaceholderOp,
+	layoutPlaceholders,
+	newLayoutName,
+	toggleFootersOps,
+	toggleTitleOp,
+	type MasterPlaceholderKind
+} from "./edit/commands/master"
+export { DATE_FIELD_TYPES, dateFieldFormat, dateFieldPreview, headerFooterOp, shownFooters } from "./edit/commands/headerFooter"
+export {
 	CLIP_ATTRIBUTE,
 	clipHtml,
 	clipIdOf,
@@ -215,17 +230,24 @@ export {
 	DEFAULT_TABLE_STYLE,
 	MAX_INSERT_COLS,
 	MAX_INSERT_ROWS,
+	FREEFORM_TOOLS,
 	SHAPE_GALLERY,
+	galleryLineEnds,
+	galleryPresetOf,
+	insertFreeformOp,
 	insertPictureOp,
 	insertShapeOp,
 	insertTableOp,
 	insertTextBoxOp,
 	nextShapeIdOf,
 	pictureBox,
+	type DrawnPath,
+	type FreeformTool,
 	type GalleryPreset,
 	type InsertDeck,
 	type ShapeGalleryGroup
 } from "./edit/commands/insert"
+export { galleryIcon, type GalleryIcon, type GalleryIconPath } from "./edit/commands/galleryIcons"
 export {
 	TABLE_STYLE_GALLERY,
 	canMerge,
@@ -262,6 +284,7 @@ export {
 	clearFormatting,
 	effectiveParaProps,
 	effectiveRunProps,
+	insertField,
 	mapParaProps,
 	mapRunProps,
 	plainTextBody,

@@ -48,10 +48,11 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import type { PreviewKey } from "@/lib/i18n"
+import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 
 // The dialogs the Insert menu, the Picture group and the context menu ask for (through the input channel):
 // a link, a symbol, a date, a table of contents, a field, bookmarks, note options, a table's size, a picture's
-// alt text. Each runs its command through the host (`execute`) and is done when it closes.
+// alt text, a text box's text. Each runs its command through the host (`execute`) and is done when it closes.
 
 export interface DocxInsertDialogsProps {
 	request: DocxInputRequest
@@ -114,6 +115,24 @@ export function DocxInsertDialogs({ request, editor, snapshot, readOnly, execute
 			return <TableSizeDialog {...props} />
 		case "drawing.altText":
 			return <AltTextDialog {...props} />
+		case "textBox.insert":
+		case "drawing.text":
+			return (
+				<TextBoxDialog
+					{...props}
+					command={request.type}
+					wordArt={request.detail === "wordArt"}
+				/>
+			)
+		case "smartArt.insert":
+			return request.detail === undefined ? null : (
+				<TextBoxDialog
+					{...props}
+					command={request.type}
+					wordArt={false}
+					layout={request.detail}
+				/>
+			)
 		default:
 			return null
 	}
@@ -213,6 +232,97 @@ function AltTextDialog({ snapshot, enabled, run, close }: DialogProps) {
 				close()
 			}}
 		/>
+	)
+}
+
+// ---- text boxes and WordArt -----------------------------------------------------------------------------
+
+// The text of a new text box or WordArt (Insert), or of one inserted since the document opened (Edit Text); a new
+// SmartArt graphic's outline (Insert ▸ SmartArt, `layout` the layout chosen), or of one inserted since (Edit Text).
+// Lines are its paragraphs (a SmartArt graphic's shapes, a leading tab a level down: Tab types one there).
+function TextBoxDialog({
+	snapshot,
+	enabled,
+	run,
+	close,
+	command,
+	wordArt,
+	layout
+}: DialogProps & { command: "textBox.insert" | "drawing.text" | "smartArt.insert"; wordArt: boolean; layout?: string }) {
+	const { t } = useTranslation("preview")
+	const id = useId()
+	const editing = command === "drawing.text"
+	const outline = command === "smartArt.insert" || (editing && snapshot?.context.drawing?.kind === "diagram")
+	const [text, setText] = useState(() => (editing ? (snapshot?.context.drawing?.text ?? "") : ""))
+	const value =
+		command === "smartArt.insert"
+			? { type: command, layout, text }
+			: editing
+				? { type: command, text }
+				: { type: command, text, ...(wordArt ? { wordArt: true } : {}) }
+	const valid = enabled(command) && parseDocxEditorCommand(value) !== undefined
+
+	return (
+		<FormDialog
+			open
+			pending={false}
+			title={t(
+				outline
+					? "previewDocxSmartArtTextTitle"
+					: editing
+						? "previewDocxShapeEditText"
+						: wordArt
+							? "previewDocxInsertWordArt"
+							: "previewDocxInsertTextBox"
+			)}
+			description={t(outline ? "previewDocxSmartArtTextDescription" : "previewDocxTextBoxDescription")}
+			submitLabel={editing ? t("previewDocxApplyAction") : t("previewDocxInsertAction")}
+			cancelLabel={t("previewDocxCancelAction")}
+			canSubmit={valid}
+			onOpenChange={open => {
+				if (!open) {
+					close()
+				}
+			}}
+			onSubmit={event => {
+				submitted(event, () => {
+					if (valid && run(value)) {
+						close()
+					}
+				})
+			}}
+		>
+			<Field>
+				<FieldLabel htmlFor={id}>{t(outline ? "previewDocxSmartArtTextLabel" : "previewDocxTextBoxText")}</FieldLabel>
+				<textarea
+					id={id}
+					value={text}
+					rows={outline ? 6 : 4}
+					maxLength={32_767}
+					className={cn("w-full resize-y px-2.5 py-1.5 text-base leading-5 md:text-sm", FIELD_CONTROL_CLASS)}
+					onChange={event => {
+						setText(event.target.value)
+					}}
+					onKeyDown={event => {
+						if (!outline || event.key !== "Tab" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+							return
+						}
+
+						// A level down: a tab where the caret is (Shift+Tab still leaves the field).
+						event.preventDefault()
+
+						const field = event.currentTarget
+						const start = field.selectionStart
+						const next = `${field.value.slice(0, start)}\t${field.value.slice(field.selectionEnd)}`
+
+						setText(next)
+						requestAnimationFrame(() => {
+							field.setSelectionRange(start + 1, start + 1)
+						})
+					}}
+				/>
+			</Field>
+		</FormDialog>
 	)
 }
 

@@ -7,7 +7,8 @@ import { Ns } from "../../model/namespaces"
 import type { PropsStore } from "../../props/index"
 import { resolveSection } from "../../styles/resolve"
 import { minuteDate, paragraphChange, type ParagraphChange } from "../../review/track"
-import type { DocxThemeColor } from "../commands/formatting"
+import type { DocxShadingFill } from "../commands/formatting"
+import { fillOf } from "../formats"
 import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type DocxCellVAlign, type DocxTableAlign } from "../commands/tables"
 import type { DocxEditContext } from "../context"
 import { markCommand, markerNode } from "../invariants/core"
@@ -587,6 +588,21 @@ function availableWidth(state: EditorState, context: DocxEditContext, part: Stor
 	return Math.max(1, Math.round((text - space * (columns - 1)) / columns))
 }
 
+// What a new table of `cols` equal columns at the selection gets: Table Grid where the document defines it (else
+// borders of its own), and the width each column takes of the space it fills (twips).
+export function newTableLayout(
+	state: EditorState,
+	context: DocxEditContext,
+	part: StoryPart,
+	cols: number
+): { readonly styleId: string | null; readonly props: TableOverrides; readonly column: number } {
+	const gridStyle = context.styles.byName("Table Grid", "table")
+	const min = minColumn(tableCellMargins(part, context, null, gridStyle?.id ?? null))
+	const column = Math.max(min, Math.floor(availableWidth(state, context, part, context.store) / Math.max(1, cols)))
+
+	return { styleId: gridStyle?.id ?? null, props: gridStyle === undefined ? { borders: true, look: true } : { look: true }, column }
+}
+
 // `joined`: the transaction whose undo step it joins (the selection the table replaces, deleted just before).
 export function insertTable(
 	state: EditorState,
@@ -602,10 +618,7 @@ export function insertTable(
 
 	if (stamp === null) return null
 
-	const gridStyle = context.styles.byName("Table Grid", "table")
-	const min = minColumn(tableCellMargins(part, context, null, gridStyle?.id ?? null))
-	const column = Math.max(min, Math.floor(availableWidth(state, context, part, context.store) / cols))
-	const props: TableOverrides = gridStyle === undefined ? { borders: true, look: true } : { look: true }
+	const { styleId, props, column } = newTableLayout(state, context, part, cols)
 	const tableRows: Node[] = []
 
 	for (let r = 0; r < rows; r++) {
@@ -622,7 +635,7 @@ export function insertTable(
 		)
 	}
 
-	const table = nodes.table.create({ styleId: gridStyle?.id ?? null, grid: Array.from({ length: cols }, () => column), props }, tableRows)
+	const table = nodes.table.create({ styleId, grid: Array.from({ length: cols }, () => column), props }, tableRows)
 	const tr = state.tr
 	const $from = state.selection.$from
 	const paragraph = $from.parent
@@ -1660,7 +1673,7 @@ export function shadeCells(
 	context: DocxEditContext,
 	part: StoryPart,
 	at: TableAt,
-	shading: { readonly fill: string | null; readonly theme?: DocxThemeColor; readonly tint?: number; readonly shade?: number }
+	shading: DocxShadingFill
 ): Transaction | null {
 	const theme: ShadingTheme | undefined =
 		shading.fill === null || shading.theme === undefined
@@ -1670,19 +1683,9 @@ export function shadeCells(
 					...(shading.tint === undefined ? {} : { tint: shading.tint }),
 					...(shading.shade === undefined ? {} : { shade: shading.shade })
 				}
-	const fill =
-		shading.fill === null
-			? null
-			: theme === undefined
-				? shading.fill
-				: (context.resolver.color({
-						val: shading.fill,
-						themeColor: theme.theme,
-						...(theme.tint === undefined ? {} : { themeTint: theme.tint }),
-						...(theme.shade === undefined ? {} : { themeShade: theme.shade })
-					}) ?? shading.fill)
+	const fill = fillOf(context, shading)?.val ?? null
 
-	return patchCells(state, context, part, at, { shading: fill === null ? null : fill.toUpperCase(), shadingTheme: theme })
+	return patchCells(state, context, part, at, { shading: fill, shadingTheme: theme })
 }
 
 export function alignCells(

@@ -150,4 +150,86 @@ describe("the Word document's File menu", () => {
 		expect(exports.calls).toEqual([])
 		error.mockRestore()
 	})
+
+	it("checks a password-encrypted OpenDocument file's password as one and protects the editor's PDF with it", async () => {
+		exports.calls.length = 0
+		exports.unlocks.length = 0
+		const checks: string[] = []
+
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness
+					exportTarget={{
+						fileName: "Letter.odt",
+						source: () => ({
+							kind: "editor",
+							live: () => Promise.reject(new Error("not laid out in this test")),
+							markup: false
+						}),
+						encryptedFile: new Uint8Array([0x50, 0x4b]),
+						checkPassword: password => {
+							checks.push(password)
+
+							return Promise.resolve(password.startsWith("right") ? "accepted" : "wrong")
+						}
+					}}
+				/>
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: "not it" } })
+		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
+
+		expect(await screen.findByText("That is not the document's password")).toBeTruthy()
+		expect(exports.calls).toEqual([])
+
+		fireEvent.change(screen.getByLabelText("Document password"), { target: { value: "right" } })
+		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog")).toBeNull()
+		})
+		expect(checks).toEqual(["not it", "right"])
+		expect(exports.unlocks).toEqual([])
+		expect(exports.calls).toEqual([{ kind: "editor", name: "Letter.odt", password: "right" }])
+	})
+
+	it("exports the package a viewer shows a password-encrypted OpenDocument file from once its password checks", async () => {
+		exports.calls.length = 0
+		exports.unlocks.length = 0
+
+		render(
+			<PreviewDownloadableProvider
+				downloadable
+				onDownload={() => undefined}
+			>
+				<Harness
+					exportTarget={{
+						fileName: "Letter.odt",
+						source: () => ({ kind: "held", take: () => Promise.resolve(new Uint8Array([1])) }),
+						encryptedFile: new Uint8Array([0x50, 0x4b]),
+						checkPassword: password => Promise.resolve(password === "right" ? "accepted" : "wrong")
+					}}
+				/>
+			</PreviewDownloadableProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "PDF document (.pdf)" }))
+		fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: "right" } })
+		fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog")).toBeNull()
+		})
+		expect(exports.unlocks).toEqual([])
+		expect(exports.calls).toEqual([{ kind: "held", name: "Letter.odt", password: "right" }])
+	})
 })

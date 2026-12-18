@@ -24,6 +24,8 @@ import {
 } from "../edit/index"
 import { writesUnholdableText } from "../edit/commands/base"
 import { commandAllowed } from "../edit/protection"
+import { docStyleChanges } from "../edit/styleChanges"
+import type { DocxStyles } from "../styles/styles"
 import { hostStories } from "../forms/sessions"
 import type { FieldCodes } from "../layout/fields"
 import {
@@ -38,6 +40,7 @@ import {
 import { Item, RevisionView, type Story, type StoryPart } from "../model/index"
 import { flushComposition } from "../review/track"
 import { bindAddedDrawings } from "../objects/edit"
+import { selectedDrawingPositions, toggledDrawing } from "../objects/group"
 import type { StoryTemplate } from "../stories/clone"
 import { DocumentEdits, foldTransactions, StoryEdits, type PendingChange, type StoryChange, type TopEntry } from "./edits"
 import { PagedGeometry, type Affinity, type CaretBox, type HitResult, type PageRect } from "./geometry"
@@ -193,6 +196,8 @@ export class PagedEditor {
 	// One undo order across the stories edited.
 	private readonly history = new DocumentHistory<EditedStory>()
 	private painterValue: DocxFormatPainter | undefined = undefined
+	// The styles the sessions' formatting was last resolved with (undefined: the file's).
+	private definedStyles: DocxStyles | undefined = undefined
 	// Paged layout is suspended (another surface shows the document): edits are kept up with but laid out
 	// only on resume, from the first page they changed.
 	private suspendedValue = false
@@ -1513,12 +1518,26 @@ export class PagedEditor {
 		if (first !== undefined) this.pendingPage = Math.min(this.pendingPage ?? first, first)
 	}
 
-	// Lists and styles commands added are laid out as the save will define them.
+	// Lists and styles commands added, and style definitions edits created or changed, are laid out as the save
+	// will define them; the sessions' formatting follows.
 	private syncDefinitions(): void {
-		const context = this.body.session.context
-		const planned = this.edits.plan(context.newLists, context.newStyles)
+		const body = this.body.session
+		const context = body.context
+		const planned = this.edits.plan(context.newLists, context.newStyles, docStyleChanges(body.state.doc))
 
-		if (planned !== undefined) this.layout.redefine(planned.styles, planned.numbering)
+		if (planned === undefined) return
+
+		this.layout.redefine(planned.styles, planned.numbering, planned.restyled)
+
+		// Only lists added: the formatting the sessions resolved holds.
+		if (!planned.restyled && planned.styles === (this.definedStyles ?? context.styles)) return
+
+		this.definedStyles = planned.styles
+
+		for (const story of this.stories.values()) story.session.redefined()
+
+		// What a styles list shows changed (docxStyleList).
+		this.changedState()
 	}
 
 	// A header or footer changed: every page showing it gets it laid out again (those in view now, the others
@@ -1751,6 +1770,9 @@ export class PagedEditor {
 
 		if (selection.empty) return []
 
+		// Several drawings: each its own range (their frames show them), not the text between them.
+		if (selection.ranges.length > 1) return selection.ranges.flatMap(range => this.geometry.rects(range.$from.pos, range.$to.pos, page))
+
 		return this.geometry.rects(selection.from, selection.to, page)
 	}
 
@@ -1785,6 +1807,10 @@ export class PagedEditor {
 
 			if (node !== null) return this.apply(state.tr.setSelection(NodeSelection.create(doc, hit.pos)), hit.affinity, undefined)
 		}
+
+		// A drawing added to the drawings selected, or taken out of them (shift and a press, as in Word).
+		if (hit.atom && extend && doc.nodeAt(hit.pos)?.type === docxSchema.nodes.drawing && selectedDrawingPositions(state).length > 0)
+			return this.apply(state.tr.setSelection(toggledDrawing(state, hit.pos)), hit.affinity, undefined)
 
 		const anchor = extend ? state.selection.anchor : hit.pos
 

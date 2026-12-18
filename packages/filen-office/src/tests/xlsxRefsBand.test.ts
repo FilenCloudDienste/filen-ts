@@ -111,7 +111,7 @@ describe("what refuses, cells shifted in a band", () => {
 		expect(await refused(fixture, right("delete", 2, 2, 2))).toEqual({ reason: "arrayFormula", detail: "array formula" })
 	})
 
-	it("locks a pivot table and its source", async () => {
+	it("moves a pivot table and its source across the band, refusing to move part of either", async () => {
 		const fixture: Fixture = {
 			sheets: [{ name: "Data", body: "<sheetData/>", rels: relationship("rId1", "pivotTable", "../pivotTables/pivotTable1.xml") }],
 			parts: {
@@ -132,6 +132,43 @@ describe("what refuses, cells shifted in a band", () => {
 		// Beside both, or below them: allowed.
 		await edited(fixture, down("insert", 0, 5, 6))
 		await edited(fixture, down("insert", 12, 2, 2))
+
+		const table = await edited(fixture, down("insert", 0, 1, 2), ["pivotTables"])
+
+		expect(table.files["xl/pivotTables/pivotTable1.xml"]).toContain('<location ref="B4:C10"')
+
+		const moved = await edited(fixture, down("insert", 0, 7, 8), ["pivotSources"])
+
+		expect(moved.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="H2:I6" sheet="Data"/>')
+
+		const grown = await edited(fixture, down("insert", 2, 7, 8), ["pivotSources"])
+
+		expect(grown.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="H1:I6" sheet="Data"/>')
+
+		// Every cell of it deleted: it goes.
+		const gone = await edited(fixture, down("delete", 0, 1, 2, 10), ["pivotTables"])
+
+		expect(gone.files["xl/pivotTables/pivotTable1.xml"]).toBeUndefined()
+	})
+
+	it("moves a pivot table's report filters with it where they reach past its body", async () => {
+		// Two groups of filters (colPageCount 2): B3:C3 and E3:F3 over a body one column wide (B5:B9).
+		const fixture: Fixture = {
+			sheets: [{ name: "Data", body: "<sheetData/>", rels: relationship("rId1", "pivotTable", "../pivotTables/pivotTable1.xml") }],
+			parts: {
+				"xl/pivotTables/pivotTable1.xml": {
+					text: `${DECLARATION}<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P1" cacheId="1" dataCaption="Values"><location ref="B5:B9" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="2"/></pivotTableDefinition>`,
+					type: TYPES.pivotTable
+				}
+			}
+		}
+
+		expect(await refused(fixture, down("insert", 0, 1, 2))).toEqual({ reason: "pivot", detail: "pivotTables" })
+		expect(await refused(fixture, down("delete", 0, 0, 3, 9))).toEqual({ reason: "pivot", detail: "pivotTables" })
+
+		const moved = await edited(fixture, down("insert", 0, 1, 5), ["pivotTables"])
+
+		expect(moved.files["xl/pivotTables/pivotTable1.xml"]).toContain('<location ref="B6:B10"')
 	})
 })
 

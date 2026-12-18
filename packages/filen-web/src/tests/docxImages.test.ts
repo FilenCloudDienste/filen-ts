@@ -376,12 +376,21 @@ describe("useDocxImageInsert", () => {
 			canRedo: false,
 			selection: { empty: true, from: 1, to: 1, locked: null, paragraphs: 1 },
 			formats: { bold: "off", italic: "off", underline: "off", strike: "off" },
-			paragraph: { style: "normal", styleName: null, align: "start", list: "none", level: null },
+			paragraph: {
+				style: "normal",
+				styleName: null,
+				styleId: null,
+				characterStyleId: null,
+				align: "start",
+				list: "none",
+				level: null
+			},
 			values: NO_VALUES,
 			context: {
 				story: { kind: "body", index: 0 },
 				table: null,
 				drawing: null,
+				drawings: null,
 				control: null,
 				field: null,
 				link: null,

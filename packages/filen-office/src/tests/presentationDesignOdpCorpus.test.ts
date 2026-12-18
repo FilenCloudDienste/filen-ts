@@ -47,23 +47,17 @@ const MODES = ["none", "ensureFit", "maximize"] as const
 
 // The changes refused when sent, by deck and mode:
 //   - lo__tdf163343 has no styles.xml, where ODF keeps the page size (ODF 1.3 Part 2 §3.1): every mode is refused.
-//   - The others hold shapes the open-time proof locked (each would read back differently when written), which a change
-//     that moves the content cannot move: routed connectors (lo__tdf151492, lo__tdf66228, odftk__Presentation2__2) and
-//     turned, mirrored shapes (lo__rotate_flip). Don't scale moves nothing and saves.
+//   - lo__rotate_flip holds turned, mirrored shapes the open-time proof locked (each would read back differently when
+//     written), which a change that moves the content cannot move. Don't scale moves nothing and saves.
+// Routed connectors are written moved with their route drawn anew.
 // govuk__Shaping_the_Qualifications_Landscape's locked groups of pictures follow: their boxes are written by attributes,
 // their text by scaled copies of its automatic styles.
 const REFUSED: Readonly<Record<string, string>> = {
 	"lo__rotate_flip.odp ensureFit": "locked",
 	"lo__rotate_flip.odp maximize": "locked",
-	"lo__tdf151492.odp ensureFit": "locked",
-	"lo__tdf151492.odp maximize": "locked",
 	"lo__tdf163343.odp none": "unsupported",
 	"lo__tdf163343.odp ensureFit": "unsupported",
-	"lo__tdf163343.odp maximize": "unsupported",
-	"lo__tdf66228.odp ensureFit": "locked",
-	"lo__tdf66228.odp maximize": "locked",
-	"odftk__Presentation2__2.odp ensureFit": "locked",
-	"odftk__Presentation2__2.odp maximize": "locked"
+	"lo__tdf163343.odp maximize": "unsupported"
 }
 
 function boxes(deck: Deck): number {

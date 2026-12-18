@@ -35,6 +35,8 @@ export class XlsxSheet implements XlsxSheetModel {
 	view: XlsxSheetView
 	protection: XlsxSheetProtection | null
 	tabColor: XlsxColor | null
+	summaryAbove?: boolean
+	summaryLeft?: boolean
 	// The root element: where its start tag begins and ends, and where its end tag ends.
 	readonly rootStart: number
 	readonly rootOpenEnd: number
@@ -393,6 +395,13 @@ async function interpretSections(sheet: XlsxSheet, clock: SliceClock | undefined
 				const tabColor = childByLocal(document, document.documentElement(), "tabColor")
 
 				if (tabColor >= 0) sheet.tabColor = readColor(document, tabColor)
+
+				const outline = childByLocal(document, document.documentElement(), "outlinePr")
+
+				if (outline >= 0) {
+					if (!booleanAttribute(document, outline, "summaryBelow", true)) sheet.summaryAbove = true
+					if (!booleanAttribute(document, outline, "summaryRight", true)) sheet.summaryLeft = true
+				}
 
 				break
 			}

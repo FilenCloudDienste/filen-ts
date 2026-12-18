@@ -1,5 +1,6 @@
 import type { Node } from "prosemirror-model"
-import { drawingState, selectedDrawing } from "../../objects/edit"
+import { drawingState, selectedDrawing, type DrawingKind } from "../../objects/edit"
+import { DrawingsSelection } from "../../objects/group"
 import type { DocxCrop, DocxWrapMode } from "../commands/drawings"
 import type { DocxEditorSession } from "../session"
 import type { SnapshotInput } from "./index"
@@ -8,7 +9,7 @@ import type { SnapshotInput } from "./index"
 // commands changed). The same object while the selected drawing node is the same.
 
 export interface DocxDrawingContext {
-	readonly kind: "picture" | "shape" | "chart" | "group" | "textbox" | "object"
+	readonly kind: DrawingKind
 	readonly anchored: boolean
 	readonly wrap: DocxWrapMode
 	// EMUs.
@@ -32,6 +33,17 @@ export interface DocxDrawingContext {
 	readonly rotatable: boolean
 	readonly placeable: boolean
 	readonly croppable: boolean
+	// drawing.fill; drawing.outline; drawing.order (a floating drawing).
+	readonly fillable: boolean
+	readonly outlinable: boolean
+	readonly orderable: boolean
+	// The fill and outline commands set ("none" or RRGGBB; null: as the file has them) and the outline's width (EMUs).
+	readonly fill: string | null
+	readonly line: string | null
+	readonly lineWidth: number | null
+	// The text of a text box this editor inserted, or the outline of a SmartArt graphic it inserted (drawing.text);
+	// null for any other drawing.
+	readonly text: string | null
 	// Resizing keeps the proportions unless asked otherwise (Word's lock for pictures).
 	readonly lockAspect: boolean
 	// The drawing's position in the story's document.
@@ -73,11 +85,38 @@ export function drawingOf(input: SnapshotInput): DocxDrawingContext | null {
 		rotatable: writable && state.rotatable,
 		placeable: writable && state.placeable,
 		croppable: writable && state.croppable,
+		fillable: writable && state.fillable,
+		outlinable: writable && state.outlinable,
+		orderable: writable && state.placeable && state.wrap !== "inline",
+		fill: state.fill ?? null,
+		line: state.line ?? null,
+		lineWidth: state.lineWidth ?? null,
+		text: state.text ?? null,
 		lockAspect: state.lockAspect,
 		pos: found.pos
 	})
 
 	previous.set(input.session, { node: found.node, pos: found.pos, readOnly: input.readOnly, value })
+
+	return value
+}
+
+// The drawings a selection of several is (their positions, in document order); null for any other selection.
+const previousSet = new WeakMap<DocxEditorSession, readonly number[]>()
+
+export function drawingsOf(input: SnapshotInput): readonly number[] | null {
+	const selection = input.state.selection
+
+	if (!(selection instanceof DrawingsSelection)) return null
+
+	const cached = previousSet.get(input.session)
+
+	if (cached !== undefined && cached.length === selection.positions.length && cached.every((pos, k) => pos === selection.positions[k]))
+		return cached
+
+	const value = Object.freeze([...selection.positions])
+
+	previousSet.set(input.session, value)
 
 	return value
 }

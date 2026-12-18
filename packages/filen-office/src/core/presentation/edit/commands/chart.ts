@@ -1,5 +1,6 @@
 import type { ChartEditType, SheetChartEdit } from "../../../xlsx/charts/edit"
 import type { ChartGrouping, ChartInfo, ChartLabels, ChartLegendPosition } from "../../../xlsx/charts/model"
+import { XLSX_CONTENT_TYPE } from "../../../xlsx/charts/rows"
 import type { ShapeNode, ShapeRef, SlideRef, Xfrm } from "../../model"
 import type { DeckOp } from "../ops"
 import type { InsertDeck } from "./insert"
@@ -84,7 +85,7 @@ export function chartWorkbookOp(target: ShapeRef, workbook: Uint8Array): DeckOp 
 		kind: "setWorkbook",
 		target,
 		workbook,
-		contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+		contentType: XLSX_CONTENT_TYPE
 	}
 }
 

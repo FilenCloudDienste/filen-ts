@@ -3,3 +3,5 @@ export * from "./read/index"
 export * from "./write/index"
 export * from "./verify/index"
 export * from "./refs/index"
+// Excel 97–2003 (BIFF8) workbooks read into an .xlsx.
+export { XlsReadError, xlsToXlsx, type XlsConversion, type XlsReadErrorCode, type XlsToXlsxOptions } from "../xls/index"

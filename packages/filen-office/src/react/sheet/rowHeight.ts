@@ -30,7 +30,8 @@ export function wrappedCellHeight(
 	for (let k = 0; raw !== null && runs !== null && k + 1 < raw.length; k += 2)
 		runs.push({ start: raw[k] ?? 0, style: model.style(raw[k + 1] ?? 0) })
 
-	const indent = (style.indent ?? 0) > 0 ? (style.indent ?? 0) * measurer.width(textFont(style, base, fallback, 1).css, "   ") : 0
+	const indent =
+		(style.indent ?? 0) > 0 ? (style.indent ?? 0) * measurer.width(textFont(style, base, fallback, 1, measurer.faces).css, "   ") : 0
 	const width = Math.max(1, colWidth - 2 * TEXT_PADDING - 1 - indent)
 	const lines = layoutText(measurer, entryText(tile, entry), runs, style, { wrap: true, width, base, fallback, scale: 1 })
 

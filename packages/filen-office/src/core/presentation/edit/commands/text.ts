@@ -501,6 +501,28 @@ export const insertLineBreak: TextCommand = (state, dispatch) => {
 	return true
 }
 
+// Insert ▸ Slide Number or Date & Time in an open body: a field (a:fld: "slidenum", "datetime1"…) in place of the
+// selection, with the caret's run properties; `text` is what it shows until the layout reads it again. `lang`: the
+// field run's language (a:rPr@lang), which picks how a date format reads.
+export function insertField(type: string, id: string, text: string, lang?: string): TextCommand {
+	return (state, dispatch) => {
+		if (dispatch !== undefined) {
+			const caret = caretRunProps(state)
+			const rPr = lang === undefined ? caret : { ...caret, lang }
+			const marks = state.storedMarks ?? state.selection.$from.marks()
+
+			dispatch(
+				state.tr
+					.replaceSelectionWith(presentationTextSchema.nodes.field.create({ type, id, text, rPr }), false)
+					.setStoredMarks(marks.length === 0 ? null : marks)
+					.scrollIntoView()
+			)
+		}
+
+		return true
+	}
+}
+
 // Tab: a level down at a paragraph's start or over several paragraphs (PowerPoint), else a tab character.
 export function tabKey(direction: 1 | -1, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
 	return (state, dispatch) => {

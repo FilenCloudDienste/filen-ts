@@ -957,13 +957,13 @@ export const applySmartArt: ApplyFamily<SmartArtOp> = {
 }
 
 // The parts a step's diagram ops read (a batch's members each), for the engine's prepare: a duplicate reads every part
-// its slide's diagrams name (holdDiagramCopies).
+// its slide's (or layout's) diagrams name (holdDiagramCopies).
 export function diagramPartsOf(deck: Deck, op: DeckOp): string[] {
 	if (op.family === "batch") return [...new Set(op.ops.flatMap(each => diagramPartsOf(deck, each)))]
-	if (op.family === "slide" && op.kind === "duplicate") {
+	if (op.family === "slide" && (op.kind === "duplicate" || op.kind === "duplicateLayout")) {
 		const out: string[] = []
 
-		for (const frame of diagramFrames(deck.nodes.get(op.slide)?.shapes ?? []))
+		for (const frame of diagramFrames(deck.nodes.get(op.kind === "duplicate" ? op.slide : op.layout)?.shapes ?? []))
 			for (const role of DIAGRAM_PARTS) {
 				const part = frame[role]
 
@@ -979,10 +979,10 @@ export function diagramPartsOf(deck: Deck, op: DeckOp): string[] {
 // The package data parts whose relationships a step's setPicture ops read (the engine's prepare loads them).
 export function diagramPicturePartsOf(deck: Deck, op: DeckOp): string[] {
 	if (op.family === "batch") return [...new Set(op.ops.flatMap(each => diagramPicturePartsOf(deck, each)))]
-	if (op.family === "slide" && op.kind === "duplicate") {
+	if (op.family === "slide" && (op.kind === "duplicate" || op.kind === "duplicateLayout")) {
 		const out: string[] = []
 
-		for (const frame of diagramFrames(deck.nodes.get(op.slide)?.shapes ?? [])) {
+		for (const frame of diagramFrames(deck.nodes.get(op.kind === "duplicate" ? op.slide : op.layout)?.shapes ?? [])) {
 			const owner = isRawPart(frame.data) ? diagramRelationshipOwner(deck, frame.data) : frame.data
 
 			if (owner !== undefined) out.push(owner)

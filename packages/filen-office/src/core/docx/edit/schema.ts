@@ -9,6 +9,7 @@ import {
 	type NodeSpec,
 	type NodeType
 } from "prosemirror-model"
+import type { ParagraphBordersProps, ParagraphProps, ShadingProps, TabStop } from "../props/index"
 
 // The editing schema of one DOCX story. Nodes built from the file carry `src`, the model item they came
 // from in the story's part (-1 for content the editor created); a writer re-emits a block whose node is
@@ -109,6 +110,49 @@ export interface SpacingAttrs {
 	readonly lineRule?: "auto" | "exact" | "atLeast"
 }
 
+// The on/off paragraph properties commands set (w:keepNext, w:keepLines, w:pageBreakBefore, w:widowControl,
+// w:contextualSpacing), attributes under their ParagraphProps names: true or false as written, null when the
+// paragraph does not set it.
+export const PARAGRAPH_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
+
+export type ParagraphFlag = (typeof PARAGRAPH_FLAGS)[number]
+
+// The direct paragraph properties a command changes (the attributes w:pPrChange records), null where the
+// paragraph does not set them; `outlineLevel` is w:outlineLvl (0–8, 9 for body text).
+export interface ParagraphAttrs extends Readonly<Record<ParagraphFlag, boolean | null>> {
+	readonly styleId: string | null
+	readonly numId: number | null
+	readonly ilvl: number | null
+	readonly align: string | null
+	readonly indent: IndentAttrs | null
+	readonly spacing: SpacingAttrs | null
+	readonly borders: ParagraphBordersProps | null
+	readonly tabs: readonly TabStop[] | null
+	readonly outlineLevel: number | null
+	readonly shading: ShadingProps | null
+}
+
+// The attributes standing for a w:pPr's properties (its own objects, so a paragraph still says what it says).
+export function paragraphAttrsOf(props: ParagraphProps): ParagraphAttrs {
+	return {
+		styleId: props.styleId ?? null,
+		numId: props.numbering?.numId ?? null,
+		ilvl: props.numbering?.ilvl ?? null,
+		align: props.alignment ?? null,
+		indent: props.indent ?? null,
+		spacing: props.spacing ?? null,
+		borders: props.borders ?? null,
+		tabs: props.tabs ?? null,
+		keepNext: props.keepNext ?? null,
+		keepLines: props.keepLines ?? null,
+		pageBreakBefore: props.pageBreakBefore ?? null,
+		widowControl: props.widowControl ?? null,
+		contextualSpacing: props.contextualSpacing ?? null,
+		outlineLevel: props.outlineLevel ?? null,
+		shading: props.shading ?? null
+	}
+}
+
 export interface ColorAttrs {
 	readonly value: string | null
 	readonly themeColor: string | null
@@ -133,11 +177,12 @@ const nodes = {
 	// properties item; `end` the markers after the last block. Changed only through DocAttrStep by feature
 	// commands (so they undo with the story): `comments`, overrides of the document's comments by id
 	// (resolved, parent, author...; null: none), and `sectionChanges`, edits to the final section's
-	// properties (null: none).
+	// properties (null: none), and on the body `styleChanges`, the style definitions created or changed
+	// (edit/styleChanges.ts; null: none).
 	doc: {
 		content: "block+",
 		marks: BLOCK_MARKS,
-		attrs: { story: { default: -1 }, sectPr: src, end, comments: nil, sectionChanges: nil }
+		attrs: { story: { default: -1 }, sectPr: src, end, comments: nil, sectionChanges: nil, styleChanges: nil }
 	},
 	// w:p. Direct paragraph properties that commands edit are attributes; everything else in w:pPr stays in
 	// the source bytes. `sectPr` is the item of the paragraph whose w:pPr holds the section break this
@@ -158,8 +203,16 @@ const nodes = {
 			indent: nil,
 			spacing: nil,
 			borders: nil,
-			// Tab stops a command set (TabStop[]: a table of contents' right tab); null: as the source has them.
+			// w:tabs as TabStop[] (w:val "clear" entries take away a style's stops); null: none.
 			tabs: nil,
+			keepNext: nil,
+			keepLines: nil,
+			pageBreakBefore: nil,
+			widowControl: nil,
+			contextualSpacing: nil,
+			outlineLevel: nil,
+			// w:shd as ShadingProps; null: none.
+			shading: nil,
 			sectPr: src,
 			revision: { default: 0 }
 		}
@@ -473,6 +526,35 @@ export interface DrawingOverrides {
 	readonly docPr?: number
 	// A new SVG picture's PNG (media handle), what Word shows where it cannot draw SVG.
 	readonly fallback?: number
+	// A new shape's geometry (ST_ShapeType); a new line's arrowheads at its end, or at both ends.
+	readonly shape?: string
+	readonly arrows?: "end" | "both"
+	// A new text box's text (paragraphs split at line feeds), and whether it is WordArt.
+	readonly text?: string
+	readonly wordArt?: boolean
+	// A shape's fill and outline ("none" or RRGGBB) and outline width (EMUs).
+	readonly fill?: string
+	readonly line?: string
+	readonly lineWidth?: number
+	// A floating drawing's z order (wp:anchor relativeHeight).
+	readonly z?: number
+	// A new chart's part (c:chartSpace) and the workbook it names (an .xlsx), as media handles.
+	readonly chart?: number
+	readonly workbook?: number
+	// A new SmartArt graphic's gallery layout (its outline is `text`) and its parts (data, layout, quick style,
+	// colours and the drawing laid out for its size), as media handles.
+	readonly diagram?: string
+	readonly diagramData?: number
+	readonly diagramLayout?: number
+	readonly diagramStyle?: number
+	readonly diagramColors?: number
+	readonly diagramDrawing?: number
+	// A group this editor made: its members (drawing nodes, in paint order, each placed by posX / posY in the group's
+	// own space, chCx × chCy EMUs, which its extent cx × cy scales), and the story part its source members are of.
+	readonly group?: readonly Node[]
+	readonly chCx?: number
+	readonly chCy?: number
+	readonly part?: number
 }
 
 // The marks inline content may carry (for a check that every mark is either inline or a block's).

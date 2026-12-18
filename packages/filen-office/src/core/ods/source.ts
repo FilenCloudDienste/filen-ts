@@ -16,7 +16,8 @@ import type { OdsIssue } from "./issues"
 import type { OdsUnheld } from "./unheld"
 import type { OdsSettings } from "./settings"
 import type { OdsCellStyles } from "./styles/cell"
-import type { OdsChartSource } from "./charts/read"
+import type { OdsChartSource, OdsDrawingSource } from "./charts/read"
+import type { LinkedPart } from "../opc/package"
 
 // What a source row element gives its rows, as the writer reads it from the tag again.
 export interface OdsSourceRowProps {
@@ -126,6 +127,16 @@ export interface OdsSource {
 	readonly parts: ReadonlyMap<string, Uint8Array>
 	// Which ODF object each chart part came from.
 	readonly charts: readonly OdsChartSource[]
+	// The pictures and shapes the drawings show, the media parts of the pictures (read from the package), and each
+	// table's table:shapes as written and the highest draw:z-index of its objects, by source table index.
+	readonly drawings: {
+		readonly objects: readonly OdsDrawingSource[]
+		readonly media: ReadonlyMap<string, LinkedPart>
+		readonly shapes: ReadonlyMap<number, Uint8Array>
+		readonly z: ReadonlyMap<number, number>
+		// Source table indexes holding an object the drawing leaves out, which a copy of the sheet would not have.
+		readonly undrawn: ReadonlySet<number>
+	}
 	readonly definedNames: readonly XlsxDefinedName[]
 	readonly protection: XlsxWorkbookProtection | null
 	readonly activeTab: number

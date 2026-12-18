@@ -4,7 +4,7 @@ import "@/tests/support/officeKeys"
 import { useRef } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { slideRef, type DeckOp, type ShapeClip } from "@filen/office/core/presentation"
+import { slideRef, type DeckOp, type ShapeClip, type SlideRef } from "@filen/office/core/presentation"
 import type { ClipRequest, ClipResult, CommandResult, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection, type ShapeSelection } from "@filen/office/react/presentation"
 import { i18n } from "@/lib/i18n"
@@ -23,10 +23,11 @@ import { clipboardPayload, forgetClips, heldClip } from "@/features/presentation
 
 const EMU = 9525
 const SLIDE = slideRef(1)
+const LAYOUT = slideRef(900)
 
-function slideRender(): SlideRender {
+function slideRender(ref: SlideRef = SLIDE): SlideRender {
 	const layer = (id: number, x: number) => ({
-		shape: { slide: SLIDE, id },
+		shape: { slide: ref, id },
 		role: "shape",
 		drawing: { width: 100, height: 100 },
 		matrix: [1, 0, 0, 1, x, 100],
@@ -34,7 +35,7 @@ function slideRender(): SlideRender {
 	})
 
 	return {
-		ref: SLIDE,
+		ref,
 		index: 0,
 		revision: 1,
 		hidden: false,
@@ -60,13 +61,16 @@ interface Harness {
 	readonly commands: DeckOp[]
 	readonly clips: ClipRequest[]
 	readonly commandsApi: { current: PresentationClipboardCommands | undefined }
+	readonly run: ReturnType<typeof vi.fn>
 }
 
-function mount(): Harness {
+// `master`: the Slide Master view is open on a layout (the canvas shows it; the slide list's selection stays set).
+function mount({ master = false }: { master?: boolean } = {}): Harness {
 	const selection = createShapeSelection()
 	const commands: DeckOp[] = []
 	const clips: ClipRequest[] = []
 	const commandsApi: Harness["commandsApi"] = { current: undefined }
+	const run = vi.fn(() => Promise.resolve(true))
 	const session = {
 		clip: (request: ClipRequest) => {
 			clips.push(request)
@@ -84,7 +88,10 @@ function mount(): Harness {
 		document: {
 			session,
 			info: { format: "pptx", size: { cx: 960 * EMU, cy: 540 * EMU }, editable: true },
-			renders: new Map([[SLIDE, slideRender()]]),
+			renders: new Map([
+				[SLIDE, slideRender()],
+				[LAYOUT, slideRender(LAYOUT)]
+			]),
 			slides: [
 				{ ref: SLIDE, hidden: false },
 				{ ref: slideRef(2), hidden: false }
@@ -95,7 +102,7 @@ function mount(): Harness {
 
 			return Promise.resolve({ ok: true, revision: 1, dirty: true } as CommandResult)
 		},
-		run: vi.fn(() => Promise.resolve(true))
+		run
 	} as unknown as PresentationEditor
 
 	function Editor() {
@@ -103,6 +110,8 @@ function mount(): Harness {
 
 		commandsApi.current = usePresentationClipboard({
 			editor,
+			canvas: master ? LAYOUT : SLIDE,
+			masterView: master,
 			selection,
 			slideEditor: undefined,
 			rootRef,
@@ -112,6 +121,11 @@ function mount(): Harness {
 
 		return (
 			<div ref={rootRef}>
+				<div
+					className="fo-slide-rail"
+					data-testid="rail"
+					tabIndex={0}
+				/>
 				<div
 					data-fo-shape-edit=""
 					data-testid="layer"
@@ -128,11 +142,11 @@ function mount(): Harness {
 		)
 	}
 
-	selection.show(SLIDE)
+	selection.show(master ? LAYOUT : SLIDE)
 	selection.set([2])
 	render(<Editor />)
 
-	return { selection, commands, clips, commandsApi }
+	return { selection, commands, clips, commandsApi, run }
 }
 
 function clipboardEvent(type: "copy" | "cut" | "paste", data: { html?: string; text?: string } = {}): Event {
@@ -212,6 +226,53 @@ describe("the presentation clipboard's keys", () => {
 
 		expect(clipboardEvent("copy").defaultPrevented).toBe(false)
 		expect(h.clips).toEqual([])
+	})
+})
+
+describe("the clipboard in the Slide Master view", () => {
+	it("never cuts, copies or pastes slides: the rail lists layouts, the slide list's selection is hidden", async () => {
+		const h = mount({ master: true })
+
+		act(() => {
+			h.selection.clear()
+		})
+		expect(h.commandsApi.current?.scope()).toBeUndefined()
+
+		screen.getByTestId("rail").focus()
+		expect(clipboardEvent("cut").defaultPrevented).toBe(false)
+		screen.getByTestId("layer").focus()
+		expect(clipboardEvent("copy").defaultPrevented).toBe(false)
+		act(() => {
+			h.commandsApi.current?.copy(true)
+		})
+		await Promise.resolve()
+		expect(h.clips).toEqual([])
+		expect(h.run).not.toHaveBeenCalled()
+	})
+
+	it("copies the layout's selected objects and pastes them onto the layout", async () => {
+		const h = mount({ master: true })
+
+		expect(h.commandsApi.current?.scope()).toBe("shapes")
+
+		screen.getByTestId("rail").focus()
+		expect(clipboardEvent("copy").defaultPrevented).toBe(true)
+		await waitFor(() => {
+			expect(heldClip()?.clip).toBe(CLIP)
+		})
+		expect(h.clips).toEqual([{ kind: "shapes", slide: LAYOUT, shapes: [2] }])
+
+		const held = heldClip()
+
+		if (held === undefined) throw new Error("no clip")
+
+		screen.getByTestId("layer").focus()
+		expect(clipboardEvent("paste", clipboardPayload(held)).defaultPrevented).toBe(true)
+		await waitFor(() => {
+			expect(h.commands).toHaveLength(1)
+		})
+		expect(h.commands[0]).toMatchObject({ family: "shape", kind: "paste", slide: LAYOUT })
+		expect(h.run).not.toHaveBeenCalled()
 	})
 })
 

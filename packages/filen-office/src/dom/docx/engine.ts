@@ -52,6 +52,7 @@ import {
 import { OpcError, SliceClock, ZipError, type ByteSource, type ContentTypes, type OpcPackage, type Slicing } from "../../core/opc/index"
 import { LINE_FLOATS, LINE_INTS, LineInt, SMALL_CAPS_SCALE, type HyphenationLibrary, type TextMeasurer } from "../../core/text/index"
 import { XmlError, type XmlDocument } from "../../core/xml/index"
+import { odfEncryptionReadable } from "../../core/odf/encryption"
 import type { OdtDocxOpenResult, OdtTranslateOptions } from "../../core/odt/index"
 import { collectAnnotations } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
@@ -138,15 +139,21 @@ const COLOR = /^[0-9A-Fa-f]{6}$/
 const NO_LINKS: readonly LinkRange[] = []
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "image/svg+xml"])
 
-// An ODF text document as the word-processing package it translates to. Encrypted ODF (Part 2 §4.8: Blowfish or
-// AES with a PBKDF2 key) is refused, typed; other failures read as the docx reasons nearest them.
+// An ODF text document as the word-processing package it translates to. Encrypted ODF (Part 2 §4.8) is refused,
+// typed, `readable` when a password opens it (as a held document, never here); other failures read as the docx
+// reasons nearest them.
 async function openOdt(
 	source: ByteSource,
 	slicing: Slicing,
 	services: DocxEngineServices
 ): Promise<
 	| { readonly ok: true; readonly package: DocxPackage; readonly gate: readonly DocxGateReason[] }
-	| { readonly ok: false; readonly reason: DocxOpenFailure | "malformed" | "failed"; readonly message: string }
+	| {
+			readonly ok: false
+			readonly reason: DocxOpenFailure | "malformed" | "failed"
+			readonly message: string
+			readonly readable?: boolean
+	  }
 > {
 	if (services.openOdt === undefined) return { ok: false, reason: "failed", message: "This host does not open OpenDocument files" }
 
@@ -156,6 +163,12 @@ async function openOdt(
 
 	switch (opened.reason) {
 		case "encrypted":
+			return {
+				ok: false,
+				reason: opened.reason,
+				message: opened.message,
+				readable: opened.encryption !== undefined && odfEncryptionReadable(opened.encryption)
+			}
 		case "notZip":
 		case "compoundFile":
 		case "tooLarge":
@@ -229,6 +242,7 @@ function drawingData(list: DrawingList, transfer: ArrayBuffer[], fonts?: Drawing
 		texts: compact.texts,
 		shadows: compact.shadows,
 		...(compact.itemClips === null ? {} : { clips: compact.clips, itemClips: compact.itemClips }),
+		...(compact.itemEffects === null ? {} : { elementEffects: compact.elementEffects, itemEffects: compact.itemEffects }),
 		...(fonts === undefined ? {} : { textFonts: fonts.textFonts, runFonts: fonts.runFonts }),
 		...(compact.background === undefined ? {} : { background: compact.background })
 	}
@@ -238,7 +252,8 @@ function drawingData(list: DrawingList, transfer: ArrayBuffer[], fonts?: Drawing
 		data.coords,
 		data.itemFloats,
 		data.itemInts,
-		...(data.itemClips === undefined ? [] : [data.itemClips])
+		...(data.itemClips === undefined ? [] : [data.itemClips]),
+		...(data.itemEffects === undefined ? [] : [data.itemEffects])
 	]) {
 		const buffer = bufferOf(array)
 
@@ -399,8 +414,8 @@ export class DocxEngine implements DocxSessionApi {
 
 		if (this.closed) return
 
-		if (!opened.ok && opened.reason === "encrypted" && this.format === "odt") {
-			this.fail("unsupportedEncryption", opened.message)
+		if (odt !== undefined && !odt.ok && odt.reason === "encrypted") {
+			this.fail(odt.readable === true ? "needsPassword" : "unsupportedEncryption", odt.message)
 
 			return
 		}
@@ -894,6 +909,15 @@ export class DocxEngine implements DocxSessionApi {
 		if (kind === ObjectKind.SEPARATOR || kind === ObjectKind.CONTINUATION_SEPARATOR) return { kind: "separator", id }
 		if (kind === ObjectKind.CHECKBOX) return { kind: "checkbox", id, checked: index === 1 }
 
+		if (kind === ObjectKind.PICTURE_BULLET) {
+			const bullet = table.bullets.get(id)
+			const result = bullet === undefined ? undefined : await (await this.drawingLayer(model)).pictureBullet(bullet)
+
+			if (result === undefined || result.kind !== "drawing") return { kind: "placeholder", id, reason: result?.reason ?? "missing" }
+
+			return { kind: "drawing", id, drawing: drawingData(result.list, transfer, await this.drawingFonts(result.list)) }
+		}
+
 		if (kind === ObjectKind.MATH) {
 			const part = table.parts[id] ?? -1
 			const item = table.items[id] ?? -1
@@ -930,7 +954,9 @@ export class DocxEngine implements DocxSessionApi {
 				kind: "drawing",
 				id,
 				drawing: drawingData(result.list, transfer, await this.drawingFonts(result.list)),
-				...(alt === "" ? {} : { alt })
+				...(alt === "" ? {} : { alt }),
+				...("effects" in result && result.effects !== undefined ? { effects: result.effects } : {}),
+				...("lostEffects" in result && result.lostEffects !== undefined ? { lostEffects: result.lostEffects } : {})
 			}
 		}
 

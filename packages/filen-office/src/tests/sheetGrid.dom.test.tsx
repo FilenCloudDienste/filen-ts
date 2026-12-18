@@ -264,6 +264,100 @@ describe("SheetGrid", () => {
 		expect(model.getSnapshot().selection.active).toEqual({ row: 3, col: 3 })
 	})
 
+	it("tells the app when a pointer selection is let go, after it is final, and never for a pan", async () => {
+		const ends: unknown[] = []
+		const { scroller, model, handle } = await mountGrid({
+			bytes: buildFixture(BASIC),
+			props: {
+				onSelectEnd: () => {
+					ends.push(model.getSnapshot().selection.ranges)
+
+					return true
+				}
+			}
+		})
+
+		pointer(scroller, "pointerdown", cellCenter(handle, 1, 1))
+		pointer(scroller, "pointermove", cellCenter(handle, 2, 2))
+
+		expect(ends).toHaveLength(0)
+
+		pointer(scroller, "pointerup", cellCenter(handle, 2, 2))
+
+		expect(ends).toEqual([[{ startRow: 1, startCol: 1, endRow: 2, endCol: 2 }]])
+
+		// A touch pan selects nothing and says nothing; a tap does.
+		pointer(scroller, "pointerdown", { ...cellCenter(handle, 3, 3), pointerType: "touch", pointerId: 2 })
+		pointer(scroller, "pointerup", {
+			...cellCenter(handle, 3, 3),
+			clientY: cellCenter(handle, 3, 3).clientY + 40,
+			pointerType: "touch",
+			pointerId: 2
+		})
+
+		expect(ends).toHaveLength(1)
+
+		pointer(scroller, "pointerdown", { ...cellCenter(handle, 3, 3), pointerType: "touch", pointerId: 3 })
+		pointer(scroller, "pointerup", { ...cellCenter(handle, 3, 3), pointerType: "touch", pointerId: 3 })
+
+		expect(ends).toEqual([[{ startRow: 1, startCol: 1, endRow: 2, endCol: 2 }], [{ startRow: 3, startCol: 3, endRow: 3, endCol: 3 }]])
+	})
+
+	it("painting, leaves a press made while an entry is open to the entry: it points or commits, and is not told", async () => {
+		let ends = 0
+		const asked: string[] = []
+		const { scroller, model, handle } = await mountGrid({
+			bytes: buildFixture(BASIC),
+			props: {
+				painting: true,
+				onSelectEnd: () => {
+					ends++
+
+					return true
+				},
+				// A formula's pointing: an open "=" entry takes the press.
+				extensions: [
+					{
+						id: "point",
+						pointer: event => {
+							if (event.kind !== "down") return undefined
+
+							asked.push(`${String(event.row)}:${String(event.col)}`)
+
+							return event.editing && model.getSnapshot().editing?.text.startsWith("=") === true ? true : undefined
+						}
+					}
+				]
+			}
+		})
+
+		key(scroller, { key: "=" })
+		act(() => model.setEditText("=1+"))
+		pointer(scroller, "pointerdown", cellCenter(handle, 2, 2))
+		pointer(scroller, "pointerup", cellCenter(handle, 2, 2))
+
+		expect(asked).toEqual(["2:2"])
+		expect(model.getSnapshot().editing).not.toBeNull()
+		expect(ends).toBe(0)
+
+		// A plain entry: the press commits it and selects, with no paint of the cell it lands on.
+		act(() => model.setEditText("plain"))
+		pointer(scroller, "pointerdown", cellCenter(handle, 4, 1))
+		pointer(scroller, "pointerup", cellCenter(handle, 4, 1))
+		await settleGrid()
+
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 4, col: 1 })
+		expect(ends).toBe(0)
+
+		// With no entry open the press is the painter's: no extension is asked, and the app is told.
+		pointer(scroller, "pointerdown", cellCenter(handle, 5, 1))
+		pointer(scroller, "pointerup", cellCenter(handle, 5, 1))
+
+		expect(asked).toEqual(["2:2", "4:1"])
+		expect(ends).toBe(1)
+	})
+
 	it("selects a header's whole column or row on a right-click, unless one selected already holds it", async () => {
 		const { scroller, model, handle } = await mount()
 		const view = handle.renderer.currentView()

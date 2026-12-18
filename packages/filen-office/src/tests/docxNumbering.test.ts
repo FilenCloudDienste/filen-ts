@@ -129,7 +129,7 @@ describe("new list definitions", () => {
 	const indents = (xml: string): string[] => [...xml.matchAll(/<w:lvl w:ilvl="\d">.*?<w:ind ([^/]*)\/>/g)].map(match => match[1] ?? "")
 
 	it("hangs right-aligned roman levels 180 twips like Word's 1. a. i. list", () => {
-		const numbered = indents(abstractNumbering(new Names("w", ""), 1, "numbered"))
+		const numbered = indents(abstractNumbering(new Names("w", ""), 1, { kind: "numbered" }))
 
 		expect(numbered).toHaveLength(9)
 		expect(numbered[0]).toBe('w:left="720" w:hanging="360"')
@@ -137,7 +137,9 @@ describe("new list definitions", () => {
 		expect(numbered[2]).toBe('w:left="2160" w:hanging="180"')
 		expect(numbered[5]).toBe('w:left="4320" w:hanging="180"')
 		expect(numbered[8]).toBe('w:left="6480" w:hanging="180"')
-		expect(indents(abstractNumbering(new Names("w", ""), 1, "bullet")).every(ind => ind.endsWith('w:hanging="360"'))).toBe(true)
+		expect(indents(abstractNumbering(new Names("w", ""), 1, { kind: "bullet" })).every(ind => ind.endsWith('w:hanging="360"'))).toBe(
+			true
+		)
 	})
 })
 

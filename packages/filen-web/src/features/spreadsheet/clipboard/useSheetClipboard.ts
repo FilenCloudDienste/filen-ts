@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from "react"
-import { MAX_HTML_COPY_CELLS } from "@filen/office/core/sheet"
+import { MAX_HTML_COPY_CELLS, type SheetPasteSpecial } from "@filen/office/core/sheet"
 import { isMacPlatform, type SheetGridModel } from "@filen/office/react/sheet"
 import type { TFunction } from "i18next"
 import { toast } from "sonner"
@@ -31,6 +31,8 @@ export interface SheetClipboardCommands {
 	// Values only, never formats or formulas (the ribbon's Paste values): the session's own copy's values in full and
 	// formulas' results, else the clipboard's text read as tab-separated values.
 	paste(values: boolean): Promise<SheetClipboardResult>
+	// Paste Special: the session's own copy as `special` says, else the clipboard's text read as tab-separated values.
+	pasteSpecial(special: SheetPasteSpecial): Promise<SheetClipboardResult>
 }
 
 // HTML and text where the browser lets the page read both, else text alone; null when it refused.
@@ -123,7 +125,7 @@ export function useSheetClipboard({
 		)
 	}
 
-	function pasteData(text: string, html: string, values: boolean): void {
+	function pasteData(text: string, html: string, values: boolean, special?: SheetPasteSpecial): void {
 		const { model: grid } = latest.current
 		const { sheet, selection } = grid.getSnapshot()
 		const range = selection.ranges[selection.ranges.length - 1]
@@ -142,9 +144,11 @@ export function useSheetClipboard({
 
 		void grid.intent()
 		void grid.command(
-			values || html === "" || html.length > MAX_PASTE_HTML
-				? { type: "clipboard.paste", sheet, at, text, ...clip, ...area, ...(values && { values }) }
-				: { type: "clipboard.pasteHtml", sheet, at, text, html: sanitizeSheetClipboard(html), ...clip, ...area }
+			special !== undefined
+				? { type: "clipboard.paste", sheet, at, text, ...clip, ...area, special }
+				: values || html === "" || html.length > MAX_PASTE_HTML
+					? { type: "clipboard.paste", sheet, at, text, ...clip, ...area, ...(values && { values }) }
+					: { type: "clipboard.pasteHtml", sheet, at, text, html: sanitizeSheetClipboard(html), ...clip, ...area }
 		)
 	}
 
@@ -159,8 +163,29 @@ export function useSheetClipboard({
 			return "blocked"
 		}
 
-		if (values ? content.text !== "" : content.text !== "" || content.html !== "") {
+		// A copy of blank cells is empty text: the session's own copy still pastes (its formats, its blanks).
+		const own = latest.current.model.clipId() !== undefined
+
+		if (own || content.text !== "" || (!values && content.html !== "")) {
 			pasteData(content.text, values ? "" : content.html, values)
+		}
+
+		return "done"
+	}
+
+	async function pasteSpecial(special: SheetPasteSpecial): Promise<SheetClipboardResult> {
+		if (!latest.current.canEdit) {
+			return "done"
+		}
+
+		const content = await readClipboard()
+
+		if (content === null) {
+			return "blocked"
+		}
+
+		if (content.text !== "" || latest.current.model.clipId() !== undefined) {
+			pasteData(content.text, "", false, special)
 		}
 
 		return "done"
@@ -212,5 +237,5 @@ export function useSheetClipboard({
 		}
 	}, [latest, commands, container])
 
-	return { copy, paste }
+	return { copy, paste, pasteSpecial }
 }

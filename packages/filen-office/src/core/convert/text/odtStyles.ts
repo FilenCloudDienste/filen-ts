@@ -56,12 +56,14 @@ export class FontFaces {
 
 const NCNAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/u
 
-// Unique style names (NCNames) for ids.
+// Unique style names (NCNames) for ids; none matching `reserved`, the names another writer gives its own.
 export class StyleNames {
 	private readonly taken: Set<string>
+	private readonly reserved: RegExp | undefined
 
-	constructor(taken: Set<string>) {
+	constructor(taken: Set<string>, reserved?: RegExp) {
 		this.taken = taken
+		this.reserved = reserved
 	}
 
 	name(id: string): string {
@@ -71,7 +73,7 @@ export class StyleNames {
 
 		let name = base
 
-		for (let n = 2; this.taken.has(name); n++) name = `${base}_${String(n)}`
+		for (let n = 2; this.taken.has(name) || this.reserved?.test(name) === true; n++) name = `${base}_${String(n)}`
 
 		this.taken.add(name)
 

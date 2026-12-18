@@ -308,11 +308,14 @@ describe("DOCX → ODT picture look", () => {
 				pic +
 				"</wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
 		)
-		const graphic = graphicOf(content)
+		const frame = /<draw:frame[^>]*><draw:image /u.exec(content)?.[0] ?? ""
 
-		expect(content).toContain("<draw:image ")
-		expect(graphic).not.toContain("fo:clip")
-		expect(graphic).not.toContain("style:mirror")
-		expect(content).not.toContain("draw:transform")
+		expect(frame).not.toBe("")
+		// Neither a style (a crop, a flip) nor a turn of its own.
+		expect(frame).not.toContain("draw:style-name")
+		expect(frame).not.toContain("draw:transform")
+		expect(content).not.toContain("fo:clip")
+		// The turned shape is drawn as itself, beside the picture.
+		expect(content).toMatch(/<draw:g [^>]*><draw:custom-shape [^>]*draw:transform="rotate/u)
 	})
 })

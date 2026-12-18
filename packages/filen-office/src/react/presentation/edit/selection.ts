@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react"
-import type { Action, LockReason, ShapeLocks, ShapeNode, SlideRef, Xfrm } from "../../../core/presentation/model"
+import type { Action, Geometry, LockReason, ShapeConnection, ShapeLocks, ShapeNode, SlideRef, Xfrm } from "../../../core/presentation/model"
 import { ownThrough } from "../../../core/presentation/groupSpace"
 import type { GroupMember, LayerRole, ShapeBodyKind, SlideMediaInfo, SlideRender } from "../../../core/presentation/output"
 
@@ -26,6 +26,13 @@ export interface SlideShape {
 	readonly line?: true
 	// A line's stroke when it is not the segment between its ends (the render box's path).
 	readonly path?: readonly number[]
+	// An ODF connector's route of its own, whose ends need not be its box's corners (the render box's).
+	readonly route?: Geometry
+	// A connector's glued ends ({} when neither is): a connector the editor can glue (the render box's).
+	readonly connection?: ShapeConnection
+	// The connection sites its connector ends glue to, x y pairs in EMU of its box before its turn and flips (NaN for a
+	// site the deck's format cannot glue to, so the others keep their indices).
+	readonly sites?: readonly number[]
 	// The text body it holds (none: a picture, a group, a chart, a connector).
 	readonly body?: ShapeBodyKind
 	// The roles of the layers that paint it and of the frames and media its members hold (what flipping it would mirror).
@@ -93,6 +100,9 @@ export function slideShapes(render: SlideRender | undefined): readonly SlideShap
 			...(box.locks === undefined ? {} : { locks: box.locks }),
 			...(box.line === true ? { line: true as const } : {}),
 			...(box.line === true && box.path !== undefined ? { path: box.path } : {}),
+			...(box.route === undefined ? {} : { route: box.route }),
+			...(box.connection === undefined ? {} : { connection: box.connection }),
+			...(box.sites === undefined ? {} : { sites: box.sites }),
 			...(box.body === undefined ? {} : { body: box.body }),
 			...(layer.actions === undefined || layer.shape.id !== box.id ? {} : { actions: layer.actions }),
 			...(layer.lock === undefined || layer.shape.id !== box.id ? {} : { lock: layer.lock }),
@@ -177,6 +187,7 @@ function shapeIndex(render: SlideRender): ShapeIndex {
 				...(member.locks === undefined ? {} : { locks: member.locks }),
 				...(member.media === undefined ? {} : { media: member.media }),
 				...(member.line === true ? { line: true as const } : {}),
+				...(member.route === undefined ? {} : { route: member.route }),
 				...(member.body === undefined ? {} : { body: member.body }),
 				roles: member.members === undefined && member.media === undefined ? [member.role] : memberRoles(member, []),
 				parent,

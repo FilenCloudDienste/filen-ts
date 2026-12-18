@@ -39,7 +39,8 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	"spacing in percent of a line": "text",
 	"table style": "tableStyle",
 	"group fill": "fill",
-	"table frame without a box": "shape"
+	"table frame without a box": "shape",
+	"connector glued to a shape not written": "shape"
 }
 
 const TEMPLATES: Readonly<Record<string, readonly (readonly [string, ConversionLossKind])[]>> = {

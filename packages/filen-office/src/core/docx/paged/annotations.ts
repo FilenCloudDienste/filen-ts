@@ -18,7 +18,7 @@ import { MarkBoxes, type Affinity, type PagedGeometry } from "./geometry"
 // with boxes on the pages laid out so far. Made by the view that shows them (never by the editor itself), and
 // read again only for the pages whose version changed.
 
-export type { EditFormatColor, EditFormatItem, EditFormatToggle } from "../review/formatChanges"
+export type { EditFormatColor, EditFormatItem, EditFormatTab, EditFormatToggle } from "../review/formatChanges"
 
 export interface EditAnnotationRun {
 	readonly text: string

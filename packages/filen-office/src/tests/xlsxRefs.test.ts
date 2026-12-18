@@ -812,14 +812,239 @@ describe("pivots, slicers, timelines", () => {
 		}
 	} satisfies Fixture
 
-	it("lock a pivot cache's source and a pivot table's location", async () => {
-		expect(await refused(pivot, rows("insert", 2), "pivotSources")).toEqual({ reason: "pivot", detail: "pivotSources" })
-		expect(await refused(pivot, rows("insert", 1, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
-		expect(await refused(pivot, { kind: "deleteSheet", sheet: 0 })).toEqual({ reason: "pivot", detail: "pivotSources: sheet deleted" })
+	it("move a pivot cache's source as a reference: grown by an insert inside it, refused when deleted whole", async () => {
+		const grown = await edited(pivot, rows("insert", 2), ["pivotSources"])
 
-		// Below both: allowed.
+		expect(grown.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="A1:B6" sheet="Data"/>')
+
+		const moved = await edited(pivot, rows("insert", 0, 2), ["pivotSources"])
+
+		expect(moved.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="A3:B7" sheet="Data"/>')
+
+		const shrunk = await edited(pivot, rows("delete", 1, 2), ["pivotSources"])
+
+		expect(shrunk.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="A1:B3" sheet="Data"/>')
+
+		const wider = await edited(pivot, cols("insert", 1), ["pivotSources"])
+
+		expect(wider.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="A1:C5" sheet="Data"/>')
+		expect(await refused(pivot, rows("delete", 0, 5), "pivotSources")).toEqual({ reason: "pivot", detail: "pivotSources" })
+		expect(await refused(pivot, { kind: "deleteSheet", sheet: 0 })).toEqual({ reason: "pivot", detail: "pivotSources: sheet deleted" })
+	})
+
+	it("move a pivot table whole, refusing an edit into it or of part of it", async () => {
+		const location = (files: Record<string, string>) =>
+			/<location ref="([^"]+)"/.exec(files["xl/pivotTables/pivotTable1.xml"] ?? "")?.[1]
+
+		expect(location((await edited(pivot, rows("insert", 1, 1, 1), ["pivotTables"])).files)).toBe("B4:C10")
+		expect(location((await edited(pivot, rows("insert", 2, 3, 1), ["pivotTables"])).files)).toBe("B6:C12")
+		expect(location((await edited(pivot, rows("delete", 0, 2, 1), ["pivotTables"])).files)).toBe("B1:C7")
+		expect(location((await edited(pivot, cols("insert", 0, 1, 1), ["pivotTables"])).files)).toBe("C3:D9")
+		expect(location((await edited(pivot, cols("delete", 0, 1, 1), ["pivotTables"])).files)).toBe("A3:B9")
+
+		expect(await refused(pivot, rows("insert", 3, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+		expect(await refused(pivot, rows("delete", 8, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+		expect(await refused(pivot, rows("delete", 0, 3, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+		expect(await refused(pivot, cols("insert", 2, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+
+		// Below and right of both: nothing moves.
 		await edited(pivot, rows("insert", 10, 1, 1), [])
 		await edited(pivot, cols("insert", 5, 1), [])
+	})
+
+	it("move a pivot table with its report filters, refusing an insert between them and its body", async () => {
+		const filtered: Fixture = {
+			...pivot,
+			parts: {
+				...pivot.parts,
+				"xl/pivotTables/pivotTable1.xml": {
+					text: `${DECLARATION}<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P1" cacheId="1" dataCaption="Values"><location ref="B5:C9" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/></pivotTableDefinition>`,
+					type: TYPES.pivotTable
+				}
+			}
+		}
+		const { files } = await edited(filtered, rows("insert", 2, 1, 1), ["pivotTables"])
+
+		expect(files["xl/pivotTables/pivotTable1.xml"]).toContain('<location ref="B6:C10"')
+		expect(await refused(filtered, rows("insert", 3, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+	})
+
+	it("move a pivot table with report filters laid out over several columns as one block", async () => {
+		// Two groups of filters (colPageCount 2): B3:C3 and E3:F3 over a body one column wide.
+		const wide: Fixture = {
+			...pivot,
+			parts: {
+				...pivot.parts,
+				"xl/pivotTables/pivotTable1.xml": {
+					text: `${DECLARATION}<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P1" cacheId="1" dataCaption="Values"><location ref="B5:B9" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="2"/></pivotTableDefinition>`,
+					type: TYPES.pivotTable
+				}
+			}
+		}
+
+		expect(await refused(wide, cols("insert", 3, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+		expect(await refused(wide, cols("delete", 5, 1, 1), "pivotTables")).toEqual({ reason: "pivot", detail: "pivotTables" })
+
+		const { files } = await edited(wide, rows("insert", 0, 1, 1), ["pivotTables"])
+
+		expect(files["xl/pivotTables/pivotTable1.xml"]).toContain('<location ref="B6:B10"')
+		// Right of the filters: nothing moves.
+		await edited(wide, cols("insert", 6, 1, 1), [])
+	})
+
+	describe("a pivot table deleted whole", () => {
+		const RECORDS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"
+		const table = (name: string, ref: string) =>
+			`${DECLARATION}<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="${name}" cacheId="3" dataCaption="Values"><location ref="${ref}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/></pivotTableDefinition>`
+		const toCache = {
+			text: rels(relationship("rId1", "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition1.xml")),
+			type: TYPES.relationships
+		}
+		// The cache over Data!A1:B5 (or `source`), related from the workbook as Excel relates it, with its records.
+		const wired = (source = cache("A1:B5", "Data"), second = false): Fixture => ({
+			sheets: [
+				{ name: "Data", body: DATA },
+				{
+					name: "Pivot",
+					body: "<sheetData/>",
+					rels:
+						relationship("rId1", "pivotTable", "../pivotTables/pivotTable1.xml") +
+						(second ? relationship("rId2", "pivotTable", "../pivotTables/pivotTable2.xml") : "")
+				}
+			],
+			workbookTail: '<pivotCaches><pivotCache cacheId="3" r:id="rIdCache"/></pivotCaches>',
+			workbookRelationships: relationship("rIdCache", "pivotCacheDefinition", "pivotCache/pivotCacheDefinition1.xml"),
+			parts: {
+				"xl/pivotCache/pivotCacheDefinition1.xml": { text: source, type: TYPES.pivotCache },
+				"xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels": {
+					text: rels(relationship("rId1", "pivotCacheRecords", "pivotCacheRecords1.xml")),
+					type: TYPES.relationships
+				},
+				"xl/pivotCache/pivotCacheRecords1.xml": {
+					text: `${DECLARATION}<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0"/>`,
+					type: RECORDS_TYPE
+				},
+				"xl/pivotTables/pivotTable1.xml": { text: table("P1", "B3:C9"), type: TYPES.pivotTable },
+				"xl/pivotTables/_rels/pivotTable1.xml.rels": toCache,
+				...(second
+					? {
+							"xl/pivotTables/pivotTable2.xml": { text: table("P2", "B20:C25"), type: TYPES.pivotTable },
+							"xl/pivotTables/_rels/pivotTable2.xml.rels": toCache
+						}
+					: {})
+			}
+		})
+		const CACHE_PARTS = [
+			"xl/pivotCache/pivotCacheDefinition1.xml",
+			"xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels",
+			"xl/pivotCache/pivotCacheRecords1.xml"
+		]
+
+		it("goes with the cache only it reads, and comes back on undo", async () => {
+			const { files } = await edited(wired(), rows("delete", 0, 10, 1), ["pivotTables", "pivotSources"])
+
+			expect(files["xl/pivotTables/pivotTable1.xml"]).toBeUndefined()
+			expect(files["xl/pivotTables/_rels/pivotTable1.xml.rels"]).toBeUndefined()
+
+			for (const name of CACHE_PARTS) expect(files[name], name).toBeUndefined()
+
+			expect(files["xl/workbook.xml"]).not.toContain("pivotCache")
+			expect(files["xl/_rels/workbook.xml.rels"]).not.toContain("pivotCacheDefinition")
+			expect(files["xl/worksheets/_rels/sheet2.xml.rels"] ?? "").not.toContain("pivotTable")
+			expect(files["[Content_Types].xml"]).not.toMatch(/pivotTable1|pivotCache/)
+
+			// Its rows and the rows of its source (on its own sheet) deleted together: both go.
+			const local = await edited(wired(cache("E1:F3", "Pivot")), rows("delete", 0, 10, 1), ["pivotTables"])
+
+			expect(local.files["xl/pivotCache/pivotCacheDefinition1.xml"]).toBeUndefined()
+
+			// Whole columns too.
+			const byColumns = await edited(wired(), cols("delete", 0, 4, 1), ["pivotTables"])
+
+			expect(byColumns.files["xl/pivotTables/pivotTable1.xml"]).toBeUndefined()
+		})
+
+		it("drops the views' pivot selections naming it", async () => {
+			const selection = (id: string) =>
+				`<pivotSelection pane="topLeft" showHeader="1" activeRow="3" activeCol="1" click="1" r:id="${id}"><pivotArea type="normal" dataOnly="0" fieldPosition="0"/></pivotSelection>`
+			const base = wired(cache("A1:B5", "Data"), true)
+			const views: Fixture = {
+				...base,
+				sheets: [
+					base.sheets[0] ?? { name: "Data" },
+					{
+						...base.sheets[1],
+						name: "Pivot",
+						body: `<sheetViews><sheetView workbookViewId="0">${selection("rId1")}${selection("rId2")}<selection activeCell="B4" sqref="B4"/></sheetView></sheetViews><sheetData/><customSheetViews><customSheetView guid="{00000000-0000-0000-0000-000000000001}">${selection("rId1")}<selection activeCell="B4" sqref="B4"/></customSheetView></customSheetViews>`
+					}
+				]
+			}
+			const { files } = await edited(views, rows("delete", 0, 10, 1), ["pivotTables", "sheetView", "customSheetViews"])
+			const sheet = files["xl/worksheets/sheet2.xml"] ?? ""
+
+			expect(sheet).not.toContain('r:id="rId1"')
+			expect(sheet.match(/<pivotSelection\b/g)?.length).toBe(1)
+			expect(sheet).toContain('r:id="rId2"')
+			expect(sheet.match(/<selection activeCell="B1" sqref="B1"\/>/g)?.length).toBe(2)
+		})
+
+		it("keeps a cache another table reads", async () => {
+			const { files } = await edited(wired(cache("A1:B5", "Data"), true), rows("delete", 0, 10, 1), ["pivotTables"])
+
+			expect(files["xl/pivotTables/pivotTable1.xml"]).toBeUndefined()
+			expect(files["xl/pivotTables/pivotTable2.xml"]).toContain('<location ref="B10:C15"')
+
+			for (const name of CACHE_PARTS) expect(files[name], name).toBeDefined()
+
+			expect(files["xl/workbook.xml"]).toContain('<pivotCache cacheId="3" r:id="rIdCache"/>')
+			expect(files["xl/worksheets/_rels/sheet2.xml.rels"]).not.toContain("pivotTable1.xml")
+			expect(files["xl/worksheets/_rels/sheet2.xml.rels"]).toContain("pivotTable2.xml")
+
+			// The kept cache's source is deleted whole with the table: refused, as before.
+			expect(await refused(wired(cache("E1:F3", "Pivot"), true), rows("delete", 0, 10, 1))).toEqual({
+				reason: "pivot",
+				detail: "pivotSources"
+			})
+		})
+
+		it("refuses when a pivot chart or a slicer reads it", async () => {
+			const chart = (name: string): Fixture => ({
+				...wired(),
+				parts: {
+					...wired().parts,
+					"xl/charts/chart1.xml": {
+						text: `${DECLARATION}<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:pivotSource><c:name>${name}</c:name><c:fmtId val="0"/></c:pivotSource><c:chart/></c:chartSpace>`,
+						type: TYPES.chart
+					}
+				}
+			})
+
+			expect(await refused(chart("[Book1.xlsx]Pivot!P1"), rows("delete", 0, 10, 1))).toEqual({
+				reason: "pivot",
+				detail: "pivotTables: chart"
+			})
+			expect(await refused(chart("'[Book1.xlsx]Pivot'!p1"), rows("delete", 0, 10, 1))).toEqual({
+				reason: "pivot",
+				detail: "pivotTables: chart"
+			})
+			// A chart of another sheet's table of that name: the table goes.
+			await edited(chart("[Book1.xlsx]Data!P1"), rows("delete", 0, 10, 1), ["pivotTables"])
+
+			const slicer = (table: string): Fixture => ({
+				...wired(cache("A1:B5", "Data"), true),
+				parts: {
+					...wired(cache("A1:B5", "Data"), true).parts,
+					"xl/slicerCaches/slicerCache1.xml": {
+						text: `${DECLARATION}<x14:slicerCacheDefinition xmlns:x14="${X14}" name="S" sourceName="A"><x14:pivotTables><x14:pivotTable tabId="2" name="${table}"/></x14:pivotTables></x14:slicerCacheDefinition>`,
+						type: TYPES.slicerCache
+					}
+				}
+			})
+
+			expect(await refused(slicer("P1"), rows("delete", 0, 10, 1))).toEqual({ reason: "pivot", detail: "slicerSources" })
+			// A slicer of the sheet's other table: the table goes.
+			await edited(slicer("P2"), rows("delete", 0, 10, 1), ["pivotTables"])
+		})
 	})
 
 	it("rename a pivot cache's source sheet", async () => {

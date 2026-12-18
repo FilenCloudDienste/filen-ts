@@ -1,38 +1,116 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import type { ByteSource } from "@filen/office/core/opc"
+import { odfPasswordState } from "@filen/office/core/odf"
+import { bytesSource, type ByteSource } from "@filen/office/core/opc"
 import type { DocxHost } from "@filen/office/dom/docx"
-import type { DocxRtfDocument } from "@filen/office/dom/docx/rtf"
+import type { DocxPasswordCheck, DocxRtfDocument } from "@filen/office/dom/docx/rtf"
 import type { DocxEditingBackend } from "@/features/preview/lib/docxEditing"
 import { docxOdt, docxRtf } from "@/features/preview/lib/docxEngine"
 import { rtfEditingBackend } from "@/features/preview/lib/rtfEditing"
 import { PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
+import { DocxPasswordGate, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
+import type { PasswordIntegrity } from "@/features/preview/components/docxToolbar"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { log } from "@/lib/log"
 
-// An RTF file in the docx viewer (or an OpenDocument text file opened for editing): read in the docx worker into the
-// package the viewer opens where it is held (none of it on the page), then `children` with it. To be edited the editor
-// takes its own copy and opens on it while the document is proved there (blocks the writer cannot write stay locked;
-// editing starts once it is known), and saves are written back in the file's format there (rtfEditing.ts).
-// Released when the preview closes. An OpenDocument file the writer cannot hold (encrypted, damaged) shows
-// `unopened` instead: the viewer, which tells why.
+// An RTF file in the docx viewer (or an OpenDocument text file opened for editing, or a password-encrypted one): read
+// in the docx worker into the package the viewer opens where it is held (none of it on the page), then `children`
+// with it. To be edited the editor takes its own copy and opens on it while the document is proved there (blocks the
+// writer cannot write stay locked; editing starts once it is known), and saves are written back in the file's format
+// there (rtfEditing.ts), an encrypted one sealed again with its password. Released when the preview closes. An
+// OpenDocument file shown only is probed here first: without a password it shows `unopened` (the viewer); one the
+// writer cannot hold (damaged, an encryption not read) shows `unopened` too, the viewer telling why. A document a
+// password opened is held until the preview closes or its bytes change: switching between viewing and editing
+// prepares it again without asking for the password.
 
 export interface RtfOpened {
 	// The viewer's source: the package where the worker holds it.
 	readonly host: DocxHost
 	readonly bytes: ByteSource
+	// A copy of the package the viewer shows (Download as ▸ PDF), and what the file shows that it leaves out.
+	readonly take: () => Promise<Uint8Array>
+	readonly untranslated: number
 	// Set when the document is opened for editing: the editor's copy of the package, its proof and writer.
 	readonly editing: { readonly docx: Uint8Array; readonly backend: DocxEditingBackend } | undefined
+	// Opened with its password: whether the whole package was authenticated as one.
+	readonly integrity: PasswordIntegrity | undefined
+	// Opened with its password: whether a password opens the file held (Download as ▸ PDF asks for it again).
+	readonly checkPassword: ((password: string, signal: AbortSignal) => Promise<DocxPasswordCheck>) | undefined
 }
 
 type State =
 	| { readonly kind: "reading" }
-	| { readonly kind: "ready"; readonly opened: RtfOpened }
+	| { readonly kind: "locked" }
+	// A password opened the document; it is being prepared for the viewer or the editor.
+	| { readonly kind: "preparing" }
+	// `edit`: what it was prepared for; another value shows loading until it is prepared again.
+	| { readonly kind: "ready"; readonly opened: RtfOpened; readonly edit: boolean }
 	| { readonly kind: "failed" }
 	| { readonly kind: "unopened" }
 
+interface Held {
+	readonly bytes: Uint8Array
+	readonly state: State
+	// The document a password opened for these bytes, held across edit switches.
+	readonly unlocked: DocxRtfDocument | null
+}
+
+// `next` for these bytes; a state for bytes since replaced stays.
+function settled(bytes: Uint8Array, next: State): (previous: Held) => Held {
+	return previous => (previous.bytes === bytes ? { ...previous, state: next } : previous)
+}
+
+// The opened document as the viewer (or, to be edited, the editor) takes it: the editor's copy and the proof asked in
+// this order, as the worker hands out the copy before the proof takes it over. `onProofFailed`: a failed proof fails
+// the preview, the editor open or not.
+async function prepared(
+	document: DocxRtfDocument,
+	edit: boolean,
+	format: "rtf" | "odt",
+	signal: AbortSignal,
+	onProofFailed: () => void
+): Promise<RtfOpened> {
+	const integrity = document.integrity
+	const check = document.checkPassword
+	const checkPassword =
+		check === undefined ? undefined : (password: string, checkSignal: AbortSignal) => check(password, { signal: checkSignal })
+
+	const take = () => document.take()
+	const untranslated = document.untranslated
+
+	if (!edit) {
+		return { host: document.host, bytes: document.bytes, take, untranslated, editing: undefined, integrity, checkPassword }
+	}
+
+	const taking = document.take()
+	const locked = document.prove()
+
+	// The release on close rejects it too: ignored.
+	void locked.catch((error: unknown) => {
+		if (signal.aborted) {
+			return
+		}
+
+		log.error("docx", `proving an ${format === "odt" ? "OpenDocument" : "RTF"} document failed`, error)
+		onProofFailed()
+	})
+
+	const docx = await taking
+
+	return {
+		host: document.host,
+		bytes: document.bytes,
+		take,
+		untranslated,
+		editing: { docx, backend: rtfEditingBackend(document, locked, format === "odt" ? "ODT" : "RTF") },
+		integrity,
+		checkPassword
+	}
+}
+
 export function RtfDocument({
 	item,
+	name,
 	bytes,
 	edit,
 	format: formatProp,
@@ -40,6 +118,8 @@ export function RtfDocument({
 	children
 }: {
 	item: DriveItem
+	// The file's name, for the password prompt.
+	name: string
 	bytes: Uint8Array
 	edit: boolean
 	format?: "rtf" | "odt"
@@ -50,63 +130,65 @@ export function RtfDocument({
 	const format = formatProp ?? "rtf"
 	const { t } = useTranslation("preview")
 	const fallback = unopened !== undefined
-	const [state, setState] = useState<{ bytes: Uint8Array; state: State }>({ bytes, state: { kind: "reading" } })
+	const [state, setState] = useState<Held>({
+		bytes,
+		state: { kind: "reading" },
+		unlocked: null
+	})
+	// Documents a password opened and not yet released: released when the preview unmounts (one whose state never
+	// committed included).
+	const [unlocks] = useState(() => new Set<DocxRtfDocument>())
 	let current = state
 
 	if (state.bytes !== bytes) {
-		current = { bytes, state: { kind: "reading" } }
+		current = { bytes, state: { kind: "reading" }, unlocked: null }
 		setState(current)
 	}
 
+	const unlocked = current.unlocked
+
 	useEffect(() => {
+		// A document a password opened is prepared below, for viewing and editing alike.
+		if (unlocked !== null) {
+			return
+		}
+
 		const controller = new AbortController()
 		let held: DocxRtfDocument | undefined
 		let proofFailed = false
+		let next: State | undefined
+		const fail = (): void => {
+			proofFailed = true
+			setState(settled(bytes, { kind: "failed" }))
+		}
 
-		let notOpened = false
 		const read = async (): Promise<RtfOpened | undefined> => {
-			const opened = await (format === "odt" ? docxOdt : docxRtf).open(bytes, { signal: controller.signal })
+			// Shown only, an OpenDocument file is read by the viewer itself unless it needs a password.
+			if (format === "odt" && !edit) {
+				const needs = await odfPasswordState(bytesSource(bytes))
 
-			if (opened.kind !== "opened") {
-				notOpened = opened.kind === "notRtf"
+				next = needs === "password" ? { kind: "locked" } : { kind: "unopened" }
 
 				return undefined
 			}
 
-			const document = opened.document
+			const opened = await (format === "odt" ? docxOdt : docxRtf).open(bytes, { signal: controller.signal })
 
-			held = document
+			if (opened.kind !== "opened") {
+				if (opened.kind === "notRtf") {
+					next = opened.lock === "needsPassword" ? { kind: "locked" } : fallback ? { kind: "unopened" } : undefined
+				}
+
+				return undefined
+			}
+
+			held = opened.document
 
 			if (controller.signal.aborted) {
 				return undefined
 			}
 
-			if (!edit) {
-				return { host: document.host, bytes: document.bytes, editing: undefined }
-			}
-
-			// Asked in this order: the worker hands out the copy before the proof takes it over.
-			const taking = document.take()
-			const locked = document.prove()
-
-			// A failed proof fails the preview, the editor open or not (the release on close rejects it too: ignored).
-			void locked.catch((error: unknown) => {
-				if (controller.signal.aborted) {
-					return
-				}
-
-				log.error("docx", `proving an ${format === "odt" ? "OpenDocument" : "RTF"} document failed`, error)
-				proofFailed = true
-				setState(previous => (previous.bytes === bytes ? { bytes, state: { kind: "failed" } } : previous))
-			})
-
-			const docx = await taking
-
-			return {
-				host: document.host,
-				bytes: document.bytes,
-				editing: { docx, backend: rtfEditingBackend(document, locked, format === "odt" ? "ODT" : "RTF") }
-			}
+			return prepared(opened.document, edit, format, controller.signal, fail)
 		}
 
 		read().then(
@@ -115,20 +197,22 @@ export function RtfDocument({
 					return
 				}
 
-				const next: State =
-					opened === undefined && notOpened && fallback
-						? { kind: "unopened" }
-						: opened === undefined || proofFailed
-							? { kind: "failed" }
-							: { kind: "ready", opened }
-
-				setState(previous => (previous.bytes === bytes ? { bytes, state: next } : previous))
+				setState(
+					settled(
+						bytes,
+						opened === undefined
+							? (next ?? { kind: "failed" })
+							: proofFailed
+								? { kind: "failed" }
+								: { kind: "ready", opened, edit }
+					)
+				)
 			},
 			(error: unknown) => {
 				log.error("docx", `reading an ${format === "odt" ? "OpenDocument" : "RTF"} document failed`, error)
 
 				if (!controller.signal.aborted) {
-					setState(previous => (previous.bytes === bytes ? { bytes, state: { kind: "failed" } } : previous))
+					setState(settled(bytes, { kind: "failed" }))
 				}
 			}
 		)
@@ -137,11 +221,118 @@ export function RtfDocument({
 			controller.abort()
 			held?.release()
 		}
-	}, [bytes, edit, format, fallback])
+	}, [bytes, edit, format, fallback, unlocked])
+
+	// The document a password opened, prepared for the viewer or the editor (again on each edit switch).
+	useEffect(() => {
+		if (unlocked === null) {
+			return
+		}
+
+		const controller = new AbortController()
+		let proofFailed = false
+		const fail = (): void => {
+			proofFailed = true
+			setState(settled(bytes, { kind: "failed" }))
+		}
+
+		prepared(unlocked, edit, format, controller.signal, fail).then(
+			opened => {
+				if (!controller.signal.aborted) {
+					setState(settled(bytes, proofFailed ? { kind: "failed" } : { kind: "ready", opened, edit }))
+				}
+			},
+			(error: unknown) => {
+				log.error("docx", "taking an encrypted OpenDocument document failed", error)
+
+				if (!controller.signal.aborted) {
+					setState(settled(bytes, { kind: "failed" }))
+				}
+			}
+		)
+
+		return () => {
+			controller.abort()
+		}
+	}, [unlocked, bytes, edit, format])
+
+	// Released once nothing shows it: the preview closed or its bytes changed.
+	useEffect(() => {
+		if (unlocked === null) {
+			return
+		}
+
+		return () => {
+			if (unlocks.delete(unlocked)) {
+				unlocked.release()
+			}
+		}
+	}, [unlocked, unlocks])
+
+	useEffect(
+		() => () => {
+			for (const document of unlocks) {
+				document.release()
+			}
+
+			unlocks.clear()
+		},
+		[unlocks]
+	)
+
+	// Each try opens the file again with the password where the worker holds it; nothing is kept between tries.
+	const verify = async (password: string, signal: AbortSignal): Promise<PasswordVerdict> => {
+		const opened = await docxOdt.open(bytes, { signal, password }).catch((error: unknown) => {
+			log.error("docx", "opening an encrypted OpenDocument document failed", error)
+
+			return { kind: "notRtf", lock: "damaged" } as const
+		})
+
+		if (opened.kind === "aborted") {
+			return "aborted"
+		}
+
+		if (opened.kind === "notRtf") {
+			if (opened.lock === "wrongPassword") {
+				return "wrong"
+			}
+
+			// The password verified, then the file could not be read (or the encryption is not read): no prompt helps.
+			setState(settled(bytes, fallback ? { kind: "unopened" } : { kind: "failed" }))
+
+			return "aborted"
+		}
+
+		if (signal.aborted) {
+			opened.document.release()
+
+			return "aborted"
+		}
+
+		unlocks.add(opened.document)
+		setState(previous => (previous.bytes === bytes ? { bytes, state: { kind: "preparing" }, unlocked: opened.document } : previous))
+
+		return "accepted"
+	}
 
 	switch (current.state.kind) {
 		case "reading":
+		case "preparing":
 			return <PreviewLoading />
+		case "locked":
+			return (
+				<DocxPasswordGate
+					title={t("previewDocxPasswordTitle")}
+					body={t("previewDocxPasswordBody", { name })}
+					wrongMessage={t("previewDocxPasswordWrong")}
+					label={t("previewDocxPasswordLabel")}
+					submitLabel={t("previewDocxPasswordSubmit")}
+					progressLabel={t("previewDocxPasswordUnlocking")}
+					message={t("previewDocxNeedsPassword")}
+					enterLabel={t("previewDocxEnterPassword")}
+					verify={verify}
+				/>
+			)
 		case "failed":
 			return (
 				<PreviewUnsupportedState
@@ -152,6 +343,7 @@ export function RtfDocument({
 		case "unopened":
 			return unopened?.() ?? null
 		case "ready":
-			return children(current.state.opened)
+			// Prepared for the other mode: its document may be released already.
+			return current.state.edit === edit ? children(current.state.opened) : <PreviewLoading />
 	}
 }

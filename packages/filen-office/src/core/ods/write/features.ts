@@ -29,8 +29,17 @@ export interface SheetFeatures {
 	readonly notes: ReadonlyMap<string, NoteState> | null
 	readonly links: ReadonlyMap<string, string> | null
 	readonly validations: SheetValidations | null
+	// Cells whose shapes a drawing edit changed, by target "row,col" (drawings/write.ts).
+	readonly shapes?: ReadonlyMap<string, CellShapeEdit>
 	// Target rows a change of these is on.
 	readonly rows: ReadonlySet<number>
+}
+
+// A cell's shapes as an edit left them: elements it holds as written each replaced ("" removes it), and elements
+// placed in it anew, whose addresses are the sheet's now (never moved again as the source's are).
+export interface CellShapeEdit {
+	readonly swap: ReadonlyMap<string, string>
+	readonly add: string
 }
 
 export const NO_FEATURES: SheetFeatures = { notes: null, links: null, validations: null, rows: new Set() }

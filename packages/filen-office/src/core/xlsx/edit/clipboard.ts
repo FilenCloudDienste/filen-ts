@@ -547,7 +547,7 @@ function applyCut(document: XlsxDocument, cut: XlsxClip, plan: CutPlan, log: Cel
 }
 
 // The session's latest copy when `clipId` names it, `text` is still its text and the sheet it came from is still there.
-function ownClip(document: XlsxDocument, clipId: number | undefined, text: string): XlsxClip | null {
+export function ownClip(document: XlsxDocument, clipId: number | undefined, text: string): XlsxClip | null {
 	const held = document.clip
 
 	return held !== null &&
@@ -558,12 +558,12 @@ function ownClip(document: XlsxDocument, clipId: number | undefined, text: strin
 		: null
 }
 
-const NO_ROWS: readonly RowSpan[] = []
+export const NO_ROWS: readonly RowSpan[] = []
 
 // The rows a paste repeated down an area leaves out: while the sheet is filtered and the pasted block is one row
 // (`tileRows`, read only then), the hidden ones, as Excel fills a filtered selection's visible cells only; none
 // otherwise, a taller block landing on consecutive rows.
-function repeatSkips(document: XlsxDocument, model: XlsxSheetModel, tileRows: () => number): readonly RowSpan[] {
+export function repeatSkips(document: XlsxDocument, model: XlsxSheetModel, tileRows: () => number): readonly RowSpan[] {
 	const hidden = filteredOutRows(document, model)
 
 	return hidden.length > 0 && tileRows() === 1 ? hidden : NO_ROWS

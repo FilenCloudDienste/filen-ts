@@ -79,8 +79,9 @@ const MAX_HEADING = 6
 
 // Refused or approximated content, counted per kind for the export's report. shaping: text runs drawn without
 // their font's layout tables (the font asked for more work than the shaping limits allow). untranslated: what the
-// source file shows that the document laid out never held (an RTF's equations, shapes, form fields...).
-export type DocxPdfRefusal = "image" | "placeholder" | "link" | "shaping" | "untranslated"
+// source file shows that the document laid out never held (an RTF's equations, shapes, form fields...). effects: a
+// drawing whose shadows, glow, soft edge, blur or reflection the PDF leaves out (it has no blur of its own).
+export type DocxPdfRefusal = "image" | "placeholder" | "link" | "shaping" | "untranslated" | "effects"
 
 export interface PagePaintContext {
 	readonly writer: PdfWriter
@@ -1588,6 +1589,8 @@ export class DocxPagePainter {
 					drawing,
 					[sx, 0, 0, sy, x, y]
 				)
+
+				if (entry.effects === true) refuse(context, "effects")
 
 				break
 			}

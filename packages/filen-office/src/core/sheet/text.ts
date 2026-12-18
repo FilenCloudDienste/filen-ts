@@ -42,6 +42,7 @@ import { textShiftFeature } from "./shift/text"
 import { textMoveFeature } from "./move/text"
 import { axisMoveOrder, moveAxisSpans } from "./axisSpans"
 import { textSortFeature } from "./sort/text"
+import { textDataToolsFeature } from "./data/text"
 import { sheetText } from "./readText"
 import { defineSheetFeature, sheetRegistry, type SheetChangeSink, type SheetFeature, type SheetHandled } from "./registry"
 import { RenderStyleTable, SheetSession, sessionFeature, type SheetEntrySink, type SheetSessionDocument } from "./session"
@@ -761,16 +762,19 @@ export const textFeature = defineSheetFeature<TextSheetDocument>({
 		"format.apply": { info: { write: true }, run: () => unsupported },
 		"clipboard.paste": {
 			info: { write: true },
-			// A text file's cells hold their text: a values paste is the text read as tab-separated values.
+			// A text file's cells hold their text: a values paste is the text read as tab-separated values. Paste Special's
+			// formats, links, arithmetic and transposing have nothing to work on in one.
 			run: (context, command) =>
-				pasteTexts(
-					context.doc,
-					command.at,
-					command.text,
-					command.values === true ? undefined : command.clip,
-					context.changes,
-					command.target
-				)
+				command.special !== undefined
+					? unsupported
+					: pasteTexts(
+							context.doc,
+							command.at,
+							command.text,
+							command.values === true ? undefined : command.clip,
+							context.changes,
+							command.target
+						)
 		},
 		// Changes no file: no step, and a read-only text file freezes too.
 		"view.freeze": {
@@ -854,6 +858,7 @@ export async function openTextSession(
 					textShiftFeature,
 					textMoveFeature,
 					textSortFeature,
+					textDataToolsFeature,
 					textClipboardHtmlFeature,
 					...features,
 					sessionFeature(own)

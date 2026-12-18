@@ -1,4 +1,5 @@
 import { startTransition, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react"
+import { usePresentationSpelling } from "@/features/presentation/hooks/usePresentationSpelling"
 import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
@@ -68,6 +69,9 @@ import { presentationTextLabels } from "@/features/presentation/components/ribbo
 import { TextLinkHost } from "@/features/presentation/components/ribbon/homeTextControls"
 import { RibbonDialogsHost } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { PresentationSlideRail } from "@/features/presentation/components/slideRail"
+import { MasterViewBar, PresentationMasterRail } from "@/features/presentation/components/masterView"
+import { useMasterView } from "@/features/presentation/hooks/useMasterView"
+import { levelLabel, levelName } from "@/features/presentation/lib/masterView"
 import {
 	presentationTabGroups,
 	presentationTabs,
@@ -83,7 +87,8 @@ import {
 	usePresentationSession,
 	type PresentationEditing,
 	type PresentationEditor as Editor,
-	type PresentationEditorScope
+	type PresentationEditorScope,
+	type PresentationMasterView
 } from "@/features/presentation/hooks/usePresentationSession"
 import { useDeckPresentation, type DeckKeyEvent } from "@/features/presentation/hooks/useDeckPresentation"
 import { presentationEditorKey } from "@/features/presentation/lib/keymap/editor"
@@ -102,6 +107,7 @@ import { parseCombo } from "@filen/shared/keymap"
 import { IN_EDITORS, useAction } from "@/lib/keymap/useAction"
 import type { PreviewKey } from "@/lib/i18n"
 import { PresentationMotionPaths } from "@/features/presentation/components/ribbon/motionPaths"
+import { PresentationShapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawing"
 import { usePresentationActiveDocument } from "@/features/presentation/hooks/usePresentationActiveDocument"
 import { slideTransform } from "@/features/presentation/lib/slideTransformHost"
 import { SelectionTransformRoot } from "@/features/assistant/transform/selectionTransform"
@@ -186,6 +192,7 @@ function SaveState({ saving, dirty }: { saving: boolean; dirty: boolean }) {
 }
 
 const TAB_LABELS: Record<PresentationTabId | PresentationContextualTabId, PreviewKey> = {
+	slideMaster: "previewPptxRibbonTabSlideMaster",
 	home: "previewOfficeRibbonTabHome",
 	insert: "previewOfficeRibbonTabInsert",
 	design: "previewPptxRibbonTabDesign",
@@ -226,7 +233,8 @@ function PresentationRibbon({
 	commands,
 	file,
 	status,
-	replacement
+	replacement,
+	masterView
 }: {
 	editable: boolean
 	info: PresentationDocument["info"]
@@ -243,6 +251,8 @@ function PresentationRibbon({
 	file: ReactNode
 	status: ReactNode
 	replacement: ReactNode
+	// The Slide Master view is open.
+	masterView: boolean
 }) {
 	const { t } = useTranslation("preview")
 	// The context's: the default namespace's, as the group files are given it (they pass ns: "preview").
@@ -255,6 +265,7 @@ function PresentationRibbon({
 		phone,
 		selection: kinds,
 		t: groupT,
+		masterView,
 		...(editor === undefined ? {} : { editor })
 	}
 	// A tab with nothing to offer here (its slice has no commands yet, or none for a deck that can only be viewed) is
@@ -321,9 +332,19 @@ function onEditorKey(
 	overrides: Readonly<Record<string, string>>,
 	zoom: (change: PresentationZoomChange) => void,
 	selectionPane: SelectionPaneStore,
-	focusSlide: () => void
+	focusSlide: () => void,
+	master: PresentationMasterView
 ): void {
 	if (event.defaultPrevented) return
+
+	// In the Slide Master view, New Slide and Duplicate act on layouts (PowerPoint's Insert Layout, Duplicate Layout).
+	const inMaster = master.ref !== undefined
+	const add = inMaster
+		? master.insertLayout
+		: () => {
+				editor.slides.add()
+			}
+	const duplicate = inMaster ? master.duplicateLayout : editor.slides.duplicate
 
 	const action = presentationEditorKey(event, overrides)
 
@@ -347,7 +368,7 @@ function onEditorKey(
 			event.target.closest("[data-fo-text-editor]") !== null
 		) {
 			event.preventDefault()
-			editor.slides.add()
+			add()
 		}
 
 		return
@@ -364,11 +385,11 @@ function onEditorKey(
 			return
 		case "presentation.newSlide":
 			event.preventDefault()
-			editor.slides.add()
+			add()
 			return
 		case "presentation.duplicateSlide":
 			event.preventDefault()
-			editor.slides.duplicate()
+			duplicate()
 			return
 		// Kept from the browser, whose own Ctrl+Plus would scale the ribbon with the slide.
 		case "presentation.zoomIn":
@@ -386,6 +407,22 @@ function onEditorKey(
 		default:
 			return
 	}
+}
+
+// The Slide Master view's rail keys: Delete removes the layout shown.
+function onMasterRailKey(
+	event: KeyboardEvent<HTMLDivElement>,
+	editor: Editor,
+	master: PresentationMasterView,
+	overrides: Readonly<Record<string, string>>
+): boolean {
+	if (!editor.editable || presentationEditorKey(event, overrides) !== "presentation.deleteSlide") return false
+
+	event.preventDefault()
+	event.stopPropagation()
+	master.deleteLayout()
+
+	return true
 }
 
 // The rail's keys: Delete, the moves and Select all act on the slides selected there.
@@ -447,6 +484,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const phone = usePhoneWidth()
 	// The body's keys, with the user's overrides.
 	const textBindings = usePresentationTextBindings()
+	const textSpelling = usePresentationSpelling()
 	const downloads = usePreviewDownloadable()
 	const overrides = useBindings()
 	// Save's key as the user bound it (none when unbound), for the notice of a deck that never saves by itself.
@@ -458,6 +496,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const [mediaControls, setMediaControls] = useState<HTMLDivElement | null>(null)
 	const [notesOpen, setNotesOpen] = useState(() => officeViewSettings().notesPane)
 	const [selectedTab, setSelectedTab] = useState<string>("home")
+	const [editingText, setEditingText] = useState<ShapeRef | undefined>(undefined)
 	const [sectionDialog, setSectionDialog] = useState<"add" | "rename" | null>(null)
 	// The shapes selected on the slide in view (the canvas, the ribbon and the keys share it), one per open deck.
 	const [shapes] = useState(createShapeSelection)
@@ -466,7 +505,6 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const [text] = useState(createTextEditing)
 	// The Selection Pane's state, this editor's own (closed when the deck opens).
 	const [selectionPane] = useState(createSelectionPane)
-	const [editingText, setEditingText] = useState<ShapeRef | undefined>(undefined)
 	// Where a double-click entered the body (slide px): the first caret goes there; "all": Enter, its text selected.
 	const [textAt, setTextAt] = useState<{ readonly x: number; readonly y: number } | "all" | undefined>(undefined)
 	// The find field in place of the command row (Mod+F; with its replace field, the editors' replace key).
@@ -505,16 +543,50 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 
 	usePresentationActiveDocument(deck, index, editor.editable, transformHost, text)
 
-	const ref: SlideRef | undefined = editor.currentRef
+	// The Slide Master view's rename dialog.
+	const [renaming, setRenaming] = useState(false)
+	const slideRender = editor.currentRef === undefined ? undefined : deck.renders.get(editor.currentRef)
+	const masterView = useMasterView({
+		store,
+		document: deck,
+		editor,
+		slideLayout: slideRender?.layout,
+		onRename: () => {
+			setRenaming(true)
+		}
+	})
+	const master: PresentationMasterView = {
+		...masterView,
+		open: () => {
+			setEditingText(undefined)
+			masterView.open()
+			setSelectedTab("slideMaster")
+		},
+		close: () => {
+			setEditingText(undefined)
+			masterView.close()
+			setSelectedTab("view")
+		}
+	}
+	const inMaster = masterView.ref !== undefined
+
+	// The view is offered only at desktop width: a window narrowed to phone width while it is open closes it.
+	if (phone && inMaster) master.close()
+
+	// What the canvas shows and edits: the layout or master in the Slide Master view, else the slide in view.
+	const ref: SlideRef | undefined = masterView.ref ?? editor.currentRef
 	const render = ref === undefined ? undefined : deck.renders.get(ref)
 	// Speaker notes being drafted for the slide in view (its notes pane shows the draft); another slide ends it.
 	const [notesDraft, setNotesDraft] = useState<SlideRef | null>(null)
 
 	if (notesDraft !== null && notesDraft !== ref) setNotesDraft(null)
 
-	// A draft is offered for a slide of an editable deck with text of its own and no notes.
+	// A draft is offered for a slide (never a layout or master) of an editable deck with text of its own and no notes.
 	const notesDraftOffered =
-		editable && render?.notesText === "" && render.layers.some(layer => layer.box !== undefined && layer.text !== undefined)
+		editable &&
+		!inMaster &&
+		render?.notesText === "" &&
+		render.layers.some(layer => layer.box !== undefined && layer.text !== undefined)
 	const startNotesDraft = (): void => {
 		if (ref === undefined) return
 
@@ -584,7 +656,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 
 		const layout = render?.layout
 
-		if (layout === undefined) return
+		// A layout or master has no slide after it to add.
+		if (layout === undefined || inMaster) return
 
 		const at = index + 1
 
@@ -748,7 +821,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	useEditorLayerKeys(rootRef, (event, root) => {
 		if (show.onKey(event) || onPaneKey(event, root, focusCanvas)) return
 
-		onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas)
+		onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas, master)
 	})
 
 	const scope: PresentationEditorScope = {
@@ -770,7 +843,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 			},
 			askSection: setSectionDialog,
 			openFind,
-			zoom: { scale, fit: zoomMode === "fit", set: zoomBy }
+			zoom: { scale, fit: zoomMode === "fit", set: zoomBy },
+			master
 		}
 	}
 	const session = deck.session
@@ -784,6 +858,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const pictures = usePresentationPictures(slideEditor)
 	const clipboard = usePresentationClipboard({
 		editor,
+		canvas: ref,
+		masterView: inMaster,
 		selection: shapes,
 		slideEditor,
 		rootRef,
@@ -885,9 +961,27 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					)
 						return
 
-					onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas)
+					onEditorKey(event, editor, overrides, zoomBy, selectionPane, focusCanvas, master)
 					onPageKey(event, show.showing, step => {
-						go(step === "first" ? 0 : step === "last" ? count - 1 : index + step)
+						if (!inMaster) {
+							go(step === "first" ? 0 : step === "last" ? count - 1 : index + step)
+
+							return
+						}
+
+						// The Slide Master view pages through its masters and layouts.
+						const levels = masterView.levels
+						const at = levels.findIndex(level => level.ref === masterView.ref)
+						const next =
+							levels[
+								step === "first"
+									? 0
+									: step === "last"
+										? levels.length - 1
+										: Math.max(0, Math.min(levels.length - 1, at + step))
+							]
+
+						if (next !== undefined) master.show(next.ref)
 					})
 				}}
 			>
@@ -906,7 +1000,9 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					file={fileMenu}
 					status={status}
 					replacement={replacement}
+					masterView={inMaster}
 				/>
+				{inMaster ? <MasterViewBar /> : null}
 				<LegacyPresentationBar
 					format={info?.format}
 					saveCopy={saveCopy}
@@ -916,7 +1012,15 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					extra={autosaveNotice}
 				/>
 				<div className={phone ? "flex min-h-0 flex-1 flex-col-reverse" : "flex min-h-0 flex-1"}>
-					{railOpen && count > 0 ? (
+					{inMaster ? (
+						<PresentationMasterRail
+							document={deck}
+							store={store}
+							levels={masterView.levels}
+							master={master}
+							onCommandKey={event => onMasterRailKey(event, editor, master, overrides)}
+						/>
+					) : railOpen && count > 0 ? (
 						<SlideListContextMenu>
 							<PresentationSlideRail
 								document={deck}
@@ -965,7 +1069,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 								{...(slideEditor === undefined ? {} : pictureDrop)}
 								className="relative min-h-0 flex-1 bg-muted/40 p-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
 							>
-								{count === 0 ? (
+								{count === 0 && !inMaster ? (
 									<p className="flex size-full items-center justify-center p-4 text-center text-sm text-muted-foreground">
 										{t("previewPptxEmptyDeck")}
 									</p>
@@ -975,7 +1079,11 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 										size={size}
 										painter={editor.editable ? paintEditorSlide : paintSlide}
 										{...(session === undefined ? {} : { session })}
-										label={t("previewPptxSlideLabel", { current: index + 1, total: count })}
+										label={
+											masterView.level === undefined
+												? t("previewPptxSlideLabel", { current: index + 1, total: count })
+												: levelLabel(t, masterView.level)
+										}
 										actionLabel={(action, layer) => actionLabel(t, action, layer)}
 										mode={editor.editable ? "edit" : "view"}
 										actions={show.actions}
@@ -1019,6 +1127,10 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 														editor={slideEditor}
 														scale={scale}
 													/>
+													<PresentationShapeDrawing
+														editor={slideEditor}
+														scale={scale}
+													/>
 													<div
 														ref={setMediaControls}
 														className="pointer-events-none absolute inset-0"
@@ -1035,6 +1147,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 															scale={scale}
 															editing={text}
 															bindings={textBindings}
+															{...(textSpelling === undefined ? {} : { spelling: textSpelling })}
 															labels={presentationTextLabels(t)}
 															{...(render === undefined ? {} : { render })}
 															{...(textAt === undefined
@@ -1061,9 +1174,10 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 								{show.showing || slideEditor === undefined ? null : <AnimationPreview editor={slideEditor} />}
 							</div>
 						</SlideCanvasContextMenu>
-						{count > 0 ? (
+						{count > 0 && !inMaster ? (
 							<PresentationNotesPane
 								text={render?.notesText ?? ""}
+								spelling={textSpelling}
 								phone={phone}
 								collapsed={!notesOpen}
 								onCollapsedChange={collapsed => {
@@ -1089,14 +1203,14 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 							/>
 						) : null}
 					</SelectionTransformRoot>
-					{show.showing ? null : (
+					{show.showing || inMaster ? null : (
 						<AnimationPane
 							editor={slideEditor}
 							editable={editor.editable}
 							phone={phone}
 						/>
 					)}
-					{show.showing ? null : (
+					{show.showing || inMaster ? null : (
 						<PresentationCommentsPane
 							editor={slideEditor}
 							editable={editor.editable}
@@ -1115,6 +1229,26 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 					)}
 				</div>
 				{show.layer}
+				<InputDialog
+					open={renaming && masterView.level !== undefined}
+					pending={false}
+					title={t("previewPptxMasterRenameTitle")}
+					body={t("previewPptxMasterRenameBody")}
+					label={t("previewPptxMasterRenameLabel")}
+					initialValue={masterView.level === undefined ? "" : levelName(t, masterView.level)}
+					submitLabel={t("previewPptxMasterRenameSubmit")}
+					validate={value => value.trim() !== ""}
+					onOpenChange={open => {
+						if (!open) setRenaming(false)
+					}}
+					onSubmit={value => {
+						const node = masterView.ref
+
+						setRenaming(false)
+
+						if (node !== undefined) void editor.command({ family: "slide", kind: "renameLayout", node, name: value.trim() })
+					}}
+				/>
 				<InputDialog
 					open={sectionDialog !== null}
 					pending={false}

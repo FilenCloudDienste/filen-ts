@@ -1,5 +1,7 @@
 import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { DrawingList } from "../../drawingml/displayList"
+import { carriesShadow, elementEffects } from "../../drawingml/elementEffects"
+import type { ShapeEffect } from "../../drawingml/fill"
 import type { ImageResolver } from "../../drawingml/picture"
 import { D, drawingReader } from "../../drawingml/reader"
 import { convertGraphic, type ShapeContext } from "../../drawingml/shape"
@@ -13,8 +15,9 @@ import type { DrawingObjectRecord } from "./read"
 import type { DrawingStore } from "./store"
 
 // One drawing object as a display list (core/drawingml), drawn into the frame of its own size: pictures, shapes,
-// connectors and groups through the shared shape walker, EMF and WMF pictures converted into the list. Media are
-// named by part, never read here (the renderer asks for them); charts and other graphic frames are not drawn here.
+// connectors and groups through the shared shape walker with their effects (shadows on the items, a grouped element's
+// others around its items, the object's own around the whole drawing), EMF and WMF pictures converted into the list.
+// Media are named by part, never read here (the renderer asks for them); charts and other graphic frames are not drawn here.
 
 // What a renderer gets: a compact display list (every typed array owns its buffer).
 export interface SheetDrawingData {
@@ -32,6 +35,10 @@ export interface SheetDrawingData {
 	readonly shadows: DrawingList["shadows"]
 	readonly clips?: DrawingList["clips"]
 	readonly itemClips?: Int32Array
+	readonly elementEffects?: DrawingList["elementEffects"]
+	readonly itemEffects?: Int32Array
+	// What is drawn around the whole drawing (glow, soft edge, reflection, further shadows), absent for none.
+	readonly effects?: readonly ShapeEffect[]
 }
 
 // The 12 scheme colours of SpreadsheetML's theme, in clrScheme order (the workbook's theme reads them so).
@@ -106,7 +113,7 @@ function extentOf(anchor: DrawingAnchor | null): { cx: number; cy: number } {
 	return { cx: 96 * EMU_PER_PX, cy: 96 * EMU_PER_PX }
 }
 
-export function compact(list: DrawingList): SheetDrawingData {
+export function compact(list: DrawingList, effects?: readonly ShapeEffect[]): SheetDrawingData {
 	const out = list.compact()
 
 	return {
@@ -123,7 +130,9 @@ export function compact(list: DrawingList): SheetDrawingData {
 		images: out.images.map(image => (image.bytes === undefined ? image : { ...image, bytes: image.bytes.slice() })),
 		texts: out.texts,
 		shadows: out.shadows,
-		...(out.itemClips === null ? {} : { clips: out.clips, itemClips: out.itemClips })
+		...(out.itemClips === null ? {} : { clips: out.clips, itemClips: out.itemClips }),
+		...(out.itemEffects === null ? {} : { elementEffects: out.elementEffects, itemEffects: out.itemEffects }),
+		...(effects === undefined || effects.length === 0 ? {} : { effects })
 	}
 }
 
@@ -162,8 +171,9 @@ export async function renderObject(
 		const theme = await workbookDrawingTheme(store.workbook)
 		const size = frameSize(document, object)
 		const parent = document.parent(object.content)
+		const context: ShapeContext = { list: new DrawingList(), theme, images, effects: true, ...(frame === undefined ? {} : { frame }) }
 		const result = convertGraphic(
-			{ list: new DrawingList(), theme, images, effects: false, ...(frame === undefined ? {} : { frame }) },
+			context,
 			document,
 			// The walker draws the children of the node it is given: the content alone, through its parent.
 			parent,
@@ -174,8 +184,10 @@ export async function renderObject(
 		if (object.kind === "graphic" && result.list.itemCount === 0) return { kind: "placeholder", reason: "graphic" }
 
 		const list = await expandMetafiles(result.list, image => metafile(store, image.partName))
+		// What the element draws around itself beyond its items' shadows (§20.1.8).
+		const outer = elementEffects(context, drawingReader(document), object.content, carriesShadow(result.list))
 
-		return { kind: "drawing", drawing: compact(list) }
+		return { kind: "drawing", drawing: compact(list, outer.effects) }
 	} catch {
 		return { kind: "placeholder", reason: "failed" }
 	}

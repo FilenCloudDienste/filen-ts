@@ -3,21 +3,34 @@ import type { EditorState, Transaction } from "prosemirror-state"
 import { Item, type StoryPart } from "../model/index"
 import {
 	EMPTY_PARAGRAPH,
+	type ColorProps,
 	type ParagraphProps,
 	type ResolvedRunProps,
 	type ParagraphBordersProps,
 	type RunProps,
-	type SpacingProps
+	type ShadingProps,
+	type SpacingProps,
+	type TabStop
 } from "../props/index"
 import type { Numbering, NumberingLevel } from "../numbering/index"
 import type { ParagraphFormat } from "../styles/index"
 import { HIGHLIGHT_COLORS } from "../theme/color"
-import type { DocxHighlightColor } from "./commands/formatting"
+import type { DocxHighlightColor, DocxShadingFill } from "./commands/formatting"
 import type { DocxEditContext } from "./context"
 import { formattingMarks, runPropsOf } from "./formatting"
+import { choiceKind, type DocxListLevelDefinition, type ListKind, type ListLevelChoice, type ListStart } from "./listLibrary"
 import { MarkChanges, MarkSetChanges, sameSet } from "./marks"
 import { holdsFormatting } from "../fields/format"
-import { FORMATTING_MARKS, NO_SOURCE, docxSchema, inlineLevel, type ColorAttrs, type IndentAttrs } from "./schema"
+import {
+	FORMATTING_MARKS,
+	NO_SOURCE,
+	PARAGRAPH_FLAGS,
+	docxSchema,
+	inlineLevel,
+	type ColorAttrs,
+	type IndentAttrs,
+	type ParagraphFlag
+} from "./schema"
 
 const NO_MARKS: readonly Mark[] = []
 
@@ -29,22 +42,59 @@ export function caretMarks(state: EditorState, formats: FormatResolver): readonl
 	return state.storedMarks ?? formats.emptyParagraphMarks($from) ?? $from.marks()
 }
 
-export type ListKind = "bullet" | "numbered"
+export type { ListKind, ListStart } from "./listLibrary"
 
 // A list a command started: its kind, and the existing w:num whose definition (w:abstractNum) the new
 // w:num takes over, restarting the count; null for a new definition.
 export interface NewList {
 	readonly kind: ListKind
+	// The list whose definition it is an instance of: a w:num of the document, or a list a command made with a
+	// definition of its own (negative). It shares that w:abstractNum, so it counts on with the lists on it
+	// (ECMA-376 §17.9.16). null: a definition of its own.
 	readonly basedOn: number | null
 	// A numbered list AutoFormat started from a typed number ("3. ", "b) "): its first level's format, the text
 	// after the number and the first number, in a definition of its own.
 	readonly first?: ListStart
+	// A library format or one-level definition the new definition takes (Bullets, Numbering, Multilevel list,
+	// Define New Bullet or Number Format).
+	readonly library?: ListLevelChoice
+	// A multilevel definition of its own (Define New Multilevel List): every level's.
+	readonly defined?: readonly DocxListLevelDefinition[]
+	// On a base: one-level formats its levels take in place of the base's (w:lvlOverride/w:lvl).
+	readonly levels?: readonly ListLevelChoice[]
+	// The level the list restarts at and its first number (Restart at 1, Set Numbering Value): the w:num's
+	// w:startOverride (§17.9.27), with the level definitions the base's w:num overrides. Without it a list on a
+	// base takes all of the base's w:num overrides (it numbers as the base does).
+	readonly start?: { readonly level: number; readonly value: number }
 }
 
-export interface ListStart {
-	readonly format: "decimal" | "lowerLetter" | "upperLetter" | "lowerRoman" | "upperRoman"
-	readonly suffix: "." | ")"
-	readonly start: number
+// The kind of level `ilvl` of a list a command made: a level format it set, else its base's level; undefined
+// for a level numbered "none".
+export function newListKind(
+	list: NewList,
+	ilvl: number,
+	numbering: Numbering | undefined,
+	lists: ReadonlyMap<number, NewList>
+): ListKind | undefined {
+	const own = list.levels?.find(level => level.level === ilvl)
+
+	if (own !== undefined) return choiceKind(own)
+
+	const defined = list.defined?.[ilvl]
+
+	if (defined !== undefined) return listKind(defined.format)
+	if (list.basedOn === null) return list.kind
+
+	if (list.basedOn < 0) {
+		const base = lists.get(list.basedOn)
+
+		// A base is a list of its own definition (basedOn null), so this ends there.
+		return base === undefined ? list.kind : base.basedOn !== null ? base.kind : newListKind(base, ilvl, numbering, lists)
+	}
+
+	const level = numbering?.level(list.basedOn, ilvl)
+
+	return level === undefined ? list.kind : listKind(level.level.format)
 }
 
 export type RunToggle = "bold" | "italic" | "underline" | "strike"
@@ -116,6 +166,24 @@ export function colorKey(attrs: ColorAttrs): string {
 	return attrs.value === null || attrs.value === "auto" ? "auto" : attrs.value.toUpperCase()
 }
 
+// A command's fill as w:shd writes it: its RGB value with the theme colour it is (the value the document's theme
+// gives that colour, the command's where the document has no theme), or null for none.
+export function fillOf(context: DocxEditContext, shading: DocxShadingFill): ColorProps | null {
+	const { fill, theme, tint, shade } = shading
+
+	if (fill === null) return null
+	if (theme === undefined) return { val: fill.toUpperCase() }
+
+	const color: ColorProps = {
+		val: fill,
+		themeColor: theme,
+		...(tint === undefined ? {} : { themeTint: tint }),
+		...(shade === undefined ? {} : { themeShade: shade })
+	}
+
+	return { ...color, val: (context.resolver.color(color) ?? fill).toUpperCase() }
+}
+
 // Built-in styles commands add whose type is not paragraph, or whose id Word does not make from the name.
 const BUILT_IN_STYLES: Readonly<Record<string, { readonly type: "paragraph" | "character"; readonly id: string }>> = {
 	"annotation text": { type: "paragraph", id: "CommentText" },
@@ -155,7 +223,8 @@ export function builtInStyleId(context: DocxEditContext, name: string): string {
 	const base = BUILT_IN_STYLES[name]?.id ?? name.replace(/(^|\s)(\S)/g, (_match, _space: string, letter: string) => letter.toUpperCase())
 	let id = base
 
-	for (let n = 1; styles.byId(id) !== undefined || context.newStyles.has(id); n++) id = `${base}${n}`
+	for (let n = 1; styles.byId(id) !== undefined || context.newStyles.has(id) || context.createdStyleIds.has(id.toLowerCase()); n++)
+		id = `${base}${n}`
 
 	context.newStyles.set(id, name)
 
@@ -356,7 +425,11 @@ function saysSource(node: Node, source: ParagraphProps): boolean {
 		attrs["align"] === (source.alignment ?? null) &&
 		attrs["indent"] === (source.indent ?? null) &&
 		attrs["spacing"] === (source.spacing ?? null) &&
-		attrs["borders"] === (source.borders ?? null)
+		attrs["borders"] === (source.borders ?? null) &&
+		attrs["tabs"] === (source.tabs ?? null) &&
+		attrs["outlineLevel"] === (source.outlineLevel ?? null) &&
+		attrs["shading"] === (source.shading ?? null) &&
+		PARAGRAPH_FLAGS.every(flag => attrs[flag] === (source[flag] ?? null))
 	)
 }
 
@@ -374,7 +447,7 @@ export class FormatResolver {
 	private readonly sourceList: ParagraphProps[] = []
 	private readonly sourceIds = new Map<ParagraphProps, number>()
 	private readonly sourceFormats: (ParagraphFormat | undefined)[] = []
-	private readonly edited = new WeakMap<object, ParagraphFormat>()
+	private edited = new WeakMap<object, ParagraphFormat>()
 	private readonly styleParagraphs = new Map<string | null, ParagraphFormat>()
 	private readonly characterStyles = new Map<string | null, RunProps>()
 	private readonly overrides = new WeakMap<ParagraphProps, Map<string, ParagraphProps>>()
@@ -383,18 +456,31 @@ export class FormatResolver {
 	// large selection adds nothing per run.
 	private readonly markKeys = new WeakMap<Mark, string>()
 	private readonly formattings = new Map<string, Formatting>()
-	private readonly trie: TrieNode = { next: undefined, leaf: [undefined, undefined] }
+	private trie: TrieNode = { next: undefined, leaf: [undefined, undefined] }
 	private readonly interned = new WeakMap<ResolvedRunProps, Map<string, RunValues>>()
 	// Paragraph-mark marks by w:pPr/w:rPr node, and by its interned properties (shared by equal marks).
 	private markMarks: Map<number, readonly Mark[]> | undefined = undefined
 	private readonly markMarksByProps = new WeakMap<RunProps, readonly Mark[]>()
 	// Lists created in this session (negative numIds) and their kind.
 	readonly newLists: Map<number, NewList>
+	// Counts forget(): what was derived from resolved formats is stale once it changes.
+	generation = 0
 
 	constructor(context: DocxEditContext, part: StoryPart) {
 		this.context = context
 		this.part = part
 		this.newLists = context.newLists
+	}
+
+	// The resolver's style or list definitions changed (PropertyResolver.redefine): what was resolved with the old
+	// ones is forgotten. Direct properties stay (they do not depend on definitions).
+	forget(): void {
+		this.generation++
+		this.sourceFormats.length = 0
+		this.edited = new WeakMap()
+		this.styleParagraphs.clear()
+		this.formattings.clear()
+		this.trie = { next: undefined, leaf: [undefined, undefined] }
 	}
 
 	// The paragraph properties of a paragraph node's source w:pPr (none for a new paragraph), by source item:
@@ -510,8 +596,12 @@ export class FormatResolver {
 		const indent = node.attrs["indent"] as IndentAttrs | null
 		const spacing = node.attrs["spacing"] as SpacingProps | null
 		const borders = node.attrs["borders"] as ParagraphBordersProps | null
+		const tabs = node.attrs["tabs"] as readonly TabStop[] | null
+		const outlineLevel = node.attrs["outlineLevel"] as number | null
+		const shading = node.attrs["shading"] as ShadingProps | null
+		const flags = PARAGRAPH_FLAGS.map(flag => node.attrs[flag] as boolean | null)
 
-		const key = JSON.stringify([styleId, numId, ilvl, align, indent, spacing, borders])
+		const key = JSON.stringify([styleId, numId, ilvl, align, indent, spacing, borders, tabs, outlineLevel, shading, flags])
 		let bySource = this.overrides.get(source)
 
 		if (bySource === undefined) {
@@ -529,11 +619,29 @@ export class FormatResolver {
 				indent: _indent,
 				spacing: _spacing,
 				borders: _borders,
+				tabs: _tabs,
+				outlineLevel: _outlineLevel,
+				shading: _shading,
+				keepNext: _keepNext,
+				keepLines: _keepLines,
+				pageBreakBefore: _pageBreakBefore,
+				widowControl: _widowControl,
+				contextualSpacing: _contextualSpacing,
 				...rest
 			} = source
+			const own: Partial<Record<ParagraphFlag, boolean>> = {}
+
+			PARAGRAPH_FLAGS.forEach((flag, index) => {
+				const value = flags[index]
+
+				if (value !== null && value !== undefined) own[flag] = value
+			})
 
 			direct = {
 				...rest,
+				...own,
+				...(outlineLevel !== null ? { outlineLevel } : {}),
+				...(shading !== null ? { shading } : {}),
 				...(styleId !== null ? { styleId } : {}),
 				...(numId !== null
 					? { numbering: ilvl === null ? { numId } : { numId, ilvl } }
@@ -543,7 +651,8 @@ export class FormatResolver {
 				...(align !== null ? { alignment: align } : {}),
 				...(indent !== null ? { indent } : {}),
 				...(spacing !== null ? { spacing } : {}),
-				...(borders !== null ? { borders } : {})
+				...(borders !== null ? { borders } : {}),
+				...(tabs !== null ? { tabs } : {})
 			}
 			bySource.set(key, direct)
 		}
@@ -853,8 +962,9 @@ export class FormatResolver {
 
 		if (direct !== null && direct < 0) {
 			const list = this.newLists.get(direct)
+			const kind = list === undefined ? undefined : newListKind(list, ilvl, this.context.numbering, this.newLists)
 
-			return list === undefined ? undefined : { kind: list.kind, numId: direct, ilvl }
+			return kind === undefined ? undefined : { kind, numId: direct, ilvl }
 		}
 
 		if (numbering === undefined || numbering.numId <= 0) return undefined

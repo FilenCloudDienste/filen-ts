@@ -66,6 +66,7 @@ describe("RTF document opened for editing before its proof", () => {
 		render(
 			<RtfDocument
 				item={ITEM}
+				name="letter.rtf"
 				bytes={new Uint8Array([9])}
 				edit
 			>
@@ -84,6 +85,7 @@ describe("RTF document opened for editing before its proof", () => {
 		render(
 			<RtfDocument
 				item={ITEM}
+				name="letter.rtf"
 				bytes={new Uint8Array([9])}
 				edit
 			>
@@ -108,6 +110,7 @@ describe("RTF document opened for editing before its proof", () => {
 		const view = render(
 			<RtfDocument
 				item={ITEM}
+				name="letter.rtf"
 				bytes={new Uint8Array([9])}
 				edit
 			>

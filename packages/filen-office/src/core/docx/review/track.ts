@@ -16,7 +16,7 @@ import {
 	markRemarking,
 	markTyping
 } from "../edit/invariants/core"
-import { FORMATTING_MARKS, NO_SOURCE, docxSchema, inlineLevel, type IndentAttrs, type MarkerKind, type SpacingAttrs } from "../edit/schema"
+import { FORMATTING_MARKS, NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, inlineLevel, type MarkerKind, type ParagraphAttrs } from "../edit/schema"
 import { SetAttrsStep } from "../edit/attrs"
 import { insidePair } from "../edit/invariants/codePoints"
 import { MarkChanges, SetMarkSetsStep, SetMarksStep, markStepsOf, type MarkStep } from "../edit/marks"
@@ -26,7 +26,6 @@ import { Item, Revision, RevisionFlag, type StoryPart } from "../model/index"
 import { simpleFieldRewritable } from "../fields/evaluate"
 import { wantReviewIndex } from "./index"
 import { equationDeleted, equationFault, trackedDeletion } from "../math/edit"
-import type { ParagraphBordersProps } from "../props/index"
 import { Names, Out } from "../write/markup"
 import { sameFormatting, writeRunProperties } from "../write/runs"
 import { W_NAMESPACE, sectionWritten } from "../write/source"
@@ -55,19 +54,21 @@ export interface RevisionStamp {
 	readonly element?: number
 }
 
-// The direct paragraph properties a command changes (the attributes w:pPrChange records); `spacing` where the
-// editing schema has it.
-export interface ParagraphAttrs {
-	readonly styleId: string | null
-	readonly numId: number | null
-	readonly ilvl: number | null
-	readonly align: string | null
-	readonly indent: IndentAttrs | null
-	readonly spacing: SpacingAttrs | null
-	readonly borders: ParagraphBordersProps | null
-}
+export type { ParagraphAttrs }
 
-export const PARAGRAPH_ATTRS: readonly (keyof ParagraphAttrs)[] = ["styleId", "numId", "ilvl", "align", "indent", "spacing", "borders"]
+export const PARAGRAPH_ATTRS: readonly (keyof ParagraphAttrs)[] = [
+	"styleId",
+	"numId",
+	"ilvl",
+	"align",
+	"indent",
+	"spacing",
+	"borders",
+	"tabs",
+	...PARAGRAPH_FLAGS,
+	"outlineLevel",
+	"shading"
+]
 
 // The value of a paragraph's paragraph_change node mark: what tracked changes recorded on it.
 export interface ParagraphChange {
@@ -137,17 +138,7 @@ export function setParagraphChange(tr: Transaction, pos: number, node: Node, cha
 }
 
 export function paragraphAttrs(node: Node): ParagraphAttrs {
-	const a = node.attrs
-
-	return {
-		styleId: a["styleId"] as string | null,
-		numId: a["numId"] as number | null,
-		ilvl: a["ilvl"] as number | null,
-		align: a["align"] as string | null,
-		indent: a["indent"] as IndentAttrs | null,
-		spacing: a["spacing"] as SpacingAttrs | null,
-		borders: a["borders"] as ParagraphBordersProps | null
-	}
+	return Object.fromEntries(PARAGRAPH_ATTRS.map(name => [name, node.attrs[name]])) as ParagraphAttrs
 }
 
 // Run-level content a tracked change marks: text and run atoms, not Word's bookkeeping, comment references,

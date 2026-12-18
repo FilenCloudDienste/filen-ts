@@ -34,6 +34,8 @@ type GridShortcut =
 	| "showFormulas"
 	| "insertCells"
 	| "deleteCells"
+	| "groupOutline"
+	| "ungroupOutline"
 	| "bold"
 	| "italic"
 	| "underline"
@@ -59,6 +61,7 @@ const APP_ACTIONS = [
 	"exportCsv",
 	"exportPdf",
 	"pasteValues",
+	"pasteSpecial",
 	"formatCells",
 	"fontGrow",
 	"fontShrink",
@@ -86,6 +89,9 @@ const APP_ACTIONS = [
 	"sortAscending",
 	"sortDescending",
 	"dataValidation",
+	"removeDuplicates",
+	"textToColumns",
+	"formatAsTable",
 	"openDropdown",
 	"hyperlink",
 	"note",
@@ -164,6 +170,8 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("deleteCells", "mod+minus,mod+subtract", "mod+minus,ctrl+minus"),
 	// Excel's Paste Values.
 	entry("pasteValues", "mod+shift+v"),
+	// Excel's Paste Special dialog (Ctrl+Alt+V; Ctrl+Command+V on a Mac).
+	entry("pasteSpecial", "mod+alt+v", "mod+ctrl+v"),
 	entry("clearFormats", ""),
 	entry("clearAll", ""),
 	// Selecting.
@@ -213,6 +221,10 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("hideColumns", "mod+0", "ctrl+0"),
 	entry("unhideRows", "mod+shift+9", "ctrl+shift+9"),
 	entry("unhideColumns", "mod+shift+0", "ctrl+shift+0"),
+	// "Group rows or columns: Alt+Shift+Right arrow key", Ungroup with the left one (Option on a Mac, as in Excel for
+	// the web: browsers keep Command+Shift+J).
+	entry("groupOutline", "alt+shift+arrowright"),
+	entry("ungroupOutline", "alt+shift+arrowleft"),
 	entry("autofitRows", ""),
 	entry("autofitColumns", ""),
 	// The sheet's floating objects: the first in view, then Tab cycles them ("Keyboard shortcuts in Excel": Ctrl+Alt+5,
@@ -251,6 +263,10 @@ export const SHEET_SHORTCUTS: readonly ShortcutEntry[] = [
 	entry("sortAscending", ""),
 	entry("sortDescending", ""),
 	entry("dataValidation", ""),
+	entry("removeDuplicates", ""),
+	entry("textToColumns", ""),
+	// Excel's Insert Table: Ctrl+L (the browser keeps Ctrl+T for a new tab), Control+T on a Mac.
+	entry("formatAsTable", "mod+l", "ctrl+t"),
 	// Opens the selected drop-down: an autofilter's menu, a validation list (Option+Down on a Mac).
 	entry("openDropdown", "alt+arrowdown"),
 	// Inserting and reviewing.

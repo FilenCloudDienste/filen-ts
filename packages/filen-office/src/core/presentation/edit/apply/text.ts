@@ -14,7 +14,8 @@ import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../
 import { cloneModel, digestOf, findShape, sameDigest } from "../changes"
 import { matcherOf, replaceInBody } from "../find"
 import type { DeckOp, OpOf, TextOp } from "../ops"
-import { type SourceReading } from "./shape"
+import { moveLock, type SourceReading } from "./shape"
+import { withGluedEnds } from "./connectors"
 import { applyTable, replaceInFrame } from "./table"
 import { remapParagraphs } from "./timing"
 import { odpParagraphTargets } from "../../../anim/odf"
@@ -544,8 +545,20 @@ export const applyText: ApplyFamily<TextOp> = {
 		switch (op.kind) {
 			case "setText":
 				return setText(deck, op, context)
-			case "setAutofitResult":
-				return setAutofit(deck, op, context)
+			case "setAutofitResult": {
+				const node = op.height === undefined ? undefined : deck.nodes.get(op.target.slide)
+
+				// A box that grows to its text carries the connectors glued to it along.
+				return node === undefined
+					? setAutofit(deck, op, context)
+					: withGluedEnds(
+							deck,
+							node,
+							context,
+							(shape, at) => moveLock(shape, at) === undefined,
+							() => setAutofit(deck, op, context)
+						)
+			}
 			case "replace":
 				return replace(deck, op, context)
 		}

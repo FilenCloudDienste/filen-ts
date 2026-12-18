@@ -1,12 +1,13 @@
 import type { Node } from "prosemirror-model"
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import { changeDrawing, croppedExtent, drawingState, type DrawingChanges } from "../../../core/docx/objects/edit"
+import { DOCX_SHAPE_GALLERY } from "../../../core/docx/edit/commands/drawings"
 import { docxSchema, type DocxEditorCommand, type DocxEditorSession } from "../harness"
 import { textblocks } from "./base"
 import type { EditOp, OpContext, Rand } from "./index"
 
-// Pictures, shapes, charts and text boxes as objects: resize, move, wrap, rotate, crop, describe and delete the
-// document's drawings and insert new pictures, through the drawing commands under the paged editor (whose
+// Pictures, shapes, charts and text boxes as objects: resize, move, wrap, rotate, crop, describe, restack, fill,
+// outline and delete the document's drawings and insert new pictures, shapes, text boxes and WordArt, through the drawing commands under the paged editor (whose
 // pages must stay those of the saved file); overrides set raw (extreme values included) and new pictures
 // inserted raw for the writer and Gate 2; a resize and a new picture in the scripted suite.
 
@@ -210,6 +211,35 @@ function newPicture(session: DocxEditorSession, rand: Rand | undefined): string 
 	}
 }
 
+// A shape, text box or WordArt from the Insert tab where a random caret is.
+function insertShape(context: OpContext): string {
+	const session = context.session
+	const blocks = textblocks(session.state.doc)
+
+	if (context.editor === undefined || blocks.length === 0) return "noop"
+
+	const block = pick(context.rand, blocks)
+	const at = block.pos + 1 + Math.floor(context.rand() * (block.node.content.size + 1))
+
+	try {
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+	} catch {
+		return "noop"
+	}
+
+	const roll = context.rand()
+	const groups = Object.values(DOCX_SHAPE_GALLERY)
+	const command: DocxEditorCommand =
+		roll < 0.6
+			? { type: "shape.insert", preset: pick(context.rand, pick(context.rand, groups)) }
+			: { type: "textBox.insert", text: pick(context.rand, TEXTS.slice(2)), wordArt: roll > 0.85 }
+
+	return `${command.type}@${String(at)} -> ${context.execute(command.type, command)}`
+}
+
+const COLORS = ["none", "FF0000", "4472C4", "000000"] as const
+const ORDERS = ["forward", "front", "backward", "back"] as const
+
 export const drawingOps: readonly EditOp[] = [
 	paged("drawingResize", 3, context => onDrawing(context, (node, rand) => resize(node, rand, context.session))),
 	paged("drawingWrap", 2, context => onDrawing(context, (_node, rand) => ({ type: "drawing.wrap", mode: pick(rand, WRAPS) }))),
@@ -233,6 +263,17 @@ export const drawingOps: readonly EditOp[] = [
 	paged("drawingAltText", 1, context => onDrawing(context, (_node, rand) => ({ type: "drawing.altText", text: pick(rand, TEXTS) }))),
 	paged("drawingDelete", 1, context => onDrawing(context, () => ({ type: "drawing.delete" }))),
 	paged("imageInsert", 2, insertPicture),
+	paged("shapeInsert", 2, insertShape),
+	paged("drawingOrder", 1, context => onDrawing(context, (_node, rand) => ({ type: "drawing.order", to: pick(rand, ORDERS) }))),
+	paged("drawingFill", 1, context => onDrawing(context, (_node, rand) => ({ type: "drawing.fill", color: pick(rand, COLORS) }))),
+	paged("drawingOutline", 1, context =>
+		onDrawing(context, (_node, rand) => ({
+			type: "drawing.outline",
+			color: pick(rand, COLORS),
+			...(rand() < 0.5 ? { width: pick(rand, [0, 6350, 28575]) } : {})
+		}))
+	),
+	paged("drawingText", 1, context => onDrawing(context, (_node, rand) => ({ type: "drawing.text", text: pick(rand, TEXTS) }))),
 	{ name: "drawingRaw", harness: "damage", weight: 3, run: rawOverrides },
 	{ name: "pictureRaw", harness: "damage", weight: 1, run: context => newPicture(context.session, context.rand) },
 	{

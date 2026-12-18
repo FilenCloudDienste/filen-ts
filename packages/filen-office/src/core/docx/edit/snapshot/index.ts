@@ -2,7 +2,7 @@ import type { EditorState } from "prosemirror-state"
 import type { DocxEditContext } from "../context"
 import type { DocxEditorSession } from "../session"
 import { commentOf, type DocxCommentContext } from "./comments"
-import { drawingOf, type DocxDrawingContext } from "./drawing"
+import { drawingOf, drawingsOf, type DocxDrawingContext } from "./drawing"
 import { fieldOf, type DocxFieldContext, type DocxFieldRefusal } from "./field"
 import { linkOf, valuesOf, type DocxLinkContext, type DocxValuesSnapshot } from "./formats"
 import { equationOf, type DocxEquationContext } from "./math"
@@ -27,6 +27,8 @@ export interface DocxContextSnapshot {
 	readonly story: DocxStoryContext
 	readonly table: DocxTableContext | null
 	readonly drawing: DocxDrawingContext | null
+	// The drawings a selection of several is (positions in the story's document); null for any other selection.
+	readonly drawings: readonly number[] | null
 	readonly control: DocxControlContext | null
 	readonly field: DocxFieldContext | null
 	readonly link: DocxLinkContext | null
@@ -40,7 +42,7 @@ export interface DocxProvidedSnapshot {
 	readonly review: DocxReviewSnapshot
 }
 
-const CONTEXT_KEYS = ["story", "table", "drawing", "control", "field", "link", "comment", "equation"] as const
+const CONTEXT_KEYS = ["story", "table", "drawing", "drawings", "control", "field", "link", "comment", "equation"] as const
 
 // The providers' parts for `input`; `previous` (the last snapshot's) is returned as far as nothing changed.
 export function providedSnapshot(input: SnapshotInput, previous: DocxProvidedSnapshot | undefined): DocxProvidedSnapshot {
@@ -48,6 +50,7 @@ export function providedSnapshot(input: SnapshotInput, previous: DocxProvidedSna
 		story: storyOf(input),
 		table: tableOf(input),
 		drawing: drawingOf(input),
+		drawings: drawingsOf(input),
 		control: controlOf(input),
 		field: fieldOf(input),
 		link: linkOf(input),

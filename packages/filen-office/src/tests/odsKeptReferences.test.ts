@@ -156,13 +156,12 @@ describe("ODS formulas the model does not carry", () => {
 			'<calcext:conditional-formats><calcext:conditional-format calcext:target-range-address="S.C1:S.C6"><calcext:condition calcext:apply-style-name="Default" calcext:value="&gt;3" calcext:base-cell-address="S.C1"/></calcext:conditional-format></calcext:conditional-formats>'
 		const { session, sheets } = await open({ body: table("S", DATA + conditional, COLUMNS) })
 		const s = sheets[0] ?? 0
-		// Cells shifted down in the format's column: LibreOffice would not move its range so.
+		const listed = await session.query("conditionalFormat.rules", { sheet: s })
+		// Stop If True on the format's rule: LibreOffice has no form for it.
 		const refused = await run(session, {
-			type: "cells.shift",
+			type: "conditionalFormat.manage",
 			sheet: s,
-			range: { startRow: 0, startCol: 2, endRow: 0, endCol: 2 },
-			edit: "insert",
-			axis: "rows"
+			rules: (listed?.rules ?? []).map(rule => ({ id: rule.id, ranges: rule.ranges, stopIfTrue: true, rule: null }))
 		})
 
 		expect(refused.ok ? "ok" : refused.refusal).toEqual({ reason: "unsupported", detail: "conditionalFormatting" })
@@ -358,13 +357,15 @@ describe("ODS ranges outside the cells", () => {
 })
 
 describe("ODS addresses kept as written", () => {
-	it("refuses moving rows or renaming a sheet where tracked changes name cells by position", async () => {
+	it("refuses moving rows, renaming or copying a sheet where tracked changes name cells by position", async () => {
 		const { session, sheets } = await open({ body: '<table:tracked-changes table:track-changes="false"/>' + sheet(DATA) })
 		const s = sheets[0] ?? 0
 
 		for (const command of [
 			{ type: "axis.insert", sheet: s, axis: "rows", at: 0, count: 1 },
-			{ type: "sheet.rename", sheet: s, name: "Other" }
+			{ type: "sheet.rename", sheet: s, name: "Other" },
+			// Which table what is not followed sits in is not known: a copy written from the model would drop it.
+			{ type: "sheet.duplicate", sheet: s }
 		] as const) {
 			const result = await run(session, command)
 

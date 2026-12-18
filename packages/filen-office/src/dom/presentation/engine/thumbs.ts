@@ -1,5 +1,5 @@
 import { sliceClock } from "../../../core/slicing"
-import { PresentationError, type SlideRef } from "../../../core/presentation/model"
+import { PresentationError, type Deck, type SlideNode, type SlideRef } from "../../../core/presentation/model"
 import type { SlideRender } from "../../../core/presentation/output"
 import type { CallContext, EngineSession, ThumbsCapability } from "../engine"
 import type { BitmapLike } from "../protocol"
@@ -59,8 +59,27 @@ export function sessionPictures(session: EngineSession): DecodedPictures {
 interface Pending {
 	readonly slide: SlideRef
 	revision: number
+	// The slide's revision with its layout's and master's (thumbStamp): what its cached raster is kept under.
+	readonly stamp: string
 	readonly cached: RasterImage | undefined
 	readonly raster: Promise<RasterizedSlide | undefined> | undefined
+}
+
+// A slide's revision with those of the levels it is drawn on: an edit of its layout or master changes its picture
+// without touching the slide.
+function thumbStamp(deck: Deck, node: SlideNode): string {
+	let stamp = String(node.revision)
+
+	for (let parent = node.parent; parent !== undefined;) {
+		const level = deck.nodes.get(parent)
+
+		if (level === undefined) break
+
+		stamp += `.${String(level.revision)}`
+		parent = level.parent
+	}
+
+	return stamp
 }
 
 export function thumbsCapabilityOf(
@@ -79,7 +98,9 @@ export function thumbsCapabilityOf(
 				throw new PresentationError("tooLarge", "thumbnails")
 
 			const { session, signal } = context
-			const known = new Set(session.deck.slides)
+			const deck = session.deck
+			// The slides, and the layouts and masters the Slide Master view lists.
+			const known = new Set([...deck.slides, ...deck.layouts, ...deck.masters])
 			const cache = sessionThumbnails(session)
 			const pictures = sessionPictures(session)
 			const clock = sliceClock(context.slicing)
@@ -104,8 +125,8 @@ export function thumbsCapabilityOf(
 
 					if (raster === undefined) throw new PresentationError("tooLarge", "thumbnail canvas")
 
-					cache.invalidate(next.slide, next.revision)
-					cache.put(ThumbnailCache.key(next.slide, next.revision, width), raster.bitmap)
+					cache.invalidate(next.slide, next.stamp)
+					cache.put(ThumbnailCache.key(next.slide, next.stamp, width), raster.bitmap)
 					image = raster.bitmap
 				}
 
@@ -120,18 +141,21 @@ export function thumbsCapabilityOf(
 					if (signal.aborted) throw new PresentationError("aborted", "thumbnails")
 					if (!known.has(ref)) throw new PresentationError("notFound", "slide")
 
-					const node = session.deck.nodes.get(ref)
-					const key = node === undefined ? undefined : ThumbnailCache.key(ref, node.revision, width)
+					const node = deck.nodes.get(ref)
+					const stamp = node === undefined ? undefined : thumbStamp(deck, node)
+					const key = stamp === undefined ? undefined : ThumbnailCache.key(ref, stamp, width)
 					const cached: RasterImage | undefined = key === undefined ? undefined : cache.get(key)
 
 					if (cached !== undefined) {
-						ahead.push({ slide: ref, revision: node?.revision ?? 0, cached, raster: undefined })
+						ahead.push({ slide: ref, revision: node?.revision ?? 0, stamp: stamp ?? "", cached, raster: undefined })
 					} else {
 						const slide = await render(context, ref)
+						const rendered = deck.nodes.get(ref)
 
 						ahead.push({
 							slide: ref,
 							revision: slide.revision,
+							stamp: rendered === undefined ? String(slide.revision) : thumbStamp(deck, rendered),
 							cached: undefined,
 							raster: rasterizeSlide(slide, {
 								canvas: realm.canvas,

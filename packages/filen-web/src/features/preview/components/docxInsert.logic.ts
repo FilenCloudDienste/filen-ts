@@ -19,7 +19,9 @@ export const INSERT_DIALOG_INPUTS: ReadonlySet<DocxEditorCommandType> = new Set(
 	"bookmark.delete",
 	"note.options",
 	"table.insert",
-	"drawing.altText"
+	"drawing.altText",
+	"textBox.insert",
+	"drawing.text"
 ])
 
 // A scheme the address names itself: one with an authority ("https://", "ftp://"), or one of those written

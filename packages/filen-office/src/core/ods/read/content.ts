@@ -61,6 +61,8 @@ export interface OdsContent {
 	readonly cells: number
 	// A table inside a cell or marked as a sub-table, which the model does not hold.
 	readonly subTables: boolean
+	// Tables whose cells hold an element the reader leaves out (named in the issues), by name.
+	readonly undrawn: ReadonlySet<string>
 	// What names cells by address that the model does not carry (unheld.ts); names are added as features are read.
 	readonly unheld: UnheldCollector
 }
@@ -158,6 +160,7 @@ export class ContentReader implements ScanHandler {
 	private dateBase = NULL_DATE_1899
 	private structureProtected = false
 	private subTables = false
+	private readonly undrawn = new Set<string>()
 	private protectionKey: string | undefined
 	private protectionAlgorithm: string | undefined
 	private inSpreadsheet = false
@@ -303,6 +306,7 @@ export class ContentReader implements ScanHandler {
 			protectionAlgorithm: this.protectionAlgorithm,
 			cells: this.cellCount,
 			subTables: this.subTables,
+			undrawn: this.undrawn,
 			unheld: this.unheld
 		}
 	}
@@ -501,11 +505,25 @@ export class ContentReader implements ScanHandler {
 				if (this.cell.note === undefined) this.cell.note = markup
 				break
 			case E["table:shapes"]:
-				this.issues.add("drawing", this.table?.name, "shapes", Math.max(1, countShapes(markup)))
-
+				// What of it is not drawn is named as the charts and drawings are read.
 				if (this.table !== null) this.table.shapes = markup
+				else this.issues.add("drawing", undefined, "shapes", Math.max(1, countShapes(markup)))
 				break
-			case E["draw:frame"]: {
+			case E["draw:frame"]:
+			case E["draw:custom-shape"]:
+			case E["draw:rect"]:
+			case E["draw:ellipse"]:
+			case E["draw:circle"]:
+			case E["draw:line"]:
+			case E["draw:g"]:
+			case E["draw:connector"]:
+			case E["draw:polygon"]:
+			case E["draw:polyline"]:
+			case E["draw:path"]:
+			case E["draw:regular-polygon"]:
+			case E["draw:measure"]:
+			case E["draw:caption"]:
+			case E["draw:control"]: {
 				const table = this.table
 
 				if (table !== null) table.frames.push({ row: table.builder.currentRow, col: table.builder.currentCol, markup })
@@ -958,8 +976,22 @@ export class ContentReader implements ScanHandler {
 				this.ignore(selfClosing)
 				break
 			case E["draw:frame"]:
-				// A frame anchored to the cell (a chart object, an image): kept as written for the charts.
-				this.issues.add("drawing", this.table?.name, "cell")
+			case E["draw:custom-shape"]:
+			case E["draw:rect"]:
+			case E["draw:ellipse"]:
+			case E["draw:circle"]:
+			case E["draw:line"]:
+			case E["draw:g"]:
+			case E["draw:connector"]:
+			case E["draw:polygon"]:
+			case E["draw:polyline"]:
+			case E["draw:path"]:
+			case E["draw:regular-polygon"]:
+			case E["draw:measure"]:
+			case E["draw:caption"]:
+			case E["draw:control"]:
+				// A frame or shape anchored to the cell (a chart object, a picture, a shape): kept as written for the
+				// drawing, which names what of it is not drawn.
 				this.shapeEnd()
 				this.capture(selfClosing)
 				break
@@ -967,6 +999,7 @@ export class ContentReader implements ScanHandler {
 				// draw:custom-shape and other shapes anchored to the cell.
 				if (element === UNKNOWN) {
 					this.issues.add("drawing", this.table?.name, "cell")
+					if (this.table !== null) this.undrawn.add(this.table.name)
 					this.shapeEnd()
 				}
 				this.ignore(selfClosing)

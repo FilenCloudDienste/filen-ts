@@ -13,6 +13,7 @@ import {
 	docxSchema,
 	makeMark,
 	makeNode,
+	paragraphAttrsOf,
 	type LockReason,
 	type LockedKind,
 	type MarkerAttrs,
@@ -522,7 +523,11 @@ export class DocxDocBuilder {
 			blocks.push(empty)
 		}
 
-		const doc = makeNode(docxSchema.nodes.doc, { story: story.index, sectPr, end, comments: null, sectionChanges: null }, blocks)
+		const doc = makeNode(
+			docxSchema.nodes.doc,
+			{ story: story.index, sectPr, end, comments: null, sectionChanges: null, styleChanges: null },
+			blocks
+		)
 
 		unformattableFields.set(doc, unformattable.found)
 
@@ -564,7 +569,7 @@ export class DocxDocBuilder {
 	buildNew(story: Story, part: StoryPart): StoryDoc {
 		const doc = makeNode(
 			docxSchema.nodes.doc,
-			{ story: story.index, sectPr: NO_SOURCE, end: NO_MARKERS, comments: null, sectionChanges: null },
+			{ story: story.index, sectPr: NO_SOURCE, end: NO_MARKERS, comments: null, sectionChanges: null, styleChanges: null },
 			[docxSchema.nodes.paragraph.create()]
 		)
 
@@ -786,14 +791,7 @@ export class DocxDocBuilder {
 				{
 					src: item,
 					before,
-					styleId: props.styleId ?? null,
-					numId: props.numbering?.numId ?? null,
-					ilvl: props.numbering?.ilvl ?? null,
-					align: props.alignment ?? null,
-					indent: props.indent ?? null,
-					spacing: props.spacing ?? null,
-					borders: props.borders ?? null,
-					tabs: null,
+					...paragraphAttrsOf(props),
 					sectPr: sectPr >= 0 ? item : NO_SOURCE,
 					revision: part.paragraphs.markRevision[row] ?? 0
 				},

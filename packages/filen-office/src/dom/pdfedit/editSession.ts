@@ -358,6 +358,11 @@ export class PdfEditSession {
 		this.pages = null
 	}
 
+	// The form's fields were added, removed or renamed.
+	formChanged(document: Mupdf.PDFDocument): void {
+		this.form = formState(document)
+	}
+
 	// Drops a held save (the document closes).
 	close(): void {
 		const output = this.output

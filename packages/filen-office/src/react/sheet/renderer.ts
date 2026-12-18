@@ -11,12 +11,14 @@ import {
 	type GridRect
 } from "./layers"
 import type { GridAxis } from "./axis"
-import { EXTRA_COLS, EXTRA_ROWS, type GridAxes, type SheetGridModel } from "./model"
+import type { OutlineHit } from "./outline"
+import { EXTRA_COLS, EXTRA_ROWS, structureEditable, type GridAxes, type SheetGridModel } from "./model"
 import { BorderPainter } from "./paint/borders"
 import type { GridCanvas } from "./paint/canvas"
 import { paintCells, TEXT_PADDING } from "./paint/cells"
 import { CLIP_DASH_PERIOD, paintChrome, type ChromeScene } from "./paint/chrome"
 import { canvasSwatches, PatternCache } from "./paint/patterns"
+import type { SheetFaces } from "./paint/faces"
 import { TextMeasurer, textFont } from "./paint/text"
 import { domExtent, toDom, toVirtual } from "./scroll"
 import type { GridPoint } from "./selection"
@@ -26,6 +28,7 @@ import {
 	bodyTotal,
 	gridView,
 	hitAxis,
+	outlineHit,
 	revealOffset,
 	screenOf,
 	edgeAt,
@@ -66,6 +69,8 @@ export type GridHit =
 	| { readonly kind: "colHeader"; readonly col: number; readonly edge: number | null }
 	| { readonly kind: "rowHeader"; readonly row: number; readonly edge: number | null }
 	| { readonly kind: "corner" }
+	// A level button, or a group's button or bracket, in an outline bar.
+	| ({ readonly kind: "outline" } & OutlineHit)
 
 interface Scroll {
 	top: number
@@ -192,15 +197,27 @@ export class GridRenderer {
 		this.model = model
 	}
 
-	attach(elements: GridElements): void {
+	// `faces`: the faces cell text draws in (paint/faces.ts); null for the fonts installed.
+	attach(elements: GridElements, faces: SheetFaces | null = null): void {
 		this.dispose()
 		this.elements = elements
 		this.cells = elements.cells.getContext("2d")
 		this.chrome = elements.chrome.getContext("2d")
 
 		if (this.cells !== null) {
-			this.measurer = new TextMeasurer(this.cells)
+			this.measurer = new TextMeasurer(this.cells, faces)
 			this.borders = new BorderPainter(this.cells)
+		}
+
+		// Faces that load after text was drawn in their stand-ins: everything drawn again in them.
+		if (faces !== null) {
+			faces.renew()
+			this.detach.push(
+				faces.onLoaded(() => {
+					this.drawn = null
+					this.schedule()
+				})
+			)
 		}
 
 		this.theme = readTheme(elements.root)
@@ -467,7 +484,7 @@ export class GridRenderer {
 
 		if (layout === null || axes === null) return null
 
-		return gridView(axes, layout, this.scroll, this.width, this.height)
+		return gridView(axes, layout, this.scroll, this.width, this.height, structureEditable(this.model.getSnapshot()))
 	}
 
 	// The extent element sized for the view, then the browser's offsets set from the virtual ones.
@@ -545,7 +562,7 @@ export class GridRenderer {
 			return
 		}
 
-		const view = gridView(axes, layout, this.scroll, this.width, this.height)
+		const view = gridView(axes, layout, this.scroll, this.width, this.height, structureEditable(snapshot))
 
 		this.view = view
 
@@ -802,12 +819,12 @@ export class GridRenderer {
 
 		const editX = screenX(editBox.x, editBox.width)
 		const base = this.model.style(0)
-		const font = textFont(style, base, this.currentTheme().font, scale)
+		const font = textFont(style, base, this.currentTheme().font, scale, this.measurer?.faces)
 		// iOS zooms the page to a focused field whose font is under 16 px. Where a finger may edit, the editor is laid
 		// out `grow` times larger (its font at least 16 px) and drawn scaled back down, so it looks the same.
 		const large =
 			font.px < TOUCH_FONT_PX && this.coarse?.matches === true
-				? textFont(style, base, this.currentTheme().font, scale * ((TOUCH_FONT_PX + 0.01) / font.px))
+				? textFont(style, base, this.currentTheme().font, scale * ((TOUCH_FONT_PX + 0.01) / font.px), this.measurer?.faces)
 				: null
 		const grow = large === null ? 1 : large.px / font.px
 		const shrink = grow === 1 ? "" : ` scale(${String(1 / grow)})`
@@ -994,10 +1011,18 @@ export class GridRenderer {
 
 		const x = this.layoutX(screenX)
 
+		const outline = outlineHit(view, x, y)
+
+		if (outline !== null) return { kind: "outline", ...outline }
+		// The rest of the outline bars.
+		if (x < view.rows.gutter || y < view.cols.gutter) return null
+
 		const row = hitAxis(view.rows, y)
 		const col = hitAxis(view.cols, x)
 
 		if (row === null || col === null) return null
+		// Without headings a band is there only for the other bar's level buttons.
+		if (!view.headings && (row.part === "header" || col.part === "header")) return null
 		if (row.part === "header" && col.part === "header") return { kind: "corner" }
 		if (row.part === "header" && col.part !== "header") return { kind: "colHeader", col: col.index, edge: edgeAt(view.cols, x, slop) }
 		if (col.part === "header" && row.part !== "header") return { kind: "rowHeader", row: row.index, edge: edgeAt(view.rows, y, slop) }

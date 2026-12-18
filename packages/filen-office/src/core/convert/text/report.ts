@@ -36,7 +36,8 @@ export type DocxToOdtLossyKind =
 	| "tableStyle"
 	// A block the emitter could not write as it was: written with its text and paragraph style only.
 	| "blockFormat"
-	// A shape, group, chart or diagram (not drawn; any text it holds is written after its paragraph), or a text box
+	// A shape, group, chart or diagram drawn in part (a fill, effect, turn or chart feature ODF has no form for), or not
+	// drawn (ink, a 3D model, a part that is missing: any text it holds is written after its paragraph), or a text box
 	// whose text could not stay in its frame.
 	| "drawing"
 	// A complex or simple field other than PAGE, NUMPAGES and HYPERLINK, kept as its shown result.

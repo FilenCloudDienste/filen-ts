@@ -2,11 +2,13 @@ import { Gunzip } from "fflate"
 import { Bytes } from "./bytes"
 import { convertEmf, isEmf } from "./emf"
 import { MAX_METAFILE_BYTES, MAX_NESTING } from "./limits"
+import { convertPict, isPict } from "./pict"
+import { convertSvm, isSvm } from "./svm"
 import type { MetafileConversion } from "./types"
 import { convertWmf, isWmf } from "./wmf"
 
-// EMF, EMF+ and WMF pictures as drawing lists (SVM and PICT, which only presentations hold, convert through legacy.ts). Pure data in, numbers, enums and run text out: no network,
-// no evaluation, every count bounded (limits.ts). Embedded bitmaps become image entries that carry their
+// EMF, EMF+, WMF, StarView (SVM) and QuickDraw PICT pictures as drawing lists. Pure data in, numbers, enums and
+// run text out: no network, no evaluation, every count bounded (limits.ts). Embedded bitmaps become image entries that carry their
 // encoded bytes for the renderer to show as object URLs.
 
 export { DR3D_LIMITS, drawScene, readScene, transform3d, type Dr3dScene, type SceneSource } from "./dr3d"
@@ -80,6 +82,8 @@ function convert(bytes: Uint8Array, depth: number): MetafileConversion {
 	try {
 		if (isEmf(view)) return convertEmf(view, nested => convert(nested, depth + 1))
 		if (isWmf(view)) return convertWmf(view, nested => convert(nested, depth + 1))
+		if (isSvm(view)) return convertSvm(view)
+		if (isPict(view)) return convertPict(view)
 	} catch {
 		return { ok: false, reason: "failed" }
 	}
@@ -87,7 +91,7 @@ function convert(bytes: Uint8Array, depth: number): MetafileConversion {
 	return { ok: false, reason: "malformed" }
 }
 
-// Converts an EMF (with its EMF+ records), WMF, or a gzip-compressed one of them. Never throws.
+// Converts an EMF (with its EMF+ records), WMF, SVM or PICT, or a gzip-compressed one of them. Never throws.
 export function convertMetafile(bytes: Uint8Array): MetafileConversion {
 	return convert(bytes, 0)
 }

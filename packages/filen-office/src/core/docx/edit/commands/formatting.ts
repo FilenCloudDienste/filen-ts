@@ -11,6 +11,7 @@ import {
 	type DocxCommandInfo,
 	type DocxCommandParser
 } from "./base"
+import { MAX_TAB_POSITION, TAB_LEADERS, TAB_LEADER_VALUES } from "../../props/index"
 import { insertable } from "./insert"
 
 // Character and paragraph formatting beyond the base toggles, and the format painter.
@@ -68,6 +69,75 @@ export type DocxTextColor =
 
 export type DocxLineSpacingRule = "auto" | "exact" | "atLeast"
 
+// A tab stop as the Tabs dialog sets it: its position (twips from the paragraph's start margin, as w:tab
+// measures it), its alignment (ST_TabJc) and leader (ST_TabTlc).
+export const DOCX_TAB_ALIGNMENTS = ["left", "center", "right", "decimal", "bar"] as const
+export const DOCX_TAB_LEADERS = TAB_LEADER_VALUES
+
+export type DocxTabAlignment = (typeof DOCX_TAB_ALIGNMENTS)[number]
+export type DocxTabLeader = (typeof DOCX_TAB_LEADERS)[number]
+
+export interface DocxTabStop {
+	readonly position: number
+	readonly alignment: DocxTabAlignment
+	readonly leader: DocxTabLeader
+}
+
+// Word keeps at most 64 tab stops on a paragraph.
+export const MAX_TAB_STOPS = 64
+
+// A fill: "RRGGBB", or null for none. A theme colour (with a tint or a shade, 0–255) is written as Word writes
+// one: its reference with the colour it gives, which the editor computes from the document's theme (`fill`
+// where the document has none).
+export interface DocxShadingFill {
+	readonly fill: string | null
+	readonly theme?: DocxThemeColor
+	readonly tint?: number
+	readonly shade?: number
+}
+
+// The border styles Word's Borders and Shading dialog offers (ST_Border).
+export const DOCX_BORDER_STYLES = [
+	"single",
+	"thick",
+	"double",
+	"dotted",
+	"dashed",
+	"dotDash",
+	"dotDotDash",
+	"triple",
+	"thinThickSmallGap",
+	"thickThinSmallGap",
+	"thinThickThinSmallGap",
+	"wave",
+	"doubleWave",
+	"dashDotStroked",
+	"threeDEmboss",
+	"threeDEngrave",
+	"outset",
+	"inset"
+] as const
+
+export type DocxBorderStyle = (typeof DOCX_BORDER_STYLES)[number]
+
+// A paragraph border: its style, width in eighths of a point (Word's ¼ to 6 pt), colour ("auto" or "RRGGBB")
+// and distance from the text in points.
+export interface DocxParagraphBorder {
+	readonly style: DocxBorderStyle
+	readonly size: number
+	readonly color: string
+	readonly space: number
+}
+
+export const DOCX_PARAGRAPH_BORDER_SIDES = ["top", "start", "bottom", "end", "between"] as const
+
+export type DocxParagraphBorderSide = (typeof DOCX_PARAGRAPH_BORDER_SIDES)[number]
+
+export const MIN_BORDER_SIZE = 2
+export const MAX_BORDER_SIZE = 48
+// ST_PointMeasure of a paragraph border's w:space: Word keeps 0 to 31 points.
+export const MAX_BORDER_SPACE = 31
+
 // The sizes Word's font size list offers (half-points); font.grow and font.shrink step through them.
 export const DOCX_FONT_SIZES: readonly number[] = [16, 18, 20, 21, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 72, 96, 144]
 
@@ -116,6 +186,30 @@ export type FormattingCommand =
 	// Word's Hanging Indent (1, Ctrl+T) and Unhang (-1, Ctrl+Shift+T): the lines after the first move to the next
 	// (previous) default tab stop, the first line stays where it is.
 	| { readonly type: "paragraph.hangingIndent"; readonly direction: 1 | -1 }
+	// Word's Tabs dialog: every stop (`clearAll`), then the stops at `clear` (twips) are taken away, then `set`
+	// adds stops or changes those at their positions; a stop the styles give is cleared with a w:val="clear" entry.
+	| {
+			readonly type: "paragraph.tabs"
+			readonly set?: readonly DocxTabStop[]
+			readonly clear?: readonly number[]
+			readonly clearAll?: boolean
+	  }
+	// Word's Line and Page Breaks (and the outline level and contextual spacing of Indents and Spacing): each
+	// property given is set on the paragraphs, left to the styles where they give the same. `outlineLevel` is
+	// w:outlineLvl, 0–8, 9 for body text.
+	| {
+			readonly type: "paragraph.flow"
+			readonly keepNext?: boolean
+			readonly keepLines?: boolean
+			readonly pageBreakBefore?: boolean
+			readonly widowControl?: boolean
+			readonly contextualSpacing?: boolean
+			readonly outlineLevel?: number
+	  }
+	// Word's Borders button: each side given gets that border, or none (null); the other sides stay.
+	| ({ readonly type: "paragraph.borders" } & { readonly [Side in DocxParagraphBorderSide]?: DocxParagraphBorder | null })
+	// Word's Shading button: the paragraphs' background.
+	| ({ readonly type: "paragraph.shading" } & DocxShadingFill)
 	// `sticky`: the painter stays on after a paste (a double click on it) until cancelled.
 	| { readonly type: "format.copy"; readonly sticky?: boolean }
 	| { readonly type: "format.paste" }
@@ -174,6 +268,17 @@ export const FORMATTING_COMMANDS: readonly DocxCommandInfo<FormattingCommand["ty
 	{ type: "paragraph.spacing", labelKey: "docx.paragraph.spacing", icon: "paragraph-spacing", group: "paragraph", ...story },
 	{ type: "paragraph.indent", labelKey: "docx.paragraph.indent", icon: "indent", group: "paragraph", ...story },
 	{ type: "paragraph.hangingIndent", labelKey: "docx.paragraph.hangingIndent", icon: "indent", group: "paragraph", ...story },
+	{ type: "paragraph.tabs", labelKey: "docx.paragraph.tabs", icon: "tab-stops", group: "paragraph", ...story },
+	{ type: "paragraph.flow", labelKey: "docx.paragraph.flow", icon: "paragraph-flow", group: "paragraph", ...story },
+	{ type: "paragraph.borders", labelKey: "docx.paragraph.borders", icon: "borders", group: "paragraph", ...story },
+	{
+		type: "paragraph.shading",
+		labelKey: "docx.paragraph.shading",
+		icon: "shading",
+		group: "paragraph",
+		input: "color",
+		...story
+	},
 	// The painter's formatting is the editor's (it outlives story switches): document commands. Copying it
 	// changes nothing; applying it does. Word's Copy and Paste Formatting keys.
 	{
@@ -199,11 +304,12 @@ export const FORMATTING_COMMANDS: readonly DocxCommandInfo<FormattingCommand["ty
 const HIGHLIGHTS = new Set<string>(DOCX_HIGHLIGHT_COLORS)
 const THEMES = new Set<string>(DOCX_THEME_COLORS)
 const RULES = new Set<string>(["auto", "exact", "atLeast"])
+const TAB_ALIGNMENTS = new Set<string>(DOCX_TAB_ALIGNMENTS)
 // Font sizes Word accepts: 1 to 1638 points.
 export const MAX_HALF_POINTS = 3276
 
 // A name to write as an attribute: no controls, noncharacters or lone surrogates.
-function nameArg(value: object, key: string, max: number): string | undefined {
+export function nameArg(value: object, key: string, max: number): string | undefined {
 	const name = stringArg(value, key, max, 1)
 
 	return name === undefined || hasControl(name) || name.trim() === "" || !insertable(name) ? undefined : name
@@ -241,6 +347,89 @@ function textColor(value: object): DocxTextColor | undefined {
 }
 
 const twips = (min: number) => (holder: object, key: string) => intArg(holder, key, min, MAX_TWIPS)
+
+// A list of at most MAX_TAB_STOPS entries `entry` parses, none at the same position as another.
+function tabList<T>(value: object, key: string, entry: (item: unknown) => T | undefined, position: (item: T) => number): T[] | undefined {
+	const list = field(value, key)
+
+	if (!Array.isArray(list) || list.length > MAX_TAB_STOPS) return undefined
+
+	const out: T[] = []
+	const seen = new Set<number>()
+
+	for (const item of list as unknown[]) {
+		const parsed = entry(item)
+
+		if (parsed === undefined || seen.has(position(parsed))) return undefined
+
+		seen.add(position(parsed))
+		out.push(parsed)
+	}
+
+	return out
+}
+
+function tabStop(item: unknown): DocxTabStop | undefined {
+	if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined
+
+	const position = intArg(item, "position", -MAX_TAB_POSITION, MAX_TAB_POSITION)
+	const alignment = choiceArg<DocxTabAlignment>(item, "alignment", TAB_ALIGNMENTS)
+	const leader = choiceArg<DocxTabLeader>(item, "leader", TAB_LEADERS)
+
+	return position === undefined || alignment === undefined || leader === undefined ? undefined : { position, alignment, leader }
+}
+
+// A fill as DocxShadingFill: an RGB colour, or a theme colour with at most one tone, or null.
+export function shadingFillArgs(value: object): DocxShadingFill | undefined {
+	if (field(value, "fill") === null)
+		return field(value, "theme") === undefined && field(value, "tint") === undefined && field(value, "shade") === undefined
+			? { fill: null }
+			: undefined
+
+	const fill = hexArg(value, "fill")
+	const theme = optional(value, "theme", (holder, key) => choiceArg<DocxThemeColor>(holder, key, THEMES))
+	const tint = optional(value, "tint", (holder, key) => intArg(holder, key, 0, 255))
+	const shade = optional(value, "shade", (holder, key) => intArg(holder, key, 0, 255))
+
+	if (fill === undefined || !theme.ok || !tint.ok || !shade.ok) return undefined
+	// A tone belongs to a theme colour, and is a tint or a shade.
+	if (
+		(theme.value === undefined && (tint.value !== undefined || shade.value !== undefined)) ||
+		(tint.value !== undefined && shade.value !== undefined)
+	)
+		return undefined
+
+	return {
+		fill,
+		...(theme.value === undefined ? {} : { theme: theme.value }),
+		...(tint.value === undefined ? {} : { tint: tint.value }),
+		...(shade.value === undefined ? {} : { shade: shade.value })
+	}
+}
+
+const BORDER_STYLES = new Set<string>(DOCX_BORDER_STYLES)
+const FLOW_FLAGS = ["keepNext", "keepLines", "pageBreakBefore", "widowControl", "contextualSpacing"] as const
+
+function borderArg(value: object, key: string): { readonly ok: boolean; readonly value?: DocxParagraphBorder | null } {
+	const border = field(value, key)
+
+	if (border === undefined) return { ok: true }
+	if (border === null) return { ok: true, value: null }
+	if (typeof border !== "object" || Array.isArray(border)) return { ok: false }
+
+	const style = choiceArg<DocxBorderStyle>(border, "style", BORDER_STYLES)
+	const size = intArg(border, "size", MIN_BORDER_SIZE, MAX_BORDER_SIZE)
+	const color = field(border, "color") === "auto" ? "auto" : hexArg(border, "color")
+	const space = intArg(border, "space", 0, MAX_BORDER_SPACE)
+
+	return style === undefined || size === undefined || color === undefined || space === undefined
+		? { ok: false }
+		: { ok: true, value: { style, size, color, space } }
+}
+
+function tabPosition(item: unknown): number | undefined {
+	return typeof item === "number" && Number.isInteger(item) && item >= -MAX_TAB_POSITION && item <= MAX_TAB_POSITION ? item : undefined
+}
 
 export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (type, value) => {
 	switch (type) {
@@ -320,6 +509,55 @@ export const parseFormattingCommand: DocxCommandParser<FormattingCommand> = (typ
 			const direction = field(value, "direction")
 
 			return direction === 1 || direction === -1 ? { type, direction } : undefined
+		}
+		case "paragraph.tabs": {
+			const set = optional(value, "set", (holder, key) => tabList(holder, key, tabStop, stop => stop.position))
+			const clear = optional(value, "clear", (holder, key) => tabList(holder, key, tabPosition, position => position))
+			const clearAll = optional(value, "clearAll", boolArg)
+
+			if (!set.ok || !clear.ok || !clearAll.ok) return undefined
+			if ((set.value?.length ?? 0) === 0 && (clear.value?.length ?? 0) === 0 && clearAll.value !== true) return undefined
+
+			return {
+				type,
+				...(set.value === undefined || set.value.length === 0 ? {} : { set: set.value }),
+				...(clear.value === undefined || clear.value.length === 0 ? {} : { clear: clear.value }),
+				...(clearAll.value === true ? { clearAll: true } : {})
+			}
+		}
+		case "paragraph.flow": {
+			const out: Record<string, boolean | number> = {}
+
+			for (const flag of FLOW_FLAGS) {
+				const parsed = optional(value, flag, boolArg)
+
+				if (!parsed.ok) return undefined
+				if (parsed.value !== undefined) out[flag] = parsed.value
+			}
+
+			const level = optional(value, "outlineLevel", (holder, key) => intArg(holder, key, 0, 9))
+
+			if (!level.ok) return undefined
+			if (level.value !== undefined) out["outlineLevel"] = level.value
+
+			return Object.keys(out).length === 0 ? undefined : ({ type, ...out } as FormattingCommand)
+		}
+		case "paragraph.borders": {
+			const out: Partial<Record<DocxParagraphBorderSide, DocxParagraphBorder | null>> = {}
+
+			for (const side of DOCX_PARAGRAPH_BORDER_SIDES) {
+				const parsed = borderArg(value, side)
+
+				if (!parsed.ok) return undefined
+				if (parsed.value !== undefined) out[side] = parsed.value
+			}
+
+			return Object.keys(out).length === 0 ? undefined : { type, ...out }
+		}
+		case "paragraph.shading": {
+			const fill = shadingFillArgs(value)
+
+			return fill === undefined ? undefined : { type, ...fill }
 		}
 		default:
 			return { type } as FormattingCommand

@@ -1,4 +1,5 @@
 export { OdfError, type OdfOpenFailure } from "./errors"
+export { isSealedOdfPackage, odfEncryptionReadable, odfPasswordState, type OdfPasswordState } from "./encryption"
 export {
 	MANIFEST_PATH,
 	parseManifest,

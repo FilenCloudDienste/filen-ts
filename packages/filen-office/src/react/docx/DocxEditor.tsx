@@ -11,6 +11,7 @@ import {
 } from "react"
 import { Region } from "../../core/docx/layout/index"
 import type { DocxKeyBindings, HitResult, ObjectHit, ObjectHitKind, PagedEditor } from "../../core/docx/paged/index"
+import type { PastedContent } from "./edit/clipboard"
 import { EditSink } from "./edit/sink"
 import { EditSurface, type DocxEditorMark } from "./edit/surface"
 import { DOCX_MARK_LABELS, type DocxMarkLabels } from "./paint/marks"
@@ -53,7 +54,7 @@ export interface DocxEditorHandle {
 	clipboardContent(): { readonly html: string; readonly text: string } | undefined
 	deleteSelection(): boolean
 	// Pastes what the app read from the system clipboard (see EditSink.paste).
-	paste(content: { readonly html?: string; readonly text?: string }): boolean
+	paste(content: PastedContent): boolean
 	selectAll(): boolean
 	// The element that scrolls the pages (overlays an app places over them follow its scroll events).
 	scrollElement(): HTMLElement | null

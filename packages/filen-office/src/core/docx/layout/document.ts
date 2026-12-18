@@ -11,6 +11,7 @@ import {
 	type TextMeasurer
 } from "../../text/index"
 import type { DocxModel, Section } from "../model/document"
+import type { Story } from "../model/story"
 import { Item, RevisionView } from "../model/kinds"
 import type { StoryPart } from "../model/part"
 import { NumberingCounters, sameCounts, type CounterSnapshot, type ListMarker } from "../numbering/counter"
@@ -19,9 +20,10 @@ import type { ResolvedSectionProps } from "../props/types"
 import type { Numbering } from "../numbering/numbering"
 import { headingLevel, type DocxStyles } from "../styles/styles"
 import { resolveSection, type PropertyResolver } from "../styles/resolve"
-import { chapterSeparator, pageNumberText, type PageValues, type StoryContext } from "./content"
-import { REF_SPAN, ref, refItem, refPart, type LayoutEdits } from "./edits"
-import type { FieldCodes } from "./fields"
+import { chapterSeparator, pageNumberText, type PageValues, type StoryContext, type StyleRefPage, type StyleRefTexts } from "./content"
+import { REF_SPAN, ref, refItem, refPart, type BodyBlocks, type LayoutEdits } from "./edits"
+import { fieldInfo, styleRefKey, type FieldCodes, type StyleRefHit } from "./fields"
+import { sourceText } from "../fields/sourceText"
 import {
 	Area,
 	AreaStart,
@@ -29,6 +31,7 @@ import {
 	DEFAULT_TUNING,
 	Engine,
 	FlowStatus,
+	entersBlocks,
 	nextToken,
 	type FlowSnapshot,
 	type LayoutTuning,
@@ -387,8 +390,8 @@ export class DocumentLayout {
 	}
 
 	// Styles and list definitions an editor added (what a save will add): later layout resolves with them.
-	redefine(styles: DocxStyles, numbering: Numbering | undefined): void {
-		this.driver?.redefine(styles, numbering)
+	redefine(styles: DocxStyles, numbering: Numbering | undefined, restyled: boolean = false): void {
+		this.driver?.redefine(styles, numbering, restyled)
 	}
 
 	// A header, footer or other page story's text changed: the pages showing it become stale (refresh() lays
@@ -608,6 +611,8 @@ interface PageSnapshot {
 	readonly assigned: readonly (readonly [number, string])[]
 	// The chapter numbers of the pages before (see Paginator.chapters).
 	readonly chapters: readonly (string | undefined)[]
+	// What STYLEREF fields found on the pages before (see Paginator.styleRefs).
+	readonly styleRefs: StyleRefCarry
 }
 
 const Step = { PROGRESS: 0, PAGE: 1, SUSPEND: 2, FINISHED: 3 } as const
@@ -804,6 +809,15 @@ class Paginator {
 	private chapters: readonly (string | undefined)[] = NO_CHAPTERS
 	// The heading levels the sections number chapters by (bit level - 1), -1 until read.
 	private chapterLevels = -1
+	// By styleRefKey: the last paragraph (or text) in each style the headers' and footers' STYLEREF fields look for,
+	// on the pages closed so far. Replaced, never changed in place (snapshots share it).
+	private styleRefs: StyleRefCarry = NO_STYLE_REFS
+	// The styles those fields look for (undefined until read), and by key the first in each in the whole body,
+	// what a page before the first shows: kept across restarts until an edit may change it (styleRefsEdited).
+	private styleRefTargets: StyleRefTargets | undefined = undefined
+	private readonly styleRefFirsts = new Map<string, StyleRefFirst>()
+	// The body's blocks as the edit styleRefsEdited last saw left them.
+	private styleRefBlocks: BodyBlocks | undefined = undefined
 	private frame: PageFrame = { width: 816, height: 1056, marginLeft: 96, marginRight: 96, marginTop: 96, marginBottom: 96, odd: true }
 	private headerStory = -1
 	private footerStory = -1
@@ -1119,7 +1133,8 @@ class Paginator {
 			renderedBreaks: this.breakCount,
 			markers: markers.length === 0 ? NO_ENTRIES : markers,
 			assigned: assigned.length === 0 ? NO_ENTRIES : assigned,
-			chapters: this.chapters
+			chapters: this.chapters,
+			styleRefs: this.styleRefs
 		})
 	}
 
@@ -1156,8 +1171,9 @@ class Paginator {
 			dirty === undefined ? undefined : this.previousLayout(page, own, dirty, snapshot?.renderedBreaks ?? 0, least, through)
 		this.missedFonts = this.missedFonts >= page ? -1 : this.missedFonts
 		this.pageMissedFonts = false
-		// An edit may have changed the sections' page numbering.
+		// An edit may have changed the sections' page numbering, the headers' fields or the body's paragraphs.
 		this.chapterLevels = -1
+		this.forgetStyleRefTargets()
 		this.resyncedAt = -1
 		this.pageOpen = false
 		this.finished = false
@@ -1210,6 +1226,7 @@ class Paginator {
 		this.endnotesDone = snapshot.endnotesDone
 		this.globalLine = snapshot.globalLine
 		this.chapters = snapshot.chapters
+		this.styleRefs = snapshot.styleRefs
 		this.sectionPageCounts.assign(snapshot.sectionPageCounts)
 
 		// Taken before the document had lists (planned ones came since): nothing counted yet.
@@ -1258,6 +1275,8 @@ class Paginator {
 		this.endnotesDone = -1
 		this.globalLine = 0
 		this.chapters = NO_CHAPTERS
+		this.styleRefs = NO_STYLE_REFS
+		this.forgetStyleRefTargets()
 		this.sectionPageCounts.clear()
 		this.bodyStory?.counters?.reset()
 		this.engine.notes.restore(this.initialNotes)
@@ -1780,7 +1799,8 @@ class Paginator {
 			pageFormat: section.pageNumbering.format,
 			chapter: this.chapterOf(section),
 			numPages: totals?.numPages ?? this.estimate,
-			sectionPages: totals?.sectionPages ?? this.sectionEstimates[this.sectionIndex] ?? 1
+			sectionPages: totals?.sectionPages ?? this.sectionEstimates[this.sectionIndex] ?? 1,
+			styleRefs: this.styleRefPage(undefined, undefined)
 		}
 		this.frame = {
 			width: geometry.width,
@@ -1871,7 +1891,12 @@ class Paginator {
 
 		this.lineNumbers(page)
 		this.pageBorders(page, geometry)
-		this.countChapters(page)
+
+		// Both counted (each keeps what it found for the pages after); the header and footer laid out again once.
+		const chapters = this.countChapters(page)
+		const styleRefs = this.countStyleRefs(page)
+
+		if (chapters || styleRefs) this.headerFooterAgain()
 
 		const index = this.progress
 		const inPlace = this.inPlace
@@ -1995,13 +2020,13 @@ class Paginator {
 	// Chapter numbers (w:pgNumType chapStyle, §17.6.12): a page shows the list number of the last numbered heading
 	// of the chapter level laid out on it or before. The page's headings are counted as it closes; when one
 	// changed the chapter the page opened with, a header or footer showing page numbers is laid out again (the
-	// body keeps its area).
-	private countChapters(page: PageOutput): void {
+	// body keeps its area). Whether the page's values changed.
+	private countChapters(page: PageOutput): boolean {
 		if (this.chapterLevels < 0) this.chapterLevels = this.readChapterLevels()
 
 		const levels = this.chapterLevels
 
-		if (levels === 0) return
+		if (levels === 0) return false
 
 		const engine = this.engine
 		let chapters: (string | undefined)[] | undefined
@@ -2032,17 +2057,24 @@ class Paginator {
 			chapters[level - 1] = text
 		}
 
-		if (chapters === undefined) return
+		if (chapters === undefined) return false
 
 		this.chapters = chapters
 
 		const chapter = this.chapterOf(this.pageProps)
-		const geometry = this.geometry
-		const opened = this.openGeometry ?? geometry
 
-		if (chapter === this.values.chapter) return
+		if (chapter === this.values.chapter) return false
 
 		this.values = { ...this.values, chapter }
+
+		return true
+	}
+
+	// The page's values changed as it closed: a header or footer showing them is laid out again (the body keeps
+	// its area).
+	private headerFooterAgain(): void {
+		const geometry = this.geometry
+		const opened = this.openGeometry ?? geometry
 
 		if (opened === undefined || !(usesFlag(this.header, SourceFlag.PAGE_FIELDS) || usesFlag(this.footer, SourceFlag.PAGE_FIELDS)))
 			return
@@ -2052,6 +2084,369 @@ class Paginator {
 		this.footer.reset()
 		this.layoutHeaderFooter(this.headerStory, this.footerStory, opened)
 		this.geometry = geometry
+	}
+
+	// STYLEREF in headers and footers (§17.16.5.59): a page shows the first paragraph in the style laid out on it
+	// (\l: the last), else the last one before it, else the first in the document. The page's paragraphs are
+	// read as it closes, as chapters are; whether the page's values changed.
+	private countStyleRefs(page: PageOutput): boolean {
+		const targets = this.readStyleRefTargets()
+
+		if (targets.keys.length === 0) return false
+
+		let first: Map<string, StyleRefHit> | undefined
+		let last: Map<string, StyleRefHit> | undefined
+		let lastPart = -1
+		let lastItem = -1
+		const found = (key: string, hit: StyleRefHit): void => {
+			first ??= new Map()
+			last ??= new Map()
+
+			if (!first.has(key)) first.set(key, hit)
+
+			last.set(key, hit)
+		}
+
+		for (let s = 0; s < page.sourceCount; s++) {
+			const at = s * SOURCE_INTS
+			const partIndex = page.sourceParts[s] ?? -1
+			const item = page.sourceInts[at + SourceInt.ITEM] ?? -1
+
+			if (page.sourceInts[at] !== Region.BODY || (page.sourceOwners[s] ?? -1) >= 0 || (partIndex === lastPart && item === lastItem))
+				continue
+
+			lastPart = partIndex
+			lastItem = item
+
+			const part = this.model.parts[partIndex]
+
+			if (part !== undefined && this.isBodyPart(partIndex) && part.kinds[item] === Item.Paragraph)
+				this.styleRefsIn(targets, part, item, true, found)
+		}
+
+		if (last !== undefined) {
+			const carried = new Map(this.styleRefs)
+
+			for (const [key, hit] of last) carried.set(key, hit)
+
+			this.styleRefs = carried
+		}
+
+		const values = this.styleRefPage(first, last)
+
+		if (sameStyleRefs(values, this.values.styleRefs)) return false
+
+		this.values = { ...this.values, styleRefs: values }
+
+		return true
+	}
+
+	// What the page's STYLEREF fields show: what the page holds in each style, else what came before, else the
+	// first in the body; undefined without such fields.
+	private styleRefPage(
+		first: ReadonlyMap<string, StyleRefHit> | undefined,
+		last: ReadonlyMap<string, StyleRefHit> | undefined
+	): StyleRefTexts | undefined {
+		const targets = this.readStyleRefTargets()
+
+		if (targets.keys.length === 0) return undefined
+
+		const out = new Map<string, StyleRefPage>()
+
+		for (const key of targets.keys) {
+			const before = this.styleRefs.get(key) ?? this.firstStyleRef(targets, key)
+			const top = first?.get(key) ?? before
+			const bottom = last?.get(key) ?? before
+
+			if (top !== undefined && bottom !== undefined) out.set(key, { first: top, last: bottom })
+		}
+
+		return out.size === 0 ? undefined : out
+	}
+
+	// The first paragraph in the style of `key` in the whole body as laid out (its list number is not counted yet).
+	private firstStyleRef(targets: StyleRefTargets, key: string): StyleRefHit | undefined {
+		let first = this.styleRefFirsts.get(key)
+
+		if (first === undefined) {
+			let hit: StyleRefHit | null = null
+			let block = -1
+			const one = { keys: [key], paragraphs: targets.paragraphs, characters: targets.characters }
+			const take = (found: string, value: StyleRefHit): void => {
+				if (found === key) hit ??= value
+			}
+			const visit = (part: StoryPart, item: number): boolean => {
+				this.styleRefsIn(one, part, item, false, take)
+
+				return hit !== null
+			}
+
+			this.someBodyBlock(value => {
+				if (!this.someParagraph(value, visit)) return false
+
+				block = value
+
+				return true
+			})
+			first = { hit, block }
+			this.styleRefFirsts.set(key, first)
+		}
+
+		return first.hit ?? undefined
+	}
+
+	// An edit of the body (`dirty`: its changed top-level blocks as laid out now; undefined: anything may have
+	// changed). The first paragraphs found in each STYLEREF style stay unless the edit may have changed one: a
+	// changed block now holds a paragraph in the style, or the block holding the one found changed or went.
+	styleRefsEdited(dirty: readonly DirtyBlock[] | undefined): void {
+		const firsts = this.styleRefFirsts
+		const edits = this.engine.edits
+		const blocks = edits?.body
+		const moved = blocks !== this.styleRefBlocks
+
+		this.styleRefBlocks = blocks
+
+		if (firsts.size === 0 || (dirty !== undefined && dirty.length === 0 && !moved)) return
+
+		if (dirty === undefined || (moved && blocks === undefined)) {
+			firsts.clear()
+
+			return
+		}
+
+		// The headers' fields as they are now (the edit may have changed them too).
+		this.styleRefTargets = undefined
+
+		const targets = this.readStyleRefTargets()
+		const changed = new Set<number>()
+		const matched = new Set<string>()
+		const take = (key: string): void => {
+			matched.add(key)
+		}
+		const visit = (part: StoryPart, item: number): boolean => {
+			this.styleRefsIn(targets, part, item, false, take)
+
+			return false
+		}
+
+		for (const block of dirty) {
+			changed.add(block.ref)
+
+			if (block.cells === undefined) this.someParagraph(block.ref, visit)
+			else for (const cell of block.cells) this.someParagraph(cell, visit)
+		}
+
+		for (const [key, first] of firsts) {
+			const gone =
+				first.hit !== null &&
+				(changed.has(edits?.substitutes.get(first.block) ?? first.block) ||
+					(moved && blocks !== undefined && blocks.refs.indexOf(first.block) < 0))
+
+			if (gone || matched.has(key)) firsts.delete(key)
+		}
+	}
+
+	// Calls `visit` with each top-level block of the body as laid out (a ref, as the body's blocks list it) until
+	// it returns true.
+	private someBodyBlock(visit: (value: number) => boolean): void {
+		const blocks = this.engine.edits?.body
+
+		if (blocks !== undefined) {
+			for (let k = 0; k < blocks.count; k++) if (visit(blocks.refs[k] ?? 0)) return
+
+			return
+		}
+
+		const body = this.body
+
+		if (body === undefined) return
+
+		const view = this.engine.view
+
+		for (const section of this.model.sections)
+			for (let item = section.start; item < section.end;) {
+				const kind = body.kinds[item] ?? 0
+
+				if (kind === Item.Paragraph || kind === Item.Table) {
+					if (visit(ref(body.index, item))) return
+
+					item = body.end(item)
+				} else item = entersBlocks(kind, view) ? item + 1 : body.end(item)
+			}
+	}
+
+	// Calls `visit` with each paragraph of block `value` (a ref) as laid out: an edited paragraph or table from
+	// its overlay, a table's rows as edited (paragraphs in a paragraph's text boxes are stories of their own),
+	// until it returns true; whether it did.
+	private someParagraph(value: number, visit: (part: StoryPart, item: number) => boolean): boolean {
+		const edits = this.engine.edits
+		const laid = edits?.substitutes.get(value) ?? value
+		const part = this.model.parts[refPart(laid)]
+
+		if (part === undefined) return false
+
+		const at = refItem(laid)
+		const kind = part.kinds[at]
+
+		if (kind === Item.Paragraph) return visit(part, at)
+
+		const rows = kind === Item.Table ? edits?.rows?.get(laid) : undefined
+
+		if (rows !== undefined) {
+			for (const row of rows) if (!Number.isNaN(row) && this.someParagraph(row, visit)) return true
+
+			return false
+		}
+
+		for (let item = at + 1, end = part.end(at); item < end;) {
+			const inner = part.kinds[item]
+
+			if (inner === Item.Paragraph || inner === Item.Table) {
+				if (this.someParagraph(ref(part.index, item), visit)) return true
+
+				item = part.end(item)
+			} else item++
+		}
+
+		return false
+	}
+
+	// Calls `found` for each style a STYLEREF looks for that paragraph `item` of `part` is in, or that text of it
+	// is in (a character style: each stretch of runs in it, in order). `counted`: its list number is counted.
+	private styleRefsIn(
+		targets: Pick<StyleRefTargets, "keys" | "paragraphs" | "characters">,
+		part: StoryPart,
+		item: number,
+		counted: boolean,
+		found: (key: string, hit: StyleRefHit) => void
+	): void {
+		const engine = this.engine
+		const row = part.paragraphRow(item)
+
+		if (row < 0) return
+
+		let number: string | undefined
+		let levelText: string | undefined
+
+		const hitOf = (text: string): StyleRefHit => {
+			if (!counted) return { text, number: undefined, levelText: undefined }
+
+			if (number === undefined) {
+				const marker = engine.markers.get(engine.memoKey(part.index, item))
+				const numbered = marker !== null && marker !== undefined && !marker.bullet
+
+				number = numbered ? marker.text : ""
+				levelText = numbered ? marker.level.text : undefined
+			}
+
+			return { text, number, levelText }
+		}
+		const styleId = engine.resolver.paragraphStyle(
+			engine.store.paragraphLook(part.document, part.paragraphs.pPr[row] ?? -1).styleId
+		)?.id
+
+		for (const key of (styleId === undefined ? undefined : targets.paragraphs.get(styleId)) ?? NO_KEYS) {
+			if (targets.keys.includes(key)) found(key, hitOf(sourceText(part, item, part.end(item))))
+		}
+
+		if (targets.characters.size === 0) return
+
+		// Character styles: runs of the paragraph (not of nested paragraphs: text boxes are stories of their own).
+		let open: readonly string[] | undefined
+		let text = ""
+		const close = (): void => {
+			if (open !== undefined) for (const key of open) if (targets.keys.includes(key)) found(key, hitOf(text))
+
+			open = undefined
+			text = ""
+		}
+
+		for (let at = item + 1, end = part.end(item); at < end; at++) {
+			if (part.kinds[at] === Item.Paragraph) break
+			if (part.kinds[at] !== Item.Run) continue
+
+			const run = part.aux[at] ?? -1
+			const id = engine.store.runLook(part.document, part.runs.rPr[run] ?? -1).styleId
+			const keys = id === undefined ? undefined : targets.characters.get(id)
+
+			if (keys !== open) close()
+
+			if (keys !== undefined) {
+				open = keys
+				text += sourceText(part, at, part.end(at))
+			}
+		}
+
+		close()
+	}
+
+	private forgetStyleRefTargets(): void {
+		this.styleRefTargets = undefined
+	}
+
+	// The styles the headers' and footers' STYLEREF fields look for (also those in text boxes inside them), by their
+	// paragraph or character style id; a style the document does not define finds nothing.
+	private readStyleRefTargets(): StyleRefTargets {
+		if (this.styleRefTargets !== undefined) return this.styleRefTargets
+
+		const keys = new Set<string>()
+		const parts = this.model.parts
+		const edited = this.engine.edits?.stories
+		const scan = (part: StoryPart, from: number, to: number): void => {
+			const fields = part.fields
+
+			for (let field = 0; field < fields.count; field++) {
+				const begin = fields.begin[field] ?? -1
+
+				if (begin < from || begin >= to || part.fieldType(field) !== "STYLEREF") continue
+
+				const style = fieldInfo(part.fieldInstruction(field)).styleRef?.style
+
+				if (style !== undefined) keys.add(styleRefKey(style))
+			}
+		}
+
+		// Stories an edit removed leave holes.
+		for (const story of this.model.stories as readonly (Story | undefined)[]) {
+			if (story === undefined || (story.kind !== "header" && story.kind !== "footer")) continue
+
+			const refs = edited?.get(story.index)
+
+			if (refs === undefined) {
+				const part = parts[story.part]
+
+				if (part !== undefined) scan(part, 0, part.kinds.length)
+
+				continue
+			}
+
+			for (const ref of refs) {
+				const part = parts[refPart(ref)]
+				const item = refItem(ref)
+
+				if (part !== undefined) scan(part, item, part.end(item))
+			}
+		}
+
+		const styles = this.engine.resolver.styles
+		const paragraphs = new Map<string, string[]>()
+		const characters = new Map<string, string[]>()
+
+		for (const key of keys) {
+			const style = styles.byName(key)
+
+			if (style === undefined) continue
+
+			const into = style.type === "character" ? characters : style.type === "paragraph" ? paragraphs : undefined
+			const list = into?.get(style.id)
+
+			if (list !== undefined) list.push(key)
+			else into?.set(style.id, [key])
+		}
+
+		this.styleRefTargets = { keys: [...keys], paragraphs, characters }
+
+		return this.styleRefTargets
 	}
 
 	// The chapter prefix pages of `section` show: the chapter number and its separator, undefined without one.
@@ -3282,6 +3677,7 @@ function sameValues(a: PageValues | undefined, b: PageValues | undefined, pageSh
 		a.page === b.page + pageShift &&
 		a.pageFormat === b.pageFormat &&
 		a.chapter === b.chapter &&
+		sameStyleRefs(a.styleRefs, b.styleRefs) &&
 		a.numPages === b.numPages &&
 		a.sectionPages === b.sectionPages
 	)
@@ -3289,6 +3685,51 @@ function sameValues(a: PageValues | undefined, b: PageValues | undefined, pageSh
 
 const NO_ENTRIES: readonly (readonly [number, never])[] = []
 const NO_CHAPTERS: readonly (string | undefined)[] = []
+
+// By styleRefKey: the last paragraph found in each style (Paginator.styleRefs).
+type StyleRefCarry = ReadonlyMap<string, StyleRefHit>
+
+const NO_STYLE_REFS: StyleRefCarry = new Map()
+const NO_KEYS: readonly string[] = []
+
+// The first paragraph in a STYLEREF style in the body (null: none) and the top-level block holding it (a ref).
+interface StyleRefFirst {
+	readonly hit: StyleRefHit | null
+	readonly block: number
+}
+
+// The styles STYLEREF fields look for: their keys, and the keys by paragraph and character style id.
+interface StyleRefTargets {
+	readonly keys: readonly string[]
+	readonly paragraphs: ReadonlyMap<string, readonly string[]>
+	readonly characters: ReadonlyMap<string, readonly string[]>
+}
+
+function sameHit(a: StyleRefHit | undefined, b: StyleRefHit | undefined): boolean {
+	return a === b || (a !== undefined && b !== undefined && a.text === b.text && a.number === b.number && a.levelText === b.levelText)
+}
+
+function sameStyleRefCarry(a: StyleRefCarry, b: StyleRefCarry): boolean {
+	if (a === b) return true
+	if (a.size !== b.size) return false
+
+	for (const [key, hit] of a) if (!sameHit(hit, b.get(key))) return false
+
+	return true
+}
+
+function sameStyleRefs(a: StyleRefTexts | undefined, b: StyleRefTexts | undefined): boolean {
+	if (a === b) return true
+	if (a === undefined || b === undefined || a.size !== b.size) return false
+
+	for (const [key, page] of a) {
+		const other = b.get(key)
+
+		if (other === undefined || !sameHit(page.first, other.first) || !sameHit(page.last, other.last)) return false
+	}
+
+	return true
+}
 
 function sameChapters(a: readonly (string | undefined)[], b: readonly (string | undefined)[]): boolean {
 	if (a === b) return true
@@ -3426,7 +3867,8 @@ function sameState(a: PageSnapshot, b: PageSnapshot): boolean {
 		a.endnotes.every((story, k) => story === b.endnotes[k]) &&
 		sameEntries(a.markers, b.markers, sameMarker) &&
 		sameEntries(a.assigned, b.assigned, (x, y) => x === y) &&
-		sameChapters(a.chapters, b.chapters)
+		sameChapters(a.chapters, b.chapters) &&
+		sameStyleRefCarry(a.styleRefs, b.styleRefs)
 	)
 }
 
@@ -3593,6 +4035,7 @@ export class LayoutDriver {
 		this.edited = true
 		this.fresh = false
 		this.from = from
+		paginator.styleRefsEdited(dirty)
 		paginator.restartAt(from, resync ? dirty : undefined, true, target, through)
 		layout.notify(from, from, false)
 
@@ -3967,9 +4410,10 @@ export class LayoutDriver {
 		return first
 	}
 
-	// Content that referred to a style missing until now looks different: laid out again from the start.
-	redefine(styles: DocxStyles, numbering: Numbering | undefined): void {
-		if (this.paginator.redefine(styles, numbering)) this.begin(0, undefined)
+	// Content that referred to a style missing until now looks different, as everything may when style
+	// definitions changed (`restyled`): laid out again from the start.
+	redefine(styles: DocxStyles, numbering: Numbering | undefined, restyled: boolean): void {
+		if (this.paginator.redefine(styles, numbering) || restyled) this.begin(0, undefined)
 	}
 
 	// Where the last run met the previous layout again, or -1.

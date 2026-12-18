@@ -1,4 +1,6 @@
 import type { OdfPackage } from "../../odf/package"
+import type { OdfStyleResolver } from "../../odf/resolve"
+import type { LinkedPart } from "../../opc/package"
 import { elementName, readElement, type OdfElement } from "../../odf/tree"
 import { parseLength } from "../../odf/units"
 import { columnIndex } from "../../sheet/refs/cellRef"
@@ -12,13 +14,14 @@ import type { SliceClock } from "../../slicing"
 import { parseCaptured, spaceCount } from "../read/captured"
 import type { OdsCellFrame } from "../read/content"
 import { OdsReadError } from "../read/errors"
+import { altOf, translateDrawing, type OdsDrawingBox } from "../drawings/read"
 
 // ODF charts (chart:chart objects, ODF 1.3 Part 3 §11) as the sheet's DrawingML charts (ECMA-376 Part 1 §21.2), so
 // the chart features show and edit them as they do a workbook's: each chart object a frame embeds becomes a chart
-// part, and each sheet's frames one drawing part anchoring them (a page-anchored frame in table:shapes absolutely, a
-// cell's frame from its cell). What a chart part cannot say is named in the issues and keeps the chart from being
-// written back (OdsChartSource.refusal); a chart class with no DrawingML plot shows as a chart without plots (a
-// placeholder).
+// part, and each sheet's frames and shapes one drawing part anchoring them (one on the page, in table:shapes,
+// absolutely; one in a cell from its cell), pictures and shapes beside the charts (drawings/read.ts). What a chart part
+// cannot say is named in the issues and keeps the chart from being written back (OdsChartSource.refusal); a chart
+// class with no DrawingML plot shows as a chart without plots (a placeholder).
 
 export interface OdsChartTable {
 	readonly index: number
@@ -35,6 +38,8 @@ export interface OdsChartInput {
 	readonly issues: OdsIssues
 	readonly clock?: SliceClock | undefined
 	readonly signal?: { readonly aborted: boolean } | undefined
+	// content.xml's styles, for shapes' graphic styles.
+	readonly graphics?: OdfStyleResolver | undefined
 }
 
 // A sheet's charts: the relationships its part needs and the sections naming them, given the ids they got.
@@ -46,7 +51,8 @@ export interface OdsSheetCharts {
 // Where a frame is anchored: on the page (table:shapes, its k-th child) or to a cell (its k-th frame there).
 export type OdsChartPlace =
 	| { readonly kind: "page"; readonly frame: number }
-	| { readonly kind: "cell"; readonly row: number; readonly col: number; readonly frame: number }
+	// A cell's: its element as written (the cell's child), which a save finds there again.
+	| { readonly kind: "cell"; readonly row: number; readonly col: number; readonly frame: number; readonly markup: Uint8Array }
 
 // Where a chart part came from: the ODF object and the frame holding it.
 export interface OdsChartSource {
@@ -66,16 +72,54 @@ export interface OdsChartSource {
 	readonly refusal: string | null
 }
 
+// Where a picture or shape came from: its element and the object it became.
+export interface OdsDrawingSource {
+	readonly table: number
+	readonly place: OdsChartPlace
+	// The drawing part showing it, its anchor's place there and its cNvPr id.
+	readonly drawing: string
+	readonly anchor: number
+	readonly id: number
+	// A picture's media part and the package path it reads; null for a shape.
+	readonly media: string | null
+	readonly path: string | null
+	// A draw:line, its ends from the box and its mirrors (svg:x2 before svg:x1: flipH).
+	readonly line: boolean
+	readonly flipH: boolean
+	readonly flipV: boolean
+	// Placed by a draw:transform, which a move does not write again.
+	readonly transformed: boolean
+}
+
 export interface OdsChartParts {
 	// Drawing and chart parts with their relationships, by name.
 	readonly parts: ReadonlyMap<string, Uint8Array>
+	// Media parts of pictures, read from the package when drawn.
+	readonly media: ReadonlyMap<string, LinkedPart>
 	// [Content_Types].xml Override elements for them.
 	readonly overrides: readonly string[]
 	readonly sheets: ReadonlyMap<number, OdsSheetCharts>
 	readonly charts: readonly OdsChartSource[]
+	readonly drawings: readonly OdsDrawingSource[]
+	// Each table's table:shapes as written, and the highest draw:z-index of its objects (on the page and in its
+	// cells), by source table index.
+	readonly shapes: ReadonlyMap<number, Uint8Array>
+	readonly z: ReadonlyMap<number, number>
+	// Source table indexes holding an object the drawing leaves out (named in the issues).
+	readonly undrawn: ReadonlySet<number>
 }
 
-export const NO_CHARTS: OdsChartParts = { parts: new Map(), overrides: [], sheets: new Map(), charts: [] }
+export const NO_CHARTS: OdsChartParts = {
+	parts: new Map(),
+	media: new Map(),
+	overrides: [],
+	sheets: new Map(),
+	charts: [],
+	drawings: [],
+	shapes: new Map(),
+	z: new Map(),
+	undrawn: new Set()
+}
 
 const encoder = new TextEncoder()
 
@@ -87,6 +131,7 @@ const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 const PACKAGE_RELATIONSHIPS = "http://schemas.openxmlformats.org/package/2006/relationships"
 const DRAWING_RELATIONSHIP = `${R}/drawing`
 const CHART_RELATIONSHIP = `${R}/chart`
+const IMAGE_RELATIONSHIP = `${R}/image`
 const DRAWING_CONTENT = "application/vnd.openxmlformats-officedocument.drawing+xml"
 const CHART_CONTENT = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
 
@@ -96,6 +141,8 @@ const MAX_OBJECT_BYTES = 16 * 1024 * 1024
 // The objects' content one workbook reads, all told (each object once, however many frames show it).
 export const MAX_CHART_BYTES = 64 * 1024 * 1024
 const MAX_POINT_STYLES = 4096
+// Pictures and shapes one workbook shows: past them the rest are left out (an issue).
+const MAX_DRAWINGS = 16_384
 
 // --- The chart object ---
 
@@ -729,11 +776,15 @@ function endCell(address: string | undefined): { row: number; col: number } | nu
 
 // The xdr anchor's open tag and placement of a frame (§20.5.2.2 absoluteAnchor, .24 oneCellAnchor, .33
 // twoCellAnchor), and its close tag; null without a size.
-export function anchorOf(frame: OdfElement, place: OdsChartPlace): { open: string; close: string } | null {
-	const x = emu(frame.attributes.get("svg:x") ?? "0")
-	const y = emu(frame.attributes.get("svg:y") ?? "0")
-	const cx = emu(frame.attributes.get("svg:width"))
-	const cy = emu(frame.attributes.get("svg:height"))
+export function anchorOf(
+	frame: OdfElement,
+	place: OdsChartPlace,
+	box?: Pick<OdsDrawingBox, "x" | "y" | "cx" | "cy">
+): { open: string; close: string } | null {
+	const x = box?.x ?? emu(frame.attributes.get("svg:x") ?? "0")
+	const y = box?.y ?? emu(frame.attributes.get("svg:y") ?? "0")
+	const cx = box?.cx ?? emu(frame.attributes.get("svg:width"))
+	const cy = box?.cy ?? emu(frame.attributes.get("svg:height"))
 
 	if (x === null || y === null || cx === null || cy === null) return null
 
@@ -759,15 +810,15 @@ export function anchorOf(frame: OdfElement, place: OdsChartPlace): { open: strin
 	}
 }
 
-function graphicFrame(id: number, name: string, relationship: string): string {
+function graphicFrame(id: number, name: string, alt: string, relationship: string): string {
 	return (
-		`<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${id}" name="${escapeAttribute(name)}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>` +
+		`<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${id}" name="${escapeAttribute(name)}"${alt === "" ? "" : ` descr="${escapeAttribute(alt)}"`}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>` +
 		'<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>' +
 		`<a:graphic><a:graphicData uri="${C}"><c:chart xmlns:c="${C}" r:id="${relationship}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>`
 	)
 }
 
-// The frames of a table: the page's (children of table:shapes) and the cells'.
+// The frames and shapes of a table: the page's (children of table:shapes) and the cells'.
 export function framesOf(table: OdsChartTable, prefixes: ReadonlyMap<string, string>): { frame: OdfElement; place: OdsChartPlace }[] {
 	const out: { frame: OdfElement; place: OdsChartPlace }[] = []
 
@@ -776,7 +827,7 @@ export function framesOf(table: OdsChartTable, prefixes: ReadonlyMap<string, str
 		const shapes = readElement(captured.document, captured.namespaces, captured.node)
 
 		shapes.children.forEach((element, k) => {
-			if (element.name === "draw:frame") out.push({ frame: element, place: { kind: "page", frame: k } })
+			out.push({ frame: element, place: { kind: "page", frame: k } })
 		})
 	}
 
@@ -790,7 +841,7 @@ export function framesOf(table: OdsChartTable, prefixes: ReadonlyMap<string, str
 		perCell.set(key, index + 1)
 		out.push({
 			frame: readElement(captured.document, captured.namespaces, captured.node),
-			place: { kind: "cell", row: cell.row, col: cell.col, frame: index }
+			place: { kind: "cell", row: cell.row, col: cell.col, frame: index, markup: cell.markup }
 		})
 	}
 
@@ -832,13 +883,23 @@ type ObjectOutcome =
 
 export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts> {
 	const parts = new Map<string, Uint8Array>()
+	const media = new Map<string, LinkedPart>()
 	const overrides: string[] = []
 	const sheets = new Map<number, OdsSheetCharts>()
 	const charts: OdsChartSource[] = []
+	const drawings: OdsDrawingSource[] = []
+	const shapesOf = new Map<number, Uint8Array>()
+	const tops = new Map<number, number>()
+	const undrawn = new Set<number>()
 	// Each object read, parsed and translated once: frames naming one share it.
 	const objects = new Map<string, ObjectOutcome>()
+	// Each picture of the package one media part, however many frames show it.
+	const pictures = new Map<string, string>()
+	const archive = input.odf.archive
+	const has = (path: string): boolean => archive.get(path) !== undefined
 	let bytes = 0
 	let count = 0
+	let shown = 0
 
 	const objectOutcome = async (path: string, size: number): Promise<ObjectOutcome> => {
 		if (input.signal?.aborted === true) throw new OdsReadError("aborted", "Opening was aborted")
@@ -866,7 +927,26 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 		return { kind: "chart", content: found.content, translated, markup: encoder.encode(translated.markup) }
 	}
 
+	// A picture's media part, named once per package path.
+	const mediaPart = (path: string, extension: string, mediaType: string): string => {
+		let part = pictures.get(path)
+
+		if (part === undefined) {
+			const entry = archive.get(path)
+
+			part = `xl/media/image${String(pictures.size + 1)}.${extension}`
+			pictures.set(path, part)
+
+			if (entry !== undefined) media.set(part, { size: entry.uncompressedSize, read: () => archive.read(entry) })
+
+			overrides.push(`<Override PartName="/${part}" ContentType="${mediaType}"/>`)
+		}
+
+		return part
+	}
+
 	for (const table of input.tables) {
+		if (table.shapes !== undefined) shapesOf.set(table.index, table.shapes)
 		if (table.shapes === undefined && table.frames.length === 0) continue
 
 		let frames: { frame: OdfElement; place: OdsChartPlace }[]
@@ -874,7 +954,8 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 		try {
 			frames = framesOf(table, input.prefixes)
 		} catch {
-			input.issues.add("drawing", table.name, "chart frames")
+			undrawn.add(table.index)
+			input.issues.add("drawing", table.name, "frames")
 
 			continue
 		}
@@ -884,12 +965,86 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 		const relationships: { id: string; type: string; target: string }[] = []
 
 		for (const { frame, place } of frames) {
-			const path = objectPath(frame)
-			const entry = path === undefined ? undefined : input.odf.archive.get(`${path}/content.xml`)
+			const z = Number(frame.attributes.get("draw:z-index") ?? "-1")
 
-			if (path === undefined || entry === undefined) continue
+			if (Number.isSafeInteger(z) && z > (tops.get(table.index) ?? -1)) tops.set(table.index, z)
+
+			const path = frame.name === "draw:frame" ? objectPath(frame) : undefined
+
+			if (path === undefined) {
+				if (input.signal?.aborted === true) throw new OdsReadError("aborted", "Opening was aborted")
+				if (input.clock?.due === true) await input.clock.pause()
+
+				const translated = translateDrawing(frame, input.graphics, has)
+
+				if (translated.kind === "none") {
+					undrawn.add(table.index)
+					input.issues.add("drawing", table.name, translated.why)
+
+					continue
+				}
+
+				if (shown >= MAX_DRAWINGS) {
+					undrawn.add(table.index)
+					input.issues.add("drawing", table.name, "objects past the limit")
+
+					continue
+				}
+
+				const anchor = anchorOf(frame, place, translated.box)
+
+				if (anchor === null) {
+					undrawn.add(table.index)
+					input.issues.add("drawing", table.name, "object without a size")
+
+					continue
+				}
+
+				shown++
+
+				const objectId = anchors.length + 2
+				let mediaName: string | null = null
+				let markup: string
+
+				if (translated.kind === "picture") {
+					const id = `rId${relationships.length + 1}`
+
+					mediaName = mediaPart(translated.path, translated.extension, translated.mediaType)
+					relationships.push({ id, type: IMAGE_RELATIONSHIP, target: `../media/${mediaName.slice("xl/media/".length)}` })
+					markup = translated.markup(objectId, id)
+
+					if (translated.cropped) input.issues.add("drawing", table.name, "picture cropping")
+				} else markup = translated.markup(objectId)
+
+				anchors.push(`${anchor.open}${markup}<xdr:clientData/>${anchor.close}`)
+				drawings.push({
+					table: table.index,
+					place,
+					drawing,
+					anchor: anchors.length - 1,
+					id: objectId,
+					media: mediaName,
+					path: translated.kind === "picture" ? translated.path : null,
+					line: frame.name === "draw:line",
+					flipH: translated.box.flipH,
+					flipV: translated.box.flipV,
+					transformed: frame.attributes.has("draw:transform")
+				})
+
+				continue
+			}
+
+			const entry = archive.get(`${path}/content.xml`)
+
+			if (entry === undefined) {
+				undrawn.add(table.index)
+				input.issues.add("drawing", table.name, "object")
+
+				continue
+			}
 
 			if (count >= MAX_CHARTS) {
+				undrawn.add(table.index)
 				input.issues.add("drawing", table.name, "charts past the limit")
 
 				continue
@@ -904,22 +1059,30 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 			}
 
 			if (found.kind === "overBudget") {
+				undrawn.add(table.index)
 				input.issues.add("drawing", table.name, "charts past the limit")
 
 				continue
 			}
 
 			if (found.kind === "unread") {
+				undrawn.add(table.index)
 				input.issues.add("drawing", table.name, `chart ${path} does not read`)
 
 				continue
 			}
 
-			if (found.kind === "none") continue
+			if (found.kind === "none") {
+				undrawn.add(table.index)
+				input.issues.add("drawing", table.name, "object")
+
+				continue
+			}
 
 			const anchor = anchorOf(frame, place)
 
 			if (anchor === null) {
+				undrawn.add(table.index)
 				input.issues.add("drawing", table.name, `chart ${path} without a size`)
 
 				continue
@@ -937,7 +1100,7 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 			overrides.push(`<Override PartName="/${part}" ContentType="${CHART_CONTENT}"/>`)
 			relationships.push({ id, type: CHART_RELATIONSHIP, target: `../charts/chart${count}.xml` })
 			anchors.push(
-				`${anchor.open}${graphicFrame(anchors.length + 2, frame.attributes.get("draw:name") ?? `Chart ${count}`, id)}${anchor.close}`
+				`${anchor.open}${graphicFrame(anchors.length + 2, frame.attributes.get("draw:name") ?? `Chart ${count}`, altOf(frame), id)}${anchor.close}`
 			)
 			charts.push({
 				part,
@@ -976,5 +1139,5 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 		})
 	}
 
-	return { parts, overrides, sheets, charts }
+	return { parts, media, overrides, sheets, charts, drawings, shapes: shapesOf, z: tops, undrawn }
 }

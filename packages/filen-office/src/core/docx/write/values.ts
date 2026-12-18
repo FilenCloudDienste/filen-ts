@@ -1,5 +1,5 @@
 import type { ColorAttrs, IndentAttrs, SpacingAttrs } from "../edit/schema"
-import type { ParagraphBordersProps } from "../props/index"
+import type { ColorProps, ParagraphBordersProps, ShadingProps } from "../props/index"
 import { THEME_COLOR } from "./order.generated"
 
 export type WriteFailure =
@@ -115,6 +115,30 @@ export function paragraphBorders(value: ParagraphBordersProps | null): void {
 			THEME_COLOR
 		)
 	}
+}
+
+function colorProps(what: string, value: ColorProps | undefined): void {
+	if (value === undefined) return
+
+	color(
+		what,
+		{
+			value: value.val ?? null,
+			themeColor: value.themeColor ?? null,
+			themeTint: value.themeTint ?? null,
+			themeShade: value.themeShade ?? null
+		},
+		THEME_COLOR
+	)
+}
+
+// CT_Shd: its pattern (ST_Shd, checked as a name: a source's own value is written as read) and colours.
+export function shading(value: ShadingProps | null): void {
+	if (value === null) return
+
+	name("w:shd val", value.pattern)
+	colorProps("w:shd color", value.color)
+	colorProps("w:shd fill", value.fill)
 }
 
 const LINE_RULES: ReadonlySet<string> = new Set(["auto", "exact", "atLeast"])

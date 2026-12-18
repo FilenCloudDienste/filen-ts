@@ -17,6 +17,7 @@ export function readStyles(document: XmlDocument | null, part: string, limits: X
 		cellXfs: [],
 		cellStyles: [],
 		dxfs: [],
+		tableStyles: [],
 		indexedColors: null
 	}
 
@@ -71,6 +72,22 @@ export function readStyles(document: XmlDocument | null, part: string, limits: X
 				break
 			case "dxfs":
 				records(section, "dxf", node => source.dxfs.push(readDxf(document, node)))
+				break
+			case "tableStyles":
+				records(section, "tableStyle", node => {
+					const name = document.attribute(node, "name")
+					const elements: { type: string; dxfId: number; size: number }[] = []
+
+					records(node, "tableStyleElement", element => {
+						const type = document.attribute(element, "type")
+						const dxfId = intAttribute(document, element, "dxfId", -1)
+
+						if (type !== undefined && dxfId >= 0)
+							elements.push({ type, dxfId, size: Math.max(1, intAttribute(document, element, "size", 1)) })
+					})
+
+					if (name !== undefined) source.tableStyles?.push({ name, elements })
+				})
 				break
 			case "colors":
 				for (const colors of childElements(document, section)) {

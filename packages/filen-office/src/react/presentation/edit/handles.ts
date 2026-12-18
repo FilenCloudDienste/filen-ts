@@ -7,11 +7,13 @@ import {
 	constrainMove,
 	dragTurn,
 	duplicateOp,
+	glueOp,
 	lineEndXfrm,
 	lineEnds,
 	movedXfrm,
 	resizedXfrm,
 	scaledXfrm,
+	snappedEnd,
 	turnedXfrm,
 	xfrmsOp,
 	type DrawingHandle,
@@ -19,7 +21,8 @@ import {
 	type PlacedShape
 } from "../../../core/presentation/edit/commands/shape"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
-import type { SlideRef, Xfrm } from "../../../core/presentation/model"
+import type { ConnectionEnd, SlideRef, Xfrm } from "../../../core/presentation/model"
+import { draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
 import { SnapTargets, type Guide, type SnapGrid, type Spacing } from "./guides"
 import { boundsOf, unionBounds, type Bounds } from "./selection"
 
@@ -106,6 +109,11 @@ export function hasEndHandles(shape: PlacedShape): boolean {
 	return shape.line === true && canResize(shape)
 }
 
+// A selected line's two ends as they show: a route's own first and last points, else its box's corners.
+export function endsOf(shape: PlacedShape): { readonly start: Point; readonly end: Point } {
+	return shape.route === undefined ? lineEnds(shape.xfrm) : routeEnds(shape.route, shape.xfrm)
+}
+
 // The handle of a selected shape under a slide point (front shapes first); `grab` and `offset` in EMU.
 export function handleAt(
 	shapes: readonly PlacedShape[],
@@ -120,7 +128,7 @@ export function handleAt(
 		const shape = shapes[k] as PlacedShape
 
 		if (hasEndHandles(shape)) {
-			const ends = lineEnds(shape.xfrm)
+			const ends = endsOf(shape)
 
 			if (near(ends.end)) return { kind: "end", id: shape.id, end: "end" }
 			if (near(ends.start)) return { kind: "end", id: shape.id, end: "start" }
@@ -197,6 +205,25 @@ export interface DragFrame {
 	readonly shapes: readonly PlacedShape[]
 	readonly guides: readonly Guide[]
 	readonly spacing: readonly Spacing[]
+	// A connector's end dragged over a shape: that shape's connection sites, and the one the end glues to.
+	readonly sites?: readonly Point[]
+	readonly glued?: Point
+}
+
+// A shape a connector's end can glue to: its box as it shows and its connection sites (x y pairs in EMU of the box
+// before its turn and flips, a:cxnLst order).
+export interface GlueTarget {
+	readonly id: number
+	readonly xfrm: Xfrm
+	readonly sites: readonly number[]
+}
+
+interface PlacedSites {
+	readonly id: number
+	readonly bounds: Bounds
+	readonly points: readonly Point[]
+	// The centre of its box (EMU): a site leaves the shape out from it.
+	readonly centre: Point
 }
 
 export interface ShapeDragOptions {
@@ -219,6 +246,8 @@ export interface ShapeDragOptions {
 	}
 	// The snap distance in EMU at the current zoom.
 	readonly threshold: number
+	// What a connector's end (kind "end") glues to: the other shapes with connection sites.
+	readonly glue?: readonly GlueTarget[]
 }
 
 export class ShapeDrag {
@@ -229,6 +258,11 @@ export class ShapeDrag {
 	private frame: DragFrame
 	// A move drag's offset at its last frame (EMU).
 	private offset = { dx: 0, dy: 0 }
+	// A connector end drag: the sites on the slide (placed on the first frame) and the one the end glues to now.
+	private sites: readonly PlacedSites[] | undefined
+	private glued: ConnectionEnd | undefined
+	// Whether the end left the point it was pressed at: a click on its handle keeps the glue it has.
+	private endMoved = false
 
 	constructor(options: ShapeDragOptions) {
 		this.kind = options.kind
@@ -284,6 +318,7 @@ export class ShapeDrag {
 				this.frame = this.resize(dx, dy, modifiers)
 				break
 			case "end":
+				if (dx !== 0 || dy !== 0) this.endMoved = true
 				this.frame = this.lineEnd(point, modifiers)
 				break
 			case "rotate": {
@@ -359,13 +394,104 @@ export class ShapeDrag {
 		}
 	}
 
-	// One end of the line pressed follows the pointer (snapping to the other shapes' edges and centres, or with Shift
-	// to 15° steps from the other end); the rest of the selection stays.
+	// The connection sites a connector's end glues to, placed on the slide once per drag.
+	private placedSites(): readonly PlacedSites[] {
+		this.sites ??= (this.options.glue ?? []).map(target => {
+			const points: Point[] = []
+
+			for (let k = 0; k + 1 < target.sites.length; k += 2)
+				points.push(sitePoint(target.xfrm, target.sites[k] as number, target.sites[k + 1] as number))
+
+			return {
+				id: target.id,
+				bounds: boundsOf(target.xfrm),
+				points,
+				centre: { x: target.xfrm.x + target.xfrm.cx / 2, y: target.xfrm.y + target.xfrm.cy / 2 }
+			}
+		})
+
+		return this.sites
+	}
+
+	// The site a connector's end at `point` glues to (the nearest within the snap distance), and the sites of the shape
+	// it is over (front shapes first), shown while it is.
+	private glueAt(point: Point): {
+		readonly sites?: readonly Point[]
+		readonly site?: Point
+		readonly glued?: ConnectionEnd
+		// The way the end leaves the shape at the site: out from its centre.
+		readonly leave?: Point
+	} {
+		const reach = this.options.threshold
+		let best: { site: Point; sites: readonly Point[]; glued: ConnectionEnd; distance: number; centre: Point } | undefined
+		let over: readonly Point[] | undefined
+		const sites = this.placedSites()
+
+		for (let k = sites.length - 1; k >= 0; k--) {
+			const target = sites[k] as PlacedSites
+			const { bounds } = target
+
+			if (point.x < bounds.x - reach || point.x > bounds.r + reach || point.y < bounds.y - reach || point.y > bounds.b + reach)
+				continue
+
+			over ??= target.points
+
+			for (let idx = 0; idx < target.points.length; idx++) {
+				const site = target.points[idx] as Point
+				const distance = Math.hypot(site.x - point.x, site.y - point.y)
+
+				if (distance <= reach && (best === undefined || distance < best.distance))
+					best = { site, sites: target.points, glued: { id: target.id, idx }, distance, centre: target.centre }
+			}
+		}
+
+		if (best !== undefined)
+			return {
+				sites: best.sites,
+				site: best.site,
+				glued: best.glued,
+				leave: { x: best.site.x - best.centre.x, y: best.site.y - best.centre.y }
+			}
+
+		return over === undefined ? {} : { sites: over }
+	}
+
+	// The line pressed with its end `end` at `to`: a route re-routed between its ends (draggedEnd; the end leaving `to`
+	// the way `leave` gives, glued to a shape's side), any other line's box spanning them (lineEndXfrm).
+	private withEnd(primary: PlacedShape, end: LineEnd, to: Point, snap: boolean, leave?: Point): PlacedShape {
+		if (primary.route === undefined) return { ...primary, xfrm: lineEndXfrm(primary.xfrm, end, to, snap) }
+
+		const ends = routeEnds(primary.route, primary.xfrm)
+		const at = snap ? snappedEnd(end === "start" ? ends.end : ends.start, to) : to
+		const next = draggedEnd(primary.route, primary.xfrm, end, at, leave)
+
+		return { ...primary, xfrm: next.xfrm, ...(next.geometry === undefined ? {} : { route: next.geometry }) }
+	}
+
+	// One end of the line pressed follows the pointer (gluing a connector's end to a connection site under it, else
+	// snapping to the other shapes' edges and centres, or with Shift to 15° steps from the other end); the rest of the
+	// selection stays. Alt does neither.
 	private lineEnd(point: Point, modifiers: DragModifiers): DragFrame {
 		const primary = this.primary
 		const end = this.options.end
 
 		if (primary === undefined || end === undefined) return this.frame
+
+		const glue = primary.connection !== undefined && !modifiers.alt ? this.glueAt(point) : {}
+
+		this.glued = glue.glued
+
+		if (glue.site !== undefined) {
+			const next = this.withEnd(primary, end, glue.site, false, glue.leave)
+
+			return {
+				shapes: this.options.shapes.map(shape => (shape.id === primary.id ? next : shape)),
+				guides: [],
+				spacing: [],
+				...(glue.sites === undefined ? {} : { sites: glue.sites }),
+				glued: glue.site
+			}
+		}
 
 		let to = point
 		let guides: Guide[] = []
@@ -385,12 +511,13 @@ export class ShapeDrag {
 			]
 		}
 
-		const next = lineEndXfrm(primary.xfrm, end, to, modifiers.shift)
+		const next = this.withEnd(primary, end, to, modifiers.shift)
 
 		return {
-			shapes: this.options.shapes.map(shape => (shape.id === primary.id ? { ...shape, xfrm: next } : shape)),
+			shapes: this.options.shapes.map(shape => (shape.id === primary.id ? next : shape)),
 			guides,
-			spacing: []
+			spacing: [],
+			...(glue.sites === undefined ? {} : { sites: glue.sites })
 		}
 	}
 
@@ -412,6 +539,17 @@ export class ShapeDrag {
 			)
 		}
 
-		return xfrmsOp(this.options.slide, this.options.shapes, this.frame.shapes)
+		const move = xfrmsOp(this.options.slide, this.options.shapes, this.frame.shapes)
+		const primary = this.primary
+		const end = this.options.end
+
+		// A connector's end glues to the site it was dropped on, or comes off the one it was on.
+		if (this.kind === "end" && primary !== undefined && end !== undefined) {
+			if (!this.endMoved) return undefined
+
+			return glueOp(this.options.slide, primary, end, this.glued, move)
+		}
+
+		return move
 	}
 }

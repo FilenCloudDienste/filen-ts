@@ -40,8 +40,9 @@ async function partXml(pkg: DocxPackage, kind: string): Promise<XmlDocument | un
 	return name === undefined || !pkg.has(name) ? undefined : pkg.xml(name)
 }
 
-// Opens as the editor does: laid out, Gate 1 the docx writer's proof and the RTF writer's.
-export async function editRtf(bytes: Uint8Array): Promise<RtfEditing> {
+// Opens as the editor does: laid out, Gate 1 the docx writer's proof and the RTF writer's. `format` "docx": the
+// editor offers what a WordprocessingML document's does (the writer's own refusals reached).
+export async function editRtf(bytes: Uint8Array, options: { readonly format?: "docx" | "rtf" } = {}): Promise<RtfEditing> {
 	const source = await openRtfSource(bytes)
 
 	if (source === undefined) throw new Error("not RTF")
@@ -52,7 +53,11 @@ export async function editRtf(bytes: Uint8Array): Promise<RtfEditing> {
 
 	if (!opened.ok) throw new Error(opened.message)
 
-	const context = await openDocxEditContext(opened.package, loaded.model, { store: loaded.store, resolver: loaded.resolver })
+	const context = await openDocxEditContext(opened.package, loaded.model, {
+		store: loaded.store,
+		resolver: loaded.resolver,
+		format: options.format ?? "rtf"
+	})
 	const edits = new DocumentEdits(loaded.model)
 
 	edits.define({ context, styles: await partXml(opened.package, "styles"), numbering: await partXml(opened.package, "numbering") })

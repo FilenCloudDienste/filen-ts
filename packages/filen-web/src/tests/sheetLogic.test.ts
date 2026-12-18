@@ -48,10 +48,28 @@ describe("name box", () => {
 	it("reads a defined name", () => {
 		expect(parseNameBox("Sales_2024")).toEqual({ kind: "name", sheet: null, name: "Sales_2024" })
 		expect(parseNameBox("ABCD1")).toEqual({ kind: "name", sheet: null, name: "ABCD1" })
+		// The rules the Name Manager takes a name by.
+		expect(parseNameBox("Total?")).toEqual({ kind: "name", sheet: null, name: "Total?" })
 	})
 
 	it("refuses anything past the grid or neither a reference nor a name", () => {
-		for (const input of ["", "A0", "XFE1", "A1048577", "A1:B2:C3", "A1:B", "1A", "=A1", "!A1", "My sheet!A1", "'x'y'!A1", "a b"]) {
+		for (const input of [
+			"",
+			"A0",
+			"XFE1",
+			"A1048577",
+			"A1:B2:C3",
+			"A1:B",
+			"1A",
+			"=A1",
+			"!A1",
+			"My sheet!A1",
+			"'x'y'!A1",
+			"a b",
+			"TRUE",
+			"R1C1",
+			"_xlnm.Print_Area"
+		]) {
 			expect(parseNameBox(input), input).toBeNull()
 		}
 	})
@@ -243,6 +261,33 @@ describe("view-only and refusal messages", () => {
 		expect(refusalKey({ reason: "multipleSelection", detail: "mixed" }, "xlsx")).toBe("previewSheetMultipleSelections")
 		expect(preview).toHaveProperty("previewSheetOverlappingSelections")
 		expect(preview).toHaveProperty("previewSheetMultipleSelections")
+		// A new table's and a text file's split's own refusals.
+		expect(refusalKey({ reason: "structureLocked", detail: "tableOverlap" }, "xlsx")).toBe("previewSheetTableOverlap")
+		expect(refusalKey({ reason: "structureLocked", detail: "tables" }, "xlsx")).toBe("previewSpreadsheetStructureLocked")
+		expect(refusalKey({ reason: "arrayFormula", detail: "table" }, "xlsx")).toBe("previewSheetTableArrayFormula")
+		expect(refusalKey({ reason: "tooLarge", detail: "pastEnd" }, "csv")).toBe("previewSheetTextToColumnsPastEnd")
+
+		// A table's resize refusals.
+		expect(refusalKey({ reason: "structureLocked", detail: "tableResize" }, "xlsx")).toBe("previewSheetTableResizeInvalid")
+		expect(refusalKey({ reason: "structureLocked", detail: "tableTotals" }, "xlsx")).toBe("previewSheetTableResizeTotals")
+		expect(refusalKey({ reason: "structureLocked", detail: "tableColumn" }, "xlsx")).toBe("previewSheetTableColumnNamed")
+		expect(refusalKey({ reason: "structureLocked", detail: "tableRows" }, "xlsx")).toBe("previewSheetTableRows")
+		expect(refusalKey({ reason: "structureLocked", detail: "queryTable" }, "xlsx")).toBe("previewSheetTableBound")
+		expect(refusalKey({ reason: "unsupported", detail: "tableStyle" }, "xlsx")).toBe("previewSheetTableStyleUnknown")
+		expect(refusalKey({ reason: "unsupported", detail: "noTable" }, "xlsx")).toBe("previewSheetUnsupported")
+
+		for (const key of [
+			"previewSheetTableOverlap",
+			"previewSheetTableArrayFormula",
+			"previewSheetTextToColumnsPastEnd",
+			"previewSheetTableResizeInvalid",
+			"previewSheetTableResizeTotals",
+			"previewSheetTableColumnNamed",
+			"previewSheetTableRows",
+			"previewSheetTableBound",
+			"previewSheetTableStyleUnknown"
+		])
+			expect(preview).toHaveProperty(key)
 	})
 })
 

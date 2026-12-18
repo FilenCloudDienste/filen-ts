@@ -70,7 +70,21 @@ const ELEMENT_NAMES = [
 	["calcext", "conditional-formats"],
 	["loext", "table-protection"],
 	["table", "table-protection"],
-	["draw", "frame"]
+	["draw", "frame"],
+	["draw", "custom-shape"],
+	["draw", "rect"],
+	["draw", "ellipse"],
+	["draw", "circle"],
+	["draw", "line"],
+	["draw", "g"],
+	["draw", "connector"],
+	["draw", "polygon"],
+	["draw", "polyline"],
+	["draw", "path"],
+	["draw", "regular-polygon"],
+	["draw", "measure"],
+	["draw", "caption"],
+	["draw", "control"]
 ] as const satisfies readonly (readonly [Prefix, string])[]
 
 const ATTRIBUTE_NAMES = [

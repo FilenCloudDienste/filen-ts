@@ -28,8 +28,10 @@ export interface PdfFormField {
 	// Fully qualified field name, as the document wrote it. Never put into the DOM (dom/pdf/formWidgets.ts).
 	readonly name: string
 	readonly kind: PdfFieldKind
-	// /TU: the field's accessible name; empty when the document gives none.
+	// The field's accessible name: /TU, else its partial name (/T).
 	readonly label: string
+	// /TU alone; empty when the field has none.
+	readonly tooltip: string
 	// text/combo: the text; checkbox/radio: the field's state name ("Off" when none); list: the first selection.
 	readonly value: string
 	// Every selected export value (list and combo; one for a single selection, none when empty).
@@ -120,7 +122,7 @@ function onStateOf(widget: PDFWidget): string | null {
 
 // The terminal field a widget belongs to: the widget itself when it carries a name, else the nearest named parent.
 // Kept as the reference the document holds (an indirect object), so its kids can be told apart by number.
-function fieldOf(widget: PDFObject): PDFObject {
+export function fieldOf(widget: PDFObject): PDFObject {
 	let current = widget
 
 	for (let depth = 0; depth < MAX_FIELD_DEPTH; depth++) {
@@ -137,7 +139,7 @@ function fieldOf(widget: PDFObject): PDFObject {
 }
 
 // Every widget object of the field `widget` belongs to (itself included), as object numbers.
-function siblingWidgets(widget: PDFObject): number[] {
+export function siblingWidgets(widget: PDFObject): number[] {
 	const field = fieldOf(widget)
 	const numbers: number[] = []
 	const visit = (node: PDFObject, depth: number): void => {
@@ -210,6 +212,7 @@ export function describeWidget(widget: PDFWidget, page: number): PdfFormField {
 		name: widget.getName(),
 		kind,
 		label: widget.getLabel(),
+		tooltip: stringOf(deref(fieldOf(widget.getObject())).get("TU")) ?? "",
 		value,
 		selected,
 		onState: button ? onStateOf(widget) : null,
@@ -231,7 +234,7 @@ export function readPageFields(page: PDFPage, pageIndex: number): PdfFormField[]
 	return page.getWidgets().map(widget => describeWidget(widget, pageIndex))
 }
 
-function findWidget(page: PDFPage, objectNumber: number): PDFWidget | null {
+export function findWidget(page: PDFPage, objectNumber: number): PDFWidget | null {
 	return page.getWidgets().find(widget => widget.getObject().asIndirect() === objectNumber) ?? null
 }
 
@@ -239,7 +242,7 @@ function findWidget(page: PDFPage, objectNumber: number): PDFWidget | null {
 // without one, a map is built on the first lookup of a call.
 export type PdfPageResolver = (pageObject: number) => number | undefined
 
-function resolverOf(document: PDFDocument, pageOf: PdfPageResolver | undefined): PdfPageResolver {
+export function resolverOf(document: PDFDocument, pageOf: PdfPageResolver | undefined): PdfPageResolver {
 	if (pageOf !== undefined) return pageOf
 
 	const pages = lazyPages(document)
@@ -248,7 +251,13 @@ function resolverOf(document: PDFDocument, pageOf: PdfPageResolver | undefined):
 }
 
 // Regenerates the appearance of every widget of `widget`'s field; the pages touched, `pageIndex0` first.
-function refreshField(document: PDFDocument, page: PDFPage, pageIndex0: number, widget: PDFWidget, pageOf: PdfPageResolver): number[] {
+export function refreshField(
+	document: PDFDocument,
+	page: PDFPage,
+	pageIndex0: number,
+	widget: PDFWidget,
+	pageOf: PdfPageResolver
+): number[] {
 	const pages = new Set<number>([pageIndex0])
 	const own = widget.getObject().asIndirect()
 

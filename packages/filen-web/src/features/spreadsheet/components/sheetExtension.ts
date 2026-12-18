@@ -1,5 +1,6 @@
 import { Fragment, isValidElement, type ReactNode } from "react"
 import type { SheetGridExtension, SheetShortcut } from "@filen/office/react/sheet"
+import type { CfMenuAction } from "@/features/spreadsheet/data/cf.logic"
 
 // What a feature adds to the sheet view, from a hook of its own that SheetBody calls: the grid's paint layers,
 // decorators and pointer hook, overlays over the cells, items in the grid's menu and the shortcuts it handles. Every
@@ -21,7 +22,7 @@ export interface SheetBodyExtension {
 }
 
 // The features' commands the ribbon offers, each present only while it can run: the active cell's comment and note,
-// the Series dialog, data validation, the selected object's tools.
+// the Series dialog, data validation, the data tools, conditional formatting, the selected object's tools.
 export interface SheetRibbonCommands {
 	readonly newComment?: () => void
 	readonly note?: {
@@ -33,6 +34,10 @@ export interface SheetRibbonCommands {
 	}
 	readonly fillSeries?: () => void
 	readonly dataValidation?: () => void
+	readonly removeDuplicates?: () => void
+	readonly textToColumns?: () => void
+	readonly formatAsTable?: () => void
+	readonly conditionalFormat?: (action: CfMenuAction) => void
 	readonly object?: {
 		readonly chart: boolean
 		readonly altText: (() => void) | undefined

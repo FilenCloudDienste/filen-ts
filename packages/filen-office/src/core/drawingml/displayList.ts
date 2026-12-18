@@ -10,6 +10,8 @@
 // its own local space and placed by an affine matrix [a b c d e f] (x' = a x + c y + e, y' = b x + d y + f)
 // into the drawing's space, whose origin is the top-left of the drawing's frame.
 
+import type { ShapeEffect } from "./fill"
+
 export const PathCommand = { MOVE: 0, LINE: 1, CUBIC: 2, QUAD: 3, CLOSE: 4 } as const
 
 export type PathCommand = (typeof PathCommand)[keyof typeof PathCommand]
@@ -536,6 +538,18 @@ export interface Shadow {
 	readonly matrix?: readonly number[]
 }
 
+// The effects of an element nested in a drawing (a grouped shape, picture or group: §20.1.8), drawn around the items
+// it gave as one group, inside its enclosing element's (`parent`, an earlier entry, or -1). x, y, width, height: the
+// element's frame in drawing space (its axis-aligned bounds), which a reflection mirrors below.
+export interface ElementEffects {
+	readonly effects: readonly ShapeEffect[]
+	readonly parent: number
+	readonly x: number
+	readonly y: number
+	readonly width: number
+	readonly height: number
+}
+
 // A clip region: path commands in the list's command and coordinate arrays, placed into drawing space by
 // `matrix` and filled with the nonzero or even-odd rule. An item clipped by it is clipped by its parent too
 // (an earlier clip, or -1). A clip without commands hides everything it clips.
@@ -699,6 +713,11 @@ export class DrawingList {
 	itemClips: Int32Array | null = null
 	// Per clip: min x, min y, max x, max y in drawing space, parents included.
 	clipBounds: Float32Array = new Float32Array(0)
+	readonly elementEffects: ElementEffects[] = []
+	// Per item: the innermost element effects it is drawn in, or -1; null while no item is.
+	itemEffects: Int32Array | null = null
+	// The element effects items added now are drawn in (-1: none).
+	effectScope = -1
 	// The frame the drawing was built for (px); content may overflow it (see bounds()).
 	width = 0
 	height = 0
@@ -885,6 +904,32 @@ export class DrawingList {
 		return this.itemClips === null ? -1 : (this.itemClips[item] ?? -1)
 	}
 
+	addElementEffects(entry: ElementEffects): number {
+		this.elementEffects.push(entry)
+
+		return this.elementEffects.length - 1
+	}
+
+	// Draws an item in element effects (an index of elementEffects), or in none (-1).
+	setItemEffects(item: number, entry: number): void {
+		if (item < 0 || item >= this.itemCount) return
+
+		const checked = Number.isInteger(entry) && entry >= 0 && entry < this.elementEffects.length ? entry : -1
+
+		if (this.itemEffects === null) {
+			if (checked < 0) return
+
+			this.itemEffects = new Int32Array(Math.max(8, this.itemInts.length / ITEM_INTS)).fill(-1)
+		}
+
+		this.itemEffects = grownClips(this.itemEffects, item + 1)
+		this.itemEffects[item] = checked
+	}
+
+	itemEffect(item: number): number {
+		return this.itemEffects === null ? -1 : (this.itemEffects[item] ?? -1)
+	}
+
 	private command(code: PathCommand, coords: number): void {
 		this.commands = grownBytes(this.commands, this.commandCount + 1)
 		this.commands[this.commandCount++] = code
@@ -994,6 +1039,9 @@ export class DrawingList {
 		}
 
 		this.itemCount = item + 1
+
+		if (this.itemEffects !== null || this.effectScope >= 0) this.setItemEffects(item, this.effectScope)
+
 		this.measureItem(item)
 
 		return item
@@ -1050,6 +1098,8 @@ export class DrawingList {
 		for (const clip of this.clips) out.clips.push(clip)
 		out.itemClips = this.itemClips === null ? null : this.itemClips.slice(0, this.itemCount)
 		out.clipBounds = this.clipBounds.slice(0, this.clips.length * 4)
+		for (const entry of this.elementEffects) out.elementEffects.push(entry)
+		out.itemEffects = this.itemEffects === null ? null : this.itemEffects.slice(0, this.itemCount)
 		out.width = this.width
 		out.height = this.height
 		out.background = this.background

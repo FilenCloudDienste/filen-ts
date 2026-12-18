@@ -1,5 +1,4 @@
 import {
-	INSERTED_WORKBOOK_ID,
 	chartHeldBy,
 	chartOwner,
 	ownsHome,
@@ -10,6 +9,7 @@ import {
 	workbookHeld,
 	type HeldChart
 } from "../../../presentation/edit/apply/chart"
+import { CHART_WORKBOOK_ID } from "../../../xlsx/charts/rows"
 import { refused, type FrameRef, type Refused, type ShapeNode, type SlideRef } from "../../../presentation/model"
 import { isRefused } from "../../../presentation/refusal"
 import { CHART_TYPE } from "../../../xlsx/charts/parts"
@@ -111,7 +111,7 @@ function addChart(context: EmitContext, version: HeldChart, owner: string, back 
 	if (workbook !== undefined) {
 		const options: { readonly crc32?: number } & AddOptions = {
 			from: added.part,
-			id: workbookRel?.id ?? INSERTED_WORKBOOK_ID,
+			id: workbookRel?.id ?? CHART_WORKBOOK_ID,
 			...(back && lineage.workbookHome !== undefined ? { name: lineage.workbookHome } : {})
 		}
 

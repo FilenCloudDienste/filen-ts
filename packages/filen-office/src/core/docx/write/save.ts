@@ -32,6 +32,7 @@ import { XmlError, decodeUtf8, encodeUtf8, escapeAttribute, type XmlDocument } f
 import type { Node } from "prosemirror-model"
 import type { DocxEditContext, NewStory } from "../edit/context"
 import type { NewList } from "../edit/formats"
+import { listPictures } from "../edit/listLibrary"
 import type { DocxEditorSession } from "../edit/session"
 import { writtenLinkTarget } from "../edit/commands/insert"
 import type { StoryPart } from "../model/index"
@@ -50,6 +51,7 @@ import {
 	type NewStoryContainer
 } from "./newStory"
 import { NUMBERING_CONTENT_TYPE, planNumbering } from "./numbering"
+import { mediaRelationship } from "./parts/media"
 import { orphanedRelationships } from "./orphans"
 import {
 	noteCopySource,
@@ -64,6 +66,7 @@ import { Out } from "./markup"
 import { PART_CONTRIBUTORS, type PartContributor, type RootDeclarations, type SaveParts } from "./parts/index"
 import { DocxWriteError, StoryWriter, type StoryDraft, type StoryOutput, type WriteEnvironment } from "./story"
 import { STYLES_CONTENT_TYPE, stylesWithDefinitions } from "./styles"
+import { docStyleChanges, styleChangeReferences } from "../edit/styleChanges"
 import { verifyDocxParts } from "./verify"
 import { changedCrcs, planChanges, zipDocxSave, type DocxPartChanges } from "./zip"
 
@@ -416,8 +419,9 @@ async function assemble(
 	return { bytes, stories }
 }
 
-// Attributes of a story's doc node the writer itself writes; the others are features' (PartContributor).
-const STORY_ATTRIBUTES: ReadonlySet<string> = new Set(["story", "sectPr", "end"])
+// Attributes of a story's doc node the writer itself writes (the body's style definitions go into the styles
+// part); the others are features' (PartContributor).
+const STORY_ATTRIBUTES: ReadonlySet<string> = new Set(["story", "sectPr", "end", "styleChanges"])
 
 export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOptions = {}): Promise<DocxChanges> {
 	const { pkg, context } = input
@@ -460,7 +464,16 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	for (const session of sessions) for (const [id, list] of session.newLists) lists.set(id, list)
 
 	const numberingPart = pkg.part("numbering")
-	const numbering = planNumbering(await optionalXml(pkg, numberingPart, clock), context.numbering, lists)
+	// The part new lists' picture bullets are related from: numbering.xml, or the one the save creates.
+	let numberingName = numberingPart
+	const numbering = planNumbering(await optionalXml(pkg, numberingPart, clock), context.numbering, lists, {
+		media: context.media,
+		relationship: handle => {
+			if (numberingName === undefined) throw new DocxWriteError("unsupported", "A picture bullet without a numbering part")
+
+			return mediaRelationship(parts, numberingName, handle)
+		}
+	})
 
 	// Relationship plans exist for every story part up front, so hyperlinks get their ids in order.
 	for (const session of sessions) {
@@ -847,6 +860,26 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 			put(add, { name, bytes, compress: options.compress ?? deflatesWell(contentType) })
 			taken.add(partKey(name))
 			typed.push({ name, contentType })
+
+			const kept = options.relationships
+
+			if (kept === undefined || kept.length === 0) return
+
+			const relsName = relationshipsPartName(name)
+			// Targets are written as given (relative to the part).
+			const relationships = new Relationships(
+				kept.map(relationship => ({
+					id: relationship.id,
+					type: relationship.type,
+					target: relationship.target,
+					external: relationship.external === true,
+					partName: undefined
+				}))
+			)
+
+			put(add, { name: relsName, bytes: relationshipsBytes(name, relationships) })
+			taken.add(partKey(relsName))
+			typed.push({ name: relsName, contentType: RELATIONSHIPS_CONTENT_TYPE })
 		},
 		addDefault(extension, contentType) {
 			defaults.push({ extension, contentType })
@@ -1102,13 +1135,24 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 		if (clock?.due === true) await clock.pause()
 	}
 
+	if (numberingName === undefined && lists.size > 0) {
+		numberingName = freeName(pkg, taken, "word/numbering.xml")
+		taken.add(partKey(numberingName))
+	}
+
+	const bulletPictures = new Set<number>()
+
+	listPictures(lists.values(), bulletPictures)
+
+	if (numberingName !== undefined && bulletPictures.size > 0) await relationshipsOf(numberingName)
+
 	const numberingBytes = numbering.bytes()
 
 	if (numberingBytes !== null) {
 		if (numberingPart !== undefined) {
 			put(replace, { name: numberingPart, bytes: numberingBytes })
 		} else {
-			const name = freeName(pkg, taken, "word/numbering.xml")
+			const name = numberingName ?? freeName(pkg, taken, "word/numbering.xml")
 
 			taken.add(partKey(name))
 			put(add, { name, bytes: numberingBytes })
@@ -1126,11 +1170,20 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	for (const session of kept) for (const [id, name] of session.missingStyles) missingStyles.set(id, name)
 
 	const stylesPart = pkg.part("styles")
+	const bodyIndex = kept.findIndex(session => session.story.story === model.body)
+	const bodyWritten = bodyIndex < 0 ? undefined : keptDocs[bodyIndex]
+	const styleChanges = bodyWritten === undefined ? undefined : docStyleChanges(bodyWritten)
+
+	// Added built-in styles a changed style is based on, followed by, or that a change redefines: defined even
+	// when no content uses them.
+	if (styleChanges !== undefined) styleChangeReferences(styleChanges, context.newStyles, missingStyles)
+
 	const stylesBytes = stylesWithDefinitions(
 		await optionalXml(pkg, stylesPart, clock),
 		context.styles,
 		missingStyles,
-		context.newStyleWidths
+		context.newStyleWidths,
+		styleChanges
 	)
 
 	if (stylesBytes !== null) {

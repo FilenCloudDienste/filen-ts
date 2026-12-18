@@ -76,7 +76,7 @@ export function DocxContextCommands({ snapshot, readOnly, execute, requestInput,
 					</ContextMenuSub>
 				) : (
 					<ContextMenuItem
-						key={info.type}
+						key={`${info.type}:${action}`}
 						onClick={() => {
 							if (action === "input") {
 								requestInput(info.type)

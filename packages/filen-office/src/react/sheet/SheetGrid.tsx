@@ -27,6 +27,8 @@ import {
 	type SheetRange
 } from "../../core/sheet/protocol"
 import type { FillDirection } from "../../core/sheet/fill/fill"
+import type {} from "../../core/xlsx/edit/outline"
+import type { FontAssets } from "../../core/fonts/index"
 import { autofitSizes } from "./autofit"
 import {
 	BORDER_SLOP,
@@ -65,6 +67,7 @@ import {
 import { fillDownTo, fillHandleShown, fillLeft, fillTarget, sameRange } from "./fill"
 import { TEXT_KINDS, canEditSnapshot, celllessSheet, type GridResizeDraft, type SheetGridModel, type SheetGridSizes } from "./model"
 import { keyMove, stepFrom } from "./navigation"
+import { sheetFaces } from "./paint/faces"
 import { GridRenderer, type GridHit } from "./renderer"
 import {
 	addSelection,
@@ -72,6 +75,7 @@ import {
 	axisSelection,
 	cellSelection,
 	extendSelection,
+	outlineCommand,
 	wholeAxis,
 	type GridPoint,
 	type GridSelection
@@ -159,6 +163,14 @@ export interface SheetGridProps {
 	readonly onConfirmReplace?: (replace: () => void) => void
 	// A double-click (or double-tap) on a cell: true takes it, else the cell's entry opens.
 	readonly onCellActivate?: (point: GridPoint) => boolean
+	// A selection made with the pointer is let go: a press or drag over cells or headers, a tap, a touch handle. True
+	// takes it (the touch menu is not asked for), as the Format Painter takes the selection it paints. Not called for a
+	// press made while an entry is open: that press points (a formula's reference) or commits the entry.
+	readonly onSelectEnd?: () => boolean
+	// Format Painter is on: a press selects what the painter paints, so the selection's border does not drag, the
+	// fill handle hides and extensions' presses (a filter button, a checkbox) are not asked, unless an entry is open
+	// (a formula's pointing is the extensions').
+	readonly painting?: boolean
 	// Change it when the app's theme changes: the canvas reads the --fo-sheet-* variables again.
 	readonly themeKey?: string | number
 	// The app's size layer, for sessions that cannot hold sizes (text files, view-only workbooks): hand in a new
@@ -167,6 +179,9 @@ export interface SheetGridProps {
 	// Features' paint layers, cell decorators and pointer hooks (layers.ts), in order. A new list (or a new layer in
 	// it) repaints.
 	readonly extensions?: readonly SheetGridExtension[]
+	// Where the app serves the bundled fonts: cell text draws in the faces that stand in for the fonts the file names
+	// (paint/faces.ts). Without it, in the fonts installed. The same object for the page.
+	readonly fonts?: FontAssets
 	// Overlays over the cells (under the editor), in a layer that passes the pointer through except where a child
 	// takes it: placed with the handle's cellRect, re-placed on its onFrame.
 	readonly children?: ReactNode
@@ -453,9 +468,12 @@ export function SheetGrid({
 	mac,
 	onConfirmReplace,
 	onCellActivate,
+	onSelectEnd,
+	painting,
 	themeKey,
 	sizes,
 	extensions,
+	fonts,
 	children,
 	ref
 }: SheetGridProps) {
@@ -493,10 +511,14 @@ export function SheetGrid({
 	// The selection was last made by touch: it shows the start handle.
 	const touchModeRef = useRef(false)
 	const lastPointerRef = useRef<string>("")
+	// An entry was open when the last press began.
+	const entryPressRef = useRef(false)
 	const startHandleRef = useRef<HTMLDivElement>(null)
 	const handleDragRef = useRef<HandleDrag | null>(null)
 	const sinkRef = useRef<HTMLInputElement>(null)
 	const autoscrollRef = useRef<{ frame: number; x: number; y: number } | null>(null)
+	// The Format Painter is on; the frames' handle placing reads it.
+	const paintingRef = useRef(painting)
 	// A press an extension took, and the cell its pointer was last on.
 	const takenRef = useRef<{ pointerId: number; drag: SheetCellDrag; row: number; col: number } | null>(null)
 	// The cell a mouse or pen hovers (for the extensions' "hover"), or null off the cells.
@@ -530,7 +552,8 @@ export function SheetGrid({
 		const fill = fillRef.current
 		const range = fill?.source ?? fillHandleShown(snapshot.selection.ranges)
 		const corner =
-			range === null || (fill === null && (snapshot.editing !== null || !canEditSnapshot(snapshot) || grid.cellless()))
+			range === null ||
+			(fill === null && (snapshot.editing !== null || !canEditSnapshot(snapshot) || grid.cellless() || paintingRef.current))
 				? null
 				: renderer.cornerOf(range)
 
@@ -584,7 +607,7 @@ export function SheetGrid({
 		if (root === null || scroller === null || extent === null || cells === null || chrome === null || activeCell === null)
 			return undefined
 
-		renderer.attach({ root, scroller, extent, cells, chrome, active: activeCell })
+		renderer.attach({ root, scroller, extent, cells, chrome, active: activeCell }, fonts === undefined ? null : sheetFaces(fonts))
 
 		// Rows fit the wrapped text an edit changes, measured as the renderer draws it (rowFit.ts).
 		const unmeasure = grid.measureWith({ measurer: () => renderer.measurerFor(), font: () => renderer.themeFont() })
@@ -596,14 +619,15 @@ export function SheetGrid({
 			unmeasure()
 			renderer.dispose()
 		}
-	}, [grid, renderer])
+	}, [grid, renderer, fonts])
 
 	useEffect(() => {
 		if (themeKey !== undefined) renderer.refreshTheme()
 	}, [renderer, themeKey])
 
-	// An entry opening, or the grid turning read-only, hides the handles without a frame.
+	// An entry opening, the grid turning read-only or the Format Painter going on hides the handles without a frame.
 	useLayoutEffect(() => {
+		paintingRef.current = painting
 		placeHandles()
 	})
 
@@ -665,6 +689,13 @@ export function SheetGrid({
 			: { row: index, col: view === null ? 0 : view.cols.frozen > 0 ? view.cols.frozenFirst : view.cols.first }
 	}
 
+	// A selection let go, told to onSelectEnd unless an entry was open as the press began or is open still.
+	function selectEnd(): boolean {
+		if (entryPressRef.current || grid.getSnapshot().editing !== null) return false
+
+		return onSelectEnd?.() === true
+	}
+
 	function selectHit(hit: GridHit, shift: boolean, add: boolean): Drag["kind"] | null {
 		const current = grid.getSnapshot().selection
 		// Shift extends the last range and keeps the others.
@@ -702,6 +733,8 @@ export function SheetGrid({
 
 				return "cells"
 			}
+			case "outline":
+				return null
 		}
 	}
 
@@ -972,6 +1005,13 @@ export function SheetGrid({
 		if (sent !== null) settled(sent)
 	}
 
+	// A press in an outline bar: a group collapsed or expanded, or the outline shown to a level.
+	function outlineEdit(hit: Extract<GridHit, { kind: "outline" }>): void {
+		const { sheet } = grid.getSnapshot()
+
+		edit(() => grid.command({ type: "axis.outline", sheet, axis: hit.axis, edit: hit.edit }))
+	}
+
 	// A move over data asks first (the app's question), and goes again with `replace` once agreed.
 	function sendMove(command: SheetMoveCommand): void {
 		edit(() =>
@@ -1237,7 +1277,7 @@ export function SheetGrid({
 		const source = hit.kind === "cell" ? dragSource() : null
 		const scroller = scrollerRef.current
 
-		if (hit.kind === "cell" && source !== null && scroller !== null && inRange(source, hit.row, hit.col)) {
+		if (hit.kind === "cell" && source !== null && scroller !== null && !paintingRef.current && inRange(source, hit.row, hit.col)) {
 			press.grab = { row: hit.row, col: hit.col }
 
 			const block = (event: TouchEvent): void => {
@@ -1289,7 +1329,7 @@ export function SheetGrid({
 	function touchTap(event: PointerEvent<HTMLDivElement>): void {
 		const hit = renderer.hit(event.clientX, event.clientY, 0)
 		// A tap is a touch's press: an extension may take it (a drag ends where it began).
-		const tapTaken = hit?.kind === "cell" ? cellDown(event, hit.row, hit.col) : undefined
+		const tapTaken = hit?.kind === "cell" && (!painting || entryPressRef.current) ? cellDown(event, hit.row, hit.col) : undefined
 
 		if (tapTaken !== undefined && tapTaken !== false) {
 			if (tapTaken !== true) tapTaken.end(true)
@@ -1305,6 +1345,7 @@ export function SheetGrid({
 			selectHit(hit, false, false)
 			touched()
 			onTouchMenu?.(false)
+			selectEnd()
 
 			return
 		}
@@ -1326,6 +1367,9 @@ export function SheetGrid({
 		if (isSoleCell(grid.getSnapshot().selection, cell, merges())) {
 			focusGrid()
 			touched()
+
+			if (selectEnd()) return
+
 			// Once a second tap is no longer coming.
 			menuTimerRef.current = setTimeout(() => {
 				menuTimerRef.current = null
@@ -1339,6 +1383,7 @@ export function SheetGrid({
 		selectHit(hit, false, false)
 		touched()
 		onTouchMenu?.(false)
+		selectEnd()
 	}
 
 	// --- The touch start handle: dragged, the selection runs from its end corner to the finger ---
@@ -1348,6 +1393,7 @@ export function SheetGrid({
 
 		if (event.button !== 0 || range === null) return
 
+		entryPressRef.current = grid.getSnapshot().editing !== null
 		event.preventDefault()
 		event.stopPropagation()
 
@@ -1382,17 +1428,27 @@ export function SheetGrid({
 		stopAutoscroll()
 		placeStartHandle()
 
-		if (commit) onTouchMenu?.(true)
+		if (commit && !selectEnd()) onTouchMenu?.(true)
 	}
 
 	function handlePointerDown(event: PointerEvent<HTMLDivElement>): void {
 		if (event.button !== 0 && event.button !== 2) return
 
 		lastPointerRef.current = event.pointerType
+		entryPressRef.current = grid.getSnapshot().editing !== null
 
 		const hit = renderer.hit(event.clientX, event.clientY, EDGE_SLOP)
 
 		if (hit === null) return
+
+		if (hit.kind === "outline") {
+			if (event.button === 0) {
+				event.preventDefault()
+				outlineEdit(hit)
+			}
+
+			return
+		}
 
 		if (event.pointerType === "touch") {
 			touchDown(event)
@@ -1428,7 +1484,7 @@ export function SheetGrid({
 		}
 
 		// An extension's press: nothing is selected, and an open entry keeps focus.
-		const taken = hit.kind === "cell" ? cellDown(event, hit.row, hit.col) : undefined
+		const taken = hit.kind === "cell" && (!painting || entryPressRef.current) ? cellDown(event, hit.row, hit.col) : undefined
 
 		if (hit.kind === "cell" && taken !== undefined && taken !== false) {
 			event.preventDefault()
@@ -1442,7 +1498,7 @@ export function SheetGrid({
 		}
 
 		// A press on the selection's border drags it (cellDrag.ts), whatever the keys: they say what the drop does.
-		const border = hit.kind === "cell" ? borderUnder(event.clientX, event.clientY) : null
+		const border = hit.kind === "cell" && !painting ? borderUnder(event.clientX, event.clientY) : null
 
 		if (hit.kind === "cell" && border !== null) {
 			event.preventDefault()
@@ -1471,6 +1527,9 @@ export function SheetGrid({
 			dragRef.current = { pointerId: event.pointerId, kind, add }
 			setHeldPhrase(selectionPhrase(grid.getSnapshot().selection, describeSelection))
 			event.currentTarget.setPointerCapture(event.pointerId)
+		} else if (hit.kind === "corner") {
+			// Select-all is made on the press: nothing is dragged.
+			selectEnd()
 		}
 	}
 
@@ -1566,7 +1625,7 @@ export function SheetGrid({
 				? "col-resize"
 				: hit?.kind === "rowHeader" && hit.edge !== null && canResize()
 					? "row-resize"
-					: hit?.kind === "cell" && borderUnder(clientX, clientY) !== null
+					: hit?.kind === "cell" && !painting && borderUnder(clientX, clientY) !== null
 						? "move"
 						: ""
 		)
@@ -1613,6 +1672,7 @@ export function SheetGrid({
 			dragRef.current = null
 			setHeldPhrase(undefined)
 			stopAutoscroll()
+			selectEnd()
 		}
 	}
 
@@ -1729,7 +1789,7 @@ export function SheetGrid({
 	function handleFillDown(event: PointerEvent<HTMLDivElement>): void {
 		const source = fillHandleShown(grid.getSnapshot().selection.ranges)
 
-		if (event.button !== 0 || source === null || !grid.canEdit()) return
+		if (event.button !== 0 || source === null || !grid.canEdit() || painting) return
 
 		event.preventDefault()
 		event.stopPropagation()
@@ -2032,6 +2092,13 @@ export function SheetGrid({
 			case "insertCells":
 			case "deleteCells":
 				insertOrDelete(shortcut === "insertCells" ? "axis.insert" : "axis.delete")
+
+				return true
+			case "groupOutline":
+			case "ungroupOutline":
+				if (!formats) return false
+
+				edit(() => grid.command(outlineCommand(shortcut === "groupOutline" ? "group" : "ungroup", sheet, current.ranges)))
 
 				return true
 			case "bold":

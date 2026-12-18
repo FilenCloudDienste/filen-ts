@@ -81,15 +81,19 @@ import { previewSheetStructure } from "@/locales/en/previewSheet/structure"
 import { previewSheetKeys } from "@/locales/en/previewSheet/keys"
 import { previewSheetShift } from "@/locales/en/previewSheet/shift"
 import { previewSheetConditional } from "@/locales/en/previewSheet/conditional"
+import { previewSheetConditionalFormatting } from "@/locales/en/previewSheet/conditionalFormatting"
 import { previewSheetNotes } from "@/locales/en/previewSheet/notes"
 import { previewSheetClipboard } from "@/locales/en/previewSheet/clipboard"
 import { previewSheetSortFilter } from "@/locales/en/previewSheet/sortFilter"
+import { previewSheetDataTools } from "@/locales/en/previewSheet/dataTools"
 import { previewSheetFormula } from "@/locales/en/previewSheet/formula"
 import { previewSheetTouch } from "@/locales/en/previewSheet/touch"
 import { previewSheetPrint } from "@/locales/en/previewSheet/print"
 import { previewSheetFormats } from "@/locales/en/previewSheet/formats"
 import { previewSheetObjects } from "@/locales/en/previewSheet/objects"
 import { previewSheetCharts } from "@/locales/en/previewSheet/charts"
+import { previewSheetPivot } from "@/locales/en/previewSheet/pivot"
+import { previewSheetNames } from "@/locales/en/previewSheet/names"
 import { previewSheetRibbon } from "@/locales/en/previewSheet/ribbon"
 import { previewKeysShortcuts } from "@/locales/en/previewKeys/shortcuts"
 import { previewSheetShortcuts } from "@/locales/en/previewSheet/shortcuts"
@@ -101,6 +105,7 @@ import { previewPdfAnnotations } from "@/locales/en/previewPdf/annotations"
 import { previewPdfSecurity } from "@/locales/en/previewPdf/security"
 import { previewPdfComments } from "@/locales/en/previewPdf/comments"
 import { previewPdfForms } from "@/locales/en/previewPdf/forms"
+import { previewPdfFormDesign } from "@/locales/en/previewPdf/formDesign"
 import { previewPdfFillSign } from "@/locales/en/previewPdf/fillSign"
 import { previewPdfTextEdit } from "@/locales/en/previewPdf/textEdit"
 import { previewPdfSigning } from "@/locales/en/previewPdf/signing"
@@ -1292,15 +1297,19 @@ export const preview = {
 	...previewSheetStructure,
 	...previewSheetShift,
 	...previewSheetConditional,
+	...previewSheetConditionalFormatting,
 	...previewSheetNotes,
 	...previewSheetClipboard,
 	...previewSheetSortFilter,
+	...previewSheetDataTools,
 	...previewSheetFormula,
 	...previewSheetTouch,
 	...previewSheetPrint,
 	...previewSheetFormats,
 	...previewSheetObjects,
 	...previewSheetCharts,
+	...previewSheetPivot,
+	...previewSheetNames,
 	...previewSheetRibbon,
 	...previewSheetShortcuts,
 	...previewImageEditor,
@@ -1318,6 +1327,7 @@ export const preview = {
 	...previewPdfSecurity,
 	...previewPdfComments,
 	...previewPdfForms,
+	...previewPdfFormDesign,
 	...previewPdfFillSign,
 	...previewPdfTextEdit,
 	...previewPdfSigning,

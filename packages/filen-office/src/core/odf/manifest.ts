@@ -3,12 +3,27 @@ import { OdfError } from "./errors"
 import { OdfNs } from "./namespaces"
 import { canonicalAttributes, elementName } from "./tree"
 
-// How one entry is encrypted (ODF 1.3 Part 2 §4.8–§4.12). Kept so a refusal can say what was used.
+// Argon2id costs (LibreOffice's loext:argon2-* attributes on manifest:key-derivation).
+export interface OdfArgon2Costs {
+	readonly iterations: number
+	// KiB.
+	readonly memory: number
+	readonly lanes: number
+}
+
+// How one entry is encrypted (ODF 1.3 Part 2 §4.8–§4.12). Binary values stay base64, as the manifest has them.
 export interface OdfEntryEncryption {
 	readonly checksumType: string | undefined
+	readonly checksum?: string
 	readonly algorithm: string | undefined
+	readonly initialisationVector?: string
 	readonly keyDerivation: string | undefined
+	readonly keySize?: number
+	readonly iterationCount?: number
+	readonly salt?: string
+	readonly argon2?: OdfArgon2Costs
 	readonly startKeyGeneration: string | undefined
+	readonly startKeySize?: number
 }
 
 export interface OdfManifestEntry {
@@ -36,6 +51,37 @@ function intAttribute(value: string | undefined): number | undefined {
 	const number = Number(value)
 
 	return Number.isSafeInteger(number) ? number : undefined
+}
+
+function entryEncryption(
+	data: ReadonlyMap<string, string>,
+	algorithm: ReadonlyMap<string, string> | undefined,
+	keyDerivation: ReadonlyMap<string, string> | undefined,
+	startKeyGeneration: ReadonlyMap<string, string> | undefined
+): OdfEntryEncryption {
+	const checksum = data.get("manifest:checksum")
+	const initialisationVector = algorithm?.get("manifest:initialisation-vector")
+	const keySize = intAttribute(keyDerivation?.get("manifest:key-size"))
+	const iterationCount = intAttribute(keyDerivation?.get("manifest:iteration-count"))
+	const salt = keyDerivation?.get("manifest:salt")
+	const startKeySize = intAttribute(startKeyGeneration?.get("manifest:key-size"))
+	const iterations = intAttribute(keyDerivation?.get("loext:argon2-iterations"))
+	const memory = intAttribute(keyDerivation?.get("loext:argon2-memory"))
+	const lanes = intAttribute(keyDerivation?.get("loext:argon2-lanes"))
+
+	return {
+		checksumType: data.get("manifest:checksum-type"),
+		...(checksum === undefined ? {} : { checksum }),
+		algorithm: algorithm?.get("manifest:algorithm-name"),
+		...(initialisationVector === undefined ? {} : { initialisationVector }),
+		keyDerivation: keyDerivation?.get("manifest:key-derivation-name"),
+		...(keySize === undefined ? {} : { keySize }),
+		...(iterationCount === undefined ? {} : { iterationCount }),
+		...(salt === undefined ? {} : { salt }),
+		...(iterations === undefined || memory === undefined || lanes === undefined ? {} : { argon2: { iterations, memory, lanes } }),
+		startKeyGeneration: startKeyGeneration?.get("manifest:start-key-generation-name"),
+		...(startKeySize === undefined ? {} : { startKeySize })
+	}
 }
 
 // Reads META-INF/manifest.xml. Unknown elements and attributes are ignored, as §4 permits foreign markup.
@@ -73,27 +119,25 @@ export function parseManifest(bytes: Uint8Array): OdfManifest {
 			if (elementName(document, namespaces, child) !== "manifest:encryption-data") continue
 
 			const data = canonicalAttributes(document, namespaces, child)
-			let algorithm: string | undefined
-			let keyDerivation: string | undefined
-			let startKeyGeneration: string | undefined
+			let algorithm: ReadonlyMap<string, string> | undefined
+			let keyDerivation: ReadonlyMap<string, string> | undefined
+			let startKeyGeneration: ReadonlyMap<string, string> | undefined
 
 			for (let part = document.firstChildElement(child); part >= 0; part = document.nextSiblingElement(part)) {
-				const partAttributes = canonicalAttributes(document, namespaces, part)
-
 				switch (elementName(document, namespaces, part)) {
 					case "manifest:algorithm":
-						algorithm = partAttributes.get("manifest:algorithm-name")
+						algorithm = canonicalAttributes(document, namespaces, part)
 						break
 					case "manifest:key-derivation":
-						keyDerivation = partAttributes.get("manifest:key-derivation-name")
+						keyDerivation = canonicalAttributes(document, namespaces, part)
 						break
 					case "manifest:start-key-generation":
-						startKeyGeneration = partAttributes.get("manifest:start-key-generation-name")
+						startKeyGeneration = canonicalAttributes(document, namespaces, part)
 						break
 				}
 			}
 
-			encryption = { checksumType: data.get("manifest:checksum-type"), algorithm, keyDerivation, startKeyGeneration }
+			encryption = entryEncryption(data, algorithm, keyDerivation, startKeyGeneration)
 		}
 
 		entries.push({

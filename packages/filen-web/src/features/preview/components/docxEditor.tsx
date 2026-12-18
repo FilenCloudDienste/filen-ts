@@ -3,13 +3,11 @@ import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { bytesSource } from "@filen/office/core/opc"
 import {
-	DOCX_PARAGRAPH_STYLES,
 	STORY_FIND_LIMIT,
 	docxFontList,
 	documentProtectionOf,
 	findInStories,
 	isWriteCommand,
-	offeredParagraphStyles,
 	protectionAvailable,
 	protectionOf,
 	setDocumentProtection,
@@ -20,7 +18,6 @@ import {
 	type DocxEditorCommand,
 	type DocxEditorCommandType,
 	type DocxFontChoice,
-	type DocxParagraphStyle,
 	type DocxWriteProtection,
 	type DocumentMatch,
 	type ReplaceAllResult,
@@ -68,7 +65,8 @@ import {
 	writeDocx,
 	type DocxEditingBackend,
 	type DocxSaveSnapshot,
-	type DocxTakenSession
+	type DocxTakenSession,
+	type SealedUpload
 } from "@/features/preview/lib/docxEditing"
 import {
 	editorMarkupView,
@@ -117,6 +115,9 @@ import { DocxEquationPopover } from "@/features/preview/components/docxEquationP
 import { DocxFieldChip } from "@/features/preview/components/docxFieldChip"
 import { DocxFormControls } from "@/features/preview/components/docxFormControls"
 import { DocxParagraphDialog } from "@/features/preview/components/docxFormatControls"
+import { DocxNumberingValueDialog } from "@/features/preview/components/docxListMenus"
+import { DocxListDefineDialog } from "@/features/preview/components/docxListDefine"
+import { DocxTabsDialog } from "@/features/preview/components/docxTabsDialog"
 import { DocxHeaderChip } from "@/features/preview/components/docxHeaderChip"
 import { DocxLayoutBusy } from "@/features/preview/components/docxLayoutBusy"
 import { DocxPageSetupDialog } from "@/features/preview/components/docxPageSetupDialog"
@@ -128,6 +129,8 @@ import { setDocxFormattingMarks, useDocxFormattingMarks } from "@/features/previ
 import { DocxWriteProtectionBar } from "@/features/preview/components/docxWriteProtection"
 import type { DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import { DocxNavigationPane } from "@/features/preview/components/docxNavigationPane"
+import { DocxStylesPane } from "@/features/preview/components/docxStyles"
+import { useDocxStyleList } from "@/features/preview/components/docxStyles.logic"
 import { DocxMiniToolbar, type DocxMiniToolbarRequest } from "@/features/preview/components/docxMiniToolbar"
 import { mouseContextMenu } from "@/features/preview/components/docxMiniToolbar.logic"
 import {
@@ -254,8 +257,7 @@ function openEditing(
 interface Ready {
 	opened: Opened
 	editor: PagedEditor
-	// The style picker's styles (protection may lock some) and the colour pickers' theme colours.
-	styles: readonly DocxParagraphStyle[]
+	// The colour pickers' theme colours.
 	theme: readonly (readonly DocxSwatch[])[]
 	// Password to modify or read-only recommended (w:writeProtection).
 	writeProtection: DocxWriteProtection | undefined
@@ -332,8 +334,9 @@ interface OverlayElement {
 interface SaveSourceOptions {
 	host: DocxEditingHost
 	editor: PagedEditor
-	// Opened with its password: what is handed to the upload must be sealed.
-	encrypted: boolean
+	// Opened with its password: what is handed to the upload must be sealed, as a compound file (an Office document)
+	// or as an OpenDocument package whose streams are all encrypted.
+	sealed: SealedUpload | undefined
 	// The file was stored: what it holds is saved.
 	onSaved: () => void
 	// The writer refused (an autosave, or an explicit save nothing resolved): autosave holds until a save.
@@ -370,7 +373,7 @@ function documentText(editor: PagedEditor): string {
 // the writer refuses on an explicit save are written as last saved and taken back once the file is stored (the
 // user is told then); a refusal nothing resolves keeps the document open and unsaved, with its text to copy. An
 // autosave never searches: a refusal holds autosave, quietly.
-function docxSaveSource({ host, editor, encrypted, onSaved, onRefused, onLocked, onSearch, onNotices }: SaveSourceOptions): DocxSaveSource {
+function docxSaveSource({ host, editor, sealed, onSaved, onRefused, onLocked, onSearch, onNotices }: SaveSourceOptions): DocxSaveSource {
 	return async (options = {}) => {
 		const auto = options.auto === true
 
@@ -387,8 +390,12 @@ function docxSaveSource({ host, editor, encrypted, onSaved, onRefused, onLocked,
 			})
 
 			// Never the decrypted package to the upload (the host seals; checked again here, at the hand-off).
-			assertSealedUpload(written.bytes, encrypted)
-			log.info("docx", "document written", { bytes: written.bytes.byteLength, ms: Math.round(written.elapsedMs), encrypted })
+			await assertSealedUpload(written.bytes, sealed)
+			log.info("docx", "document written", {
+				bytes: written.bytes.byteLength,
+				ms: Math.round(written.elapsedMs),
+				encrypted: sealed !== undefined
+			})
 
 			return {
 				...written,
@@ -449,12 +456,17 @@ export interface DocxEditViewProps {
 	viewer: () => ReactNode
 	// Opened with its password (docxViewer.tsx): every save is sealed with its key, never stored decrypted.
 	encryption?: DocxSealer | undefined
-	// Whether the encrypted package's integrity was verified (the badge warns when it could not be).
+	// Whether the encrypted package's integrity was verified (the badge warns when it could not be). Given alone, the
+	// backend seals the saves (an encrypted ODT).
 	encryptionIntegrity?: PasswordIntegrity | undefined
 	// The editor opened on `bytes` (each time it opens).
 	onEditorOpened?: (() => void) | undefined
-	// A password-protected file as stored: a PDF of it asks for, checks and keeps its password.
+	// A password-protected file as stored: a PDF of it asks for, checks and keeps its password; Download as converts
+	// from it, never to an unprotected copy.
 	encryptedFile?: Uint8Array | undefined
+	// `encryptedFile` is a password-encrypted OpenDocument text file: its password is checked against the document
+	// held where it was opened.
+	checkPassword?: ((password: string, signal: AbortSignal) => Promise<"accepted" | "wrong" | "aborted" | "failed">) | undefined
 	// The document is saved in another format (an RTF document: rtfEditing.ts): its proof and writer.
 	backend?: DocxEditingBackend | undefined
 }
@@ -557,6 +569,7 @@ export function DocxEditView({
 	encryptionIntegrity,
 	onEditorOpened,
 	encryptedFile,
+	checkPassword,
 	backend
 }: DocxEditViewProps) {
 	const { t } = useTranslation("preview")
@@ -644,6 +657,9 @@ export function DocxEditView({
 	// until the status bar subscribes to it, and counts only while something does.
 	const [navigation, setNavigation] = useState<DocxNavigationState>(NAVIGATION_CLOSED)
 	const [wordCountOpen, setWordCountOpen] = useState(false)
+	// Word's Styles pane (right of the pages) and the document's styles the gallery and pane list.
+	const [stylesOpen, setStylesOpen] = useState(false)
+	const styleEntries = useDocxStyleList(editor)
 	const [words, setWords] = useState<{ editor: PagedEditor; store: DocxWordCountStore } | null>(null)
 	// Word's Mini toolbar, shown after a selection made with the mouse or with a context menu opened by it (nothing is
 	// mounted otherwise); `key` makes each showing a new one. The row it is placed in, its element, the context menu's.
@@ -756,7 +772,8 @@ export function DocxEditView({
 			markup: reviewing && shownMode !== "none",
 			...(backend?.untranslated === undefined ? {} : { untranslated: backend.untranslated })
 		}),
-		encryptedFile
+		encryptedFile,
+		checkPassword
 	})
 	// Download as ▸ another format: the document as the editor holds it, unsaved edits included. A password-protected
 	// one converts from its saved file, which the conversion refuses with why (an OpenDocument copy is never protected).
@@ -895,7 +912,6 @@ export function DocxEditView({
 				setReady({
 					opened,
 					editor: openedEditor,
-					styles: offeredParagraphStyles(context),
 					theme: themeSwatches(theme => context.resolver.theme?.themeColor(theme)),
 					writeProtection: writeProtectionOf(context)
 				})
@@ -997,7 +1013,8 @@ export function DocxEditView({
 		saveRef.current = docxSaveSource({
 			host: opened.editing,
 			editor,
-			encrypted: encryption !== undefined,
+			// An encrypted ODT has no sealer here: its backend seals in the worker.
+			sealed: encryption !== undefined ? "office" : encryptionIntegrity !== undefined ? "odf" : undefined,
 			onSaved: () => {
 				setAutosaveHeld(false)
 			},
@@ -1040,7 +1057,7 @@ export function DocxEditView({
 		return () => {
 			saveRef.current = null
 		}
-	}, [editor, writable, opened, saveRef, t, encryption])
+	}, [editor, writable, opened, saveRef, t, encryption, encryptionIntegrity])
 
 	// Idle autosave: a pause this long after the last edit saves once (selection moves are not edits), once
 	// the user's setting is known (never on the default before the file was read). A document a save started
@@ -1372,9 +1389,7 @@ export function DocxEditView({
 								return
 							}
 
-							setReady(previous =>
-								previous?.editor === editor ? { ...previous, styles: offeredParagraphStyles(editContext) } : previous
-							)
+							// The style lists follow (docxStyleList: what the protection locks) with the snapshot it changed.
 							focusEditor()
 						}
 
@@ -1669,7 +1684,7 @@ export function DocxEditView({
 			blocked("V")
 		} else if (textOnly) {
 			if (content.text !== undefined && content.text !== "") {
-				handleRef.current?.paste({ text: content.text })
+				handleRef.current?.paste({ text: content.text, textOnly: true })
 			}
 		} else if (!image.paste(content)) {
 			handleRef.current?.paste(content)
@@ -1937,7 +1952,7 @@ export function DocxEditView({
 				clipboard={ribbonClipboard}
 				viewOnly={viewOnly}
 				encrypted={
-					encryption === undefined
+					encryption === undefined && encryptionIntegrity === undefined
 						? undefined
 						: {
 								integrity: encryptionIntegrity ?? "unchecked",
@@ -1966,7 +1981,8 @@ export function DocxEditView({
 				reflow={reflow}
 				onReflowChange={setReflow}
 				surface={surface}
-				styles={current?.styles ?? DOCX_PARAGRAPH_STYLES}
+				styleEntries={styleEntries}
+				stylesPane={{ open: stylesOpen, onChange: setStylesOpen }}
 				fonts={fonts !== null && fonts.editor === editor ? fonts.fonts : NO_FONTS}
 				theme={current?.theme ?? []}
 				painter={painter}
@@ -2442,6 +2458,21 @@ export function DocxEditView({
 						/>
 					</ContextMenuContent>
 				</ContextMenu>
+				{editor === undefined || !stylesOpen ? null : (
+					<DocxStylesPane
+						editor={editor}
+						snapshot={toolbarSnapshot}
+						readOnly={readOnly}
+						fonts={fonts !== null && fonts.editor === editor ? fonts.fonts : NO_FONTS}
+						theme={current?.theme ?? []}
+						execute={execute}
+						onClose={() => {
+							setStylesOpen(false)
+							focusEditor()
+						}}
+						focusEditor={focusEditor}
+					/>
+				)}
 				{/* Outside the menu's trigger: its presses are not the document's. */}
 				{mini === null || paneRow === null ? null : (
 					<DocxMiniToolbar
@@ -2456,7 +2487,7 @@ export function DocxEditView({
 						readOnly={readOnly}
 						execute={execute}
 						fonts={fonts !== null && fonts.editor === editor ? fonts.fonts : NO_FONTS}
-						styles={current?.styles ?? DOCX_PARAGRAPH_STYLES}
+						styleEntries={styleEntries}
 						theme={current?.theme ?? []}
 						onClose={closeMini}
 						transform={transformAvailable ? openTransformMenu : undefined}
@@ -2514,6 +2545,24 @@ export function DocxEditView({
 			<DocxParagraphDialog
 				values={toolbarSnapshot?.values}
 				execute={execute}
+				tabs={!readOnly && toolbarSnapshot?.enabled["paragraph.tabs"] === true}
+				{...inputChannel}
+			/>
+			<DocxTabsDialog
+				values={toolbarSnapshot?.values}
+				execute={execute}
+				{...inputChannel}
+			/>
+			<DocxNumberingValueDialog
+				editor={editor}
+				execute={execute}
+				{...inputChannel}
+			/>
+			<DocxListDefineDialog
+				execute={execute}
+				media={opened.editing}
+				editor={editor}
+				pictures={backend === undefined}
 				{...inputChannel}
 			/>
 			{editor === undefined ? null : (

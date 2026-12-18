@@ -1,7 +1,8 @@
 // Why a file could not be opened as an OpenDocument package.
 export type OdfOpenFailure =
 	// Entries encrypted under the manifest (ODF 1.3 Part 2 §4.8 encryption-data, §4.15 keyinfo/OpenPGP) or the
-	// zip's own encryption flag. Refused in this version; OdfEncryption says which algorithms were used.
+	// zip's own encryption flag. Not read as a package; OdfEncryption says which algorithms were used, and a password
+	// opens a readable one into its plain package (crypto.ts unlockOdfPackage).
 	| "encrypted"
 	| "notZip"
 	// An OLE2 compound file: a legacy binary Office file or an encrypted OOXML package under an ODF name.

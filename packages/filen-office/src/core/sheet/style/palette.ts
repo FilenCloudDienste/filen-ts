@@ -1,3 +1,5 @@
+import type { XlsxColor } from "../../xlsx/model/types"
+
 // The default indexed palette (ECMA-376 Part 1 §18.8.27), 0xRRGGBB. Index 64 is the system foreground (window
 // text) and 65 the system background (window); they are drawn black and white.
 export const DEFAULT_PALETTE: readonly number[] = [
@@ -21,4 +23,10 @@ export function workbookPalette(indexedColors: readonly number[] | null): readon
 	for (let i = 0; i < indexedColors.length && i < SYSTEM_FOREGROUND; i++) palette[i] = (indexedColors[i] as number) & 0xffffff
 
 	return palette
+}
+
+// A pattern's bgColor naming only indexed 64 is Excel's automatic background (the window colour), not the system
+// foreground; an rgb or theme colour on the same element takes precedence (MS-OI29500 §2.1.694).
+export function isAutomaticBackground(color: XlsxColor | undefined): boolean {
+	return color !== undefined && color.theme === undefined && color.argb === undefined && color.indexed === SYSTEM_FOREGROUND
 }

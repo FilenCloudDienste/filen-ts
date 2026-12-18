@@ -49,6 +49,7 @@ import {
 } from "../../../core/drawingml/paintShared"
 import { layoutBlock } from "../../../core/drawingml/textBlock"
 import type { DrawingData } from "../../../dom/docx/protocol"
+import { paintElementEffects } from "./effects"
 
 // Paints a drawing's display list as one SVG element. The data crossed a thread boundary, so every number is
 // checked before it is formatted into an attribute and every enum is mapped through a switch onto this
@@ -115,6 +116,9 @@ const MAX_CLIP_SHAPES = 4096
 // Clip groups made over one drawing (items and mask contents).
 const MAX_CLIP_ELEMENTS = 200_000
 const EMPTY_CHAIN: readonly number[] = []
+// Nesting of element effects followed, and groups drawn with them over one drawing.
+const MAX_EFFECT_CHAIN = 1024
+const MAX_EFFECT_GROUPS = 4096
 // Characters of positioned text, and of the coordinate list positioning it.
 const MAX_GLYPHS = 20_000
 
@@ -281,6 +285,7 @@ class Painter {
 	private readonly urls = new Map<number, string | undefined>()
 	private readonly clipIds = new Map<number, string | undefined>()
 	private readonly chains = new Map<number, readonly number[] | undefined>()
+	private readonly effectChains = new Map<number, readonly number[]>()
 	private clipElementsLeft = MAX_CLIP_ELEMENTS
 	private readonly runs: RunBudget = { left: MAX_RUNS }
 	// The opacity of the last paint value resolved.
@@ -351,8 +356,13 @@ class Painter {
 		)
 
 		const itemClips = data.itemClips instanceof Int32Array ? data.itemClips : null
+		const itemEffects = data.itemEffects instanceof Int32Array ? data.itemEffects : null
 		// The open clip groups, outermost first: consecutive items share the groups of their common clips.
 		const open: { clip: number; group: Element }[] = []
+		// The open groups of nested elements' effects, outermost first (each element's items are consecutive), and every
+		// such group made; clip groups open inside the innermost.
+		const effectGroups: { entry: number; group: SVGGElement }[] = []
+		const effected: { entry: number; group: SVGGElement }[] = []
 
 		for (let item = 0; item < count; item++) {
 			const i = item * ITEM_INTS
@@ -384,6 +394,31 @@ class Painter {
 			// A malformed clip hides the item rather than showing what it would have clipped away.
 			if (chain === undefined) continue
 
+			const effectChain = itemEffects === null ? EMPTY_CHAIN : this.effectChain(index(itemEffects[item]))
+			let sharedEffects = 0
+
+			while (
+				sharedEffects < effectGroups.length &&
+				sharedEffects < effectChain.length &&
+				effectGroups[sharedEffects]?.entry === effectChain[sharedEffects]
+			)
+				sharedEffects++
+
+			if (sharedEffects !== effectGroups.length || sharedEffects !== effectChain.length) {
+				effectGroups.length = sharedEffects
+
+				for (let k = sharedEffects; k < effectChain.length && effected.length < MAX_EFFECT_GROUPS; k++) {
+					const opened = { entry: effectChain[k] ?? -1, group: this.el("g") }
+
+					;(effectGroups[k - 1]?.group ?? root).appendChild(opened.group)
+					effectGroups.push(opened)
+					effected.push(opened)
+				}
+
+				open.length = 0
+			}
+
+			const base: Element = effectGroups[effectGroups.length - 1]?.group ?? root
 			const blend = blendMode(flags)
 			const shadowIndex = index(ints[i + ItemInt.SHADOW])
 			const kind = ints[i + ItemInt.KIND]
@@ -423,7 +458,7 @@ class Painter {
 				if (wrapped !== chain.length) continue
 
 				outer.style.setProperty("mix-blend-mode", blend)
-				root.appendChild(outer)
+				base.appendChild(outer)
 				continue
 			}
 
@@ -439,7 +474,7 @@ class Painter {
 
 				if (group === undefined) break
 
-				;(open[k - 1]?.group ?? root).appendChild(group)
+				;(open[k - 1]?.group ?? base).appendChild(group)
 				open.push({ clip, group })
 			}
 
@@ -448,8 +483,56 @@ class Painter {
 				continue
 			}
 
-			;(open[open.length - 1]?.group ?? root).appendChild(content)
+			;(open[open.length - 1]?.group ?? base).appendChild(content)
 		}
+
+		const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
+
+		for (const { entry, group } of effected) {
+			const effects = entries[entry]
+
+			if (effects !== undefined && effects !== null && typeof effects === "object")
+				paintElementEffects(group, effects.effects, effects, `${this.id("e")}-`, this.defs())
+		}
+	}
+
+	// An element's effects and the enclosing elements', outermost first; [] for none or a malformed chain (the items
+	// then draw without them).
+	private effectChain(entryIndex: number): readonly number[] {
+		if (entryIndex < 0) return EMPTY_CHAIN
+
+		const cached = this.effectChains.get(entryIndex)
+
+		if (cached !== undefined) return cached
+
+		const entries = Array.isArray(this.data.elementEffects) ? this.data.elementEffects : []
+		let chain: number[] = []
+
+		for (let at = entryIndex; at >= 0;) {
+			const entry = entries[at]
+
+			if (entry === undefined || entry === null || typeof entry !== "object" || chain.length >= MAX_EFFECT_CHAIN) {
+				chain = []
+				break
+			}
+
+			chain.push(at)
+
+			const parent = index(entry.parent)
+
+			// Parents come first: anything else is a cycle.
+			if (parent >= at) {
+				chain = []
+				break
+			}
+
+			at = parent
+		}
+
+		chain.reverse()
+		this.effectChains.set(entryIndex, chain)
+
+		return chain
 	}
 
 	private clips(): readonly DrawingClip[] {

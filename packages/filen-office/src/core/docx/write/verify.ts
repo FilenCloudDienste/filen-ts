@@ -30,7 +30,7 @@ import {
 import { runSliced } from "../../slicing"
 import { DocxDocBuilder } from "../edit/build"
 import { openDocxEditContext, type DocxEditContext } from "../edit/context"
-import { docxSchema } from "../edit/schema"
+import { PARAGRAPH_FLAGS, docxSchema } from "../edit/schema"
 import { Item, buildDocxModel, type StoryPart } from "../model/index"
 import { partReader } from "../model/reader"
 import { Ns } from "../model/namespaces"
@@ -2101,6 +2101,10 @@ export function paragraphSignature(
 			sorted(node.attrs["indent"]),
 			sorted(node.attrs["spacing"]),
 			sorted(node.attrs["borders"]),
+			sorted(node.attrs["tabs"]),
+			PARAGRAPH_FLAGS.map(flag => node.attrs[flag] as boolean | null),
+			node.attrs["outlineLevel"],
+			sorted(node.attrs["shading"]),
 			section
 		])
 	]

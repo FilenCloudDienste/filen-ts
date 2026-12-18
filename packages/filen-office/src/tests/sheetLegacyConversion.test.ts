@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { BASIC, openFixture } from "./sheetSessionFixtures"
 
-// An Excel 97–2003 workbook is opened from an .xlsx made of its values alone (the app's .xls reader keeps no
-// formulas, number formats, sizes or names). A copy in another format says so, as Save as .xlsx does before it
-// writes one: nothing of the source is dropped unnamed.
+// A legacy workbook opened from an .xlsx whose converter does not say what it left out (a reader of values alone, as
+// for Excel 5.0/95) is a copy of its values alone. A copy in another format says so, as Save as .xlsx does before it
+// writes one: nothing of the source is dropped unnamed. The BIFF8 reader's own list is checked in xlsRead.test.ts.
 
 describe("Download as from an Excel 97–2003 workbook", () => {
 	it.each(["xlsx", "ods"] as const)("names the values-only loss in its .%s copy", async format => {

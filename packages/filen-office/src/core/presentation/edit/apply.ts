@@ -40,7 +40,10 @@ export type Dirt =
 export type Touch =
 	| { readonly kind: "shape"; readonly slide: SlideRef; readonly shape: number; readonly dirt: Dirt }
 	| { readonly kind: "slide"; readonly slide: SlideRef; readonly dirt: Dirt }
-	| { readonly kind: "presentation"; readonly what: "slideList" | "sections" | "customShows" | "size" | "defaults" | "show" | "authors" }
+	| {
+			readonly kind: "presentation"
+			readonly what: "slideList" | "sections" | "customShows" | "size" | "defaults" | "show" | "authors" | "layoutList"
+	  }
 	| { readonly kind: "part"; readonly part: string; readonly change: "added" | "removed" | "changed" }
 
 // What an op held back to undo it: the ops that restore the state before it, in order, and the family's estimate of the

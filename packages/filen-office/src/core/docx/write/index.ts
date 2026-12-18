@@ -1,5 +1,13 @@
 export { canonicalElement, canonicalFragment } from "./canonical"
-export { NUMBERING_CONTENT_TYPE, abstractNumbering, numberingInstance, planNumbering, type NumberingWrite } from "./numbering"
+export {
+	NUMBERING_CONTENT_TYPE,
+	abstractNumbering,
+	numberingInstance,
+	pendingPictures,
+	planNumbering,
+	type NumberingPictures,
+	type NumberingWrite
+} from "./numbering"
 export { writerProof } from "./proof"
 export { PROPERTY_MARKS, elementsOf, sameFormatting, writeRunProperties } from "./runs"
 export { DocxSaveError, isDocxSaveFailure, type DocxSaveFailure } from "./failure"

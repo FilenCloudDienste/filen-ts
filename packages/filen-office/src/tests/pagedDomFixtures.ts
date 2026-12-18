@@ -67,6 +67,14 @@ export async function pagedEditor(
 	const resolver = new PropertyResolver({ styles, numbering, theme: undefined, settings: styleSettings(model.settings) })
 	const context = await openDocxEditContext(pkg, model, { store, resolver, ...(styles === undefined ? {} : { styles }) })
 	const edits = new DocumentEdits(model)
+
+	// As the editor defines them: lists and styles commands add are laid out as a save writes them.
+	edits.define({
+		context,
+		styles: stylesName === undefined ? undefined : await pkg.xml(stylesName),
+		numbering: numberingName === undefined ? undefined : await pkg.xml(numberingName)
+	})
+
 	const layout = layoutDocument(edits.model, resolver, FONTS, measurer, { store, sliceMs: Infinity, recordMaps: true, edits })
 
 	await layout.done

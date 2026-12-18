@@ -1,5 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { NodeSelection } from "prosemirror-state"
+import { appendAll } from "../../arrays"
 import { ommlToMathTree, type MathElement } from "../../math/index"
 import { MAX_LATEX_LENGTH, latexToOmml, type LatexError } from "../../math/latex"
 import { MAX_OMML_DEPTH, OMML_NAMESPACE } from "../../math/ommlWriter"
@@ -358,6 +359,115 @@ export function resolvedEquation(
 	const src = node.attrs["src"] as number
 
 	return part !== undefined && src !== NO_SOURCE && sourceEquationXml(part, src) === xml ? SOURCE : xml
+}
+
+// Copies of math nodes as Original revision view shows them (originalViewCopy).
+const shownOriginal = new WeakSet<Node>()
+
+// Math node `node` as a copy made in Original revision view holds it: pasted, its tracked changes are rejected.
+// The copy shares the node's attributes object, and so its origin.
+export function originalViewCopy(node: Node): Node {
+	const copy = node.mark(node.marks.slice())
+
+	shownOriginal.add(copy)
+
+	return copy
+}
+
+// The XML a copy of math node `node` is new content as: its tracked changes accepted (rejected for a copy made
+// in Original view), formatting changes (w:rPrChange) included, without range markers or references (bookmarks,
+// comment anchors, notes: their ids are the source's) and without what holds an id unique in a document (drawings,
+// pictures and embedded objects: wp:docPr ids; content controls keep their content). `part`: the node's story's;
+// `target`: the part the copy goes into, where it must be writable. Undefined when nothing of it can be copied.
+export function copiedEquation(node: Node, part: StoryPart | undefined, target: StoryPart | undefined): string | undefined {
+	const omml = node.attrs["omml"] as string | null
+	const src = node.attrs["src"] as number
+	const accept = !shownOriginal.has(node)
+	const resolved = resolvedEquation(node, part, undefined, accept)
+	let xml: string | undefined
+
+	if (resolved === null) return undefined
+
+	if (resolved !== undefined && resolved !== SOURCE) xml = resolved
+	else if (resolved === undefined && omml !== null) xml = omml
+	else if (part !== undefined && src !== NO_SOURCE && !tooDeep(part, part.node(src))) xml = sourceEquationXml(part, src) ?? undefined
+
+	if (xml !== undefined && DETACHED.test(xml)) xml = detachedEquation(xml, accept)
+
+	const into = target ?? part
+
+	return xml === undefined || (into !== undefined && equationFault(xml, into) !== undefined) ? undefined : xml
+}
+
+// What of an equation's XML names something by an id of its document: range markers and references.
+const ANCHORS: ReadonlySet<string> = new Set([
+	"w:bookmarkStart",
+	"w:bookmarkEnd",
+	"w:commentRangeStart",
+	"w:commentRangeEnd",
+	"w:commentReference",
+	"w:footnoteReference",
+	"w:endnoteReference",
+	"w:permStart",
+	"w:permEnd",
+	"w:moveFromRangeStart",
+	"w:moveFromRangeEnd",
+	"w:moveToRangeStart",
+	"w:moveToRangeEnd",
+	"w:customXmlInsRangeStart",
+	"w:customXmlInsRangeEnd",
+	"w:customXmlDelRangeStart",
+	"w:customXmlDelRangeEnd",
+	"w:customXmlMoveFromRangeStart",
+	"w:customXmlMoveFromRangeEnd",
+	"w:customXmlMoveToRangeStart",
+	"w:customXmlMoveToRangeEnd",
+	// Run content holding wp:docPr ids (and the paragraph ids of their text boxes).
+	"w:drawing",
+	"w:pict",
+	"w:object"
+])
+
+const DETACHED =
+	/<w:(?:bookmark(?:Start|End)|comment(?:RangeStart|RangeEnd|Reference)|footnoteReference|endnoteReference|perm(?:Start|End)|move(?:From|To)Range(?:Start|End)|customXml(?:Ins|Del|MoveFrom|MoveTo)Range(?:Start|End)|drawing|pict|object|rPrChange|sdt)\b/
+
+// An equation's XML without ANCHORS, its formatting changes accepted (`accept`) or rejected and its content
+// controls unwrapped; undefined when it cannot be read.
+function detachedEquation(xml: string, accept: boolean): string | undefined {
+	const root = ommlStringTree(xml)
+
+	return root === undefined ? undefined : treeXml(detached(root, accept))
+}
+
+function detached(node: XElement, accept: boolean): XElement {
+	return { name: node.name, attrs: node.attrs, children: detachedChildren(node, accept) }
+}
+
+function detachedChildren(node: XElement, accept: boolean): XChild[] {
+	// Rejected, a formatting change gives its run back the properties it records (CT_RPrChange holds the old w:rPr).
+	if (node.name === "w:rPr" && !accept) {
+		const change = node.children.find((child): child is XElement => typeof child === "object" && child.name === "w:rPrChange")
+		const before = change?.children.find((child): child is XElement => typeof child === "object" && child.name === "w:rPr")
+
+		if (change !== undefined) return before === undefined ? [] : detachedChildren(before, accept)
+	}
+
+	const children: XChild[] = []
+
+	for (const child of node.children) {
+		if (typeof child === "string") children.push(child)
+		else if (child.name === "w:sdt") appendAll(children, sdtContent(child, accept))
+		else if (!ANCHORS.has(child.name) && child.name !== "w:rPrChange") children.push(detached(child, accept))
+	}
+
+	return children
+}
+
+// A content control's content without the control (its w:id is unique in its part).
+function sdtContent(sdt: XElement, accept: boolean): XChild[] {
+	const content = sdt.children.find((child): child is XElement => typeof child === "object" && child.name === "w:sdtContent")
+
+	return content === undefined ? [] : detachedChildren(content, accept)
 }
 
 // Run properties of an equation's runs and object characters: the formatting where it goes in (the caret's run

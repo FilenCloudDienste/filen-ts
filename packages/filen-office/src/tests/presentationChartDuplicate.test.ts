@@ -178,4 +178,44 @@ describe("a duplicated slide's chart is its own", () => {
 			expect(related.map(names => names.length).sort()).toEqual([0, 1, 1])
 			expect(charts).toHaveLength(2)
 		})
+
+	// A chartEx frame (an Office 2016 chart) copies its part with the slide, as a delete removes it with the slide.
+	it("pptx: a duplicated slide's chartEx frame relates its own copy of the chartEx part", async () => {
+		const CX = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+		const frame =
+			'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:cx1="http://schemas.microsoft.com/office/drawing/2015/9/8/chartex" Requires="cx1">' +
+			'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Chart 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+			`<p:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></p:xfrm><a:graphic><a:graphicData uri="${CX}"><cx:chart xmlns:cx="${CX}" r:id="rId10"/></a:graphicData></a:graphic></p:graphicFrame></mc:Choice>` +
+			`<mc:Fallback>${sp(3, "Fallback 2", undefined)}</mc:Fallback></mc:AlternateContent>`
+		const chartEx =
+			`<?xml version="1.0" encoding="UTF-8"?><cx:chartSpace xmlns:cx="${CX}"><cx:chartData><cx:data id="0"><cx:numDim type="val"><cx:lvl ptCount="1"><cx:pt idx="0">1</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData>` +
+			'<cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="waterfall"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>'
+		const d = await driveSession(
+			buildPptx({
+				slides: [
+					{
+						shapes: frame,
+						rels: [["rId10", "http://schemas.microsoft.com/office/2014/relationships/chartEx", "../charts/chartEx1.xml"]]
+					}
+				],
+				parts: { "ppt/charts/chartEx1.xml": { data: chartEx, type: "application/vnd.ms-office.chartex+xml" } }
+			}),
+			"pptx"
+		)
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+		expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+
+		const files = unzipSync(await saved(d))
+		const related = Object.keys(files)
+			.filter(name => /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/u.test(name))
+			.flatMap(name => strFromU8(files[name] as Uint8Array).match(/charts\/chartEx\d+\.xml/gu) ?? [])
+		const parts = Object.keys(files).filter(name => /^ppt\/charts\/chartEx\d+\.xml$/u.test(name))
+
+		expect(related).toHaveLength(2)
+		expect(new Set(related).size).toBe(2)
+		expect(parts).toHaveLength(2)
+		expect(strFromU8(files[parts[1] as string] as Uint8Array)).toBe(chartEx)
+	})
 })

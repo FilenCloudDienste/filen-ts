@@ -5,6 +5,8 @@ import type { GridSelection } from "../selection"
 import type { SheetGridTheme } from "../theme"
 import { rangeRects, segments, type GridRect } from "../layers"
 import { screenOf, type GridView } from "../view"
+import { OUTLINE_BUTTON, groupCollapsed, groupsIn, levelCenter } from "../outline"
+import { summaryOf } from "../../../core/sheet/outlineGroups"
 import type { GridCanvas } from "./canvas"
 
 // The chrome layer over the cells: column and row headers (the selection's tinted), the frozen panes' dividers,
@@ -85,18 +87,27 @@ function headers(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols"):
 	if (other.header === 0) return
 
 	const band = other.header
+	// The headings lie past this axis's outline bar.
+	const from = own.gutter
 
 	canvas.fillStyle = theme.headerBackground
 
 	if (axis === "cols") canvas.fillRect(own.header, 0, view.width - own.header, band)
 	else canvas.fillRect(0, own.header, band, view.height - own.header)
 
+	if (from > 0) {
+		canvas.fillStyle = theme.headerLine
+
+		if (axis === "cols") canvas.fillRect(own.header, from - 1, view.width - own.header, 1)
+		else canvas.fillRect(from - 1, own.header, 1, view.height - own.header)
+	}
+
 	for (const part of segments(own)) {
 		canvas.save()
 		canvas.beginPath()
 
-		if (axis === "cols") canvas.rect(part.start, 0, part.end - part.start, band)
-		else canvas.rect(0, part.start, band, part.end - part.start)
+		if (axis === "cols") canvas.rect(part.start, from, part.end - part.start, band - from)
+		else canvas.rect(from, part.start, band - from, part.end - part.start)
 
 		canvas.clip()
 
@@ -108,27 +119,28 @@ function headers(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols"):
 			if (cover !== "none") {
 				canvas.fillStyle = cover === "whole" ? theme.headerSelectedBackground : theme.headerActiveBackground
 
-				if (axis === "cols") canvas.fillRect(start, 0, size, band)
-				else canvas.fillRect(0, start, band, size)
+				if (axis === "cols") canvas.fillRect(start, from, size, band - from)
+				else canvas.fillRect(from, start, band - from, size)
 			}
 
 			canvas.fillStyle = theme.headerLine
 
-			if (axis === "cols") canvas.fillRect(start + size - 1, 0, 1, band)
-			else canvas.fillRect(0, start + size - 1, band, 1)
+			if (axis === "cols") canvas.fillRect(start + size - 1, from, 1, band - from)
+			else canvas.fillRect(from, start + size - 1, band - from, 1)
 
 			// Hidden lines just before: a second line a pixel past the boundary, so the run shows as Excel's double line.
 			if (index > 0 && size >= 3 && own.axis.size(index - 1) === 0) {
-				if (axis === "cols") canvas.fillRect(start + 1, 0, 1, band)
-				else canvas.fillRect(0, start + 1, band, 1)
+				if (axis === "cols") canvas.fillRect(start + 1, from, 1, band - from)
+				else canvas.fillRect(from, start + 1, band - from, 1)
 			}
 
-			if (size >= 6) {
+			// A band kept only for the other bar's level buttons has no labels.
+			if (size >= 6 && view.headings) {
 				canvas.fillStyle =
 					cover === "whole" ? theme.headerSelectedText : cover === "part" ? theme.headerActiveText : theme.headerText
 
-				if (axis === "cols") label(canvas, scene, columnName(index), start + size / 2, band / 2)
-				else label(canvas, scene, String(index + 1), band / 2, start + size / 2)
+				if (axis === "cols") label(canvas, scene, columnName(index), start + size / 2, (from + band) / 2)
+				else label(canvas, scene, String(index + 1), (from + band) / 2, start + size / 2)
 			}
 		}
 
@@ -234,6 +246,9 @@ export function paintChrome(canvas: GridCanvas, scene: ChromeScene): void {
 		canvas.fillRect(0, view.rows.header - 1, view.cols.header, 1)
 	}
 
+	outlineBar(canvas, scene, "rows")
+	outlineBar(canvas, scene, "cols")
+
 	if (scene.guide !== null) {
 		canvas.fillStyle = theme.resizeLine
 
@@ -241,6 +256,101 @@ export function paintChrome(canvas: GridCanvas, scene: ChromeScene): void {
 		else canvas.fillRect(0, scene.guide.at - 1, view.width, 2)
 	}
 }
+
+// An axis's outline bar: the level buttons in the corner, and along the axis each shown group's bracket and every
+// group's button on its summary (+ collapsed, − shown). Laid out as `axis` runs: `across` the bar, `along` the axis.
+function outlineBar(canvas: GridCanvas, scene: ChromeScene, axis: "rows" | "cols"): void {
+	const { view, theme } = scene
+	const own = axis === "rows" ? view.rows : view.cols
+	const other = axis === "rows" ? view.cols : view.rows
+	const outline = own.outline
+
+	if (own.gutter === 0) return
+
+	const rect = (across: number, along: number, thick: number, long: number): void => {
+		if (axis === "rows") canvas.fillRect(across, along, thick, long)
+		else canvas.fillRect(along, across, long, thick)
+	}
+	const button = (across: number, along: number, text: string | null, collapsed: boolean): void => {
+		const half = Math.floor(OUTLINE_BUTTON / 2)
+		const x = Math.round(across) - half
+		const y = Math.round(along) - half
+
+		canvas.fillStyle = theme.headerBackground
+		rect(x, y, OUTLINE_BUTTON, OUTLINE_BUTTON)
+		canvas.fillStyle = theme.headerText
+		rect(x, y, OUTLINE_BUTTON, 1)
+		rect(x, y + OUTLINE_BUTTON - 1, OUTLINE_BUTTON, 1)
+		rect(x, y, 1, OUTLINE_BUTTON)
+		rect(x + OUTLINE_BUTTON - 1, y, 1, OUTLINE_BUTTON)
+
+		if (text !== null) {
+			if (axis === "rows") label(canvas, scene, text, x + OUTLINE_BUTTON / 2, y + OUTLINE_BUTTON / 2 + 0.5)
+			else label(canvas, scene, text, y + OUTLINE_BUTTON / 2, x + OUTLINE_BUTTON / 2 + 0.5)
+
+			return
+		}
+
+		// − drawn across the axis's direction, + with the stroke along it too.
+		if (axis === "rows") {
+			canvas.fillRect(x + 3, y + half, OUTLINE_BUTTON - 6, 1)
+
+			if (collapsed) canvas.fillRect(x + half, y + 3, 1, OUTLINE_BUTTON - 6)
+		} else {
+			canvas.fillRect(y + 3, x + half, OUTLINE_BUTTON - 6, 1)
+
+			if (collapsed) canvas.fillRect(y + half, x + 3, 1, OUTLINE_BUTTON - 6)
+		}
+	}
+
+	// The level buttons, in the other axis's heading part of the corner.
+	const corner = (other.gutter + own.header) / 2
+	const buttons = view.outlineButtons
+
+	if (buttons) {
+		canvas.font = OUTLINE_FONT
+
+		for (let level = 1; level <= outline.depth + 1; level++) button(levelCenter(level), corner, String(level), false)
+
+		canvas.font = theme.headerFont
+	}
+
+	for (const part of segments(own)) {
+		canvas.save()
+		canvas.beginPath()
+
+		if (axis === "rows") canvas.rect(0, part.start, own.gutter, part.end - part.start)
+		else canvas.rect(part.start, 0, part.end - part.start, own.gutter)
+
+		canvas.clip()
+
+		for (const group of groupsIn(outline, part.first, part.last)) {
+			const across = Math.round(levelCenter(group.level))
+			const collapsed = groupCollapsed(own.axis, group)
+			const summary = summaryOf(group, outline.after)
+
+			if (!collapsed) {
+				const first = Math.max(group.start, part.first)
+				const last = Math.min(group.end, part.last)
+				const start = screenOf(own, first)
+				const end = screenOf(own, last) + own.axis.size(last)
+
+				canvas.fillStyle = theme.headerText
+				rect(across, start + 1, 1, Math.max(0, end - start - 2))
+
+				// The tick at the end away from the summary.
+				if (outline.after ? first === group.start : last === group.end) rect(across, outline.after ? start + 1 : end - 2, 5, 1)
+			}
+
+			if (buttons && summary >= part.first && summary <= part.last && summary < own.axis.count && own.axis.size(summary) > 0)
+				button(across, screenOf(own, summary) + own.axis.size(summary) / 2, null, collapsed)
+		}
+
+		canvas.restore()
+	}
+}
+
+const OUTLINE_FONT = "9px system-ui, sans-serif"
 
 // The copy's dashes: a step of the moving border moves them one pixel, round a period of CLIP_DASH_PERIOD.
 const CLIP_DASH = [4, 4]

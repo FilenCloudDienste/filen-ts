@@ -14,6 +14,7 @@ import {
 	type LineEnd,
 	type LineStyle,
 	type PaintContext,
+	type ShapeEffect,
 	type ShapePlacement,
 	type StyleRef
 } from "./fill"
@@ -56,8 +57,12 @@ export interface ShapeConversion {
 	readonly textboxes: number[]
 	// Elements that were skipped because they are not supported (graphic frames inside groups, ink).
 	readonly unsupported: number
-	// Effects of nested elements (group children) that are not drawn: all but each one's first outer shadow.
+	// Effects of nested elements (group children, and with ShapeTreeOptions.ownEffects a tree's elements) beyond the
+	// first outer shadow each one's items draw, effect DAGs included: the list carries them as element effects, which
+	// only some painters draw.
 	readonly childEffects: number
+	// Of those, the effect DAGs, which no painter draws (each counted as one).
+	readonly childDags: number
 }
 
 // Nesting of groups (and alternate content) drawn; Office itself nests far less.
@@ -128,8 +133,9 @@ function readXfrm(reader: DrawingReader, xfrm: number): Xfrm | undefined {
 	}
 }
 
-// The properties child (spPr, grpSpPr) of a shape in whichever namespace the shape uses.
-function propertiesOf(reader: DrawingReader, node: number, local: string): number {
+// The properties child (spPr, grpSpPr, style, blipFill, cNvPr...) of an element in whichever DrawingML namespace it
+// uses, or -1.
+export function propertiesOf(reader: DrawingReader, node: number, local: string): number {
 	const document = reader.document
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
@@ -137,6 +143,44 @@ function propertiesOf(reader: DrawingReader, node: number, local: string): numbe
 	}
 
 	return -1
+}
+
+// The effects of an element's properties (§20.1.8) its items do not draw: all but the first outer shadow when an item
+// carries it (`carried`); `dag` for an effect DAG, which is not drawn.
+export function ownEffects(
+	context: PaintContext,
+	reader: DrawingReader,
+	properties: number,
+	effectRef: StyleRef | undefined,
+	carried: boolean
+): { readonly effects: ShapeEffect[] | undefined; readonly dag: boolean } {
+	const read = shapeEffects(context, reader, properties, effectRef)
+	let skip = carried
+	let out: ShapeEffect[] | undefined
+
+	read.effects.forEach((effect, k) => {
+		if (skip && read.sources[k] === "outerShdw") {
+			skip = false
+
+			return
+		}
+
+		out ??= []
+		out.push(effect)
+	})
+
+	return { effects: out, dag: read.approximated.includes("effectDag") }
+}
+
+// The axis-aligned bounds in drawing space of a `width` x `height` px box placed by `matrix`.
+function placedBounds(matrix: readonly number[], width: number, height: number): { x: number; y: number; width: number; height: number } {
+	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = matrix
+	const xs = [e, a * width + e, c * height + e, a * width + c * height + e]
+	const ys = [f, b * width + f, d * height + f, b * width + d * height + f]
+	const x = Math.min(...xs)
+	const y = Math.min(...ys)
+
+	return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }
 }
 
 // Non-visual properties (cNvPr) under nvSpPr/nvPicPr/nvGrpSpPr, or directly (wps:cNvPr).
@@ -424,26 +468,46 @@ class ShapeWalker {
 	readonly context: ShapeContext
 	readonly list: DrawingList
 	readonly textboxes: number[] = []
+	// Elements this deep and deeper carry their own effects; the host draws those of shallower ones.
+	readonly ownDepth: number
 	unsupported = 0
 	childEffects = 0
+	childDags = 0
 
-	constructor(context: ShapeContext) {
+	constructor(context: ShapeContext, ownDepth: number) {
 		this.context = context
 		this.list = context.list
+		this.ownDepth = ownDepth
 	}
 
-	// Counts the effects of a nested element that are not drawn: all but the first outer shadow its items carry
-	// (`shadowDrawn`), an effect DAG as one. Only with effects on, as nothing is drawn or counted otherwise.
-	private countChildEffects(reader: DrawingReader, properties: number, effectRef: StyleRef | undefined, shadowDrawn: boolean): void {
-		if (!this.context.effects) return
+	// The effects a nested element carries beyond the first outer shadow its items draw (`carried`), counted. Only
+	// with effects on, as nothing is drawn or counted otherwise.
+	private nestedEffects(
+		reader: DrawingReader,
+		properties: number,
+		effectRef: StyleRef | undefined,
+		carried: boolean
+	): ShapeEffect[] | undefined {
+		if (!this.context.effects) return undefined
 
-		const read = shapeEffects(this.context, reader, properties, effectRef)
-		let lost = read.effects.length
+		const own = ownEffects(this.context, reader, properties, effectRef, carried)
 
-		if (shadowDrawn && read.sources.includes("outerShdw")) lost--
-		if (read.approximated.includes("effectDag")) lost++
+		this.childEffects += (own.effects?.length ?? 0) + (own.dag ? 1 : 0)
 
-		this.childEffects += lost
+		if (own.dag) this.childDags++
+
+		return own.effects
+	}
+
+	// Draws the items from `first` on in an element's effects, its frame `width` x `height` px placed by `matrix`.
+	private carry(effects: ShapeEffect[] | undefined, first: number, matrix: readonly number[], width: number, height: number): void {
+		const list = this.list
+
+		if (effects === undefined || first >= list.itemCount) return
+
+		const entry = list.addElementEffects({ effects, parent: list.effectScope, ...placedBounds(matrix, width, height) })
+
+		for (let item = first; item < list.itemCount; item++) list.setItemEffects(item, entry)
 	}
 
 	// `depth` counts nesting of groups and alternate content; a group or alternate content past MAX_DEPTH
@@ -591,14 +655,25 @@ class ShapeWalker {
 				uprightGroupFill: reader.bool(fillNode, "rotWithShape", true) ? undefined : { reader, node: fillNode }
 			}
 
-		// A nested group draws none of its effects (the host draws the outermost element's).
-		if (depth > 0) this.countChildEffects(reader, grpSpPr, undefined, false)
+		// A nested group's effects (all of them: its items carry none) apply to everything its children draw.
+		const list = this.list
+		const scope = list.effectScope
+		const effects = depth >= this.ownDepth ? this.nestedEffects(reader, grpSpPr, undefined, false) : undefined
+
+		if (effects !== undefined)
+			list.effectScope = list.addElementEffects({
+				effects,
+				parent: scope,
+				...placedBounds(child.matrix, child.width / EMU_PER_PX, child.height / EMU_PER_PX)
+			})
 
 		const document = reader.document
 
 		for (let element = document.firstChildElement(node); element >= 0; element = document.nextSiblingElement(element)) {
 			this.element(reader, element, child, depth + 1)
 		}
+
+		list.effectScope = scope
 	}
 
 	private shape(reader: DrawingReader, node: number, frame: Frame, depth: number): void {
@@ -642,11 +717,13 @@ class ShapeWalker {
 		const line = shapeLine(context, reader, reader.child(spPr, D.A, "ln"), lnRef)
 		const shadow = shapeShadow(context, reader, spPr, effectRef, placement)
 		const { program, adjust } = shapeGeometry(reader, spPr)
+		const first = this.list.itemCount
+		const carried = this.paths(program, adjust, box.w, box.h, matrix, fill ?? NO_PAINT, line, shadow, node)
 
-		if (depth > 0) this.countChildEffects(reader, spPr, effectRef, shadow >= 0)
-
-		this.paths(program, adjust, box.w, box.h, matrix, fill ?? NO_PAINT, line, shadow, node)
 		this.text(reader, node, frame, program, adjust, box, style)
+
+		if (depth >= this.ownDepth)
+			this.carry(this.nestedEffects(reader, spPr, effectRef, carried), first, matrix, placement.width, placement.height)
 	}
 
 	private paths(
@@ -659,7 +736,7 @@ class ShapeWalker {
 		line: LineStyle | undefined,
 		shadow: number,
 		source: number
-	): void {
+	): boolean {
 		const list = this.list
 		const slots = evaluateGuides(program, w, h, adjust)
 		const paths = emitPaths(list, program, slots, w, h)
@@ -694,6 +771,9 @@ class ShapeWalker {
 			if (stroke >= 0 && path.open && line !== undefined && (line.head !== undefined || line.tail !== undefined))
 				addLineEnds(list, matrix, line.head, line.tail, path, stroke, source, pathFill < 0)
 		}
+
+		// Whether an item carries the shadow.
+		return shadow >= 0 && shadowLeft < 0
 	}
 
 	private text(
@@ -864,8 +944,7 @@ class ShapeWalker {
 		}
 		const background = readFillElement(context, reader, fillChild(reader, spPr), undefined, placement)
 		const shadow = shapeShadow(context, reader, spPr, undefined, placement)
-
-		if (depth > 0) this.countChildEffects(reader, spPr, undefined, shadow >= 0 && image >= 0)
+		const first = list.itemCount
 
 		if (background !== undefined && background >= 0) this.paths(program, adjust, box.w, box.h, matrix, background, undefined, -1, node)
 
@@ -905,6 +984,8 @@ class ShapeWalker {
 		const line = shapeLine(context, reader, reader.child(spPr, D.A, "ln"), undefined)
 
 		if (line !== undefined) this.paths(program, adjust, box.w, box.h, matrix, NO_PAINT, line, -1, node)
+
+		if (depth >= this.ownDepth) this.carry(this.nestedEffects(reader, spPr, undefined, shadow >= 0 && image >= 0), first, matrix, w, h)
 	}
 }
 
@@ -934,7 +1015,8 @@ export function convertGraphic(
 	height: number
 ): ShapeConversion {
 	const reader = drawingReader(document)
-	const walker = new ShapeWalker(context)
+	// The host draws the effects of the graphic's own element.
+	const walker = new ShapeWalker(context, 1)
 	const list = context.list
 
 	list.width = width / EMU_PER_PX
@@ -955,7 +1037,19 @@ export function convertGraphic(
 		walker.element(reader, element, frame)
 	}
 
-	return { list, textboxes: walker.textboxes, unsupported: walker.unsupported, childEffects: walker.childEffects }
+	return {
+		list,
+		textboxes: walker.textboxes,
+		unsupported: walker.unsupported,
+		childEffects: walker.childEffects,
+		childDags: walker.childDags
+	}
+}
+
+export interface ShapeTreeOptions {
+	// The tree's own elements carry their effects too (a SmartArt drawing's shapes, which no host draws around); else
+	// the host draws theirs and only nested elements carry their own.
+	readonly ownEffects?: boolean
 }
 
 // Converts a shape tree whose coordinates are already in the frame's EMU (dsp:spTree of a SmartArt drawing, a slide's
@@ -965,10 +1059,11 @@ export function convertShapeTree(
 	document: XmlDocument,
 	tree: number,
 	width: number,
-	height: number
+	height: number,
+	options: ShapeTreeOptions = {}
 ): ShapeConversion {
 	const reader = drawingReader(document)
-	const walker = new ShapeWalker(context)
+	const walker = new ShapeWalker(context, options.ownEffects === true ? 0 : 1)
 	const list = context.list
 	const frame = rootFrame(width, height)
 
@@ -979,5 +1074,11 @@ export function convertShapeTree(
 		walker.element(reader, element, frame)
 	}
 
-	return { list, textboxes: walker.textboxes, unsupported: walker.unsupported, childEffects: walker.childEffects }
+	return {
+		list,
+		textboxes: walker.textboxes,
+		unsupported: walker.unsupported,
+		childEffects: walker.childEffects,
+		childDags: walker.childDags
+	}
 }

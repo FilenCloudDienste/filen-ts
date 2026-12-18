@@ -157,6 +157,15 @@ export type SheetDependentsHook<D> = (
 	add: (sheet: SheetId, range: SheetRange) => void
 ) => void
 
+// The cells whose look follows which rows and columns are shown (a table's row stripes, banded over its visible rows):
+// told that `sheet`'s layout changed, a feature adds the ranges whose tiles must be built again. Called before the
+// change's tiles are patched, also for undo and redo.
+export type SheetLayoutDependentsHook<D> = (
+	context: SheetReadContext<D>,
+	sheet: SheetId,
+	add: (sheet: SheetId, range: SheetRange) => void
+) => void
+
 export type SheetLayoutProducers<D> = {
 	readonly [K in SheetLayoutExtensionName]?: (context: SheetReadContext<D>, sheet: SheetId) => SheetLayoutExtensionMap[K] | undefined
 }
@@ -207,6 +216,7 @@ export interface SheetFeature<D> {
 	// Started once per sheet, when the sheet is first opened or asked for.
 	readonly ready?: SheetReadyHook<D>
 	readonly dependents?: SheetDependentsHook<D>
+	readonly layoutDependents?: SheetLayoutDependentsHook<D>
 	readonly layout?: SheetLayoutProducers<D>
 	readonly cell?: SheetCellDetailProducers<D>
 	readonly save?: SheetSaveHook<D>
@@ -229,6 +239,8 @@ export interface SheetRegistry<D> {
 	readonly ready: readonly (readonly [string, SheetReadyHook<D>])[]
 	// Each dependents hook with its feature's id.
 	readonly dependents: readonly (readonly [string, SheetDependentsHook<D>])[]
+	// Each layout dependents hook, in feature order.
+	readonly layoutDependents: readonly SheetLayoutDependentsHook<D>[]
 	readonly layout: readonly (readonly [SheetLayoutExtensionName, (context: SheetReadContext<D>, sheet: SheetId) => unknown])[]
 	readonly cell: readonly (readonly [SheetCellDetailName, (context: SheetReadContext<D>, cell: SheetCell) => unknown])[]
 	// Each save hook, in feature order.
@@ -256,6 +268,7 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 	const tiles: SheetTileProducer<D>[] = []
 	const ready: (readonly [string, SheetReadyHook<D>])[] = []
 	const dependents: (readonly [string, SheetDependentsHook<D>])[] = []
+	const layoutDependents: SheetLayoutDependentsHook<D>[] = []
 	const layout: (readonly [SheetLayoutExtensionName, (context: SheetReadContext<D>, sheet: SheetId) => unknown])[] = []
 	const cell: (readonly [SheetCellDetailName, (context: SheetReadContext<D>, cell: SheetCell) => unknown])[] = []
 	const save: SheetSaveHook<D>[] = []
@@ -283,6 +296,7 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 		if (feature.tiles !== undefined) tiles.push(feature.tiles)
 		if (feature.ready !== undefined) ready.push([feature.id, feature.ready])
 		if (feature.dependents !== undefined) dependents.push([feature.id, feature.dependents])
+		if (feature.layoutDependents !== undefined) layoutDependents.push(feature.layoutDependents)
 		if (feature.save !== undefined) save.push(feature.save)
 		if (feature.observe !== undefined) observe.push(feature.observe)
 
@@ -309,6 +323,7 @@ export function sheetRegistry<D>(features: readonly SheetFeature<D>[]): SheetReg
 		tiles,
 		ready,
 		dependents,
+		layoutDependents,
 		layout,
 		cell,
 		save,

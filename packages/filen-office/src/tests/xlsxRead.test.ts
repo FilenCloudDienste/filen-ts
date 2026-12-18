@@ -633,7 +633,27 @@ describe("xlsx reader: workbook", () => {
 		changes.sheetRows(0)
 		changes.sheetSection(0, "cols")
 		changes.formulasChanged()
-		expect(changes.sheets.get(0)).toEqual({ rows: true, sections: new Map([["cols", null]]) })
+		expect(changes.sheets.get(0)).toEqual({ rows: true, edited: true, sections: new Map([["cols", null]]) })
+		expect(changes.calculatedIn(0)).toBeNull()
+		// Results the engine stores: rows, not an edit; where they lie once an edit may have led to them. Results it
+		// shows: where they lie, the rows as they were.
+		changes.sheetResults(1, { startRow: 2, startCol: 1, endRow: 2, endCol: 1 })
+		changes.sheetResults(1, { startRow: 4, startCol: 0, endRow: 5, endCol: 0 })
+		changes.resultsShown(2, { startRow: 7, startCol: 3, endRow: 7, endCol: 3 })
+		expect(changes.sheets.get(1)).toEqual({ rows: true, edited: false, sections: new Map() })
+		expect(changes.calculatedIn(1)).toEqual({ startRow: 2, startCol: 0, endRow: 5, endCol: 1 })
+		expect(changes.sheets.has(2)).toBe(false)
+		expect(changes.calculatedIn(2)).toEqual({ startRow: 7, startCol: 3, endRow: 7, endCol: 3 })
+		// A cell already inside the area leaves it as it is.
+		changes.resultsShown(1, { startRow: 3, startCol: 1, endRow: 3, endCol: 1 })
+		expect(changes.calculatedIn(1)).toEqual({ startRow: 2, startCol: 0, endRow: 5, endCol: 1 })
+		// A copy holds what edits left in its original.
+		changes.sheetCopied(0, 3)
+		changes.sheetCopied(1, 4)
+		expect(changes.editedIn(3)).toBe(true)
+		expect(changes.editedIn(4)).toBe(false)
+		expect(changes.calculatedIn(4)).toEqual({ startRow: 2, startCol: 0, endRow: 5, endCol: 1 })
+		expect(changes.sheets.has(3)).toBe(false)
 		expect(changes.dropCalcChain).toBe(true)
 		expect(changes.empty).toBe(false)
 	})

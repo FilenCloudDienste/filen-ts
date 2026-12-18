@@ -86,18 +86,20 @@ function backgroundFill(draft: Draft): FillProps | undefined {
 }
 
 // A colour: a button showing it, opening the theme's and the standard swatches (the editors' picker), and any other
-// through the system picker beside it.
-function ColorField({
+// through the system picker beside it. `rows`: the theme's rows when they are more than its colours (their tones).
+export function ColorField({
 	id,
 	label,
 	value,
 	theme,
+	rows,
 	onChange
 }: {
 	id: string
 	label: string
 	value: PickedColor
 	theme: readonly PresentationSwatch[]
+	rows?: readonly (readonly PresentationSwatch[])[]
 	onChange: (color: PickedColor) => void
 }) {
 	const { t } = useTranslation("preview")
@@ -137,14 +139,16 @@ function ColorField({
 						className="w-auto gap-2 p-3"
 					>
 						<DocxColorGrid
-							theme={theme.length === 0 ? [] : [theme]}
+							theme={rows ?? (theme.length === 0 ? [] : [theme])}
 							standard={STANDARD_PRESENTATION_SWATCHES}
 							chosen={value.key}
 							onPick={swatch => {
 								const picked =
 									swatch === null
 										? undefined
-										: [...theme, ...STANDARD_PRESENTATION_SWATCHES].find(each => each.key === swatch.key)
+										: [...(rows?.flat() ?? theme), ...STANDARD_PRESENTATION_SWATCHES].find(
+												each => each.key === swatch.key
+											)
 
 								setOpen(false)
 

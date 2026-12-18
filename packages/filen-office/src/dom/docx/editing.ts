@@ -183,9 +183,9 @@ export interface DocxEditingOptions {
 	readonly encryption?: DocxSealer
 	// What makes the document view-only that its package does not say (DocxRtfDocument.gate: a signed ODT).
 	readonly gate?: readonly DocxGateReason[]
-	// The file is an OpenDocument text the save writes back as one (DocxEditContext.format): the package edited is
-	// its .docx translation, so the open options cannot say it.
-	readonly format?: "odt"
+	// The file is an OpenDocument text or RTF the save writes back as one (DocxEditContext.format): the package
+	// edited is its .docx translation, so the open options cannot say it.
+	readonly format?: "odt" | "rtf"
 	// Text the editor writes into the document (new controls' placeholders, an empty table of contents), in the
 	// user's language (DEFAULT_EDIT_STRINGS without).
 	readonly strings?: DocxEditStrings
@@ -574,7 +574,7 @@ export function inThreadEditingHost(
 				...(editing.protectionUnlocked === true ? { protectionUnlocked: true } : {}),
 				...(editing.gate === undefined ? {} : { gate: editing.gate }),
 				...(editing.strings === undefined ? {} : { strings: editing.strings }),
-				...(editing.format === "odt" ? { format: "odt" as const } : {})
+				...(editing.format === undefined ? {} : { format: editing.format })
 			})
 
 			// The name as it is now (setAuthor may have changed it since the host was made).
@@ -743,7 +743,13 @@ export function inThreadEditingHost(
 
 			settleMedia(live.context, [handle])
 
-			if (!mediaInUse(live.sessions.map(session => session.state)).has(handle)) live.context.media.release(handle)
+			if (
+				!mediaInUse(
+					live.sessions.map(session => session.state),
+					live.context
+				).has(handle)
+			)
+				live.context.media.release(handle)
 		}
 	}
 }

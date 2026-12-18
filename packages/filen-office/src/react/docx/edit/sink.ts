@@ -11,7 +11,7 @@ import {
 	type PagedEditor
 } from "../../../core/docx/paged/index"
 import { drawingName } from "../../../core/docx/objects/edit"
-import { attrText, cutMemory, fieldText, plainSlice, plainText, safeClipboardHtml, symbolText } from "./clipboard"
+import { attrText, clipboardMemory, fieldText, plainSlice, plainText, safeClipboardHtml, symbolText, type PastedContent } from "./clipboard"
 import { StoryInput, textboxAttributes, viewPlugins } from "./storyInput"
 import {
 	blockIndex,
@@ -209,8 +209,8 @@ export class EditSink {
 		this.options = options
 		this.input = new StoryInput({
 			editor,
-			// The last cut, when it took out comment anchors (pasted back, it moves them).
-			cut: cutMemory(editor),
+			// The last copy or cut (pasted back, it goes in whole).
+			clipboard: clipboardMemory(editor),
 			session: () => editor.session,
 			view: () => this.view,
 			readOnly: () => this.readOnly,
@@ -254,12 +254,19 @@ export class EditSink {
 			handleKeyDown: (view, event) => this.keyDown(view, event),
 			handleDOMEvents: {
 				keydown: (view, event) => {
+					this.input.keyEvent(event)
+
 					// An Escape the editor does not take (no format painter, the body being edited) is the host's (it
 					// closes a dialog or the editor): ProseMirror's own key handling would prevent it.
 					if (escapesToHost(editor, event)) return true
 
 					// Read-only, the view is not editable and ProseMirror's own key handling is off: selection keys only.
 					return view.editable ? false : this.readOnlyKeyDown(view, event)
+				},
+				keyup: (_view, event) => {
+					this.input.keyEvent(event)
+
+					return false
 				},
 				beforeinput: (view, event) => this.input.beforeInput(view, event),
 				// The document's selection, not the view's (whose gaps hold no content).
@@ -419,7 +426,7 @@ export class EditSink {
 
 	// Pastes what an app read from the system clipboard (StoryInput.paste); false when read-only or there is
 	// nothing to paste.
-	paste(content: { readonly html?: string; readonly text?: string }): boolean {
+	paste(content: PastedContent): boolean {
 		return this.input.paste(content)
 	}
 

@@ -12,10 +12,10 @@ import { refusedForForms } from "../core/docx/edit/invariants/forms"
 import {
 	commandAllowed,
 	internalViolation,
-	offeredParagraphStyles,
 	protectionMode,
 	protectionOf,
-	readOnlyExceptions
+	readOnlyExceptions,
+	styleLocked
 } from "../core/docx/edit/protection"
 import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
@@ -484,9 +484,8 @@ describe("document protection: what reaches beyond the selection", () => {
 		expect(session.execute({ type: "style.set", style: "heading1" })).toBe(false)
 		expect(session.execute({ type: "style.set", style: "heading2" })).toBe(false)
 		expect(session.execute({ type: "style.set", style: "heading3" })).toBe(true)
-		expect(offeredParagraphStyles(context)).not.toContain("heading1")
-		expect(offeredParagraphStyles(context)).not.toContain("heading2")
-		expect(offeredParagraphStyles(context)).toContain("heading3")
+		expect(styleLocked(context, "Heading1")).toBe(true)
+		expect(styleLocked(context, null)).toBe(false)
 	})
 })
 

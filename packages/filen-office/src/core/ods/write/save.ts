@@ -14,7 +14,10 @@ import { ContentRefused, ContentWriter } from "./content"
 import { StreamError } from "./stream"
 import { OdsStyleWriter, StyleRefused, StyleUnplanned } from "./styles"
 import { ChartRefused, writeOdsCharts } from "../charts/write"
+import { DrawingRefused, writeOdsDrawings } from "../drawings/write"
 import { currentSection, LinksRefused, sectionText, sheetFeatures, type SheetFeatures } from "./features"
+import { conditionsPlan } from "./conditions"
+import { withCommonStyles } from "./commonStyles"
 import { ValidationRefused } from "./validations"
 import { FilterRefused, filterRange } from "./filters"
 import type { NewTable } from "./table"
@@ -119,22 +122,38 @@ async function settingsChange(document: XlsxDocument, source: OdsSource): Promis
 	return written === null ? null : { bytes: written, fresh: entry === undefined }
 }
 
-// META-INF/manifest.xml as the save writes it (ODF 1.3 Part 2 §4.3): settings.xml listed when one is added, the
-// dropped preview's entry gone. Null when it stays as it is; undefined when it cannot list settings.xml.
-async function manifestChange(source: OdsSource, settings: boolean, thumbnail: boolean): Promise<PartChange | null | undefined> {
+// META-INF/manifest.xml as the save writes it (ODF 1.3 Part 2 §4.3): the files added listed (settings.xml, pictures,
+// chart objects), the dropped preview's entry gone. Null when it stays as it is; undefined when it cannot list them.
+async function manifestChange(
+	source: OdsSource,
+	listing: readonly { readonly path: string; readonly mediaType: string }[],
+	thumbnail: boolean
+): Promise<PartChange | null | undefined> {
 	const entry = source.odf.archive.get(MANIFEST)
 
-	if (entry === undefined) return settings ? undefined : null
+	if (entry === undefined) return listing.length > 0 ? undefined : null
 
 	const read = await source.odf.archive.read(entry)
 	const without = thumbnail ? withoutManifestEntries(read, [THUMBNAIL]) : read
-	const bytes = settings ? withManifestEntries(without, [{ path: SETTINGS, mediaType: "text/xml" }]) : without
+	const bytes = listing.length > 0 ? withManifestEntries(without, listing) : without
 
 	if (bytes === undefined) return undefined
 
 	return bytes === read ? null : { name: MANIFEST, bytes }
 }
 
+// styles.xml with the conditional formats' new styles among its common styles; undefined where it cannot hold them.
+async function commonStylesChange(source: OdsSource, styles: string): Promise<PartChange | undefined> {
+	const entry = source.odf.archive.get(STYLES)
+
+	if (entry === undefined) return undefined
+
+	const bytes = withCommonStyles(await source.odf.archive.read(entry), styles)
+
+	return bytes === null ? undefined : { name: STYLES, bytes }
+}
+
+const STYLES = "styles.xml"
 const MANIFEST = "META-INF/manifest.xml"
 // ODF 1.3 Part 2 §3.8: the preview shows the document as it opens; a save that rewrites it cannot redraw it, so drops it.
 const THUMBNAIL = "Thumbnails/thumbnail.png"
@@ -239,6 +258,7 @@ function refusalOf(error: unknown): OdsSaveResult {
 	if (error instanceof CellRefused) return { ok: false, reason: "unsupported", message: error.message }
 	if (error instanceof ContentRefused) return { ok: false, reason: "unsupported", message: error.message }
 	if (error instanceof ChartRefused) return { ok: false, reason: "unsupported", message: error.message }
+	if (error instanceof DrawingRefused) return { ok: false, reason: "unsupported", message: error.message }
 	if (error instanceof NameRefused) return { ok: false, reason: "unsupported", message: error.message }
 	if (error instanceof ValidationRefused) return { ok: false, reason: "unsupported", message: error.message }
 	if (error instanceof FilterRefused) return { ok: false, reason: "unsupported", message: error.message }
@@ -298,7 +318,23 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 
 		if (options.untouched === true) return { ok: true, bytes: await zip(source, [], clock), changedParts: [] }
 
+		// Conditional formats the model holds otherwise than the source's moved: written anew, new looks as common styles.
+		const conditions = conditionsPlan(
+			document,
+			source,
+			source.tables.every(table => table.conditionalFormats.length === 0) ? null : shifterOf(document.workbook, source.tables),
+			options.newTables !== undefined
+		)
+
+		if (conditions === null) return { ok: false, reason: "unsupported", message: "A conditional format cannot be written" }
+
+		const stylesPart = conditions.styles === "" ? null : await commonStylesChange(source, conditions.styles)
+
+		if (stylesPart === undefined)
+			return { ok: false, reason: "unsupported", message: "styles.xml cannot hold the conditional formats' styles" }
+
 		const charts = await writeOdsCharts(document, source)
+		const drawings = await writeOdsDrawings(document, source)
 		const filters = filterPlan(document, source)
 		const names = namesPlan(document.workbook.definedNames, source.definedNames, scopeSheetName(document))
 		const features = new Map<number, SheetFeatures>()
@@ -313,7 +349,16 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 
 			if (clock?.due === true) await clock.pause()
 
-			features.set(entry.id, await sheetFeatures(document.workbook, source, model, entry.name, own, taken, clock))
+			const found = await sheetFeatures(document.workbook, source, model, entry.name, own, taken, clock)
+			const shapes = own === null ? undefined : drawings.cells.get(own.index)
+
+			// Cells whose shapes changed are written again, holding them as they are now.
+			features.set(
+				entry.id,
+				shapes === undefined
+					? found
+					: { ...found, shapes, rows: new Set([...found.rows, ...[...shapes.keys()].map(key => Number(key.split(",")[0]))]) }
+			)
 		}
 
 		// The styles planned for the rows whose tags change; where that plan misses one, planned for every row that
@@ -333,28 +378,33 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 					source,
 					document,
 					styles,
-					shapes: charts.shapes,
+					shapes: drawings.shapes,
+					freshShapes: drawings.fresh,
+					freshFrames: drawings.freshCells,
 					features,
 					filters,
 					names,
 					clock,
 					broadStyles: broad,
+					conditions: conditions.sheets,
 					nullDate: document.workbook.date1904 ? NULL_DATE_1904 : NULL_DATE_1899,
 					...(options.newTables !== undefined && { newTables: options.newTables })
 				})
 				const content = new ContentBytes(writer, source, clock)
-				const others: PartChange[] = [...charts.replace]
+				const others: PartChange[] = [...charts.replace, ...(stylesPart === null ? [] : [stylesPart])]
 				const settings = await settingsChange(document, source)
-				const added: PartChange[] = []
+				const added: PartChange[] = [...drawings.add]
 				const fresh = settings?.fresh === true
 
 				if (settings !== null) (fresh ? added : others).push({ name: SETTINGS, bytes: settings.bytes })
 
 				// Apart from `others`: the rows' proof (spanGate) does not read the package's manifest or preview.
 				const thumbnail = source.odf.archive.get(THUMBNAIL) !== undefined ? [THUMBNAIL] : []
-				const manifest = fresh || thumbnail.length > 0 ? await manifestChange(source, fresh, thumbnail.length > 0) : null
+				const listing = [...(fresh ? [{ path: SETTINGS, mediaType: "text/xml" }] : []), ...drawings.manifest]
+				const manifest =
+					listing.length > 0 || thumbnail.length > 0 ? await manifestChange(source, listing, thumbnail.length > 0) : null
 
-				if (manifest === undefined) return { ok: false, reason: "unsupported", message: "The manifest cannot list settings.xml" }
+				if (manifest === undefined) return { ok: false, reason: "unsupported", message: "The manifest cannot list the files added" }
 
 				const listed = manifest === null ? [] : [manifest]
 				let bytes = await zip(source, [{ name: CONTENT, bytes: content }, ...others, ...listed], clock, added, thumbnail)
@@ -385,7 +435,14 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 					(await proveSpan(document, source, writer.tableWriters, bytes, options.inflate, clock))
 
 				if (!span || odsProof.whole) {
-					const proof = await verifyOds(document, bytesSource(bytes), options.inflate, clock)
+					const proof = await verifyOds(
+						document,
+						bytesSource(bytes),
+						options.inflate,
+						clock,
+						drawings.ends,
+						new Set(conditions.sheets.keys())
+					)
 
 					if (!proof.ok)
 						return {

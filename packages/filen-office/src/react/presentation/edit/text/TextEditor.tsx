@@ -24,6 +24,8 @@ import {
 import { PresentationError, type PresentationRefusal, type RunProps, type ShapeRef } from "../../../../core/presentation/model"
 import type { SlideRender, TextPage } from "../../../../core/presentation/output"
 import type { TextMeasurer } from "../../../../core/text/index"
+import type { SpellingChecker } from "../../../../core/spelling/checker"
+import { TextSpelling, type TextSpellingOptions, type TextSpellingScope } from "../../../../core/presentation/text/spelling"
 import { canMeasureOffscreen, canvasMeasurer, offscreenMeasurer, type CanvasContextLike } from "../../../../dom/canvasMeasurer"
 import type { PresentationSessionApi } from "../../../../dom/presentation/protocol"
 import { paintPage, patchPage } from "../../../docx/paint/page"
@@ -35,6 +37,7 @@ import { pendingInsertion, TextEcho } from "./echo"
 import { defaultTextBindings, formatKey, textKeyCommand, type TextKeyBindings, type TextKeyCommand } from "./keys"
 import { measureCacheFor } from "./layoutMap"
 import { cellNavigation, placeholderNavigation, type CellMove, type TextNavigation } from "./navigate"
+import { spellingPaths } from "./spelling"
 
 // The body being edited on the slide: the worker's TextPage painted under the shape's text matrix, the caret and the
 // selection drawn over it from the transferred layout, and an invisible ProseMirror view that holds focus and takes
@@ -46,6 +49,16 @@ import { cellNavigation, placeholderNavigation, type CellMove, type TextNavigati
 export interface TextEditorLabels {
 	// The editing area's accessible name.
 	readonly editor: string
+}
+
+// The app's spellchecker and the user's proofing options: the body's misspelled and repeated words are marked, and
+// the host's context menu finds them with textSpellingMenu. Without it nothing is checked. The host keeps the checker
+// open (SpellingChecker.open) and one scope for as long as the deck is: a body opens and closes on every edit.
+export interface PresentationTextSpelling {
+	readonly checker: SpellingChecker
+	readonly options?: Omit<TextSpellingOptions, "timers" | "delayMs" | "scope">
+	// The deck's ignored words, shared by its bodies.
+	readonly scope?: TextSpellingScope
 }
 
 export interface PresentationTextEditorProps {
@@ -72,7 +85,10 @@ export interface PresentationTextEditorProps {
 	readonly measurer?: TextMeasurer
 	// The rebindable keys as the app's keymap resolves them (PowerPoint's for the platform by default).
 	readonly bindings?: TextKeyBindings
+	readonly spelling?: PresentationTextSpelling
 }
+
+const SVG = "http://www.w3.org/2000/svg"
 
 let mainMeasurer: TextMeasurer | undefined
 
@@ -161,7 +177,8 @@ export function PresentationTextEditor({
 	onRefused,
 	apple: appleProp,
 	measurer: measurerProp,
-	bindings: bindingsProp
+	bindings: bindingsProp,
+	spelling: spellingProp
 }: PresentationTextEditorProps) {
 	const apple = appleProp ?? applePlatform()
 	const bindings = bindingsProp ?? defaultTextBindings(apple)
@@ -169,6 +186,9 @@ export function PresentationTextEditor({
 	const boxRef = useRef<HTMLDivElement | null>(null)
 	const pageRef = useRef<HTMLDivElement | null>(null)
 	const marksRef = useRef<HTMLDivElement | null>(null)
+	const spellingRef = useRef<HTMLDivElement | null>(null)
+	// Draws the spelling marks again when the layout or the scale changed (set while the body is checked).
+	const drawSpelling = useRef<(() => void) | undefined>(undefined)
 	const sinkRef = useRef<HTMLDivElement | null>(null)
 	const [controller, setController] = useState<TextEditController | undefined>(undefined)
 	// Draws the body again (a new scale moves the box, the caret and the sink with it).
@@ -694,6 +714,7 @@ export function PresentationTextEditor({
 			}
 
 			scheduleAlign()
+			drawSpelling.current?.()
 		}
 
 		// Pointer: positions come from the painted layout, never from the sink's own text. The mouse selects through its
@@ -784,6 +805,23 @@ export function PresentationTextEditor({
 			dragging = false
 		}
 
+		// A context menu over the body: where it was asked for, for the host's menu (a marked word's suggestions). A
+		// press outside the selection moves the caret there first, as PowerPoint does.
+		const onContextMenu = (event: MouseEvent): void => {
+			const point = pagePoint(event)
+
+			controller.menuAt = undefined
+
+			if (point === undefined || controller.mapDoc !== controller.state.doc) return
+
+			const pos = controller.map.posAt(point.x, point.y)
+			const selection = controller.state.selection
+
+			if (pos < selection.from || pos > selection.to) controller.setSelection(pos)
+
+			controller.menuAt = { event, pos, readOnly: latest.current.readOnly }
+		}
+
 		const onPointerDown = (event: PointerEvent): void => {
 			if (!event.isPrimary) return
 
@@ -816,6 +854,7 @@ export function PresentationTextEditor({
 		}
 
 		box.addEventListener("mousedown", onMouseDown)
+		box.addEventListener("contextmenu", onContextMenu)
 		document.addEventListener("mousemove", onMouseMove)
 		document.addEventListener("mouseup", onMouseUp)
 		box.addEventListener("pointerdown", onPointerDown)
@@ -887,6 +926,8 @@ export function PresentationTextEditor({
 
 			blink?.cancel()
 			box.removeEventListener("mousedown", onMouseDown)
+			box.removeEventListener("contextmenu", onContextMenu)
+			controller.menuAt = undefined
 			document.removeEventListener("mousemove", onMouseMove)
 			document.removeEventListener("mouseup", onMouseUp)
 			box.removeEventListener("pointerdown", onPointerDown)
@@ -897,6 +938,90 @@ export function PresentationTextEditor({
 			sink.replaceChildren()
 		}
 	}, [controller, apple, labels.editor])
+
+	// The body's spelling: checked as it changes, its marks drawn over the painted text once the layout shows the
+	// document they are positions of (marks drawn for an older one stay until then).
+	const checker = spellingProp?.checker
+	const spellingOptions = spellingProp?.options
+	const defaultLanguage = spellingOptions?.defaultLanguage
+	const ignoreUppercase = spellingOptions?.ignoreUppercase
+	const ignoreWordsWithNumbers = spellingOptions?.ignoreWordsWithNumbers
+	const ignoreAddresses = spellingOptions?.ignoreAddresses
+	const flagRepeated = spellingOptions?.flagRepeated
+	const spellingScope = spellingProp?.scope
+
+	useEffect(() => {
+		const layer = spellingRef.current
+
+		if (controller === undefined || checker === undefined || layer === null) return
+
+		const spelling = new TextSpelling(checker, {
+			...(defaultLanguage === undefined ? {} : { defaultLanguage }),
+			...(ignoreUppercase === undefined ? {} : { ignoreUppercase }),
+			...(ignoreWordsWithNumbers === undefined ? {} : { ignoreWordsWithNumbers }),
+			...(ignoreAddresses === undefined ? {} : { ignoreAddresses }),
+			...(flagRepeated === undefined ? {} : { flagRepeated }),
+			...(spellingScope === undefined ? {} : { scope: spellingScope })
+		})
+		const document = layer.ownerDocument
+		const svg = document.createElementNS(SVG, "svg")
+		const misspelt = document.createElementNS(SVG, "path")
+		const repeated = document.createElementNS(SVG, "path")
+		let drawn: { marks: unknown; doc: unknown; map: unknown; unit: number } = {
+			marks: undefined,
+			doc: undefined,
+			map: undefined,
+			unit: 0
+		}
+
+		svg.setAttribute("style", "position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none")
+		svg.setAttribute("aria-hidden", "true")
+		misspelt.setAttribute("style", "fill:none;stroke:var(--fo-spelling,#dc2626);stroke-width:1px;vector-effect:non-scaling-stroke")
+		repeated.setAttribute("style", "fill:none;stroke:var(--fo-repeated,#d97706);stroke-width:1px;vector-effect:non-scaling-stroke")
+		svg.append(misspelt, repeated)
+		layer.replaceChildren(svg)
+
+		const draw = (): void => {
+			const marks = spelling.marks()
+
+			if (spelling.doc !== controller.mapDoc) return
+
+			const [a = 1, b = 0, c = 0, d = 1] = controller.matrix
+			const zoom = Math.sqrt(Math.abs(a * d - b * c)) * latest.current.scale
+			const unit = zoom > 0 ? 1 / zoom : 1
+
+			if (drawn.marks === marks && drawn.doc === spelling.doc && drawn.map === controller.map && drawn.unit === unit) return
+
+			drawn = { marks, doc: spelling.doc, map: controller.map, unit }
+
+			const paths = spellingPaths(marks, (from, to) => controller.map.selection(from, to), unit)
+
+			misspelt.setAttribute("d", paths.spelling)
+			repeated.setAttribute("d", paths.repeated)
+		}
+		const sync = (): void => {
+			const state = controller.state
+
+			spelling.update(state.doc, controller.defaults, state.selection.empty ? state.selection.head : -1)
+		}
+		const unsubscribe = controller.subscribe(sync)
+		const unlisten = spelling.subscribe(draw)
+
+		controller.spelling = spelling
+		drawSpelling.current = draw
+		sync()
+
+		return () => {
+			unsubscribe()
+			unlisten()
+			spelling.dispose()
+
+			if (controller.spelling === spelling) controller.spelling = undefined
+			if (drawSpelling.current === draw) drawSpelling.current = undefined
+
+			layer.replaceChildren()
+		}
+	}, [controller, checker, defaultLanguage, ignoreUppercase, ignoreWordsWithNumbers, ignoreAddresses, flagRepeated, spellingScope])
 
 	useLayoutEffect(() => {
 		redraw.current?.()
@@ -926,6 +1051,10 @@ export function PresentationTextEditor({
 			>
 				<div
 					ref={pageRef}
+					style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
+				/>
+				<div
+					ref={spellingRef}
 					style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
 				/>
 				<div

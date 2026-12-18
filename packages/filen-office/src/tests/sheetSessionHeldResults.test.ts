@@ -88,7 +88,7 @@ describe("sheet session: a function the engine lacks, under an error trap", () =
 	it.each([
 		["IFERROR(_xlfn.FORECAST.ETS.SEASONALITY(A1:A2,B1:B2),A1)", "5", false],
 		["IF(ISERROR(LEFTB(A1)),A1,LEFTB(A1))", "1x", true],
-		["IFERROR(GETPIVOTDATA(A1,A2),A1)", "10", false]
+		["IFERROR(FINDB(A1,A2),A1)", "10", false]
 	] as const)(
 		"%s keeps its stored result, never the trap's, and asks Excel to recalculate once a precedent changes",
 		async (formula, cached, isString) => {
@@ -220,7 +220,7 @@ describe("sheet session: a function the engine lacks, under an error trap", () =
 
 	it("holds a formula that reads a defined name the engine lacks", async () => {
 		const { session, info } = await openFixture({
-			workbookTail: '<definedNames><definedName name="avg">GETPIVOTDATA(One!$A$1,One!$A$2)</definedName></definedNames>',
+			workbookTail: '<definedNames><definedName name="avg">FINDB(One!$A$1,One!$A$2)</definedName></definedNames>',
 			sheets: [
 				{
 					name: "One",
@@ -307,7 +307,7 @@ describe("sheet session: results held from the file", () => {
 			sheets: [
 				{
 					name: "One",
-					body: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="C1"><f>GETPIVOTDATA(A1,A3)</f><v>10</v></c></row><row r="2"><c r="A2"><v>9</v></c></row></sheetData>'
+					body: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="C1"><f>FINDB(A1,A3)</f><v>10</v></c></row><row r="2"><c r="A2"><v>9</v></c></row></sheetData>'
 				}
 			]
 		})
@@ -348,7 +348,7 @@ describe("sheet session: results held from the file", () => {
 		const rows = Array.from(
 			{ length: 50 },
 			(_, index) =>
-				`<row r="${index + 2}"><c r="A${index + 2}"><v>${index}</v></c><c r="B${index + 2}"><f>SUM(Rates[Amount])</f><v>1225</v></c></row>`
+				`<row r="${index + 2}"><c r="A${index + 2}"><v>${index}</v></c><c r="B${index + 2}"><f>_xlfn.FORECAST.ETS.SEASONALITY(Rates[Amount],Rates[Amount])</f><v>1225</v></c></row>`
 		).join("")
 		const fixture = {
 			sheets: [

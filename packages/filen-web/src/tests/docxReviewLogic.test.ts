@@ -136,6 +136,23 @@ describe("formatting changes in Word's words", () => {
 			)
 		).toBe("Font: Bold, Italic")
 		expect(formatDescription([{ kind: "indent", side: "left", twips: 567 }], t, "cm", "en-GB")).toBe("Indent: Left: 1 cm")
+		expect(
+			formatDescription(
+				[
+					{
+						kind: "tabs",
+						stops: [
+							{ position: 1440, alignment: "clear" },
+							{ position: 2880, alignment: "decimal" }
+						]
+					}
+				],
+				t,
+				"in",
+				"en-US"
+			)
+		).toBe('Tab stops: Not at 1" + 2", Decimal')
+		expect(formatDescription([{ kind: "tabs", stops: [] }], t, "in", "en-US")).toBe("Tab stops: as the style")
 		expect(formatDescription([{ kind: "color", color: { kind: "rgb", rgb: "FF0000" } }], t, "cm", "en-GB")).toBe("Font color: Red")
 		expect(
 			formatDescription(

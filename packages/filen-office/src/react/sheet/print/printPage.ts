@@ -23,6 +23,7 @@ import type { SheetPrintRows } from "../../../core/sheet/print/xlsx"
 import { createGridAxis, shownIndex, shownIndices, type GridAxis } from "../axis"
 import { decoratePane, decoratorInset, paintScene, type SheetCellDecorator } from "../layers"
 import type { SheetGridModel } from "../model"
+import { NO_OUTLINE } from "../outline"
 import { CF_BAR_DECORATOR, CF_ICON_DECORATOR } from "../overlays/cf"
 import { BorderPainter } from "../paint/borders"
 import { rgb, type GridCanvas } from "../paint/canvas"
@@ -178,6 +179,8 @@ function axisView(axis: GridAxis, header: number, titles: SheetPrintSpan | null,
 	return {
 		axis,
 		header,
+		outline: NO_OUTLINE,
+		gutter: 0,
 		frozen: frozenEnd - frozenFirst,
 		frozenFirst,
 		frozenEnd,
@@ -196,7 +199,8 @@ export function pageView(printed: PrintedSheet, page: PrintPage): GridView {
 	const rows = axisView(printed.rows, pagination.headingHeight / POINTS_PER_PX, page.titleRows, page.rows)
 	const cols = axisView(printed.cols, pagination.headingWidth / POINTS_PER_PX, page.titleCols, page.cols)
 
-	return { rows, cols, width: cols.view, height: rows.view }
+	// A printed page draws no outline bar.
+	return { rows, cols, headings: rows.header > 0, outlineButtons: false, width: cols.view, height: rows.view }
 }
 
 // The row numbers and column letters, in their bands, over the indices each segment shows.

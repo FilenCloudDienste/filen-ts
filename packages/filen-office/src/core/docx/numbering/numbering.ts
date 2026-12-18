@@ -61,9 +61,13 @@ export interface NumberingInstance {
 // w:numPicBullet: the picture lives in a w:pict (VML) or w:drawing child of `node`.
 export interface PictureBullet {
 	readonly id: number
+	// numbering.xml, holding `node`.
+	readonly document: XmlDocument
 	readonly node: number
 	// r:id / r:embed of the image, when it could be found.
 	readonly relationshipId: string | undefined
+	// Width over height of the picture's box (v:shape style, wp:extent); 1 when it gives none.
+	readonly aspect: number
 }
 
 // The definition a (numId, ilvl) pair uses, after numStyleLink indirection and overrides.
@@ -322,6 +326,37 @@ function readInstance(r: PropsReader, store: PropsStore, node: number, numId: nu
 	return { numId, abstractId, overrides, node }
 }
 
+const STYLE_LENGTH = /(?:^|;)\s*(width|height)\s*:\s*([\d.]+)\s*(pt|px|in|cm|mm|pc)?/giu
+const POINTS_PER_UNIT: Readonly<Record<string, number>> = { pt: 1, px: 0.75, in: 72, cm: 72 / 2.54, mm: 72 / 25.4, pc: 12 }
+
+// Width over height of a picture bullet's box: its v:shape's style or its wp:extent; 1 without one.
+function pictureAspect(r: PropsReader, node: number): number {
+	const document = r.document
+	const end = document.end(node)
+
+	for (let n = node + 1; n < document.count && document.start(n) < end; n++) {
+		const local = document.localName(n)
+		let width = 0
+		let height = 0
+
+		if (local === "shape") {
+			for (const match of (document.attribute(n, "style") ?? "").matchAll(STYLE_LENGTH)) {
+				const points = Number(match[2]) * (POINTS_PER_UNIT[(match[3] ?? "pt").toLowerCase()] ?? 1)
+
+				if ((match[1] ?? "").toLowerCase() === "width") width = points
+				else height = points
+			}
+		} else if (local === "extent") {
+			width = Number(document.attribute(n, "cx"))
+			height = Number(document.attribute(n, "cy"))
+		} else continue
+
+		return width > 0 && height > 0 && Number.isFinite(width / height) ? Math.min(Math.max(width / height, 0.05), 20) : 1
+	}
+
+	return 1
+}
+
 // The image relationship of a picture bullet: a:blip/@r:embed (DrawingML) or v:imagedata/@r:id (VML).
 function pictureRelationship(r: PropsReader, node: number): string | undefined {
 	const document = r.document
@@ -360,7 +395,14 @@ export function parseNumbering(document: XmlDocument, store: PropsStore, styles?
 			case "numPicBullet": {
 				const id = r.integer(child, "numPicBulletId")
 
-				if (id !== undefined) pictureBullets.set(id, { id, node: child, relationshipId: pictureRelationship(r, child) })
+				if (id !== undefined && !pictureBullets.has(id))
+					pictureBullets.set(id, {
+						id,
+						document,
+						node: child,
+						relationshipId: pictureRelationship(r, child),
+						aspect: pictureAspect(r, child)
+					})
 
 				break
 			}

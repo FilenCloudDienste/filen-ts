@@ -46,6 +46,13 @@ function drawingAt(pos: number, extra: Partial<DocxDrawingContext> = {}): DocxDr
 		rotatable: true,
 		placeable: true,
 		croppable: true,
+		fillable: false,
+		outlinable: true,
+		orderable: false,
+		fill: null,
+		line: null,
+		lineWidth: null,
+		text: null,
 		lockAspect: false,
 		pos,
 		...extra
@@ -56,13 +63,13 @@ function fakeEditor(): { editor: PagedEditor; select: ReturnType<typeof vi.fn> }
 	const listeners = new Set<(event: PagedEditorEvent) => void>()
 	let selected: DocxDrawingContext | null = null
 	const snapshot = {
-		context: { drawing: null as DocxDrawingContext | null },
+		context: { drawing: null as DocxDrawingContext | null, drawings: null as readonly number[] | null },
 		enabled: Object.fromEntries(DOCX_EDITOR_COMMANDS.map(command => [command.type, true])) as DocxEditorSnapshot["enabled"]
 	}
 
 	const select = vi.fn((hit: { pos: number }) => {
 		selected = drawingAt(hit.pos)
-		snapshot.context = { drawing: selected }
+		snapshot.context = { drawing: selected, drawings: null }
 
 		for (const listener of listeners) {
 			listener({ type: "selection" })
@@ -141,12 +148,13 @@ function snapshot(
 		canRedo: false,
 		selection: { empty: true, from: 1, to: 1, locked: null, paragraphs: 1 },
 		formats: { bold: "off", italic: "off", underline: "off", strike: "off" },
-		paragraph: { style: "normal", styleName: null, align: "start", list: "none", level: null },
+		paragraph: { style: "normal", styleName: null, styleId: null, characterStyleId: null, align: "start", list: "none", level: null },
 		values: NO_VALUES,
 		context: {
 			story: { kind: "body", index: 0 },
 			table: null,
 			drawing,
+			drawings: null,
 			control: null,
 			field,
 			link: null,
@@ -181,6 +189,35 @@ describe("DocxObjectHandles", () => {
 		expect(select).toHaveBeenCalledWith(expect.objectContaining({ pos: 5, atom: true }))
 		expect(container.querySelectorAll("[data-fo-object-frame]").length).toBe(1)
 		expect(container.querySelectorAll("[data-fo-handle]").length).toBe(8)
+	})
+
+	it("adds a drawing pressed with shift to the one selected, starting no drag", () => {
+		const { editor, select } = fakeEditor()
+		const execute = vi.fn()
+		const { rerender } = render(
+			<DocxObjectHandles
+				page={PAGE}
+				editor={editor}
+				press={press("drawing")}
+				readOnly={false}
+				execute={execute}
+			/>
+		)
+
+		rerender(
+			<DocxObjectHandles
+				page={PAGE}
+				editor={editor}
+				press={press("drawing", { shiftKey: true, clientX: 60 })}
+				readOnly={false}
+				execute={execute}
+			/>
+		)
+
+		expect(select).toHaveBeenLastCalledWith(expect.objectContaining({ pos: 5, atom: true }), true)
+		pointer("pointermove", 90, 60)
+		pointer("pointerup", 90, 60)
+		expect(execute).not.toHaveBeenCalled()
 	})
 
 	it("resizes the picture by a handle dragged, in one command", () => {
@@ -301,6 +338,7 @@ describe("DocxDrawingMenu and DocxPictureCrop", () => {
 			<DocxDrawingMenu
 				commands={slotCommands("picture")}
 				items={drawingItems(slotCommands("picture"), surface)}
+				theme={[]}
 				snapshot={snapshot(drawingAt(5))}
 				readOnly={readOnly}
 				apple={false}
@@ -335,6 +373,68 @@ describe("DocxDrawingMenu and DocxPictureCrop", () => {
 		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.rotate", by: 270 })
 	})
 
+	it("offers a shape's fill, outline, text and stacking order, and none of them for a picture", async () => {
+		const execute = vi.fn()
+		const requestInput = vi.fn()
+		const shape = drawingAt(7, {
+			kind: "textbox",
+			anchored: true,
+			wrap: "inFront",
+			croppable: false,
+			fillable: true,
+			outlinable: true,
+			orderable: true,
+			fill: "FF0000",
+			text: "Note"
+		})
+		const commands = slotCommands("picture")
+
+		expect(drawingItems(commands, "pages", drawingAt(5))).not.toContain("drawing.fill")
+		expect(drawingItems(commands, "pages", drawingAt(5))).not.toContain("drawing.text")
+		expect(drawingItems(commands, "pages", shape)).toEqual([
+			"drawing.fill",
+			"drawing.outline",
+			"drawing.text",
+			"drawing.wrap",
+			"drawing.order",
+			"drawing.rotate",
+			"drawing.crop",
+			"drawing.altText",
+			"drawing.delete"
+		])
+
+		render(
+			<DocxDrawingMenu
+				commands={commands}
+				items={drawingItems(commands, "pages", shape)}
+				theme={[]}
+				snapshot={snapshot(shape)}
+				readOnly={false}
+				apple={false}
+				execute={execute}
+				surface="pages"
+				inputRequest={null}
+				requestInput={requestInput}
+				onInputDone={vi.fn()}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Edit text…" }))
+		expect(requestInput).toHaveBeenLastCalledWith("drawing.text")
+		fireEvent.click(screen.getByRole("button", { name: "Arrange" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Bring to front" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.order", to: "front" })
+		fireEvent.click(screen.getByRole("button", { name: "Shape fill" }))
+		fireEvent.click(await screen.findByRole("button", { name: "Blue" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.fill", color: "0070C0" })
+		fireEvent.click(screen.getByRole("button", { name: "Shape outline" }))
+		fireEvent.click(await screen.findByRole("button", { name: "No outline" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.outline", color: "none" })
+		fireEvent.click(screen.getByRole("button", { name: "Shape outline" }))
+		fireEvent.click(await screen.findByRole("button", { name: "1.5 pt" }))
+		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.outline", width: 19050 })
+	})
+
 	it("leaves crop mode on Enter or Escape in the document only: never on one for the find field, a button or a dialog", () => {
 		const execute = vi.fn()
 
@@ -357,6 +457,7 @@ describe("DocxDrawingMenu and DocxPictureCrop", () => {
 				<DocxDrawingMenu
 					{...props}
 					items={drawingItems(props.commands, "pages")}
+					theme={[]}
 				/>
 			</>
 		)
