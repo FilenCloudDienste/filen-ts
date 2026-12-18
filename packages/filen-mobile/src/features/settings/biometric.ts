@@ -48,3 +48,12 @@ const PIN_FALLBACK_ERRORS: ReadonlySet<LocalAuthenticationError> = new Set<Local
 export function biometricErrorFallsBackToPin(error: LocalAuthenticationError): boolean {
 	return PIN_FALLBACK_ERRORS.has(error)
 }
+
+// The "biometrics unusable" answers iOS can give the first prompt after a cold start although Face ID works a
+// moment later (issue #187), so the launch attempt checks again before falling back to the passcode. Lockout and a
+// missing device passcode last until the user acts elsewhere, and user_fallback is the user's own choice.
+const LAUNCH_TRANSIENT_ERRORS: ReadonlySet<LocalAuthenticationError> = new Set<LocalAuthenticationError>(["not_available", "not_enrolled"])
+
+export function biometricErrorMayBeTransientAtLaunch(error: LocalAuthenticationError): boolean {
+	return LAUNCH_TRANSIENT_ERRORS.has(error)
+}

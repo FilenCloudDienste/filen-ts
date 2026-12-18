@@ -60,9 +60,21 @@ vi.mock("@/components/ui/text", () => ({ default: "Text" }))
 vi.mock("@/components/ui/pressables", () => ({ PressableOpacity: "PressableOpacity" }))
 vi.mock("@/components/ui/animated", () => ({ AnimatedView: "AnimatedView" }))
 
-import { attemptUnlock, effectiveLockout } from "@/components/biometric"
+import {
+	attemptUnlock,
+	effectiveLockout,
+	LAUNCH_RECHECK_INTERVAL_MS,
+	LAUNCH_RECHECKS,
+	supersedeUnlockAttempts
+} from "@/components/biometric"
 import useAppLockoutStore from "@/stores/useAppLockout.store"
-import { biometricErrorFallsBackToPin, biometricsAvailable, type Biometric } from "@/features/settings/biometric"
+import { AppState, Platform } from "react-native"
+import {
+	biometricErrorFallsBackToPin,
+	biometricErrorMayBeTransientAtLaunch,
+	biometricsAvailable,
+	type Biometric
+} from "@/features/settings/biometric"
 
 function lock(over: Partial<Extract<Biometric, { enabled: true }>> = {}): Biometric {
 	return {
@@ -86,15 +98,18 @@ function passcodeEntered(value: string): void {
 }
 
 beforeEach(() => {
+	vi.useRealTimers()
 	vi.clearAllMocks()
 	vi.restoreAllMocks()
+	AppState.currentState = "active"
+	Platform.OS = "ios"
 	useAppLockoutStore.getState().clearLockout()
 	mocks.stored = null
 	mocks.secureStoreSet.mockReset().mockImplementation(async (_key: string, value: unknown) => {
 		mocks.stored = value
 	})
-	mocks.hasHardwareAsync.mockResolvedValue(true)
-	mocks.isEnrolledAsync.mockResolvedValue(true)
+	mocks.hasHardwareAsync.mockReset().mockResolvedValue(true)
+	mocks.isEnrolledAsync.mockReset().mockResolvedValue(true)
 	// mockReset, not just clearAllMocks: a queued once-value a failed test left unconsumed must not leak on.
 	mocks.authenticateAsync.mockReset().mockResolvedValue({ success: true })
 	mocks.promptInput.mockReset().mockResolvedValue({ cancelled: true })
@@ -121,6 +136,19 @@ describe("biometricErrorFallsBackToPin", () => {
 		"leaves %s to the user (no passcode prompt pushed on them)",
 		error => {
 			expect(biometricErrorFallsBackToPin(error)).toBe(false)
+		}
+	)
+})
+
+describe("biometricErrorMayBeTransientAtLaunch", () => {
+	it.each(["not_available", "not_enrolled"] as const)("re-checks %s on the launch prompt", error => {
+		expect(biometricErrorMayBeTransientAtLaunch(error)).toBe(true)
+	})
+
+	it.each(["passcode_not_set", "lockout", "user_fallback", "user_cancel", "system_cancel", "unknown"] as const)(
+		"does not re-check %s",
+		error => {
+			expect(biometricErrorMayBeTransientAtLaunch(error)).toBe(false)
 		}
 	)
 })
@@ -602,6 +630,391 @@ describe("attemptUnlock while another attempt is open", () => {
 
 		await attemptUnlock(false, onUnlocked)
 
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+})
+
+describe("attemptUnlock on the launch prompt (issue #187)", () => {
+	const ALL_RECHECKS_MS = LAUNCH_RECHECK_INTERVAL_MS * LAUNCH_RECHECKS
+
+	async function flush(): Promise<void> {
+		await vi.advanceTimersByTimeAsync(0)
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers()
+	})
+
+	it("asks for Face ID once the capability check that ruled it out at launch stops doing so", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		mocks.isEnrolledAsync.mockResolvedValueOnce(false)
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await flush()
+
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(LAUNCH_RECHECK_INTERVAL_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+
+		const logger = (await import("@/lib/logger")).default
+
+		expect(logger.warn).toHaveBeenCalledWith(
+			"biometric",
+			expect.stringContaining("launch prompt"),
+			expect.objectContaining({
+				firstError: "not_available",
+				capability: { hasHardware: false, isEnrolled: false },
+				recheck: 1,
+				result: "success"
+			})
+		)
+	})
+
+	it("asks for Face ID again when the prompt itself answered not_available at launch", async () => {
+		mocks.stored = lock()
+		mocks.authenticateAsync.mockResolvedValueOnce({ success: false, error: "not_available" })
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await vi.advanceTimersByTimeAsync(LAUNCH_RECHECK_INTERVAL_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledTimes(2)
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it("still asks for the passcode on a device without biometrics, once the re-checks agree", async () => {
+		withoutBiometrics()
+		mocks.stored = lock()
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS - 1)
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(1)
+		await attempt
+
+		expect(mocks.hasHardwareAsync).toHaveBeenCalledTimes(LAUNCH_RECHECKS + 1)
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+
+		const logger = (await import("@/lib/logger")).default
+
+		expect(logger.warn).not.toHaveBeenCalled()
+	})
+
+	it("asks for the passcode at once outside the launch prompt", async () => {
+		withoutBiometrics()
+		mocks.stored = lock()
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked)
+
+		expect(mocks.hasHardwareAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it.each(["lockout", "passcode_not_set", "user_fallback"])(
+		"asks for the passcode at once when the launch prompt ends with %s",
+		async error => {
+			mocks.stored = lock()
+			mocks.authenticateAsync.mockResolvedValueOnce({ success: false, error })
+			passcodeEntered("1234")
+			const onUnlocked = vi.fn()
+
+			await attemptUnlock(true, onUnlocked, { launch: true })
+
+			expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+			expect(mocks.promptInput).toHaveBeenCalledOnce()
+			expect(onUnlocked).toHaveBeenCalledOnce()
+		}
+	)
+
+	it("re-checks nothing for a passcode-only lock", async () => {
+		withoutBiometrics()
+		mocks.stored = lock({ pinOnly: true })
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked, { launch: true })
+
+		expect(mocks.hasHardwareAsync).not.toHaveBeenCalled()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it("gives way to the Use passcode button pressed while it waits: one passcode dialog, no more checks", async () => {
+		withoutBiometrics()
+		mocks.stored = lock()
+		const launch = attemptUnlock(true, vi.fn(), { launch: true })
+
+		await flush()
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(false, onUnlocked)
+
+		expect(onUnlocked).toHaveBeenCalledOnce()
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await launch
+
+		expect(mocks.hasHardwareAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+	})
+
+	it("gives way to a newer attempt (foreground return) started while it waits", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		const launch = attemptUnlock(true, vi.fn(), { launch: true })
+
+		await flush()
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked)
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await launch
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it("gives way to a newer attempt that starts while the last re-check runs, without a second passcode dialog", async () => {
+		withoutBiometrics()
+		mocks.stored = lock()
+		let releaseCheck: (value: boolean) => void = () => {}
+		let checks = 0
+
+		mocks.hasHardwareAsync.mockImplementation(async () => {
+			checks++
+
+			if (checks <= LAUNCH_RECHECKS) {
+				return false
+			}
+
+			return await new Promise<boolean>(resolve => {
+				releaseCheck = resolve
+			})
+		})
+
+		const launch = attemptUnlock(true, vi.fn(), { launch: true })
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+
+		expect(checks).toBe(LAUNCH_RECHECKS + 1)
+
+		// The last re-check still waits on the capability check; the user presses Use passcode and cancels.
+		await attemptUnlock(false, vi.fn())
+
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+
+		releaseCheck(false)
+		await launch
+
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+	})
+
+	it("stops when the app leaves the foreground while it waits, and prompts for nothing", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		const onUnlocked = vi.fn()
+		const launch = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await flush()
+		AppState.currentState = "background"
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await launch
+
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+	})
+
+	it("keeps the wait short enough not to read as a hang on a device without biometrics", () => {
+		expect(ALL_RECHECKS_MS).toBeLessThanOrEqual(2_000)
+	})
+
+	it("asks for the passcode after the re-checks when the prompt keeps answering not_available, logging nothing", async () => {
+		mocks.stored = lock()
+		mocks.authenticateAsync.mockResolvedValue({ success: false, error: "not_available" })
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledTimes(LAUNCH_RECHECKS + 1)
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+
+		const logger = (await import("@/lib/logger")).default
+
+		expect(logger.warn).not.toHaveBeenCalled()
+	})
+
+	it("stays locked when a re-check shows Face ID and the user cancels it", async () => {
+		mocks.stored = lock()
+		mocks.authenticateAsync
+			.mockResolvedValueOnce({ success: false, error: "not_available" })
+			.mockResolvedValueOnce({ success: false, error: "user_cancel" })
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledTimes(2)
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+	})
+
+	it("refuses a re-check success when a lockout started while it waited", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await flush()
+		useAppLockoutStore.getState().setLockout({ lockedUntil: Date.now() + 60_000, lockedMultiplier: 2 })
+		await vi.advanceTimersByTimeAsync(LAUNCH_RECHECK_INTERVAL_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+		expect(onUnlocked).not.toHaveBeenCalled()
+		expect(mocks.alertsError).toHaveBeenCalledWith("app_locked")
+	})
+
+	it("skips a check, not the attempt, while the app is only inactive (Control Center, a banner)", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await flush()
+		AppState.currentState = "inactive"
+		await vi.advanceTimersByTimeAsync(LAUNCH_RECHECK_INTERVAL_MS)
+
+		expect(mocks.hasHardwareAsync).toHaveBeenCalledOnce()
+
+		AppState.currentState = "active"
+		await vi.advanceTimersByTimeAsync(LAUNCH_RECHECK_INTERVAL_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+		expect(onUnlocked).toHaveBeenCalledOnce()
+	})
+
+	it("gives way to a lock screen re-key that has not started its own attempt yet", async () => {
+		mocks.stored = lock()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		const onUnlocked = vi.fn()
+		const attempt = attemptUnlock(true, onUnlocked, { launch: true })
+
+		await flush()
+		supersedeUnlockAttempts()
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await attempt
+
+		expect(mocks.authenticateAsync).not.toHaveBeenCalled()
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+		expect(onUnlocked).not.toHaveBeenCalled()
+	})
+
+	it("shows no Face ID over a passcode dialog an older attempt opened while it waited", async () => {
+		mocks.stored = lock()
+		let answerOlder: (result: { success: false; error: string }) => void = () => {}
+
+		mocks.authenticateAsync.mockImplementationOnce(
+			async () =>
+				await new Promise(resolve => {
+					answerOlder = resolve
+				})
+		)
+		const older = attemptUnlock(true, vi.fn())
+
+		await flush()
+		mocks.hasHardwareAsync.mockResolvedValueOnce(false)
+		let closeDialog: (result: { cancelled: true }) => void = () => {}
+
+		mocks.promptInput.mockImplementationOnce(
+			async () =>
+				await new Promise(resolve => {
+					closeDialog = resolve
+				})
+		)
+		const launch = attemptUnlock(true, vi.fn(), { launch: true })
+
+		await flush()
+		answerOlder({ success: false, error: "user_fallback" })
+		await flush()
+
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		await launch
+
+		expect(mocks.authenticateAsync).toHaveBeenCalledOnce()
+
+		closeDialog({ cancelled: true })
+		await older
+	})
+
+	it("opens no passcode dialog when the app went to the background during the last re-check", async () => {
+		withoutBiometrics()
+		mocks.stored = lock()
+		let releaseCheck: (value: boolean) => void = () => {}
+		let checks = 0
+
+		mocks.hasHardwareAsync.mockImplementation(async () => {
+			checks++
+
+			if (checks <= LAUNCH_RECHECKS) {
+				return false
+			}
+
+			return await new Promise<boolean>(resolve => {
+				releaseCheck = resolve
+			})
+		})
+
+		const launch = attemptUnlock(true, vi.fn(), { launch: true })
+
+		await vi.advanceTimersByTimeAsync(ALL_RECHECKS_MS)
+		AppState.currentState = "background"
+		releaseCheck(false)
+		await launch
+
+		expect(mocks.promptInput).not.toHaveBeenCalled()
+	})
+
+	it("asks for the passcode at once on Android, where no launch re-check is done", async () => {
+		Platform.OS = "android"
+		withoutBiometrics()
+		mocks.stored = lock()
+		passcodeEntered("1234")
+		const onUnlocked = vi.fn()
+
+		await attemptUnlock(true, onUnlocked, { launch: true })
+
+		expect(mocks.hasHardwareAsync).toHaveBeenCalledOnce()
+		expect(mocks.promptInput).toHaveBeenCalledOnce()
 		expect(onUnlocked).toHaveBeenCalledOnce()
 	})
 })

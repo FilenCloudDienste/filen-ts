@@ -7,6 +7,7 @@ import {
 	type Biometric as TBiometric,
 	BIOMETRIC_SECURE_STORE_KEY,
 	biometricErrorFallsBackToPin,
+	biometricErrorMayBeTransientAtLaunch,
 	useBiometric
 } from "@/features/settings/biometric"
 import useEffectOnce from "@/hooks/useEffectOnce"
@@ -327,7 +328,13 @@ function nextLockState(prev: { lockedMultiplier: number }): { lockedUntil: numbe
 	}
 }
 
-async function promptBiometric(): Promise<LocalAuthentication.LocalAuthenticationResult> {
+type BiometricPromptOutcome = {
+	result: LocalAuthentication.LocalAuthenticationResult
+	// The capability check's answer when it ruled biometrics out without showing a prompt, else null.
+	capability: { hasHardware: boolean; isEnrolled: boolean } | null
+}
+
+async function promptBiometric(): Promise<BiometricPromptOutcome> {
 	const { hasHardware, isEnrolled } = await fetchData()
 
 	if (!hasHardware || !isEnrolled) {
@@ -335,14 +342,17 @@ async function promptBiometric(): Promise<LocalAuthentication.LocalAuthenticatio
 		logger.info("biometric", "Biometric hardware not available or not enrolled", { hasHardware, isEnrolled })
 
 		return {
-			success: false,
-			error: "not_available"
+			result: {
+				success: false,
+				error: "not_available"
+			},
+			capability: { hasHardware, isEnrolled }
 		}
 	}
 
 	// Wrap the system prompt so the privacy cover (shown while the app is inactive) doesn't appear over
 	// the Face ID / Touch ID sheet — the prompt resigns the app active without truly leaving it.
-	return await withSystemPresentation(() =>
+	const result = await withSystemPresentation(() =>
 		LocalAuthentication.authenticateAsync({
 			cancelLabel: i18n.t("cancel"),
 			promptMessage: i18n.t("authenticate"),
@@ -352,6 +362,11 @@ async function promptBiometric(): Promise<LocalAuthentication.LocalAuthenticatio
 			fallbackLabel: i18n.t("use_pin")
 		})
 	)
+
+	return {
+		result,
+		capability: null
+	}
 }
 
 async function promptPin(biometric: EnabledBiometric): Promise<PinResult> {
@@ -449,10 +464,37 @@ function lockedOut(biometric: EnabledBiometric): boolean {
 // after the foreground return, and that return must still get its own biometric prompt.
 let pinPromptOpen = false
 
+// Bumped by every attempt, so a launch re-check that another attempt overtook while it waited ("Use passcode", a
+// foreground return) gives up instead of prompting on top of it.
+let attemptGeneration = 0
+
+// For the lock screen's re-keys: the new lock screen mounts, and starts its own attempt, only after a render, and a
+// waiting launch re-check must not prompt in that gap.
+export function supersedeUnlockAttempts(): void {
+	attemptGeneration++
+}
+
+// On iOS the first prompt after a cold start can be told biometrics are unusable although Face ID works a moment
+// later (issue #187). The launch attempt re-checks a few times before it falls back to the passcode; only the
+// answers that can be that transient are re-checked. Android shows no such answer, so it keeps asking at once.
+export const LAUNCH_RECHECK_INTERVAL_MS = 500
+export const LAUNCH_RECHECKS = 3
+
+function sleep(ms: number): Promise<void> {
+	return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 // One unlock attempt: the biometric prompt first when preferred and allowed, else (or when biometrics cannot be
 // used on this device) the passcode prompt. onUnlocked runs once the user has proven themselves. While a passcode
-// dialog is open a new attempt does nothing; that dialog stays usable.
-export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => void): Promise<void> {
+// dialog is open a new attempt does nothing; that dialog stays usable. `launch` marks the automatic attempt of a
+// cold start, the one whose "biometrics unusable" answer is re-checked before the passcode is asked for.
+export async function attemptUnlock(
+	preferBiometric: boolean,
+	onUnlocked: () => void,
+	{ launch = false }: { launch?: boolean } = {}
+): Promise<void> {
+	const generation = ++attemptGeneration
+
 	if (pinPromptOpen) {
 		return
 	}
@@ -472,7 +514,47 @@ export async function attemptUnlock(preferBiometric: boolean, onUnlocked: () => 
 	}
 
 	if (preferBiometric && !biometric.pinOnly) {
-		const biometricResult = await promptBiometric()
+		const first = await promptBiometric()
+		let biometricResult = first.result
+
+		if (launch && Platform.OS === "ios" && !biometricResult.success && biometricErrorMayBeTransientAtLaunch(biometricResult.error)) {
+			const firstError = biometricResult.error
+
+			for (let recheck = 1; recheck <= LAUNCH_RECHECKS; recheck++) {
+				await sleep(LAUNCH_RECHECK_INTERVAL_MS)
+
+				// Overtaken by another attempt or a re-key, a passcode dialog is open, or the app went to the background
+				// (its return prompts again): stop here and leave the lock screen as it is.
+				if (generation !== attemptGeneration || pinPromptOpen || AppState.currentState === "background") {
+					return
+				}
+
+				// Inactive (Control Center, a banner) has no return that prompts again: skip this check, not the attempt.
+				if (AppState.currentState !== "active") {
+					continue
+				}
+
+				biometricResult = (await promptBiometric()).result
+
+				if (biometricResult.success || !biometricErrorMayBeTransientAtLaunch(biometricResult.error)) {
+					// Persisted: the only record of the launch-time answer, which never shows up otherwise.
+					logger.warn("biometric", "Biometrics reported unusable on the launch prompt, answered differently on a re-check", {
+						firstError,
+						capability: first.capability,
+						recheck,
+						result: biometricResult.success ? "success" : biometricResult.error
+					})
+
+					break
+				}
+			}
+
+			// The last re-check may have been overtaken, or the app backgrounded, while it ran: the newer attempt, or the
+			// return's, answers for the lock screen.
+			if (generation !== attemptGeneration || AppState.currentState === "background") {
+				return
+			}
+		}
 
 		if (biometricResult.success) {
 			// A lockout can start while the prompt is open; every path to applyAuthSuccess checks it again.
@@ -655,14 +737,26 @@ function PrimaryButton({ onPress, children }: { onPress: () => void; children: s
 	)
 }
 
-function BiometricInner({ setAuthenticated }: { setAuthenticated: React.Dispatch<React.SetStateAction<boolean>> }) {
+function BiometricInner({
+	setAuthenticated,
+	launch
+}: {
+	setAuthenticated: React.Dispatch<React.SetStateAction<boolean>>
+	launch: boolean
+}) {
 	const { t } = useTranslation()
 
-	const tryAuth = async (preferBiometric: boolean): Promise<void> => {
+	const tryAuth = async (preferBiometric: boolean, isLaunchAttempt: boolean): Promise<void> => {
 		const result = await run(async () => {
-			await attemptUnlock(preferBiometric, () => {
-				setAuthenticated(true)
-			})
+			await attemptUnlock(
+				preferBiometric,
+				() => {
+					setAuthenticated(true)
+				},
+				{
+					launch: isLaunchAttempt
+				}
+			)
 		})
 
 		if (!result.success) {
@@ -682,7 +776,7 @@ function BiometricInner({ setAuthenticated }: { setAuthenticated: React.Dispatch
 		}
 
 		;(async () => {
-			await tryAuth(true).catch(e => logger.error("biometric", "Initial biometric prompt threw unexpectedly", { error: e }))
+			await tryAuth(true, launch).catch(e => logger.error("biometric", "Initial biometric prompt threw unexpectedly", { error: e }))
 		})()
 	})
 
@@ -694,7 +788,9 @@ function BiometricInner({ setAuthenticated }: { setAuthenticated: React.Dispatch
 			action={
 				<PrimaryButton
 					onPress={async () => {
-						await tryAuth(false).catch(e => logger.error("biometric", "tryAuth failed unexpectedly", { preferBiometric: false, error: e }))
+						await tryAuth(false, false).catch(e =>
+							logger.error("biometric", "tryAuth failed unexpectedly", { preferBiometric: false, error: e })
+						)
 					}}
 				>
 					{t("use_pin")}
@@ -874,6 +970,7 @@ function Biometric() {
 				}
 
 				if (result.rekeyPrompt) {
+					supersedeUnlockAttempts()
 					setLastAppOpenTimestamp(now)
 				}
 
@@ -922,6 +1019,7 @@ function Biometric() {
 				backgroundedBehindPresentationRef.current = false
 
 				if (shouldReLock) {
+					supersedeUnlockAttempts()
 					setAuthenticated(false)
 					setLastAppOpenTimestamp(now)
 				}
@@ -1013,6 +1111,8 @@ function Biometric() {
 	return (
 		<BiometricInner
 			key={lastAppOpenTimestamp}
+			// Still 0 until a foreground return or a re-lock re-keys the lock screen: this mount is the cold start's.
+			launch={lastAppOpenTimestamp === 0}
 			setAuthenticated={setAuthenticated}
 		/>
 	)
